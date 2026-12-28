@@ -1252,49 +1252,21 @@ pub struct CommittedOutputDeliveryError {
 /// interpreter runs every step from its artifact.
 // Keep callback borrows independent of the request and prepared execution state.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_declared_generation(
+pub(super) fn run_declared_generation<'r>(
     runtime: &WorkflowRuntime,
     tokenizer: Option<&Tokenizer>,
-    request: PipelineGenerateRequest,
+    request: impl Into<super::WorkflowRequest<'r>>,
     mut core: Option<&mut dyn GenerationCore>,
     staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
     mut callback: Option<&mut GenerateTokenCallback<'_>>,
     scope: crate::ProcessorAllocationScope,
     text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<GenerateResult> {
-    if core.is_none() {
-        let hostable = !super::token_policy::declared_policies(runtime.workflow_spec())?.is_empty();
-        super::token_policy::require_hostable_controls(
-            &request.request.options,
-            hostable,
-            crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
-        )?;
-        if hostable {
-            let text_execution = text_execution.or_else(|| {
-                request
-                    .request
-                    .options
-                    .response_projection
-                    .as_ref()
-                    .and_then(|projection| projection.prepared())
-                    .cloned()
-            });
-            let prepared = super::token_policy::prepare_interpreted_generation(
-                runtime,
-                tokenizer,
-                request,
-                scope,
-                text_execution,
-            )?;
-            return super::token_policy::run_prepared_interpreted_generation(
-                runtime,
-                tokenizer,
-                prepared,
-                staged_output_observer,
-                callback,
-            );
-        }
-    }
+    let request = request.into();
+    let options = request.options();
+    // The sole unhosted caller has already admitted the policy ABI and
+    // sampling controls in prepare_interpreted_generation. A declared runtime
+    // policy always arrives with its prepared host, just like a decoder.
     if core.as_deref().map_or(
         super::workflow::GenerationExecutionCoverage::Unknown,
         |core| core.generation_execution_coverage(),
@@ -1312,32 +1284,25 @@ pub(crate) fn run_declared_generation(
         Some(core) => core.hosted_contracts(),
         None => &[],
     };
-    if !request
-        .request
-        .options
-        .effective_preserved_tokens()
-        .is_empty()
-        || request.request.options.response_projection.is_some()
-    {
-        request.request.options.validate_preserved_tokens(tokenizer.context("preserved_tokens requires a package tokenizer; declare one before preserving output tokens")?)?;
+    if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some() {
+        options.validate_preserved_tokens(tokenizer.context("preserved_tokens requires a package tokenizer; declare one before preserving output tokens")?)?;
     }
     let contextual = tokenizer
         .map(crate::contextual_decoder::ContextualDecoderPlan::required)
         .transpose()?
         .unwrap_or(false);
-    let output_options =
-        (request.request.options.minimum_indent > 0 || contextual || text_execution.is_some())
-            .then(|| request.request.options.clone());
-    let preserved_tokens = request.request.options.effective_preserved_tokens();
+    let output_options = (options.minimum_indent > 0 || contextual || text_execution.is_some())
+        .then(|| options.clone());
+    let preserved_tokens = options.effective_preserved_tokens();
     let output = if core.is_none() {
         GenerationOutputObserver::new(
-            &request.request.options,
+            options,
             tokenizer,
             OutputObservationMode::GenericLoop,
             scope.clone(),
             text_execution.clone(),
         )?
-        .map(|output| (output, request.request.options.clone()))
+        .map(|output| (output, options.clone()))
     } else {
         None
     };
@@ -1357,7 +1322,7 @@ pub(crate) fn run_declared_generation(
     {
         prepared_publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             tokenizer,
-            &request.request.options,
+            options,
             &scope,
             text_execution.clone(),
         )?;
@@ -1365,7 +1330,7 @@ pub(crate) fn run_declared_generation(
     let prepare_probability_text = core
         .as_deref()
         .is_some_and(GenerationCore::has_probability_reporting);
-    let publication_options = request.request.options.clone();
+    let publication_options = options.clone();
     let project_channels = publication_options.response_projection.is_some();
     let mut plan = WorkflowExecutionPlan::new_hosted(runtime, request, hosted)?;
     plan.ensure_single_stream_generation()?;
@@ -1687,12 +1652,13 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
         );
     }
     let tokenizer = request.tokenizer;
-    let pipeline_request = pipeline_request.unwrap_or_else(|| {
-        PipelineGenerateRequest::new(crate::GenerateRequest {
-            prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
-            options: request.options.clone(),
-        })
-    });
+    let pipeline_request = match pipeline_request {
+        Some(request) => request.into(),
+        None => super::WorkflowRequest::Decoder {
+            tokens: prompt_tokens,
+            options: request.options,
+        },
+    };
     let allocation_scope = state.allocation_scope.clone();
     match staged_output_observer {
         Some(observer) => {

@@ -1,5 +1,41 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum PromptView<'a> {
+    Text(&'a str),
+    TokenIds(&'a [TokenId]),
+    TokenRows(&'a [Vec<TokenId>]),
+}
+
+impl PromptView<'_> {
+    pub(super) fn rows(self) -> usize {
+        match self {
+            Self::TokenRows(rows) => rows.len(),
+            Self::Text(_) | Self::TokenIds(_) => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RequestView<'a> {
+    pub(super) prompt: PromptView<'a>,
+    pub(super) options: &'a crate::GenerateOptions,
+}
+
+impl<'a> From<&'a GenerateRequest> for RequestView<'a> {
+    fn from(request: &'a GenerateRequest) -> Self {
+        let prompt = match &request.prompt {
+            GeneratePrompt::Text(text) => PromptView::Text(text),
+            GeneratePrompt::TokenIds(tokens) => PromptView::TokenIds(tokens),
+            GeneratePrompt::TokenRows(rows) => PromptView::TokenRows(rows),
+        };
+        Self {
+            prompt,
+            options: &request.options,
+        }
+    }
+}
+
 /// Sampling parameters as the workflow sampler must see them.
 ///
 /// The workflow sampler is a graph: it has no access to `GenerateOptions::greedy`
@@ -22,8 +58,8 @@ pub(super) struct EffectiveSampling {
     pub(super) min_p: f32,
 }
 
-pub(super) fn effective_sampling(request: &GenerateRequest) -> EffectiveSampling {
-    let options = &request.options;
+pub(super) fn effective_sampling<'a>(request: impl Into<RequestView<'a>>) -> EffectiveSampling {
+    let options = request.into().options;
     if options.greedy {
         EffectiveSampling {
             temperature: 0.0,
@@ -41,11 +77,12 @@ pub(super) fn effective_sampling(request: &GenerateRequest) -> EffectiveSampling
     }
 }
 
-pub(super) fn workflow_request_value(
+pub(super) fn workflow_request_value<'a>(
     field: &RuntimeInputRole,
-    request: &GenerateRequest,
+    request: impl Into<RequestView<'a>>,
     contract: &TensorContract,
 ) -> anyhow::Result<Option<Value>> {
+    let request = request.into();
     let scalar_i64 = |value: i64| {
         let shape = scalar_or_batch_shape(contract)?;
         Value::from_slice_i64(&vec![value; shape_numel(&shape)], &shape).map_err(Into::into)
@@ -55,8 +92,8 @@ pub(super) fn workflow_request_value(
         Value::from_slice_f32(&vec![value; shape_numel(&shape)], &shape).map_err(Into::into)
     };
     match field {
-        RuntimeInputRole::PromptTokens => match &request.prompt {
-            GeneratePrompt::TokenIds(tokens) => {
+        RuntimeInputRole::PromptTokens => match request.prompt {
+            PromptView::TokenIds(tokens) => {
                 let data = tokens
                     .iter()
                     .map(|token| i64::from(*token))
@@ -68,9 +105,19 @@ pub(super) fn workflow_request_value(
                         "prompt token workflow input must have rank 1 or 2, got {rank}"
                     ),
                 };
-                Ok(Some(Value::from_slice_i64(&data, &shape)?))
+                #[cfg(test)]
+                let storage = data.as_ptr().cast::<u8>();
+                let result = Value::from_vec_i64(data, &shape)?;
+                #[cfg(test)]
+                {
+                    WORKFLOW_PROMPT_IDS.set(WORKFLOW_PROMPT_IDS.get() + tokens.len());
+                    if result.as_raw_bytes()?.as_ptr() != storage {
+                        WORKFLOW_PROMPT_COPIES.set(WORKFLOW_PROMPT_COPIES.get() + tokens.len());
+                    }
+                }
+                Ok(Some(result))
             }
-            GeneratePrompt::TokenRows(rows) => {
+            PromptView::TokenRows(rows) => {
                 anyhow::ensure!(
                     contract.rank() == 2,
                     "multi-row prompt token workflow input must have rank 2"
@@ -88,12 +135,12 @@ pub(super) fn workflow_request_value(
                     .flatten()
                     .map(|token| i64::from(*token))
                     .collect::<Vec<_>>();
-                Ok(Some(Value::from_slice_i64(
-                    &data,
+                Ok(Some(Value::from_vec_i64(
+                    data,
                     &[rows.len() as i64, columns as i64],
                 )?))
             }
-            GeneratePrompt::Text(_) => anyhow::bail!(
+            PromptView::Text(_) => anyhow::bail!(
                 "prompt_tokens request binding requires token ids; use a tokenizer adapter for text"
             ),
         },
@@ -130,10 +177,7 @@ pub(super) fn workflow_request_value(
             if ids.is_empty() {
                 return Ok(None);
             }
-            let rows = match &request.prompt {
-                GeneratePrompt::TokenRows(rows) => rows.len(),
-                GeneratePrompt::Text(_) | GeneratePrompt::TokenIds(_) => 1,
-            };
+            let rows = request.prompt.rows();
             let ids = ids.into_iter().map(i64::from).collect::<Vec<_>>();
             match contract.rank() {
                 1 => Ok(Some(Value::from_slice_i64(
@@ -162,10 +206,7 @@ pub(super) fn workflow_request_value(
             } else {
                 request.options.eos_token_ids.len()
             };
-            let rows = match &request.prompt {
-                GeneratePrompt::TokenRows(rows) => rows.len(),
-                GeneratePrompt::Text(_) | GeneratePrompt::TokenIds(_) => 1,
-            };
+            let rows = request.prompt.rows();
             anyhow::ensure!(
                 contract.rank() == 1,
                 "EOS length workflow input must have rank 1, got {}",

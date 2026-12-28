@@ -18,9 +18,8 @@ use crate::pipeline::generation::{
 };
 use crate::pipeline::{
     CommittedStreamingQuantum, CompletedStreamingResponse, GenerationBoundary,
-    PipelineGenerateRequest, PreparedNativePublications, StreamingGenerationControl,
-    StreamingQuantum, StreamingQuantumId, ToolCallStagedOutputObserver, WorkflowGenerationCursor,
-    WorkflowNodeHost, WorkflowRuntime,
+    PreparedNativePublications, StreamingGenerationControl, StreamingQuantum, StreamingQuantumId,
+    ToolCallStagedOutputObserver, WorkflowGenerationCursor, WorkflowNodeHost, WorkflowRuntime,
 };
 use anyhow::Context as _;
 use nxrt_model_io::Tokenizer;
@@ -169,10 +168,10 @@ impl NativeGenerationCursor {
             speculation = Some(driver.into_execution());
             workflow
         } else {
-            let request = PipelineGenerateRequest::new(crate::GenerateRequest {
-                prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
-                options: options.clone(),
-            });
+            let request = crate::pipeline::WorkflowRequest::Decoder {
+                tokens: &prompt_tokens,
+                options: &options,
+            };
             let mut backend = NativeLoopAdapter {
                 prompt_tokens: &prompt_tokens,
                 session: native,
