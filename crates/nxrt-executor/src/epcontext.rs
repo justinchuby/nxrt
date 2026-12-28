@@ -8,7 +8,9 @@ use nxrt_ep_api::{
     EpContext, EpContextRegistry, EpError, EpId, ExecutionProvider, build_ep_context_registry,
 };
 use nxrt_ir::{Graph, NodeId};
-use nxrt_loader::{EpContextBlob, EpContextNode, ep_context_nodes, resolve_ep_context};
+use nxrt_loader::{
+    EpContextBlob, EpContextNode, WeightStore, ep_context_nodes, resolve_ep_context,
+};
 
 use crate::{PreparationError, Result};
 
@@ -44,6 +46,7 @@ impl EpContextPlacement {
 ///
 /// `model_dir` is the directory of the ONNX model file, needed to resolve
 /// `embed_mode=0` external blob paths (identical policy to external weights).
+/// Supply the graph's weight store for package-backed contexts.
 /// Returns the set of handled node ids. This does not build an executable graph.
 ///
 /// # Errors
@@ -57,9 +60,10 @@ impl EpContextPlacement {
 pub fn restore_ep_context_nodes(
     graph: &Graph,
     model_dir: &Path,
+    weights: Option<&WeightStore>,
     eps: &[(EpId, &dyn ExecutionProvider)],
 ) -> Result<EpContextPlacement> {
-    dispatch_contexts(graph, model_dir, eps, |ep, ctx| {
+    dispatch_contexts(graph, model_dir, weights, eps, |ep, ctx| {
         ep.load_context(ctx)?;
         Ok(())
     })
@@ -70,11 +74,12 @@ pub fn restore_ep_context_nodes(
 pub fn bind_ep_context_nodes(
     graph: &mut Graph,
     model_dir: &Path,
+    weights: &WeightStore,
     eps: &[(EpId, &dyn ExecutionProvider)],
     session: Option<&nxrt_ep_api::SharedWeightSessionGuard>,
 ) -> Result<()> {
     let mut groups = Vec::new();
-    dispatch_contexts(graph, model_dir, eps, |ep, ctx| {
+    dispatch_contexts(graph, model_dir, Some(weights), eps, |ep, ctx| {
         let nodes = ep.bind_context(graph, ctx, session)?;
         if nodes.len() != ctx.covered_nodes.len() {
             return Err(PreparationError::Internal(format!(
@@ -135,6 +140,7 @@ struct Pending<'a, 'g> {
 fn dispatch_contexts(
     graph: &Graph,
     model_dir: &Path,
+    weights: Option<&WeightStore>,
     eps: &[(EpId, &dyn ExecutionProvider)],
     mut dispatch: impl FnMut(&dyn ExecutionProvider, &EpContext<'_>) -> Result<()>,
 ) -> Result<EpContextPlacement> {
@@ -157,7 +163,10 @@ fn dispatch_contexts(
     for node in nodes.iter().filter(|n| n.main_context) {
         let ep = claim_ep(&registry, &ep_by_id, node)?;
         node.validate_target()?;
-        let payload = Payload(resolve_ep_context(model_dir, node)?);
+        let payload = Payload(match weights {
+            Some(store) => store.resolve_ep_context(model_dir, node)?,
+            None => resolve_ep_context(model_dir, node)?,
+        });
         let index = match payloads.entry((node.source, payload)) {
             Entry::Vacant(entry) => {
                 let index = pending.len();

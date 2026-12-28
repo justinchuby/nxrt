@@ -88,6 +88,7 @@ pub struct WeightStore {
     siblings: Option<Box<PackageMappings>>,
     // A package can grant a narrower scope than raw file loading.
     pub(crate) package_root: Option<PackageRoot>,
+    pub(crate) package_contexts: std::collections::BTreeMap<String, PathBuf>,
     /// Verified SHA-256 content digests cached per live `Arc<TensorData>` owner
     /// (guarded by `Weak::upgrade` + `Arc::ptr_eq` to prevent ABA reuse).
     inline_digests: RwLock<HashMap<usize, InlineDigestEntry>>,
@@ -759,6 +760,13 @@ impl WeightStore {
     pub fn map_external(&mut self, path: impl AsRef<Path>) -> Result<(), LoaderError> {
         self.mmap_file(path.as_ref())
     }
+
+    /// Package assets must resolve through this store, even for a graph
+    /// projection with no remaining external initializers.
+    pub fn is_package_backed(&self) -> bool {
+        self.package_root.is_some()
+    }
+
     /// Register the original map/grant without reopening a pathname or charging
     /// a second mapping. A store with a bound policy requires that exact policy.
     pub fn map_admitted_source(

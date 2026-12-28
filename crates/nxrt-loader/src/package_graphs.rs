@@ -117,19 +117,15 @@ impl PackageGraphs {
             .map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
         store.package_root = Some(self.root.clone());
         let graph = self.shared.build(&mut store, |store| {
-            build_in_store(
-                &bytes,
-                path.parent().ok_or_else(|| {
-                    LoaderError::GraphBuild(format!(
-                        "missing parent for package graph {}",
-                        path.display()
-                    ))
-                })?,
-                files,
-                mode,
-                store,
-                limits,
-            )
+            let model_dir = path.parent().ok_or_else(|| {
+                LoaderError::GraphBuild(format!(
+                    "missing parent for package graph {}",
+                    path.display()
+                ))
+            })?;
+            let graph = build_in_store(&bytes, model_dir, files, mode, store, limits)?;
+            store.bind_package_contexts(&graph, model_dir)?;
+            Ok(graph)
         })?;
         Ok((graph, Arc::new(store)))
     }

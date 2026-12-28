@@ -23,7 +23,7 @@ use memmap2::Mmap;
 pub use nxrt_ir::is_ep_context_op;
 use nxrt_ir::{Attribute, Graph, Node, NodeId, ValueId};
 
-use crate::{LoaderError, pathsafe::guarded_join};
+use crate::{LoaderError, WeightStore, pathsafe::guarded_join};
 
 /// Attribute names. Shared between the load path (this module) and the
 /// dump path (`crate::writer`) so both sides key on identical strings.
@@ -68,8 +68,8 @@ impl EmbedMode {
 /// The loader treats the bytes as opaque; it never parses them.
 #[derive(Debug)]
 pub enum EpContextBlob<'g> {
-    /// `embed_mode = 1`: bytes borrowed from the graph attribute.
-    Embedded(&'g [u8]),
+    /// Bytes borrowed from an inline graph attribute or an admitted package mapping.
+    Borrowed(&'g [u8]),
     /// `embed_mode = 0`: a read-only `mmap` of an external file resolved
     /// *relative to the model directory*. Never eagerly copied into the graph.
     External {
@@ -84,7 +84,7 @@ impl EpContextBlob<'_> {
     /// Borrow the raw blob bytes regardless of where they live.
     pub fn bytes(&self) -> &[u8] {
         match self {
-            EpContextBlob::Embedded(b) => b,
+            EpContextBlob::Borrowed(b) => b,
             EpContextBlob::External { map, .. } => &map[..],
         }
     }
@@ -197,6 +197,32 @@ impl<'g> EpContextNode<'g> {
         self.inner
     }
 
+    fn payload(&self) -> Result<&'g [u8], LoaderError> {
+        self.ep_cache_context_bytes().ok_or_else(|| {
+            LoaderError::EpContext(format!(
+                "EPContext node {:?} is missing the 'ep_cache_context' attribute",
+                self.node
+            ))
+        })
+    }
+
+    fn external_location(&self) -> Result<&'g str, LoaderError> {
+        std::str::from_utf8(self.payload()?).map_err(|_| {
+            LoaderError::EpContext(format!(
+                "EPContext node {:?}: external 'ep_cache_context' path is not valid UTF-8",
+                self.node
+            ))
+        })
+    }
+
+    /// Model-relative sidecar owned by a primary. References carry no payload.
+    pub fn sidecar(&self) -> Result<Option<&'g str>, LoaderError> {
+        if self.main_context && self.embed_mode == EmbedMode::ExternalFile {
+            return self.external_location().map(Some);
+        }
+        Ok(None)
+    }
+
     /// Raw `ep_cache_context` bytes, if present. STRING attributes are stored in
     /// the IR as raw bytes (see `Attribute::String`), so a binary payload is
     /// never mangled by UTF-8 decoding. A `UINT8`/opaque tensor is accepted as a
@@ -234,7 +260,7 @@ pub fn ep_context_node_ids(graph: &Graph) -> Vec<NodeId> {
 /// Resolve the payload for one `EPContext` node.
 ///
 /// * `embed_mode = 1` → borrow the inline `ep_cache_context` bytes in
-///   [`EpContextBlob::Embedded`].
+///   [`EpContextBlob::Borrowed`].
 /// * `embed_mode = 0` → treat `ep_cache_context` as a path **relative to the
 ///   model directory** (identical policy to external-weight resolution),
 ///   guard it against traversal/absolute escapes, then open + `mmap` it
@@ -245,22 +271,10 @@ pub fn resolve_ep_context<'g>(
     model_dir: &Path,
     n: &EpContextNode<'g>,
 ) -> Result<EpContextBlob<'g>, LoaderError> {
-    let raw = n.ep_cache_context_bytes().ok_or_else(|| {
-        LoaderError::EpContext(format!(
-            "EPContext node {:?} is missing the 'ep_cache_context' attribute",
-            n.node
-        ))
-    })?;
-
     match n.embed_mode {
-        EmbedMode::Embedded => Ok(EpContextBlob::Embedded(raw)),
+        EmbedMode::Embedded => Ok(EpContextBlob::Borrowed(n.payload()?)),
         EmbedMode::ExternalFile => {
-            let rel = std::str::from_utf8(raw).map_err(|_| {
-                LoaderError::EpContext(format!(
-                    "EPContext node {:?}: external 'ep_cache_context' path is not valid UTF-8",
-                    n.node
-                ))
-            })?;
+            let rel = n.external_location()?;
             let path = resolve_external_path(model_dir, rel)?;
             let file = File::open(&path)
                 .map_err(|_| LoaderError::ExternalDataNotFound { path: path.clone() })?;
@@ -284,4 +298,59 @@ fn resolve_external_path(model_dir: &Path, rel: &str) -> Result<PathBuf, LoaderE
         path: rel.to_string(),
         reason,
     })
+}
+
+impl WeightStore {
+    // Keep the original graph spelling as the lookup key. A projected graph
+    // may renumber nodes, and a package member has no host filesystem path.
+    pub(crate) fn bind_package_contexts(
+        &mut self,
+        graph: &Graph,
+        model_dir: &Path,
+    ) -> Result<(), LoaderError> {
+        for node in ep_context_nodes(graph) {
+            if let Some(name) = node.sidecar()? {
+                node.validate_target()?;
+                if self.package_contexts.contains_key(name) {
+                    continue;
+                }
+                let path = resolve_external_path(model_dir, name)?;
+                self.map_external(&path)?;
+                self.package_contexts.insert(name.to_owned(), path);
+            }
+        }
+        for child in graph
+            .subgraphs()
+            .values()
+            .chain(graph.model_functions.values().map(|f| &f.body))
+        {
+            self.bind_package_contexts(child, model_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Borrow only a declared compiled sidecar from the graph's admitted store.
+    /// Never re-open a path supplied by the graph or fall back to the working directory.
+    pub fn package_context_bytes(&self, name: &str) -> Result<&[u8], LoaderError> {
+        self.package_contexts.get(name)
+            .and_then(|path| self.mapped_file_bytes(path))
+            .ok_or_else(|| LoaderError::EpContext(format!(
+                "unbound EPContext sidecar {name:?}, load the graph and its store together with PackageGraphs or embed the context"
+            )))
+    }
+
+    /// Resolve package primaries from the same immutable mapping used for
+    /// stage identity. Standalone graphs retain model-relative file loading.
+    pub fn resolve_ep_context<'a>(
+        &'a self,
+        model_dir: &Path,
+        node: &EpContextNode<'a>,
+    ) -> Result<EpContextBlob<'a>, LoaderError> {
+        if self.is_package_backed() && node.embed_mode == EmbedMode::ExternalFile {
+            return self
+                .package_context_bytes(node.external_location()?)
+                .map(EpContextBlob::Borrowed);
+        }
+        resolve_ep_context(model_dir, node)
+    }
 }

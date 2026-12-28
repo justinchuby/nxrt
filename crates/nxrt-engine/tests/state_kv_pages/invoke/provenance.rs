@@ -221,6 +221,102 @@ pub(super) fn projected_context(
 }
 
 #[test]
+fn packaged_context_identity_and_restore_share_one_mapping() -> anyhow::Result<()> {
+    use nxrt_ir::Attribute;
+    use nxrt_loader::{Model, encode_model, ep_context_node_ids};
+    use nxrt_session::{SessionResources, compute_stage_fingerprint};
+    use onnx_model_package::{SelectionRequest, archive::PackageWriter};
+    use std::{fs, path::Path};
+
+    let (_, wrapper, _) = projected_context(dynamic()?, 8.try_into()?)?;
+    let mut graph = nxrt_loader::load_model_ir_bytes(&wrapper, &Default::default())?;
+    let mut source = |name: &str| -> anyhow::Result<Vec<u8>> {
+        for id in ep_context_node_ids(&graph) {
+            let mut node = graph.node_mut(id);
+            let attrs = node.attributes_mut();
+            attrs.insert("embed_mode".into(), Attribute::Int(0));
+            attrs.insert(
+                "ep_cache_context".into(),
+                Attribute::String(name.as_bytes().to_vec()),
+            );
+        }
+        Ok(encode_model(&Model::new(&graph))?)
+    };
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let archive = root.join("state.nxrtpackage");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schema_version":"1.0", "components":{"model":{"component_name":"model","variants":{
+            "cpu":{"variant_directory":"v","executor_info":{"nxrt":{"model_file":"source.onnx"}}}
+        }}}
+    }))?;
+    let model = source("ctx.bin")?;
+    let payload = b"concat-axis-2";
+    fs::create_dir(root.join("v"))?;
+    let mut writer = PackageWriter::new(fs::File::create(&archive)?);
+    for (name, data) in [
+        ("manifest.json", manifest.as_slice()),
+        ("v/ctx.bin", payload),
+        ("v/source.onnx", &model),
+    ] {
+        fs::write(root.join(name), data)?;
+        writer = writer.add_file(name, data.len() as u64, data)?;
+    }
+    drop(writer.finish()?);
+
+    let open = |path: &Path| {
+        nxrt_model_io::open_package_graph(
+            path,
+            None,
+            &SelectionRequest::named("cpu"),
+            &Default::default(),
+            None,
+        )
+    };
+    let mut expected = None;
+    for path in [root, archive.as_path()] {
+        let (graph, weights) = open(path)?;
+        assert_eq!(weights.mapped_external_bytes(), payload.len() as u64);
+        let key = compute_stage_fingerprint(&graph, &weights)?;
+        assert_eq!(&key, expected.get_or_insert(key.clone()));
+        assert!(compute_stage_fingerprint(&graph, &Default::default()).is_err());
+        #[cfg(unix)]
+        if path == archive {
+            fs::rename(path, root.join("original"))?;
+            fs::write(path, b"replacement")?;
+        }
+        let error = SessionResources::from(negotiation::filename_plugin()?)
+            .builder()
+            .model_graph_in(graph.clone(), weights.clone(), &root.join("missing"))
+            .build()
+            .err()
+            .expect("plugin cannot borrow a mapped region");
+        assert!(error.to_string().contains("embed_mode=1"), "{error}");
+        // The provider checks both occurrences share the original borrowed bytes.
+        SessionResources::from(negotiation::replay_concat()?)
+            .builder()
+            .model_graph_in(graph, weights, &root.join("missing"))
+            .build()?;
+    }
+
+    let first = expected.unwrap();
+    fs::write(root.join("v/ctx.bin"), b"concat-axis-1")?;
+    {
+        let (graph, weights) = open(root)?;
+        let changed = compute_stage_fingerprint(&graph, &weights)?;
+        assert_eq!(first.graph, changed.graph);
+        assert_ne!(first.weights, changed.weights);
+    }
+    fs::rename(root.join("v/ctx.bin"), root.join("ctx.bin"))?;
+    let missing = open(root).expect_err("missing sidecar");
+    assert!(missing.to_string().contains("ctx.bin"), "{missing}");
+    fs::write(root.join("v/source.onnx"), source("../ctx.bin")?)?;
+    let escape = open(root).expect_err("sidecar traversal");
+    assert!(escape.to_string().contains("../ctx.bin"), "{escape}");
+    Ok(())
+}
+
+#[test]
 fn projected_context_reads_the_pinned_package_only_after_row_decline() -> anyhow::Result<()> {
     use nxrt_loader::{Model, encode_model};
     use nxrt_session::SessionResources;

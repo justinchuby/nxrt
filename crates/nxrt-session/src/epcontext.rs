@@ -194,7 +194,7 @@ pub fn load_ep_context_nodes(
     eps: &[(EpId, &dyn ExecutionProvider)],
 ) -> Result<EpContextPlacement> {
     Ok(nxrt_executor::restore_ep_context_nodes(
-        graph, model_dir, eps,
+        graph, model_dir, None, eps,
     )?)
 }
 
@@ -204,7 +204,11 @@ pub(super) fn require_embedded(graph: &Graph) -> Result<()> {
     for node in ep_context_nodes(graph) {
         node.require_embedded()?;
     }
-    for subgraph in graph.subgraphs().values() {
+    for subgraph in graph
+        .subgraphs()
+        .values()
+        .chain(graph.model_functions.values().map(|f| &f.body))
+    {
         require_embedded(subgraph)?;
     }
     Ok(())

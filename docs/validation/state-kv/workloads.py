@@ -115,6 +115,7 @@ CASES = {
         "native::prepared_kv_and_runtime_lowering_share_history_from_one_archive",
         "batch::agents::eight_agents_share_full_pages_and_split_only_partial_tails",
         "invoke::paired::replacements::unsupported_read_width_falls_back_before_writes_then_resumes_rows",
+        "invoke::provenance::packaged_context_identity_and_restore_share_one_mapping",
         "invoke::provenance::projected_context_reads_the_pinned_package_only_after_row_decline",
         "invoke::projected::traffic::projected_decode_borrows_rows_without_flat_history_allocations",
         "invoke::slots::collections::collections_follow_the_selected_step_without_becoming_feedback",

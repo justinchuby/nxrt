@@ -476,6 +476,13 @@ allocator requests on the dispatch thread below 256 KiB per run. This covers
 resolution, grouping and synchronous restore. Graph decoding, mapped pages
 and any copies a provider chooses to retain are outside this bound.
 
+Load a source graph with two primaries referencing one compiled sidecar
+from a directory and a stored ZIP. Check one mapped payload and matching
+stage identities. On Unix replace the archive path before native binding.
+The provider must still see the admitted bytes. Reject filename-based
+plugin restore, missing files and traversal. Changing only the sidecar to
+different bytes of equal length must change the checkpoint binding digest.
+
 Capture a cold whole Device stage and restore its bytes under a fresh
 plugin and weight group. Compare the resolver fingerprint and exact
 compatibility string. Check independent two-slot publication and no

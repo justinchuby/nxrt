@@ -22,6 +22,7 @@ enum Fault {
     NoInventory,
     Rewrite(fn(&mut nxrt_ir::Graph)),
     ReplayConcat,
+    FilenamePlugin,
 }
 
 struct Mock {
@@ -63,6 +64,10 @@ impl ExecutionProvider for Mock {
         Ok(Box::new(BoundConcat(
             self.inner.get_kernel(&node, shapes, 29)?,
         )))
+    }
+
+    fn handles_ep_context_in_custom_passes(&self) -> bool {
+        matches!(self.fault, Fault::FilenamePlugin)
     }
 
     fn context_source_keys(&self) -> Vec<String> {
@@ -847,6 +852,10 @@ fn restoring_a_compiled_context_borrows_inline_and_mapped_bytes() -> anyhow::Res
         );
     }
     Ok(())
+}
+
+pub(super) fn filename_plugin() -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
+    order(Fault::FilenamePlugin)
 }
 
 pub(super) fn replay_concat() -> anyhow::Result<nxrt_session::ExecutionProviderOrder> {
