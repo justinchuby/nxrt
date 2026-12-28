@@ -234,6 +234,7 @@ pub(crate) struct NativeSessionState {
     pub(crate) prefix_scope: Option<crate::PrefixCacheScope>,
     /// Advances on every committed physical boundary, including no-emission turns.
     pub(crate) commit_version: NativeSessionCommitVersion,
+    pub(super) observed: crate::session_revision::RevisionObservers,
     /// A dormant logical owner's complete boundary. Token replay is insufficient
     /// when a graph has mutable semantic kernels (for example a seeded stream).
     pub(crate) retained_execution: Option<NativeRetainedExecution>,
@@ -253,10 +254,15 @@ pub(crate) struct NativeSessionState {
 }
 
 impl NativeSessionState {
+    pub(super) fn publish_revision(&mut self, revision: NativeSessionCommitVersion) {
+        self.observed.invalidate();
+        self.commit_version = revision;
+    }
+
     /// Invalidate ancestry at physical commit, including a streamed step
     /// whose output cannot subsequently be delivered.
     pub(super) fn commit_turn(&mut self, revision: NativeSessionCommitVersion, breaks_fork: bool) {
-        self.commit_version = revision;
+        self.publish_revision(revision);
         if breaks_fork {
             self.fork_point = None;
         }

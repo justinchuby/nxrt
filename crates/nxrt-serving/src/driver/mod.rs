@@ -38,24 +38,40 @@ pub use types::{
     NativeTurnReceipt, PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
-pub use types::{DriverSpeechStream, SpeechEvent, WorkflowMigrationError};
+pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
 pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
-/// An opt-in, in-process backup of exactly one registered workflow revision.
+/// File bounds for either execution path. The source worker chooses the
+/// applicable contract from the loaded session, never from file contents.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionTransferLimits {
+    pub native: nxrt_engine::NativeStateFileLimits,
+    pub workflow: nxrt_engine::WorkflowStateFileLimits,
+}
+
+enum SessionArchive {
+    Workflow(nxrt_engine::WorkflowStateFileLimits),
+    Native {
+        limits: nxrt_engine::NativeStateFileLimits,
+        scope: Option<nxrt_engine::PrefixCacheScope>,
+    },
+}
+
+/// An opt-in, in-process backup of exactly one registered session revision.
 /// Clones share one private file and track the same successful recoveries.
 /// The last handle releases the file. No worker or session lease is retained.
 /// Only the originating model instance may use it after its source owner fails.
 #[derive(Clone)]
-pub struct WorkflowRecoveryPoint(Arc<SavedWorkflow>);
+pub struct SessionRecoveryPoint(Arc<SavedSession>);
 
-struct SavedWorkflow {
+struct SavedSession {
     registry: crate::session::SessionRegistry,
     client_id: String,
     file: std::fs::File,
-    limits: nxrt_engine::WorkflowStateFileLimits,
+    archive: SessionArchive,
     // Hold only for lease acquisition or the final routing decision.
     // Always lock the point before the registry, never during I/O.
     owner: Mutex<RecoveryOwner>,
@@ -63,13 +79,13 @@ struct SavedWorkflow {
 
 struct RecoveryOwner {
     binding: ModelSessionPlacement,
-    revision: nxrt_engine::WorkflowRevision,
+    revision: nxrt_engine::SessionRevision,
 }
 
-impl SavedWorkflow {
+impl SavedSession {
     fn owner(&self) -> anyhow::Result<std::sync::MutexGuard<'_, RecoveryOwner>> {
         self.owner.lock().map_err(|_| anyhow::anyhow!(
-            "workflow recovery owner changed during a panic, inspect placement and checkpoint the live session again"
+            "session recovery owner changed during a panic, inspect placement and checkpoint the live session again"
         ))
     }
 
@@ -77,12 +93,12 @@ impl SavedWorkflow {
         &self,
         source: &SessionLeaseGuard,
         binding: ModelSessionPlacement,
-        revision: nxrt_engine::WorkflowRevision,
+        revision: nxrt_engine::SessionRevision,
     ) -> anyhow::Result<()> {
         let mut owner = self.owner()?;
         anyhow::ensure!(
             source.binding() == &owner.binding && owner.revision.is_current(),
-            "workflow checkpoint is stale, obtain a new point from the current owner"
+            "session checkpoint is stale, obtain a new point from the current owner"
         );
         self.registry
             .publish_migration(&self.client_id, source, binding.clone())?;
@@ -892,7 +908,25 @@ impl EngineDriver {
         &self,
         worker: Option<WorkerId>,
     ) -> anyhow::Result<SessionPlacement> {
-        let pending = self.enqueue_session_creation_on(worker).await?;
+        self.open_session(worker, None).await
+    }
+
+    /// The trusted host assigns this prefix partition. Never accept a scope
+    /// as proof of access to an existing session or its saved history.
+    pub async fn create_native_session_in_scope(
+        &self,
+        worker: Option<WorkerId>,
+        scope: nxrt_engine::PrefixCacheScope,
+    ) -> anyhow::Result<SessionPlacement> {
+        self.open_session(worker, Some(scope)).await
+    }
+
+    async fn open_session(
+        &self,
+        worker: Option<WorkerId>,
+        scope: Option<nxrt_engine::PrefixCacheScope>,
+    ) -> anyhow::Result<SessionPlacement> {
+        let pending = self.enqueue_session_creation_on(worker, scope).await?;
         let engine_session_id = pending
             .response
             .await
@@ -986,6 +1020,7 @@ impl EngineDriver {
     async fn enqueue_session_creation_on(
         &self,
         worker: Option<WorkerId>,
+        scope: Option<nxrt_engine::PrefixCacheScope>,
     ) -> anyhow::Result<PendingSessionCreation> {
         let reservation = match worker {
             Some(worker) => self.workers.reserve_session_on(worker),
@@ -999,6 +1034,7 @@ impl EngineDriver {
             .sender_for(worker)
             .map_err(anyhow::Error::new)?
             .send(DriverCommand::CreateSession {
+                scope,
                 reservation,
                 acknowledgement: acknowledgement_rx,
                 response,
@@ -1051,81 +1087,72 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?
     }
 
-    fn lease_workflow(
+    fn lease_session(
         &self,
         registry: &crate::session::SessionRegistry,
         client_id: &str,
     ) -> anyhow::Result<SessionLeaseGuard> {
         let binding = registry
             .inspect_placement(client_id)?
-            .context("workflow source is not bound; create the serving session first")?;
+            .context("session source is not bound; create the serving session first")?;
         self.validate_session_binding(&binding)?;
         Ok(registry.acquire(binding, client_id)?)
     }
 
-    async fn export_workflow(
+    async fn export_session(
         &self,
         registry: crate::session::SessionRegistry,
         client_id: String,
         source: SessionLeaseGuard,
-        limits: nxrt_engine::WorkflowStateFileLimits,
-    ) -> anyhow::Result<(SessionLeaseGuard, WorkflowRecoveryPoint)> {
+        limits: SessionTransferLimits,
+    ) -> anyhow::Result<(SessionLeaseGuard, SessionRecoveryPoint)> {
         let (response, exported) = oneshot::channel();
         self.session_commands(source.placement())?
-            .send(DriverCommand::ExportWorkflowSession {
+            .send(DriverCommand::ExportSession {
+                registry,
+                client_id,
                 source,
                 limits,
                 response,
             })
             .await
             .map_err(|_| {
-                anyhow::anyhow!("source worker stopped before exporting the workflow capsule")
+                anyhow::anyhow!("source worker stopped before exporting the session checkpoint")
             })?;
-        let (source, file, revision) = exported
+        exported
             .await
-            .context("source worker did not acknowledge workflow export")??;
-        let point = WorkflowRecoveryPoint(Arc::new(SavedWorkflow {
-            registry,
-            client_id,
-            file,
-            limits,
-            owner: Mutex::new(RecoveryOwner {
-                binding: source.binding().clone(),
-                revision,
-            }),
-        }));
-        Ok((source, point))
+            .context("source worker did not acknowledge session export")?
     }
 
-    /// Save an idle portable workflow without moving its owner. Refresh the
+    /// Save an idle portable session without moving its owner. Refresh the
     /// point after every committed turn that must survive a worker failure.
-    pub async fn checkpoint_workflow_session(
+    pub async fn checkpoint_session(
         &self,
         registry: crate::session::SessionRegistry,
         client_id: String,
-        limits: nxrt_engine::WorkflowStateFileLimits,
-    ) -> anyhow::Result<WorkflowRecoveryPoint> {
-        let source = self.lease_workflow(&registry, &client_id)?;
+        limits: SessionTransferLimits,
+    ) -> anyhow::Result<SessionRecoveryPoint> {
+        let source = self.lease_session(&registry, &client_id)?;
         let (_, point) = self
-            .export_workflow(registry, client_id, source, limits)
+            .export_session(registry, client_id, source, limits)
             .await?;
         Ok(point)
     }
 
     /// The destination owns the lease through publication, even on disconnect.
-    async fn import_workflow(
+    async fn import_session(
         &self,
-        point: &WorkflowRecoveryPoint,
+        point: &SessionRecoveryPoint,
         source: SessionLeaseGuard,
         reservation: crate::worker::SessionPlacementReservation,
-    ) -> Result<(SessionLeaseGuard, SessionPlacement), WorkflowMigrationError> {
+    ) -> Result<(SessionLeaseGuard, SessionPlacement), SessionMigrationError> {
         let destination = self
             .workers
             .sender_for(reservation.worker())
-            .map_err(|error| WorkflowMigrationError::Refused(error.into()))?;
+            .map_err(|error| SessionMigrationError::Refused(error.into()))?;
         let (response, imported) = oneshot::channel();
         destination
-            .send(DriverCommand::ImportWorkflowSession {
+            .send(DriverCommand::ImportSession {
                 source,
                 point: point.clone(),
                 reservation,
@@ -1133,7 +1160,7 @@ impl EngineDriver {
             })
             .await
             .map_err(|_| {
-                WorkflowMigrationError::Refused(anyhow::anyhow!(
+                SessionMigrationError::Refused(anyhow::anyhow!(
                     "destination worker stopped before receiving the capsule; placement is unchanged"
                 ))
             })?;
@@ -1145,11 +1172,11 @@ impl EngineDriver {
     /// with the same point. Success moves that point to the new owner, so
     /// it can recover again until a commit, replacement or close. Inspect
     /// placement after an uncertain reply.
-    pub async fn recover_workflow_session(
+    pub async fn recover_session(
         &self,
-        point: &WorkflowRecoveryPoint,
+        point: &SessionRecoveryPoint,
         target: WorkerId,
-    ) -> Result<SessionPlacement, WorkflowMigrationError> {
+    ) -> Result<SessionPlacement, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
             let point = &point.0;
             let owner = point.owner()?;
@@ -1160,34 +1187,34 @@ impl EngineDriver {
             let from = source.placement().worker;
             anyhow::ensure!(
                 from != target,
-                "recover the workflow on a different, healthy worker"
+                "recover the session on a different, healthy worker"
             );
             anyhow::ensure!(
                 self.workers.worker(from)?.failed_and_exited(),
-                "workflow owner has not failed and exited; migrate live sessions or wait for failure cleanup"
+                "session owner has not failed and exited; migrate live sessions or wait for failure cleanup"
             );
             anyhow::ensure!(
                 owner.revision.is_current(),
-                "workflow checkpoint is stale; recovery requires the last committed revision"
+                "session checkpoint is stale; recovery requires the last committed revision"
             );
             let reservation = self.workers.reserve_session_on(target)?;
             Ok((source, reservation))
         };
-        let (source, reservation) = prepare().map_err(WorkflowMigrationError::Refused)?;
-        let (_, placement) = self.import_workflow(point, source, reservation).await?;
+        let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
+        let (_, placement) = self.import_session(point, source, reservation).await?;
         Ok(placement)
     }
 
-    /// Relocate an idle portable workflow through the existing worker queues.
+    /// Relocate an idle portable session through the existing worker queues.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
-    pub async fn migrate_workflow_session(
+    pub async fn migrate_session(
         &self,
         registry: crate::session::SessionRegistry,
         client_id: String,
         target: WorkerId,
-        limits: nxrt_engine::WorkflowStateFileLimits,
-    ) -> Result<SessionPlacement, WorkflowMigrationError> {
-        self.migrate_workflow_session_with_retirement(
+        limits: SessionTransferLimits,
+    ) -> Result<SessionPlacement, SessionMigrationError> {
+        self.migrate_session_with_retirement(
             registry,
             client_id,
             target,
@@ -1197,39 +1224,39 @@ impl EngineDriver {
         .await
     }
 
-    async fn migrate_workflow_session_with_retirement<F>(
+    async fn migrate_session_with_retirement<F>(
         &self,
         registry: crate::session::SessionRegistry,
         client_id: String,
         target: WorkerId,
-        limits: nxrt_engine::WorkflowStateFileLimits,
+        limits: SessionTransferLimits,
         retire: impl FnOnce(Self, SessionLeaseGuard) -> F + Send + 'static,
-    ) -> Result<SessionPlacement, WorkflowMigrationError>
+    ) -> Result<SessionPlacement, SessionMigrationError>
     where
         F: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
         let driver = self.clone();
         tokio::spawn(async move {
             let source = driver
-                .lease_workflow(&registry, &client_id)
-                .map_err(WorkflowMigrationError::Refused)?;
+                .lease_session(&registry, &client_id)
+                .map_err(SessionMigrationError::Refused)?;
             let from = source.placement();
             if from.worker == target {
-                return Err(WorkflowMigrationError::Refused(anyhow::anyhow!(
+                return Err(SessionMigrationError::Refused(anyhow::anyhow!(
                     "migration must target a different serving worker"
                 )));
             }
             let reservation = driver
                 .workers
                 .reserve_session_on(target)
-                .map_err(|error| WorkflowMigrationError::Refused(error.into()))?;
+                .map_err(|error| SessionMigrationError::Refused(error.into()))?;
             let (source, point) = driver
-                .export_workflow(registry, client_id, source, limits)
+                .export_session(registry, client_id, source, limits)
                 .await
-                .map_err(WorkflowMigrationError::Refused)?;
-            let (source, placement) = driver.import_workflow(&point, source, reservation).await?;
+                .map_err(SessionMigrationError::Refused)?;
+            let (source, placement) = driver.import_session(&point, source, reservation).await?;
             retire(driver, source).await.map_err(|error| {
-                WorkflowMigrationError::RetirementFailed {
+                SessionMigrationError::RetirementFailed {
                     destination: placement,
                     source_placement: from,
                     error,
@@ -1238,8 +1265,8 @@ impl EngineDriver {
             Ok(placement)
         })
         .await
-        .context("serving workflow migration task stopped")
-        .map_err(WorkflowMigrationError::Uncertain)?
+        .context("serving session migration task stopped")
+        .map_err(SessionMigrationError::Uncertain)?
     }
 
     async fn enqueue_session_close(

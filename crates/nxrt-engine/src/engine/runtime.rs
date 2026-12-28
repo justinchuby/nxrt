@@ -897,7 +897,7 @@ impl Engine {
                 }),
             );
             if let Some(id) = cache.invocation_owner() {
-                engine.native_sessions.remove(&id);
+                engine.retire_native_session(id);
                 if engine.native_active_session == Some(id) {
                     engine.native_active_session = None;
                 }
@@ -1419,7 +1419,7 @@ impl Engine {
                         .native_sessions
                         .get_mut(&retained)
                         .expect("exclusive Native commit retains its logical owner")
-                        .commit_version = next_version;
+                        .publish_revision(next_version);
                 }
                 let (mut result, history, map) = prepared.complete(committed)?;
                 if invocation_owner.is_some() {
@@ -1529,6 +1529,7 @@ impl Engine {
             NativeSessionState {
                 fork_point: None,
                 prefix_scope,
+                observed: Default::default(),
                 commit_version: super::model::NativeSessionCommitVersion::initial(),
                 retained_execution: None,
                 #[cfg(feature = "native-cuda")]
@@ -1541,6 +1542,12 @@ impl Engine {
             },
         );
         Ok(id)
+    }
+
+    fn retire_native_session(&mut self, id: SessionId) {
+        if let Some(mut state) = self.native_sessions.remove(&id) {
+            state.observed.invalidate();
+        }
     }
 
     /// Drop least-recently-used sessions until the retention limit is met.
@@ -1582,7 +1589,7 @@ impl Engine {
             else {
                 break;
             };
-            self.native_sessions.remove(&victim);
+            self.retire_native_session(victim);
             if self.native_active_session == Some(victim) {
                 self.native_active_session = None;
             }
@@ -1880,7 +1887,7 @@ impl Engine {
                     state.tokens = history;
                     state.retained_execution = None;
                     state.last_access = last_access;
-                    state.commit_version = next_version;
+                    state.publish_revision(next_version);
                     Ok(result)
                 },
                 |engine, _| {

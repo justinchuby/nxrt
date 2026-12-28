@@ -943,11 +943,16 @@ pub(super) fn handle_driver_command(
             }
         }
         DriverCommand::CreateSession {
+            scope,
             reservation,
             acknowledgement,
             response,
         } => {
-            let session_id = match engine.create_session() {
+            let opened = match scope {
+                Some(scope) => engine.create_native_session_in_scope(scope),
+                None => engine.create_session(),
+            };
+            let session_id = match opened {
                 Ok(session_id) => session_id,
                 Err(error) => {
                     let _ = response.send(Err(error));
@@ -1052,24 +1057,47 @@ pub(super) fn handle_driver_command(
             drop(held_lease);
             complete_driver_reply(engine, completion, response, result, ());
         }
-        DriverCommand::ExportWorkflowSession {
+        DriverCommand::ExportSession {
+            registry,
+            client_id,
             source,
             limits,
             response,
         } => {
             let result = (|| {
                 let mut file =
-                    tempfile::tempfile().context("open private workflow migration scratch file")?;
-                let revision = engine.write_workflow_session_checkpoint(
-                    source.placement().engine_session_id,
-                    &mut file,
-                    limits,
-                )?;
-                Ok((source, file, revision))
+                    tempfile::tempfile().context("open private session migration scratch file")?;
+                let id = source.placement().engine_session_id;
+                let (archive, revision) = if engine.has_native_decode_session() {
+                    let (revision, scope) =
+                        engine.write_native_session_checkpoint(id, &mut file, limits.native)?;
+                    (
+                        SessionArchive::Native {
+                            limits: limits.native,
+                            scope,
+                        },
+                        revision,
+                    )
+                } else {
+                    let revision =
+                        engine.write_workflow_session_checkpoint(id, &mut file, limits.workflow)?;
+                    (SessionArchive::Workflow(limits.workflow), revision)
+                };
+                let point = SessionRecoveryPoint(Arc::new(SavedSession {
+                    registry,
+                    client_id,
+                    file,
+                    archive,
+                    owner: Mutex::new(RecoveryOwner {
+                        binding: source.binding().clone(),
+                        revision,
+                    }),
+                }));
+                Ok((source, point))
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
-        DriverCommand::ImportWorkflowSession {
+        DriverCommand::ImportSession {
             source,
             point,
             reservation,
@@ -1081,18 +1109,30 @@ pub(super) fn handle_driver_command(
                 // offset, including retries after a dropped receiver.
                 let mut file = &point.0.file;
                 file.rewind()
-                    .context("rewind workflow capsule before import")?;
+                    .context("rewind session checkpoint before import")?;
                 let worker = reservation.worker();
                 let committed = reservation.commit()?;
-                let session = engine
-                    .create_session()
-                    .context("create destination workflow session")?;
+                let session = match point.0.archive {
+                    SessionArchive::Native { scope, .. } => engine.create_native_session_for_restore(scope),
+                    SessionArchive::Workflow(_) => {
+                        anyhow::ensure!(!engine.has_native_decode_session(), "workflow checkpoint requires a workflow worker. Choose a matching destination");
+                        engine.create_session()
+                    }
+                }.context("create private session on the destination worker")?;
                 let placement =
                     SessionPlacement::new(worker, session, source.placement().instance());
                 let binding = ModelSessionPlacement::new(source.model().clone(), placement);
                 let publication = (|| {
-                    engine.restore_workflow_session_state(session, &mut file, point.0.limits)?;
-                    let revision = engine.observe_workflow_session_revision(session)?;
+                    let revision = match point.0.archive {
+                        SessionArchive::Native { limits, .. } => {
+                            engine.restore_native_session_state(session, &mut file, limits)?;
+                            engine.observe_native_session_revision(session)?
+                        }
+                        SessionArchive::Workflow(limits) => {
+                            engine.restore_workflow_session_state(session, &mut file, limits)?;
+                            engine.observe_workflow_session_revision(session)?
+                        }
+                    };
                     point.0.publish(&source, binding, revision)
                 })();
                 if let Err(error) = publication {

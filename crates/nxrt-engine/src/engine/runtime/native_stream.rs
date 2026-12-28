@@ -1220,6 +1220,7 @@ mod tests {
         // to extend it. The control completes one ordinary atomic token turn.
         engine.generate_in_session(session, request(vec![4], 1, false))?;
         reference.generate_in_session(reference_session, request(vec![4], 1, false))?;
+        let recovery = engine.observe_native_session_revision(session)?;
         let before = engine.native_sessions[&session].tokens.clone();
         let mut prompt = before.to_vec();
         prompt.push(5);
@@ -1240,6 +1241,7 @@ mod tests {
         let error = engine.generate_committed_stream_with_tool_policy_callbacks(
             Some(session), request(prompt, 3, false), ToolCallPolicy::Disabled,
             authority, None, Some(&mut |event| {
+                assert!(!recovery.is_current(), "delivery must never precede checkpoint invalidation");
                 events.push(event);
                 if cancel {
                     anyhow::ensure!(cancellation.cancel(), "the first delivered callback must latch cancellation before response completion");

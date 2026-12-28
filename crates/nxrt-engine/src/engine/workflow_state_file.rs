@@ -40,7 +40,7 @@ impl Engine {
         session: SessionId,
         writer: &mut impl Write,
         limits: WorkflowStateFileLimits,
-    ) -> anyhow::Result<crate::WorkflowRevision> {
+    ) -> anyhow::Result<crate::SessionRevision> {
         self.write_workflow_session_state(session, writer, limits)?;
         self.observe_workflow_session_revision(session)
     }
@@ -51,7 +51,7 @@ impl Engine {
     pub fn observe_workflow_session_revision(
         &self,
         session: SessionId,
-    ) -> anyhow::Result<crate::WorkflowRevision> {
+    ) -> anyhow::Result<crate::SessionRevision> {
         anyhow::ensure!(
             self.workflow_sessions.contains_key(&session),
             "cannot observe workflow session {session}: session is absent, create or restore it first"

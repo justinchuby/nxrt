@@ -188,7 +188,7 @@ impl SessionStore for NativeSessions<'_> {
                 {
                     state.fork_point = None;
                 }
-                state.commit_version = revision;
+                state.publish_revision(revision);
                 state.ngram_checkpoint = None;
                 if materialized_len.is_some_and(|length| position < length) {
                     state.retained_execution = None;
@@ -247,7 +247,7 @@ impl SessionStore for NativeSessions<'_> {
         state.last_access = last_access;
         state.fork_point = None;
         state.generation = next_generation;
-        state.commit_version = super::model::NativeSessionCommitVersion::initial();
+        state.publish_revision(super::model::NativeSessionCommitVersion::initial());
         state.poison = None;
         if was_active || owns_physical {
             engine.native_active_session = None;
@@ -290,7 +290,7 @@ impl SessionStore for NativeSessions<'_> {
                 })?;
             }
         }
-        engine.native_sessions.remove(&id);
+        engine.retire_native_session(id);
         if was_active || owns_physical {
             engine.native_active_session = None;
         }

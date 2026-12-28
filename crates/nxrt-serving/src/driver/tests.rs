@@ -133,24 +133,21 @@ mod admission_tests {
     }
 
     fn two_native_workers() -> EngineDriver {
-        let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/tiny-llm");
-        let config = nxrt_engine::EngineConfig {
-            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-            ..nxrt_engine::EngineConfig::default()
-        };
-        let (driver, ()) = EngineDriver::start_workers(
-            move || {
-                let (engine, factory) = native_worker_pool(model_dir, config)?;
-                Ok((engine, (), Arc::new(factory)))
-            },
-            crate::ParallelWorkerCount::new(2).unwrap(),
-            1,
-            8,
-            Arc::new(Default::default()),
-        )
-        .expect("start two Native workers");
-        driver
+        decoder_workers(2, nxrt_engine::NativeStateFilePolicy::Disabled)
+            .expect("start two Native workers")
+    }
+
+    async fn finish(generation: DriverGeneration) -> anyhow::Result<GenerateResult> {
+        generation.admission.await??;
+        let mut events = generation.events;
+        while let Some(event) = events.recv().await {
+            match event {
+                DriverEvent::Finished(result) => return Ok(result),
+                DriverEvent::Error(error) => return Err(error.into()),
+                _ => {}
+            }
+        }
+        anyhow::bail!("missing terminal event")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -158,19 +155,6 @@ mod admission_tests {
     -> anyhow::Result<()> {
         use GenerationDelivery::{Buffered, Streaming};
         use nxrt_engine::{GeneratePrompt, SessionPromptMode};
-
-        async fn finish(generation: DriverGeneration) -> anyhow::Result<GenerateResult> {
-            generation.admission.await??;
-            let mut events = generation.events;
-            while let Some(event) = events.recv().await {
-                match event {
-                    DriverEvent::Finished(result) => return Ok(result),
-                    DriverEvent::Error(error) => return Err(error.into()),
-                    _ => {}
-                }
-            }
-            anyhow::bail!("missing terminal event")
-        }
 
         let driver = two_native_workers();
         let a = driver.create_session().await?;
@@ -600,7 +584,10 @@ mod admission_tests {
         // Cancellation after enqueue drops the acknowledgement and response.
         // The worker creates, closes, and releases the pending reservation.
         let create_release = block_worker(&driver).await;
-        let pending_create = driver.enqueue_session_creation_on(None).await.unwrap();
+        let pending_create = driver
+            .enqueue_session_creation_on(None, None)
+            .await
+            .unwrap();
         drop(pending_create);
         create_release.send(()).unwrap();
         wait_for_prior_commands(&driver).await;
@@ -608,7 +595,10 @@ mod admission_tests {
 
         // Even after the response was delivered, ownership is not transferred
         // until the submitting future sends its non-awaiting acknowledgement.
-        let mut delivered_create = driver.enqueue_session_creation_on(None).await.unwrap();
+        let mut delivered_create = driver
+            .enqueue_session_creation_on(None, None)
+            .await
+            .unwrap();
         (&mut delivered_create.response).await.unwrap().unwrap();
         drop(delivered_create);
         wait_for_prior_commands(&driver).await;
@@ -655,19 +645,19 @@ mod admission_tests {
         drop(response);
         assert!(matches!(
             migration_ack(imported.await),
-            Err(WorkflowMigrationError::Uncertain(_))
+            Err(SessionMigrationError::Uncertain(_))
         ));
     }
 
     #[tokio::test]
     async fn portable_native_workflow_migrates_between_two_real_serving_workers()
     -> anyhow::Result<()> {
-        verify_portable_workflow_migration(false).await
+        verify_portable_migration(portable_driver(2)?, false).await
     }
 
     #[tokio::test]
     async fn portable_native_workflow_retirement_failure_keeps_destination() -> anyhow::Result<()> {
-        verify_portable_workflow_migration(true).await
+        verify_portable_migration(portable_driver(2)?, true).await
     }
 
     fn portable_driver(workers: usize) -> anyhow::Result<EngineDriver> {
@@ -704,7 +694,7 @@ mod admission_tests {
         Ok(driver)
     }
 
-    async fn workflow_turn(
+    async fn session_turn(
         driver: &EngineDriver,
         registry: &crate::session::SessionRegistry,
         id: &str,
@@ -724,7 +714,7 @@ mod admission_tests {
                 None,
             )
             .await
-            .map_err(|error| anyhow::anyhow!("submit workflow turn: {error:?}"))?;
+            .map_err(|error| anyhow::anyhow!("submit session turn: {error:?}"))?;
         generation.admission.await??;
         while let Some(event) = generation.events.recv().await {
             match event {
@@ -756,7 +746,15 @@ mod admission_tests {
     #[tokio::test]
     async fn portable_native_workflow_rearms_only_the_restored_point_across_two_owner_failures()
     -> anyhow::Result<()> {
-        let driver = portable_driver(3)?;
+        verify_successive_failures(portable_driver(3)?).await
+    }
+
+    #[tokio::test]
+    async fn portable_decoder_rearms_across_two_owner_failures() -> anyhow::Result<()> {
+        verify_successive_failures(portable_decoder(3)?).await
+    }
+
+    async fn verify_successive_failures(driver: EngineDriver) -> anyhow::Result<()> {
         let source = WorkerId::new(2);
         let middle = WorkerId::PRIMARY;
         let survivor = WorkerId::new(1);
@@ -769,7 +767,7 @@ mod admission_tests {
         ] {
             let session = driver.create_session_on(Some(worker)).await?;
             registry.insert(id.into(), driver.binding(session))?;
-            let prefix = workflow_turn(&driver, &registry, id, vec![1]).await?;
+            let prefix = session_turn(&driver, &registry, id, vec![1]).await?;
             if id == "control" {
                 prompt.extend(prefix);
             } else {
@@ -778,7 +776,7 @@ mod admission_tests {
         }
         prompt.push(1);
         let save = |id: &str| {
-            driver.checkpoint_workflow_session(registry.clone(), id.to_owned(), Default::default())
+            driver.checkpoint_session(registry.clone(), id.to_owned(), Default::default())
         };
         let point = save("moving").await?;
         let copy = point.clone();
@@ -791,7 +789,7 @@ mod admission_tests {
         let release = block_worker(&driver).await;
         tokio::select! {
             biased;
-            result = driver.recover_workflow_session(&point, middle) => {
+            result = driver.recover_session(&point, middle) => {
                 panic!("blocked peer cannot have replied: {result:?}")
             }
             () = std::future::ready(()) => {}
@@ -807,31 +805,31 @@ mod admission_tests {
                 .worker,
             middle
         );
-        driver.recover_workflow_session(&advancing, middle).await?;
-        let expected = workflow_turn(&driver, &registry, "control", prompt.clone()).await?;
+        driver.recover_session(&advancing, middle).await?;
+        let expected = session_turn(&driver, &registry, "control", prompt.clone()).await?;
         assert_eq!(
-            workflow_turn(&driver, &registry, "advancing", prompt.clone()).await?,
+            session_turn(&driver, &registry, "advancing", prompt.clone()).await?,
             expected
         );
         fail_owner(&driver, middle).await?;
 
         assert!(matches!(
-            driver.recover_workflow_session(&unrelated, survivor).await,
-            Err(WorkflowMigrationError::Refused(_))
+            driver.recover_session(&unrelated, survivor).await,
+            Err(SessionMigrationError::Refused(_))
         ));
         let err = driver
-            .recover_workflow_session(&advancing, survivor)
+            .recover_session(&advancing, survivor)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("checkpoint is stale"));
-        let restored = driver.recover_workflow_session(&copy, survivor).await?;
+        let restored = driver.recover_session(&copy, survivor).await?;
         assert_eq!(restored.worker, survivor);
         assert_eq!(
             registry.inspect_placement("moving")?.unwrap().placement(),
             restored
         );
         assert_eq!(
-            workflow_turn(&driver, &registry, "moving", prompt).await?,
+            session_turn(&driver, &registry, "moving", prompt).await?,
             expected
         );
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 2);
@@ -842,7 +840,116 @@ mod admission_tests {
     #[tokio::test]
     async fn portable_native_workflow_recovers_only_the_last_cut_after_owner_failure()
     -> anyhow::Result<()> {
-        let driver = portable_driver(2)?;
+        verify_session_recovery(portable_driver(2)?).await
+    }
+
+    #[tokio::test]
+    async fn portable_decoder_recovers_only_the_last_cut_after_owner_failure() -> anyhow::Result<()>
+    {
+        verify_session_recovery(portable_decoder(2)?).await
+    }
+
+    fn portable_decoder(workers: usize) -> anyhow::Result<EngineDriver> {
+        decoder_workers(workers, nxrt_engine::NativeStateFilePolicy::Required)
+    }
+
+    fn decoder_workers(
+        workers: usize,
+        files: nxrt_engine::NativeStateFilePolicy,
+    ) -> anyhow::Result<EngineDriver> {
+        let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm");
+        let config = nxrt_engine::EngineConfig {
+            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+            native_state_files: files,
+            ..Default::default()
+        };
+        let (driver, ()) = EngineDriver::start_workers(
+            move || {
+                let (engine, factory) = native_worker_pool(model, config)?;
+                Ok((engine, (), Arc::new(factory)))
+            },
+            crate::ParallelWorkerCount::new(workers).unwrap(),
+            1,
+            8,
+            Arc::new(Default::default()),
+        )?;
+        assert!(driver.has_native_decode_session);
+        Ok(driver)
+    }
+
+    #[tokio::test]
+    async fn portable_decoder_move_rekeys_deltas_and_preserves_prefix_scope() -> anyhow::Result<()>
+    {
+        use nxrt_engine::{PrefixCacheScope, SessionPromptMode};
+        let driver = portable_decoder(2)?;
+        let scope = PrefixCacheScope::new([3; 32]);
+        let first = driver
+            .create_native_session_in_scope(Some(WorkerId::PRIMARY), scope)
+            .await?;
+        let registry = crate::session::SessionRegistry::new(1);
+        registry.insert("moving".into(), driver.binding(first))?;
+        let lease = || {
+            registry
+                .acquire(registry.get("moving").unwrap().unwrap(), "moving")
+                .unwrap()
+        };
+        let mut append = warmup_request();
+        append.options.session_prompt_mode = SessionPromptMode::Append;
+        append.options.greedy = true;
+        append.options.stop_on_eos = false;
+        let submit = |version| {
+            driver.generate_native_at_version(
+                lease(),
+                version,
+                append.clone(),
+                ToolCallPolicy::Disabled,
+                GenerationDelivery::Buffered,
+            )
+        };
+        let empty = driver.native_session_version(&lease()).await?;
+        let (turn, receipt) = submit(empty).await?;
+        finish(turn).await?;
+        let old = receipt.committed_version().unwrap();
+        let moved = driver
+            .migrate_session(
+                registry.clone(),
+                "moving".into(),
+                WorkerId::new(1),
+                Default::default(),
+            )
+            .await?;
+        assert_eq!(first.engine_session_id, moved.engine_session_id);
+        let saved = driver
+            .checkpoint_session(registry.clone(), "moving".into(), Default::default())
+            .await?;
+        assert!(
+            matches!(saved.0.archive, SessionArchive::Native { scope: Some(s), .. } if s == scope)
+        );
+        let current = driver.native_session_version(&lease()).await?;
+        assert_ne!(current, old);
+        let (stale, rejected) = submit(old).await?;
+        assert_eq!(
+            stale.admission.await?.unwrap_err().kind,
+            DriverFailureKind::SessionConflict
+        );
+        assert!(rejected.committed_version().is_none());
+        assert!(saved.0.owner()?.revision.is_current());
+        let (turn, receipt) = submit(current).await?;
+        let result = finish(turn).await?;
+        assert_eq!(result.prefix_cache_hit_len, 1);
+        assert_eq!(result.timings.unwrap().prompt_tokens, 2);
+        assert_eq!(driver.session_token_count(moved).await?, 4);
+        assert_eq!(
+            receipt.committed_version(),
+            Some(driver.native_session_version(&lease()).await?)
+        );
+        assert!(!saved.0.owner()?.revision.is_current());
+        driver.shutdown();
+        Ok(())
+    }
+
+    async fn verify_session_recovery(driver: EngineDriver) -> anyhow::Result<()> {
         let failed = WorkerId::new(1);
         let target = WorkerId::PRIMARY;
         let first = driver.create_session_on(Some(failed)).await?;
@@ -851,20 +958,15 @@ mod admission_tests {
         let binding = driver.binding(first);
         registry.insert("moving".into(), binding.clone())?;
         registry.insert("control".into(), driver.binding(second))?;
-        let save = || {
-            driver.checkpoint_workflow_session(
-                registry.clone(),
-                "moving".into(),
-                Default::default(),
-            )
-        };
+        let save =
+            || driver.checkpoint_session(registry.clone(), "moving".into(), Default::default());
         let mut prompt = vec![1];
         let mut stale = None;
         for _ in 0..2 {
-            let prefix = workflow_turn(&driver, &registry, "moving", prompt.clone()).await?;
+            let prefix = session_turn(&driver, &registry, "moving", prompt.clone()).await?;
             assert_eq!(
                 prefix,
-                workflow_turn(&driver, &registry, "control", prompt.clone()).await?
+                session_turn(&driver, &registry, "control", prompt.clone()).await?
             );
             prompt.extend(prefix);
             prompt.push(1);
@@ -876,64 +978,43 @@ mod admission_tests {
         let current = save().await?;
         let damaged = save().await?;
         let count = driver.session_token_count(first).await?;
-        let err = driver
-            .recover_workflow_session(&current, target)
-            .await
-            .unwrap_err();
+        let err = driver.recover_session(&current, target).await.unwrap_err();
         assert!(err.to_string().contains("has not failed and exited"));
         fail_owner(&driver, failed).await?;
-        let err = driver
-            .recover_workflow_session(&old, target)
-            .await
-            .unwrap_err();
+        let err = driver.recover_session(&old, target).await.unwrap_err();
         assert!(err.to_string().contains("checkpoint is stale"));
         damaged.0.file.set_len(1)?;
         assert!(matches!(
-            driver.recover_workflow_session(&damaged, target).await,
-            Err(WorkflowMigrationError::Refused(_))
+            driver.recover_session(&damaged, target).await,
+            Err(SessionMigrationError::Refused(_))
         ));
         assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
         let lease = registry.acquire(binding.clone(), "moving")?;
-        assert!(
-            driver
-                .recover_workflow_session(&current, target)
-                .await
-                .is_err()
-        );
+        assert!(driver.recover_session(&current, target).await.is_err());
         drop(lease);
         // Disconnect after enqueue, before the peer can read the file. The
         // command must retain the source lease until placement is published.
         let release = block_worker(&driver).await;
         tokio::select! {
             biased;
-            result = driver.recover_workflow_session(&current, target) => {
+            result = driver.recover_session(&current, target) => {
                 panic!("blocked peer cannot have replied: {result:?}")
             }
             () = std::future::ready(()) => {}
         }
         assert!(registry.leases().is_held(&binding));
-        assert!(
-            driver
-                .recover_workflow_session(&current, target)
-                .await
-                .is_err()
-        );
+        assert!(driver.recover_session(&current, target).await.is_err());
         release.send(()).unwrap();
         wait_for_prior_commands(&driver).await;
         assert!(!registry.leases().is_held(&binding));
         let moved = registry.inspect_placement("moving")?.unwrap().placement();
         assert_eq!(moved.worker, target);
-        assert!(
-            driver
-                .recover_workflow_session(&current, target)
-                .await
-                .is_err()
-        );
+        assert!(driver.recover_session(&current, target).await.is_err());
         assert_eq!(driver.session_token_count(moved).await?, count);
         assert_eq!(
-            workflow_turn(&driver, &registry, "moving", prompt.clone()).await?,
-            workflow_turn(&driver, &registry, "control", prompt).await?
+            session_turn(&driver, &registry, "moving", prompt.clone()).await?,
+            session_turn(&driver, &registry, "control", prompt).await?
         );
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 2);
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
@@ -941,8 +1022,15 @@ mod admission_tests {
         Ok(())
     }
 
-    async fn verify_portable_workflow_migration(fail_retirement: bool) -> anyhow::Result<()> {
-        let driver = portable_driver(2)?;
+    #[tokio::test]
+    async fn portable_decoder_moves_between_live_workers() -> anyhow::Result<()> {
+        verify_portable_migration(portable_decoder(2)?, false).await
+    }
+
+    async fn verify_portable_migration(
+        driver: EngineDriver,
+        fail_retirement: bool,
+    ) -> anyhow::Result<()> {
         let first = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
         let second = driver.create_session_on(Some(WorkerId::new(1))).await?;
         assert_ne!(first.worker, second.worker);
@@ -953,32 +1041,38 @@ mod admission_tests {
         registry.insert("moving".into(), binding.clone())?;
         registry.insert("control".into(), driver.binding(second))?;
         let mut prompt = vec![1];
-        let prefix = workflow_turn(&driver, &registry, "moving", prompt.clone()).await?;
+        let prefix = session_turn(&driver, &registry, "moving", prompt.clone()).await?;
         assert_eq!(
             prefix,
-            workflow_turn(&driver, &registry, "control", prompt.clone()).await?
+            session_turn(&driver, &registry, "control", prompt.clone()).await?
         );
         prompt.extend(prefix);
         prompt.push(1);
         assert!(matches!(
             driver
-                .migrate_workflow_session(
+                .migrate_session(
                     registry.clone(),
                     "moving".into(),
                     second.worker,
-                    nxrt_engine::WorkflowStateFileLimits {
-                        max_bytes: 1,
-                        ..Default::default()
+                    SessionTransferLimits {
+                        native: nxrt_engine::NativeStateFileLimits {
+                            max_bytes: 1,
+                            ..Default::default()
+                        },
+                        workflow: nxrt_engine::WorkflowStateFileLimits {
+                            max_bytes: 1,
+                            ..Default::default()
+                        },
                     },
                 )
                 .await,
-            Err(WorkflowMigrationError::Refused(_))
+            Err(SessionMigrationError::Refused(_))
         ));
         assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         let count = driver.session_token_count(first).await?;
         assert!(count > 0);
         let (lease, damaged) = driver
-            .export_workflow(
+            .export_session(
                 registry.clone(),
                 "moving".into(),
                 registry.acquire(binding.clone(), "moving")?,
@@ -988,20 +1082,20 @@ mod admission_tests {
         damaged.0.file.set_len(0)?;
         assert!(matches!(
             driver
-                .import_workflow(
+                .import_session(
                     &damaged,
                     lease,
                     driver.workers.reserve_session_on(second.worker)?
                 )
                 .await,
-            Err(WorkflowMigrationError::Refused(_))
+            Err(SessionMigrationError::Refused(_))
         ));
         assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         assert_eq!(driver.session_token_count(first).await?, count);
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
         let moved = if fail_retirement {
             let error = driver
-                .migrate_workflow_session_with_retirement(
+                .migrate_session_with_retirement(
                     registry.clone(),
                     "moving".into(),
                     second.worker,
@@ -1014,7 +1108,7 @@ mod admission_tests {
                 .await
                 .expect_err("source retirement was refused");
             assert!(error.to_string().contains("do not retry migration"));
-            let WorkflowMigrationError::RetirementFailed {
+            let SessionMigrationError::RetirementFailed {
                 destination,
                 source_placement,
                 error,
@@ -1029,7 +1123,7 @@ mod admission_tests {
             destination
         } else {
             driver
-                .migrate_workflow_session(
+                .migrate_session(
                     registry.clone(),
                     "moving".into(),
                     second.worker,
@@ -1047,8 +1141,8 @@ mod admission_tests {
         ));
         assert_eq!(driver.session_token_count(moved).await?, count);
         assert_eq!(
-            workflow_turn(&driver, &registry, "moving", prompt.clone()).await?,
-            workflow_turn(&driver, &registry, "control", prompt).await?
+            session_turn(&driver, &registry, "moving", prompt.clone()).await?,
+            session_turn(&driver, &registry, "control", prompt).await?
         );
         assert_eq!(
             driver.worker_statuses()[0].worker.live_sessions,

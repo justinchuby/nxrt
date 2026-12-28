@@ -296,7 +296,7 @@ impl Engine {
                 .expect("validated session");
             logical.tokens = tokens;
             logical.ngram_checkpoint = ngram;
-            logical.commit_version = next_revision;
+            logical.publish_revision(next_revision);
             logical.last_access = stamp;
             self.native_active_session = Some(target);
             return Ok(());
@@ -345,7 +345,7 @@ impl Engine {
         logical.tokens = tokens;
         logical.retained_execution = None;
         logical.ngram_checkpoint = ngram;
-        logical.commit_version = next_revision;
+        logical.publish_revision(next_revision);
         logical.last_access = stamp;
         self.native_active_session = Some(target);
         if let NativeCheckpointBoundary::Host(boundary) = &checkpoint.boundary {
@@ -449,7 +449,7 @@ impl Engine {
         // Derived lookup tables belong to the child's owner identity.
         parent.ngram_checkpoint = None;
         parent.last_access = stamp;
-        parent.commit_version = next;
+        parent.publish_revision(next);
         // Preserve the parent's own edge for a subsequent nested promotion.
         let version = NativeSessionVersion::capture(self.session_fork_origin, target, parent);
         if self.native_active_session == Some(target) {
@@ -557,7 +557,7 @@ impl Engine {
         logical.tokens = snapshot.tokens;
         logical.retained_execution = None;
         logical.ngram_checkpoint = None;
-        logical.commit_version = next_revision;
+        logical.publish_revision(next_revision);
         logical.last_access = stamp;
         self.native_access_counter = stamp;
         self.native_active_session = Some(target);
@@ -707,6 +707,24 @@ impl Engine {
             }));
         }
         Ok(())
+    }
+
+    /// Stage a named decoder file and observe the exact revision it covers.
+    /// The host-assigned prefix scope travels out of band within this process.
+    /// Treat the bytes as private until this call succeeds.
+    pub fn write_native_session_checkpoint(
+        &mut self,
+        session: SessionId,
+        writer: &mut impl std::io::Write,
+        limits: crate::NativeStateFileLimits,
+    ) -> anyhow::Result<(crate::SessionRevision, Option<crate::PrefixCacheScope>)> {
+        self.native_session_version(session)?;
+        self.write_native_session_state(session, writer, limits)?;
+        let state = self
+            .native_sessions
+            .get_mut(&session)
+            .expect("export retains its owner");
+        Ok((state.observed.observe(), state.prefix_scope))
     }
 
     /// Write a bounded, checksummed Native state file from the active decoder

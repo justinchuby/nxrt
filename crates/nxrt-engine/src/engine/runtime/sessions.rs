@@ -138,6 +138,38 @@ impl Engine {
         self.open_native_session(None)
     }
 
+    /// Reserve a fresh destination without evicting another conversation
+    /// if the subsequent file read or placement change fails.
+    pub fn create_native_session_for_restore(
+        &mut self,
+        scope: Option<crate::PrefixCacheScope>,
+    ) -> anyhow::Result<SessionId> {
+        anyhow::ensure!(
+            self.holds_decode_core(),
+            "Native restore requires a decoder worker. Use a workflow checkpoint for an interpreted workflow"
+        );
+        anyhow::ensure!(
+            self.native_max_sessions == 0 || self.native_sessions.len() < self.native_max_sessions,
+            "Native restore would evict a live conversation at the {} session limit. Close a session or choose another worker",
+            self.native_max_sessions
+        );
+        self.open_native_session(scope)
+    }
+
+    /// Observe the current named decoder revision after a private restore.
+    pub fn observe_native_session_revision(
+        &mut self,
+        session: SessionId,
+    ) -> anyhow::Result<crate::SessionRevision> {
+        self.native_session_version(session)?;
+        Ok(self
+            .native_sessions
+            .get_mut(&session)
+            .expect("validated named session")
+            .observed
+            .observe())
+    }
+
     /// Open a Native conversation whose reusable prefixes are confined to
     /// this host-assigned scope. Forks inherit it and reset preserves it.
     /// Existing model, state and connector reuse checks still apply.
