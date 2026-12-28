@@ -13,6 +13,202 @@ fn ready(primary: &Fixture, ticket: ResidentTicket) -> ReadyResidentStep {
 }
 
 #[test]
+fn equal_profile_switch_commits_only_after_the_first_fenced_forward() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("switch-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("switch-b", "growth-fence-failure", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let old = head.pin().unwrap();
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let plan = b.plan.plan_transition(writer, &[]).unwrap();
+    assert_eq!(
+        plan.cost(),
+        ResidentTransitionCost {
+            readback_bytes: 20,
+            upload_bytes: 20,
+            peak_staging_bytes: 16,
+            shared_bytes: 0,
+        }
+    );
+    let pending = plan
+        .stage(COPY)
+        .unwrap()
+        .enqueue(&[], &mut b.outputs(), &mut vec![])
+        .unwrap();
+    head.check_replica_source(&old).unwrap();
+    assert!(receipt.outcome().is_none());
+    let error = pending.finish().err().unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(b.plan.stream().ensure_idle().is_err());
+    head.check_replica_source(&old).unwrap();
+
+    // Continue on the original device without installing a repair.
+    let prior = ready(&a, reserve(&head)).publish().unwrap().state;
+    check_values(&prior, &[3., 93., 1., 94.], 4.);
+    let (_c, c) = fixture("switch-c", "growth-target", &group, &spec, 2);
+    let writer = reserve(&head);
+    let receipt = writer.receipt();
+    let staged = c
+        .plan
+        .plan_transition(writer, &[])
+        .unwrap()
+        .stage(COPY)
+        .unwrap();
+    let next = staged.warmup(&[], &mut c.outputs(), 65536).unwrap();
+    head.check_replica_source(&prior).unwrap();
+    assert!(receipt.outcome().is_none());
+    let committed = next.publish().unwrap().state;
+    assert_eq!(committed.version().epoch(), 2);
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(committed.version().clone()))
+    );
+    head.check_replica_source(&committed).unwrap();
+    check_values(&committed, &[7., 97., 5., 98.], 8.);
+    check_values(&old, &[1., 91., -1., 92.], 2.);
+    assert_eq!(
+        ready(&c, reserve(&head))
+            .publish()
+            .unwrap()
+            .state
+            .version()
+            .epoch(),
+        3
+    );
+}
+
+#[test]
+fn equal_profile_retry_shares_the_replica_and_rejects_a_late_result() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("retry-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("retry-b", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (step, replica) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let before = (a.bytes(), b.bytes());
+    let ticket = reserve(&head);
+    let cancel = ticket.cancellation();
+    let plan = b.plan.plan_transition(ticket, &[]).unwrap();
+    assert_eq!(
+        plan.cost(),
+        ResidentTransitionCost {
+            shared_bytes: 20,
+            ..Default::default()
+        }
+    );
+    let late = plan
+        .stage(Default::default())
+        .unwrap()
+        .enqueue(&[], &mut b.outputs(), &mut vec![])
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    head.check_replica_source(&step.state).unwrap();
+    let retry = b
+        .plan
+        .plan_transition_from_replica(reserve(&head), &replica, &[])
+        .unwrap();
+    let winner = retry
+        .stage(Default::default())
+        .unwrap()
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert!(matches!(
+        late.publish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    assert!(matches!(
+        b.plan
+            .plan_transition_from_replica(reserve(&head), &replica, &[]),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    assert_eq!(before, (a.bytes(), b.bytes()));
+    head.check_replica_source(&winner).unwrap();
+    assert_eq!(winner.version().epoch(), 2);
+    check_values(&winner, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn equal_profile_recovery_uploads_only_the_committed_host_cut() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("recover-a", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("recover-b", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let (prior, saved) = ready(&a, reserve(&head))
+        .publish_with_checkpoint(&HostTensorAllocator::standalone(), 20, |_| {
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().is_quarantined().unwrap());
+    let before = a.bytes();
+    let plan = || b.plan.plan_transition(reserve(&head), &[]).unwrap();
+    let limits = ResidentTransferLimits {
+        host_staging: 0,
+        device_inputs: 20,
+    };
+    assert_eq!(
+        plan().cost(),
+        ResidentTransitionCost {
+            upload_bytes: 20,
+            ..Default::default()
+        }
+    );
+    assert!(
+        plan()
+            .stage(ResidentTransferLimits {
+                device_inputs: 19,
+                ..limits
+            })
+            .is_err()
+    );
+    assert_eq!(b.bytes(), 0);
+    let mut cursor = plan().prefetch(limits).unwrap();
+    assert_eq!(
+        cursor.next_transfer(),
+        ("v", ResidentTransferStep::Upload(4))
+    );
+    cursor = cursor.advance().unwrap().continue_value().unwrap();
+    assert_eq!(
+        cursor.next_transfer(),
+        ("x", ResidentTransferStep::Upload(16))
+    );
+    drop(cursor);
+    assert_eq!(b.live_allocations(), 0);
+    head.check_replica_source(&prior.state).unwrap();
+    let retry = b
+        .plan
+        .plan_transition_from_checkpoint(reserve(&head), &saved, &[])
+        .unwrap();
+    let staged = retry.stage(limits).unwrap();
+    assert_eq!((a.bytes(), b.bytes()), (before, 24));
+    let winner = staged
+        .warmup(&[], &mut b.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert_eq!(winner.version().epoch(), 2);
+    check_values(&winner, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
 fn replica_takeover_preserves_the_committed_host_standby() {
     let (group, spec) = profiles();
     let (_a, a) = fixture("retain-roundtrip", "growth-late-failure", &group, &spec, 2);
@@ -317,7 +513,7 @@ fn growth_replans_from_standby_only_after_discarding_partial_transfer() {
     let seed = initializer();
     let grow = || {
         c.plan
-            .plan_growth(reserve(&head), &[change(&seed)])
+            .plan_transition(reserve(&head), &[change(&seed)])
             .unwrap()
     };
     let before = (a.bytes(), b.bytes());
@@ -345,7 +541,7 @@ fn growth_replans_from_standby_only_after_discarding_partial_transfer() {
     head.check_replica_source(&old).unwrap();
     assert!(
         c.plan
-            .plan_growth_from_replica(reserve(&head), &old, &[change(&seed)])
+            .plan_transition_from_replica(reserve(&head), &old, &[change(&seed)])
             .unwrap()
             .stage(LIMITS)
             .is_err()
@@ -362,7 +558,7 @@ fn growth_replans_from_standby_only_after_discarding_partial_transfer() {
     let retry = grow();
     assert_eq!(
         retry.cost(),
-        ResidentGrowthCost {
+        ResidentTransitionCost {
             shared_bytes: 0,
             readback_bytes: 16,
             upload_bytes: 36,
@@ -706,12 +902,12 @@ fn default_growth_reuses_checkpoint_without_touching_quarantined_device() {
     let seed = initializer();
     let grow = || {
         b.plan
-            .plan_growth(reserve(&head), &[change(&seed)])
+            .plan_transition(reserve(&head), &[change(&seed)])
             .unwrap()
     };
     assert_eq!(
         grow().cost(),
-        ResidentGrowthCost {
+        ResidentTransitionCost {
             shared_bytes: 0,
             readback_bytes: 0,
             upload_bytes: 36,
@@ -826,7 +1022,7 @@ fn synchronous_device_copies_reserve_every_input_before_io() {
     exercise("fund-growth", 4, &|dst, head| {
         let seed = initializer();
         dst.plan
-            .plan_growth(reserve(head), &[change(&seed)])?
+            .plan_transition(reserve(head), &[change(&seed)])?
             .stage(LIMITS)
             .map(drop)
     });
@@ -1068,7 +1264,7 @@ fn grow_and_commit_with_standby_then_recover_from_a_later_lost_fence() {
     let seed = initializer();
     let candidate = b
         .plan
-        .plan_growth(ticket, &[change(&seed)])
+        .plan_transition(ticket, &[change(&seed)])
         .unwrap()
         .stage(LIMITS)
         .unwrap()

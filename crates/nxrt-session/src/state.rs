@@ -38,10 +38,10 @@ pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGro
 pub use feedback::resident::{
     PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby, PendingResidentStep,
     PublishedResidentStep, ReadyResidentStep, ResidentCandidate, ResidentCycleRun,
-    ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost,
-    ResidentGrowthPrefetch, ResidentHandle, ResidentHandoff, ResidentInput, ResidentPin,
-    ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket, ResidentTransferStep,
-    StagedResidentCheckpoint, StagedResidentGrowth, StagedResidentInput, StagedResidentStandby,
+    ResidentFeedbackCycle, ResidentFeedbackSession, ResidentHandle, ResidentHandoff, ResidentInput,
+    ResidentPin, ResidentPrefetch, ResidentReplica, ResidentState, ResidentTicket,
+    ResidentTransferStep, ResidentTransition, ResidentTransitionCost, ResidentTransitionPrefetch,
+    StagedResidentCheckpoint, StagedResidentInput, StagedResidentStandby, StagedResidentTransition,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,

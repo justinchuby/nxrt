@@ -1,4 +1,4 @@
-//! Change a static profile and run its first step in one transaction.
+//! Switch resident programs and run the first step in one transaction.
 //! The intermediate inputs never become a published representation.
 use super::super::growth::{PrefixFill, PrefixGrowth};
 use super::handoff::HandoffInput;
@@ -13,7 +13,7 @@ use std::{ops::ControlFlow, sync::Arc};
 /// Payload bytes for migration only. Existing checkpoints, seeds, graph
 /// outputs, scratch and provider-private allocations are outside these counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ResidentGrowthCost {
+pub struct ResidentTransitionCost {
     pub shared_bytes: usize,
     pub readback_bytes: usize,
     /// Also the new Device input payload allocated by this plan.
@@ -22,24 +22,24 @@ pub struct ResidentGrowthCost {
     pub peak_staging_bytes: usize,
 }
 
-#[must_use = "stage the growth or drop it to release the write ticket"]
-pub struct ResidentGrowth<'a> {
+#[must_use = "stage the transition or drop it to release the write ticket"]
+pub struct ResidentTransition<'a> {
     target: &'a ResidentFeedbackSession,
     ticket: ResidentTicket,
-    source: GrowthSource,
+    source: TransitionSource,
     changes: Vec<Option<PrefixFill<'a>>>,
-    cost: ResidentGrowthCost,
+    cost: ResidentTransitionCost,
 }
 
-// Ordinary growth borrows the ticket's own pin. Only an alternate
+// The default route borrows the ticket's own pin. Only an alternate
 // source needs an additional owner between planning and staging.
-enum GrowthSource {
+enum TransitionSource {
     Ticket,
     Replica(ResidentPin),
     Checkpoint(VersionPin<TensorState>),
 }
 
-impl GrowthSource {
+impl TransitionSource {
     fn input<'a>(
         &'a self,
         ticket: &'a ResidentTicket,
@@ -54,95 +54,96 @@ impl GrowthSource {
     }
 }
 
-#[must_use = "run the first destination step or drop it to abort growth"]
-pub struct StagedResidentGrowth<'a> {
+#[must_use = "run the first destination step or drop it to abort the transition"]
+pub struct StagedResidentTransition<'a> {
     target: &'a ResidentFeedbackSession,
     ticket: ResidentTicket,
     inputs: ResidentState,
 }
 
 fn overflow() -> crate::SessionError {
-    rejected("resident growth payload overflow, select a smaller destination".into())
+    rejected("resident transition payload overflow, select a smaller destination".into())
 }
 
 impl ResidentFeedbackSession {
-    /// Grow from the ticket's exact cut. Reuse a retained Host checkpoint
-    /// for live prefixes and share compatible unchanged Device inputs.
+    /// Stage a switch under the original ticket. Pass an empty slice for
+    /// matching extents. Use plan_handoff to relocate without a forward.
+    /// Reuse a retained Host checkpoint for live prefixes and share
+    /// compatible unchanged Device inputs.
     /// Select a Device standby on the destination or after primary
     /// quarantine. Budget a Host bridge for cross-runtime Device reads.
     /// Both profiles must belong to the same spec and weight scope. Every
     /// changed slot needs a caller-proven live length and destination seed.
-    pub fn plan_growth<'a>(
+    pub fn plan_transition<'a>(
         &'a self,
         ticket: ResidentTicket,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<ResidentGrowth<'a>> {
+    ) -> Result<ResidentTransition<'a>> {
         // Freeze the Device source before costing. A paused transfer cannot
         // switch to a different runtime if the primary later loses a fence.
         let base = ticket.base();
         let source = match base.get().preferred_standby(Some(self)) {
-            Some(saved) => GrowthSource::Replica(base.verified_replica(saved.clone())),
-            None => GrowthSource::Ticket,
+            Some(saved) => TransitionSource::Replica(base.verified_replica(saved.clone())),
+            None => TransitionSource::Ticket,
         };
-        self.plan_growth_from(ticket, source, prefixes)
+        self.plan_transition_from(ticket, source, prefixes)
     }
 
-    /// Grow directly from a verified Device replica. Keep the original
+    /// Switch directly from a verified Device replica. Keep the original
     /// writer and publish only the first completed destination step.
-    pub fn plan_growth_from_replica<'a>(
+    pub fn plan_transition_from_replica<'a>(
         &'a self,
         ticket: ResidentTicket,
         replica: &ResidentPin,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<ResidentGrowth<'a>> {
-        self.plan_growth_from(ticket, GrowthSource::Replica(replica.clone()), prefixes)
+    ) -> Result<ResidentTransition<'a>> {
+        self.plan_transition_from(ticket, TransitionSource::Replica(replica.clone()), prefixes)
     }
 
     /// Use one exact Host checkpoint for every slot, including unchanged
     /// inputs. The old Device may have lost its fence. Its runtime need
     /// not be accessible, and no intermediate repair is published.
-    pub fn plan_growth_from_checkpoint<'a>(
+    pub fn plan_transition_from_checkpoint<'a>(
         &'a self,
         ticket: ResidentTicket,
         checkpoint: &VersionPin<TensorState>,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<ResidentGrowth<'a>> {
-        self.plan_growth_from(
+    ) -> Result<ResidentTransition<'a>> {
+        self.plan_transition_from(
             ticket,
-            GrowthSource::Checkpoint(checkpoint.clone()),
+            TransitionSource::Checkpoint(checkpoint.clone()),
             prefixes,
         )
     }
 
-    fn plan_growth_from<'a>(
+    fn plan_transition_from<'a>(
         &'a self,
         ticket: ResidentTicket,
-        source: GrowthSource,
+        source: TransitionSource,
         prefixes: &[PrefixGrowth<'a>],
-    ) -> Result<ResidentGrowth<'a>> {
+    ) -> Result<ResidentTransition<'a>> {
         ticket.ensure_active()?;
         // Only verified replicas retain the version across storage
         // types. This proves the schema, slot order and old extents.
         let expected = ticket.base().version();
         match &source {
-            GrowthSource::Ticket => {}
-            GrowthSource::Replica(pin) => pin.version().check(expected)?,
-            GrowthSource::Checkpoint(pin) => pin.version().check(expected)?,
+            TransitionSource::Ticket => {}
+            TransitionSource::Replica(pin) => pin.version().check(expected)?,
+            TransitionSource::Checkpoint(pin) => pin.version().check(expected)?,
         }
         let base = ticket.base().get();
         let spec = &self.layout.spec;
         if !Arc::ptr_eq(&spec.0, &base.layout.spec.0) {
             return Err(rejected(
-                "foreign resident growth source, bind both profiles with the same TensorStateSpec"
+                "foreign resident transition source, bind both profiles with the same TensorStateSpec"
                     .into(),
             ));
         }
-        if prefixes.is_empty() {
-            return Err(rejected(
-                "no growing Device slots, use plan_handoff for equal shapes".into(),
-            ));
+        // Equal profiles need no per-slot growth descriptors.
+        let mut changes = Vec::new();
+        if !prefixes.is_empty() {
+            changes.resize_with(base.values.len(), || None);
         }
-        let mut changes: Vec<_> = base.values.iter().map(|_| None).collect();
         for prefix in prefixes {
             let i = spec.index(prefix.slot)?;
             if changes[i].is_some() {
@@ -163,18 +164,19 @@ impl ResidentFeedbackSession {
                 prefix.live,
             )?);
         }
-        let mut cost = ResidentGrowthCost::default();
+        let mut cost = ResidentTransitionCost::default();
         for (i, (_, shape)) in self.layout.slots.iter().enumerate() {
             let previous = &base.layout.slots[i].1;
-            let actual = changes[i].as_ref().map_or(previous, |p| &p.seed().shape);
+            let fill = changes.get(i).and_then(Option::as_ref);
+            let actual = fill.map_or(previous, |p| &p.seed().shape);
             if actual != shape {
                 return Err(rejected(format!(
-                    "resident growth slot {:?} would supply {actual:?}, expected {shape:?}. Declare every changed prefix with the exact destination initializer",
+                    "resident transition slot {:?} would supply {actual:?}, expected {shape:?}. Declare every changed prefix with the exact destination initializer",
                     spec.0.slots[i].name
                 )));
             }
-            let input = source.input(&ticket, self, changes[i].is_some());
-            let slot = input.slot_cost(self, i, changes[i].as_ref());
+            let input = source.input(&ticket, self, fill.is_some());
+            let slot = input.slot_cost(self, i, fill);
             cost.shared_bytes = cost
                 .shared_bytes
                 .checked_add(slot.shared_bytes)
@@ -189,7 +191,7 @@ impl ResidentFeedbackSession {
                 .ok_or_else(overflow)?;
             cost.peak_staging_bytes = cost.peak_staging_bytes.max(slot.peak_staging_bytes);
         }
-        Ok(ResidentGrowth {
+        Ok(ResidentTransition {
             target: self,
             ticket,
             source,
@@ -200,27 +202,33 @@ impl ResidentFeedbackSession {
 }
 
 /// A single writer owns all private inputs and at most one Host range.
-/// Dropping this cursor discards the growth without publishing a version.
-#[must_use = "advance the transfer or drop it to abort growth"]
-pub struct ResidentGrowthPrefetch<'a> {
-    plan: ResidentGrowth<'a>,
+/// Dropping this cursor discards the transition without publishing a version.
+#[must_use = "advance the transfer or drop it to abort the transition"]
+pub struct ResidentTransitionPrefetch<'a> {
+    plan: ResidentTransition<'a>,
     copies: Transfers<'a>,
 }
 
-impl<'a> ResidentGrowth<'a> {
-    pub fn cost(&self) -> ResidentGrowthCost {
+impl<'a> ResidentTransition<'a> {
+    fn input(&self, i: usize) -> (HandoffInput<'_>, Option<&PrefixFill<'a>>) {
+        let fill = self.changes.get(i).and_then(Option::as_ref);
+        let source = self.source.input(&self.ticket, self.target, fill.is_some());
+        (source, fill)
+    }
+
+    pub fn cost(&self) -> ResidentTransitionCost {
         self.cost
     }
 
     /// Populate every input synchronously, checking cancellation between copies.
-    pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentGrowth<'a>> {
+    pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentTransition<'a>> {
         let mut pending = self.prefetch(limits)?;
         let plan = &pending.plan;
         // Every changed slot reserves the full destination regardless of
         // its source. Only unchanged slots can avoid the reservation.
         pending.copies.reserve_all(
             plan.source.input(&plan.ticket, plan.target, false),
-            Some(&plan.changes),
+            &plan.changes,
             || {
                 plan.ticket.ensure_active()?;
                 Ok(())
@@ -234,53 +242,53 @@ impl<'a> ResidentGrowth<'a> {
         }
     }
 
-    /// Admit the full growth before transferring anything. The cursor holds
+    /// Admit the full transition before transferring anything. The cursor holds
     /// the write reservation, including while paused between transfers.
-    pub fn prefetch(self, limits: ResidentTransferLimits) -> Result<ResidentGrowthPrefetch<'a>> {
+    pub fn prefetch(
+        self,
+        limits: ResidentTransferLimits,
+    ) -> Result<ResidentTransitionPrefetch<'a>> {
         self.ticket.ensure_active()?;
         limits.check(
-            "growth",
+            "transition",
             self.cost.peak_staging_bytes,
             self.cost.upload_bytes,
         )?;
         let target = self.target;
         // A different source for an unchanged slot is always a shared
         // input on the target, whose stream is checked below.
-        let source = self.source.input(&self.ticket, target, true);
+        let source = self
+            .source
+            .input(&self.ticket, target, !self.changes.is_empty());
         if let HandoffInput::Device(state) = source {
             state.layout.stream.ensure_idle()?;
         }
         target.stream().ensure_idle()?;
-        Ok(ResidentGrowthPrefetch {
+        Ok(ResidentTransitionPrefetch {
             copies: Transfers::new(target),
             plan: self,
         })
     }
 }
 
-impl<'a> ResidentGrowthPrefetch<'a> {
+impl<'a> ResidentTransitionPrefetch<'a> {
     pub fn next_transfer(&self) -> (&str, ResidentTransferStep) {
-        let fill = self.plan.changes[self.copies.slot()].as_ref();
-        let source = self
-            .plan
-            .source
-            .input(&self.plan.ticket, self.plan.target, fill.is_some());
+        let (source, fill) = self.plan.input(self.copies.slot());
         self.copies.next(source, fill)
     }
 
     /// Complete a single synchronous copy or share. No stream transaction remains
-    /// active between calls. Only a complete bundle can run the larger graph.
-    pub fn advance(self) -> Result<ControlFlow<StagedResidentGrowth<'a>, Self>> {
+    /// active between calls. Only a complete bundle can run the destination graph.
+    pub fn advance(self) -> Result<ControlFlow<StagedResidentTransition<'a>, Self>> {
         let Self { plan, copies } = self;
-        let fill = plan.changes[copies.slot()].as_ref();
-        let source = plan.source.input(&plan.ticket, plan.target, fill.is_some());
+        let (source, fill) = plan.input(copies.slot());
         let next = copies.advance(source, fill, || {
             plan.ticket.ensure_active()?;
             Ok(())
         })?;
         Ok(match next {
             ControlFlow::Continue(copies) => ControlFlow::Continue(Self { plan, copies }),
-            ControlFlow::Break(inputs) => ControlFlow::Break(StagedResidentGrowth {
+            ControlFlow::Break(inputs) => ControlFlow::Break(StagedResidentTransition {
                 target: plan.target,
                 ticket: plan.ticket,
                 inputs,
@@ -289,7 +297,7 @@ impl<'a> ResidentGrowthPrefetch<'a> {
     }
 }
 
-impl StagedResidentGrowth<'_> {
+impl StagedResidentTransition<'_> {
     /// Discover destination scratch and fence the first step. The caller
     /// must still publish the returned successor.
     pub fn warmup(

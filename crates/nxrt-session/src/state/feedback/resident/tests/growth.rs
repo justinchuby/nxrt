@@ -697,7 +697,7 @@ fn growth_yields_between_each_readback_and_upload_under_one_writer() {
         ("x", Readback(12), 4, 4, 1),
         ("x", Upload(32), 16, 4, 1),
     ];
-    let plan = |ticket| b.plan.plan_growth(ticket, &[change(&seed)]).unwrap();
+    let plan = |ticket| b.plan.plan_transition(ticket, &[change(&seed)]).unwrap();
     for stop in 0..transfers.len() {
         let before = (a.bytes(), b.bytes());
         let writer = reserve(&head);
@@ -758,7 +758,7 @@ fn checkpoint_growth_skips_readback_and_drop_releases_the_writer() {
     let receipt = writer.receipt();
     let pending = b
         .plan
-        .plan_growth_from_checkpoint(writer, &checkpoint, &[change(&seed)])
+        .plan_transition_from_checkpoint(writer, &checkpoint, &[change(&seed)])
         .unwrap()
         .prefetch(LIMITS)
         .unwrap();
@@ -790,11 +790,11 @@ fn growth_binds_destination_order_and_commits_only_after_its_first_fence() {
     let fork = pin.fork();
     let seed = initializer();
     let changes = [change(&seed)];
-    let plan = || b.plan.plan_growth(reserve(&head), &changes).unwrap();
+    let plan = || b.plan.plan_transition(reserve(&head), &changes).unwrap();
     assert!(b.plan.plan_handoff(&pin).is_err());
     assert_eq!(
         plan().cost(),
-        ResidentGrowthCost {
+        ResidentTransitionCost {
             shared_bytes: 0,
             readback_bytes: 16,
             upload_bytes: 36,
@@ -866,11 +866,11 @@ fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer
         vec![change(&bad)],
         vec![PrefixGrowth { live: 3, ..c }],
     ] {
-        assert!(b.plan.plan_growth(reserve(&head), &changes).is_err());
+        assert!(b.plan.plan_transition(reserve(&head), &changes).is_err());
     }
     let ticket = reserve(&head);
     let cancel = ticket.cancellation();
-    let plan = b.plan.plan_growth(ticket, &[c]).unwrap();
+    let plan = b.plan.plan_transition(ticket, &[c]).unwrap();
     cancel.cancel();
     assert!(matches!(
         plan.stage(LIMITS),
@@ -882,7 +882,7 @@ fn cancellation_drains_the_destination_without_losing_the_source_or_a_new_writer
     let cancel = ticket.cancellation();
     let pending = b
         .plan
-        .plan_growth(ticket, &[c])
+        .plan_transition(ticket, &[c])
         .unwrap()
         .stage(LIMITS)
         .unwrap()
@@ -926,9 +926,14 @@ fn empty_prefix_skips_readback_and_new_inputs_require_exact_scope() {
     let head = start(&a.plan, &spec);
     let foreign = schema_for(&group);
     let (_c, other) = fixture("growth-empty-c", "growth-target", &group, &foreign, 4);
-    assert!(other.plan.plan_growth(reserve(&head), &[empty]).is_err());
+    assert!(
+        other
+            .plan
+            .plan_transition(reserve(&head), &[empty])
+            .is_err()
+    );
     assert_eq!(other.bytes(), 0);
-    let plan = b.plan.plan_growth(reserve(&head), &[empty]).unwrap();
+    let plan = b.plan.plan_transition(reserve(&head), &[empty]).unwrap();
     assert_eq!(plan.cost().peak_staging_bytes, 32);
     assert_eq!(plan.cost().readback_bytes, 4);
     let step = plan
@@ -974,7 +979,7 @@ fn quarantine_only_the_runtime_that_lost_a_transfer_or_first_fence() {
         let seed = initializer();
         let staged = b
             .plan
-            .plan_growth(reserve(&head), &[change(&seed)])
+            .plan_transition(reserve(&head), &[change(&seed)])
             .unwrap()
             .stage(LIMITS);
         if failure == "growth-fence-failure" {
@@ -1088,7 +1093,7 @@ fn cuda_growth_across_static_profiles() {
     drop(source);
     let seed = initializer();
     let next = target
-        .plan_growth(reserve(&head), &[change(&seed)])
+        .plan_transition(reserve(&head), &[change(&seed)])
         .unwrap()
         .stage(LIMITS)
         .unwrap()
@@ -1100,7 +1105,7 @@ fn cuda_growth_across_static_profiles() {
     check_values(&next, &[3., 13., 14., 15., 1., 23., 24., 25.], 4.);
     let host = HostTensorAllocator::standalone();
     let pending = target
-        .plan_growth_from_checkpoint(reserve(&branch), &checkpoint, &[change(&seed)])
+        .plan_transition_from_checkpoint(reserve(&branch), &checkpoint, &[change(&seed)])
         .unwrap()
         .stage(ResidentTransferLimits {
             host_staging: 32,
@@ -1143,7 +1148,7 @@ fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
     let seed = initializer();
     let run = |head| {
         b.plan
-            .plan_growth(reserve(head), &[change(&seed)])
+            .plan_transition(reserve(head), &[change(&seed)])
             .unwrap()
             .stage(LIMITS)
             .unwrap()
@@ -1152,7 +1157,7 @@ fn a_later_lost_fence_cannot_replace_a_healthy_head_with_quarantined_storage() {
     let waiting = pin.fork();
     let pending = b
         .plan
-        .plan_growth(reserve(&waiting), &[change(&seed)])
+        .plan_transition(reserve(&waiting), &[change(&seed)])
         .unwrap()
         .prefetch(LIMITS)
         .unwrap();
@@ -1460,7 +1465,7 @@ fn checkpoint_growth_uploads_unchanged_fields_from_the_same_pin() {
     let seed = initializer();
     let staged = b
         .plan
-        .plan_growth_from_checkpoint(reserve(&head), &saved, &[change(&seed)])
+        .plan_transition_from_checkpoint(reserve(&head), &saved, &[change(&seed)])
         .unwrap()
         .stage(LIMITS)
         .unwrap();
@@ -1595,8 +1600,10 @@ fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
     let failed_bytes = a.bytes();
     let seed = initializer();
     let changes = [change(&seed)];
-    let grow =
-        |ticket, source: &ResidentPin| c.plan.plan_growth_from_replica(ticket, source, &changes);
+    let grow = |ticket, source: &ResidentPin| {
+        c.plan
+            .plan_transition_from_replica(ticket, source, &changes)
+    };
     assert!(matches!(
         grow(reserve(&head), &initial),
         Err(SessionError::StateConflict(StateConflict::Stale {
@@ -1636,7 +1643,7 @@ fn standby_can_grow_after_fence_loss_without_installing_an_intermediate_bank() {
     head.check_replica_source(&first).unwrap();
     assert_eq!(
         retry.cost(),
-        ResidentGrowthCost {
+        ResidentTransitionCost {
             shared_bytes: 0,
             readback_bytes: 16,
             upload_bytes: 36,
@@ -1682,7 +1689,7 @@ fn checkpoint_grows_directly_after_a_lost_fence_and_only_commits_the_next_step()
     let changes = [change(&seed)];
     let plan = |ticket| {
         b.plan
-            .plan_growth_from_checkpoint(ticket, &saved, &changes)
+            .plan_transition_from_checkpoint(ticket, &saved, &changes)
             .unwrap()
     };
     let limits = ResidentTransferLimits {
@@ -1691,18 +1698,18 @@ fn checkpoint_grows_directly_after_a_lost_fence_and_only_commits_the_next_step()
     };
     assert!(matches!(
         b.plan
-            .plan_growth_from_checkpoint(reserve(&head), &stale, &changes),
+            .plan_transition_from_checkpoint(reserve(&head), &stale, &changes),
         Err(SessionError::StateConflict(StateConflict::Stale { .. }))
     ));
     assert!(matches!(
         b.plan
-            .plan_growth_from_checkpoint(reserve(&first.fork()), &saved, &changes),
+            .plan_transition_from_checkpoint(reserve(&first.fork()), &saved, &changes),
         Err(SessionError::StateConflict(StateConflict::Foreign))
     ));
     assert!(b.plan.stage_repair(&head, &saved, LIMITS).is_err());
     assert_eq!(
         plan(reserve(&head)).cost(),
-        ResidentGrowthCost {
+        ResidentTransitionCost {
             shared_bytes: 0,
             readback_bytes: 0,
             upload_bytes: 36,
@@ -1787,7 +1794,7 @@ fn checkpoint_growth_retries_after_target_upload_failure_and_cancelled_dispatch(
     let receipt = writer.receipt();
     let failure = b
         .plan
-        .plan_growth_from_checkpoint(writer, &saved, &changes)
+        .plan_transition_from_checkpoint(writer, &saved, &changes)
         .unwrap()
         .stage(LIMITS)
         .err()
@@ -1805,7 +1812,7 @@ fn checkpoint_growth_retries_after_target_upload_failure_and_cancelled_dispatch(
     let cancel = writer.cancellation();
     let pending = c
         .plan
-        .plan_growth_from_checkpoint(writer, &saved, &changes)
+        .plan_transition_from_checkpoint(writer, &saved, &changes)
         .unwrap()
         .stage(LIMITS)
         .unwrap()
@@ -1814,7 +1821,7 @@ fn checkpoint_growth_retries_after_target_upload_failure_and_cancelled_dispatch(
     assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
     let retry = c
         .plan
-        .plan_growth_from_checkpoint(reserve(&head), &saved, &changes)
+        .plan_transition_from_checkpoint(reserve(&head), &saved, &changes)
         .unwrap();
     drop(saved);
     assert!(c.live_allocations() > baseline);
@@ -2087,7 +2094,7 @@ fn staged_checkpoint_rechecks_device_health_before_commit() {
     let seed = initializer();
     let run = |ticket| {
         b.plan
-            .plan_growth(ticket, &[change(&seed)])
+            .plan_transition(ticket, &[change(&seed)])
             .unwrap()
             .stage(LIMITS)
             .unwrap()
@@ -2178,7 +2185,7 @@ fn growth_publishes_only_with_a_complete_recoverable_successor() {
     let changes = [change(&seed)];
     let grow = |f: &Fixture, ticket| {
         f.plan
-            .plan_growth(ticket, &changes)
+            .plan_transition(ticket, &changes)
             .unwrap()
             .stage(LIMITS)
             .unwrap()

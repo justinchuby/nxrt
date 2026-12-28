@@ -3,7 +3,7 @@
 use super::super::growth::{PrefixFill, PrefixSource};
 use super::handoff::HandoffInput;
 use super::{
-    PluginDeviceTensor, ResidentFeedbackSession, ResidentGrowthCost, ResidentState, Result,
+    PluginDeviceTensor, ResidentFeedbackSession, ResidentState, ResidentTransitionCost, Result,
 };
 use nxrt_ep_api::abi::{PluginDeviceAllocation, StagedDeviceInput};
 use std::ops::ControlFlow;
@@ -15,8 +15,8 @@ impl HandoffInput<'_> {
         target: &ResidentFeedbackSession,
         i: usize,
         fill: Option<&PrefixFill<'_>>,
-    ) -> ResidentGrowthCost {
-        let mut cost = ResidentGrowthCost::default();
+    ) -> ResidentTransitionCost {
+        let mut cost = ResidentTransitionCost::default();
         if let Some(fill) = fill {
             if matches!(self, Self::Device(_)) {
                 cost.readback_bytes = fill.readback_bytes();
@@ -99,10 +99,10 @@ impl<'a> Transfers<'a> {
     pub(super) fn reserve_all(
         &mut self,
         source: HandoffInput<'_>,
-        changes: Option<&[Option<PrefixFill<'_>>]>,
+        changes: &[Option<PrefixFill<'_>>],
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        if changes.is_none()
+        if changes.is_empty()
             && let HandoffInput::Device(state) = source
         {
             if source.shares_with(self.target) {
@@ -114,7 +114,7 @@ impl<'a> Transfers<'a> {
         }
         self.reserved = self.target.reserve_inputs(
             |i| {
-                let fill = changes.and_then(|slots| slots[i].as_ref());
+                let fill = changes.get(i).and_then(Option::as_ref);
                 source.slot_cost(self.target, i, fill).upload_bytes
             },
             check,

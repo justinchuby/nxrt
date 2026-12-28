@@ -45,6 +45,20 @@ fn same_runtime(plugin: StrictDevicePluginSpec) {
     let head = initial(&from);
     advance(&from, &head);
     let old = head.pin().unwrap();
+    // A branch can switch on its first forward without installing the
+    // source as a new head or funding another upload.
+    let branch = old.fork();
+    let inputs = to
+        .plan_transition(reserve(&branch), &[])
+        .unwrap()
+        .stage(SHARE)
+        .unwrap();
+    let ready = inputs.warmup(&[], &mut loans(&to), 65536).unwrap();
+    assert_eq!(branch.version().unwrap().epoch(), 0);
+    let switched = ready.publish().unwrap().state;
+    assert_eq!(switched.version().epoch(), 1);
+    drop(branch);
+    head.check_replica_source(&old).unwrap();
     let route = to.plan_handoff(&old).unwrap();
     assert_eq!(route.transfer(), ResidentTransfer::Shared { bytes: 8 });
     let late = to.plan_handoff(&old).unwrap().stage(&head, SHARE).unwrap();
@@ -68,6 +82,7 @@ fn same_runtime(plugin: StrictDevicePluginSpec) {
     }
     advance(&to, &head);
     assert_pair(&head.pin().unwrap(), 11., 7.);
+    assert_pair(&switched, 11., 7.);
 }
 
 #[test]
