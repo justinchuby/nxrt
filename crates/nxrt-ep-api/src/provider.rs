@@ -3792,6 +3792,14 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Can this leaf build another independent executor from the exact
+    /// immutable graph it prepared, without rerunning placement or rewrites?
+    /// Opt in only when preparation leaves no executor-local side effects
+    /// needed by the new generation. Kernels and buffers are built afresh.
+    fn can_share_prepared_host_graph(&self) -> bool {
+        false
+    }
+
     /// The exact Host registration already serving residual work inside
     /// this provider's complete root. A separately configured fallback may
     /// only be absorbed when it is this same registration.

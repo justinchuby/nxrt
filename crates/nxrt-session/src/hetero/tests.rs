@@ -2999,6 +2999,8 @@ fn compiled_root_keeps_the_selected_allocator_through_verify_and_teardown() {
     session.enable_verify_sibling().unwrap();
     let verify = session.verify_exec.as_mut().unwrap();
     assert!(Arc::ptr_eq(verify.allocation_provider(), &owner));
+    assert!(std::ptr::eq(verify.graph(), session.exec.graph()));
+    assert!(verify.adopted_native_host_program());
     assert_ne!(verify.instance_id(), session.exec.instance_id());
     assert!(Arc::ptr_eq(
         verify
@@ -7817,6 +7819,12 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
         .unwrap();
     assert!(decode.exec.adopted_native_host_program());
     assert!(decode.enable_verify_sibling().unwrap());
+    let verify = decode.verify_exec.as_ref().unwrap();
+    assert!(std::ptr::eq(verify.graph(), decode.exec.graph()));
+    assert!(Arc::ptr_eq(
+        verify.single().unwrap().execution_resources().unwrap(),
+        &resources
+    ));
     decode.validate_temporary_host_arena(&funding).unwrap();
     let output = decode.run(&[("x", &input)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), [0., 2., 0., 4.]);
@@ -8162,8 +8170,33 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             )
             .unwrap()
         };
-        let same_fallback = with_fallback(cpu.clone());
-        let separate_fallback = with_fallback(crate::session_build::auto_detect_cpu_ep().unwrap());
+        let mut same_fallback = with_fallback(cpu.clone());
+        let mut separate_fallback =
+            with_fallback(crate::session_build::auto_detect_cpu_ep().unwrap());
+        // Both selected paths may share the frozen source, even though only
+        // the identical fallback allowed complete root adoption.
+        for parent in [&mut same_fallback, &mut separate_fallback] {
+            parent.enable_verify_sibling().unwrap();
+            let verify = parent.verify_exec.as_mut().unwrap();
+            assert!(std::ptr::eq(verify.graph(), parent.exec.graph()));
+            assert_eq!(
+                verify.adopted_native_host_program(),
+                parent.exec.adopted_native_host_program()
+            );
+            let outputs = verify
+                .run(&[("x", &long), ("weight", &override_weight)])
+                .unwrap();
+            assert_eq!(outputs[usize::from(forwards)].to_vec_f32(), [5., 15., 106.]);
+            let defaults = parent.run(&[("x", &short)]).unwrap();
+            assert_eq!(defaults[usize::from(forwards)].to_vec_f32(), [2., 4.]);
+            let outputs = parent
+                .verify_exec
+                .as_mut()
+                .unwrap()
+                .run(&[("x", &short)])
+                .unwrap();
+            assert_eq!(outputs[usize::from(forwards)].to_vec_f32(), [2., 4.]);
+        }
         assert!(Arc::ptr_eq(same_fallback.exec.allocation_provider(), &cpu));
         let uninitialized = Arc::new(CpuExecutionProvider::new().unwrap());
         let uninitialized_direct = crate::InferenceSession::from_graph_with_provider(

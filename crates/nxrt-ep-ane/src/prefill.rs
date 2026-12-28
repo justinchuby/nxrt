@@ -2369,6 +2369,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
     fn workspace_preparation_context(&self) -> ep::WorkspaceContextReader {
         self.host.workspace_preparation_context()
     }
+    fn can_share_prepared_host_graph(&self) -> bool {
+        self.host.can_share_prepared_host_graph()
+    }
     fn host_root_fallback(&self) -> Option<&Arc<dyn ep::ExecutionProvider>> {
         Some(&self.host)
     }

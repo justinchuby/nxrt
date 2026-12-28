@@ -1168,11 +1168,12 @@ pub(crate) fn build_logical_child_with_heterogeneous_enabled(
     clippy::too_many_arguments,
     reason = "Cold construction carries immutable load limits independently of execution resources."
 )]
-pub(crate) fn build_with_policy_and_mode(
+#[cfg(test)]
+pub(crate) fn build_with_mode(
     graph: Graph,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
-    runtime_policy: crate::SessionRuntimePolicy,
+    require_cuda: bool,
     hetero_enabled: bool,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
@@ -1185,8 +1186,8 @@ pub(crate) fn build_with_policy_and_mode(
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
                 preparation: crate::PreparationOptions::Fixed,
-                require_cuda: runtime_policy.require_cuda,
-                log_growing_symbols: runtime_policy.log_growing_symbols,
+                require_cuda,
+                log_growing_symbols: false,
                 hetero_enabled,
                 unclaimed_host_discovery: false,
                 selection: Selection::Automatic,
@@ -1201,33 +1202,6 @@ pub(crate) fn build_with_policy_and_mode(
                 shared_weights: None,
             },
         },
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Cold construction carries immutable load limits independently of execution resources."
-)]
-#[cfg(test)]
-pub(crate) fn build_with_mode(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    ep: Arc<dyn ExecutionProvider>,
-    require_cuda: bool,
-    hetero_enabled: bool,
-    fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> Result<SessionPlan> {
-    build_with_policy_and_mode(
-        graph,
-        weights,
-        ep,
-        crate::SessionRuntimePolicy::default().with_require_cuda(require_cuda),
-        hetero_enabled,
-        fallback_ep,
-        execution_resources,
-        limits,
     )
 }
 
@@ -1267,7 +1241,8 @@ pub(super) fn build_region(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
-    log_growing_symbols: bool,
+    policy: crate::SessionRuntimePolicy,
+    storage: nxrt_ep_api::TensorBodyOutputStorage,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
     if let Some(fallback) = &environment.fallback_ep {
@@ -1276,14 +1251,19 @@ pub(super) fn build_region(
     prepare_execution(&mut graph)?;
     let placement = BuildPlacement {
         preparation,
-        require_cuda: ep.device_type() == nxrt_ir::DeviceType::Cuda,
-        log_growing_symbols,
+        require_cuda: policy.require_cuda,
+        log_growing_symbols: policy.log_growing_symbols,
         hetero_enabled: false,
         unclaimed_host_discovery: false,
         selection: Selection::Automatic,
         preserve_single_opset: false,
     };
-    let options = selected_options(placement, &weights, &environment, true);
+    let options = selected_options(
+        placement,
+        &weights,
+        &environment,
+        storage == nxrt_ep_api::TensorBodyOutputStorage::CallerProvided,
+    );
     Ok(Executor::build_selected(
         graph,
         weights,
@@ -1336,14 +1316,7 @@ pub(crate) fn build_decode_inline_sibling(
     }
 
     plan.prepare_stateless_context()?;
-    build_funded_sibling(
-        plan,
-        "decode-inline sibling",
-        graph,
-        runtime_policy,
-        storage,
-    )
-    .map(Some)
+    build_funded_sibling(plan, Some(graph), runtime_policy, storage).map(Some)
 }
 
 /// Prepare a separate context for verify. Only a direct executor owns
@@ -1357,14 +1330,8 @@ pub(crate) fn build_verify_sibling(
     // Verification can reject the whole step. Never fork an implicit
     // cursor, even when the original plan consists of one Native region.
     plan.prepare_stateless_context()?;
-    if let Some(selected) = plan.single() {
-        let mut sibling = build_funded_sibling(
-            plan,
-            "verify sibling",
-            selected.graph().clone(),
-            runtime_policy,
-            storage,
-        )?;
+    if plan.single().is_some() {
+        let mut sibling = build_funded_sibling(plan, None, runtime_policy, storage)?;
         let exec = sibling.require_persistent_mut("verify sibling")?;
         exec.set_graph_slot(DeviceGraphSlot::Verify)?;
         exec.set_pin_workspace_lane(true);
@@ -1380,16 +1347,15 @@ pub(crate) fn build_verify_sibling(
 
 fn build_funded_sibling(
     parent: &SessionPlan,
-    operation: &str,
-    mut graph: Graph,
+    inline_graph: Option<Graph>,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
-    let selected = parent.require_persistent(operation)?;
-    // Re-resolve cloned and remapped interior values before bootstrapping a new arena.
-    let registry = InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports().clone();
-    registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
+    let selected = parent.require_persistent(if inline_graph.is_some() {
+        "decode-inline sibling"
+    } else {
+        "verify sibling"
+    })?;
     let owner = parent.allocation_provider();
     let private_leaf = !Arc::ptr_eq(owner, selected.provider());
     let policy = crate::SiblingStoragePolicy::resolve(
@@ -1402,16 +1368,27 @@ fn build_funded_sibling(
         },
     )?;
     let header = policy.reserve(None)?;
-    let mut sibling = build_with_policy_and_mode(
-        graph,
-        Arc::clone(selected.weights()),
-        Arc::clone(selected.provider()),
-        runtime_policy,
-        hetero_placement_env_enabled(true),
-        selected.fallback_provider().cloned(),
-        selected.execution_resources().cloned(),
-        &selected.load_limits(),
-    )?;
+    let mut sibling = if inline_graph.is_none()
+        && let Some(verify) = selected.try_build_verify_context()?
+    {
+        SessionPlan::direct(verify)
+    } else {
+        // Inlining changes the program. Uncertified providers also need
+        // private preparation, including remapped interior value shapes.
+        let mut graph = inline_graph.unwrap_or_else(|| selected.graph().clone());
+        let registry = InferenceRegistry::native_runtime_registry();
+        let opset_imports = graph.opset_imports().clone();
+        registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
+        SessionPlan::direct(build_region(
+            graph,
+            Arc::clone(selected.weights()),
+            Arc::clone(selected.provider()),
+            crate::PreparationOptions::Fixed,
+            runtime_policy,
+            nxrt_ep_api::TensorBodyOutputStorage::KernelOwned,
+            selected.sibling_environment(),
+        )?)
+    };
     if private_leaf {
         sibling.bind_host_owner(owner.clone())?;
     }

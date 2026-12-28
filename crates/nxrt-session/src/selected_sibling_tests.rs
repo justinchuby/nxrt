@@ -245,6 +245,9 @@ fn decode_inline_retains_the_compiling_providers_allocator() {
         .build()
         .unwrap();
     assert!(session.exec.adopted_native_host_program());
+    assert!(session.enable_verify_sibling().unwrap());
+    let verify = session.verify_exec.as_ref().unwrap();
+    assert!(!std::ptr::eq(verify.graph(), session.exec.graph()));
     assert!(session.enable_decode_inline().unwrap());
     let sibling = session.decode_inline_exec.as_ref().unwrap();
     assert!(Arc::ptr_eq(sibling.allocation_provider(), &owner));

@@ -95,11 +95,32 @@ pub struct SelectedGraph(Arc<GraphSource>);
 struct GraphSource {
     graph: Graph,
     weights: Arc<WeightStore>,
+    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
 impl SelectedGraph {
     pub fn new(graph: Graph, weights: Arc<WeightStore>) -> Self {
-        Self(Arc::new(GraphSource { graph, weights }))
+        Self::prepared(graph, weights, None)
+    }
+
+    pub(crate) fn prepared(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+    ) -> Self {
+        Self(Arc::new(GraphSource {
+            graph,
+            weights,
+            shared_weights,
+        }))
+    }
+
+    pub(crate) fn share_source(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    pub(crate) fn shared_weights(&self) -> Option<&Arc<nxrt_ep_api::SharedWeightSessionGuard>> {
+        self.0.shared_weights.as_ref()
     }
 
     pub fn weights(&self) -> &Arc<WeightStore> {

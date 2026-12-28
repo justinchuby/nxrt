@@ -107,9 +107,19 @@ pub(super) fn prepare(
     }
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
 
+    let child_context = (!graph.subgraphs().is_empty()).then(|| {
+        Arc::new(ChildBuildContext {
+            compiler: options.child_compiler,
+            weights: weights.clone(),
+            ep: ep.clone(),
+            fallback_ep: fallback_ep.clone(),
+            execution_resources: execution_resources.clone(),
+            load_limits,
+            shared_weights: shared_weights.clone(),
+        })
+    });
     Ok(PreparedProviderGraph {
-        graph,
-        weights,
+        graph: crate::SelectedGraph::prepared(graph, weights, shared_weights),
         ep,
         fallback_ep,
         execution_resources,
@@ -117,8 +127,7 @@ pub(super) fn prepare(
         load_limits,
         node_state_scope,
         log_growing_symbols: options.log_growing_symbols,
-        child_compiler: options.child_compiler,
-        shared_weights,
+        child_context,
     })
 }
 
