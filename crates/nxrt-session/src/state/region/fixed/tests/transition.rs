@@ -8,8 +8,8 @@ const BOTH: ResidentTransferLimits = ResidentTransferLimits {
 };
 
 #[derive(Default, Clone)]
-struct Source {
-    reads: Rc<Cell<usize>>,
+pub(super) struct Source {
+    pub(super) reads: Rc<Cell<usize>>,
     offline: Rc<Cell<bool>>,
     cancel: Rc<Cell<Option<WriteCancellation>>>,
 }
