@@ -13,7 +13,7 @@ const VOCAB: usize = 7;
 const BUCKETS: usize = 8;
 const DISTANCE: usize = 8;
 const EPS: f32 = 1e-6;
-const ENCODER_LAYERS: usize = 1;
+const ENCODER_LAYERS: usize = 2;
 const DECODER_LAYERS: usize = 2;
 
 fn config() -> Value {
@@ -198,14 +198,20 @@ fn stack(weights: &Weights, ids: &[i64], mask: &[i64], encoder: Option<&Rows>) -
     } else {
         ("encoder", ENCODER_LAYERS, 1)
     };
-    let bias = rows(
-        weights,
-        &format!("{stack}.block.0.layer.0.SelfAttention.relative_attention_bias"),
-        HEADS,
-    );
     let decoder_mask = vec![1; ids.len()];
     for i in 0..layers {
         let stem = format!("{stack}.block.{i}.layer");
+        let local = format!("{stem}.0.SelfAttention.relative_attention_bias");
+        let shared = format!("{stack}.block.0.layer.0.SelfAttention.relative_attention_bias");
+        let bias = rows(
+            weights,
+            if weights.contains_key(&format!("{local}.weight")) {
+                &local
+            } else {
+                &shared
+            },
+            HEADS,
+        );
         let n = norm(weights, &format!("{stem}.0.layer_norm"), &x);
         residual(
             &mut x,
@@ -547,7 +553,7 @@ fn t5_rejects_unproven_config_and_tied_aliases() {
 
 #[test]
 fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
-    for gated in [false, true] {
+    for (gated, umt5) in [(false, false), (true, false), (true, true)] {
         let mut cfg = config();
         cfg["architectures"] = json!(["T5EncoderModel"]);
         cfg["gradient_checkpointing"] = json!(false);
@@ -562,6 +568,27 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
                 ImportOptions::default(),
             )
         };
+        if umt5 {
+            cfg["model_type"] = json!("umt5");
+            cfg["architectures"] = json!(["UMT5EncoderModel"]);
+            cfg.as_object_mut().unwrap().remove("feed_forward_proj");
+            let incomplete = tempfile::tempdir().unwrap();
+            write_mapped_checkpoint(
+                incomplete.path(),
+                &weights,
+                &cfg,
+                |key| Some(key.into()),
+                &[],
+            );
+            assert!(import(incomplete.path()).is_err());
+            weights.insert(
+                "encoder.block.1.layer.0.SelfAttention.relative_attention_bias.weight".into(),
+                SourceTensor {
+                    shape: vec![BUCKETS, HEADS],
+                    values: (0..BUCKETS * HEADS).map(|i| (i % 5) as f32).collect(),
+                },
+            );
+        }
         write_mapped_checkpoint(root.path(), &weights, &cfg, |key| Some(key.into()), &[]);
         let model = import(root.path()).unwrap();
         let ids = [1, 3, 0];
