@@ -94,6 +94,7 @@ fn projection_regions(
             && n.outputs().len() == 1
             && (half_projection::is_product(g, n)
                 || half_attention::is_half(g, n)
+                || (n.op_type == "Transpose" && half_layout::permutation(g, n).is_some())
                 || half_layer::epsilon(g, n).is_some()
                 || (matches!(n.op_type.as_str(), "SwiGLU" | "GeGLU")
                     && math29::parse(g, n, g.effective_opset(n).unwrap_or(0)).is_some())
@@ -553,21 +554,25 @@ mod tests {
             ] {
                 let mut g = Graph::new();
                 g.set_opset_import("", 29);
-                let [x, norm, q, k, v, attn, proj, y, side] =
+                let [x, norm, q, k, v, attn, proj, sum] =
                     std::array::from_fn(|_| g.create_value(dtype, static_shape([1, 16, 32])));
+                let [raw, y] =
+                    std::array::from_fn(|_| g.create_value(dtype, static_shape([1, 32, 16])));
                 let [wq, wk, wv, wo] =
                     std::array::from_fn(|_| g.create_value(dtype, static_shape([32, 32])));
                 let bias = g.create_value(dtype, static_shape([32]));
                 let scale = g.create_value(dtype, static_shape([32]));
-                g.set_inputs(vec![x, wq, wk, wv, wo, bias, scale]);
+                g.set_inputs(vec![raw, wq, wk, wv, wo, bias, scale]);
                 for (i, op, inputs, out) in [
+                    (8, "Transpose", vec![raw], x),
                     (7, "LayerNormalization", vec![x, scale], norm),
                     (0, "Gemm", vec![norm, wq], q),
                     (1, "Gemm", vec![norm, wk], k),
                     (2, "Gemm", vec![norm, wv], v),
                     (3, "Attention", vec![q, k, v], attn),
                     (4, "Gemm", vec![attn, wo], proj),
-                    (5, "Add", vec![proj, bias], y),
+                    (5, "Add", vec![proj, bias], sum),
+                    (9, "Transpose", vec![sum], y),
                 ] {
                     let mut node = Node::new(
                         NodeId(i),
@@ -575,6 +580,10 @@ mod tests {
                         inputs.into_iter().map(Some).collect(),
                         vec![out],
                     );
+                    if op == "Transpose" {
+                        node.attributes
+                            .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 2, 1]));
+                    }
                     if op == "Attention" {
                         for name in ["q_num_heads", "kv_num_heads"] {
                             node.attributes
@@ -585,10 +594,13 @@ mod tests {
                 }
                 let mut outputs = vec![y];
                 if mixed {
+                    let branch = if shared { q } else { raw };
+                    let side =
+                        g.create_value(dtype, g.value(branch).tensor_shape().unwrap().clone());
                     g.insert_node(Node::new(
                         NodeId(6),
                         "Swish",
-                        vec![Some(if shared { q } else { x })],
+                        vec![Some(branch)],
                         vec![side],
                     ));
                     outputs.push(side);
@@ -611,7 +623,8 @@ mod tests {
                 assert_eq!(inner.outputs(), &[y]);
                 assert_eq!(inner.inputs().contains(&q), visible || shared);
                 assert_eq!(inner.inputs().contains(&norm), visible || shared);
-                assert_eq!(inner.num_nodes(), if visible || shared { 5 } else { 7 });
+                assert_eq!(inner.inputs().contains(&raw), !visible && !shared);
+                assert_eq!(inner.num_nodes(), if visible || shared { 6 } else { 9 });
             }
         }
     }
