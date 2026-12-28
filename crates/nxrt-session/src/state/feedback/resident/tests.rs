@@ -622,7 +622,26 @@ fn check_paired_publication(
     provider: &PluginExecutionProvider,
     session: &InferenceSession,
     spec: &TensorStateSpec,
+    restored: bool,
 ) {
+    let cover = session
+        .heterogeneous_plan()
+        .expect("one whole Device region");
+    assert_eq!(cover.partitions.len(), 1);
+    assert!(cover.partitions[0].is_compiled_device());
+    assert!(cover.transfers.is_empty());
+    assert_eq!(cover.partitions[0].nodes.len(), session.graph().num_nodes());
+    assert_eq!(
+        crate::epcontext_cache::has_context(session.graph()),
+        restored
+    );
+    if restored {
+        assert!(crate::hetero::validate_device_source(session.graph(), provider).is_err());
+    }
+    assert!(std::ptr::eq(
+        session.resident_program().unwrap().source(),
+        session.graph()
+    ));
     let plan = bind_pair(provider, session, spec, false);
     let seed = spec
         .initial(vec![
@@ -722,7 +741,50 @@ fn embedded_feedback_requires_the_exact_target_and_source_before_publication() {
         .build_with_embedded_ep_context(&bytes, Some(" gpu:7 "))
         .unwrap();
     drop(bytes);
-    check_paired_publication(&provider, &session, &spec);
+    check_paired_publication(&provider, &session, &spec, true);
+}
+
+#[test]
+fn cold_device_region_publishes_the_accepted_context_and_exact_compatibility() {
+    use crate::epcontext_cache::{EpContextDiskCache, restore_boundary};
+    let (_dir, plugin) = pair_fixture("emit-context", "emit-pair");
+    let cache = EpContextDiskCache::new(plugin.spec().library().parent().unwrap());
+    let (group, spec) = paired_schema(false);
+    let graph = paired_graph();
+    let key = cache
+        .compute_fingerprint_with_group(&graph, &Default::default(), plugin.spec(), Some(&group))
+        .unwrap();
+    let entry = cache.entry(&key);
+    let provider = Arc::new(
+        PluginExecutionProvider::new(
+            plugin,
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap(),
+    );
+    let session = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .execution_provider(provider.clone())
+        .weight_sharing_group(&group)
+        .ep_context_cache_dir(cache.root())
+        .build()
+        .unwrap();
+    check_paired_publication(&provider, &session, &spec, false);
+    let bytes = std::fs::read(&entry.ctx_onnx_path).unwrap();
+    let mut wrapper = nxrt_loader::load_model_bytes(&bytes, &Default::default()).unwrap();
+    restore_boundary(&graph, &mut wrapper).unwrap();
+    assert_eq!(wrapper.num_nodes(), 1);
+    assert!(crate::epcontext_cache::has_context(&wrapper));
+    assert_eq!(
+        std::fs::read_to_string(&entry.compat_path).unwrap(),
+        " gpu:7 "
+    );
+    assert!(
+        cache
+            .load_group_manifest(group.group_id())
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -776,7 +838,7 @@ fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
                 .is_some(),
             hit
         );
-        check_paired_publication(&provider, &session, &spec);
+        check_paired_publication(&provider, &session, &spec, hit);
     }
 }
 

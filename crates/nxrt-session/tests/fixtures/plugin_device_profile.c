@@ -115,7 +115,7 @@ struct DeferredCall {
     struct ResidentStream *stream;
 };
 
-static bool pair_decline, pair_feed, pair_no_local;
+static bool pair_decline, pair_feed, pair_no_local, emit_pair;
 static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
@@ -870,6 +870,28 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
     return 1;
 }
 
+static const char *pair_compatibility(OrtEp *ep, const OrtGraph *graph) {
+    return " gpu:7 ";
+}
+
+static OrtStatus *emit_pair_context(OrtNode **out) {
+    const char *inputs[] = {"x", "v"};
+    const char *outputs[] = {"v1", "x1"};
+    OrtOpAttr *attrs[3] = {NULL, NULL, NULL};
+    int64_t embed = 1;
+    OrtStatus *status = api->CreateOpAttr("embed_mode", &embed, 1, ORT_OP_ATTR_INT, &attrs[0]);
+    if (!status)
+        status = api->CreateOpAttr("source", "fixture", 7, ORT_OP_ATTR_STRING, &attrs[1]);
+    if (!status)
+        status = api->CreateOpAttr("ep_cache_context", "pair", 4, ORT_OP_ATTR_STRING, &attrs[2]);
+    if (!status)
+        return api->GetModelEditorApi()->CreateNode("EPContext", "com.microsoft", "pair",
+                                                     inputs, 2, outputs, 2, attrs, 3, out);
+    for (size_t i = 0; i < 3; ++i)
+        if (attrs[i]) api->ReleaseOpAttr(attrs[i]);
+    return status;
+}
+
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
     ++compile_calls;
@@ -987,7 +1009,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         resident_readbacks = 0;
     }
     infos[0] = &info;
-    return NULL;
+    return emit_pair ? emit_pair_context(&contexts[0]) : NULL;
 }
 
 static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {
@@ -1123,6 +1145,7 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                 .Compile = compile,
                 .ReleaseNodeComputeInfos = release_infos,
             };
+            compiled.GetCompiledModelCompatibilityInfo = emit_pair ? pair_compatibility : NULL;
             compiled.ReleaseNodeComputeInfos = mode == 16 ? NULL : release_infos;
             compiled.GetDefaultMemoryDevice = mode == 16 ? unexpected_default_memory_device : NULL;
             *ep = &compiled;
@@ -1328,6 +1351,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     refuse_second_growth_allocation = name && !strcmp(name, "growth-allocation-failure");
     growth_bytes = 0;
     pair_no_local = name && !strcmp(name, "feedback-no-local");
+    emit_pair = name && !strcmp(name, "emit-pair");
     pair_feed = fail_copy_at || pair_no_local || (name && !strcmp(name, "feedback-feed"));
     pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
@@ -1349,7 +1373,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && (!strcmp(name, "host-add") || !strcmp(name, "host-scoped-add")) ? 17 :
            name && !strncmp(name, "growth-", 7) ? 21 :
            name && !strcmp(name, "staged-pair") ? 22 :
-           (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
+           (emit_pair || pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
     if (name && !strncmp(name, "validate-", 9)) {
         mode = !strcmp(name, "validate-pair") ? 18 : 1;
         explicit_context = !strcmp(name, "validate-explicit");

@@ -174,12 +174,48 @@ pub(crate) struct StrictDeviceAdmission {
 }
 
 pub(crate) enum DeviceOffers<'a> {
-    Whole(SourceRegionClaim, PluginCompiledKernel),
+    Whole {
+        claim: SourceRegionClaim,
+        kernel: PluginCompiledKernel,
+        cache: Option<Box<PendingDeviceContext>>,
+    },
     Cuts {
         whole_decline: EpError,
         offers: Vec<StrictDeviceRegionOffer<'a>>,
         retry: Option<DeviceRemainderRetry>,
     },
+}
+
+/// The plugin may supply a cache artifact during Compile. Publish it only
+/// after the complete source claim has been accepted by the region plan.
+pub(crate) struct PendingDeviceContext {
+    path: String,
+    partition: (SubgraphClaim, nxrt_ep_api::abi::PluginEpContextNode),
+    compatibility: Option<String>,
+}
+
+impl PendingDeviceContext {
+    pub(crate) fn publish(
+        &self,
+        graph: &Graph,
+        initializers: &dyn InitializerResolver,
+        model_path: Option<&Path>,
+    ) {
+        if let Err(err) = write_plugin_ep_context_model(
+            graph,
+            std::slice::from_ref(&self.partition),
+            Some(&self.path),
+            model_path,
+            Some(initializers),
+            self.compatibility.as_deref(),
+        ) {
+            warn_optional_context_write(&err);
+        }
+    }
+}
+
+fn warn_optional_context_write(err: &str) {
+    eprintln!("[onnx-genai-warning] optional EPContext disk cache write skipped: {err}");
 }
 
 pub(crate) struct DeviceRemainderRetry {
@@ -1062,6 +1098,21 @@ impl PluginExecutionProvider {
                 let kernel = compilation.plan().kernel(0).ok_or_else(|| EpError::KernelFailed(format!(
                         "provider '{}' omitted the complete Device kernel. Check the plugin Compile callback", self.name(),
                     )))?;
+                let plan = compilation.plan();
+                let cache = match (
+                    &self.ep_context_override,
+                    spec.options().get("ep.context_file_path"),
+                    plan.ep_context_nodes().first(),
+                ) {
+                    (Some(EpContextOverride::DumpTo(_)), Some(path), Some(Some(node))) => {
+                        Some(Box::new(PendingDeviceContext {
+                            path: path.to_owned(),
+                            partition: (claim.clone(), node.clone()),
+                            compatibility: plan.compatibility_info().map(str::to_owned),
+                        }))
+                    }
+                    _ => None,
+                };
                 // The strict compiler has canonicalized the runtime ports.
                 // Only the source plan also needs Compile-owned weights.
                 let members: Vec<_> = view.nodes().collect();
@@ -1073,7 +1124,11 @@ impl PluginExecutionProvider {
                         .into_iter()
                         .filter(|&id| graph.is_initializer(id)),
                 );
-                return Ok(DeviceOffers::Whole(claim, kernel));
+                return Ok(DeviceOffers::Whole {
+                    claim,
+                    kernel,
+                    cache,
+                });
             }
             Err(EpError::DeviceClaimDeclined(reason)) => {
                 if let WholeDeviceAdmission::RecordDecline(decline) = whole {
@@ -1688,10 +1743,22 @@ impl PluginExecutionProvider {
                 .is_some_and(|value| value != "0")
     }
 
+    pub(crate) fn restores_ep_context(&self) -> bool {
+        matches!(
+            self.ep_context_override,
+            Some(EpContextOverride::SuppressDump)
+        )
+    }
+
     pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
-        if self.spec().contract().resident_binding().is_none()
-            || self.has_ep_context_configuration()
-        {
+        if self.spec().contract().resident_binding().is_none() {
+            return Ok(None);
+        }
+        // A session cache hit and its miss must both stay on the primary.
+        if self.ep_context_override.is_some() {
+            return Ok(Some(DevicePlacement::Whole));
+        }
+        if self.has_ep_context_configuration() {
             return Ok(None);
         }
 
@@ -1807,7 +1874,7 @@ impl PluginExecutionProvider {
 
     /// Clone this provider configured to dump an `EPContext` model to `ctx_path`
     /// while preserving the exact `Arc<PluginIdentity>` for resident invocation.
-    pub fn with_ep_context_cache_target(
+    pub(super) fn with_ep_context_cache_target(
         &self,
         ctx_path: &std::path::Path,
     ) -> nxrt_ep_api::Result<Self> {
@@ -1828,7 +1895,7 @@ impl PluginExecutionProvider {
     /// Clone this provider with `ep.context_enable` and `ep.context_file_path`
     /// cleared while preserving `Arc<PluginIdentity>` so reloading a cached
     /// `*_ctx.onnx` never overwrites it or breaks resident invocation.
-    pub fn without_ep_context_dump(&self) -> nxrt_ep_api::Result<Self> {
+    pub(super) fn without_ep_context_dump(&self) -> nxrt_ep_api::Result<Self> {
         let _ = self.identity.spec.with_ep_context_options(false, None)?;
         Ok(Self {
             cpu: self.cpu.clone(),
@@ -3275,9 +3342,7 @@ impl OptimizationPass for PluginFusionPass {
                     // Optional host-side disk cache export is best-effort: keep
                     // the compiled session runnable if the graph cannot be
                     // serialized (e.g. mixed opsets on surviving CPU nodes).
-                    eprintln!(
-                        "[onnx-genai-warning] optional EPContext disk cache write skipped: {err}"
-                    );
+                    warn_optional_context_write(&err);
                 } else {
                     return Err(OptimizerError::Fusion(format!(
                         "write plugin EPContext model: {err}"
