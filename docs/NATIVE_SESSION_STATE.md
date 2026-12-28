@@ -504,6 +504,47 @@ position, including a selected final token which is not yet KV-materialized;
 historical token positions require a complete checkpoint and are rejected.
 Neither operation executes saved tokens to approximate kernel state.
 
+### Selecting a child checkpoint
+
+A search can keep several children, advance them independently, and adopt one
+committed result. Capture each eligible cut while exploring. For example, a
+caller can keep a checkpoint at token 80, explore to token 100, then choose
+the earlier cut without trying to truncate recurrent state.
+
+```rust
+let base = engine.native_session_version(parent)?;
+let plan = engine.prepare_session_fork(parent, engine.session_position(parent)?)?;
+let child = engine.fork_session(plan)?;
+engine.generate_in_session(child, continuation)?;
+let accepted = engine.checkpoint_native_session(child)?;
+// The caller can run more trials or close the child while holding this pin.
+let head = engine.promote_native_session_checkpoint(base, &accepted)?;
+```
+
+Only a direct child of the unchanged parent version can win. For nested
+choices, promote leaf to child, checkpoint that child, then promote to the
+root. Success advances the parent version, invalidating sibling claims
+even if the token history is unchanged. The caller owns the losing sessions
+and pins and can close or drop them independently. A stale base returns
+`NativeSessionConflict` before a decoder write.
+
+Promotion requires a complete Host checkpoint from the original provider.
+A dormant parent shares the funded immutable boundary while the active
+decoder keeps running its own conversation. An active parent installs the
+boundary under the same undo protection as checkpoint restore. The selected
+state includes the pending token, KV, semantic kernels and proposer. Derived
+ngram tables start cold. Token sampling outside the engine remains the
+caller's responsibility.
+
+Committed replacement of the fork prefix (including a pending token), cold
+recomputation, changed conditioning, rewind below the cut, reset and external
+import revoke the current branch's eligibility. Cancellation before commit
+preserves it. A pinned checkpoint retains its own evidence. Restoring an
+eligible checkpoint within its original reset epoch restores that evidence.
+Rebuilding matching tokens or importing a state file cannot recreate it.
+
+### Retention and publication
+
 Host-state decoders retain complete dormant boundaries during owner switches.
 Ordinary graphs without declared semantic node participants may discard that
 advisory cache on an explicit Host-tier capacity refusal and keep their existing
@@ -524,7 +565,7 @@ last owner drops. Sharing does not duplicate the charge or alias mutable RNG/KV.
 
 Each logical Native generation has an independent checked semantic commit
 version. Actual physical commits advance it even for equal-length/no-emission
-turns and before callback delivery. Reset/restore changes the logical generation.
+turns and before callback delivery. Reset advances the generation. Restore advances the revision.
 Publication rejects changed, closed, poisoned or foreign sources and changed
 provider ownership. Read-only captures and LRU touches do not advance that
 semantic version. A full conversation limit refuses publication before a child

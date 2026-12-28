@@ -458,3 +458,233 @@ fn native_core_fork_starts_derived_ngram_cache_cold_without_changing_continuatio
     );
     Ok(())
 }
+
+fn fork(engine: &mut Engine, source: SessionId) -> anyhow::Result<SessionId> {
+    let plan = engine.prepare_session_fork(source, engine.session_position(source)?)?;
+    Ok(engine.fork_session(plan)?)
+}
+
+fn extend(engine: &mut Engine, id: SessionId, count: usize) -> anyhow::Result<GenerateResult> {
+    let history = engine.native_sessions[&id].tokens.clone();
+    engine.generate_in_session(id, request(history, count))
+}
+
+#[test]
+fn native_promotion_selects_nested_pin_without_replaying_or_stealing_the_live_lane()
+-> anyhow::Result<()> {
+    for fixture in [
+        "tiny-native-random-state",
+        "tiny-native-scalar-gqa",
+        "tiny-mtp-full",
+    ] {
+        let mut host = engine(fixture)?;
+        let mut reference = engine(fixture)?;
+        let root = host.create_native_session_in_scope(crate::PrefixCacheScope::new([7; 32]))?;
+        let oracle = reference.create_session()?;
+        host.generate_in_session(root, request([0], 2))?;
+        reference.generate_in_session(oracle, request([0], 2))?;
+        let base = host.native_session_version(root)?;
+        let child = fork(&mut host, root)?;
+        extend(&mut host, child, 2)?;
+        extend(&mut reference, oracle, 2)?;
+        let mid = host.native_session_version(child)?;
+        let leaf = fork(&mut host, child)?;
+        extend(&mut host, leaf, 2)?;
+        extend(&mut reference, oracle, 2)?;
+        let accepted = host.checkpoint_native_session(leaf)?;
+        assert!(accepted.materialized_token_count() < accepted.position().get());
+        extend(&mut host, leaf, 1)?;
+        let rejected = host.native_session_version(leaf)?;
+        let lane = host.native_session.as_mut().unwrap().snapshot_past()?;
+        assert!(
+            host.promote_native_session_checkpoint(base, &accepted)
+                .is_err()
+        );
+        let promoted = host.promote_native_session_checkpoint(mid, &accepted)?;
+        let selected = host.checkpoint_native_session(child)?;
+        assert_eq!(selected.version(), promoted);
+        assert_eq!(selected.position(), accepted.position());
+        host.close_session(child)?;
+        let new_base = host.promote_native_session_checkpoint(base, &selected)?;
+        assert_ne!(base, new_base);
+        assert_eq!(host.native_session_version(root)?, new_base);
+        assert_eq!(host.native_active_session, Some(leaf));
+        assert_eq!(host.native_session_version(leaf)?, rejected);
+        let current = host.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(lane.semantic_contents(), current.semantic_contents());
+        assert_eq!(lane.cpu_kv_snapshot(), current.cpu_kv_snapshot());
+        assert_eq!(lane.host_contents(), current.host_contents());
+        assert_eq!(
+            host.native_sessions[&root].tokens.as_slice(),
+            reference.native_sessions[&oracle].tokens.as_slice()
+        );
+        let actual = extend(&mut host, root, 2)?;
+        let expected = extend(&mut reference, oracle, 2)?;
+        assert_eq!(actual.token_ids, expected.token_ids, "{fixture}");
+        let actual = host.native_session.as_mut().unwrap().snapshot_past()?;
+        let expected = reference.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(actual.semantic_contents(), expected.semantic_contents());
+        assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
+        assert_eq!(actual.host_contents(), expected.host_contents());
+    }
+    Ok(())
+}
+
+#[test]
+fn native_promotion_rejects_stale_and_foreign_cuts_before_installing_the_winner()
+-> anyhow::Result<()> {
+    let mut host = engine("tiny-native-random-state")?;
+    let parent = host.create_session()?;
+    host.generate_in_session(parent, request([0], 2))?;
+    let original = host.checkpoint_native_session(parent)?;
+    let first = fork(&mut host, parent)?;
+    extend(&mut host, first, 2)?;
+    let stale = host.checkpoint_native_session(first)?;
+    host.restore_native_session_checkpoint(&original)?;
+    let current = host.native_session_version(parent)?;
+    let sibling = fork(&mut host, parent)?;
+    let losing = host.checkpoint_native_session(sibling)?;
+    let mut foreign = engine("tiny-native-random-state")?;
+    let foreign_parent = foreign.create_session()?;
+    foreign.generate_in_session(foreign_parent, request([0], 2))?;
+    let foreign_child = fork(&mut foreign, foreign_parent)?;
+    let unrelated = foreign.checkpoint_native_session(foreign_child)?;
+    let before = host.native_access_counter;
+    let err = host
+        .promote_native_session_checkpoint(original.version(), &stale)
+        .unwrap_err();
+    assert!(err.is::<NativeSessionConflict>());
+    for bad in [&stale, &unrelated, &original] {
+        assert!(
+            host.promote_native_session_checkpoint(current, bad)
+                .is_err()
+        );
+    }
+    assert_eq!(host.native_access_counter, before);
+    assert_eq!(host.native_session_version(first)?, stale.version());
+    assert_eq!(host.native_session_version(parent)?, current);
+    assert_eq!(host.native_active_session, Some(parent));
+    // The live parent may select a preserved empty suffix. Even this
+    // equal-history adoption invalidates the sibling's old parent stamp.
+    let active = host.promote_native_session_checkpoint(current, &losing)?;
+    assert_eq!(host.native_active_session, Some(parent));
+    assert_ne!(active, current);
+    assert!(
+        host.promote_native_session_checkpoint(active, &losing)
+            .is_err()
+    );
+    host.close_session(sibling)?;
+    let other = fork(&mut host, parent)?;
+    let sibling = fork(&mut host, parent)?;
+    let losing = host.checkpoint_native_session(sibling)?;
+    let current = active;
+    extend(&mut host, other, 2)?;
+    let selected = host.checkpoint_native_session(other)?;
+    let winner = host.promote_native_session_checkpoint(current, &selected)?;
+    assert!(
+        host.promote_native_session_checkpoint(current, &losing)
+            .is_err()
+    );
+    assert!(
+        host.promote_native_session_checkpoint(winner, &losing)
+            .is_err()
+    );
+    assert_eq!(host.native_session_version(parent)?, winner);
+    assert_eq!(host.native_session_version(sibling)?, losing.version());
+    Ok(())
+}
+
+#[test]
+fn native_promotion_revokes_replaced_history_only_after_commit() -> anyhow::Result<()> {
+    let mut host = engine("tiny-native-engine")?;
+    let parent = host.create_session()?;
+    host.generate_in_session(parent, request([0], 2))?;
+    let base = host.native_session_version(parent)?;
+    let child = fork(&mut host, parent)?;
+    let pin = host.checkpoint_native_session(child)?;
+    let mut replacement = pin.tokens.to_vec();
+    *replacement.last_mut().unwrap() ^= 1;
+    let control = crate::GenerationControl::new();
+    let stop = control.clone();
+    let control = control.with_checkpoint(move |point| {
+        if point == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    assert!(
+        host.generate_native_at_version(pin.version(), request(&replacement, 1), Some(control))
+            .unwrap_err()
+            .is::<crate::GenerationCancelled>()
+    );
+    assert!(host.checkpoint_native_session(child)?.fork_point.is_some());
+    host.generate_committed_stream_with_tool_policy_callbacks(
+        Some(child),
+        request(replacement, 1),
+        crate::ToolCallPolicy::Disabled,
+        crate::GenerationControl::new().into_streaming()?,
+        None,
+        None,
+    )?;
+    let replaced = host.checkpoint_native_session(child)?;
+    assert!(replaced.fork_point.is_none());
+    assert!(
+        host.promote_native_session_checkpoint(base, &replaced)
+            .is_err()
+    );
+    host.restore_native_session_checkpoint(&pin)?;
+    let copy = host.capture_native_session(child)?;
+    host.restore_native_session(child, copy)?;
+    let imported = host.checkpoint_native_session(child)?;
+    assert!(imported.fork_point.is_none());
+    assert!(
+        host.promote_native_session_checkpoint(base, &imported)
+            .is_err()
+    );
+    host.restore_native_session_checkpoint(&pin)?;
+    host.rewind_session_by(child, crate::RewindTokenCount::new(1))?;
+    assert!(host.checkpoint_native_session(child)?.fork_point.is_none());
+    host.restore_native_session_checkpoint(&pin)?;
+    let mut cold = request(&pin.tokens, 1);
+    cold.options.cold_start = true;
+    host.generate_in_session(child, cold)?;
+    assert!(host.checkpoint_native_session(child)?.fork_point.is_none());
+    host.restore_native_session_checkpoint(&pin)?;
+    host.reset_session(child)?;
+    assert!(host.checkpoint_native_session(child)?.fork_point.is_none());
+    assert_eq!(host.native_session_version(parent)?, base);
+    Ok(())
+}
+
+#[test]
+fn native_promotion_rolls_back_live_install_and_can_retry() -> anyhow::Result<()> {
+    let mut host = engine("tiny-native-scalar-gqa")?;
+    let parent = host.create_session()?;
+    host.generate_in_session(parent, request([0], 2))?;
+    let base = host.native_session_version(parent)?;
+    let child = fork(&mut host, parent)?;
+    let selected = host.checkpoint_native_session(child)?;
+    let before = host.native_session.as_mut().unwrap().snapshot_past()?;
+    let access = host.native_access_counter;
+    host.native_session
+        .as_mut()
+        .unwrap()
+        .fail_past_restores_for_test(1);
+    let err = host
+        .promote_native_session_checkpoint(base, &selected)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("after CPU KV writes"),
+        "{err:#}"
+    );
+    assert_eq!(host.native_session_version(parent)?, base);
+    assert_eq!(host.native_session_version(child)?, selected.version());
+    assert_eq!(host.native_access_counter, access);
+    assert_eq!(host.native_active_session, Some(parent));
+    let restored = host.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(before.cpu_kv_snapshot(), restored.cpu_kv_snapshot());
+    assert_eq!(before.host_contents(), restored.host_contents());
+    let promoted = host.promote_native_session_checkpoint(base, &selected)?;
+    assert_ne!(promoted, base);
+    Ok(())
+}

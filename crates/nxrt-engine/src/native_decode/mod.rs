@@ -1759,6 +1759,8 @@ impl NativeDecodeSession {
         self.validate_past_snapshot(snapshot)?;
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
         self.restore_node_states(&snapshot.node_states)?;
+        #[cfg(test)]
+        self.check_restore_fault()?;
         self.past = snapshot.past.clone();
         self.current_len = snapshot.len;
         self.kv_dirty_rows = usize::MAX;
@@ -1797,6 +1799,18 @@ impl NativeDecodeSession {
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
         self.restore_node_states(&snapshot.node_states)?;
         #[cfg(test)]
+        self.check_restore_fault()?;
+        self.past = snapshot.past;
+        self.current_len = snapshot.len;
+        self.kv_dirty_rows = usize::MAX;
+        self.last_conditioning = snapshot.last_conditioning;
+        self.conditioning_identity = snapshot.conditioning_identity;
+        self.snapshot_funding = snapshot.snapshot_funding;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn check_restore_fault(&mut self) -> anyhow::Result<()> {
         if self.fail_past_restores > 0 {
             self.fail_past_restores -= 1;
             assert!(
@@ -1805,12 +1819,6 @@ impl NativeDecodeSession {
             );
             bail!("injected native state restore failure after CPU KV writes");
         }
-        self.past = snapshot.past;
-        self.current_len = snapshot.len;
-        self.kv_dirty_rows = usize::MAX;
-        self.last_conditioning = snapshot.last_conditioning;
-        self.conditioning_identity = snapshot.conditioning_identity;
-        self.snapshot_funding = snapshot.snapshot_funding;
         Ok(())
     }
 

@@ -181,6 +181,13 @@ impl SessionStore for NativeSessions<'_> {
         if let Some(state) = engine.native_sessions.get_mut(&id) {
             state.last_access = last_access;
             if let Some(revision) = next_revision {
+                if state
+                    .fork_point
+                    .as_ref()
+                    .is_some_and(|base| position < base.position.get())
+                {
+                    state.fork_point = None;
+                }
                 state.commit_version = revision;
                 state.ngram_checkpoint = None;
                 if materialized_len.is_some_and(|length| position < length) {
@@ -238,6 +245,7 @@ impl SessionStore for NativeSessions<'_> {
         state.tokens.clear();
         state.ngram_checkpoint = None;
         state.last_access = last_access;
+        state.fork_point = None;
         state.generation = next_generation;
         state.commit_version = super::model::NativeSessionCommitVersion::initial();
         state.poison = None;

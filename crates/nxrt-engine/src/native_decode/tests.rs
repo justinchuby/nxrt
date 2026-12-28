@@ -8424,6 +8424,28 @@ fn native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv() -> 
         changed_state.cpu_kv_snapshot(),
         reference_state.cpu_kv_snapshot()
     );
+    drop(reference_state);
+
+    // Rebuilding KV for another input is legal, but cannot authorize
+    // promotion into the parent even with exactly the same token prefix.
+    let base = reference.native_session_version(reference_source)?;
+    let position = reference.session_position(reference_source)?;
+    let plan = reference.prepare_session_fork(reference_source, position)?;
+    let candidate = reference.fork_session(plan)?;
+    let prefix = reference.native_sessions[&reference_source].tokens.clone();
+    reference
+        .native_session
+        .as_mut()
+        .unwrap()
+        .leave_request_bindings();
+    bind(&mut reference, 10.0)?;
+    reference.generate_in_session(candidate, request(&prefix))?;
+    let rebound = reference.checkpoint_native_session(candidate)?;
+    let error = reference
+        .promote_native_session_checkpoint(base, &rebound)
+        .unwrap_err();
+    assert!(error.to_string().contains("fork point"), "{error:#}");
+    assert_eq!(reference.native_session_version(reference_source)?, base);
     Ok(())
 }
 

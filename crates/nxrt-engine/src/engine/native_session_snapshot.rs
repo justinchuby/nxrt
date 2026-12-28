@@ -9,6 +9,7 @@ use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 /// The immutable boundary is tied to its original physical decoder.
 #[derive(Clone)]
 pub struct NativeSessionCheckpoint {
+    pub(super) fork_point: Option<std::rc::Rc<model::NativeForkPoint>>,
     pub(super) version: NativeSessionVersion,
     pub(super) tokens: TokenIds,
     pub(super) boundary: NativeCheckpointBoundary,
@@ -208,6 +209,7 @@ impl Engine {
             );
             let boundary = native.capture_cuda_session_boundary(identity)?;
             return Ok(NativeSessionCheckpoint {
+                fork_point: None,
                 version: NativeSessionVersion::capture(self.session_fork_origin, session, logical),
                 tokens: logical.tokens.clone(),
                 boundary: NativeCheckpointBoundary::Cuda(std::rc::Rc::new(boundary)),
@@ -338,6 +340,7 @@ impl Engine {
             .native_sessions
             .get_mut(&target)
             .expect("admitted checkpoint owner");
+        logical.fork_point = checkpoint.fork_point.clone();
         logical.tokens = tokens;
         logical.retained_execution = None;
         logical.ngram_checkpoint = ngram;
@@ -345,6 +348,87 @@ impl Engine {
         logical.last_access = stamp;
         self.native_active_session = Some(target);
         Ok(())
+    }
+
+    /// Adopt the selected exact Host checkpoint of a direct child. The parent
+    /// must still be at the version from which that child forked. A pin remains
+    /// selectable after the child advances or closes. The child is never mutated.
+    /// For partial acceptance, select a checkpoint captured at the accepted cut.
+    /// Promote nested branches one edge at a time, from the leaves inward.
+    pub fn promote_native_session_checkpoint(
+        &mut self,
+        expected_parent: NativeSessionVersion,
+        selected: &NativeSessionCheckpoint,
+    ) -> anyhow::Result<NativeSessionVersion> {
+        self.require_native_snapshot_backend()?;
+        let target = expected_parent.session_id();
+        let parent = self
+            .native_sessions
+            .get(&target)
+            .filter(|state| {
+                NativeSessionVersion::capture(self.session_fork_origin, target, state)
+                    == expected_parent
+            })
+            .ok_or(NativeSessionConflict { session: target })?;
+        require_healthy(target, parent)?;
+        let point = selected.fork_point.as_ref().context(
+            "Native checkpoint has no preserved fork point. Select a committed continuation of the original fork"
+        )?;
+        anyhow::ensure!(
+            point.parent == expected_parent
+                && selected.version.origin == self.session_fork_origin
+                && point.position.get() == parent.tokens.len()
+                && selected
+                    .tokens
+                    .as_slice()
+                    .starts_with(parent.tokens.as_slice()),
+            "Native checkpoint does not extend this exact parent version. Select a direct child of the unchanged parent"
+        );
+        let NativeCheckpointBoundary::Host(boundary) = &selected.boundary else {
+            anyhow::bail!("Native promotion requires a complete Host fork checkpoint");
+        };
+        anyhow::ensure!(
+            boundary.snapshot().len() >= point.materialized
+                && boundary.snapshot().conditioning_identity() == point.conditioning,
+            "Native checkpoint lost the fork cursor or changed conditioning. Select a continuation with the original bindings"
+        );
+        let next = self.next_native_commit_version(target)?;
+        let native = self
+            .native_session
+            .as_mut()
+            .context("Native promotion requires the original decoder")?;
+        boundary.prepare_host_cut(native, selected.tokens.len())?;
+        native.validate_past_snapshot(boundary.snapshot())?;
+        let retained = if self.native_active_session == Some(target) {
+            self.install_native_physical_boundary(target, boundary.proposer(), |native| {
+                boundary.restore_exact(native)
+            })?;
+            None
+        } else {
+            // Keep the live decoder and its owner untouched. A dormant
+            // destination only needs another reference to this funded cut.
+            boundary
+                .proposer()
+                .validate(self.native_proposer.as_ref())?;
+            Some(boundary.clone())
+        };
+        let stamp = self.touch_native_session();
+        let parent = self
+            .native_sessions
+            .get_mut(&target)
+            .expect("exclusive parent admission");
+        parent.tokens = selected.tokens.clone();
+        parent.retained_execution = retained;
+        // Derived lookup tables belong to the child's owner identity.
+        parent.ngram_checkpoint = None;
+        parent.last_access = stamp;
+        parent.commit_version = next;
+        // Preserve the parent's own edge for a subsequent nested promotion.
+        Ok(NativeSessionVersion::capture(
+            self.session_fork_origin,
+            target,
+            parent,
+        ))
     }
 
     /// Copy the committed executable state of the currently materialized
@@ -429,6 +513,9 @@ impl Engine {
             .native_sessions
             .get_mut(&target)
             .expect("exclusive restore admission retains destination");
+        // An imported state can duplicate the tokens without descending from
+        // the fork's semantic state. Only same-owner checkpoints carry proof.
+        logical.fork_point = None;
         logical.tokens = snapshot.tokens;
         logical.retained_execution = None;
         logical.ngram_checkpoint = None;

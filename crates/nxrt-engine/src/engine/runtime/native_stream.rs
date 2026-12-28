@@ -176,6 +176,7 @@ impl Engine {
         quantum: crate::pipeline::StreamingQuantum,
         turn: &mut Option<NativeDecoderTurnParticipant>,
         next_version: super::super::model::NativeSessionCommitVersion,
+        breaks_fork: bool,
         history_scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<(
         crate::CommittedTokenBatch,
@@ -218,7 +219,7 @@ impl Engine {
         self.native_sessions
             .get_mut(&id)
             .expect("exclusive Native quantum retains its owner")
-            .commit_version = next_version;
+            .commit_turn(next_version, breaks_fork);
         let committed = prepared_quantum.commit(commit.finish(), physical)?;
         let (history, map, events, pcm, continuation) = committed.into_parts();
         let stamp = self.touch_native_session();
@@ -499,6 +500,7 @@ impl Engine {
                 native.bind_logical_state(identity)?;
                 self.native_active_session = Some(id);
                 NativePreparedSessionPrompt {
+                    breaks_fork: true,
                     prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
                     pending_prefix: None,
                 }
@@ -506,6 +508,7 @@ impl Engine {
                 turn.as_ref().map(|turn| &turn.baseline)
             {
                 NativePreparedSessionPrompt {
+                    breaks_fork: false,
                     prefix: crate::decode_loop::PreparedPrompt::Exact {
                         tokens: candidate.position(),
                     },
@@ -579,6 +582,7 @@ impl Engine {
                     quantum,
                     &mut turn,
                     next_version,
+                    prepared.breaks_fork,
                     &history_scope,
                 )?;
                 let speculative_stats = self.last_speculative_stats;

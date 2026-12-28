@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct NativePreparedSessionPrompt {
+    pub(super) breaks_fork: bool,
     pub(super) prefix: crate::decode_loop::PreparedPrompt,
     pub(super) pending_prefix: Option<PendingNativePrefix>,
 }
@@ -304,6 +305,19 @@ impl Engine {
             resume_from = 0;
         }
 
+        // Only the inherited decoder cut can establish ancestry. A later
+        // cache hit under equal tokens cannot recover lost promotion rights.
+        // The common-prefix scan covered the physical rows. Check the pending
+        // logical suffix as well, even when it is not materialized yet.
+        let breaks_fork = state.fork_point.as_ref().is_some_and(|point| {
+            let pending = point.materialized..point.position.get();
+            !active_matches
+                || options.cold_start
+                || resume_from < point.materialized
+                || native.conditioning_identity() != point.conditioning
+                || prompt_tokens.get(pending.clone()) != state.tokens.as_slice().get(pending)
+        });
+
         let mut prepared_boundary = false;
         let mut evaluated_semantic_prefix = None;
         let mut semantic_key = None;
@@ -564,6 +578,7 @@ impl Engine {
         }
 
         Ok(NativePreparedSessionPrompt {
+            breaks_fork,
             prefix: evaluated_semantic_prefix.unwrap_or(
                 crate::decode_loop::PreparedPrompt::Reused {
                     tokens: resume_from,
@@ -871,6 +886,7 @@ impl Engine {
         }
 
         let mut pending_prefix = None;
+        let mut breaks_fork = false;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
             if !disposable {
                 self.connector.reset_stats();
@@ -886,11 +902,13 @@ impl Engine {
                 native.bind_logical_state(identity)?;
                 self.native_active_session = Some(session_id);
                 NativePreparedSessionPrompt {
+                    breaks_fork: true,
                     prefix: crate::decode_loop::PreparedPrompt::Reused { tokens: 0 },
                     pending_prefix: None,
                 }
             } else if let NativeTurnBaseline::Resident { candidate, .. } = &turn.baseline {
                 NativePreparedSessionPrompt {
+                    breaks_fork: false,
                     prefix: crate::decode_loop::PreparedPrompt::Exact {
                         tokens: candidate.position(),
                     },
@@ -908,6 +926,7 @@ impl Engine {
             if matches!(target, NativeSessionTarget::Conversation(_)) && speculation.is_none() {
                 turn.retain_exact_cpu_baseline(self, prompt_tokens, &mut prepared.prefix)?;
             }
+            breaks_fork = prepared.breaks_fork;
             pending_prefix = prepared.pending_prefix;
 
             let mut result = {
@@ -1111,8 +1130,10 @@ impl Engine {
                     .native_sessions
                     .get_mut(&session_id)
                     .expect("exclusive Native commit retains its logical owner")
-                    .commit_version =
-                    next_version.expect("non-disposable turn admitted its version");
+                    .commit_turn(
+                        next_version.expect("non-disposable turn admitted its version"),
+                        breaks_fork,
+                    );
                 let (result, history, map) = prepared.complete(committed)?;
                 // Staging validation and cancellation must finish before any
                 // durable history or retention policy changes. The exclusive

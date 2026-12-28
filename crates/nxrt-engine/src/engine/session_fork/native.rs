@@ -162,6 +162,7 @@ impl Engine {
                 snapshot_error(source, format!("validate complete Host cut: {error:#}"))
             })?;
         Ok(crate::engine::NativeSessionCheckpoint {
+            fork_point: logical.fork_point.clone(),
             version,
             tokens,
             boundary: super::super::native_session_snapshot::NativeCheckpointBoundary::Host(
@@ -376,6 +377,12 @@ impl Engine {
         self.native_sessions.insert(
             child,
             NativeSessionState {
+                fork_point: Some(std::rc::Rc::new(crate::engine::model::NativeForkPoint {
+                    parent: prepared.version,
+                    position,
+                    materialized: prepared.boundary.snapshot().len(),
+                    conditioning: prepared.boundary.snapshot().conditioning_identity(),
+                })),
                 prefix_scope,
                 commit_version: NativeSessionCommitVersion::initial(),
                 retained_execution: Some(prepared.boundary),
