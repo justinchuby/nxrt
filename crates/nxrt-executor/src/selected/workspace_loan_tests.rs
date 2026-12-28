@@ -137,10 +137,9 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
         .buffer
         .as_ptr();
     let callbacks = books.callbacks();
-    executor.slot_capture[1].device_graph_token = Some(DeviceGraphToken::new(
-        executor.graph_owner,
-        DeviceGraphSlot::Verify,
-        1,
+    executor.slot_capture[1].device_graph = Some(DeviceGraphRegistration::new(
+        &executor.ep,
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
     ));
     ep.workspace_bytes.store(64, Ordering::Relaxed);
     let error = executor.run(&inputs).unwrap_err().to_string();
@@ -158,7 +157,7 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
     );
     assert_eq!(books.callbacks(), callbacks);
     assert_children_returned_owners(&executor);
-    executor.slot_capture[1].device_graph_token = None;
+    executor.slot_capture[1].device_graph = None;
     executor.run(&inputs).unwrap();
     assert_eq!(books.used(Tier::Host), 128);
     drop(executor);

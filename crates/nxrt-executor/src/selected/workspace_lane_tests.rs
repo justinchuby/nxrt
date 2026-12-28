@@ -183,14 +183,13 @@ fn any_lane_pin_keeps_both_completed_lifetimes_out_of_pressure() {
     assert_eq!(registry.reclaim(192).unwrap(), 0);
     assert_eq!(books.used(Tier::Host), 192);
     executor.set_pin_workspace_lane(false);
-    executor.slot_capture[1].device_graph_token = Some(DeviceGraphToken::new(
-        executor.graph_owner,
-        DeviceGraphSlot::Verify,
-        1,
+    executor.slot_capture[1].device_graph = Some(DeviceGraphRegistration::new(
+        &executor.ep,
+        DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
     ));
     executor.release_workspaces().unwrap();
     assert_eq!(registry.reclaim(192).unwrap(), 0);
-    executor.slot_capture[1].device_graph_token = None;
+    executor.slot_capture[1].device_graph = None;
     executor.release_workspaces().unwrap();
     assert_eq!(registry.reclaim(192).unwrap(), 192);
     assert_eq!(books.used(Tier::Host), 0);

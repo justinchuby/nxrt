@@ -694,13 +694,16 @@ impl Executor {
                             ep.begin_owned_device_graph_capture(
                                 self.graph_owner,
                                 self.graph_slot,
-                                self.cap().device_graph_token,
+                                self.cap().device_graph_token(),
                                 &kernels,
                                 resources,
                             )?
                         };
-                        self.cap_mut().device_graph_token = Some(token);
                         let capture_guard = SegmentCaptureGuard::arm(ep.as_ref(), token);
+                        // Every segment of a recording shares its exact installation.
+                        self.cap_mut()
+                            .device_graph
+                            .get_or_insert_with(|| DeviceGraphRegistration::new(&ep, token));
                         for pi in seg.start..seg.end {
                             let node_id = self.plan[pi].node_id;
                             if let Err(error) = self.exec_plan_node(
@@ -747,7 +750,7 @@ impl Executor {
                         if let Some(executable) = &self.cap().device_graph_executable {
                             executable.replay_segment(seg.graph_index)?;
                         } else {
-                            let token = self.cap().device_graph_token.ok_or_else(|| {
+                            let token = self.cap().device_graph_token().ok_or_else(|| {
                                 RuntimeError::Internal(
                                     "segmented replay has no executor-owned graph token".into(),
                                 )

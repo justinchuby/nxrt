@@ -2266,7 +2266,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    let first_token = first.cap().device_graph_token.unwrap();
+    let first_token = first.cap().device_graph_token().unwrap();
     let first_executable = first
         .cap()
         .device_graph_executable
@@ -2278,7 +2278,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    let second_token = second.cap().device_graph_token.unwrap();
+    let second_token = second.cap().device_graph_token().unwrap();
     let second_executable = second
         .cap()
         .device_graph_executable
@@ -2316,7 +2316,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    let recaptured = first.cap().device_graph_token.unwrap();
+    let recaptured = first.cap().device_graph_token().unwrap();
     assert!(!first_executable.is_live());
     assert!(second_executable.is_live());
     assert_eq!(recaptured.owner(), first_token.owner());
@@ -2336,7 +2336,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         error.to_string().contains("logical/physical shape"),
         "same-allocation logical shape change must invalidate replay: {error}"
     );
-    assert_eq!(first.cap().device_graph_token, None);
+    assert_eq!(first.cap().device_graph_token(), None);
 
     first_bindings[2].set_logical_shape(vec![1, 32]).unwrap();
     assert!(matches!(
@@ -2350,6 +2350,42 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         DeviceGraphReplayResult::Replayed
     );
     first_bindings[2].read_bytes_range(0, 4).unwrap();
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn cuda_dropping_one_shared_port_retires_only_the_graphs_that_recorded_it() {
+    let cuda = Arc::new(nxrt_ep_cuda::CudaExecutionProvider::new_default().unwrap());
+    let (mut primary, mut shared) = sealed_bqmoe_cuda_executor(cuda.clone());
+    let (mut verify, _) = sealed_bqmoe_cuda_executor(cuda.clone());
+    let (mut independent, mut own) = sealed_bqmoe_cuda_executor(cuda);
+    verify.set_graph_slot(DeviceGraphSlot::Verify).unwrap();
+    let capture = |executor: &mut Executor, bindings: &mut [DeviceIoBinding]| {
+        assert!(matches!(
+            executor
+                .try_capture_with_device_bindings(&[], bindings)
+                .unwrap(),
+            DeviceGraphCaptureResult::Captured(_)
+        ));
+        bindings[2].read_bytes_range(0, 4).unwrap();
+        executor
+            .cap()
+            .device_graph_executable
+            .clone()
+            .expect("sealed CUDA graph")
+    };
+    let first = capture(&mut primary, &mut shared);
+    let second = capture(&mut verify, &mut shared);
+    let third = capture(&mut independent, &mut own);
+    assert!(first.is_live() && second.is_live() && third.is_live());
+    drop(shared.remove(0));
+    assert!(!first.is_live() && !second.is_live());
+    assert!(third.is_live());
+    assert_eq!(
+        independent.replay_device_graph(&mut own).unwrap(),
+        DeviceGraphReplayResult::Replayed
+    );
+    own[2].read_bytes_range(0, 4).unwrap();
 }
 
 #[cfg(feature = "gpu-tests")]

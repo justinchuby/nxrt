@@ -655,6 +655,48 @@ impl ExternalMemorySpec {
     }
 }
 
+/// One exact graph generation shared by its executor and every captured
+/// binding. Dropping any participant must revoke this generation before
+/// releasing its addresses. Failed retirement remains retryable.
+#[doc(hidden)]
+pub struct DeviceGraphRegistration {
+    token: DeviceGraphToken,
+    provider: Arc<dyn ExecutionProvider>,
+    retired: std::sync::Mutex<bool>,
+}
+
+impl DeviceGraphRegistration {
+    pub fn new(provider: &Arc<dyn ExecutionProvider>, token: DeviceGraphToken) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            provider: Arc::clone(provider),
+            retired: std::sync::Mutex::new(false),
+        })
+    }
+
+    pub fn token(&self) -> DeviceGraphToken {
+        self.token
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.lock().is_ok_and(|retired| *retired)
+    }
+
+    pub fn retire(&self) -> nxrt_ep_api::Result<bool> {
+        // Several bindings can be dropped on different threads. No participant
+        // may free its storage while another is still revoking the graph.
+        let mut retired = self.retired.lock().map_err(|_| nxrt_ep_api::EpError::KernelFailed(
+            "device graph retirement panicked. Quarantine the captured storage and recreate the provider".into(),
+        ))?;
+        if *retired {
+            return Ok(false);
+        }
+        let live = self.provider.reset_owned_device_graph(self.token)?;
+        *retired = true;
+        Ok(live)
+    }
+}
+
 /// Persistent tensor storage with checked device I/O and completion.
 ///
 /// ```compile_fail
@@ -683,9 +725,9 @@ pub struct DeviceIoBinding {
     retained_owner: Option<PersistentInputBacking>,
     allocator: Arc<dyn ExecutionProvider>,
     transfer_stats: DeviceBindingTransferStats,
-    /// Most recent graph generation that captured this address. A stale token
-    /// cannot reset another executor's graph.
-    device_graph_token: Option<DeviceGraphToken>,
+    /// The same address can participate in several slots and executors.
+    /// Ordinary uncaptured bindings need no heap storage for this list.
+    captured_graphs: Vec<Arc<DeviceGraphRegistration>>,
     /// Setup-time registered owner of this binding's sticky validation slot.
     validation_registration: Option<DeviceValidationRegistration>,
     /// Exact deferred-validation generation whose output was submitted into
@@ -778,7 +820,7 @@ impl DeviceIoBinding {
             retained_owner: None,
             allocator,
             transfer_stats: DeviceBindingTransferStats::default(),
-            device_graph_token: None,
+            captured_graphs: Vec::new(),
             validation_registration: Some(validation_registration),
             device_validation: None,
         })
@@ -876,7 +918,7 @@ impl DeviceIoBinding {
             retained_owner: None,
             allocator,
             transfer_stats: DeviceBindingTransferStats::default(),
-            device_graph_token: None,
+            captured_graphs: Vec::new(),
             validation_registration: Some(validation_registration),
             device_validation: None,
         })
@@ -1056,10 +1098,13 @@ impl DeviceIoBinding {
     }
 
     /// # Safety
-    /// The token must identify the graph that captured this binding's address.
+    /// The registration must identify the graph that captured this binding's
+    /// address on its allocation provider.
     #[doc(hidden)]
-    pub unsafe fn set_device_graph_token(&mut self, token: DeviceGraphToken) {
-        self.device_graph_token = Some(token);
+    pub unsafe fn register_device_graph(&mut self, graph: &Arc<DeviceGraphRegistration>) {
+        debug_assert!(Arc::ptr_eq(&self.allocator, &graph.provider));
+        self.captured_graphs.retain(|old| !old.is_retired());
+        self.captured_graphs.push(Arc::clone(graph));
     }
 
     #[doc(hidden)]
@@ -1648,14 +1693,14 @@ impl Drop for DeviceIoBinding {
                     }
                 }
             }
-            if let Some(token) = self.device_graph_token.take()
-                && let Err(error) = self.allocator.reset_owned_device_graph(token)
-            {
-                safe_to_release = false;
-                eprintln!(
-                    "[nxrt-session] device binding drop could not retire its captured \
-                     graph generation: {error}"
-                );
+            for graph in &self.captured_graphs {
+                if let Err(error) = graph.retire() {
+                    safe_to_release = false;
+                    eprintln!(
+                        "[nxrt-session] device binding drop could not retire captured graph {:?}: {error}",
+                        graph.token()
+                    );
+                }
             }
             if let Some(owner) = self.retained_owner.take() {
                 if !safe_to_release {

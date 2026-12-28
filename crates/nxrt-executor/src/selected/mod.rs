@@ -92,7 +92,9 @@ use nxrt_tensor::input::RunInput;
 use nxrt_tensor::sequence::{
     ConcatPlan, SeqTensor, SequenceError, SequenceValue, SplitSpec, split_tensor, stack_new_axis,
 };
-use nxrt_tensor::tensor::{DeviceBindingSpec, DeviceIoBinding, Tensor, TensorBackingOwner};
+use nxrt_tensor::tensor::{
+    DeviceBindingSpec, DeviceGraphRegistration, DeviceIoBinding, Tensor, TensorBackingOwner,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExecutorResourceOwnership {
@@ -796,14 +798,14 @@ impl Executor {
         }
         let mut graphs_reset = true;
         for cap in &mut self.slot_capture {
-            if let Some(token) = cap.device_graph_token {
+            if let Some(graph) = &cap.device_graph {
                 match cleanup_provider_call(
                     self.ep.as_ref(),
                     "resetting an owned device graph",
-                    || self.ep.reset_owned_device_graph(token),
+                    || graph.retire(),
                 ) {
                     Ok(_) => {
-                        cap.device_graph_token = None;
+                        cap.device_graph = None;
                         cap.device_graph_executable = None;
                     }
                     Err(error) => {

@@ -4027,7 +4027,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             .contains("injected graph install failure")
     );
     assert!(!*state.capturing.lock().unwrap());
-    assert!(exec.cap().device_graph_token.is_none());
+    assert!(exec.cap().device_graph.is_none());
 
     *state.report_extra_segment.lock().unwrap() = true;
     let Err(error) = exec.try_capture_with_device_bindings(&[], &mut bindings) else {
@@ -4035,7 +4035,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
     };
     assert!(error.to_string().contains("retained graph has 2 live segments"));
     assert!(state.sealed.lock().unwrap().is_none());
-    assert!(exec.cap().device_graph_token.is_none());
+    assert!(exec.cap().device_graph.is_none());
     assert!(exec.cap().device_graph_executable.is_none());
 
     // Step 2: segmented capture (segment 0: AddOne + UnsqueezeView; seam: EagerDouble).
@@ -4091,7 +4091,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
             DeviceGraphReplayResult::NotExecuted,
         );
         assert_eq!(read_f32(&mut bindings[1]), vec![-1.0, -2.0]);
-        assert!(exec.cap().device_graph_token.is_none());
+        assert!(exec.cap().device_graph.is_none());
         assert!(exec.cap().device_graph_executable.is_none());
         assert!(!executable.is_live());
         exec.run_with_device_bindings(&[], &mut bindings).unwrap();
@@ -4124,7 +4124,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         !*state.capturing.lock().unwrap(),
         "the guard retries abort on drop"
     );
-    let token = exec.cap().device_graph_token.unwrap();
+    let token = exec.cap().device_graph_token().unwrap();
     assert_eq!(state.installation.lock().unwrap().1, Some(token));
     drop(bindings);
     assert!(state.installation.lock().unwrap().1.is_none());

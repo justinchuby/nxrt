@@ -23,7 +23,7 @@ pub(super) enum WorkspaceReplacement {
 impl WorkspaceReplacement {
     pub(super) fn for_captures(captures: &[SlotCaptureState]) -> Self {
         if captures.iter().any(|capture| {
-            capture.device_graph_token.is_some()
+            capture.device_graph.is_some()
                 || capture.capture_schedule.as_ref().is_some_and(|schedule| {
                     schedule.segments.iter().any(|segment| segment.captured)
                 })

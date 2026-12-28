@@ -54,8 +54,8 @@ impl<T> ParkedViewVec<T> {
 /// single-field layout.
 #[derive(Default)]
 pub(crate) struct SlotCaptureState {
-    /// Exact provider installation token for this executor/slot.
-    pub(super) device_graph_token: Option<DeviceGraphToken>,
+    /// Shared retirement of one provider installation and its bound addresses.
+    pub(super) device_graph: Option<Arc<DeviceGraphRegistration>>,
     /// Direct replay of a sealed installation; the token remains its retirement key.
     pub(super) device_graph_executable: Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>,
     /// Exact provider-artifact requirement captured with this graph.
@@ -106,6 +106,12 @@ pub(crate) struct SlotCaptureState {
     /// genuinely-capturable ops still fold. Grows monotonically within an
     /// executor: a kernel that breaks recording once breaks it every time.
     pub(super) capture_quarantine_ops: HashSet<(String, String)>,
+}
+
+impl SlotCaptureState {
+    pub(super) fn device_graph_token(&self) -> Option<DeviceGraphToken> {
+        self.device_graph.as_ref().map(|graph| graph.token())
+    }
 }
 
 /// Precomputed static shape-exposure policy for one graph input binding.
