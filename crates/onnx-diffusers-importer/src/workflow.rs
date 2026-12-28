@@ -17,9 +17,7 @@ use nxrt_mobius::{
         schedule::EditStrength,
     },
 };
-use onnx_transformers_importer::{
-    ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
-};
+use onnx_transformers_importer::{ImportOptions, import_clip_text_conditioning};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -1131,18 +1129,10 @@ fn conditioning(
             &root.join(folder),
             admission.clone(),
             text_options(),
-            std::num::NonZeroUsize::MIN,
+            xl.then_some(std::num::NonZeroUsize::MIN),
         )
     };
-    let encoder = if xl {
-        tower("text_encoder")?
-    } else {
-        import_clip_text_checkpoint(
-            &root.join("text_encoder"),
-            admission.clone(),
-            text_options(),
-        )?
-    };
+    let encoder = tower("text_encoder")?;
     let second = xl.then(|| tower("text_encoder_2")).transpose()?;
     let seq = encoder.max_sequence_length;
     ensure!(
