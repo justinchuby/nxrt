@@ -743,6 +743,12 @@ An owned `capture_native_session` still takes an independent copy. File
 metadata, target initialization and rollback can require separate grants.
 
 Host-state decoders retain complete dormant boundaries during owner switches.
+A new request can restore dormant KV only when its resolved conditioning
+matches. Disabling an adapter selects the base model. Supply the full prompt
+to recompute it under the new conditions. The decoder restores semantic node
+progression and skips loading incompatible KV. An explicit checkpoint restore
+outside a request can still install the saved boundary before inputs are bound.
+
 Ordinary graphs without declared semantic node participants may discard that
 advisory cache on an explicit Host-tier capacity refusal and keep their existing
 ordinary replay path. Required semantic-owner capture is admitted before a cold
