@@ -1,6 +1,6 @@
 //! Lower input-typed FP16 group statistics and affine application to MIL.
 
-use super::{Builder, Float16, Node, Result, Tensor, error};
+use super::{Builder, Node, Result, Tensor, error};
 use nxrt_ep_ops::group_normalization::declared_stash_type;
 
 pub(super) fn lower(b: &Builder, node: &Node, opset: u64, args: &[Tensor]) -> Result<Tensor> {
@@ -77,19 +77,12 @@ pub(super) fn lower(b: &Builder, node: &Node, opset: u64, args: &[Tensor]) -> Re
     let x_grouped = b
         .reshape(x, [*batch, groups, width_for(groups)?])
         .map_err(error)?;
-    let result = (|| {
-        let mean = b.reduction_mean(&x_grouped, &[-1])?;
-        let squares = b.multiplication(&x_grouped, &x_grouped)?;
-        let mean_of_squares = b.reduction_mean(&squares, &[-1])?;
-        let square_of_mean = b.multiplication(&mean, &mean)?;
-        let variance = b.subtraction(&mean_of_squares, &square_of_mean)?;
-        let epsilon = b.constant_with_bytes(&epsilon.to_le_bytes(), [1], Float16)?;
-        let stabilized = b.addition(&variance, &epsilon)?;
-        let std = b.square_root(&stabilized)?;
-        let centered = b.subtraction(&x_grouped, &mean)?;
-        b.division(&centered, &std)
-    })()
-    .map_err(error)?;
+    // Normalize each flattened group together. E[x²] - E[x]² can overflow
+    // or cancel in FP16 even when every centered value is small. The channel
+    // affine follows the reshape because its axis differs from the reduction.
+    let result = b
+        .layer_norm(&x_grouped, &[-1], None, None, epsilon.to_f32())
+        .map_err(error)?;
     let result = b
         .reshape(
             &result,
