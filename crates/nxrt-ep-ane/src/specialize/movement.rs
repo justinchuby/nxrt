@@ -206,8 +206,6 @@ impl Compiler<'_> {
     }
 }
 
-/// Fold an immutable bias table at compilation. MIL only accepts dynamic
-/// UInt16 gather indices, so embed the selected values in the program.
 pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
     let indices = constant(g, input(n, 1)?, DataType::Int64)?;
     let [len] = indices.dims[..] else {
@@ -326,6 +324,67 @@ pub(super) fn embedding(
     })
 }
 
+fn fixed_indices<'a>(
+    g: &'a Source<'_>,
+    id: ValueId,
+    bound: usize,
+) -> Result<impl Iterator<Item = Result<usize>> + 'a> {
+    let table = constant(g, id, DataType::Int64)?;
+    Ok(table.data.chunks_exact(8).map(move |bytes| {
+        let v = i64::from_le_bytes(bytes.try_into().unwrap());
+        nxrt_ir::try_resolve_axis(v, bound).ok_or_else(|| "Gather index outside source".into())
+    }))
+}
+
+// Keep runtime activations on device. Coalesce contiguous selections and
+// bound MIL graph growth even when the index vector is very long.
+pub(super) fn gather_runs(g: &Source, b: &Builder, n: &Node, x: Tensor) -> Result<Tensor> {
+    let id = input(n, 1)?;
+    let [len] = dims(g, id)?[..] else {
+        return Err("runtime Gather requires a fixed index vector".into());
+    };
+    let mut shape = dims(g, input(n, 0)?)?;
+    let a = axis(n, shape.len())?;
+    if shape != x.shape() || len == 0 {
+        return Err("fixed Gather requires untiled data and nonempty indices".into());
+    }
+    let bound = shape[a];
+    shape[a] = len;
+    if dims(g, n.outputs()[0].unwrap())? != shape {
+        return Err("fixed Gather output shape mismatch".into());
+    }
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for index in fixed_indices(g, id, bound)? {
+        let i = index?;
+        if let Some(last) = runs.last_mut()
+            && last.end == i
+        {
+            last.end += 1;
+        } else if runs.len() < 16 {
+            runs.push(i..i + 1);
+        } else {
+            return Err("fixed Gather exceeds 16 contiguous runs".into());
+        }
+    }
+    let mut parts = Vec::with_capacity(runs.len());
+    let mut start = vec![0; shape.len()];
+    for run in runs {
+        start[a] = run.start;
+        shape[a] = run.len();
+        parts.push(if run.len() == bound {
+            x
+        } else {
+            b.slice(&x, &start, &shape)?
+        });
+    }
+    match parts.as_slice() {
+        [only] => Ok(*only),
+        _ => Ok(b.concat(&parts.iter().collect::<Vec<_>>(), a, false)?),
+    }
+}
+
+/// Fold an immutable bias table at compilation. MIL only accepts dynamic
+/// UInt16 gather indices, so embed the selected values in the program.
 pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
     let data = input(n, 0)?;
     let [rows, width] = dims(g, data)?[..] else {
@@ -346,15 +405,7 @@ pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
         return Err(format!("expected Gather axis {axis} output {shape:?}").into());
     }
     let values = floats(g, data)?;
-    let table = constant(g, id, DataType::Int64)?;
-    let indices = table
-        .data
-        .chunks_exact(8)
-        .map(|bytes| {
-            let v = i64::from_le_bytes(bytes.try_into().unwrap());
-            nxrt_ir::try_resolve_axis(v, bound).ok_or("Gather index outside source")
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let indices = fixed_indices(g, id, bound)?.collect::<Result<Vec<_>>>()?;
     if axis == 0 {
         return embed(
             b,

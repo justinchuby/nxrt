@@ -2704,7 +2704,13 @@ fn reverse_softplus(indices: &[i64]) -> Graph {
 #[test]
 fn reverse_requires_full_permutation() {
     assert!(plan(&reverse_softplus(&[3, 2, 1, 0])).is_ok());
-    assert!(plan(&reverse_softplus(&[3, 2, 1, 1])).is_err());
+    let p = plan(&reverse_softplus(&[3, 2, 1, 1])).unwrap();
+    let program = p
+        .graph
+        .program(&p.outputs, &[ane::DataType::Float16])
+        .unwrap();
+    assert!(!program.mil().unwrap().text.contains("reverse("));
+    assert!(plan(&reverse_softplus(&[3, 2, 1, 4])).is_err());
 }
 #[test]
 #[ignore = "requires Apple Neural Engine"]
@@ -5404,4 +5410,35 @@ fn native_infinite_attention_bias_keeps_hidden_rows_zero() {
         );
         assert_eq!(head[8..], [0.; 8]);
     }
+}
+
+fn fixed_gather(indices: &[i64]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([3, 1, 7]));
+    g.add_input(x);
+    let idx = weight(&mut g, DataType::Int64, &[indices.len()], indices);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[x, idx],
+        &[indices.len(), 1, 7],
+        &[("axis", Attribute::Int(-3))],
+    );
+    g.add_output(y);
+    g
+}
+#[test]
+fn fixed_gather_bounds_runs_and_checks_indices() {
+    plan(&fixed_gather(&[1, 2, -3, 1])).unwrap();
+    assert!(plan(&fixed_gather(&[-4])).is_err());
+    assert!(plan(&fixed_gather(&[1; 17])).is_err());
+    plan(&fixed_gather(&[0, 1, 2].repeat(8))).unwrap();
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_fixed_gather_preserves_run_order_and_duplicates() {
+    let data = (0..21).map(|i| i as f32).collect::<Vec<_>>();
+    let y = run_native(fixed_gather(&[1, 2, -3, 1]), &[&data]);
+    assert_eq!(y[0], [&data[7..], &data[..14]].concat());
 }
