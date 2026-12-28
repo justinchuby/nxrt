@@ -103,9 +103,15 @@ Repeat for each learned graph using its exported filename. For RGB edits,
 bind both `encoder.onnx` and `vae.onnx` to the same VAE SafeTensors file.
 Each graph selects its own tensors by name from that file. Policy graphs
 such as the sampler do not require checkpoint bindings. For concurrent
-Native CPU requests, call `Engine::invocation_worker_factory()` on the
-loaded workflow and `build_worker()` on each additional owner thread.
+invocation-local Native Host workflows, call `Engine::invocation_worker_factory()`
+on the loaded workflow and `build_worker()` on each additional owner thread.
 Each worker has its own sessions and shares immutable initializer stores.
+This includes Host I/O component plugins configured via `WorkflowPlugins`
+(the CLI's `--component-plugins`). The `native-cpu` prefix identifies the
+Host execution path. Check the component assignments in
+`execution_provider_status()` on each worker to verify accelerator routing.
+Dedicated device execution and persistent kernel state are excluded from
+this factory.
 
 ## Inspect a snapshot
 
