@@ -22,12 +22,21 @@ use crate::spatial::{Bindings, SpatialProfile};
 use config::Config;
 
 pub type UnetGraph = ComponentGraph;
+impl Config {
+    fn video_profile(&self) -> Option<VideoUnet> {
+        self.motion
+            .as_ref()
+            .map(|m| m.geometry)
+            .or_else(|| self.temporal.as_ref().map(|t| t.geometry))
+    }
+}
 impl crate::spatial::SourceProfile for Config {
     fn compute_dtype(&self, stored: DataType) -> DataType {
         if self.lite.is_some()
             || self.audio.is_some()
-            || self.motion.is_some()
-            || self.temporal.is_some()
+            || self
+                .video_profile()
+                .is_some_and(|v| matches!(v.compute, VideoCompute::Float32))
         {
             DataType::Float32
         } else {
@@ -174,9 +183,19 @@ fn check_geometry(dims: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// Internal arithmetic for a video U-Net. Graph ports remain FP32.
+#[derive(Clone, Copy)]
+pub enum VideoCompute {
+    /// Use the original tensor precision throughout the denoiser.
+    Checkpoint,
+    /// Promote weights at graph execution for FP32 inference.
+    Float32,
+}
+
 /// Fixed clip geometry. The motion model accepts per-frame encoder states.
 #[derive(Clone, Copy)]
 pub struct VideoUnet {
+    pub compute: VideoCompute,
     pub batch: usize,
     pub frames: usize,
     pub height: usize,
@@ -227,6 +246,7 @@ impl VideoUnet {
             height,
             width,
             tokens,
+            ..
         } = self;
         let cross = c.cross.context("missing context width")?;
         check_geometry(&[
@@ -249,7 +269,7 @@ impl VideoUnet {
         };
         let sample = g.input(
             "sample",
-            dtype,
+            DataType::Float32,
             vec![
                 batch.into(),
                 first.into(),
@@ -262,7 +282,7 @@ impl VideoUnet {
         let contexts = if svd { batch } else { batch * frames };
         let text = g.input(
             "encoder_hidden_states",
-            dtype,
+            DataType::Float32,
             vec![contexts.into(), tokens.into(), cross.into()],
         )?;
         let extra = if let Some(time) = &c.temporal {
@@ -271,6 +291,9 @@ impl VideoUnet {
             None
         };
         let mut op = g.ops();
+        // Keep the public clip and conditioning ports in FP32.
+        let sample = op.cast(&sample, dtype)?;
+        let text = op.cast(&text, dtype)?;
         let x = if svd {
             sample
         } else {
@@ -300,6 +323,7 @@ impl VideoUnet {
         } else {
             op.transpose(&out, &[0, 2, 1, 3, 4])?
         };
+        let out = op.cast(&out, DataType::Float32)?;
         g.output("noise_pred", &out)?;
         bindings.finish(g.finish()?, inspected, admission)
     }
@@ -340,12 +364,13 @@ impl Bindings<'_, Config> {
         dim: usize,
         count: usize,
     ) -> Result<nxrt_mobius::builder::Value> {
-        let ids = g.input(name, self.dtype, vec![batch.into(), count.into()])?;
+        let ids = g.input(name, DataType::Float32, vec![batch.into(), count.into()])?;
         let mut op = g.ops();
         let ids = op.reshape_to(&ids, &[-1])?;
         let encoded = features(dim).forward(&mut op, ids)?;
         let d = dim * count;
         let rows = op.reshape_to(&encoded, &[batch as i64, d as i64])?;
+        let rows = op.cast(&rows, self.dtype)?;
         let width = self.config.time;
         let hidden = self
             .linear("add_embedding.linear_1", d, width, true)?

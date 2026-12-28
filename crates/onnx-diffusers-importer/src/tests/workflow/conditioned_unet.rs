@@ -138,6 +138,46 @@ fn weights(t: &mut TensorWriter<'_>, affine: bool, profile: Profile) {
     }
 }
 
+fn video_cases(references: [&[f32]; 2]) -> impl Iterator<Item = (usize, &[f32], VideoCompute)> {
+    references
+        .into_iter()
+        .enumerate()
+        .flat_map(|(case, expected)| {
+            [VideoCompute::Float32, VideoCompute::Checkpoint]
+                .map(move |compute| (case, expected, compute))
+        })
+}
+
+fn check_video_prediction(actual: &[f32], expected: &[f32], compute: VideoCompute, case: usize) {
+    assert_eq!(actual.len(), expected.len());
+    let mut error = 0.;
+    let mut energy = 0.;
+    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+        if matches!(compute, VideoCompute::Float32) {
+            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
+        }
+        error += (a - e).powi(2);
+        energy += e.powi(2);
+    }
+    // Compare the complete lower precision prediction against the same
+    // FP32 reference, including outputs close to zero.
+    let relative = (error / energy).sqrt();
+    let limit = if case == 0 { 0.005 } else { 0.04 };
+    assert!(relative < limit, "{case}: relative error {relative}");
+}
+
+fn check_video_weights(model: &UnetGraph, compute: VideoCompute) {
+    // The first spatial convolution should read the original weight
+    // directly only when the graph uses the checkpoint precision.
+    let g = &model.graph;
+    let conv = g.nodes().values().find(|n| n.op_type == "Conv").unwrap();
+    let w = conv.inputs()[1].unwrap();
+    assert_eq!(
+        g.initializers().contains_key(&w),
+        matches!(compute, VideoCompute::Checkpoint)
+    );
+}
+
 #[test]
 fn motion_prediction() -> Result<()> {
     let references: [&[f32]; 2] = [
@@ -164,7 +204,7 @@ fn motion_prediction() -> Result<()> {
             0.105218, 0.355453, 0.290531, 0.10931, -0.002415, -0.096483, -0.285634, -0.599093,
         ],
     ];
-    for (case, expected) in references.into_iter().enumerate() {
+    for (case, expected, compute) in video_cases(references) {
         let affine = case == 1;
         let batch = case + 1;
         let b = batch as i64;
@@ -217,6 +257,7 @@ fn motion_prediction() -> Result<()> {
         );
         let build = |frames| {
             VideoUnet {
+                compute,
                 frames,
                 batch,
                 tokens: 2,
@@ -232,6 +273,7 @@ fn motion_prediction() -> Result<()> {
             )
         };
         let graph = build(3)?;
+        check_video_weights(&graph, compute);
         let mut engine = package(root.path(), graph.into_transformer()?)?;
         let req = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![]),
@@ -252,9 +294,7 @@ fn motion_prediction() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 3, 2, 4]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        check_video_prediction(&y.to_vec_f32()?, expected, compute, case);
         assert!(build(6).is_err());
         for (key, value) in [
             ("motion_num_attention_heads", 3),
@@ -296,7 +336,7 @@ fn spatio_temporal_prediction() -> Result<()> {
             0.002058, 0.505048, 0.521672, 0.232528, 0.006229, -0.084544, -0.321964, -0.538254,
         ],
     ];
-    for (case, expected) in references.into_iter().enumerate() {
+    for (case, expected, compute) in video_cases(references) {
         let batch = case + 1;
         let b = batch as i64;
         let root = tempdir()?;
@@ -327,6 +367,7 @@ fn spatio_temporal_prediction() -> Result<()> {
         );
         let build = || {
             VideoUnet {
+                compute,
                 frames: 3,
                 batch,
                 tokens: 2,
@@ -355,6 +396,7 @@ fn spatio_temporal_prediction() -> Result<()> {
         assert_eq!(count("Expand"), batch - 1);
         assert_eq!(count("Tile"), 0);
         assert_eq!(count("Attention"), 16);
+        check_video_weights(&graph, compute);
         let mut engine = package(root.path(), graph.into_transformer()?)?;
         let req = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![]),
@@ -379,9 +421,7 @@ fn spatio_temporal_prediction() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 3, 2, 2, 4]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        check_video_prediction(&y.to_vec_f32()?, expected, compute, case);
         for (key, value) in [
             ("addition_time_embed_dim", 5),
             ("projection_class_embeddings_input_dim", 16),
