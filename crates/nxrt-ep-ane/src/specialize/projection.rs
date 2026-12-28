@@ -29,7 +29,9 @@ pub(super) fn projection_constant(
     let shape = if shape.is_empty() { &[1][..] } else { shape };
     let data = constant(g, id, dtype)?.data;
     let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
-    if count.checked_mul(dtype.byte_size()) != Some(data.len()) || (transpose && shape.len() != 2) {
+    if count.checked_mul(dtype.byte_size()) != Some(data.len())
+        || (transpose && !matches!(shape, [_, _] | [_, _, 1, 1]))
+    {
         return Err(format!("projection constant {id:?} cannot be packed as {shape:?}").into());
     }
     let source = |i: usize| {
@@ -133,6 +135,20 @@ pub(super) fn gemm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
     } else {
         None
     };
+    // MIL can fold the head permutation into linear with the wrong
+    // channel order. Make channels explicit for a pointwise convolution
+    // instead. Keep the original weight packing and fused channel bias.
+    if let [batch, tokens, _] = x.shape()
+        && let Ok(view) = producer(g, input(n, 0)?, "Reshape")
+        && let Ok(tr) = producer(g, input(view, 0)?, "Transpose")
+        && tr.attr("perm").and_then(|a| a.as_ints()) == Some(&[0, 2, 1, 3][..])
+    {
+        let t = b.transpose(x, [0, 2, 1])?;
+        let t = b.reshape(&t, [*batch, k, *tokens, 1])?;
+        let w = projection_constant(g, b, weight, &[out, k, 1, 1], !trans_b)?;
+        let y = b.convolution_2d(&t, &w, bias.as_ref(), &Default::default())?;
+        return Ok(b.transpose(&b.reshape(&y, [*batch, out, *tokens])?, [0, 2, 1])?);
+    }
     let w = projection_constant(g, b, weight, &[out, k], !trans_b)?;
     Ok(b.linear(x, &w, bias.as_ref())?)
 }
