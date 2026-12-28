@@ -3053,6 +3053,38 @@ changes. Plugin scratch and transfers can still fail. An explicit prefetch
 cursor acquires staging and Device backing as needed for each slot, so a
 pause never holds capacity for future slots.
 
+**Change recovery storage at a committed version.** By default,
+`install` keeps the inherited recovery copy unless it shares the new
+primary's runtime. Use `install_with_standby` to choose the next pair
+explicitly. For instance, a client can prefetch B while waiting on a tool,
+then switch from A to B and keep A available for recovery.
+
+```rust
+let old = head.pin()?;
+let ready = b.plan_handoff(&old)?.stage(&head, limits)?;
+ready.install_with_standby(&head, Some(ResidentStandby::Device(&old)))?;
+drop(old);
+// The new head owns B and an independent copy on A at the same epoch.
+let current = head.pin()?;
+let back = a.plan_handoff(&current)?.stage(&head, Default::default())?;
+back.install_with_standby(&head, Some(ResidentStandby::Device(&current)))?;
+```
+
+Only the initial staging may need copies. Switching back shares both
+sets of buffers, retains no chain of older standbys and consumes no
+epoch. Both Device runtimes must be idle, independent and healthy.
+Selecting a lost primary as the new backup fails. Use the surviving
+replica alone or supply a healthy backup. The head changes only if the
+exact source representation is still installed. Previously reserved
+writers keep their original input pins and publication rights.
+
+To change just the backup, stage a shared handoff on the current primary.
+Pass `Some(ResidentStandby::Host(&checkpoint))` to retain a completed
+Host checkpoint, or `None` to release the head's backup reference under
+pressure. Both kinds of backup must match the primary's lineage and
+epoch. Existing readers, forks and in-flight work can delay reclamation.
+A new forward needs its own backup decision for the next epoch.
+
 **Keep a standby without moving the writer.** A completed transfer can
 become a read pin. The caller owns its lifetime and pays for any retained
 Device buffers. Use an independent runtime for fault isolation.

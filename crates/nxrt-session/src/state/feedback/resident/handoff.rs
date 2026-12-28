@@ -91,7 +91,7 @@ impl ResidentPin {
         }
     }
 
-    /// Recover the standby that committed with this version. Its own runtime
+    /// Recover the standby retained by this representation. Its own runtime
     /// can fail independently. Normal handoff checks still apply before use.
     pub fn device_standby(&self) -> Option<ResidentPin> {
         match &self.get().recovery {
@@ -203,6 +203,14 @@ impl FeedbackSession {
     }
 }
 
+fn shared_standby_error() -> crate::SessionError {
+    rejected(
+        "resident standby shares the candidate runtime and its quarantine. \
+         Use an independent runtime or a Host checkpoint"
+            .into(),
+    )
+}
+
 impl<T, G> ReadyResidentStep<T, G> {
     /// Host payload required to back this candidate before publication.
     /// A profile change may make it larger than the committed state.
@@ -217,9 +225,7 @@ impl<T, G> ReadyResidentStep<T, G> {
         let payload = standby.handoff_payload(&self.state)?;
         let transfer = HandoffInput::Device(&self.state).transfer(standby, &payload);
         if matches!(transfer, ResidentTransfer::Shared { .. }) {
-            return Err(rejected(
-                "resident standby shares the candidate runtime and its quarantine. Use an independent runtime or a Host checkpoint".into(),
-            ));
+            return Err(shared_standby_error());
         }
         Ok(transfer)
     }
@@ -923,7 +929,80 @@ impl ResidentReplica<TensorState, ()> {
     }
 }
 
+/// A completed copy to retain with a relocated primary. Both pins must
+/// represent the same committed version. Only the named backing is kept.
+pub enum ResidentStandby<'a> {
+    Host(&'a VersionPin<TensorState>),
+    Device(&'a ResidentPin),
+}
+
+impl ResidentPin {
+    // A pin can itself have a standby. Keep just its primary so repeated
+    // A -> B -> A switches never retain an unbounded chain of old plans.
+    fn primary_only(&self) -> Result<Arc<ResidentState>> {
+        let state = self.get();
+        let stream = &state.layout.stream;
+        stream.ensure_idle()?;
+        if state.recovery.is_none() {
+            return Ok(self.shared_value().clone());
+        }
+        let values = state
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, tensor)| {
+                stream.import_resident(stream, tensor, 0).map_err(|source| {
+                    crate::SessionError::ResidentHandoff {
+                        slot: state.layout.spec.0.slots[i].name.clone(),
+                        source,
+                    }
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(ResidentState {
+            layout: state.layout.clone(),
+            values,
+            recovery: None,
+        }
+        .into())
+    }
+}
+
 impl ResidentReplica {
+    /// Replace the primary and its recovery backing together at the same
+    /// epoch. Use a shared handoff to change just the standby. Passing
+    /// None releases the head's standby reference. Existing pins and
+    /// writers retain their own leases. No payload allocation or copy.
+    pub fn install_with_standby(
+        mut self,
+        head: &ResidentHandle,
+        standby: Option<ResidentStandby<'_>>,
+    ) -> Result<()> {
+        head.check_replica_source(&self.expected)?;
+        // The version proof covers the entire bundle, including its spec
+        // and extents. A resize can only commit at a new epoch.
+        self.state.recovery = match standby {
+            None => None,
+            Some(ResidentStandby::Host(pin)) => {
+                pin.version().check(self.expected.version())?;
+                Some(Recovery::Host(pin.shared_value().clone()))
+            }
+            Some(ResidentStandby::Device(pin)) => {
+                pin.version().check(self.expected.version())?;
+                if self
+                    .state
+                    .layout
+                    .stream
+                    .shares_runtime_with(&pin.get().layout.stream)
+                {
+                    return Err(shared_standby_error());
+                }
+                Some(Recovery::Device(pin.primary_only()?))
+            }
+        };
+        self.install(head)
+    }
+
     /// Keep the semantic epoch and existing readers. A writer that already
     /// reserved this version retains its base and may still commit.
     pub fn install(self, head: &ResidentHandle) -> Result<()> {

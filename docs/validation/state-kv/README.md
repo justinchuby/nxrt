@@ -588,8 +588,17 @@ head stays at epoch 0 in each rejected attempt. Cancel another attempt
 after the first 4 B checkpoint read, then publish a fresh Host checkpoint
 with the replacement Device writer. On Apple Silicon,
 `mlx_resident_first_device_standby` checks the successful switch across
-two MLX runtimes under one 16 B staging grant. It does not inject a
-hardware failure.
+two MLX runtimes under one 16 B staging grant. It swaps the primary and
+standby twice at epoch 1. Neither swap issues a copy or a flush.
+
+The [rotation tests](../../../crates/nxrt-session/src/state/feedback/resident/tests/growth/standby.rs)
+use the C fixture to fail the new primary after all external pins are
+gone. Retry on the former primary without moving any payload and verify
+both epoch 2 values. Repeated rotations keep two allocations per runtime.
+Replacing a Device backup with a Host checkpoint releases the old buffers
+after the final fork drops. Removing the checkpoint then frees it after
+the final pin drops. Foreign, stale, same-runtime and quarantined backup
+choices must leave the previous pair intact.
 
 #### Shrink a strided prefix without truncating live rows
 

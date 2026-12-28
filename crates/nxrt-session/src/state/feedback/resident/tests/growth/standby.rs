@@ -581,6 +581,202 @@ fn growth_replans_from_standby_only_after_discarding_partial_transfer() {
     check_values(&next, &[7., 15., 16., 17., 5., 25., 26., 27.], 8.);
 }
 
+fn shared(
+    plan: &ResidentFeedbackSession,
+    head: &ResidentHandle,
+    pin: &ResidentPin,
+) -> ResidentReplica {
+    plan.plan_handoff(pin)
+        .unwrap()
+        .stage(head, Default::default())
+        .unwrap()
+}
+
+#[test]
+fn rotate_standbys_without_transfers_or_retaining_a_chain() {
+    use crate::plugin_interop::PluginDeviceIo;
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("rotate-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("rotate-b", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let first = head.pin().unwrap();
+    let checkpoint = first
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let peer = b
+        .plan
+        .plan_handoff(&first)
+        .unwrap()
+        .replicate(COPY)
+        .unwrap();
+    let version = first.version().clone();
+    let counts = (a.bytes(), b.bytes());
+    let (_, io) = PluginDeviceIo::measure(|| {
+        shared(&a.plan, &head, &first)
+            .install_with_standby(&head, Some(ResidentStandby::Device(&peer)))
+            .unwrap();
+        drop((first, peer));
+        for target in [&b, &a, &b] {
+            let old = head.pin().unwrap();
+            let previous = Arc::downgrade(old.shared_value());
+            shared(&target.plan, &head, &old)
+                .install_with_standby(&head, Some(ResidentStandby::Device(&old)))
+                .unwrap();
+            drop(old);
+            assert!(previous.upgrade().is_none());
+            let pin = head.pin().unwrap();
+            assert_eq!(pin.version(), &version);
+            let saved = pin.device_standby().unwrap();
+            assert!(saved.device_standby().is_none());
+            assert!(saved.host_standby().is_none());
+            assert_eq!((a.live_allocations(), b.live_allocations()), (2, 2));
+        }
+        let old = head.pin().unwrap();
+        let child = old.fork();
+        let late = shared(&b.plan, &head, &old);
+        shared(&b.plan, &head, &old)
+            .install_with_standby(&head, Some(ResidentStandby::Host(&checkpoint)))
+            .unwrap();
+        assert!(matches!(
+            late.install_with_standby(&head, None),
+            Err(SessionError::StateConflict(StateConflict::Replaced))
+        ));
+        drop(old);
+        assert!(child.pin().unwrap().device_standby().is_some());
+        assert_eq!(a.live_allocations(), 2);
+        drop(child);
+        assert_eq!(a.live_allocations(), 0);
+        let backed = head.pin().unwrap();
+        assert!(Arc::ptr_eq(
+            backed.host_standby().unwrap().shared_value(),
+            checkpoint.shared_value()
+        ));
+        let retained = Arc::downgrade(checkpoint.shared_value());
+        drop(checkpoint);
+        shared(&b.plan, &head, &backed)
+            .install_with_standby(&head, None)
+            .unwrap();
+        assert!(retained.upgrade().is_some());
+        drop(backed);
+        assert!(retained.upgrade().is_none());
+    });
+    assert_eq!(io, PluginDeviceIo::default());
+    assert_eq!((a.bytes(), b.bytes()), counts);
+    let current = head.pin().unwrap();
+    assert_eq!(current.version(), &version);
+    assert!(current.host_standby().is_none());
+    assert!(current.device_standby().is_none());
+    let next = ready(&b, reserve(&head)).publish().unwrap().state;
+    check_values(&next, &[3., 93., 1., 94.], 4.);
+}
+
+#[test]
+fn rotated_standby_recovers_after_the_new_primary_loses_its_fence() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("restore-a", "growth-source", &group, &spec, 2);
+    let (_b, b) = fixture("restore-b", "growth-fence-failure", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    {
+        let (step, _) = ready(&a, reserve(&head))
+            .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+            .unwrap()
+            .unwrap();
+        shared(&b.plan, &head, &step.state)
+            .install_with_standby(&head, Some(ResidentStandby::Device(&step.state)))
+            .unwrap();
+    }
+    let before = (a.bytes(), b.bytes());
+    let ticket = reserve(&head);
+    let receipt = ticket.receipt();
+    let error = b
+        .plan
+        .warmup(ticket, &[], &mut b.outputs(), 65536)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("fixture replay fence failed"),
+        "{error}"
+    );
+    assert!(b.plan.stream().is_quarantined().unwrap());
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(head.version().unwrap().epoch(), 1);
+
+    // No external pins are needed to run the next step on A.
+    let retry = a.plan.plan_transition(reserve(&head), &[]).unwrap();
+    assert_eq!(
+        retry.cost(),
+        ResidentTransitionCost {
+            shared_bytes: 20,
+            ..Default::default()
+        }
+    );
+    let next = retry
+        .stage(Default::default())
+        .unwrap()
+        .warmup(&[], &mut a.outputs(), 65536)
+        .unwrap()
+        .publish()
+        .unwrap()
+        .state;
+    assert_eq!((a.bytes(), b.bytes()), before);
+    assert_eq!(next.version().epoch(), 2);
+    check_values(&next, &[7., 97., 5., 98.], 8.);
+}
+
+#[test]
+fn reject_unusable_recovery_pins_without_replacing_the_head() {
+    let (group, spec) = profiles();
+    let (_a, a) = fixture("reject-a", "growth-late-failure", &group, &spec, 2);
+    let (_b, b) = fixture("reject-b", "growth-target", &group, &spec, 2);
+    let head = start(&a.plan, &spec);
+    let prior = head.pin().unwrap();
+    let stale = prior
+        .host_checkpoint(&HostTensorAllocator::standalone(), 20)
+        .unwrap();
+    let (step, saved) = ready(&a, reserve(&head))
+        .publish_with_standby(&b.plan, COPY, |_| Ok(StateDecision::Publish))
+        .unwrap()
+        .unwrap();
+    let old = step.state;
+    let install = |standby| shared(&b.plan, &head, &old).install_with_standby(&head, Some(standby));
+    assert!(
+        install(ResidentStandby::Device(&saved))
+            .unwrap_err()
+            .to_string()
+            .contains("independent runtime")
+    );
+    let foreign = old.fork().pin().unwrap();
+    assert!(matches!(
+        install(ResidentStandby::Device(&foreign)),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    assert!(matches!(
+        install(ResidentStandby::Host(&stale)),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    let staged = shared(&b.plan, &head, &old);
+    assert!(
+        a.plan
+            .warmup(reserve(&head), &[], &mut a.outputs(), 65536)
+            .is_err()
+    );
+    assert!(a.plan.stream().is_quarantined().unwrap());
+    let before = (a.bytes(), b.bytes());
+    assert!(
+        staged
+            .install_with_standby(&head, Some(ResidentStandby::Device(&old)))
+            .is_err()
+    );
+    head.check_replica_source(&old).unwrap();
+    // Recovery must not depend on re-reading a quarantined primary.
+    shared(&b.plan, &head, &old)
+        .install_with_standby(&head, None)
+        .unwrap();
+    assert_eq!((a.bytes(), b.bytes()), before);
+    let next = ready(&b, reserve(&head)).publish().unwrap().state;
+    check_values(&next, &[7., 97., 5., 98.], 8.);
+}
+
 #[test]
 fn default_handoff_shares_only_a_destination_standby() {
     let (group, spec) = profiles();

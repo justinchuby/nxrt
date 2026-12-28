@@ -31,7 +31,8 @@ pub use transition::{
 mod handoff;
 pub use handoff::{
     PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby, ResidentHandoff,
-    ResidentPrefetch, ResidentReplica, StagedResidentCheckpoint, StagedResidentStandby,
+    ResidentPrefetch, ResidentReplica, ResidentStandby, StagedResidentCheckpoint,
+    StagedResidentStandby,
 };
 
 struct Layout {
