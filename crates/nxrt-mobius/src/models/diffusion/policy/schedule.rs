@@ -162,59 +162,90 @@ pub enum EditStrength {
     Request { default: f64 },
 }
 
-fn retained_steps(
-    op: &mut OpBuilder<'_>,
-    steps: &Value,
-    max: usize,
-    default: f64,
-    request: Option<Value>,
-) -> Result<Value> {
-    if !default.is_finite() || default <= 0. || default > 1. || default * (max as f64) < 1. {
-        return Err(invalid(
-            "edit strength must be in (0, 1] and retain at least one step",
-        ));
-    }
-    let count = if default == 1. {
-        steps.clone()
-    } else {
-        // The CPU frontend uses f64. Preserve its exact floor without
-        // requiring double arithmetic from the execution provider.
-        let lengths = table(op, (0..=max).map(|n| (default * n as f64).floor() as f32))?;
-        let k = gather(op, &lengths, steps)?;
-        op.cast(&k, DataType::Int64)?
-    };
-    let count = if let Some(strength) = request {
-        let n = op.cast(steps, F)?;
-        let product = op.mul(&n, &strength)?;
-        let within = op.onnx("LessOrEqual", &[(&strength).into(), Input::F32(1.)], &[])?;
-        let nonempty = op.onnx("GreaterOrEqual", &[(&product).into(), Input::F32(1.)], &[])?;
-        let valid = op.onnx("And", &[(&within).into(), (&nonempty).into()], &[])?;
-        // Reject NaN, infinities and empty schedules before casting or Range.
-        let safe = op.onnx(
-            "Where",
-            &[(&valid).into(), (&product).into(), Input::F32(0.)],
-            &[],
-        )?;
-        let k = op.cast(&safe, DataType::Int64)?;
-        // Explicitly resubmitting the metadata default must replay the
-        // omitted request, even when f32 multiplication rounds up a step.
-        let replay = op.onnx(
-            "Equal",
-            &[(&strength).into(), Input::F32(default as f32)],
-            &[],
-        )?;
-        op.onnx(
-            "Where",
-            &[(&replay).into(), (&count).into(), (&k).into()],
-            &[],
-        )?
-    } else {
-        count
-    };
-    bounded_extent(op, &count, 1, max)
-}
-
 impl Grid {
+    /// Flow matching truncates the skipped prefix. Discrete schedules truncate
+    /// the retained suffix. Keep the subtraction order at floating-point ties.
+    pub fn edit_steps(&self, steps: usize, strength: f64) -> Result<usize> {
+        if !(1..=10000).contains(&steps) {
+            return Err(invalid("expected 1 to 10000 inference steps"));
+        }
+        if !(strength > 0. && strength <= 1.) {
+            return Err(invalid("edit strength must be in (0, 1]"));
+        }
+        let keep = self.retained_count(steps, strength);
+        if keep == 0 {
+            return Err(invalid("edit strength must retain at least one step"));
+        }
+        Ok(keep)
+    }
+
+    fn retained_count(&self, steps: usize, strength: f64) -> usize {
+        let product = steps as f64 * strength;
+        match self {
+            Self::Flow { .. } => steps - (steps as f64 - product) as usize,
+            _ => product as usize,
+        }
+    }
+
+    fn retained_steps(
+        &self,
+        op: &mut OpBuilder<'_>,
+        steps: &Value,
+        max: usize,
+        default: f64,
+        request: Option<Value>,
+    ) -> Result<Value> {
+        self.edit_steps(max, default)?;
+        let count = if default == 1. {
+            steps.clone()
+        } else {
+            // The CPU frontend uses f64. Preserve its exact floor without
+            // requiring double arithmetic from the execution provider.
+            let lengths = table(
+                op,
+                (0..=max).map(|n| self.retained_count(n, default) as f32),
+            )?;
+            let k = gather(op, &lengths, steps)?;
+            op.cast(&k, DataType::Int64)?
+        };
+        let count = if let Some(strength) = request {
+            let n = op.cast(steps, F)?;
+            let product = op.mul(&n, &strength)?;
+            let within = op.onnx("LessOrEqual", &[(&strength).into(), Input::F32(1.)], &[])?;
+            let positive = op.onnx("Greater", &[(&strength).into(), Input::F32(0.)], &[])?;
+            let valid = op.onnx("And", &[(&within).into(), (&positive).into()], &[])?;
+            // Mask invalid values before casting. The extent guard rejects empty schedules.
+            let safe = op.onnx(
+                "Where",
+                &[(&valid).into(), (&product).into(), Input::F32(0.)],
+                &[],
+            )?;
+            let k = match self {
+                Self::Flow { .. } => {
+                    let skipped = op.sub(&n, &safe)?;
+                    let skipped = op.cast(&skipped, DataType::Int64)?;
+                    op.sub(steps, &skipped)?
+                }
+                _ => op.cast(&safe, DataType::Int64)?,
+            };
+            // Explicitly resubmitting the metadata default must replay the
+            // omitted request, even when f32 multiplication rounds up a step.
+            let replay = op.onnx(
+                "Equal",
+                &[(&strength).into(), Input::F32(default as f32)],
+                &[],
+            )?;
+            op.onnx(
+                "Where",
+                &[(&replay).into(), (&count).into(), (&k).into()],
+                &[],
+            )?
+        } else {
+            count
+        };
+        bounded_extent(op, &count, 1, max)
+    }
+
     pub fn uses_latent_shape(&self) -> bool {
         matches!(
             self,
@@ -280,7 +311,7 @@ impl Grid {
         let keep = match strength {
             None => steps.clone(),
             Some(EditStrength::Fixed(default) | EditStrength::Request { default }) => {
-                retained_steps(&mut op, &steps, max, default, overrides)?
+                self.retained_steps(&mut op, &steps, max, default, overrides)?
             }
         };
         let (times, seq) = coordinates(&mut op, &steps, &keep, retry)?;

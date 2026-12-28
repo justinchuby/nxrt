@@ -70,7 +70,8 @@ fn concurrent_image_flux() -> Result<()> {
 fn concurrent_edit_flux() -> Result<()> {
     check_isolation(
         Pipeline::FluxPipeline,
-        NoiseInput::ImageEdit { strength: 0.5 },
+        // Of two steps FLUX skips one, even though 2 * 0.25 is below one.
+        NoiseInput::ImageEdit { strength: 0.25 },
     )
 }
 
@@ -281,9 +282,10 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
                             .with_input("batch", Tensor::from_slice_i64(&[i64::MAX], &[])?);
                         assert!(sibling.run_pipeline_outputs(invalid).is_err());
                         if edit {
-                            // A valid scalar which retains no steps must fail in the schedule.
+                            // Only discrete schedules drop the fractional final step.
+                            let strength = if flow { 0. } else { 0.25 };
                             let empty = request(Default)?
-                                .with_input("strength", Tensor::from_slice_f32(&[0.25], &[])?);
+                                .with_input("strength", Tensor::from_slice_f32(&[strength], &[])?);
                             assert!(sibling.run_pipeline_outputs(empty).is_err());
                         }
                     }

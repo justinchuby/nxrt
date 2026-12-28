@@ -280,7 +280,7 @@ fn native_token_pipeline() -> Result<()> {
                 (0.2, &[-0.0321107, -0.1434502, -0.1434502][..]),
             ] {
                 let mut edit = inventory.schedule(steps, None)?;
-                let [a, b] = edit.start_from_source(strength)?;
+                let [a, b] = edit.start_from_source(strength, false)?;
                 let initial = 0.25 * a - 0.5 * b;
                 assert!((initial - expected[0]).abs() < 2e-5);
                 assert_eq!(edit.rows.len() + 1, expected.len());
@@ -1400,7 +1400,15 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
         };
         assert_eq!(baseline, render(&mut engine, with_strength(0.5)?, 1, 2, 4)?);
         assert_ne!(baseline, render(&mut engine, with_strength(1.)?, 1, 2, 4)?);
-        for value in [0.49, 1.1, f32::NAN, f32::INFINITY] {
+        if flow {
+            assert_eq!(
+                baseline,
+                render(&mut engine, with_strength(0.49)?, 1, 2, 4)?
+            );
+        } else {
+            assert!(engine.run_pipeline_outputs(with_strength(0.49)?).is_err());
+        }
+        for value in [0., 1.1, f32::NAN, f32::INFINITY] {
             assert!(engine.run_pipeline_outputs(with_strength(value)?).is_err());
         }
         let inferred = render(&mut engine, seeded(2, 4, 2)?, 2, 4, 2)?;

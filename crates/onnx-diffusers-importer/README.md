@@ -324,17 +324,19 @@ share the admitted original VAE files. Text-only generation omits the encoder.
 Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, leading Euler or flow
 matching. Supply an FP32 NCHW `source_latent` at latent resolution with a `seed` or
 independent standard normal `noise` of the same shape. The source is already in scheduler coordinates
-after applying the VAE shift and scale. The workflow keeps the final
-`floor(steps * strength)` evaluations and adds noise at the first retained
-coordinate before any packing. The strength must be at most one and retain
-at least one step. PNDM retains one additional startup
-evaluation and starts with fresh history. Neither mode needs a mask.
+after applying the VAE shift and scale. The workflow adds noise at the first
+retained coordinate before any packing. Neither edit mode needs a mask.
+
+SD and SDXL keep `floor(steps * strength)` steps. Skipped-PRK PNDM adds a
+startup evaluation and starts with fresh history. FLUX skips the first
+`floor(steps - steps * strength)` steps. For example, with seven steps
+and strength 0.2, SD retains one step and FLUX retains two.
 
 Both edit workflows expose an optional scalar FP32 application input
 `strength` in (0, 1]. Changing it rebuilds the source/noise gains and
 all retained coordinates from the requested step count. Overrides use
-FP32 multiplication before truncation. Supplying the exported default
-or omitting the input preserves the original FP64 floor at integer
+FP32 arithmetic before truncation. Supplying the exported default
+or omitting the input preserves the original FP64 calculation at integer
 boundaries. A request retaining zero steps fails before the loop.
 
 ## Video frame walks
