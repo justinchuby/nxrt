@@ -239,6 +239,9 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
     let root = snapshot(false);
     let path = root.path();
     write_clip_tokenizers(path)?;
+    if guidance.is_some() {
+        checker::install(path, 1., 1.)?;
+    }
     let dir = path.join("motion");
     let mut config = motion_config(false);
     config["in_channels"] = json!(4);
@@ -309,6 +312,12 @@ fn render_clip(guidance: Option<f32>) -> Result<()> {
                 Tensor::from_slice_f32(&[scale.unwrap_or(1.)], &[])?,
             );
         let outputs = engine.run_pipeline_outputs(request)?;
+        if guidance.is_some() {
+            assert_eq!(
+                outputs.aggregate("flagged").unwrap().to_vec_bool()?,
+                vec![false; frames as usize]
+            );
+        }
         let video = outputs.aggregate("image").unwrap();
         assert_eq!(video.shape(), [frames, 3, h * 2, w * 2]);
         let fixed = export(

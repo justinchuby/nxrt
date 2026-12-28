@@ -66,10 +66,10 @@ fn positive(op: &mut OpBuilder<'_>, scores: &Row) -> Result<Row> {
 impl Inventory {
     pub(super) fn checker(
         &self,
-        image: [usize; 4],
+        image: Option<[usize; 4]>,
         options: &TokenPipelineOptions,
         admission: Arc<dyn ExternalMappingAdmission>,
-    ) -> Result<ComponentGraph> {
+    ) -> Result<(ComponentGraph, usize)> {
         let config = &self.components[&Role::SafetyChecker].config;
         let vision = &config["vision_config"];
         let processor: Processor =
@@ -120,7 +120,17 @@ impl Inventory {
         let tower =
             onnx_transformers_importer::bind_nested_clip_vision(vision, F, d, &weights, &HEAD)?;
         let mut graph = GraphBuilder::new(options.graph_limits);
-        let x = graph.input("rgb", F, image.into_iter().map(Into::into).collect())?;
+        let shape = if let Some(image) = image {
+            image.into_iter().map(Into::into).collect()
+        } else {
+            vec![
+                graph.symbol("image_batch")?,
+                3.into(),
+                graph.symbol("image_height")?,
+                graph.symbol("image_width")?,
+            ]
+        };
+        let x = graph.input("rgb", F, shape)?;
         let op = &mut graph.ops();
         let crop = bicubic_rgb_crop(op, &x, processor.size)?;
         let channels = |values: [f32; 3]| {
@@ -159,9 +169,19 @@ impl Inventory {
         let filtered = op.onnx("Where", &[(&mask).into(), Input::F32(0.), (&x).into()], &[])?;
         graph.output("checked", &filtered)?;
         graph.output("flagged", &flags)?;
-        Ok(ComponentGraph {
-            graph: graph.finish()?,
-            weights,
-        })
+        // The checker can upsample a small image. Bound its own pixel batch
+        // while preserving the explicitly admitted export batch.
+        let area = processor
+            .size
+            .checked_mul(processor.size)
+            .context("checker crop size overflow")?;
+        let limit = (options.max_output_pixels / area).max(options.batch);
+        Ok((
+            ComponentGraph {
+                graph: graph.finish()?,
+                weights,
+            },
+            limit,
+        ))
     }
 }

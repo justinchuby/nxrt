@@ -324,7 +324,7 @@ fn assemble(
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
-    let dynamic = !checked && matches!(o.noise, NoiseInput::Supplied);
+    let dynamic = matches!(o.noise, NoiseInput::Supplied);
     let text_default = if dynamic && flow {
         let encoder = &i.components[&Role::SecondTextEncoder].config;
         let mut capacity = 512;
@@ -566,6 +566,17 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
+    let max_side = checked.then_some(nxrt_mobius::models::rgb_crop::MAX_SIDE);
+    ensure!(
+        max_side.is_none_or(|limit| image[2].max(image[3]) <= limit),
+        "default image dimensions exceed checker side limit"
+    );
+    let (checker, checker_limit) = if checked {
+        let (graph, limit) = i.checker((!dynamic).then_some(image), &o, admission.clone())?;
+        (Some(Stage::learned("checker", graph)?), limit)
+    } else {
+        (None, usize::MAX)
+    };
     let batch = if let Some(layout) = layout {
         let seq = usize::try_from(
             i.components[&Role::TextEncoder].dimension("max_position_embeddings")?,
@@ -577,7 +588,8 @@ fn assemble(
                 .checked_div(layout.groups())
                 .and_then(|n| n.checked_div(seq))
                 .context("invalid CLIP length")?
-                .min(frame_limit.unwrap_or(usize::MAX)),
+                .min(frame_limit.unwrap_or(usize::MAX))
+                .min(checker_limit),
         }
     } else if flow && dynamic {
         ImageBatch::SharedPrompt(MAX_TEXT_TOKENS / o.t5_tokens.context("missing T5 capacity")?)
@@ -598,6 +610,7 @@ fn assemble(
         channels: c,
         expansion: factor,
         max_pixels: o.max_output_pixels,
+        max_side,
         time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline)
             .then_some(if dynamic_rows { 1 } else { rows }),
     });
@@ -634,12 +647,7 @@ fn assemble(
         )?,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ];
-    if checked {
-        stages.push(Stage::learned(
-            "checker",
-            i.checker(image, &o, admission.clone())?,
-        )?);
-    }
+    stages.extend(checker);
     let prepare = |name| {
         invoke(
             name,
@@ -895,12 +903,12 @@ fn assemble(
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
         .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]));
     workflow = if checked {
+        let mut flags = contract("bool", &[b])?;
+        if batch.dynamic() {
+            flags.shape[0] = TensorDimension::Symbol("image_batch".into());
+        }
         workflow
-            .output(
-                "flagged",
-                WorkflowOutputRole::Tensor,
-                contract("bool", &[b])?,
-            )
+            .output("flagged", WorkflowOutputRole::Tensor, flags)
             .step(invoke(
                 "checker",
                 [("rgb", "rgb")],
