@@ -34,10 +34,9 @@ pub use types::QueuedDriverEvent;
 use types::*;
 pub use types::{
     BatchingReport, DriverEvent, DriverEventReceiver, DriverEventSender, DriverFailure,
-    DriverFailureKind, DriverGeneration, ForkPublicationOutcome, GenerateSubmitError,
-    GenerationDelivery, GenerationMedia, PoolBackingReport, SessionForkPublication,
-    SpeculativeControlOp, SubmittedPrefill, WorkerPermit, WorkerPolicyResolution,
-    WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
+    DriverFailureKind, DriverGeneration, GenerateSubmitError, GenerationDelivery, GenerationMedia,
+    PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
+    WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 pub use types::{DriverSpeechStream, SpeechEvent, WorkflowMigrationError};
 #[allow(unused_imports)]
@@ -874,52 +873,39 @@ impl EngineDriver {
         ))
     }
 
-    /// Fork a session on its owning worker while holding the source lease.
-    pub async fn fork_session(
+    /// Publish on the source worker so progress never depends on a route
+    /// polling an intermediate offer. After publication a lost response
+    /// cannot revoke the child.
+    pub(crate) async fn fork_session(
         &self,
+        registry: crate::session::SessionRegistry,
         source: SessionLeaseGuard,
         position: nxrt_engine::SessionPosition,
-    ) -> anyhow::Result<SessionForkPublication> {
-        anyhow::ensure!(
-            source.model() == &self.model,
-            "session lease for model '{}' cannot be forked on model '{}'",
-            source.model(),
-            self.model,
-        );
+        child_id: String,
+    ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
-        let placement = source.placement();
-        let reservation = self
-            .workers
-            .reserve_session_on(placement.worker)
-            .map_err(anyhow::Error::new)?;
-        let (response, rx) = tokio::sync::oneshot::channel();
-        let (publication_done, completed) = oneshot::channel();
-        let (acknowledgement, acknowledgement_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = source.placement().worker;
+        let reservation = self.workers.reserve_session_on(worker)?;
+        let (response, rx) = oneshot::channel();
         self.workers
-            .sender_for(placement.worker)
-            .map_err(anyhow::Error::new)?
+            .sender_for(worker)?
             .send(DriverCommand::ForkSession {
                 source,
                 position,
                 reservation,
-                acknowledgement: acknowledgement_rx,
-                publication_done,
+                registry,
+                child_id,
                 response,
             })
             .await
-            .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
-        let child = rx
-            .await
-            .map_err(|_| anyhow::anyhow!("engine driver stopped"))??;
-        Ok(SessionForkPublication {
-            placement: SessionPlacement::new(
-                placement.worker,
-                child,
-                self.workers.model_instance(),
-            ),
-            acknowledgement,
-            completion: completed,
-        })
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "fork worker stopped before receiving the request, retry on a live worker"
+                )
+            })?;
+        rx.await.context(
+            "fork worker stopped before replying, inspect session placement before retrying",
+        )?
     }
 
     async fn enqueue_session_creation_on(

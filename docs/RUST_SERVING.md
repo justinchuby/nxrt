@@ -50,6 +50,20 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
 | `nxrt-serving` | Model discovery, loading, eviction, workers, admission, sessions and slot storage, cancellation, prompt preparation, tools and reasoning, media operations, adapter and speculative controls, telemetry |
 | `nxrt-engine` | Individual turns, token publication, continuous batch steps and backend execution |
 
+## Fork a committed session
+
+Use `nxrt_serving::conversation::fork_session(runtime, source_id, position)`
+for a registered conversation. The source worker holds its exclusive lease
+while validating the position and copying the committed state. A fork
+requires an available session slot and never evicts an existing binding.
+
+The worker checks cancellation under the registry lock immediately before
+publishing. If cancellation or refusal wins, the worker closes the private
+child before releasing the source lease. If publication wins, the child
+survives a lost reply. The worker can accept another command without waiting
+for the transport to poll the response. A fork request has no durable
+deduplication key, so retrying a lost reply can create a second branch.
+
 ## Implement a custom owner loop
 
 Run the [lower-level Axum example](../crates/nxrt/examples/serving.rs) from the workspace root.

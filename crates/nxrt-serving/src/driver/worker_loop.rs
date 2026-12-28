@@ -996,52 +996,41 @@ pub(super) fn handle_driver_command(
             source,
             position,
             reservation,
-            acknowledgement,
-            publication_done,
+            registry,
+            child_id,
             response,
         } => {
-            let held_source = source;
-            let plan = match engine
-                .prepare_session_fork(held_source.placement().engine_session_id, position)
-            {
-                Ok(plan) => plan,
-                Err(error) => {
-                    drop(held_source);
-                    let _ = response.send(Err(anyhow::Error::new(error)));
-                    return;
-                }
-            };
-            let child = match engine.fork_session(plan) {
-                Ok(child) => child,
-                Err(error) => {
-                    drop(held_source);
-                    let _ = response.send(Err(anyhow::Error::new(error)));
-                    return;
-                }
-            };
-            let committed = match reservation.commit() {
-                Ok(committed) => committed,
-                Err(error) => {
-                    let _ = engine.close_session(child);
-                    drop(held_source);
-                    let _ = response.send(Err(anyhow::Error::new(error)));
-                    return;
-                }
-            };
-            if response.send(Ok(child)).is_err() || acknowledgement.recv().is_err() {
-                let closed = engine.close_session(child).with_context(|| format!("could not close unpublished fork child {child}; reload this model to discard the unreachable child before retrying"));
-                if closed.is_ok() {
-                    drop(committed);
-                } else {
-                    committed.persist();
-                }
-                drop(held_source);
-                let _ = publication_done.send(closed.map(|()| ForkPublicationOutcome::Cancelled));
+            if response.is_closed() {
                 return;
             }
-            committed.persist();
-            drop(held_source);
-            let _ = publication_done.send(Ok(ForkPublicationOutcome::Published));
+            let result = (|| -> anyhow::Result<()> {
+                let owner = source.placement();
+                let plan = engine.prepare_session_fork(owner.engine_session_id, position)?;
+                let committed = reservation.commit()?;
+                let child = engine.fork_session(plan)?;
+                let placement = SessionPlacement::new(owner.worker, child, owner.instance());
+                let binding = ModelSessionPlacement::new(source.model().clone(), placement);
+
+                // Keep the final cancellation check and publication together.
+                // A late disconnect cannot roll back a visible binding.
+                let refusal = match registry.prepare_fork(child_id) {
+                    Ok(publish) if !response.is_closed() => {
+                        committed.persist();
+                        publish(binding);
+                        return Ok(());
+                    }
+                    Ok(_) => anyhow::anyhow!("fork cancelled before publication"),
+                    Err(error) => error.into(),
+                };
+                if let Err(error) = engine.close_session(child) {
+                    committed.persist();
+                    return Err(error.context(format!(
+                        "could not retire unpublished fork child {child} after {refusal:#}, reload the model before retrying"
+                    )));
+                }
+                Err(refusal)
+            })();
+            complete_driver_reply(engine, completion, response, result, source);
         }
         DriverCommand::SpeculativeControl {
             operation,

@@ -74,6 +74,9 @@ pub async fn create_session(state: &Runtime) -> Result<String, Error> {
 
     Ok(client_id)
 }
+/// Fork a committed conversation on its owner without evicting another
+/// session. Cancellation before the worker's publication decision discards
+/// the child. Losing a reply after that decision does not undo a fork.
 pub async fn fork_session(
     state: &Runtime,
     source_id: &str,
@@ -105,32 +108,17 @@ pub async fn fork_session(
     let child_id = state.sessions.next_client_id().map_err(|error| {
         Error::Internal(format!("forked session id generation failed: {error}"))
     })?;
-    let publication = handle
+    handle
         .engine
-        .fork_session(lease, position)
+        .fork_session(state.sessions.clone(), lease, position, child_id.clone())
         .await
-        .map_err(Error::Fork)?;
-    let child_binding = handle.engine.binding(publication.placement());
-    if let Err(error) = state
-        .sessions
-        .insert_fork(child_id.clone(), child_binding.clone())
-    {
-        // Cancellation closes the acknowledgement before waiting. Even if
-        // this await is cancelled, the worker closes the child under the actual
-        // source lease; no caller-owned cleanup future can orphan it.
-        publication.cancel().await.map_err(|error| {
-            Error::Unavailable(format!("session fork cleanup failed: {error:#}"))
+        .map_err(|error| match error.downcast::<SessionRegistryError>() {
+            Ok(refusal) => Error::Session(refusal),
+            Err(error) if error.is::<tokio::sync::oneshot::error::RecvError>() => {
+                Error::Unavailable(format!("{error:#}"))
+            }
+            Err(error) => Error::Fork(error),
         })?;
-        return Err(Error::Session(error));
-    }
-    if let Err(error) = publication.commit().await {
-        if let Ok(lease) = state.sessions.take_for_close(&child_id) {
-            drop(lease);
-        }
-        return Err(Error::Unavailable(format!(
-            "session fork publication failed: {error:#}"
-        )));
-    }
     Ok(child_id)
 }
 /// Acquire an exclusive lease before removing the registry entry. Keep
