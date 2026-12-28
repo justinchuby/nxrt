@@ -4395,3 +4395,104 @@ fn native_head_projection_preserves_each_lane() {
         }
     }
 }
+
+fn patch_filter(last: bool, half: bool) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 4, 6]));
+    g.add_input(x);
+    let values = (0..24).map(|i| i as f32 / 32.).collect::<Vec<_>>();
+    let (raw, w) = if half {
+        let bits = values
+            .iter()
+            .map(|&v| f16::from_f32(v).to_bits())
+            .collect::<Vec<_>>();
+        let raw = weight(&mut g, DataType::Float16, &[2, 12], &bits);
+        (
+            raw,
+            op(
+                &mut g,
+                "Cast",
+                &[raw],
+                &[2, 12],
+                &[("to", Attribute::Int(1))],
+            ),
+        )
+    } else {
+        let raw = weight(&mut g, DataType::Float32, &[2, 12], &values);
+        (raw, raw)
+    };
+    let shape = if last { [2, 2, 3, 2] } else { [2, 2, 2, 3] };
+    let target = weight(&mut g, DataType::Int64, &[4], &shape.map(|i| i as i64));
+    let w = op(&mut g, "Reshape", &[w, target], &shape, &[]);
+    let w = if last {
+        op(
+            &mut g,
+            "Transpose",
+            &[w],
+            &[2, 2, 2, 3],
+            &[("perm", Attribute::Ints(vec![0, 3, 1, 2]))],
+        )
+    } else {
+        w
+    };
+    let y = op(
+        &mut g,
+        "Conv",
+        &[x, w],
+        &[1, 2, 2, 2],
+        &[("strides", Attribute::Ints(vec![2, 3]))],
+    );
+    g.add_output(y);
+    (g, raw, target)
+}
+
+#[test]
+fn patch_filter_requires_immutable_rows_and_shape() {
+    for last in [false, true] {
+        for half in [false, true] {
+            let (mut g, raw, _) = patch_filter(last, half);
+            let p = plan(&g).unwrap();
+            let program = p
+                .graph
+                .program(&p.outputs, &[ane::DataType::Float16])
+                .unwrap();
+            let mil = program.mil().unwrap();
+            assert!(mil.text.contains("conv("));
+            assert!(!mil.text.contains("transpose("));
+            assert!(!mil.text.contains("reshape("));
+            g.add_input(raw);
+            assert!(plan(&g).is_err());
+            let (mut g, _, target) = patch_filter(last, half);
+            g.add_input(target);
+            assert!(plan(&g).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_patch_filter_keeps_spatial_and_channel_order() {
+    let x = (0..48).map(|i| (i % 5) as f32).collect::<Vec<_>>();
+    for last in [false, true] {
+        for half in [false, true] {
+            let (g, _, _) = patch_filter(last, half);
+            let y = run_native(g, &[&x]);
+            assert_eq!(y[0].len(), 8);
+            for (i, &actual) in y[0].iter().enumerate() {
+                let mut expected = 0.;
+                for c in 0..2 {
+                    for tap in 0..6 {
+                        let w = 12 * (i / 4) + if last { tap * 2 + c } else { c * 6 + tap };
+                        let pixel = c * 24 + i / 2 % 2 * 12 + i % 2 * 3 + tap / 3 * 6 + tap % 3;
+                        expected += x[pixel] * w as f32 / 32.;
+                    }
+                }
+                assert_eq!(
+                    actual, expected,
+                    "output {i}, channels_last={last}, half={half}"
+                );
+            }
+        }
+    }
+}

@@ -24,41 +24,111 @@ pub(super) fn projection_constant(
     shape: &[usize],
     transpose: bool,
 ) -> Result<Tensor> {
+    if transpose && !matches!(shape, [_, _] | [_, _, 1, 1]) {
+        return Err("expected a matrix or pointwise projection".into());
+    }
+    let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
+    let indices = transpose.then(|| (0..count).map(|i| (i % shape[1]) * shape[0] + i / shape[1]));
+    pack(g, b, id, shape, indices)
+}
+
+// A private filter view can be packed directly from its checkpoint rows.
+// build_source validates every Reshape target even when the view is skipped.
+pub(super) struct FilterView {
+    raw: ValueId,
+    channels_last: Option<bool>,
+}
+
+impl FilterView {
+    pub(super) fn detect(g: &Source, out: ValueId) -> Option<Self> {
+        let uses = g.uses(out);
+        let [(consumer, 1)] = uses.as_slice() else {
+            return None;
+        };
+        let conv = g.node(*consumer);
+        if g.value(out).is_graph_output()
+            || !matches!(conv.op_type.as_str(), "Conv" | "ConvTranspose")
+            || g.value(out).dtype() != DataType::Float32
+            || g.value(out).tensor_shape()?.len() != 4
+        {
+            return None;
+        }
+        let (view, channels_last) = match nxrt_ir::conv::channels_last_filter(g, conv) {
+            Some((_, v)) => (v, Some(conv.op_type == "ConvTranspose")),
+            None => (out, None),
+        };
+        let raw = if let Ok(n) = producer(g, view, "Reshape") {
+            if n.inputs().len() != 2
+                || !n
+                    .attributes
+                    .iter()
+                    .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
+            {
+                return None;
+            }
+            input(n, 0).ok()?
+        } else if channels_last.is_some() {
+            view
+        } else {
+            return None;
+        };
+        (g.value(raw).dtype() == DataType::Float32
+            && (g.is_constant_initializer(raw) || widened_weight(g, raw).is_some()))
+        .then_some(Self { raw, channels_last })
+    }
+
+    pub(super) fn bind(&self, g: &Source, b: &Builder, out: ValueId) -> Result<Tensor> {
+        let shape: [usize; 4] = dims(g, out)?
+            .try_into()
+            .map_err(|_| "expected rank-four filter")?;
+        pack(
+            g,
+            b,
+            self.raw,
+            &shape,
+            self.channels_last.map(|t| lower::filter_indices(shape, t)),
+        )
+    }
+}
+
+fn pack(
+    g: &Source,
+    b: &Builder,
+    id: ValueId,
+    shape: &[usize],
+    indices: Option<impl Iterator<Item = usize>>,
+) -> Result<Tensor> {
     let id = widened_weight(g, id).unwrap_or(id);
     let dtype = g.value(id).dtype();
     let shape = if shape.is_empty() { &[1][..] } else { shape };
     let data = constant(g, id, dtype)?.data;
     let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
-    if count.checked_mul(dtype.byte_size()) != Some(data.len())
-        || (transpose && !matches!(shape, [_, _] | [_, _, 1, 1]))
-    {
+    if count.checked_mul(dtype.byte_size()) != Some(data.len()) {
         return Err(format!("projection constant {id:?} cannot be packed as {shape:?}").into());
     }
-    let source = |i: usize| {
-        if transpose {
-            (i % shape[1]) * shape[0] + i / shape[1]
-        } else {
-            i
-        }
-    };
+    let direct = indices.is_none();
+    let source = indices
+        .into_iter()
+        .flatten()
+        .chain(if direct { 0..count } else { 0..0 });
     match dtype {
         DataType::Float32 => {
             // A borrowed tensor can start at any byte offset in a checkpoint.
             embed(
                 b,
                 shape,
-                (0..count).map(|i| {
-                    let start = 4 * source(i);
+                source.map(|i| {
+                    let start = 4 * i;
                     f32::from_le_bytes(data[start..start + 4].try_into().unwrap())
                 }),
             )
         }
         DataType::Float16 | DataType::BFloat16 => {
             let bits = |i: usize| {
-                let offset = 2 * source(i);
+                let offset = 2 * i;
                 u16::from_le_bytes([data[offset], data[offset + 1]])
             };
-            if dtype == DataType::Float16 && !transpose {
+            if dtype == DataType::Float16 && direct {
                 if (0..count).any(|i| !f16::from_bits(bits(i)).is_finite()) {
                     return Err(
                         format!("projection constant {id:?} requires finite FP16 values").into(),
@@ -69,7 +139,7 @@ pub(super) fn projection_constant(
             embed(
                 b,
                 shape,
-                (0..count).map(|i| {
+                source.map(|i| {
                     if dtype == DataType::BFloat16 {
                         half::bf16::from_bits(bits(i)).to_f32()
                     } else {

@@ -256,6 +256,7 @@ struct Compiler<'a> {
     g: &'a Source<'a>,
     b: Builder,
     values: HashMap<ValueId, Tensor>,
+    filters: HashMap<ValueId, projection::FilterView>,
 }
 impl Compiler<'_> {
     fn value(&mut self, id: ValueId) -> Result<Tensor> {
@@ -328,18 +329,8 @@ impl Compiler<'_> {
             }
             return movement::gather(g, &self.b, n);
         }
-        if n.op_type == "Transpose"
-            && let Some((raw, transposed)) = lower::filter_source(g, out)
-        {
-            let shape: [usize; 4] = dims(g, out)?
-                .try_into()
-                .map_err(|_| "expected OIHW filter")?;
-            let data = floats(g, raw)?;
-            return embed(
-                &self.b,
-                &shape,
-                lower::filter_indices(shape, transposed).map(|i| data[i]),
-            );
+        if let Some(view) = self.filters.get(&out) {
+            return view.bind(g, &self.b, out);
         }
         let x = self.value(id)?;
         let b = &self.b;
@@ -460,7 +451,9 @@ impl Compiler<'_> {
             }
             "Conv" | "ConvTranspose"
                 if !lower::static_convolution_with(g, n, |v| {
-                    g.is_constant_initializer(v) || projection::widened_weight(g, v).is_some()
+                    g.is_constant_initializer(v)
+                        || projection::widened_weight(g, v).is_some()
+                        || self.filters.contains_key(&v)
                 }) =>
             {
                 Err(format!(
@@ -817,6 +810,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
     let promoted = promoted_inputs(g, &order, &masks)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
+    let mut filters = HashMap::new();
     for &id in order.iter().rev() {
         let n = g.node(id);
         if n.input_values().next().is_none()
@@ -884,6 +878,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         {
             live.extend(r.sources());
             regions.insert(out, r);
+        } else if matches!(n.op_type.as_str(), "Reshape" | "Transpose")
+            && let Some(view) = projection::FilterView::detect(g, out)
+        {
+            filters.insert(out, view);
         } else if n.op_type == "Gemm" {
             // Gemm packs its parameters directly from their initializers.
             // Other consumers and graph outputs keep shared casts live.
@@ -896,6 +894,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         g,
         b: Builder::new(),
         values: HashMap::new(),
+        filters,
     };
     let mut inputs = HashMap::new();
     for (slot, &id) in g.inputs().iter().enumerate() {
