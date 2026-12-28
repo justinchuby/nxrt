@@ -356,6 +356,10 @@ impl Compiler<'_> {
                 }
                 return Ok(self.b.reverse(&x, &[axis as i64])?);
             }
+            if !g.is_constant_initializer(id) {
+                let x = self.value(id)?;
+                return movement::gather_runs(g, &self.b, n, x);
+            }
             return movement::gather(g, &self.b, n);
         }
         if let Some(view) = self.filters.get(&out) {
