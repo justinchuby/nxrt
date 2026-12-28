@@ -2692,33 +2692,166 @@ fn resident_history_and_linear_attention_match_host_feedback() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires Apple Neural Engine and IOSurfaces"]
-fn opaque_fp16_fields_share_one_publication() -> Result<()> {
+mod fp16_pair {
+    use super::*;
     use half::f16;
-    use nxrt_ep_api::state_region::FeedbackAvailability;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DataType::Float16, DeviceId};
+    pub(super) fn graph(update: &str) -> Result<nxrt_ir::state::NativeStateGraph> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, a, b, c, d, y] =
+            std::array::from_fn(|_| g.create_value(Float16, static_shape([1, 16])));
+        g.set_inputs(vec![b, x, a]);
+        g.set_outputs(vec![c, y, d]);
+        for (op, left, right, out) in [("Add", x, a, c), (update, c, b, d), ("Add", x, d, y)] {
+            g.insert_node(Node::new(
+                NodeId(0),
+                op,
+                vec![Some(left), Some(right)],
+                vec![out],
+            ));
+        }
+        bundle_source(g, &[(2, 0), (0, 2)])
+    }
+    pub(super) fn view(v: &[f16; 16]) -> TensorView<'_> {
+        TensorView::new(
+            DevicePtr(v.as_ptr().cast()),
+            Float16,
+            &[1, 16],
+            &[16, 1],
+            DeviceId::cpu(),
+        )
+    }
+    pub(super) fn out(v: &mut [f16; 16]) -> TensorMut<'_> {
+        TensorMut::new(
+            DevicePtrMut(v.as_mut_ptr().cast()),
+            Float16,
+            &[1, 16],
+            &[16, 1],
+            DeviceId::cpu(),
+        )
+    }
+    pub(super) fn fill(v: f32) -> [f16; 16] {
+        [f16::from_f32(v); 16]
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn fixed_banks_cross_compiled_transitions_under_one_authority() -> Result<()> {
+    use crate::feedback::funding_tests::Books;
+    use fp16_pair::{fill, graph, out, view};
+    use nxrt_ep_api::state_region::FeedbackCapacity;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_session::state::{
+        BundleOwner, FixedBundleBinding, FixedBundleProgram, FixedBundleUpload, StateHandle,
+    };
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
     lock.lock()?;
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let [x, a, b, c, d, y] =
-        std::array::from_fn(|_| g.create_value(Float16, static_shape([1, 16])));
-    g.set_inputs(vec![b, x, a]);
-    g.set_outputs(vec![c, y, d]);
-    for (left, right, out) in [(x, a, c), (c, b, d), (x, d, y)] {
-        g.insert_node(Node::new(
-            NodeId(0),
-            "Add",
-            vec![Some(left), Some(right)],
-            vec![out],
-        ));
-    }
-    let source = bundle_source(g, &[(2, 0), (0, 2)])?;
+    let owner = BundleOwner::new();
+    let bindings = [FixedBundleBinding {
+        input: "prior",
+        slot: "pair",
+        owner: &owner,
+    }];
+    let compile = |op, books: &Books| -> Result<FixedBundleProgram> {
+        let mut ep =
+            crate::AneExecutionProvider::default().with_feedback_funding(books.funding.clone())?;
+        nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
+        let capacity = FeedbackCapacity {
+            banks: 2,
+            lanes: 1,
+            max_buffer_bytes: 1 << 20,
+        };
+        Ok(
+            FixedBundleProgram::select(&graph(op)?, &[&ep], capacity, &bindings)?
+                .program
+                .unwrap(),
+        )
+    };
+    let books = Books::new(DeviceKey::HOST);
+    let mut add = compile("Add", &books)?;
+    let mut mul = compile("Mul", &books)?;
+    let total = [add.storage(), mul.storage()]
+        .iter()
+        .map(|s| s.bank_bytes + s.staging_bytes)
+        .sum();
+    books.limit(total);
+    let head = StateHandle::new(add.seed(&[view(&fill(1.)), view(&fill(4.))])?);
+    let mut y = fill(0.);
+    let ticket = head.reserve(&head.version()?)?;
+    let seed = add.stage(ticket.base().get(), &[view(&fill(2.))], &mut [out(&mut y)])?;
+    ticket.publish(seed)?;
+    assert_eq!(y, fill(9.));
+    let old = head.pin()?;
+    // Even an identical consumer has to respect physical funding isolation.
+    let other = Books::new(DeviceKey::HOST);
+    let mut isolated = compile("Mul", &other)?;
+    let free = isolated.availability()?;
+    assert!(isolated.try_share(&old)?.is_none());
+    assert_eq!(isolated.availability()?, free);
+    let host = old.host_checkpoint(&nxrt_session::HostTensorAllocator::standalone(), 64)?;
+    let copied = isolated.replicate(&host, FixedBundleUpload::DeviceOnly { max_bytes: 64 })?;
+    let mut expected_y = fill(0.);
+    let reference = isolated.stage(
+        copied.get(),
+        &[view(&fill(2.))],
+        &mut [out(&mut expected_y)],
+    )?;
+    let (mut expected_a, mut expected_b) = (fill(0.), fill(0.));
+    reference.read(&mut [out(&mut expected_a), out(&mut expected_b)])?;
+    assert_eq!(
+        (expected_a, expected_b, expected_y),
+        (fill(5.), fill(35.), fill(37.))
+    );
+    drop((reference, copied, isolated));
+    other.check(0);
+    // The target has room for one successor but no additional input.
+    let neighbor = mul.seed(&[view(&fill(0.)), view(&fill(1.))])?;
+    let shared = mul.try_share(&old)?.expect("compatible IOSurfaces");
+    assert_eq!(mul.availability()?.unwrap().free_banks, 1);
+    let moved = mul.take_over_replica(&head, &shared)?;
+    drop(shared);
+    let ticket = moved.reserve(&moved.version()?)?;
+    let pending = mul.submit(ticket.base().get(), &[view(&fill(2.))])?;
+    ticket.publish(pending.finish(&mut [out(&mut y)])?)?;
+    let (mut a, mut b) = (fill(0.), fill(0.));
+    moved.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b, y), (expected_a, expected_b, expected_y));
+    assert_eq!(moved.version()?.epoch(), 2);
+    let back = add.try_share(&moved.pin()?)?.expect("reverse direction");
+    let resumed = add.take_over_replica(&moved, &back)?;
+    drop((back, neighbor));
+    let ticket = resumed.reserve(&resumed.version()?)?;
+    let next = add.stage(ticket.base().get(), &[view(&fill(1.))], &mut [out(&mut y)])?;
+    assert_eq!(ticket.publish(next)?.epoch(), 3);
+    resumed.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b, y), (fill(6.), fill(41.), fill(42.)));
+    old.get().read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(3.), fill(7.)));
+    books.check(total);
+    drop((old, resumed, add, mul));
+    books.check(0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn opaque_fp16_fields_share_one_publication() -> Result<()> {
+    use fp16_pair::{fill, out, view};
+    use half::f16;
+    use nxrt_ep_api::state_region::FeedbackAvailability;
+    use nxrt_ir::DataType::Float16;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let source = fp16_pair::graph("Add")?;
     let books = crate::feedback::funding_tests::Books::new(nxrt_memory_api::DeviceKey::HOST);
     let mut ep =
         crate::AneExecutionProvider::default().with_feedback_funding(books.funding.clone())?;
@@ -2753,25 +2886,6 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     let bank = storage.bank_bytes / storage.banks;
     let total = storage.bank_bytes + storage.staging_bytes;
     books.check(total);
-    fn view(v: &[f16; 16]) -> TensorView<'_> {
-        TensorView::new(
-            DevicePtr(v.as_ptr().cast()),
-            Float16,
-            &[1, 16],
-            &[16, 1],
-            DeviceId::cpu(),
-        )
-    }
-    fn out(v: &mut [f16; 16]) -> TensorMut<'_> {
-        TensorMut::new(
-            DevicePtrMut(v.as_mut_ptr().cast()),
-            Float16,
-            &[1, 16],
-            &[16, 1],
-            DeviceId::cpu(),
-        )
-    }
-    let fill = |v| [f16::from_f32(v); 16];
     let head =
         nxrt_session::state::StateHandle::new(plan.seed(&[view(&fill(1.)), view(&fill(4.))])?);
     let abandoned = plan.submit(head.pin()?.get(), &[view(&fill(3.))])?;
@@ -2818,13 +2932,6 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     assert!(refused.to_string().contains("cannot reserve"), "{refused}");
     books.check(bank);
     books.limit(bank + total);
-    // Matching slots and device alone cannot prove the surface contract.
-    let independent = FixedBundleProgram::select(&source, &[&ep], capacity, &bindings)?
-        .program
-        .unwrap();
-    assert!(independent.try_share(&old)?.is_none());
-    drop(independent);
-    books.check(bank);
     drop(ep);
     let mut next = prepared.bind(capacity, &bindings)?;
     let slots = |free_banks, free_lanes| {

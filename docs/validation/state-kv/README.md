@@ -467,6 +467,7 @@ export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort RUST_MIN_STACK=16777216
 bazelisk build //:_nxrt-ep-ane-test //:_nxrt-ep-ane-test-transformer
 bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
   specialize::tests::resident_history_and_linear_attention_match_host_feedback \
+  specialize::tests::fixed_banks_cross_compiled_transitions_under_one_authority \
   specialize::tests::opaque_fp16_fields_share_one_publication \
   feedback::pending::tests::delayed_completion_holds_both_banks
 bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --nocapture \
@@ -497,13 +498,29 @@ directly across seven intermediate boundaries. This removes 1,792 and
 14,336 logical bytes of explicit state copies respectively (seven reads
 and seven writes). Physical bus traffic and latency were not measured.
 
+For the cross-program test, two independently compiled FP16 graphs share
+an ordered pair of fields and a single physical funding authority. Each
+computes `c = x + a`, updates `d` from `c` and `b`, and returns `x + d`.
+The writer starts at (1, 4) and moves twice without uploading either input.
+
+|Step|Update|Input|Next pair|Output|
+|---|---|---:|---|---:|
+|1|Add|2|(3, 7)|9|
+|2|Multiply|2|(5, 35)|37|
+|3|Add|1|(6, 41)|42|
+
+Step 2 has one free destination bank. It goes to the private successor.
+The old pair (3, 7) remains readable. A separate funding authority
+declines sharing and produces the same 37 via a 64-byte Host checkpoint.
+All grants return to zero. The IOSurface unit test also rejects a stride
+mismatch in just the second field and an allocation short by one byte.
+
 The FP16 opaque test first offers a 4 KiB budget. The logical state fits,
 but the minimum staging and bank allocations exceed it. With sufficient
 space, discard a completed request, then publish two asynchronous steps.
 Check the previous pair before each publication and read the final pair
 after dropping the program. Reject a 63-byte transfer limit for the
-64-byte pair. An independent compilation with the same slots and shape
-declines sharing. Bind a sibling from the original prepared projection
+64-byte pair. Bind a sibling from the original prepared projection
 after dropping the producer. Give one bank to another request. Share the
 original pair (5, 12) without taking the last free destination bank.
 Both synchronous and asynchronous calls with input 2 produce output 21.

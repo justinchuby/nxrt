@@ -170,15 +170,19 @@ The loaded executable and original funding domain stay live. Each binding
 gets a fresh request cache and reserves its own banks and staging lanes.
 Changing bank and lane counts does not recompile the static projection.
 With matching named bindings, `destination.try_share(&pin)?` can reuse a
-completed input bank from the same prepared projection. Its home grant
-remains live through the last submission. A borrowed input uses a private
+completed input bank across different compiled graphs. Both plans must
+use the same physical Host funding authority or both run without funding.
+The destination checks each original IOSurface against its compiled
+input spec in field order. Bindings of the same prepared projection
+reuse the check from bank allocation. The original grant remains live
+through the last submission. A borrowed input uses a private
 request mapping so the destination cache cannot retain the source surfaces.
 The next output occupies a destination bank.
 
 `storage()` separates logical state bytes from allocated bank and staging
 bytes. The limit covers these IOSurfaces. Model, driver and caller memory
-need their own budgets. To transfer across independent compilations, check
-its semantics, call `read` on the state, then `seed` the destination.
+need their own budgets. On a physical decline, use an explicit Host
+checkpoint to preserve the version across the transfer.
 See the [replay and fork checks](../../docs/validation/state-kv/README.md#ane-feedback-banks).
 
 ### Sharing the feedback budget across plans

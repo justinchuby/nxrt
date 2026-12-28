@@ -122,17 +122,44 @@ impl FixedBundleFactory for PreparedFeedback {
     }
 }
 
+impl Layout {
+    fn accepts_bank(&self, bank: &Bank, funding: Option<&ResourceFunding>) -> bool {
+        // Always prove compatibility against the original allocation.
+        // A previous importer may have needed less trailing padding.
+        match (&bank.grant, funding) {
+            (Some(grant), Some(funding)) if grant.shares_physical_authority(funding) => {}
+            (None, None) => {}
+            _ => return false,
+        }
+        // Allocation already checked these exact specs for siblings.
+        if Arc::ptr_eq(&self.native_inputs, &bank.home.native_inputs) {
+            return true;
+        }
+        self.dtype == bank.home.dtype
+            && self.shapes == bank.home.shapes
+            && self.native_inputs.len() == bank.fields.len()
+            && self
+                .native_inputs
+                .iter()
+                .zip(&bank.fields)
+                .all(|(spec, field)| spec.validate(field).is_ok())
+    }
+}
+
 impl FixedBundleKernel for AneFeedback {
     fn share_snapshot(&self, source: &dyn FeedbackSnapshot) -> Option<Box<dyn FeedbackSnapshot>> {
         let source = (source as &dyn Any).downcast_ref::<AneFeedbackState>()?;
-        // Only bindings of the same loaded projection have the same
-        // IOSurface contract. Keep the destination's instance guard.
-        Arc::ptr_eq(&self.layout.projection, &source.layout.projection).then(|| {
-            Box::new(AneFeedbackState {
-                layout: self.layout.clone(),
-                bank: source.bank.clone(),
-            }) as Box<dyn FeedbackSnapshot>
-        })
+        self.layout
+            .accepts_bank(
+                &source.bank,
+                self.prepared.provider.feedback_funding.as_ref(),
+            )
+            .then(|| {
+                Box::new(AneFeedbackState {
+                    layout: self.layout.clone(),
+                    bank: source.bank.clone(),
+                }) as Box<dyn FeedbackSnapshot>
+            })
     }
 
     fn factory(&self) -> Option<Arc<dyn FixedBundleFactory>> {
@@ -181,5 +208,52 @@ impl FeedbackSubmission for PendingAneFeedback {
         self: Box<Self>,
     ) -> std::result::Result<Box<dyn FeedbackDrain + Send>, Box<dyn FeedbackSubmission>> {
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_checks_every_native_stride_and_backing_extent() {
+        let shape = [1, 1, 2, 16];
+        let spec = TensorSpec::new("source", &shape, ane::DataType::Float16).unwrap();
+        let layout = |last| Layout {
+            native_inputs: Arc::from([spec.clone(), last]),
+            dtype: DataType::Float16,
+            shapes: vec![shape.to_vec(); 2],
+        };
+        let mut bank = Bank {
+            home: Arc::new(layout(spec.clone())),
+            fields: vec![spec.allocate().unwrap(), spec.allocate().unwrap()],
+            grant: None,
+        };
+        let target = layout(spec.clone());
+        assert!(target.accepts_bank(&bank, None));
+        let strided = spec.clone().with_row_stride(32).unwrap();
+        assert!(!layout(strided).accepts_bank(&bank, None));
+        let bytes = bank.fields[1].allocation_size();
+        let padded = spec
+            .clone()
+            .with_layout(*spec.strides(), bytes + 1)
+            .unwrap();
+        assert!(!layout(padded).accepts_bank(&bank, None));
+        // The physical allocation may exceed the output's logical extent.
+        let fits = spec.clone().with_layout(*spec.strides(), bytes).unwrap();
+        assert!(layout(fits).accepts_bank(&bank, None));
+
+        let books = funding_tests::Books::new(DeviceKey::HOST);
+        assert!(!target.accepts_bank(&bank, Some(&books.funding)));
+        bank.grant = Some(
+            books
+                .funding
+                .reserve(ResourceClass::SessionWorkspace, (2 * bytes) as u64)
+                .unwrap(),
+        );
+        assert!(!target.accepts_bank(&bank, None));
+        assert!(target.accepts_bank(&bank, Some(&books.funding)));
+        drop(bank);
+        books.check(0);
     }
 }

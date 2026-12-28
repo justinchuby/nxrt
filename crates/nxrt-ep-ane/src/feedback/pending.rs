@@ -119,7 +119,7 @@ mod tests {
         let result = Arc::new(Default::default());
         let request = ane::Submission::new(Arc::clone(&result), Box::default());
         let layout = Arc::new(Layout {
-            projection: Arc::new(()),
+            native_inputs: Arc::from([]),
             dtype: Float16,
             shapes: vec![],
         });
@@ -127,7 +127,7 @@ mod tests {
             Arc::new(Bank {
                 home: layout.clone(),
                 fields: vec![],
-                _grant: None,
+                grant: None,
             })
         });
         let mut lanes = [Arc::new(Lane {
