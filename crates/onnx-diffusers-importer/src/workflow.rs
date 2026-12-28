@@ -303,6 +303,18 @@ pub fn import_animatediff(
     assemble(root, admission, options, true, Some((motion, compute)))
 }
 
+fn sample_axis(unet: &Component, axis: usize) -> Option<usize> {
+    let size = &unet.config["sample_size"];
+    let value = match size.as_array().map(Vec::as_slice) {
+        Some(pair @ [_, _]) => &pair[axis],
+        _ => size,
+    };
+    value
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+}
+
 fn assemble(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -402,18 +414,9 @@ fn assemble(
         if flow {
             return Ok(128);
         }
-        let size = &i.components[&Role::Denoiser].config["sample_size"];
-        let value = match size.as_array().map(Vec::as_slice) {
-            Some(pair @ [_, _]) => &pair[axis],
-            _ => size,
-        };
-        value
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .context(
-                "missing or invalid UNet sample_size, supply --latent-height and --latent-width",
-            )
+        sample_axis(&i.components[&Role::Denoiser], axis).context(
+            "missing or invalid UNet sample_size, supply --latent-height and --latent-width",
+        )
     };
     let h = o.latent_height.map_or_else(|| default_axis(0), Ok)?;
     let w = o.latent_width.map_or_else(|| default_axis(1), Ok)?;
