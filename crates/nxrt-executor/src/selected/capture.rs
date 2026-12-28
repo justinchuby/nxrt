@@ -214,7 +214,7 @@ impl std::fmt::Display for CoverageDecline {
             "GPU EP {} did not claim {} node(s): {}",
             self.requested_provider,
             self.declines.len(),
-            format_cuda_coverage_issues(&self.declines),
+            format_coverage_issues(&self.declines),
         )
     }
 }
@@ -262,7 +262,7 @@ impl std::fmt::Display for ExecutionProviderFallbackReport {
             self.assigned_ops.join(", "),
             self.requested_provider,
             self.declines.len(),
-            format_cuda_coverage_issues(&self.declines),
+            format_coverage_issues(&self.declines),
             self.fallback_provider,
         )
     }

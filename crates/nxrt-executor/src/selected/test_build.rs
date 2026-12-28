@@ -121,14 +121,14 @@ fn build_selected(
     let options = || SelectedBuildOptions {
         preallocated_outputs: false,
         pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
-        require_cuda,
         ordered_probe: false,
         preserve_single_opset: false,
         log_growing_symbols,
         default_host_provider: Some(auto_detect_cpu_ep),
         child_compiler: child_policy(require_cuda, log_growing_symbols),
     };
-    let retry = (!require_cuda && ep.device_type() == DeviceType::Cuda)
+    let probe_factories = ep.device_type() == DeviceType::Cuda;
+    let retry = (!require_cuda && probe_factories)
         .then(|| (graph.clone(), weights.clone(), environment.clone()));
     let result = Executor::build_selected(
         graph,
@@ -136,7 +136,11 @@ fn build_selected(
         ep,
         environment,
         options(),
-        RegionAdmission::Candidate,
+        if probe_factories {
+            RegionAdmission::ProbeFactories { require_cuda }
+        } else {
+            RegionAdmission::Direct
+        },
     );
     let Err(RuntimeError::CoverageDeclined(report)) = result else {
         return result;

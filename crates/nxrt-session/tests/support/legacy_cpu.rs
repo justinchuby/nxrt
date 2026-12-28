@@ -27,14 +27,13 @@ pub fn build(
         SelectedBuildOptions {
             preallocated_outputs: false,
             pass_context: nxrt_ir::graph_rewrite::PassContext::new().with_required_only(),
-            require_cuda: false,
             log_growing_symbols: false,
             ordered_probe: false,
             preserve_single_opset: true,
             child_compiler: ChildCompiler::new(|_| unreachable!("flat reference graph")),
             default_host_provider: None,
         },
-        nxrt_executor::selected::RegionAdmission::Assigned,
+        nxrt_executor::selected::RegionAdmission::Direct,
     )
     .unwrap()
 }
