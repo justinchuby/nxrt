@@ -352,7 +352,7 @@ fn partition_feeds(
 ) -> Result<Vec<FeedSpec>> {
     let mut feeds = Vec::new();
     for &tensor in program.feed_tensors() {
-        let &(index, ref fourier) = plan
+        let &(index, ref transform) = plan
             .inputs
             .get(&tensor)
             .ok_or_else(|| error("unbound ANE input; check partition input order"))?;
@@ -360,7 +360,7 @@ fn partition_feeds(
             .input(tensor)
             .map_err(|e| error(format!("input {index} layout {:?}: {e}", tensor.shape())))?;
         let feed = FeedSpec {
-            fourier: fourier.clone(),
+            transform: transform.clone(),
             tensor,
             dtype: g.value(g.inputs()[index]).dtype(),
             index,
@@ -378,7 +378,7 @@ fn partition_feeds(
 
 struct FeedSpec {
     tensor: ane::Tensor,
-    fourier: Option<specialize::Fourier>,
+    transform: Option<specialize::Transform>,
     dtype: DataType,
     shape: Vec<usize>,
     index: usize,
@@ -408,21 +408,32 @@ impl FeedSpec {
         let i = self.index;
         let dense = host::dense_bytes(v)?;
         let bytes = dense.as_ref();
-        if self.dtype == DataType::Bool {
-            if buf.spec().element_count() != bytes.len() || self.fourier.is_some() {
-                return Err(error(format!(
-                    "mask input {i} requires one surface lane per Bool"
-                )));
-            }
-            let values = bytes.iter().map(|&byte| f32::from(byte != 0));
+        if self.dtype == DataType::Bool
+            || matches!(self.transform, Some(specialize::Transform::Mask(_)))
+        {
+            let mask = match &self.transform {
+                Some(specialize::Transform::Mask(m)) if self.dtype == DataType::Float32 => Some(m),
+                None if self.dtype == DataType::Bool => None,
+                _ => return Err(error("invalid mask binding")),
+            };
+            let write = |dst: &mut [f32]| -> Result<()> {
+                if let Some(m) = mask {
+                    return m.write(bytes, dst);
+                }
+                if dst.len() != bytes.len() {
+                    return Err(error("mask surface size mismatch"));
+                }
+                for (lane, &byte) in dst.iter_mut().zip(bytes) {
+                    *lane = f32::from(byte != 0);
+                }
+                Ok(())
+            };
             if !buf.spec().is_contiguous() {
-                return buf.write(&values.collect::<Vec<_>>()).map_err(error);
+                let mut tmp = vec![0.; buf.spec().element_count()];
+                write(&mut tmp)?;
+                return buf.write(&tmp).map_err(error);
             }
-            let mut dst = buf.as_f32_slice_mut().map_err(error)?;
-            for (lane, value) in dst.iter_mut().zip(values) {
-                *lane = value;
-            }
-            return Ok(());
+            return write(&mut buf.as_f32_slice_mut().map_err(error)?);
         }
         let converted;
         let bytes = if self.dtype == DataType::Int64 {
@@ -436,7 +447,7 @@ impl FeedSpec {
         } else {
             bytes
         };
-        if let Some(fourier) = &self.fourier {
+        if let Some(specialize::Transform::Fourier(transform)) = &self.transform {
             let x = f32::from_ne_bytes(
                 bytes
                     .try_into()
@@ -445,7 +456,7 @@ impl FeedSpec {
             let mut dst = buf
                 .as_f32_slice_mut()
                 .map_err(|e| error(format!("mapping Fourier input {i}: {e}")))?;
-            fourier.write(x, &mut dst);
+            transform.write(x, &mut dst);
         } else {
             buf.write_bytes(bytes)
                 .map_err(|e| error(format!("writing input {i} to IOSurface: {e}")))?;

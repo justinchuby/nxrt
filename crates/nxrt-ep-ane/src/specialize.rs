@@ -7,6 +7,12 @@ use nxrt_ep_api::provider::PartitionWeights;
 use nxrt_ir::{DataType, Graph, Node, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
+mod mask;
+#[derive(Clone)]
+pub(super) enum Transform {
+    Fourier(Fourier),
+    Mask(mask::Visibility),
+}
 mod fourier;
 pub(super) use fourier::Fourier;
 mod linear_attention;
@@ -661,11 +667,15 @@ fn casts_to(n: &Node, dtype: DataType) -> bool {
         && n.attributes.len() == 1
         && n.attr("to").and_then(|a| a.as_int()) == Some(dtype.to_onnx().into())
 }
-fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<ValueId>> {
+fn promoted_inputs(
+    g: &Graph,
+    order: &[nxrt_ir::NodeId],
+    masks: &HashMap<ValueId, (usize, mask::Visibility)>,
+) -> Result<HashSet<ValueId>> {
     // A singleton INT64 can be cast once while writing the input surface
     // when every use up to the explicit FP32 cast only rearranges or
     // replicates that value. Never use floating point for integer math.
-    let mut promoted = HashSet::new();
+    let mut promoted: HashSet<_> = masks.keys().copied().collect();
     for &v in g.inputs() {
         if g.value(v).dtype() == DataType::Bool
             || (g.value(v).dtype() == DataType::Int64 && dims(g, v)? == [1])
@@ -771,7 +781,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }
     let order = g.topological_order()?;
-    let promoted = promoted_inputs(g, &order)?;
+    let masks = order
+        .iter()
+        .filter_map(|&id| mask::Visibility::detect(g, g.node(id)))
+        .collect::<HashMap<_, _>>();
+    let promoted = promoted_inputs(g, &order, &masks)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
     let mut regions = HashMap::new();
     for &id in order.iter().rev() {
@@ -830,6 +844,10 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             }
         }
         if !live.contains(&out) {
+            continue;
+        }
+        if masks.contains_key(&out) {
+            // The feed packs the mask directly. Other uses keep Pad live.
             continue;
         }
         if let Some(r) =
@@ -925,6 +943,13 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
+        if let Some((slot, mask)) = masks.get(&out) {
+            let [rows, width] = mask.shape;
+            let port = c.b.placeholder([rows, width], Float32)?;
+            inputs.insert(port, (*slot, Some(Transform::Mask(mask.clone()))));
+            c.values.insert(out, port);
+            continue;
+        }
         let packed = time_layout(g, n, regions.get(&out), &tiled)
             .map_err(|e| format!("checking {id:?} {} time layout: {e}", n.op_type))?;
         let t = if let Some(r) = regions.remove(&out) {
@@ -960,9 +985,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
         // Match only after ordinary lowering validated every operator and shape.
         // The native builder prunes the replaced path from the requested outputs.
-        let t = if let Some((slot, fourier)) = Fourier::detect(g, n, out) {
+        let t = if let Some(table) = fourier::fixed(g, &c.b, n, out) {
+            table?
+        } else if let Some((slot, fourier)) = Fourier::detect(g, n, out) {
             let port = c.b.placeholder([1, shape[1]], Float32)?;
-            inputs.insert(port, (slot, Some(fourier)));
+            inputs.insert(port, (slot, Some(Transform::Fourier(fourier))));
             port
         } else {
             t

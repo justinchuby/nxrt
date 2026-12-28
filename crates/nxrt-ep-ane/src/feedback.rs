@@ -331,7 +331,7 @@ impl AneExecutionProvider {
         let mut state_inputs = vec![None; links.len()];
         for feed in &feeds {
             if let Port::State(slot) = inputs[feed.index]
-                && (feed.fourier.is_some()
+                && (feed.transform.is_some()
                     || feed.dtype != dtype
                     || feed.shape != shapes[slot]
                     || state_inputs[slot].replace(&feed.spec).is_some())
