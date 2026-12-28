@@ -8163,3 +8163,86 @@ fn native_normalized_filters_preserve_channels_phases_and_crop() {
         assert_eq!(out[0], [0.5, 6.5, -3.5, -17.5, 0.5]);
     }
 }
+
+fn integer_ratio_graph() -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let count = g.create_value(DataType::Int64, static_shape([]));
+    g.add_input(count);
+    let x = op(&mut g, "Cast", &[count], &[], &[("to", Attribute::Int(1))]);
+    let divisor = weight(&mut g, DataType::Float32, &[], &[44100f32]);
+    let ratio = op(&mut g, "Div", &[x, divisor], &[], &[]);
+    let min = weight(&mut g, DataType::Float32, &[], &[0f32]);
+    let max = weight(&mut g, DataType::Float32, &[], &[60f32]);
+    let clipped = op(&mut g, "Clip", &[ratio, min, max], &[], &[]);
+    let unit = op(&mut g, "Div", &[clipped, max], &[], &[]);
+    let v = weight(&mut g, DataType::Float32, &[2], &[2f32, 4.]);
+    let y = op(&mut g, "Mul", &[v, unit], &[2], &[]);
+    g.add_output(y);
+    (g, divisor)
+}
+
+fn scalar_predicate_graph() -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let input = g.create_value(DataType::Float32, static_shape([2, 2]));
+    let flag = g.create_value(DataType::Bool, static_shape([]));
+    g.set_inputs(vec![input, flag]);
+    let rows = weight(&mut g, DataType::Bool, &[2], &[0u8, 1]);
+    let keep = g.create_value(DataType::Bool, static_shape([2]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Or",
+        vec![Some(flag), Some(rows)],
+        vec![keep],
+    ));
+    let shape = weight(&mut g, DataType::Int64, &[2], &[2i64, 1]);
+    let mask = g.create_value(DataType::Bool, static_shape([2, 1]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Reshape",
+        vec![Some(keep), Some(shape)],
+        vec![mask],
+    ));
+    let zero = weight(&mut g, DataType::Float32, &[], &[0f32]);
+    let y = op(&mut g, "Where", &[mask, input, zero], &[2, 2], &[]);
+    g.add_output(y);
+    (g, shape)
+}
+
+#[test]
+fn scalar_feeds_preserve_runtime_operands() {
+    let (mut g, divisor) = integer_ratio_graph();
+    let transformed = |g: &Graph| {
+        build(g)
+            .unwrap()
+            .inputs
+            .values()
+            .any(|(_, t)| matches!(t, Some(Transform::IntegerRatio(_))))
+    };
+    assert!(transformed(&g));
+    g.add_input(divisor);
+    assert!(!transformed(&g));
+    let (mut g, shape) = scalar_predicate_graph();
+    plan(&g).unwrap();
+    g.add_input(shape);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_scalar_feeds_normalize_large_coordinates_and_select_rows() {
+    for (n, expected) in [
+        (1_323_000i64, [1., 2.]),
+        (-88_200, [0., 0.]),
+        (4_410_000, [2., 4.]),
+    ] {
+        let out = run_native_inputs(integer_ratio_graph().0, &[], Some(&n.to_ne_bytes()));
+        assert_eq!(out[0], expected);
+    }
+    let x = [1., 2., 3., 4.];
+    for flag in [0, 1] {
+        let out = run_native_inputs(scalar_predicate_graph().0, &[&x], Some(&[flag]));
+        assert_eq!(out[0], if flag == 0 { [0., 0., 3., 4.] } else { x });
+    }
+}
