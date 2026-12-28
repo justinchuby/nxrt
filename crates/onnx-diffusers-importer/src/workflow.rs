@@ -1323,6 +1323,10 @@ fn scheduled(
             outputs.push(("time_ids", "geometry"));
         }
     }
+    Ok(step_control(wf, default_steps)?.step(invoke("sampling_grid", inputs, outputs)))
+}
+
+fn step_control(wf: WorkflowBuilder, default_steps: usize) -> Result<WorkflowBuilder> {
     Ok(wf
         .application_control(
             "steps",
@@ -1335,8 +1339,7 @@ fn scheduled(
             "repeat",
             contract("bool", &[])?,
             LiteralValue::Scalar(ScalarValue::Bool(true)),
-        )
-        .step(invoke("sampling_grid", inputs, outputs)))
+        ))
 }
 fn state_cell(contract: TensorContract, initial: &str) -> nxrt_metadata::WorkflowStateCell {
     nxrt_metadata::WorkflowStateCell {

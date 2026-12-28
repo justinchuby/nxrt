@@ -391,53 +391,68 @@ fn step_defaults_change_only_metadata() -> Result<()> {
     let root = snapshot(true);
     let path = root.path();
     for mode in [NoiseInput::Supplied, NoiseInput::Edit { strength: 0.6 }] {
-        let export = |steps| -> Result<_> {
-            let model =
-                import_token_pipeline(path, Arc::new(Admission), media_options(mode, 1, steps))?;
-            let package = WorkflowPackage::from_assembly(&model)?;
-            let dir = tempdir()?;
-            package.write(
-                &dir.path().join("pkg"),
-                ModelFormat::Binary,
-                WeightExport::ByName,
-            )?;
-            let mut metadata = model.metadata().unwrap().clone();
-            let inputs = &mut metadata.pipeline.as_mut().unwrap().workflow.inputs;
-            let input = inputs.get_mut("steps").unwrap();
-            assert!(matches!(
-                input.role,
-                nxrt_metadata::SemanticInputRole::Runtime {
-                    role: nxrt_metadata::RuntimeInputRole::MaxIterations,
-                    ..
-                }
-            ));
-            assert!(
-                matches!(&input.source, nxrt_metadata::WorkflowInputSource::Application { name } if name == "steps")
-            );
-            assert_eq!(
-                input.default.take(),
-                Some(nxrt_metadata::LiteralValue::Scalar(
-                    nxrt_metadata::ScalarValue::Integer(steps as i64)
-                ))
-            );
-            let graphs = model
-                .components()
-                .map(|(name, _)| {
-                    let bytes =
-                        fs::read(dir.path().join("pkg/portable").join(format!("{name}.onnx")))?;
-                    Ok((name.to_owned(), bytes))
-                })
-                .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-            Ok((serde_json::to_value(metadata)?, graphs))
-        };
-        let (a, first) = export(2)?;
-        let (b, second) = export(7)?;
-        assert_eq!(a, b);
-        assert!(
-            first == second,
-            "a default step count changed the exported graphs"
-        );
+        check_step_default(|steps| {
+            import_token_pipeline(path, Arc::new(Admission), media_options(mode, 1, steps))
+        })?;
     }
+    for snapshot in [dance::snapshot(), unet::pixel_checkpoint()] {
+        check_step_default(|steps| {
+            let mut o = media_options(NoiseInput::Supplied, 1, steps);
+            o.latent_height = None;
+            o.latent_width = None;
+            import_diffusers(snapshot.path(), Arc::new(Admission), o)
+        })?;
+    }
+    Ok(())
+}
+
+fn check_step_default(
+    build: impl Fn(usize) -> Result<nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>>,
+) -> Result<()> {
+    let export = |steps| -> Result<_> {
+        let model = build(steps)?;
+        let package = WorkflowPackage::from_assembly(&model)?;
+        let dir = tempdir()?;
+        package.write(
+            &dir.path().join("pkg"),
+            ModelFormat::Binary,
+            WeightExport::ByName,
+        )?;
+        let mut metadata = model.metadata().unwrap().clone();
+        let inputs = &mut metadata.pipeline.as_mut().unwrap().workflow.inputs;
+        let input = inputs.get_mut("steps").unwrap();
+        assert!(matches!(
+            input.role,
+            nxrt_metadata::SemanticInputRole::Runtime {
+                role: nxrt_metadata::RuntimeInputRole::MaxIterations,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&input.source, nxrt_metadata::WorkflowInputSource::Application { name } if name == "steps")
+        );
+        assert_eq!(
+            input.default.take(),
+            Some(nxrt_metadata::LiteralValue::Scalar(
+                nxrt_metadata::ScalarValue::Integer(steps as i64)
+            ))
+        );
+        let graphs = model
+            .components()
+            .map(|(name, _)| {
+                let bytes = fs::read(dir.path().join("pkg/portable").join(format!("{name}.onnx")))?;
+                Ok((name.to_owned(), bytes))
+            })
+            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        Ok((serde_json::to_value(metadata)?, graphs))
+    };
+    let (a, first) = export(2)?;
+    let (b, second) = export(7)?;
+    assert_eq!(a, b);
+    assert!(
+        first == second,
+        "a default step count changed the exported graphs"
+    );
     Ok(())
 }
 
@@ -1379,7 +1394,7 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
 }
 
 #[test]
-fn native_audio_replays_five_ipndm_steps() -> Result<()> {
+fn native_audio_rebuilds_ipndm_grid_and_resets_history() -> Result<()> {
     let root = dance::snapshot();
     let d = inspect_dance_diffusion(root.path(), Limits::default())?;
     let build = |batch, steps, guidance| {
@@ -1422,15 +1437,55 @@ fn native_audio_replays_five_ipndm_steps() -> Result<()> {
         0.4845614, 0.4941395, 0.5058293, 0.5187612, 0.5323201, 0.2938209, 0.3076264, 0.3213396,
         0.3309398, 0.3220196, 0.2637693, 0.2054281,
     ];
-    for _ in 0..2 {
-        let request = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "noise",
-            Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
-        );
+    // Diffusers 0.35.2 UNet1DModel with each parameter and the input
+    // initialized by dance::signal, IPNDMScheduler.set_timesteps per run.
+    let two: [f32; 64] = [
+        -0.1839251, -0.1612317, -0.1668485, -0.1591696, -0.1507881, -0.1404973, -0.131066,
+        -0.1224139, -0.1144299, -0.1062308, -0.0975643, -0.0881659, -0.0779724, -0.0680728,
+        -0.05847, -0.0491776, -0.0401651, -0.0308837, -0.0207748, -0.2055185, -0.1947384,
+        -0.1841103, -0.174144, -0.1660487, -0.1590998, -0.1510129, -0.1420493, -0.1330923,
+        -0.1182452, -0.1099449, -0.0872674, -0.0849132, 0.2953916, 0.2974899, 0.2927389, 0.3017389,
+        0.3131002, 0.3263793, 0.1544459, 0.1674892, 0.1802501, 0.1920495, 0.2030583, 0.2136188,
+        0.223671, 0.2335543, 0.2432494, 0.2521778, 0.2607951, 0.2692344, 0.2774203, 0.291898,
+        0.2998239, 0.3078795, 0.3166521, 0.3259498, 0.3355375, 0.1606203, 0.1705515, 0.1805631,
+        0.1883015, 0.1833594, 0.1496601, 0.114043,
+    ];
+    let seven: [f32; 64] = [
+        -0.3063782, -0.2675433, -0.2808793, -0.2692187, -0.2595587, -0.2463758, -0.2345267,
+        -0.2233603, -0.2118901, -0.2000669, -0.1872297, -0.17307, -0.1573723, -0.1422059,
+        -0.1275672, -0.1134809, -0.0997391, -0.0857882, -0.0698975, -0.3483632, -0.3317082,
+        -0.3154806, -0.3010613, -0.2910609, -0.2833727, -0.2732825, -0.2616518, -0.2492278,
+        -0.226457, -0.2166829, -0.1782232, -0.177606, 0.503599, 0.5019509, 0.4928528, 0.506484,
+        0.5246641, 0.5452822, 0.3057547, 0.3253866, 0.3434543, 0.3599111, 0.3749222, 0.3894032,
+        0.4031707, 0.4167094, 0.4299985, 0.4413705, 0.4520792, 0.462418, 0.4720675, 0.503323,
+        0.5124309, 0.5220621, 0.5339804, 0.5472484, 0.5612032, 0.3158494, 0.3300655, 0.3442094,
+        0.3539394, 0.3444442, 0.2823063, 0.2205621,
+    ];
+    let request = |steps: Option<i64>| -> Result<_> {
+        let mut request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+                .with_input(
+                    "noise",
+                    Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
+                );
+        if let Some(steps) = steps {
+            request = request.with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
+        }
+        Ok(request)
+    };
+    for (steps, expected) in [
+        (None, expected),
+        (Some(2), two),
+        (Some(7), seven),
+        (Some(1), [0.; 64]),
+        (None, expected),
+    ] {
+        if steps == Some(7) {
+            for bad in [0, -1, 10001, i64::MAX] {
+                assert!(engine.run_pipeline_outputs(request(Some(bad))?).is_err());
+            }
+        }
+        let request = request(steps)?;
         let outputs = engine.run_pipeline_outputs(request)?;
         let wav =
             engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
@@ -1442,7 +1497,10 @@ fn native_audio_replays_five_ipndm_steps() -> Result<()> {
         let actual = outputs.aggregate("audio").unwrap().to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
         for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
-            assert!((x - y).abs() < 2e-5, "audio sample {i}: {x} vs {y}");
+            assert!(
+                (x - y).abs() < 2e-5,
+                "steps {steps:?}, audio sample {i}: {x} vs {y}"
+            );
         }
     }
     Ok(())

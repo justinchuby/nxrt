@@ -1,86 +1,6 @@
 //! Improved pseudo-numerical diffusion for unconditional waveform models.
 use super::*;
-use nxrt_mobius::builder::Input;
-
-const WIDTH: usize = 9;
-
-fn schedule(count: usize) -> Result<Vec<ScalarValue>> {
-    ensure!(
-        (1..=10000).contains(&count),
-        "IPNDM requires 1 to 10000 steps, got {count}"
-    );
-    let at = |i: usize| {
-        let phase = (count - i) as f32 / count as f32 * std::f32::consts::FRAC_PI_2;
-        let sigma = phase.sin().powi(2);
-        ((1. - sigma * sigma).sqrt(), sigma)
-    };
-    let mut table = Vec::with_capacity(count * WIDTH);
-    let (mut alpha, mut sigma) = at(0);
-    for i in 0..count {
-        let (a, s) = at(i + 1);
-        let time = sigma.atan2(alpha) / std::f32::consts::FRAC_PI_2;
-        // Extrapolate the transformed estimates, never the raw UNet outputs.
-        let history = match i {
-            0 => [1., 0., 0., 0.],
-            1 => [1.5, -0.5, 0., 0.],
-            2 => [23. / 12., -16. / 12., 5. / 12., 0.],
-            _ => [55. / 24., -59. / 24., 37. / 24., -9. / 24.],
-        };
-        table.extend(
-            [time, alpha, sigma, a, s]
-                .into_iter()
-                .chain(history)
-                .map(|x| ScalarValue::Float(x.into())),
-        );
-        (alpha, sigma) = (a, s);
-    }
-    Ok(table)
-}
-
-fn coordinate(count: usize, limits: GraphLimits) -> Result<Stage> {
-    let mut g = GraphBuilder::new(limits);
-    let table = g.input("table", DataType::Float32, vec![count.into(), WIDTH.into()])?;
-    let step = g.input("step", DataType::Int64, vec![])?;
-    let mut op = g.ops();
-    let row = op.onnx("Gather", &[(&table).into(), (&step).into()], &[])?;
-    let t = op.onnx("Gather", &[(&row).into(), Input::I64(0)], &[])?;
-    g.output("time", &t)?;
-    g.output("row", &row)?;
-    Ok(Stage::policy("coordinate", g.finish()?))
-}
-
-fn update(shape: [usize; 3], limits: GraphLimits) -> Result<Stage> {
-    let mut g = GraphBuilder::new(limits);
-    let f = DataType::Float32;
-    let row = g.input("row", f, vec![WIDTH.into()])?;
-    let mut input = |name| g.input(name, f, shape.into_iter().map(Into::into).collect());
-    let x = input("wave")?;
-    let y = input("prediction")?;
-    let prior = [input("previous")?, input("older")?, input("oldest")?];
-    let mut op = g.ops();
-    let mut get = |i| op.onnx("Gather", &[(&row).into(), Input::I64(i)], &[]);
-    let (a, s, next_a, next_s) = (get(1)?, get(2)?, get(3)?, get(4)?);
-    let gains = [get(5)?, get(6)?, get(7)?, get(8)?];
-    let sample = op.mul(&x, &s)?;
-    let residual = op.mul(&y, &a)?;
-    let current = op.add(&sample, &residual)?;
-    let mut estimate = op.mul(&current, &gains[0])?;
-    for (value, gain) in prior.iter().zip(&gains[1..]) {
-        let term = op.mul(value, gain)?;
-        estimate = op.add(&estimate, &term)?;
-    }
-    let scaled = op.mul(&s, &estimate)?;
-    let denoised = op.onnx("Sub", &[(&x).into(), (&scaled).into()], &[])?;
-    // Preserve the reference operation order at alpha=0 on the first step.
-    let denom = op.onnx("Max", &[(&a).into(), Input::F32(1e-8)], &[])?;
-    let clean = op.onnx("Div", &[(&denoised).into(), (&denom).into()], &[])?;
-    let base = op.mul(&clean, &next_a)?;
-    let offset = op.mul(&estimate, &next_s)?;
-    let next = op.add(&base, &offset)?;
-    g.output("current", &current)?;
-    g.output("next", &next)?;
-    Ok(Stage::policy("update", g.finish()?))
-}
+use nxrt_mobius::{builder::Input, models::diffusion::policy::ipndm};
 
 impl DanceDiffusion {
     /// One configured clip per invocation. Supply a UINT64 seed or FP32 normal noise [1,channels,samples].
@@ -91,27 +11,20 @@ impl DanceDiffusion {
         limits: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ModelArtifact<WeightStore>> {
-        let table = schedule(count)?;
+        ensure!(
+            (1..=ipndm::MAX_STEPS).contains(&count),
+            "IPNDM requires 1 to {} steps, got {count}",
+            ipndm::MAX_STEPS
+        );
         let shape = [1, self.channels(), self.sample_size()];
         let wave = contract("float32", &shape)?;
-        let integer = contract("int64", &[])?;
         let (wf, draw) = noise::choice(limits, &shape)?;
-        let mut wf = wf
-            .literal_input(
-                "schedule",
-                contract("float32", &[count, WIDTH])?,
-                LiteralValue::Elements(table),
-            )
-            .literal_input(
-                "count",
-                integer,
-                LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(count)?)),
-            )
-            .literal_input(
-                "repeat",
-                contract("bool", &[])?,
-                LiteralValue::Scalar(ScalarValue::Bool(true)),
-            )
+        let mut wf = step_control(wf, count)?
+            .step(invoke(
+                "sampling_grid",
+                [("steps", "steps")],
+                [("rows", "schedule"), ("evaluations", "count")],
+            ))
             .media_output(
                 "audio",
                 WorkflowOutputRole::Audio,
@@ -155,8 +68,9 @@ impl DanceDiffusion {
         g.output("audio", &audio)?;
         let stages = [
             draw,
-            coordinate(count, limits)?,
-            update(shape, limits)?,
+            Stage::policy("sampling_grid", ipndm::grid(limits)?),
+            Stage::policy("coordinate", ipndm::coordinate(limits)?),
+            Stage::policy("update", ipndm::update(shape, limits)?),
             Stage::policy("clip_audio", g.finish()?),
         ];
         let unet = Stage::learned("unet", self.import_unet(weights, limits, admission)?)?;
@@ -164,7 +78,7 @@ impl DanceDiffusion {
         let steps = vec![
             invoke(
                 "coordinate",
-                [("table", "schedule"), ("step", "index")],
+                [("schedule", "schedule"), ("step", "index")],
                 [("time", "time"), ("row", "row")],
             ),
             invoke(
@@ -175,6 +89,7 @@ impl DanceDiffusion {
             invoke(
                 "update",
                 [
+                    ("step", "index"),
                     ("wave", "wave"),
                     ("row", "row"),
                     ("prediction", "prediction"),
