@@ -2875,15 +2875,18 @@ MAIN_FUNCTION($0) {{
       acc[c] += dot(x0, {wa}) + dot(x1, {wb});
     }}
   }}
+  // The elementwise linker derives its temporary names from the Write operand.
   float out_v[8];
   for (int c = 0; c < 8; ++c) out_v[c] = 0.0f;
   for (int c = 0; c < {columns}; ++c) {{
     out_v[c] = ucl::SubGroupReduceAdd(acc[c]);
   }}
   if (lane == 0) {{
-    args.output.Write(float4(out_v[0], out_v[1], out_v[2], out_v[3]), row, 0, 0);
+    float4 result0 = float4(out_v[0], out_v[1], out_v[2], out_v[3]);
+    args.output.Write(result0, row, 0, 0);
     if ({columns} > 4) {{
-      args.output.Write(float4(out_v[4], out_v[5], out_v[6], out_v[7]), row, 0, 1);
+      float4 result1 = float4(out_v[4], out_v[5], out_v[6], out_v[7]);
+      args.output.Write(result1, row, 0, 1);
     }}
   }}
 }}
