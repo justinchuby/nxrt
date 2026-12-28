@@ -145,7 +145,7 @@ impl<const N: usize> JointGrid<N> {
         sequence: usize,
         coords: impl Fn(usize) -> [f64; 4],
     ) -> Result<JointAttention> {
-        self.phase_attention(op, dtype, base, sequence, coords, |point, i, freq| {
+        self.phase_attention(op, dtype, [base; N], sequence, coords, |point, i, freq| {
             (point[i] * freq).sin_cos()
         })
     }
@@ -153,12 +153,12 @@ impl<const N: usize> JointGrid<N> {
         self,
         op: &mut OpBuilder<'_>,
         dtype: DataType,
-        base: f64,
+        bases: [f64; N],
         sequence: usize,
         coords: impl Fn(usize) -> T,
         phase: impl Fn(&T, usize, f64) -> (f64, f64),
     ) -> Result<JointAttention> {
-        if !base.is_finite() || base <= 1. {
+        if bases.iter().any(|&base| !base.is_finite() || base <= 1.) {
             return Err(invalid("invalid rotary base"));
         }
         let Self {
@@ -188,7 +188,9 @@ impl<const N: usize> JointGrid<N> {
         let mut cos = Vec::with_capacity(sequence * width * 2);
         let mut sin = Vec::with_capacity(sequence * width * 2);
         // Frequencies depend only on the head layout, even for pooled phases.
-        let frequencies = axes.map(|dim| {
+        let frequencies: [_; N] = std::array::from_fn(|axis| {
+            let dim = axes[axis];
+            let base = bases[axis];
             (0..dim)
                 .step_by(2)
                 .map(|index| base.powf(-(index as f64) / dim as f64))
@@ -1033,3 +1035,5 @@ fn scaled(op: &mut OpBuilder<'_>, x: &Value, s: &Value) -> Result<Value> {
     op.mul(x, &s)
 }
 pub mod learned_video;
+
+pub mod adaptive_video;

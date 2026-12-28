@@ -983,3 +983,22 @@ from the original learned frequencies and updates both streams until
 the final video prediction. Text encoding, scheduling and latent video
 decoding remain external. This profile uses RMS-normalized queries and
 keys, SwiGLU and a fixed grid with whole spatial patches.
+
+### Cosmos video
+
+Use `Cosmos { video, fps, per_frame }` with `import` and `into_transformer()`.
+The video extent is the latent frame count, height and width. Set `fps`
+to the actual video frame rate or omit it for unscaled temporal positions.
+
+Supply FP32 NCTHW `hidden_states` with the configured input channels,
+including any condition channel, FP32 `encoder_hidden_states` [batch,
+tokens, text width] before optional cross-attention projection and a
+boolean `attention_mask` [batch, tokens] with true for visible text.
+For models with `concat_padding_mask`, supply FP32 `padding_mask`
+[batch, 1, height, width] already resized to the latent grid.
+FP32 `timestep` has shape [batch] or [batch, 1, frames, 1, 1] in
+per-frame mode, which requires temporal patch size one.
+
+Read NCTHW `noise_pred`. This text-conditioned profile supports
+optional learned axis positions. Image-context attention, ControlNet
+residuals, scheduling and codecs are outside this profile.

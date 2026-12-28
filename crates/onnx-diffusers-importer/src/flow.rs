@@ -517,4 +517,5 @@ pub mod omnigen;
 pub mod prior;
 pub mod prx;
 
+pub mod cosmos;
 pub mod mochi;
