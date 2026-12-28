@@ -372,6 +372,31 @@ preserve the previous session. Generation accounting travels separately
 from KV row counts. For a move that closes the source after successful
 restore use `Engine::migrate_workflow_session_state`.
 
+### Serving worker recovery
+
+For a portable named workflow, a Rust host can keep one private file per
+protected session. Replace it after each commit. The file lives only as long
+as the recovery point or an in-flight import. The host decides how many
+points to retain and supplies the per-file limits.
+
+```rust,ignore
+let point = driver.checkpoint_workflow_session(registry.clone(), id.clone(), limits).await?;
+// After the source thread fails and exits, choose a healthy peer.
+let placement = driver.recover_workflow_session(&point, peer).await?;
+```
+
+The driver checks the original registry binding, model instance and exclusive
+lease. A later committed turn, reset, successful restore (even at the same
+length) or explicit close invalidates the point. If the owner died after an
+unprotected commit, recovery refuses to rewind the conversation. A live
+owner can instead use `migrate_workflow_session`.
+
+The destination validates and restores privately before switching the
+binding. A rejected import leaves the binding unchanged. After disconnect
+or a lost acknowledgement, inspect placement before retrying. Recovery
+does not replay a request, reconstruct streamed output or survive process
+loss. Use caller-persisted workflow files for process restart.
+
 ### Ordinary Native component files
 
 The finite `NXRTWF02` format contains every required committed semantic cell,

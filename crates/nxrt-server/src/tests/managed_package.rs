@@ -128,7 +128,19 @@ async fn exercise(
         assert_eq!(handle.engine.session_token_count(moved).await?, 1);
         assert!(handle.engine.session_token_count(from).await.is_err());
     }
-    drop(handle);
+    // Preserve a third copy of the same prefix. After serving the live
+    // branches, lose this owner and resume the fork on its surviving peer.
+    let backup = if expected_owners == 2 {
+        let child: Value = serde_json::from_str(&post(&fork, json!({"position":1})).await?)?;
+        let name = child["id"].as_str().unwrap().to_owned();
+        let point = handle
+            .engine
+            .checkpoint_workflow_session(sessions.clone(), name.clone(), Default::default())
+            .await?;
+        Some((name, point))
+    } else {
+        None
+    };
 
     // The negative sum stored in KV keeps this prompt negative (EOS).
     // The same prompt in an independent session selects "reply".
@@ -140,7 +152,7 @@ async fn exercise(
         assert_eq!(next["usage"]["completion_tokens"], 1, "{next}");
         assert_ne!(next["choices"][0]["message"]["content"], expected, "{next}");
     }
-    let fresh: Value = serde_json::from_str(&post_turn(&chat, turn, Some("b")).await?)?;
+    let fresh: Value = serde_json::from_str(&post_turn(&chat, turn.clone(), Some("b")).await?)?;
     assert_eq!(session_tokens(&fresh), 2);
     assert_eq!(
         fresh["choices"][0]["message"]["content"], expected,
@@ -164,6 +176,32 @@ async fn exercise(
             json!({"model":"served","prompt":[1,2,3],"max_tokens":3})
         ),
     );
+    if let Some((name, point)) = backup {
+        let from = sessions
+            .inspect_placement(&name)?
+            .unwrap()
+            .placement()
+            .worker;
+        let peer = crate::worker::WorkerId::new(1 - from.index());
+        let pool = handle.engine.test_workers();
+        let exits = pool.exit_witnesses();
+        pool.sender_for(from)?
+            .send(nxrt_serving::driver::DriverCommand::Panic)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !exits[from.index()].is_complete() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let resumed = handle.engine.recover_workflow_session(&point, peer).await?;
+        assert_eq!(resumed.worker, peer);
+        let next: Value = serde_json::from_str(&post_turn(&chat, turn, Some(&name)).await?)?;
+        assert_eq!(session_tokens(&next), 2);
+        assert_eq!(next["usage"]["completion_tokens"], 1, "{next}");
+        assert_ne!(next["choices"][0]["message"]["content"], expected, "{next}");
+    }
     server.abort();
     let _ = server.await;
     let buffered: Value = serde_json::from_str(&first?)?;

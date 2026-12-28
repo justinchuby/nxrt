@@ -1078,17 +1078,14 @@ pub(super) fn handle_driver_command(
             response,
         } => {
             let result = (|| {
-                use std::io::Seek;
                 let mut file =
                     tempfile::tempfile().context("open private workflow migration scratch file")?;
-                engine.write_workflow_session_state(
+                let revision = engine.write_workflow_session_checkpoint(
                     source.placement().engine_session_id,
                     &mut file,
                     limits,
                 )?;
-                file.rewind()
-                    .context("rewind workflow migration capsule before transfer")?;
-                Ok((source, file))
+                Ok((source, file, revision))
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
@@ -1098,11 +1095,17 @@ pub(super) fn handle_driver_command(
             client_id,
             reservation,
             model_instance,
-            mut file,
+            file,
             limits,
             response,
         } => {
             let result = (|| {
+                use std::io::Seek;
+                // The exact source lease serializes access to the shared file
+                // offset, including retries after a dropped receiver.
+                let mut file = file.as_ref();
+                file.rewind()
+                    .context("rewind workflow capsule before import")?;
                 let worker = reservation.worker();
                 let committed = reservation.commit()?;
                 let session = engine

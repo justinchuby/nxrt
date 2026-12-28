@@ -143,6 +143,15 @@ CASES = {
     "nxrt-engine-test-mobius_assembly_package": [
         "ordinary_and_guarded_sessions_share_packaged_projection_and_bias",
     ],
+    "nxrt-server-test": [
+        "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
+    ],
+    "nxrt-serving-test": [
+        "driver::tests::admission_tests::portable_native_workflow_missing_ack_is_uncertain",
+        "driver::tests::admission_tests::portable_native_workflow_migrates_between_two_real_serving_workers",
+        "driver::tests::admission_tests::portable_native_workflow_retirement_failure_keeps_destination",
+        "driver::tests::admission_tests::portable_native_workflow_recovers_only_the_last_cut_after_owner_failure",
+    ],
     "nxrt-engine-test-state_kv_pages": [
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::impossible_projection_never_exports_the_history",

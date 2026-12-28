@@ -461,7 +461,7 @@ mod admission_tests {
         verify_portable_workflow_migration(true).await
     }
 
-    async fn verify_portable_workflow_migration(fail_retirement: bool) -> anyhow::Result<()> {
+    fn portable_driver() -> anyhow::Result<EngineDriver> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/decoder");
         let config = nxrt_engine::EngineConfig {
@@ -492,6 +492,157 @@ mod admission_tests {
             8,
             Arc::new(Default::default()),
         )?;
+        Ok(driver)
+    }
+
+    async fn workflow_turn(
+        driver: &EngineDriver,
+        registry: &crate::session::SessionRegistry,
+        id: &str,
+        prompt: Vec<u32>,
+    ) -> anyhow::Result<Vec<u32>> {
+        let lease = registry.acquire(registry.get(id)?.context("missing test session")?, id)?;
+        let mut request = GenerateRequest::new(nxrt_engine::GeneratePrompt::TokenIds(prompt));
+        request.options.max_new_tokens = 2;
+        request.options.stop_on_eos = false;
+        let mut generation = driver
+            .generate_on(
+                Some(lease),
+                request,
+                ToolCallPolicy::Disabled,
+                None,
+                GenerationDelivery::Buffered,
+                None,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("submit workflow turn: {error:?}"))?;
+        generation.admission.await??;
+        while let Some(event) = generation.events.recv().await {
+            match event {
+                DriverEvent::Finished(result) => {
+                    return Ok(result.token_ids.into_iter().collect());
+                }
+                DriverEvent::Error(error) => return Err(error.into()),
+                _ => {}
+            }
+        }
+        anyhow::bail!("worker did not report completion")
+    }
+
+    #[tokio::test]
+    async fn portable_native_workflow_recovers_only_the_last_cut_after_owner_failure()
+    -> anyhow::Result<()> {
+        let driver = portable_driver()?;
+        let failed = WorkerId::new(1);
+        let target = WorkerId::PRIMARY;
+        let first = driver.create_session_on(Some(failed)).await?;
+        let second = driver.create_session_on(Some(target)).await?;
+        let registry = crate::session::SessionRegistry::new(2);
+        let binding = driver.binding(first);
+        registry.insert("moving".into(), binding.clone())?;
+        registry.insert("control".into(), driver.binding(second))?;
+        let save = || {
+            driver.checkpoint_workflow_session(
+                registry.clone(),
+                "moving".into(),
+                Default::default(),
+            )
+        };
+        let mut prompt = vec![1];
+        let mut stale = None;
+        for _ in 0..2 {
+            let prefix = workflow_turn(&driver, &registry, "moving", prompt.clone()).await?;
+            assert_eq!(
+                prefix,
+                workflow_turn(&driver, &registry, "control", prompt.clone()).await?
+            );
+            prompt.extend(prefix);
+            prompt.push(1);
+            if stale.is_none() {
+                stale = Some(save().await?);
+            }
+        }
+        let old = stale.unwrap();
+        let current = save().await?;
+        let damaged = save().await?;
+        let count = driver.session_token_count(first).await?;
+        let err = driver
+            .recover_workflow_session(&current, target)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("has not failed and exited"));
+        driver
+            .workers
+            .sender_for(failed)?
+            .send(DriverCommand::Panic)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !driver.workers.worker(failed)?.failed_and_exited() {
+            assert!(Instant::now() < deadline, "source did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let err = driver
+            .recover_workflow_session(&old, target)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("checkpoint is stale"));
+        damaged.file.set_len(1)?;
+        assert!(matches!(
+            driver.recover_workflow_session(&damaged, target).await,
+            Err(WorkflowMigrationError::Refused(_))
+        ));
+        assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+        let lease = registry.acquire(binding.clone(), "moving")?;
+        assert!(
+            driver
+                .recover_workflow_session(&current, target)
+                .await
+                .is_err()
+        );
+        drop(lease);
+        // Disconnect after enqueue, before the peer can read the file. The
+        // command must retain the source lease until placement is published.
+        let release = block_worker(&driver).await;
+        tokio::select! {
+            biased;
+            result = driver.recover_workflow_session(&current, target) => {
+                panic!("blocked peer cannot have replied: {result:?}")
+            }
+            () = std::future::ready(()) => {}
+        }
+        assert!(registry.leases().is_held(&binding));
+        assert!(
+            driver
+                .recover_workflow_session(&current, target)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        wait_for_prior_commands(&driver).await;
+        assert!(!registry.leases().is_held(&binding));
+        let moved = registry.inspect_placement("moving")?.unwrap().placement();
+        assert_eq!(moved.worker, target);
+        assert!(
+            driver
+                .recover_workflow_session(&current, target)
+                .await
+                .is_err()
+        );
+        assert_eq!(driver.session_token_count(moved).await?, count);
+        assert_eq!(
+            workflow_turn(&driver, &registry, "moving", prompt.clone()).await?,
+            workflow_turn(&driver, &registry, "control", prompt).await?
+        );
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 2);
+        assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
+        driver.shutdown();
+        Ok(())
+    }
+
+    async fn verify_portable_workflow_migration(fail_retirement: bool) -> anyhow::Result<()> {
+        let driver = portable_driver()?;
         let first = driver.create_session_on(Some(WorkerId::PRIMARY)).await?;
         let second = driver.create_session_on(Some(WorkerId::new(1))).await?;
         assert_ne!(first.worker, second.worker);
@@ -501,44 +652,11 @@ mod admission_tests {
         let binding = driver.binding(first);
         registry.insert("moving".into(), binding.clone())?;
         registry.insert("control".into(), driver.binding(second))?;
-        async fn turn(
-            driver: &EngineDriver,
-            registry: &crate::session::SessionRegistry,
-            id: &str,
-            prompt: Vec<u32>,
-        ) -> anyhow::Result<Vec<u32>> {
-            let lease = registry.acquire(registry.get(id)?.context("missing test session")?, id)?;
-            let mut request = GenerateRequest::new(nxrt_engine::GeneratePrompt::TokenIds(prompt));
-            request.options.max_new_tokens = 2;
-            request.options.stop_on_eos = false;
-            let mut generation = driver
-                .generate_on(
-                    Some(lease),
-                    request,
-                    ToolCallPolicy::Disabled,
-                    None,
-                    GenerationDelivery::Buffered,
-                    None,
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!("submit workflow turn: {error:?}"))?;
-            generation.admission.await??;
-            while let Some(event) = generation.events.recv().await {
-                match event {
-                    DriverEvent::Finished(result) => {
-                        return Ok(result.token_ids.into_iter().collect());
-                    }
-                    DriverEvent::Error(error) => return Err(error.into()),
-                    _ => {}
-                }
-            }
-            anyhow::bail!("worker did not report completion")
-        }
         let mut prompt = vec![1];
-        let prefix = turn(&driver, &registry, "moving", prompt.clone()).await?;
+        let prefix = workflow_turn(&driver, &registry, "moving", prompt.clone()).await?;
         assert_eq!(
             prefix,
-            turn(&driver, &registry, "control", prompt.clone()).await?
+            workflow_turn(&driver, &registry, "control", prompt.clone()).await?
         );
         prompt.extend(prefix);
         prompt.push(1);
@@ -569,7 +687,7 @@ mod admission_tests {
                 client_id: "moving".into(),
                 reservation: driver.workers.reserve_session_on(second.worker)?,
                 model_instance: driver.workers.model_instance(),
-                file: tempfile::tempfile()?,
+                file: Arc::new(tempfile::tempfile()?),
                 limits: Default::default(),
                 response,
             })
@@ -630,8 +748,8 @@ mod admission_tests {
         ));
         assert_eq!(driver.session_token_count(moved).await?, count);
         assert_eq!(
-            turn(&driver, &registry, "moving", prompt.clone()).await?,
-            turn(&driver, &registry, "control", prompt).await?
+            workflow_turn(&driver, &registry, "moving", prompt.clone()).await?,
+            workflow_turn(&driver, &registry, "control", prompt).await?
         );
         assert_eq!(
             driver.worker_statuses()[0].worker.live_sessions,

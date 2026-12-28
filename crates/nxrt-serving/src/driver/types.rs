@@ -274,7 +274,13 @@ pub enum DriverCommand {
     ExportWorkflowSession {
         source: SessionLeaseGuard,
         limits: nxrt_engine::WorkflowStateFileLimits,
-        response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, std::fs::File)>>,
+        response: oneshot::Sender<
+            anyhow::Result<(
+                SessionLeaseGuard,
+                std::fs::File,
+                nxrt_engine::WorkflowRevision,
+            )>,
+        >,
     },
     ImportWorkflowSession {
         source: SessionLeaseGuard,
@@ -282,7 +288,7 @@ pub enum DriverCommand {
         client_id: String,
         reservation: SessionPlacementReservation,
         model_instance: ModelInstanceId,
-        file: std::fs::File,
+        file: Arc<std::fs::File>,
         limits: nxrt_engine::WorkflowStateFileLimits,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
     },

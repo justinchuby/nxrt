@@ -414,6 +414,10 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     peer.generate_in_session(to, biased)?;
     let old = history(&peer, to.to_string())?;
     assert_ne!(old, expected);
+    let watch = |engine: &mut Engine| {
+        engine.write_workflow_session_checkpoint(to, &mut std::io::sink(), Default::default())
+    };
+    let original = watch(&mut peer)?;
     let mut damaged = file.clone();
     *damaged.last_mut().unwrap() ^= 1;
     for mut bad in [damaged.as_slice(), &file[..file.len() - 1]] {
@@ -424,20 +428,40 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
         assert_eq!(peer.session_token_count(to)?, 1);
         assert_eq!(history(&peer, to.to_string())?, old);
     }
+    assert!(
+        original.is_current(),
+        "refused imports preserve the old cut"
+    );
     let stale = peer.prepare_session_fork(to, peer.session_position(to)?)?;
     let restored =
         peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
     assert_eq!(restored.logical_tokens, 2);
+    assert!(!original.is_current());
+    let replaced = watch(&mut peer)?;
+    peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
+    assert!(
+        !replaced.is_current(),
+        "same-length replacement mints a new revision"
+    );
+    let before_turn = watch(&mut peer)?;
     assert!(peer.fork_session(stale).is_err());
     assert_eq!(history(&peer, to.to_string())?, expected);
     assert_eq!(peer.session_position(to)?, source.session_position(from)?);
     let reference = source.generate_in_session(from, input("x").request)?;
     let resumed = peer.generate_in_session(to, input("y").request)?;
+    assert!(!before_turn.is_current());
     assert_eq!(reference.token_ids.as_slice(), resumed.token_ids.as_slice());
     assert_eq!(
         history(&peer, to.to_string())?,
         history(&source, from.to_string())?
     );
+    let before_reset = watch(&mut peer)?;
+    peer.reset_session(to)?;
+    assert!(!before_reset.is_current());
+    peer.restore_workflow_session_state(to, &mut file.as_slice(), Default::default())?;
+    let before_close = watch(&mut peer)?;
+    peer.close_session(to)?;
+    assert!(!before_close.is_current());
     Ok(())
 }
 

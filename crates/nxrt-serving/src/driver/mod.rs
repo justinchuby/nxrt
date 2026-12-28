@@ -45,6 +45,18 @@ pub use types::{DriverSpeechStream, SpeechEvent, WorkflowMigrationError};
 pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
+/// An opt-in, in-process backup of exactly one registered workflow revision.
+/// Dropping it releases the private file. It retains no worker or session lease.
+/// Only the originating model instance may use it after its source owner fails.
+pub struct WorkflowRecoveryPoint {
+    registry: crate::session::SessionRegistry,
+    client_id: String,
+    binding: ModelSessionPlacement,
+    file: Arc<std::fs::File>,
+    limits: nxrt_engine::WorkflowStateFileLimits,
+    revision: nxrt_engine::WorkflowRevision,
+}
+
 #[derive(Clone)]
 pub struct EngineDriver {
     stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -978,6 +990,131 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?
     }
 
+    fn lease_workflow(
+        &self,
+        registry: &crate::session::SessionRegistry,
+        client_id: &str,
+    ) -> anyhow::Result<SessionLeaseGuard> {
+        let binding = registry
+            .inspect_placement(client_id)?
+            .context("workflow source is not bound; create the serving session first")?;
+        self.validate_session_binding(&binding)?;
+        Ok(registry.acquire(binding, client_id)?)
+    }
+
+    async fn export_workflow(
+        &self,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        source: SessionLeaseGuard,
+        limits: nxrt_engine::WorkflowStateFileLimits,
+    ) -> anyhow::Result<(SessionLeaseGuard, WorkflowRecoveryPoint)> {
+        let (response, exported) = oneshot::channel();
+        self.session_commands(source.placement())?
+            .send(DriverCommand::ExportWorkflowSession {
+                source,
+                limits,
+                response,
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("source worker stopped before exporting the workflow capsule")
+            })?;
+        let (source, file, revision) = exported
+            .await
+            .context("source worker did not acknowledge workflow export")??;
+        let point = WorkflowRecoveryPoint {
+            registry,
+            client_id,
+            binding: source.binding().clone(),
+            file: Arc::new(file),
+            limits,
+            revision,
+        };
+        Ok((source, point))
+    }
+
+    /// Save an idle portable workflow without moving its owner. Refresh the
+    /// point after every committed turn that must survive a worker failure.
+    pub async fn checkpoint_workflow_session(
+        &self,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        limits: nxrt_engine::WorkflowStateFileLimits,
+    ) -> anyhow::Result<WorkflowRecoveryPoint> {
+        let source = self.lease_workflow(&registry, &client_id)?;
+        let (_, point) = self
+            .export_workflow(registry, client_id, source, limits)
+            .await?;
+        Ok(point)
+    }
+
+    /// The destination owns the lease through publication, even on disconnect.
+    async fn import_workflow(
+        &self,
+        point: &WorkflowRecoveryPoint,
+        source: SessionLeaseGuard,
+        reservation: crate::worker::SessionPlacementReservation,
+    ) -> Result<(SessionLeaseGuard, SessionPlacement), WorkflowMigrationError> {
+        let destination = self
+            .workers
+            .sender_for(reservation.worker())
+            .map_err(|error| WorkflowMigrationError::Refused(error.into()))?;
+        let (response, imported) = oneshot::channel();
+        destination
+            .send(DriverCommand::ImportWorkflowSession {
+                source,
+                registry: point.registry.clone(),
+                client_id: point.client_id.clone(),
+                reservation,
+                model_instance: self.workers.model_instance(),
+                file: Arc::clone(&point.file),
+                limits: point.limits,
+                response,
+            })
+            .await
+            .map_err(|_| {
+                WorkflowMigrationError::Refused(anyhow::anyhow!(
+                    "destination worker stopped before receiving the capsule; placement is unchanged"
+                ))
+            })?;
+        migration_ack(imported.await)
+    }
+
+    /// Resume on a surviving owner after failed thread exit. No replay or
+    /// rollback to an older cut is permitted. A refused import can be retried
+    /// with the same point. Inspect placement after an uncertain reply.
+    pub async fn recover_workflow_session(
+        &self,
+        point: &WorkflowRecoveryPoint,
+        target: WorkerId,
+    ) -> Result<SessionPlacement, WorkflowMigrationError> {
+        let prepare = || -> anyhow::Result<_> {
+            self.validate_session_binding(&point.binding)?;
+            let source = point
+                .registry
+                .acquire(point.binding.clone(), &point.client_id)?;
+            let from = source.placement().worker;
+            anyhow::ensure!(
+                from != target,
+                "recover the workflow on a different, healthy worker"
+            );
+            anyhow::ensure!(
+                self.workers.worker(from)?.failed_and_exited(),
+                "workflow owner has not failed and exited; migrate live sessions or wait for failure cleanup"
+            );
+            anyhow::ensure!(
+                point.revision.is_current(),
+                "workflow checkpoint is stale; recovery requires the last committed revision"
+            );
+            let reservation = self.workers.reserve_session_on(target)?;
+            Ok((source, reservation))
+        };
+        let (source, reservation) = prepare().map_err(WorkflowMigrationError::Refused)?;
+        let (_, placement) = self.import_workflow(point, source, reservation).await?;
+        Ok(placement)
+    }
+
     /// Relocate an idle portable workflow through the existing worker queues.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
     pub async fn migrate_workflow_session(
@@ -1010,34 +1147,36 @@ impl EngineDriver {
     {
         let driver = self.clone();
         tokio::spawn(async move {
-            let (from, imported) = async {
-            let binding = registry.inspect_placement(&client_id)?.context("migration source is not bound; create the serving session first")?;
-            driver.validate_session_binding(&binding)?;
-            let source = registry.acquire(binding.clone(), &client_id)?;
+            let source = driver
+                .lease_workflow(&registry, &client_id)
+                .map_err(WorkflowMigrationError::Refused)?;
             let from = source.placement();
-            anyhow::ensure!(from.worker != target, "migration must target a different serving worker");
-            let reservation = driver.workers.reserve_session_on(target)?;
-            let destination = driver.workers.sender_for(target)?;
-            let (response, exported) = oneshot::channel();
-            driver.session_commands(from)?.send(DriverCommand::ExportWorkflowSession {
-                source, limits, response,
-            }).await.map_err(|_| anyhow::anyhow!("source worker stopped before exporting the migration capsule"))?;
-            let (source, file) = exported.await.context("source worker did not acknowledge workflow export")??;
-            let (response, imported) = oneshot::channel();
-            destination.send(DriverCommand::ImportWorkflowSession {
-                source, registry, client_id, reservation,
-                model_instance: driver.workers.model_instance(), file, limits, response,
-            }).await.map_err(|_| anyhow::anyhow!("destination worker stopped before receiving the capsule; source was not retired"))?;
-            Ok((from, imported))
-            }.await.map_err(WorkflowMigrationError::Refused)?;
-            let (source, placement) = migration_ack(imported.await)?;
-            retire(driver, source).await.map_err(|error| WorkflowMigrationError::RetirementFailed {
-                destination: placement,
-                source_placement: from,
-                error,
+            if from.worker == target {
+                return Err(WorkflowMigrationError::Refused(anyhow::anyhow!(
+                    "migration must target a different serving worker"
+                )));
+            }
+            let reservation = driver
+                .workers
+                .reserve_session_on(target)
+                .map_err(|error| WorkflowMigrationError::Refused(error.into()))?;
+            let (source, point) = driver
+                .export_workflow(registry, client_id, source, limits)
+                .await
+                .map_err(WorkflowMigrationError::Refused)?;
+            let (source, placement) = driver.import_workflow(&point, source, reservation).await?;
+            retire(driver, source).await.map_err(|error| {
+                WorkflowMigrationError::RetirementFailed {
+                    destination: placement,
+                    source_placement: from,
+                    error,
+                }
             })?;
             Ok(placement)
-        }).await.context("serving workflow migration task stopped").map_err(WorkflowMigrationError::Uncertain)?
+        })
+        .await
+        .context("serving workflow migration task stopped")
+        .map_err(WorkflowMigrationError::Uncertain)?
     }
 
     async fn enqueue_session_close(
