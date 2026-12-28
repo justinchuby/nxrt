@@ -1485,3 +1485,57 @@ fn read_model_metadata_props_enforces_cumulative_byte_budget() {
         "expected cumulative byte budget error on prefix-filtered read, got: {msg}"
     );
 }
+
+#[cfg(not(feature = "protojson"))]
+#[test]
+fn protojson_disabled_reports_required_feature() {
+    assert!(matches!(
+        nxrt_loader::ModelFormat::ProtoJson.into_binary(b"{}".to_vec(), &Default::default()),
+        Err(LoaderError::ProtoJsonDisabled)
+    ));
+}
+
+#[cfg(feature = "protojson")]
+#[test]
+fn protojson_rejects_invalid_and_over_budget_documents() {
+    use nxrt_loader::{ModelFormat, OnnxLoadLimits};
+    let parse = |source: &str, limits: OnnxLoadLimits| {
+        ModelFormat::ProtoJson.into_binary(source.as_bytes().to_vec(), &limits)
+    };
+    for bad in [
+        "{",
+        r#"{"unrecognized":0}"#,
+        "{}{}",
+        r#"{"graph":{"initializer":[{"rawData":"*"}]}}"#,
+    ] {
+        assert!(
+            matches!(
+                parse(bad, Default::default()),
+                Err(LoaderError::ProtoJson(_))
+            ),
+            "{bad}"
+        );
+    }
+    let good = r#"{"irVersion":"10","docString":"\"[[[","graph":{"initializer":[{"name":"X","dims":["1"],"dataType":1,"rawData":"AAAAQA=="}]}}"#;
+    for limit in [
+        "text_bytes",
+        "binary_bytes",
+        "nesting_depth",
+        "proto_items",
+        "inline_tensor_bytes",
+    ] {
+        let mut limits = OnnxLoadLimits::default();
+        *match limit {
+            "text_bytes" => &mut limits.text_bytes,
+            "binary_bytes" => &mut limits.binary_bytes,
+            "nesting_depth" => &mut limits.nesting_depth,
+            "proto_items" => &mut limits.proto_items,
+            _ => &mut limits.inline_tensor_bytes,
+        } = std::num::NonZeroUsize::MIN;
+        assert!(
+            matches!(parse(good, limits),Err(LoaderError::LoadLimit{limit:actual,..}) if actual==limit),
+            "{limit}"
+        );
+    }
+    parse(good, Default::default()).unwrap();
+}

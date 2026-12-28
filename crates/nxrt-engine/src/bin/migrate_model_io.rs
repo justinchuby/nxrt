@@ -362,7 +362,7 @@ fn decoder_artifact(package: &Path) -> Fallible<String> {
     let mut candidates: Vec<String> = std::fs::read_dir(&directory)?
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".onnx") || name.ends_with(".onnx.textproto"))
+        .filter(|name| nxrt_loader::ModelFormat::discover(Path::new(name)).is_some())
         .collect();
     candidates.sort();
     candidates.into_iter().next().ok_or_else(|| {

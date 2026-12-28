@@ -31,7 +31,7 @@ impl Model {
     }
 }
 
-/// Load an ONNX protobuf model from a path or serialized bytes.
+/// Load binary ONNX, .textproto or .onnx.json paths, or binary protobuf bytes.
 #[pyfunction]
 #[pyo3(signature = (path_or_bytes))]
 fn load_model(path_or_bytes: &Bound<'_, PyAny>) -> PyResult<Model> {

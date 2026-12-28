@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Use the loader format classification for metadata and state identity so textual sources follow the same admitted model path.
 
 - Bind admitted tensor assets through the ordinary workflow input path. Apply declared substitution rights at request binding and prepared-plan updates.
 - Move an inspected managed workflow package into its execution thread with the original load limits and pinned archive source. Keep physical history capacity independent of sampling controls.

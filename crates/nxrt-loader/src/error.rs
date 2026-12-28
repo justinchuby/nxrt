@@ -4,6 +4,12 @@ use std::path::PathBuf;
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum LoaderError {
+    #[error("invalid ONNX ProtoJSON: {0}; provide one ModelProto using the protobuf JSON mapping")]
+    ProtoJson(String),
+    #[error(
+        "ONNX ProtoJSON support is disabled; enable nxrt-loader/protojson or use a binary .onnx model"
+    )]
+    ProtoJsonDisabled,
     #[error(
         "ONNX load limit {limit} exceeded: requested {requested}, maximum {maximum}; reduce model input/expansion or explicitly raise OnnxLoadLimits::{limit}"
     )]

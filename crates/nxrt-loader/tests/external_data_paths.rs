@@ -131,3 +131,21 @@ fn external_data_maps_a_slice_inside_safetensors() {
     assert_eq!(store.bytes(weight), Some(b"cdef".as_slice()));
     assert!(matches!(weight, WeightRef::External { .. }));
 }
+
+#[cfg(feature = "protojson")]
+#[test]
+fn protojson_external_range_and_path_confinement() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("weights.bin"), b"xxdatazz").unwrap();
+    let path = root.path().join("model.onnx.json");
+    let document = r#"{"irVersion":"8","opsetImport":[{"version":"21"}],"graph":{"name":"external_weight","initializer":[{"name":"weight","dataType":2,"dims":["4"],"dataLocation":"EXTERNAL","externalData":[{"key":"location","value":"weights.bin"},{"key":"offset","value":"2"},{"key":"length","value":"4"}]}]}}"#;
+    std::fs::write(&path, document).unwrap();
+    let (graph, store) = nxrt_loader::load_model_with_weights(&path, &Default::default()).unwrap();
+    let weight = graph.initializers().values().next().unwrap();
+    assert_eq!(store.bytes(weight), Some(b"data".as_slice()));
+    std::fs::write(&path, document.replace("weights.bin", "../escape.bin")).unwrap();
+    assert!(matches!(
+        nxrt_loader::load_model_with_weights(&path, &Default::default()),
+        Err(LoaderError::ExternalDataPath { .. })
+    ));
+}

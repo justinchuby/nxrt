@@ -206,16 +206,8 @@ pub fn load_model_ir_with_weights(
 
 /// Read a model file into the binary protobuf bytes of its `ModelProto`.
 ///
-/// Detection is by filename suffix: a path ending in `.textproto` is parsed as
-/// ONNX protobuf **TextFormat** and converted to the binary wire encoding (see
-/// [`proto::textproto_to_binary`]); any other path is read verbatim as an
-/// already-binary `.onnx` model. This is the single seam that lets every
-/// path-based loader entry accept git-friendly textproto fixtures while keeping
-/// binary `.onnx` loading unchanged.
-///
-/// Path-based callers still pass this file's parent directory to the weight
-/// loader, so TextFormat graphs may reference external initializer data just
-/// like binary ONNX graphs.
+/// Explicit file paths select TextFormat or ProtoJSON by suffix. Other
+/// paths keep the binary contract. Never infer the format from contents.
 pub fn read_model_binary(
     path: impl AsRef<Path>,
     limits: &crate::OnnxLoadLimits,
@@ -223,12 +215,8 @@ pub fn read_model_binary(
     let path = path.as_ref();
     let mut span = trace_span("load.read_model_binary", "load");
     use std::io::Read;
-    let textproto = is_textproto_path(path);
-    let (limit_name, cap) = if textproto {
-        ("text_bytes", limits.text_bytes.get())
-    } else {
-        ("binary_bytes", limits.binary_bytes.get())
-    };
+    let format = ModelFormat::for_path(path);
+    let (_, cap) = format.source_limit(limits);
     let file = std::fs::File::open(path).map_err(|source| LoaderError::Io {
         path: path.to_path_buf(),
         source,
@@ -242,32 +230,94 @@ pub fn read_model_binary(
             path: path.to_path_buf(),
             source,
         })?;
-    limits::check(limit_name, raw.len(), cap)?;
+
     let raw_len = raw.len();
-    if is_textproto_path(path) {
-        let text = String::from_utf8(raw)
-            .map_err(|e| LoaderError::TextProtoParse(format!("model is not valid UTF-8: {e}")))?;
-        let binary = proto::textproto_to_binary(&text, limits)?;
-        if let Some(span) = span.as_mut() {
-            span.set_args(
-                Args::new()
-                    .bytes(binary.len() as u64)
-                    .with("raw_bytes", raw_len as u64)
-                    .with("textproto", true)
-                    .with("path", path.display().to_string()),
-            );
+    let binary = format.into_binary(raw, limits)?;
+    if let Some(span) = span.as_mut() {
+        span.set_args(
+            Args::new()
+                .bytes(binary.len() as u64)
+                .with("raw_bytes", raw_len as u64)
+                .with("textproto", format == ModelFormat::TextProto)
+                .with("protojson", format == ModelFormat::ProtoJson)
+                .with("path", path.display().to_string()),
+        );
+    }
+    Ok(binary)
+}
+
+/// ONNX path encodings in preferred discovery order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ModelFormat {
+    Binary,
+    TextProto,
+    ProtoJson,
+}
+
+impl ModelFormat {
+    /// Return only recognized ONNX model names for directory discovery.
+    pub fn discover(path: &Path) -> Option<Self> {
+        let ext = path.extension()?;
+        if ext.eq_ignore_ascii_case("onnx") {
+            return Some(Self::Binary);
         }
-        Ok(binary)
-    } else {
-        if let Some(span) = span.as_mut() {
-            span.set_args(
-                Args::new()
-                    .bytes(raw_len as u64)
-                    .with("textproto", false)
-                    .with("path", path.display().to_string()),
-            );
+        if !Path::new(path.file_stem()?)
+            .extension()?
+            .eq_ignore_ascii_case("onnx")
+        {
+            return None;
         }
-        Ok(raw)
+        if ext.eq_ignore_ascii_case("json") {
+            Some(Self::ProtoJson)
+        } else if is_textproto_path(path) {
+            Some(Self::TextProto)
+        } else {
+            None
+        }
+    }
+
+    /// Explicit paths also accept standalone .textproto and unnamed binary files.
+    pub fn for_path(path: &Path) -> Self {
+        if is_textproto_path(path) {
+            Self::TextProto
+        } else {
+            Self::discover(path).unwrap_or(Self::Binary)
+        }
+    }
+
+    fn source_limit(self, limits: &OnnxLoadLimits) -> (&'static str, usize) {
+        match self {
+            Self::Binary => ("binary_bytes", limits.binary_bytes.get()),
+            Self::TextProto | Self::ProtoJson => ("text_bytes", limits.text_bytes.get()),
+        }
+    }
+
+    /// Convert a bounded named source in memory; keep its original directory
+    /// or package for subsequent external-data resolution.
+    pub fn into_binary(
+        self,
+        bytes: Vec<u8>,
+        limits: &OnnxLoadLimits,
+    ) -> Result<Vec<u8>, LoaderError> {
+        let (name, cap) = self.source_limit(limits);
+        limits::check(name, bytes.len(), cap)?;
+        match self {
+            Self::Binary => Ok(bytes),
+            Self::TextProto => proto::textproto_to_binary(
+                std::str::from_utf8(&bytes).map_err(|e| {
+                    LoaderError::TextProtoParse(format!("model is not valid UTF-8: {e}"))
+                })?,
+                limits,
+            ),
+            #[cfg(feature = "protojson")]
+            Self::ProtoJson => proto::json_to_binary(
+                std::str::from_utf8(&bytes)
+                    .map_err(|e| LoaderError::ProtoJson(format!("expected UTF-8: {e}")))?,
+                limits,
+            ),
+            #[cfg(not(feature = "protojson"))]
+            Self::ProtoJson => Err(LoaderError::ProtoJsonDisabled),
+        }
     }
 }
 
@@ -664,8 +714,8 @@ fn parse_model(
     Ok(model)
 }
 
-/// Read only `ModelProto.metadata_props` from an ONNX model file without
-/// reading or materializing its graph or tensor weights.
+/// Read `ModelProto.metadata_props`. Binary files skip the graph and
+/// tensor weights. Textual files first undergo bounded in-memory conversion.
 ///
 /// Streams top-level protobuf tags from a buffered file reader and seeks past
 /// unrelated fields (such as field 7 `graph`), decoding only field 14
@@ -687,13 +737,15 @@ fn read_model_metadata_props_filtered(
     path: &Path,
     key_prefix: Option<&str>,
 ) -> Result<Vec<(String, String)>, LoaderError> {
-    use prost::Message as _;
-    use std::io::{BufReader, Read, Seek, SeekFrom};
-
-    const MAX_METADATA_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
-    const MAX_METADATA_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-    const MAX_METADATA_ENTRIES: usize = 65_536;
-
+    if ModelFormat::for_path(path) != ModelFormat::Binary {
+        let bytes = read_model_binary(path, &OnnxLoadLimits::default())?;
+        return scan_metadata(
+            path,
+            key_prefix,
+            bytes.len() as u64,
+            std::io::Cursor::new(bytes),
+        );
+    }
     let file = std::fs::File::open(path).map_err(|source| LoaderError::Io {
         path: path.to_path_buf(),
         source,
@@ -705,7 +757,21 @@ fn read_model_metadata_props_filtered(
             source,
         })?
         .len();
-    let mut reader = BufReader::new(file);
+    scan_metadata(path, key_prefix, file_len, std::io::BufReader::new(file))
+}
+
+fn scan_metadata<R: std::io::Read + std::io::Seek>(
+    path: &Path,
+    key_prefix: Option<&str>,
+    file_len: u64,
+    mut reader: R,
+) -> Result<Vec<(String, String)>, LoaderError> {
+    use prost::Message as _;
+    use std::io::SeekFrom;
+
+    const MAX_METADATA_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_METADATA_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_METADATA_ENTRIES: usize = 65_536;
 
     let io_err = |source: std::io::Error| LoaderError::Io {
         path: path.to_path_buf(),
@@ -713,7 +779,7 @@ fn read_model_metadata_props_filtered(
     };
     let parse_err = |msg: String| LoaderError::ProtobufParse(format!("{}: {msg}", path.display()));
 
-    let read_varint = |r: &mut BufReader<std::fs::File>| -> Result<Option<u64>, LoaderError> {
+    let read_varint = |r: &mut R| -> Result<Option<u64>, LoaderError> {
         let mut value = 0u64;
         let mut shift = 0u32;
         let mut byte = [0u8; 1];
@@ -738,7 +804,7 @@ fn read_model_metadata_props_filtered(
         Err(parse_err("varint exceeded 10 bytes".into()))
     };
 
-    let skip_bytes = |r: &mut BufReader<std::fs::File>, len: u64| -> Result<(), LoaderError> {
+    let skip_bytes = |r: &mut R, len: u64| -> Result<(), LoaderError> {
         let pos = r.stream_position().map_err(io_err)?;
         let target = pos
             .checked_add(len)

@@ -1,6 +1,6 @@
 //! Coarse cold-load admission, not allocator accounting or a process RSS bound.
 use crate::{LoaderError, proto::onnx};
-use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
+use prost_reflect::{Kind, MessageDescriptor};
 use std::num::NonZeroUsize;
 
 /// Independent ONNX input and expansion guardrails. External mapped payloads
@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 pub struct OnnxLoadLimits {
     /// Binary input and the protobuf representation produced by function expansion (default 2 GiB).
     pub binary_bytes: NonZeroUsize,
-    /// TextFormat source bytes before parsing (default 64 MiB).
+    /// TextFormat or ProtoJSON source bytes before parsing (default 64 MiB).
     pub text_bytes: NonZeroUsize,
     /// Aggregate materialized inline tensor payload bytes (default 2 GiB).
     pub inline_tensor_bytes: NonZeroUsize,
@@ -19,7 +19,7 @@ pub struct OnnxLoadLimits {
     pub proto_items: NonZeroUsize,
     /// Source and expanded node admission (default 1,000,000).
     pub expanded_nodes: NonZeroUsize,
-    /// Nested protobuf/TextFormat and function expansion depth (default 64).
+    /// Nested protobuf/textual and function expansion depth (default 64).
     pub nesting_depth: NonZeroUsize,
 }
 impl Default for OnnxLoadLimits {
@@ -179,6 +179,43 @@ pub(crate) enum TensorStorage {
     InlineOnly,
 }
 
+/// Bound structural work before reflection allocates repeated values. Only
+/// count JSON punctuation outside strings; serde owns syntax and escapes.
+#[cfg(feature = "protojson")]
+pub(crate) fn admit_json(source: &str, limits: &OnnxLoadLimits) -> Result<(), LoaderError> {
+    check("text_bytes", source.len(), limits.text_bytes.get())?;
+    let mut depth = 0usize;
+    // A field has at most one colon and one separating comma. The wire
+    // pass counts actual protobuf items, including packed repeated values.
+    let mut items = 0;
+    let mut quoted = false;
+    let mut bytes = source.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quoted => {
+                bytes.next();
+            }
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' | b'[' => {
+                depth += 1;
+                check("nesting_depth", depth, limits.nesting_depth.get())?;
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' | b':' => {
+                add(
+                    &mut items,
+                    1,
+                    "proto_items",
+                    limits.proto_items.get().saturating_mul(2),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Runs before prost/DynamicMessage allocations. Descriptor-driven structure
 /// validation counts packed repeated elements individually, not packed fields.
 pub(crate) fn admit_wire(
@@ -186,16 +223,8 @@ pub(crate) fn admit_wire(
     limits: &OnnxLoadLimits,
     storage: TensorStorage,
 ) -> Result<(), LoaderError> {
-    use std::sync::OnceLock;
-    static POOL: OnceLock<DescriptorPool> = OnceLock::new();
     limits.check_binary(bytes)?;
-    let pool = POOL.get_or_init(|| {
-        DescriptorPool::decode(crate::proto::FILE_DESCRIPTOR_SET)
-            .expect("valid generated ONNX descriptors")
-    });
-    let desc = pool
-        .get_message_by_name("onnx.ModelProto")
-        .expect("ONNX ModelProto descriptor");
+    let desc = crate::proto::model_descriptor();
     let mut budget = WireBudget {
         storage,
         limits,

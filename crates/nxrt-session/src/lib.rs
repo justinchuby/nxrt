@@ -1194,7 +1194,7 @@ impl SessionBuilder {
     }
 
     /// Share already-admitted external file mappings across sibling sessions in
-    /// the same package while preserving `read_model_binary` limits, `.textproto`
+    /// the same package while preserving `read_model_binary` limits, TextProto and ProtoJSON
     /// support, and provider-aware function loading.
     pub fn shared_external_mappings(
         mut self,

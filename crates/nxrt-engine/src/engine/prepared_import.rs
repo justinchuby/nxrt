@@ -165,12 +165,7 @@ impl PreparedModel {
                     return out;
                 }
                 if self.directory.model_path.is_file()
-                    && self
-                        .directory
-                        .model_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                    && nxrt_loader::ModelFormat::discover(&self.directory.model_path).is_some()
                     && let Ok(props) = nxrt_loader::read_model_metadata_props_with_prefix(
                         &self.directory.model_path,
                         PREFIX,

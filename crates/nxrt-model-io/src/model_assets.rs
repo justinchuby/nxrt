@@ -1,6 +1,6 @@
 //! Model directory resolution for Phase 1 runtime loading.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nxrt_metadata::{InferenceMetadata, PipelineSpec, PreprocessingSpec, load_metadata};
@@ -1349,21 +1349,16 @@ fn onnx_elem_type_to_data_type(elem_type: i32, name: &str) -> Result<DataType> {
 }
 
 fn resolve_model_path(root: &Path) -> Result<PathBuf> {
-    // Prefer a conventionally named decoder, in either binary or textproto form.
-    for candidate in ["decoder.onnx", "decoder.onnx.textproto"] {
-        let path = root.join(candidate);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-
     let mut onnx_files = std::fs::read_dir(root)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file() && is_onnx_model_file(path))
+        .filter(|path| path.is_file() && nxrt_loader::ModelFormat::discover(path).is_some())
         .collect::<Vec<_>>();
     onnx_files.sort();
-    prefer_binary_onnx_twins(&mut onnx_files);
+    prefer_onnx_representation(&mut onnx_files);
 
+    if let Some(decoder) = onnx_files.iter().find(|path| model_stem(path) == "decoder") {
+        return Ok(decoder.clone());
+    }
     match onnx_files.as_slice() {
         [only] => Ok(only.clone()),
         [] => Err(ModelIoError::Io(std::io::Error::new(
@@ -1378,34 +1373,23 @@ fn resolve_model_path(root: &Path) -> Result<PathBuf> {
     }
 }
 
-fn prefer_binary_onnx_twins(paths: &mut Vec<PathBuf>) {
-    let binary_paths = paths
-        .iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"))
-        })
-        .cloned()
-        .collect::<BTreeSet<_>>();
-
-    paths.retain(|path| {
-        path.extension()
-            .is_none_or(|extension| !extension.eq_ignore_ascii_case("textproto"))
-            || !binary_paths.contains(&path.with_extension(""))
-    });
+/// Strip the entire ONNX suffix, preserving case and dots in the basename.
+fn model_stem(path: &Path) -> &std::ffi::OsStr {
+    let stem = path.file_stem().unwrap_or_default();
+    match nxrt_loader::ModelFormat::for_path(path) {
+        nxrt_loader::ModelFormat::Binary => stem,
+        _ => Path::new(stem).file_stem().unwrap_or_default(),
+    }
 }
 
-/// Whether `path` names an ONNX model file: a binary `*.onnx` or a git-friendly
-/// ONNX protobuf TextFormat `*.onnx.textproto`.
-fn is_onnx_model_file(path: &Path) -> bool {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("onnx") => true,
-        Some(ext) if ext.eq_ignore_ascii_case("textproto") => path
-            .file_stem()
-            .and_then(|stem| Path::new(stem).extension())
-            .is_some_and(|inner| inner.eq_ignore_ascii_case("onnx")),
-        _ => false,
+fn prefer_onnx_representation(paths: &mut Vec<PathBuf>) {
+    let mut best = BTreeMap::new();
+    for path in paths.iter() {
+        let format = nxrt_loader::ModelFormat::for_path(path);
+        let rank = best.entry(model_stem(path).to_owned()).or_insert(format);
+        *rank = (*rank).min(format);
     }
+    paths.retain(|path| best[model_stem(path)] == nxrt_loader::ModelFormat::for_path(path));
 }
 
 #[cfg(test)]
@@ -2107,12 +2091,44 @@ mod tests {
     }
 
     #[test]
+    fn protojson_directory_discovery_prefers_decoder_then_binary_then_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in [
+            "tokenizer.json",
+            "config.json",
+            "manifest.json",
+            "model.json",
+        ] {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        assert!(resolve_model_path(root).is_err());
+        for name in ["model.ONNX.Json", "model.onnx.textproto", "model.onnx"] {
+            std::fs::write(root.join(name), []).unwrap();
+            assert_eq!(resolve_model_path(root).unwrap(), root.join(name));
+        }
+        std::fs::write(root.join("other.onnx.json"), []).unwrap();
+        assert!(resolve_model_path(root).is_err());
+        for name in [
+            "decoder.ONNX.JSON",
+            "decoder.onnx.textproto",
+            "decoder.onnx",
+        ] {
+            std::fs::write(root.join(name), []).unwrap();
+            assert_eq!(
+                ModelDirectory::load(root).unwrap().model_path,
+                root.join(name)
+            );
+        }
+    }
+
+    #[test]
     fn same_stem_binary_and_textproto_are_one_logical_model() {
         let binary = PathBuf::from("/models/model.onnx");
         let textproto = PathBuf::from("/models/model.onnx.textproto");
         let mut paths = vec![binary.clone(), textproto];
 
-        prefer_binary_onnx_twins(&mut paths);
+        prefer_onnx_representation(&mut paths);
 
         assert_eq!(paths, vec![binary]);
     }

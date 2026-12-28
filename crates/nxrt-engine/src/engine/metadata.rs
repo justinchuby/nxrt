@@ -42,7 +42,7 @@ fn scan_model_proto(
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<ScanModelProto> {
     use prost::Message;
-    if nxrt_loader::is_textproto_path(path) {
+    if nxrt_loader::ModelFormat::for_path(path) != nxrt_loader::ModelFormat::Binary {
         let bytes = nxrt_loader::read_model_binary(path, limits)?;
         nxrt_loader::proto::admit_model(&bytes, limits)?;
         return Ok(ScanModelProto::decode(bytes.as_slice())?);

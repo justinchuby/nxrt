@@ -40,6 +40,28 @@ tooling uses `onnx-*`.
 The native backend is the default. ONNX Runtime is an optional reference
 backend, rather than a requirement for native inference.
 
+## Loading ONNX files
+
+Deploy binary `model.onnx` by default. Prefer `model.onnx.textproto` for
+reviewable edits. Native sessions, the Engine and CLI, and
+`onnx_std.load_model("model.onnx.json")` also read
+[standard ProtoJSON](https://protobuf.dev/programming-guides/json/).
+Use a path to resolve external weights relative to the graph file or package
+member. Conversion stays in memory. Untagged byte inputs remain binary.
+
+Explicit workflow or manifest selections win. Flat directory discovery prefers
+a decoder named `decoder.onnx` (including its textual variants). For the same
+basename, binary wins over TextProto, then ProtoJSON. A directory with several
+unrelated graphs needs an explicit selection. Suffix matching ignores ASCII
+case. Only the compound `.onnx.json` suffix selects JSON. A malformed document
+fails without binary fallback.
+
+Standalone `nxrt-loader` builds opt in with the `protojson` Cargo feature.
+Without it, JSON paths report how to enable support. `onnx-std` enables it
+for its consumers. Textual input defaults to 64 MiB and a nesting depth of
+64 under `OnnxLoadLimits`. Decoded protobuf, inline weights, node and item
+limits still apply. For larger models use binary ONNX with external data.
+
 ## Quick start
 
 ### Install

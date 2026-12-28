@@ -59,19 +59,47 @@ pub fn textproto_to_binary(
     limits: &crate::OnnxLoadLimits,
 ) -> Result<Vec<u8>, LoaderError> {
     crate::limits::admit_text(text, limits)?;
-    use prost_reflect::{DescriptorPool, DynamicMessage};
-    use std::sync::OnceLock;
-
-    static POOL: OnceLock<DescriptorPool> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        DescriptorPool::decode(FILE_DESCRIPTOR_SET)
-            .expect("the generated ONNX descriptor set must be valid")
-    });
-    let descriptor = pool
-        .get_message_by_name("onnx.ModelProto")
-        .expect("the ONNX descriptor set must define onnx.ModelProto");
-    let dynamic = DynamicMessage::parse_text_format(descriptor, text)
+    let dynamic = prost_reflect::DynamicMessage::parse_text_format(model_descriptor(), text)
         .map_err(|e| LoaderError::TextProtoParse(e.to_string()))?;
+    admitted_binary(dynamic, limits)
+}
+
+/// The single ONNX ModelProto descriptor for wire admission and textual codecs.
+pub fn model_descriptor() -> prost_reflect::MessageDescriptor {
+    use prost_reflect::DescriptorPool;
+    use std::sync::OnceLock;
+    static POOL: OnceLock<DescriptorPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        DescriptorPool::decode(FILE_DESCRIPTOR_SET).expect("valid ONNX descriptors")
+    })
+    .get_message_by_name("onnx.ModelProto")
+    .expect("ONNX ModelProto descriptor")
+}
+
+/// Parse a single ProtoJSON document with the standard descriptor mapping.
+/// File readers also apply source and model admission around this codec.
+#[cfg(feature = "protojson")]
+pub fn parse_json(source: &str) -> Result<prost_reflect::DynamicMessage, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(source);
+    let message = prost_reflect::DynamicMessage::deserialize(model_descriptor(), &mut de)?;
+    de.end()?;
+    Ok(message)
+}
+
+#[cfg(feature = "protojson")]
+pub(crate) fn json_to_binary(
+    source: &str,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Vec<u8>, LoaderError> {
+    crate::limits::admit_json(source, limits)?;
+    let dynamic = parse_json(source).map_err(|e| LoaderError::ProtoJson(e.to_string()))?;
+    admitted_binary(dynamic, limits)
+}
+
+fn admitted_binary(
+    dynamic: prost_reflect::DynamicMessage,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Vec<u8>, LoaderError> {
     crate::limits::check(
         "binary_bytes",
         dynamic.encoded_len(),

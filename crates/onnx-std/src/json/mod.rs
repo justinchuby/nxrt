@@ -4,8 +4,6 @@
 //! field table. This keeps JSON and protobuf TextFormat automatically complete
 //! and consistent for every message, field, oneof, and enum in the bound spec.
 
-use prost_reflect::DynamicMessage;
-
 use crate::{Error, Model, Result};
 
 /// Serialize a model using protobuf's canonical JSON mapping.
@@ -16,10 +14,7 @@ pub fn to_json(model: &Model) -> Result<String> {
 
 /// Parse a canonical ONNX protobuf JSON document.
 pub fn from_json(source: &str) -> Result<Model> {
-    let mut deserializer = serde_json::Deserializer::from_str(source);
-    let dynamic = DynamicMessage::deserialize(crate::proto_serde::descriptor(), &mut deserializer)
-        .map_err(json_error)?;
-    deserializer.end().map_err(json_error)?;
+    let dynamic = nxrt_loader::proto::parse_json(source).map_err(json_error)?;
     Model::from_proto(crate::proto_serde::from_dynamic(&dynamic)?)
 }
 
