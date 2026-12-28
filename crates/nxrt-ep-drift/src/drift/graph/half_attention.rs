@@ -70,10 +70,11 @@ fn can_tile(geometry: [i32; 16]) -> bool {
 }
 
 // 4 KiB probabilities, 32 FP32 output rows and 32 FP32 rescale factors.
-// Short and ragged attention keeps the single-SIMD implementation.
+// Narrow, short and ragged attention keeps the single-SIMD implementation.
 fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
-    matches!(width, 40 | 64 | 80)
+    (40..=128).contains(&width)
+        && width % 8 == 0
         && queries % 32 == 0
         && keys >= 512
         && keys % 32 == 0
@@ -749,12 +750,13 @@ mod tests {
     #[test]
     fn cooperative_attention_respects_tiles_and_scratch() {
         let geom = [1, 4, 2, 32, 512, 0, 64, 64, 4, 0, 0, 0, 0, 0, 0, 0];
-        for (index, value) in [(3, 24), (4, 480), (4, 513), (6, 128)] {
+        for (index, value) in [(3, 24), (4, 480), (4, 513), (6, 32), (6, 44), (6, 136)] {
             let mut other = geom;
             other[index] = value;
-            assert!(!cooperative_pv(other, 16384));
+            assert!(!cooperative_pv(other, 32768));
         }
-        for (width, bytes) in [(40, 9344), (64, 12416), (80, 14464)] {
+        for width in (40..=128).step_by(8) {
+            let bytes = 4096 + 128 + 128 * width as u32;
             let mut shape = geom;
             shape[6] = width;
             shape[7] = width;
@@ -851,8 +853,7 @@ mod tests {
                 // Four SIMD groups, grouped KV and separate batches. Also
                 // exercise more than one workgroup along the query axis.
                 ([2, 4, 2, 32, 512, 64, 64], false),
-                ([1, 1, 1, 32, 512, 40, 40], false),
-                ([1, 1, 1, 32, 512, 80, 80], false),
+                ([2, 4, 2, 32, 512, 128, 128], false),
                 ([1, 1, 1, 64, 544, 64, 64], false),
                 // The last block overlaps 31 and 19 keys respectively.
                 ([1, 2, 1, 8, 33, 8, 8], false),
@@ -875,6 +876,11 @@ mod tests {
                 ([1, 1, 1, 1, 3, 8, 259], false),
             ]
             .into_iter()
+            .chain(
+                (40..=128)
+                    .step_by(8)
+                    .map(|width| ([1, 1, 1, 32, 512, width, width], false)),
+            )
             .map(|(dims, causal)| (dims, causal, None))
             .chain([([1, 4, 2, 7, 11, 8, 5], false, Some(2usize))])
             .flat_map(|(dims, causal, right)| [false, true].map(|seq| (dims, causal, right, seq)))
