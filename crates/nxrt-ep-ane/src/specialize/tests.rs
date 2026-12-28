@@ -6051,3 +6051,91 @@ fn native_prefix_visibility_sums_before_narrowing() {
     );
     assert_eq!(out[0], [1., 0., 0., 1., 1., 1., 1., 1., 1., 1.]);
 }
+
+fn repeated_scale() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let values: Vec<_> = (0..24).map(|i| (i as f32 - 10.) / 32.).collect();
+    let scale = weight(&mut g, DataType::Float32, &[24], &values);
+    for (rows, kind) in [(3, "Mul"), (6, "Mul"), (1, "Add")] {
+        let shape = [2, rows, 24];
+        let x = g.create_value(DataType::Float32, static_shape(shape));
+        g.add_input(x);
+        let out = op(&mut g, kind, &[x, scale], &shape, &[]);
+        g.add_output(out);
+    }
+    g
+}
+
+#[test]
+fn repeated_scale_uses_distinct_mil_constants_with_one_payload() {
+    let p = plan(&repeated_scale()).unwrap();
+    let mil = p
+        .graph
+        .program(&p.outputs, &[Float32; 3])
+        .unwrap()
+        .mil()
+        .unwrap();
+    assert_eq!(mil.text.matches(" = const(").count(), 3);
+    assert_eq!(u32::from_le_bytes(mil.weights[..4].try_into().unwrap()), 1);
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_repeated_scale_preserves_each_channel() {
+    let out = run_native(repeated_scale(), &[&[2.; 144], &[3.; 288], &[1.; 48]]);
+    for (i, values) in out.iter().enumerate() {
+        for (j, &actual) in values.iter().enumerate() {
+            let scale = ((j % 24) as f32 - 10.) / 32.;
+            assert_eq!(actual, [2. * scale, 3. * scale, 1. + scale][i]);
+        }
+    }
+}
+
+fn shared_patch_filter() -> (Graph, ValueId) {
+    let (mut g, _, _) = patch_filter(false, true);
+    let conv = g.node(g.value(g.outputs()[0]).producer().unwrap());
+    let filter = conv.inputs()[1].unwrap();
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 2, 3]));
+    g.add_input(x);
+    let y = op(
+        &mut g,
+        "Conv",
+        &[x, filter],
+        &[1, 2, 1, 1],
+        &[("strides", Attribute::Ints(vec![2, 3]))],
+    );
+    g.add_output(y);
+    (g, filter)
+}
+
+#[test]
+fn shared_patch_filter_only_accepts_filter_consumers() {
+    let (mut g, filter) = shared_patch_filter();
+    let p = plan(&g).unwrap();
+    let mil = p
+        .graph
+        .program(&p.outputs, &[Float32; 2])
+        .unwrap()
+        .mil()
+        .unwrap();
+    assert_eq!(mil.text.matches(" = conv(").count(), 2);
+    assert_eq!(mil.text.matches(" = const(").count(), 1);
+    assert!(!mil.text.contains("reshape("));
+    let leaked = op(&mut g, "Neg", &[filter], &[2, 2, 2, 3], &[]);
+    g.add_output(leaked);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_shared_patch_filter_preserves_both_planes() {
+    let (g, _) = shared_patch_filter();
+    let out = run_native(g, &[&[1.; 48], &[2.; 12]]);
+    for (i, y) in out.iter().enumerate() {
+        for (channel, values) in y.chunks_exact(y.len() / 2).enumerate() {
+            let expected = (66 + 144 * channel) as f32 / 32. * (i + 1) as f32;
+            assert!(values.iter().all(|&v| v == expected));
+        }
+    }
+}
