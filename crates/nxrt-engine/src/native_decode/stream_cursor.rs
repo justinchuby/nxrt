@@ -501,7 +501,7 @@ impl PendingNativeQuantum {
             previous,
             limit,
         )?;
-        self.prepare_history(history)
+        self.prepare_history(history, (previous > 0).then_some(owner))
     }
 
     /// Validate the already admitted complete history while the physical turn
@@ -509,6 +509,7 @@ impl PendingNativeQuantum {
     fn prepare_history(
         mut self,
         history: crate::TokenIds,
+        published: Option<&crate::TokenIds>,
     ) -> anyhow::Result<PreparedNativeQuantum> {
         let prompt = self.prompt_tokens();
         let generated = self.generated_tokens();
@@ -516,10 +517,33 @@ impl PendingNativeQuantum {
             .len()
             .checked_add(generated.len())
             .context("Native staged history length overflow; reduce the prompt or output limit")?;
+        // The Engine owns the conversation exclusively between commits.
+        // A parked cursor must prove its published version before resuming.
+        // Only an actual extension of that live span inherits its validation.
+        let matches = |actual: &[TokenId], selected: &[TokenId]| {
+            #[cfg(test)]
+            crate::generation_payload::history::STREAM_HISTORY_CHECKS
+                .with(|counter| counter.set(counter.get() + actual.len()));
+            actual == selected
+        };
+        let valid = history.len() == expected
+            && match published {
+                Some(base)
+                    if base.as_ptr() == history.as_ptr()
+                        && base.len() == expected - self.events.len() =>
+                {
+                    matches(
+                        &history[base.len()..],
+                        &generated[generated.len() - self.events.len()..],
+                    )
+                }
+                _ => {
+                    matches(&history[..prompt.len()], prompt)
+                        && matches(&history[prompt.len()..], generated)
+                }
+            };
         anyhow::ensure!(
-            history.len() == expected
-                && history.starts_with(prompt)
-                && history[prompt.len()..] == *generated,
+            valid,
             "Native staged history does not match its quantum: retained {} tokens, expected {} prompt plus {} generated tokens; prepare the exact admitted history before committing physical state",
             history.len(),
             prompt.len(),
@@ -727,7 +751,7 @@ mod tests {
             pending.generated_tokens(),
             crate::ProcessorAllocationRole::History,
         )?;
-        pending.prepare_history(history)
+        pending.prepare_history(history, None)
     }
 
     fn fresh_cursor(
@@ -1001,6 +1025,77 @@ mod tests {
     }
 
     #[test]
+    fn stream_history_rejects_corrupt_extensions_and_detached_prefixes() -> anyhow::Result<()> {
+        for detached in [false, true] {
+            let mut engine = engine()?;
+            let authority = StreamingGenerationControl::new();
+            let options = GenerateOptions {
+                max_new_tokens: 2,
+                stop_on_eos: false,
+                ..Default::default()
+            };
+            let cursor = fresh_cursor(&mut engine, options, &authority)?;
+            let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+            let step = |engine: &mut Engine, cursor: NativeGenerationCursor| -> anyhow::Result<_> {
+                let native = engine.admit_native_cursor_test_turn()?;
+                let quantum = authority.begin_quantum()?;
+                let pending = cursor.advance(
+                    engine.native_session.as_mut().unwrap(),
+                    &engine.workflow,
+                    &tokenizer,
+                    &quantum,
+                    native.output_authority(),
+                )?;
+                Ok((native, quantum, pending))
+            };
+            let (native, quantum, first) = step(&mut engine, cursor)?;
+            let prepared = first.stage_history(&mut crate::TokenIds::empty())?;
+            let gate = quantum.begin_commit()?;
+            let (mut owner, _, _, _, continuation) = prepared
+                .commit(gate.finish(), native.commit()?)?
+                .into_parts();
+            let NativeQuantumContinuation::Continue(cursor) = continuation else {
+                anyhow::bail!("two-token fixture ended before the second commit");
+            };
+            let (native, _quantum, pending) = step(&mut engine, cursor)?;
+            let mut prompt = pending.prompt_tokens().to_vec();
+            let mut generated = pending.generated_tokens().to_vec();
+            // A pin forces a separate full copy. Otherwise inject the bad
+            // selection into the exclusive tail of the actual published view.
+            let _pin = detached.then(|| owner.clone());
+            if detached {
+                prompt[0] ^= 1;
+            } else {
+                *generated.last_mut().unwrap() ^= 1;
+            }
+            let candidate = crate::generation_payload::history::HistoryPrompt::stream_candidate(
+                &mut owner,
+                pending.cursor.chain.allocation_scope(),
+                &prompt,
+                &generated,
+                1,
+                prompt.len() + 2,
+            )?;
+            assert_eq!(owner.shares_backing(&candidate), !detached);
+            let err = pending
+                .prepare_history(candidate, Some(&owner))
+                .err()
+                .expect("corrupt history reached physical commit");
+            assert!(
+                err.to_string()
+                    .contains("Native staged history does not match"),
+                "{err:#}"
+            );
+            native.abort(
+                &mut engine,
+                crate::pipeline::TurnAbortReason::ExecutionFailure,
+            )?;
+            assert_eq!(owner.len(), prompt.len() + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_cursor_history_must_match_before_commit_and_failed_preparation_allows_retry()
     -> anyhow::Result<()> {
         for wrong in 0..3 {
@@ -1040,7 +1135,7 @@ mod tests {
                 &[],
                 crate::ProcessorAllocationRole::History,
             )?;
-            let error = pending.prepare_history(history).err().expect(
+            let error = pending.prepare_history(history, None).err().expect(
                 "wrong length, prompt or generated suffix must not acquire commit authority",
             );
             assert!(

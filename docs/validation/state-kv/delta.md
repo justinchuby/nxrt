@@ -60,9 +60,20 @@ takes 32,800 IDs (131,200 bytes).
 The first commit can replace the whole conversation. Later commits can
 write beyond its visible end only on an exclusive, compatible allocation.
 Capacity growth is bounded by the response and context limits. A pin or
-insufficient space can force a copy. The full comparison with the cursor
-still runs before each physical commit. The counter excludes those reads,
-cursor construction and KV traffic.
+insufficient space can force a copy.
+
+The first commit and detached copies compare the entire candidate with
+the cursor. An extension of the same live span checks only the new IDs.
+The engine holds exclusive access across uninterrupted batches. A parked
+priority cursor must match the published session version before resuming,
+even after restoring identical tokens. The corruption tests change an
+in-place suffix and a detached prefix independently.
+
+In the same 32K case the logical history comparison covered 1,049,104 IDs
+[before incremental validation](https://github.com/justinchuby/nxrt/commit/42cb985b518fd2f3799e3079d21252e0bb619722)
+and 32,800 IDs after. The counter sums compared slice lengths, independently
+of writes. Both counts exclude cursor setup, workflow output verification,
+processor scans and KV traffic.
 
 ```sh
 bazelisk test //:nxrt-engine-test \

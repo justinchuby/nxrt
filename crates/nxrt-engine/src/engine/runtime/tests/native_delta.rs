@@ -389,7 +389,7 @@ fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<
 
 #[test]
 fn streaming_writes_the_32k_history_once_across_committed_tokens() -> anyhow::Result<()> {
-    use crate::generation_payload::history::HISTORY_WRITES;
+    use crate::generation_payload::history::{HISTORY_WRITES, STREAM_HISTORY_CHECKS};
     const OUTPUT: usize = 32;
     let dir = long_fixture(causal_graph)?;
     let mut engine = cpu_engine(dir.path())?;
@@ -398,6 +398,7 @@ fn streaming_writes_the_32k_history_once_across_committed_tokens() -> anyhow::Re
     let mut stream = request(history.clone(), SessionPromptMode::Full);
     stream.options.max_new_tokens = OUTPUT;
     HISTORY_WRITES.set(0);
+    STREAM_HISTORY_CHECKS.set(0);
     let result = engine.generate_committed_stream_with_tool_policy_callbacks(
         Some(id),
         stream,
@@ -412,6 +413,7 @@ fn streaming_writes_the_32k_history_once_across_committed_tokens() -> anyhow::Re
     let pending = history.pop().unwrap();
     assert_causal_state(&engine, id, &history, pending);
     assert_eq!(writes, INITIAL + OUTPUT);
+    assert_eq!(STREAM_HISTORY_CHECKS.get(), INITIAL + OUTPUT);
     Ok(())
 }
 

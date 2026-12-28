@@ -691,6 +691,11 @@ impl Engine {
                         self.last_speculative_stats = next.speculative_stats();
                         if let Some(slot) = suspension {
                             *slot = Some(PausedNativeResponse {
+                                version: NativeSessionVersion::capture(
+                                    self.session_fork_origin,
+                                    id,
+                                    &self.native_sessions[&id],
+                                ),
                                 cursor: next,
                                 pending_prefix: prepared.pending_prefix,
                                 budget_cap,

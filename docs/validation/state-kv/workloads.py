@@ -340,6 +340,8 @@ CASES = {
         "engine::native_proposer_state::tests::tiered_prefix_excludes_an_independently_stateful_proposer",
         "engine::prepared_import::tests::original_f32_gguf_q_lora_uses_real_sources_full_scores_cached_steps_and_retry",
         "engine::runtime::native_stream::priority::tests::tiered_prefix_remains_private_across_priority_suspension",
+        "engine::runtime::native_stream::priority::tests::restored_history_invalidates_a_paused_cursor_even_at_identical_tokens",
+        "native_decode::stream_cursor::tests::stream_history_rejects_corrupt_extensions_and_detached_prefixes",
         "engine::runtime::tests::native_delta::tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar",
         "engine::runtime::tests::native_delta::tiered_prefix_waits_for_commit_before_ram_or_ssd_publication",
         "native_decode::tests::request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv",

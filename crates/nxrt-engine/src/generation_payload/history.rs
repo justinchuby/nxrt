@@ -4,6 +4,7 @@ use super::*;
 
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static STREAM_HISTORY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static HISTORY_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
