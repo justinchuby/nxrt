@@ -20,7 +20,7 @@ use nxrt_memory_api::{MemoryRole, Tier};
 use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
-    state::{ExactKvPrefixes, KvExport, KvRowStore, RowAppend, RowRead, StoredKv},
+    state::{ExactKvPrefixes, KvExport, KvImport, KvRowStore, RowAppend, RowRead, StoredKv},
 };
 
 type Result<T> = std::result::Result<T, SessionError>;
@@ -230,9 +230,9 @@ impl KvRowStore for ContiguousKvStore {
     fn supports_import_prefixes(&self) -> bool {
         true
     }
-    fn check_exact_import(&self, h: KvHistory) -> Result<()> {
+    fn check_exact_import(&self, h: KvHistory) -> Result<KvImport> {
         self.bank_bytes(h)?;
-        Ok(())
+        Ok(KvImport::Pair)
     }
 
     fn import(&self, h: KvHistory, pair: &[Tensor; 2]) -> Result<Box<dyn StoredKv>> {

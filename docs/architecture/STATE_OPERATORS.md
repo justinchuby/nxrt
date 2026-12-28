@@ -2044,8 +2044,18 @@ and reuses them through the short final block. Each export checks the
 full pinned version, fills only the requested rows and releases its read
 loan before the destination takes a write loan. This also works across
 owners in one pool. The page size stays local to the destination.
-A store can decline before copying to use full tensor staging. A failure
+During planning, `KvRowStore::check_exact_import` offers `KvImport::Pair`
+or `KvImport::Blocks(rows)`. The session selects a route using the pinned
+source's range support. A changed route requires a new plan. A failure
 during the transfer discards the partial sequence without retrying.
+
+Inspect `kv_staging_bytes()` on a `StateMigration` or `WorkflowHandoff`
+before installation. Dense input or output needs no temporary KV pair.
+Two stored endpoints need either one block or the full pair. The workflow
+uses the maximum across serial imports. For example, two independent
+16-byte KV slots can move 32 bytes using 16 bytes of staging. Destination
+storage, private gather rows and allocator overhead are separate. This
+estimate reserves no memory and does not replace the logical copy limit.
 
 Only installation touches payloads. All replacements stay private until
 the last import succeeds. A failed transfer releases the candidates and

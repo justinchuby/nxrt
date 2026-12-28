@@ -40,8 +40,8 @@ mod replacement;
 pub use replacement::RowReplacement;
 mod value;
 pub use value::{
-    ExactKvPrefixes, KvBlocks, KvExport, KvOwner, KvRowStore, ProjectedKv, RowAppend, RowRead,
-    StateValue, StoredKv,
+    ExactKvPrefixes, KvBlocks, KvExport, KvImport, KvOwner, KvRowStore, ProjectedKv, RowAppend,
+    RowRead, StateValue, StoredKv,
 };
 
 #[derive(Debug, Clone)]

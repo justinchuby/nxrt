@@ -1151,6 +1151,7 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     let plan = second.plan_resume(&mut state, 0)?;
     assert_eq!(plan.host_copy_bytes(), 0);
     assert_eq!(plan.migrated_slots().count(), 0);
+    assert_eq!(plan.kv_staging_bytes(), 0);
     plan.install()?;
     assert_eq!(pages.live_page_counts()?, (1, 0));
     assert!(first.fork(&state).is_err());
@@ -1184,6 +1185,7 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
         "{short:#}"
     );
     let plan = blocked.plan_resume(&mut state, 56)?;
+    assert_eq!(plan.kv_staging_bytes(), 32);
     assert_eq!(
         plan.migrated_slots().collect::<Vec<_>>(),
         [("carry", 16), ("history", 32)]

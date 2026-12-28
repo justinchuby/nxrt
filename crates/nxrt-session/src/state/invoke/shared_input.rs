@@ -49,9 +49,18 @@ pub struct SharedStateInput(Input);
 /// Does not reserve destination resources or publish the new value.
 #[must_use]
 pub struct StateMigration<'a> {
-    target: &'a SharedStateInput,
+    target: MigrationTarget<'a>,
     source: StateValue,
     bytes: usize,
+}
+
+enum MigrationTarget<'a> {
+    Kv {
+        owner: &'a KvOwner,
+        route: KvImport,
+        staging: usize,
+    },
+    Bundle(&'a BundleBinding),
 }
 
 impl StateMigration<'_> {
@@ -60,10 +69,21 @@ impl StateMigration<'_> {
         self.bytes
     }
 
+    /// Peak temporary Host tensor payload for KV conversion. Excludes the
+    /// destination, allocator overhead and store-private workspace.
+    pub fn kv_staging_bytes(&self) -> usize {
+        match self.target {
+            MigrationTarget::Kv { staging, .. } => staging,
+            MigrationTarget::Bundle(_) => 0,
+        }
+    }
+
     pub fn stage(self, allocator: &crate::HostTensorAllocator) -> Result<StateValue> {
-        match &self.target.0 {
-            Input::Kv(owner, _) => owner.migrate(&self.source, allocator),
-            Input::Bundle(binding, _) => {
+        match self.target {
+            MigrationTarget::Kv { owner, route, .. } => {
+                owner.migrate(route, &self.source, allocator)
+            }
+            MigrationTarget::Bundle(binding) => {
                 let (_, fields) = self.source.copy_bundle_fields(Some(allocator))?;
                 binding.retain(fields, None)
             }
@@ -181,7 +201,7 @@ impl SharedStateInput {
                 "cannot restore KV history {history:?}, select a graph accepting {requirements:?}"
             )));
         }
-        owner.check_exact_import(history)
+        owner.check_exact_import(history).map(|_| ())
     }
 
     pub fn bundle_spec(&self) -> Option<&state::BundleSpec> {
@@ -279,11 +299,19 @@ impl SharedStateInput {
         if self.shares_owner(value)? {
             return Ok(None);
         }
-        if let Input::Kv(owner, _) = &self.0 {
-            owner.check_migration(value)?;
-        }
+        let target = match &self.0 {
+            Input::Kv(owner, _) => {
+                let (route, staging) = owner.plan_migration(value)?;
+                MigrationTarget::Kv {
+                    owner,
+                    route,
+                    staging,
+                }
+            }
+            Input::Bundle(binding, _) => MigrationTarget::Bundle(binding),
+        };
         Ok(Some(StateMigration {
-            target: self,
+            target,
             source: value.clone(),
             bytes: value.export_bytes()?,
         }))

@@ -5,7 +5,7 @@ use nxrt_ir::state::KvHistory;
 use nxrt_kv::LayerTensorConfig;
 use nxrt_session::{
     SessionError,
-    state::{KvBlocks, KvRowStore, StoredKv},
+    state::{KvBlocks, KvImport, KvRowStore, StoredKv},
 };
 
 /// Physical storage for unbound KV slots in a managed generation engine.
@@ -92,9 +92,9 @@ impl KvRowStore for HistoryPages {
         true
     }
 
-    fn check_exact_import(&self, history: KvHistory) -> Result<(), SessionError> {
+    fn check_exact_import(&self, history: KvHistory) -> Result<KvImport, SessionError> {
         self.geometry(history)?;
-        Ok(())
+        Ok(KvImport::Blocks(self.rows))
     }
 
     fn import(
@@ -105,10 +105,7 @@ impl KvRowStore for HistoryPages {
         self.pool(history)?.import(history, tensors)
     }
 
-    fn try_import_blocks(
-        &self,
-        source: KvBlocks<'_>,
-    ) -> Result<Option<Box<dyn StoredKv>>, SessionError> {
-        self.pool(source.history())?.try_import_blocks(source)
+    fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>, SessionError> {
+        self.pool(source.history())?.import_blocks(source)
     }
 }

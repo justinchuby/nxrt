@@ -93,6 +93,69 @@ fn data(count: usize, start: usize) -> anyhow::Result<[Tensor; 2]> {
 }
 
 #[test]
+fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<()> {
+    use nxrt_ir::state::KvHistory;
+    use nxrt_session::{
+        SessionError,
+        state::{KvBlocks, KvImport, KvRowStore, StoredKv},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Switch {
+        pool: PagedKvStore,
+        blocks: AtomicBool,
+    }
+
+    impl KvRowStore for Switch {
+        fn supports_replacements(&self) -> bool {
+            true
+        }
+        fn check_exact_import(&self, h: KvHistory) -> Result<KvImport, SessionError> {
+            let offer = self.pool.check_exact_import(h)?;
+            Ok(if self.blocks.load(Ordering::Relaxed) {
+                offer
+            } else {
+                KvImport::Pair
+            })
+        }
+        fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>, SessionError> {
+            self.pool.import_blocks(source)
+        }
+        fn import(
+            &self,
+            h: KvHistory,
+            pair: &[Tensor; 2],
+        ) -> Result<Box<dyn StoredKv>, SessionError> {
+            self.pool.import(h, pair)
+        }
+    }
+
+    let (source, owner) = pages(4)?;
+    let old = bank(None, owner, false)?.initial("bank", data(8, 0)?)?;
+    let store = Arc::new(Switch {
+        pool: pages(4)?.0,
+        blocks: AtomicBool::new(true),
+    });
+    let dest = KvOwner::with_store(8.try_into()?, store.clone());
+    let target = bank(None, dest, false)?.shared_state_input("bank")?;
+    let plan = target.plan_migration(&old)?.unwrap();
+    assert_eq!(plan.kv_staging_bytes(), 48);
+    store.blocks.store(false, Ordering::Relaxed);
+    let allocator = nxrt_session::HostTensorAllocator::standalone();
+    let err = plan
+        .stage(&allocator)
+        .err()
+        .expect("changed route must fail");
+    assert!(err.to_string().contains("replan"), "{err}");
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    assert_eq!(source.live_page_counts()?, (4, 0));
+    let retry = target.plan_migration(&old)?.unwrap();
+    assert_eq!(retry.kv_staging_bytes(), 192);
+    target.validate(&retry.stage(&allocator)?)?;
+    Ok(())
+}
+
+#[test]
 fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<()> {
     let capacity = 8.try_into()?;
     let geometry = nxrt_kv::LayerTensorConfig::with_widths(2, 1, 2);
@@ -160,6 +223,7 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
 
         let plan = destination.plan_migration(&old)?.unwrap();
         assert_eq!(plan.payload_bytes(), 192);
+        assert_eq!(plan.kv_staging_bytes(), 72);
         let moved = plan.stage(&allocator)?;
         destination.validate(&moved)?;
         verify(&moved)?;
@@ -187,10 +251,9 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
             .is_err()
     );
     assert_eq!(counts.calls().1, 0);
-    let moved = destination
-        .plan_migration(&old)?
-        .unwrap()
-        .stage(&nxrt_session::HostTensorAllocator::standalone())?;
+    let plan = destination.plan_migration(&old)?.unwrap();
+    assert_eq!(plan.kv_staging_bytes(), 192);
+    let moved = plan.stage(&nxrt_session::HostTensorAllocator::standalone())?;
     assert_eq!(counts.calls().1, 1);
     verify(&moved)?;
     Ok(())
