@@ -60,7 +60,7 @@ groups, negative first. The workflow selects rows before running CLIP.
 Fixed profiles retain their exported layout and expose the input only
 when guidance is enabled. Dynamic FLUX shares the distilled guidance value across images.
 
-SD and SDXL still-image text workflows without a safety checker accept
+SD and SDXL still-image text and token workflows without a safety checker accept
 optional scalar INT64 `width` and `height` in pixels. With a seed, omitted
 axes default to the exported grid times the VAE expansion. With explicit
 noise, omitted axes follow the tensor and supplied axes must agree with it.
@@ -68,11 +68,11 @@ Both dimensions must be positive multiples of the VAE expansion. The
 exported pixel limit covers the whole batch. SDXL derives original and
 target sizes from the request and uses a zero crop.
 
-Dynamic SD and SDXL text packages accept an optional positive INT64 scalar `batch`
+Dynamic SD and SDXL text and token packages accept an optional positive INT64 scalar `batch`
 (role `batch_size`). Explicit noise determines the batch when omitted.
-With a seed, a full negative-first token matrix of 2B rows determines B.
-A single pair broadcasts to all images and uses the export default when
-no size is requested. Both towers must agree and explicit sizes must match.
+With a seed, B positive rows or 2B negative-first rows determine B according
+to the package layout. A single positive row or pair broadcasts to all
+images and uses the export default when no size is requested. Both towers must agree and explicit sizes must match.
 The limit is 1,048,576 padded tokens per tower across both groups, in
 addition to the pixel budget. One Philox draw spans the full NCHW tensor.
 
@@ -203,6 +203,9 @@ All components use the unsuffixed checkpoint. The caller supplies pretokenized p
 - Provide `input_ids` as fully padded int64 CLIP rows at the encoder context
   length. The mask is all ones. For guidance, provide all negative rows
   followed by all positive rows. Use `guidance_scale: None` for positive only.
+  For dynamic SD and SDXL token workflows, `Some(scale)` enables a paired
+  layout with a request-time scale. Even with CFG disabled at scale 1 or
+  below, supply both groups. The graph selects positive rows before CLIP.
 - With `NoiseInput::Supplied`, provide a scalar `seed` or FP32 NCHW `noise` for the original batch at latent resolution.
   The workflow initializes it once, reads actual timesteps from the schedule
   and carries only the original batch between iterations.
