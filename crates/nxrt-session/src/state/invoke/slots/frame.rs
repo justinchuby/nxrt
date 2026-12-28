@@ -41,6 +41,11 @@ impl<'a> SlotFrame<'a> {
         let Some(program) = target.fixed_writer() else {
             return self.flush();
         };
+        // A scoped chain must release its bank and kernel before a peer
+        // binds. The Host tuple remains private to this frame.
+        if program.requires_host_cut(self.pending.as_ref().map(|(_, step)| step))? {
+            return self.flush();
+        }
         // Wake only the selected receiver. Probing peers never allocates.
         let (target, program) = if program.is_parked() {
             let target = self.components.get_mut(name).expect("resolved component");

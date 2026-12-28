@@ -134,15 +134,11 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
   and tensor EPContext policies fail during preparation. Inspect
   `InvocationSession::fixed_feedback()` for the provider, logical state
   bytes and capacity. Its `resident` field reports the current pool, if any.
-- Choose `FixedPoolAllocation::Eager` to allocate during construction.
-  Choose `OnDemand` when only some components will run. Both compile and
-  check static capacity and cold transfer limits at open. On demand, an
-  EP without a movable factory can decline so the next EP can try.
-  Compilation errors stop selection. There is no implicit eager allocation.
-- First use and use after `park_fixed_feedback()` follow the same path.
-  Each binds a private pool and validates actual storage. If funding fails,
-  the factory and published cut survive for retry. Pools stay live until
-  explicitly parked or dropped. Budget for all concurrently live pools.
+- All policies compile and check static capacity and cold transfer limits
+  at open. Deferred allocation requires a movable factory. An EP without
+  one can decline so the next EP can try. Compilation errors stop selection.
+  Every bind checks actual storage. A failed bind leaves the factory and
+  published cut available for retry.
 - `device_inputs` covers all ordinary inputs plus a cold seed.
   `host_staging` covers all ordinary outputs plus the entire successor.
   These limits apply per invocation. Bank capacity is separate. Managed
@@ -152,6 +148,23 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
   most one movable bank across Host cuts. A thread-local snapshot stays
   within a private run. A fork may reuse a replica while the entire tuple
   matches. Without one complete match the receiver uploads all fields.
+
+Choose a private pool lifetime per component with `FixedPoolAllocation`.
+
+|Policy|Allocate|Release|State across components|
+|---|---|---|---|
+|`Eager`|At open|Explicit park if supported, or drop|Can borrow exact peer banks|
+|`OnDemand`|At first use|Explicit park or drop|Can borrow exact peer banks|
+|`Scoped`|At the start of each chain|Finish, switch, error or drop|Complete private Host cut|
+
+Use `Scoped` when the individual pools fit but their sum would exceed
+the budget. In one frame, consecutive complete replacements by the same
+component share a pool. If either endpoint is scoped, switching components
+materializes the pending tuple before binding the receiver. A scoped
+producer releases its pool at this boundary. The private Host cut becomes
+visible only after outer publication. A single raw call owns one chain.
+Retained components keep their pools even when a scoped neighbor runs.
+Other frames and external device leases have separate lifetimes.
 
 `InvocationSession::invoke` and `BoundInvocation::apply` return exact Host
 state after each call. The managed interpreter uses `SlotFrame` to delay
@@ -171,7 +184,7 @@ A frame borrows its component map exclusively. It holds at most one pending
 tuple and one set of Host destinations, reserved before the first dispatch.
 A tensor-only node can run between steps without touching the tuple.
 
-When switching fixed components, match the entire group by logical slot
+When switching between retained fixed components, match the entire group by logical slot
 name, owner and field schema. Graph port names and order may differ. The
 receiving EP must accept the immutable bank on the same device. Apply the
 field permutation to the empty Host destinations, or reserve fresh ones
@@ -180,7 +193,7 @@ EP decline takes the Host path. A conflicting owner or schema fails the
 call. An allocation or dispatch failure after acceptance aborts the frame
 without replay. Partial updates use ordinary per-call execution.
 
-The same rule applies between turns. At a Host boundary a fixed writer
+The same rule applies between turns. At a Host boundary a retained fixed writer
 prefers its local replica. On a miss it checks the other fixed writers in
 the frame for a single exact match in producer slot order. An unrelated
 component, a new value with identical bytes or a mixture of two versions

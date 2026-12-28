@@ -4,7 +4,7 @@
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
 
-/// When a fixed invocation first acquires its private execution pool.
+/// When a fixed invocation acquires and releases its private execution pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FixedPoolAllocation {
     /// Require a fully funded execution instance at session construction.
@@ -12,6 +12,10 @@ pub enum FixedPoolAllocation {
     /// Compile at construction and require a movable factory. First use
     /// and use after explicit parking may fail if funding is unavailable.
     OnDemand,
+    /// Bind for one call or a contiguous run of complete replacements by
+    /// the same component in a SlotFrame. Switch via a private Host cut.
+    /// Drop the instance on finish, error or abandonment.
+    Scoped,
 }
 
 /// The accepted profile and current residency, without waking the program.
@@ -20,7 +24,7 @@ pub struct FixedFeedbackStatus<'a> {
     pub provider: &'a str,
     pub capacity: nxrt_ep_api::state_region::FeedbackCapacity,
     pub state_bytes: usize,
-    /// Actual private pool, absent before first bind and while parked.
+    /// Retained private pool, absent before first bind, while parked or for scoped execution.
     pub resident: Option<nxrt_ep_api::state_region::FeedbackStorage>,
 }
 

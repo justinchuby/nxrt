@@ -7459,7 +7459,7 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
             host.clone(),
         )
     };
-    use nxrt_session::state::FixedPoolAllocation::{Eager, OnDemand};
+    use nxrt_session::state::FixedPoolAllocation::{Eager, OnDemand, Scoped};
     let profile = |h, d| configure(Eager, h, d);
     for limits in [
         profile(95, 96),
@@ -7665,19 +7665,22 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     // Prepare two graphs while even one lane is unaffordable. Failure on
     // the first real use leaves both compiled factories ready for retry.
     books.limit(1);
-    let lazy = configure(OnDemand, 96, 96);
-    let add = open(lazy.clone())?.bind_slots(&binding)?;
-    let multiply = InvocationSession::new(
-        mul.graph().clone(),
-        Arc::new(nxrt_loader::WeightStore::new()),
-        lazy,
-        &[("prior", owner.clone())],
-    )?
-    .bind_slots(&binding)?;
-    let mut waiting = std::collections::BTreeMap::from([
-        ("add".to_owned(), add),
-        ("multiply".to_owned(), multiply),
-    ]);
+    let pair = |policy| -> Result<_> {
+        let lazy = configure(policy, 96, 96);
+        let add = open(lazy.clone())?.bind_slots(&binding)?;
+        let multiply = InvocationSession::new(
+            mul.graph().clone(),
+            Arc::new(nxrt_loader::WeightStore::new()),
+            lazy,
+            &[("prior", owner.clone())],
+        )?
+        .bind_slots(&binding)?;
+        Ok(std::collections::BTreeMap::from([
+            ("add".to_owned(), add),
+            ("multiply".to_owned(), multiply),
+        ]))
+    };
+    let mut waiting = pair(OnDemand)?;
     for call in waiting.values_mut() {
         let status = call.session().fixed_feedback().unwrap();
         assert_eq!(status.state_bytes, 64);
@@ -7740,6 +7743,46 @@ fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Resul
     );
     books.check(0);
     drop(waiting);
+
+    // Repeat the direct chain with room for just one pool. A scoped
+    // instance lives through consecutive calls but never across a switch.
+    let mut scoped = pair(Scoped)?;
+    books.check(0);
+    take_traffic();
+    let (frame, _) = SlotFrame::new(&mut scoped, final_cut.clone()).apply("add", &[(input, &x)])?;
+    books.check(one);
+    let (frame, _) = frame.apply("add", &[(input, &x)])?;
+    books.check(one);
+    drop(frame);
+    books.check(0);
+    let traffic = take_traffic();
+    assert_eq!((traffic.seed, traffic.read), (64, 0));
+
+    let mut frame = SlotFrame::new(&mut scoped, final_cut.clone());
+    for (name, expected, read) in [("add", 69., 0), ("multiply", 1141., 64), ("add", 1160., 64)] {
+        let (next, outputs) = frame.apply(name, &[(input, &x)])?;
+        books.check(one);
+        let traffic = take_traffic();
+        assert_eq!(
+            (traffic.seed, traffic.input, traffic.output, traffic.read),
+            (64, 32, 32, read)
+        );
+        assert_eq!(
+            outputs[output].as_tensor().unwrap().try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(expected))
+        );
+        frame = next;
+    }
+    frame.finish()?;
+    assert_eq!(take_traffic().read, 64);
+    books.check(0);
+    let mut single = final_cut.clone();
+    scoped
+        .get_mut("add")
+        .unwrap()
+        .apply(&mut single, &[(input, &x)])?;
+    books.check(0);
+    drop(scoped);
     let mut sibling = open(ExecutionProviderOrder::new(cpu).into())?.bind_slots(&binding)?;
     let resumed = sibling.apply(&mut restored, &[(input, &x)])?;
     assert_eq!(

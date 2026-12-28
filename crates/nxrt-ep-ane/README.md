@@ -206,7 +206,9 @@ For fixed invocations, `FixedPoolAllocation::OnDemand` compiles the
 component and checks padded tensor sizes at open. It defers the private
 request mappings, banks, staging lanes and their grants until first use.
 Compilation and driver memory still cost space. Use `Eager` to check
-actual allocations at open.
+actual allocations at open. For a serial workflow with a tight buffer
+budget, `Scoped` releases each component's pool before the next one binds.
+That choice adds a Host readback and seed when components exchange state.
 
 Each bank and staging lane reserves page-rounded workspace capacity
 before allocation. The provider checks the OS allocation sizes and
