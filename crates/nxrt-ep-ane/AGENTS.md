@@ -11,7 +11,7 @@ using the supplied host provider for its allocation domain and remaining work.
 Shared packed codecs belong to nxrt-quantization and memory contracts to nxrt-memory-api.
 Keep fixed IOSurface feedback banks, in-flight leases and layout checks inside the provider.
 Share loaded code and immutable feed descriptions across feedback instances. Keep request mappings and grants private to each instance.
-Probe live bindings and the minimum IOSurface budget before claiming fixed-bundle feedback.
+Probe live bindings and the minimum IOSurface budget before claiming fixed-bundle feedback. Check compiled padding before on-demand admission and charge actual surfaces at bind.
 For funded feedback, reserve page-rounded Host capacity once per bank and lane.
 Retain grants through device completion and the last pinned surface. Bind compatible ordinary outputs directly only with a producer lane lease and request mappings scoped to the consumer submission.
 Decline a direct binding that would consume the only destination lane. Keep completed outputs readable until the caller chooses a binding or a Host read.

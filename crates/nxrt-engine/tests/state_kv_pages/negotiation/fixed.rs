@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Counter {
+    pub prepared: Arc<AtomicUsize>,
+    pub eager: Arc<AtomicUsize>,
     pub rebinds: Arc<AtomicUsize>,
     pub refuse_bind: Arc<AtomicUsize>,
     pub oversize: Arc<AtomicBool>,
@@ -35,11 +37,23 @@ impl FixedBundleCompiler for Counter {
         assert_eq!(graph.links.len(), 2);
         StateSupport::Whole
     }
+    fn prepare_movable(
+        &self,
+        _: &FixedBundleFeedback,
+        _: FeedbackCapacity,
+    ) -> EpResult<Option<Arc<dyn FixedBundleFactory>>> {
+        if self.no_factory.load(Relaxed) {
+            return Ok(None);
+        }
+        self.prepared.fetch_add(1, Relaxed);
+        Ok(Some(Arc::new(self.clone())))
+    }
     fn compile(
         &self,
         _: &FixedBundleFeedback,
         _: FeedbackCapacity,
     ) -> EpResult<Box<dyn FixedBundleKernel>> {
+        self.eager.fetch_add(1, Relaxed);
         Ok(Box::new(self.clone()))
     }
 }

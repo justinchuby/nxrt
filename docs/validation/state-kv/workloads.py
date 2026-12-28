@@ -178,6 +178,7 @@ CASES = {
         "invoke::slots::workflow::package::bundle::parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory",
         "invoke::slots::workflow::package::bundle::fixed_frame_resumes_only_exact_peer_snapshots_across_turns",
         "invoke::slots::workflow::package::bundle::fixed_frame_checks_group_authority_and_receiver_budget_before_dispatch",
+        "invoke::slots::workflow::package::bundle::fixed_package_defers_all_pools_until_invoked_and_retries_first_bind",
         "invoke::slots::workflow::package::bundle::fixed_package_switches_components_by_logical_slot_without_host_staging",
         "invoke::slots::workflow::package::bundle::fixed_package_maps_reversed_successors_and_retries_a_failed_readback",
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
