@@ -2620,6 +2620,52 @@ fn check_high_rank_transpose(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_dynamic_channel_normalization() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for op in [
+        "GroupNormalization",
+        "InstanceNormalization",
+        "BatchNormalization",
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let n = Dim::Symbolic(g.intern_symbol("batch"));
+        let w = Dim::Symbolic(g.intern_symbol("width"));
+        let shape = vec![n, Dim::Static(2), Dim::Static(1), w];
+        let x = g.create_named_value("x", DataType::Float32, shape.clone());
+        let y = g.create_named_value("y", DataType::Float32, shape);
+        let scale = g.create_named_value("scale", DataType::Float32, static_shape([2]));
+        let bias = g.create_named_value("bias", DataType::Float32, static_shape([2]));
+        g.set_inputs(vec![x, scale, bias]);
+        g.set_outputs(vec![y]);
+        let mut inputs = vec![Some(x), Some(scale), Some(bias)];
+        if op == "BatchNormalization" {
+            inputs.extend([Some(bias), Some(scale)]);
+        }
+        let mut node = Node::new(NodeId(0), op, inputs, vec![y]);
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(0.0));
+        if op == "GroupNormalization" {
+            node.attributes
+                .insert("num_groups".into(), Attribute::Int(2));
+        }
+        g.insert_node(node);
+        let mut session = build(g)?;
+        let scale = Tensor::from_f32(&[2], &[1., 1.])?;
+        let bias = Tensor::from_f32(&[2], &[0., 0.])?;
+        for (batch, width) in [(1, 4), (3, 2), (1, 6)] {
+            let values = [-1., 1.].repeat(batch * width);
+            let x = Tensor::from_f32(&[batch, 2, 1, width], &values)?;
+            let out = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
+            assert_eq!(out[0].shape, x.shape);
+            assert_eq!(out[0].to_vec_f32(), values, "{op}");
+        }
+    }
+    Ok(())
+}
+
 fn check_group_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
