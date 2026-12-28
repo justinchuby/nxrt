@@ -464,8 +464,21 @@ fixed program A                                           fixed program B
 let first = encoder.plan_step(ticket)?.submit(&host, limits, &inputs)?;
 let links = [TensorLink { output: "features", input: "observation" }];
 let second = first.then_resident(&mut decoder, &links)?;
-let version = second.finish(&mut private_outputs)?.publish()?;
+let ready = second.finish_named(&host, decoder.host_output_bytes()?)?;
+let result = ready.publish()?; // SlotResults<FixedBundleVersion>
 ```
+
+The returned `result.outputs` contains only the final ordinary tensors.
+`result.state` pins the exact committed device version, even if a sibling
+immediately advances the writer. For a chain starting from Host slots,
+use `ready.publish_to_fixed()?` to receive the new writer and that same
+result type. To resume without a device read, call
+`ready.with_host_standby(&host, state_bytes)?` before publication.
+The extra state copy has its own limit and overlaps the final outputs.
+
+A failed fence, partial readback, or cancelled publication returns no
+result. Drop the attempt and retry from the last committed cut. The
+caller owns retention of successful responses for later delivery retries.
 
 `then_resident` waits for the producer and rechecks the ticket before
 consumer submission. Bind every ordinary input once by name with the
@@ -557,6 +570,11 @@ attempt's private bank under a replacement reservation.
 A completed device write can still lose its publication ticket. For the
 last fixed forward, choose how ordinary outputs become visible.
 
+* Use `finish_named` after any ordinary submission, including the last
+  consumer of a direct or staged link. The session fences completion,
+  checks the ticket and reads only ordinary outputs into private Host
+  storage. Supply a byte ceiling for this final readback. The earlier
+  edge's staging has already been released.
 * Use `stage` or `submit` and `finish` with private scratch when the caller
   already owns disposable buffers. Discard all writes on error or veto.
 * Use `stage_preserving` or `submit_preserving` for dense Host output handles

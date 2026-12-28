@@ -428,6 +428,26 @@ impl FixedOutputReadback {
             .collect()
     }
 
+    // Build every descriptor before committing. On a lost ticket the
+    // provisional payloads still require immediate backing release.
+    pub(super) fn commit<T>(
+        self,
+        commit: impl FnOnce() -> std::result::Result<T, crate::state::StateConflict>,
+    ) -> Result<(T, HashMap<String, crate::SessionOutput>)> {
+        let names = self
+            .layout
+            .fields
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        let mut outputs = HashMap::with_capacity(names.len());
+        let published = commit()?;
+        for (name, tensor) in names.into_iter().zip(self.outputs) {
+            outputs.insert(name, crate::SessionOutput::Tensor(tensor.publish()));
+        }
+        Ok((published, outputs))
+    }
+
     pub(super) fn into_map(self) -> HashMap<String, crate::SessionOutput> {
         self.layout
             .fields

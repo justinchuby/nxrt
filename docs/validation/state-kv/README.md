@@ -1136,9 +1136,23 @@ single Host ticket. For the direct route, cancel one attempt after the
 second submit. Check that both lanes and both candidate banks stay
 pinned until drain, then return to the pools. Retry from (5, 12) and
 input 2. Across both forwards, check 64 seed bytes, zero state readback,
-32 ordinary input bytes and 32 final output bytes before diagnostics.
-Only the final publication advances the epoch. Check state (28, 47)
-and output 68.
+32 ordinary input bytes and 32 final output bytes before checkpointing.
+A 31-byte final output limit rejects the result before reading either
+payload and releases both programs' leases. On retry, read the named
+output and explicitly request a 64-byte standby. Drop the consumer
+program before publishing. Check output 68 and state (28, 47) at epoch 1.
+Move write authority to the standby, release the last device pin and
+feed the returned output to the CPU graph. Expect 211 at epoch 2 with
+no further ANE transfers.
+
+The session mock fails an accepted consumer at completion and after
+the first of two output writes. It cancels during completion and races
+a ready result against a replacement writer. Only the retry may return
+named results. The ANE completion-channel test injects a synchronization
+error for immediate delivery, deferred output collection and a movable
+drain. Both banks and both lanes stay leased until retirement. The
+separate hardware event test delays actual completion. These checks
+do not simulate physical device removal.
 
 The same test exercises `then_with_fallback` with a 64-byte state and
 32-byte frame. Check EP counters between producer and consumer, excluding

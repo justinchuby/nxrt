@@ -178,7 +178,10 @@ fn cancellation_during_read_or_upload_stops_before_forward() -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Submitted(pub(super) Box<dyn FeedbackSnapshot>);
+pub(super) struct Submitted(
+    pub(super) Box<dyn FeedbackSnapshot>,
+    pub(super) Option<Completion>,
+);
 
 impl FeedbackDrain for Submitted {
     fn wait_timeout(&self, _: Duration) -> bool {
@@ -191,6 +194,9 @@ impl FeedbackDrain for Submitted {
 
 impl FeedbackSubmission for Submitted {
     fn complete(self: Box<Self>) -> EpResult<CompletedFeedback> {
+        if let Some(complete) = self.1 {
+            return complete();
+        }
         let snapshot = (&*self.0 as &dyn std::any::Any)
             .downcast_ref::<Snapshot>()
             .unwrap()

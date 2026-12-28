@@ -111,12 +111,15 @@ impl FixedBundleCompiler for Offer {
     }
 }
 
+type Completion = Box<dyn FnOnce() -> EpResult<CompletedFeedback>>;
+
 struct Driver {
     storage: FeedbackStorage,
     next_result: Option<Box<dyn FeedbackSnapshot>>,
     on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>,
     reports: std::vec::IntoIter<FeedbackAvailability>,
     on_link: Option<Box<dyn FnOnce() -> EpResult<()>>>,
+    completion: Option<Completion>,
 }
 impl Driver {
     fn new(storage: FeedbackStorage, on_seed: Option<Box<dyn FnOnce() -> EpResult<()>>>) -> Self {
@@ -126,7 +129,15 @@ impl Driver {
             on_seed,
             reports: Default::default(),
             on_link: None,
+            completion: None,
         }
+    }
+
+    fn submitted(&mut self, base: &dyn FeedbackSnapshot) -> Box<dyn FeedbackSubmission> {
+        Box::new(transition::Submitted(
+            self.successor(base),
+            self.completion.take(),
+        ))
     }
 
     fn successor(&mut self, base: &dyn FeedbackSnapshot) -> Box<dyn FeedbackSnapshot> {
@@ -233,14 +244,14 @@ impl FixedBundleKernel for Driver {
         if indices != [1, 0] {
             return Ok(None);
         }
-        Ok(Some(Box::new(transition::Submitted(self.successor(base)))))
+        Ok(Some(self.submitted(base)))
     }
     fn submit(
         &mut self,
         base: &dyn FeedbackSnapshot,
         _: &[TensorView],
     ) -> EpResult<Box<dyn FeedbackSubmission>> {
-        Ok(Box::new(transition::Submitted(self.successor(base))))
+        Ok(self.submitted(base))
     }
 }
 

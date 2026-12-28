@@ -5,9 +5,10 @@ use crate::{
     HostTensorAllocator,
     state::{
         PendingInvocation, ResidentTransfer, ResidentTransferLimits, ResidentTransitionCost,
-        StateHandle, StateInputs, TensorLink, VersionPin, WriteTicket,
+        SlotResults, StateHandle, StateInputs, TensorLink, VersionPin, WriteTicket,
     },
 };
+use nxrt_ep_api::state_region::FeedbackOutputs;
 
 // Carry backing only. Version checks apply at entry from a published pin,
 // while private successors always travel with the same consuming ticket.
@@ -427,26 +428,14 @@ impl<Source> PendingFixedBundleStep<Source> {
         links: &[TensorLink<'_>],
         fallback: Option<(&HostTensorAllocator, ResidentTransferLimits)>,
     ) -> Result<(Self, ResidentTransitionCost)> {
-        if let Err(conflict) = self.ticket.ensure_active() {
-            self.discard()?;
-            return Err(conflict.into());
-        }
-        let indices = match target.resident_inputs(&self.pending.origin, links) {
-            Ok(indices) => indices,
-            Err(error) => {
-                self.discard()?;
-                return Err(error);
-            }
-        };
-        let PendingFixedBundle {
-            origin: source,
-            pending,
-        } = self.pending;
-        let result = pending
-            .complete()
-            .map_err(|e| source.error("complete", e))?;
-        let candidate = source.version(result.state);
-        let mut step = target.plan_device(self.ticket, Backing::Private(candidate), 0)?;
+        let (pending, indices) = self.preflight(|source| target.resident_inputs(source, links))?;
+        let ReadyFixedBundleStep {
+            ticket,
+            candidate,
+            outputs,
+        } = pending.complete()?;
+        let source = candidate.origin.clone();
+        let mut step = target.plan_device(ticket, Backing::Private(candidate), 0)?;
         step.ticket.ensure_active()?;
         let input_bytes = step.target.origin.inputs.layout("input")?.bytes;
         let mut cost = ResidentTransitionCost::device(
@@ -461,7 +450,7 @@ impl<Source> PendingFixedBundleStep<Source> {
             if let Some(pending) = step
                 .target
                 .kernel
-                .submit_resident(&*base.get().value, &*result.outputs, &indices)
+                .submit_resident(&*base.get().value, &*outputs, &indices)
                 .map_err(|e| step.target.origin.error("submit resident", e))?
             {
                 return Ok((
@@ -505,12 +494,78 @@ impl<Source> PendingFixedBundleStep<Source> {
         }
         let mut staged = FixedOutputReadback::reserve(layout, host)?;
         step.ticket.ensure_active()?;
-        result
-            .outputs
+        outputs
             .read(&mut staged.views()?)
             .map_err(|e| source.error("read linked outputs", e))?;
         let pending = step.submit(host, limits, &staged.feeds(&indices)?)?;
         Ok((pending, cost))
+    }
+
+    // An invalid destination must give up the writer before draining
+    // outstanding work, just like an explicit cancellation.
+    fn preflight<T>(self, check: impl FnOnce(&Origin) -> Result<T>) -> Result<(Self, T)> {
+        let validate = || {
+            self.ticket.ensure_active()?;
+            check(&self.pending.origin)
+        };
+        match validate() {
+            Ok(value) => Ok((self, value)),
+            Err(error) => {
+                self.discard()?;
+                Err(error)
+            }
+        }
+    }
+
+    // The producer may complete after a cancellation or writer replacement.
+    // Recheck before reading a single output or borrowing its device lease.
+    fn complete(self) -> Result<ReadyFixedBundleStep<Source, Box<dyn FeedbackOutputs>>> {
+        let PendingFixedBundle { origin, pending } = self.pending;
+        let result = pending
+            .complete()
+            .map_err(|e| origin.error("complete", e))?;
+        self.ticket.ensure_active()?;
+        Ok(ReadyFixedBundleStep {
+            ticket: self.ticket,
+            candidate: origin.version(result.state),
+            outputs: result.outputs,
+        })
+    }
+
+    /// Collect the final named ordinary outputs of any submitted chain
+    /// under the original reservation. The byte ceiling covers this Host
+    /// readback only. Keep state resident and return outputs only on commit.
+    pub fn finish_named(
+        self,
+        host: &HostTensorAllocator,
+        max_bytes: usize,
+    ) -> Result<ReadyFixedBundleStep<Source, FixedOutputReadback>> {
+        let (pending, layout) = self.preflight(|origin| {
+            let layout = origin.outputs.layout("output")?;
+            if layout.bytes > max_bytes {
+                return Err(rejected(format!(
+                    "fixed named outputs need {} Host bytes, limit {max_bytes}. Increase the output budget or supply private buffers",
+                    layout.bytes
+                )));
+            }
+            Ok(layout.clone())
+        })?;
+        let ReadyFixedBundleStep {
+            ticket,
+            candidate,
+            outputs,
+        } = pending.complete()?;
+        let mut staged = FixedOutputReadback::reserve(&layout, host)?;
+        ticket.ensure_active()?;
+        outputs
+            .read(&mut staged.views()?)
+            .map_err(|e| candidate.origin.error("read named outputs", e))?;
+        ticket.ensure_active()?;
+        Ok(ReadyFixedBundleStep {
+            ticket,
+            candidate,
+            outputs: staged,
+        })
     }
 
     /// Finish into private outputs. Skip output delivery if cancellation
@@ -681,6 +736,32 @@ impl ReadyFixedBundleStep {
     /// The returned pin identifies exactly this commit, even after another write.
     pub fn publish(self) -> Result<VersionPin<FixedBundleVersion>> {
         Ok(self.ticket.publish_pinned(self.candidate)?)
+    }
+}
+
+impl ReadyFixedBundleStep<FixedBundleVersion, FixedOutputReadback> {
+    /// Commit once and return only the outputs associated with this pin.
+    pub fn publish(self) -> Result<SlotResults<FixedBundleVersion>> {
+        let (state, outputs) = self
+            .outputs
+            .commit(|| self.ticket.publish_pinned(self.candidate))?;
+        Ok(SlotResults { state, outputs })
+    }
+}
+
+impl ReadyFixedBundleStep<StateSlots, FixedOutputReadback> {
+    /// Move the writer from Host to the final fixed program. A failed
+    /// publication leaves the old writer and all its aliases intact.
+    pub fn publish_to_fixed(
+        self,
+    ) -> Result<(
+        StateHandle<FixedBundleVersion>,
+        SlotResults<FixedBundleVersion>,
+    )> {
+        let ((writer, state), outputs) = self
+            .outputs
+            .commit(|| self.ticket.publish_into(self.candidate))?;
+        Ok((writer, SlotResults { state, outputs }))
     }
 }
 

@@ -3965,6 +3965,17 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         drain.wait()?;
         assert_eq!(next.availability()?, slots(2, 1));
         assert_eq!(peer.availability()?, slots(2, 1));
+        // Reject the final output budget without reading anything,
+        // release both programs and retry from the unchanged Host pin.
+        let (first, receipt) = start(&mut next)?;
+        let second = first.then_resident(&mut peer, &links)?;
+        take_traffic();
+        let err = second.finish_named(&host, 31).err().unwrap();
+        assert!(err.to_string().contains("32 Host bytes"), "{err}");
+        assert_eq!(take_traffic(), Default::default());
+        assert!(receipt.outcome().is_some());
+        assert_eq!(next.availability()?, slots(2, 1));
+        assert_eq!(peer.availability()?, slots(2, 1));
         take_traffic();
         let (first, receipt) = start(&mut next)?;
         let (second, cost) =
@@ -3980,20 +3991,52 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
         );
         assert_eq!(next.availability()?, slots(1, 0));
         assert_eq!(peer.availability()?, slots(1, 0));
-        let final_step = second.finish(&mut [out(&mut y)])?;
+        let final_step = second.finish_named(&host, 32)?;
         let copied = take_traffic();
         assert_eq!(
             (copied.seed, copied.read, copied.input, copied.output),
             (64, 0, 32, 32)
         );
         assert_eq!(next.availability()?, slots(2, 1));
+        assert_eq!(peer.availability()?, slots(1, 1));
         assert!(receipt.outcome().is_none());
         assert!(std::ptr::eq(base.get(), branch.pin()?.get()));
+        let final_step = final_step.with_host_standby(&host, 64)?;
+        assert_eq!(take_traffic().read, 64);
+        drop(peer);
         let (writer, result) = final_step.publish_to_fixed()?;
-        assert_eq!(result.version().epoch(), 1);
-        result.get().read(&mut [out(&mut a), out(&mut b)])?;
-        assert_eq!((a, b, y), (fill(28.), fill(47.), fill(68.)));
-        drop((writer, result, peer));
+        assert_eq!(result.state.version().epoch(), 1);
+        assert_eq!(branch.version(), Err(StateConflict::Revoked));
+        result.state.get().read(&mut [out(&mut a), out(&mut b)])?;
+        assert_eq!((a, b), (fill(28.), fill(47.)));
+        assert_eq!(result.outputs.len(), 1);
+        assert_eq!(
+            result.outputs[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(68.))
+        );
+        // Drop the last device state owner before resuming on CPU. The
+        // committed result supplies the exact next input and recovery cut.
+        let standby = result.state.host_standby().unwrap();
+        let resumed = standby.take_over_fixed(&writer)?;
+        drop((writer, result.state));
+        books.check(bank + total);
+        take_traffic();
+        let frame = result.outputs[output].as_tensor().unwrap();
+        let resumed = invocation
+            .stage(resumed.reserve(standby.version())?, &[(input, frame)])?
+            .publish()?;
+        assert_eq!(resumed.state.version().epoch(), 2);
+        assert_eq!(
+            resumed.outputs[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(211.))
+        );
+        assert_eq!(take_traffic(), Default::default());
         books.check(bank + total);
         books.limit(bank + total);
     }

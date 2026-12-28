@@ -104,10 +104,11 @@ pub struct BoundInvocation {
     selected: HashSet<ValueId>,
 }
 
-/// The exact version used by a reader or committed by a writer.
-pub struct SlotResults {
+/// Named ordinary outputs paired with the exact version used by a reader
+/// or committed by a writer. The state can remain in its device bank.
+pub struct SlotResults<T = StateSlots> {
     pub outputs: HashMap<String, SessionOutput>,
-    pub state: VersionPin<StateSlots>,
+    pub state: VersionPin<T>,
 }
 
 struct Candidate {
