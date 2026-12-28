@@ -492,6 +492,7 @@ fn paired_feedback(plugin: StrictDevicePluginSpec) {
     let mut outputs = loans(&plan);
     for _ in 0..8 {
         let original = head.pin().unwrap();
+        let branch = original.fork();
         let pending = plan
             .enqueue(reserve(&head), &[], &mut outputs, &mut scratch)
             .unwrap();
@@ -502,6 +503,11 @@ fn paired_feedback(plugin: StrictDevicePluginSpec) {
         scratch = published.scratch;
         v += x;
         x += v;
+        let original = original
+            .try_into_value()
+            .err()
+            .expect("a branch still owns the prior pair");
+        drop(branch);
         outputs.extend(
             original
                 .try_into_value()
@@ -1216,6 +1222,46 @@ fn cached_feedback_runs_on_matching_hardware_and_rebuilds_on_mismatch() {
         );
         check_paired_publication(&provider, &session, &spec, hit);
     }
+}
+
+fn mlx_plugin() -> StrictDevicePluginSpec {
+    use crate::plugin_interop::PluginHardwareDevice;
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the trusted MLX plugin path");
+    // SAFETY: the hardware runner selects a matching trusted first-party
+    // image. Device mode supplies the invocation fence and owns the arrays.
+    unsafe {
+        StrictDevicePluginSpec::new(
+            std::fs::canonicalize(&path).unwrap(),
+            None,
+            "mlx",
+            DeviceType::Mlx,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(
+                PluginHardwareDevice::new(nxrt_api::OrtHardwareDeviceType_GPU, 0x106b, 0),
+            )),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires Metal, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
+fn mlx_resident_history_without_intermediate_readback() {
+    paired_feedback(mlx_plugin());
+    // Completion at the end of a forward provides no ordering guarantee
+    // between submissions sharing an unfinished stream.
+    let (plan, head) = paired_plan(mlx_plugin(), false);
+    let mut outputs = loans(&plan);
+    let refusal = plan
+        .prepare_cycle(head.pin().unwrap().get(), &[], &mut outputs, false)
+        .err()
+        .expect("MLX has no ordered multi-call contract");
+    assert!(
+        refusal.to_string().contains("certified ordered"),
+        "{refusal}"
+    );
+    assert_eq!(outputs.len(), 2);
 }
 
 fn cuda_plugin() -> StrictDevicePluginSpec {

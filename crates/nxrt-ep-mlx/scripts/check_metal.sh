@@ -51,6 +51,7 @@ session_test() {
     cargo test --locked -p nxrt-session --lib "$case_name" -- --exact --ignored --test-threads=1 | tee "$traces/$case_name.log"
   grep -Fq 'test result: ok. 1 passed' "$traces/$case_name.log"
 }
+ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::mlx_resident_history_without_intermediate_readback
 ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1 session_test state::feedback::resident::tests::growth::moves::mlx_resident_writer_round_trip
 session_test mlx_controlflow_semantic_tests::mlx_converts_nested_unsqueeze_before_claim
 session_test mlx_controlflow_semantic_tests::mlx_if_lexical_capture_uses_current_condition_and_inputs_a_b_a

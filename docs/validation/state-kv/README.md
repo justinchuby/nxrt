@@ -546,15 +546,22 @@ both fields and the original checkpoint. The byte counts describe the
 plan, excluding checkpoint creation and verification reads. They do not
 measure physical traffic or latency.
 
+Also run eight recurrent forwards without intermediate Host readback.
+At each commit, a fork prevents reclamation of the previous input pair.
+Drop the fork and use those allocations for the next pair of outputs.
+Compare both final values against the scalar recurrence. A completion
+fence alone cannot authorize multiple dependent calls before a flush.
+Check that fixed-cycle preparation declines and preserves both loans.
+
 With the [scoped SDK](../../../crates/nxrt-ep-mlx/README.md#build-and-verify)
-in `MLX_PREFIX`, build the plugin and run both tests under the host lock.
+in `MLX_PREFIX`, build the plugin and run these tests under the host lock.
 
 ```sh
 bazelisk build --repo_env=MLX_PREFIX //:nxrt-ep-mlx-cdylib //:_nxrt-ep-api-test //:_nxrt-session-test
 export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1
 export NXRT_MLX_PLUGIN_PATH="$PWD/bazel-bin/libnxrt_ep_mlx.dylib"
 bazel-bin/_nxrt-ep-api-test --ignored --exact abi::host::tests::mlx_native_device_add_readback_and_quarantine
-bazel-bin/_nxrt-session-test --ignored --exact state::feedback::resident::tests::growth::moves::mlx_resident_writer_round_trip
+bazel-bin/_nxrt-session-test --ignored --test-threads=1 mlx_resident_
 ```
 
 #### Prepared KV graph and runtime fallback

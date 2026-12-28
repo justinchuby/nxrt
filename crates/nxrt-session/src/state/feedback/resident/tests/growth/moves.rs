@@ -321,28 +321,8 @@ fn first_device_result_cannot_retire_host_after_a_later_lost_fence() {
 #[test]
 #[ignore = "requires Apple Silicon, NXRT_MLX_PLUGIN_PATH and ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1"]
 fn mlx_resident_writer_round_trip() {
-    use crate::plugin_interop::PluginHardwareDevice;
-    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the trusted MLX plugin path");
     let (group, spec) = profiles();
-    let plan = |width| {
-        // SAFETY: the hardware runner selects a matching trusted first-party
-        // image. Device mode supplies the invocation fence and owns the arrays.
-        let plugin = unsafe {
-            StrictDevicePluginSpec::new(
-                std::fs::canonicalize(&path).unwrap(),
-                None,
-                "mlx",
-                DeviceType::Mlx,
-                Default::default(),
-                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(
-                    PluginHardwareDevice::new(nxrt_api::OrtHardwareDeviceType_GPU, 0x106b, 0),
-                )),
-                PluginDeviceGeometry::Static,
-            )
-        }
-        .unwrap();
-        build_plan(plugin, &group, &spec, width)
-    };
+    let plan = |width| build_plan(mlx_plugin(), &group, &spec, width);
     let a = plan(2);
     let host = StateHandle::new(initial_bundle(&spec));
     let initial = host.pin().unwrap();
