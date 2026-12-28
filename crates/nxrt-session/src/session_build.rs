@@ -549,7 +549,10 @@ fn build_ordered_with_policy(
                     "an accepted compiled Host assignment unexpectedly declined; rebuild its source offers before compiling".into(),
                 ));
             }
-            let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
+            let mut effective_graph = plan
+                .legalized_graph
+                .map(Arc::unwrap_or_clone)
+                .unwrap_or(graph);
             mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
             if assigned.is_some()
                 && let Some(exec) = probe_requested_host_root(&effective_graph, &chosen)?
@@ -557,7 +560,7 @@ fn build_ordered_with_policy(
                 return Ok(exec);
             }
             return mixed::build_whole_candidate(
-                effective_graph,
+                Arc::new(effective_graph),
                 weights,
                 chosen,
                 SessionBuildEnvironment {
@@ -632,6 +635,9 @@ fn build_ordered_with_policy(
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
+    // Ordered Device probes, any subsequent mixed search and the selected
+    // regions share this source. Only a private mutable build needs a copy.
+    let graph = Arc::new(graph);
     let mut primary_decline = None;
     let terminal_slot = EpId((1 + additional.len()) as u32);
     let whole_device_declines: Vec<_> = std::iter::repeat_with(std::cell::OnceCell::new)
@@ -642,7 +648,7 @@ fn build_ordered_with_policy(
             return Ok(exec);
         }
         match mixed::build_whole_candidate(
-            graph.clone(),
+            Arc::clone(&graph),
             Arc::clone(&weights),
             Arc::clone(ep),
             SessionBuildEnvironment {
@@ -680,7 +686,7 @@ fn build_ordered_with_policy(
     };
     if split_eligible && needs_cuda_host_strings(&graph, primary.as_ref()) {
         return mixed::build_with_placement(
-            graph,
+            Arc::unwrap_or_clone(graph),
             weights,
             primary,
             SessionBuildEnvironment {
@@ -689,7 +695,6 @@ fn build_ordered_with_policy(
             },
         );
     }
-    let graph = Arc::new(graph);
     // The terminal fallback owns the full graph without reopening mixed placement.
     let build_terminal_fallback =
         |graph: Arc<Graph>, weights, mut selected: BuildEnvironment, primary_decline| {
