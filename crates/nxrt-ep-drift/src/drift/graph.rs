@@ -467,7 +467,10 @@ fn has_half_word_padding(dtype: DataType, bytes: usize) -> bool {
     matches!(dtype, DataType::Float16 | DataType::BFloat16) && bytes % 4 == 2
 }
 
-fn widened_f16(graph: &Graph, mut id: ValueId) -> bool {
+fn widened_from(graph: &Graph, mut id: ValueId, dtype: DataType) -> bool {
+    if !matches!(dtype, DataType::Float16 | DataType::BFloat16) {
+        return false;
+    }
     while let Some(producer) = graph.value(id).producer().map(|id| graph.node(id)) {
         if !producer.is_default_domain()
             || !producer.overload.is_empty()
@@ -482,7 +485,7 @@ fn widened_f16(graph: &Graph, mut id: ValueId) -> bool {
             id = *input;
             continue;
         }
-        return graph.value(*input).dtype() == DataType::Float16
+        return graph.value(*input).dtype() == dtype
             && graph
                 .effective_opset(producer)
                 .and_then(|opset| crate::cast::cast_target(producer, opset))
@@ -6363,6 +6366,7 @@ MAIN_FUNCTION($0) {{
                 (DataType::Uint8, &weight_shape),
                 &output_shape,
                 subgroup,
+                false,
                 None,
                 Some(&gate_scalar),
                 None,
@@ -6386,6 +6390,7 @@ MAIN_FUNCTION($0) {{
                 (DataType::Uint8, &weight_shape),
                 &output_shape,
                 subgroup,
+                false,
                 None,
                 None,
                 Some(&gate),
@@ -10794,6 +10799,7 @@ fn emit(
             (graph.value(*w).dtype(), &logical_shape(graph, *w)?),
             &logical_shape(graph, output)?,
             subgroup,
+            widened_from(graph, *x, graph.value(*w).dtype()),
             projection_view,
         );
     }
@@ -11468,7 +11474,9 @@ fn emit(
                 && a_sh[3] % 32 == 0
                 && b_sh[3] >= 32
                 && b_sh[3] % 4 == 0
-                && node.input_values().all(|id| widened_f16(graph, id))
+                && node
+                    .input_values()
+                    .all(|id| widened_from(graph, id, DataType::Float16))
                 && builder.supports_tensor_ops()?
                 && builder.supports_x_workgroup(128)?
             {
@@ -16405,6 +16413,40 @@ fn whole_graph_index_reductions_check_axes_and_storage() {
             accepted,
             "{input:?}->{output:?} axis {axis}"
         );
+    }
+}
+
+#[test]
+fn projection_may_only_restore_the_original_half_format() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+    for (dtype, other) in [
+        (DataType::Float16, DataType::BFloat16),
+        (DataType::BFloat16, DataType::Float16),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let raw = g.create_value(dtype, static_shape([16, 32]));
+        let wide = g.create_value(DataType::Float32, static_shape([16, 32]));
+        let view = g.create_value(DataType::Float32, static_shape([32, 16]));
+        let result = g.create_value(DataType::Float32, static_shape([32, 16]));
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![wide]);
+        cast.attributes.insert("to".into(), Attribute::Int(1));
+        g.insert_node(cast);
+        g.insert_node(Node::new(
+            NodeId(1),
+            "Transpose",
+            vec![Some(wide)],
+            vec![view],
+        ));
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Add",
+            vec![Some(view), Some(view)],
+            vec![result],
+        ));
+        assert!(widened_from(&g, view, dtype));
+        assert!(!widened_from(&g, view, other));
+        assert!(!widened_from(&g, result, dtype));
     }
 }
 

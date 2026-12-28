@@ -4606,6 +4606,44 @@ fn check_packed_layer_normalization(
 fn check_packed_rms_normalization(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
+    // Non-unit batch and height distinguish a physical batch coordinate
+    // from the shader descriptor's batch extent.
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [2, 4, 2, 8];
+    let x = g.create_named_value("x", DataType::Float32, static_shape(shape));
+    let sc = g.create_named_value("scale", DataType::Float32, static_shape([8]));
+    let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
+    g.set_inputs(vec![x, sc]);
+    g.set_outputs(vec![y]);
+    let mut node = Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(x), Some(sc)],
+        vec![y],
+    );
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(1e-6));
+    g.insert_node(node);
+    let mut session = build(g)?;
+    let samples: Vec<_> = (0..128)
+        .map(|i| ((i * 7 % 33) as f32 - 16.) / 13.)
+        .collect();
+    let scale: Vec<_> = (0..8).map(|i| i as f32 / 9. + 0.3).collect();
+    let t = Tensor::from_f32(&shape, &samples)?;
+    let u = Tensor::from_f32(&[8], &scale)?;
+    let vals = session.run(&[("x", &t), ("scale", &u)])?[0].to_vec_f32();
+    assert_eq!(samples.len(), vals.len());
+    for (a, row) in samples.chunks_exact(8).zip(vals.chunks_exact(8)) {
+        let rms = (a.iter().map(|x| x * x).sum::<f32>() / 8. + 1e-6).sqrt();
+        for ((x, y), s) in a.iter().zip(row).zip(&scale) {
+            assert!(
+                (x / rms * s - y).abs() < 2e-6,
+                "batched RMS row {row:?} for {a:?}"
+            );
+        }
+    }
+
     const EPSILON: f32 = 0.0625;
 
     #[allow(clippy::too_many_arguments)]
@@ -23627,6 +23665,62 @@ fn resident_projection_graph() -> Graph {
         vec![output],
     ));
     graph
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_half_filter_keeps_fp32_activation_bits() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([16, 32]));
+        let w = g.create_named_value("filter", dtype, static_shape([16, 32]));
+        let wide = g.create_named_value("wide", DataType::Float32, static_shape([16, 32]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([16, 16]));
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![y]);
+        let bytes = (0..16 * 32)
+            .flat_map(|i| {
+                let v = if i / 32 == i % 32 { 1. } else { 0. };
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(v).to_le_bytes()
+                } else {
+                    half::bf16::from_f32(v).to_le_bytes()
+                }
+            })
+            .collect();
+        g.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, vec![16, 32], bytes))),
+        );
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(w)], vec![wide]);
+        cast.attributes.insert("to".into(), Attribute::Int(1));
+        g.insert_node(cast);
+        // A consumer keeps this projection inside a compiled graph. A bare
+        // projection can instead select the standalone matrix kernel.
+        let projected = g.create_value(DataType::Float32, static_shape([16, 16]));
+        let mut gemm = Node::new(
+            NodeId(1),
+            "Gemm",
+            vec![Some(x), Some(wide)],
+            vec![projected],
+        );
+        gemm.attributes.insert("transB".into(), Attribute::Int(1));
+        g.insert_node(gemm);
+        g.insert_node(Node::new(NodeId(2), "Neg", vec![Some(projected)], vec![y]));
+        let mut session = build(g)?;
+        let mut samples: Vec<_> = (0..512).map(|i| 1. + i as f32 / 65536.).collect();
+        samples[0] = 70000.;
+        let input = Tensor::from_f32(&[16, 32], &samples)?;
+        let actual = session.run(&[("x", &input)])?[0].to_vec_f32();
+        let expected: Vec<_> = samples
+            .chunks_exact(32)
+            .flat_map(|x| x[..16].iter().map(|v| -v))
+            .collect();
+        assert_eq!(actual, expected, "{dtype:?} filter narrowed FP32 input");
+    }
+    Ok(())
 }
 
 fn check_resident_projection_accounting(

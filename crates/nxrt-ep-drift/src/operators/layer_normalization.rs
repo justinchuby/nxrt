@@ -257,8 +257,10 @@ impl Spec {
             && builder.supports_x_workgroup(32)?
             && let Some(planes) = batch.checked_mul(height)
         {
+            // Drift expands the standalone word "batch" in tensor selectors
+            // to the tensor extent. Keep the coordinate distinct from that field.
             let epilogue = if let Some((_, read)) = gate {
-                let read = read.unwrap_or("float4 gate = args.gate.Read(x, y, slice, batch);");
+                let read = read.unwrap_or("float4 gate = args.gate.Read(x, y, slice, row_batch);");
                 // These were separate FP32 outputs before fusion. Retain each
                 // original rounding point under Metal's fast-math compilation.
                 format!(
@@ -291,7 +293,7 @@ impl Spec {
             let read_x = if flat_x {
                 format!("args.input.Read(0, 0, x * {} + slice)", channels / 4)
             } else {
-                "args.input.Read(x, y, slice, batch)".to_owned()
+                "args.input.Read(x, y, slice, row_batch)".to_owned()
             };
             let source = format!(
                 r#"
@@ -300,7 +302,7 @@ MAIN_FUNCTION($0) {{
   int x = ucl::GetGlobalId<1>();
   int plane = ucl::GetGlobalId<2>();
   int y = plane % {height};
-  int batch = plane / {height};
+  int row_batch = plane / {height};
   float4 sum = ucl::Init<float4>(0.0f);
   for (int slice = lane; slice < {channels} / 4; slice += 32) {{
     float4 value = {read_x};
@@ -312,7 +314,7 @@ MAIN_FUNCTION($0) {{
     float4 value = {read_x};
     float4 scale = args.scale.Read(0, 0, slice);
     {epilogue}
-    args.output.Write(result, x, y, slice, batch);
+    args.output.Write(result, x, y, slice, row_batch);
   }}
 }}
 "#,

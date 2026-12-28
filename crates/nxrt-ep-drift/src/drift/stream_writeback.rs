@@ -611,7 +611,7 @@ pub(super) fn emit_mix(
 MAIN_FUNCTION($0) {{
 #pragma clang fp contract(off)
   int linear = ucl::GetGlobalId<0>();
-  int batch = linear % args.output.Batch();
+  int row_batch = linear % args.output.Batch();
   int x_coord = linear / args.output.Batch();
   int y = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
@@ -620,14 +620,14 @@ MAIN_FUNCTION($0) {{
   float4 sum = ucl::Init<float4>(0.0f);
   for (int stream = 0; stream < {streams}; ++stream) {{
     int channel_slice = stream * args.output.Slices() + slice;
-    float4 logits = args.projection.Read(x_coord, y, channel_slice, batch);
+    float4 logits = args.projection.Read(x_coord, y, channel_slice, row_batch);
     float4 gates = ucl::Init<float4>(1.0f) / (ucl::Init<float4>(1.0f) + exp(-logits));
-    float4 x = args.input.Read(x_coord, y, channel_slice, batch);
+    float4 x = args.input.Read(x_coord, y, channel_slice, row_batch);
     float4 product = {multiply};
     sum += product;
   }}
   float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
-  args.output.Write(result, x_coord, y, slice, batch);
+  args.output.Write(result, x_coord, y, slice, row_batch);
 }}
 "#
     );
