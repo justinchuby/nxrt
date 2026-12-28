@@ -320,6 +320,13 @@ uninterrupted control. For a scoped decoder, move between colliding local
 IDs, reject the old stamp and resume with the pending token plus one input.
 The destination keeps the original prefix partition.
 
+Fill two workers to their named session limits. Hold a lease while trying
+another open and an anonymous generation. Fail the owner, refuse recovery
+on the full peer, then free a slot and retry the same point. Check the
+resumed output against a control. The [HTTP tests](../../../crates/nxrt-server/tests/http.rs)
+cross the standalone engine's default limit and verify registry LRU order.
+The standalone engine still evicts locally.
+
 The [Native selection tests](../../../crates/nxrt-engine/src/engine/session_fork/native/tests.rs)
 check stale decisions before capture. Exhaust Host headroom, refuse an
 active capture, then park the selected child and publish its retained cut

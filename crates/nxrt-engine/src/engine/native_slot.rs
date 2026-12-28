@@ -298,7 +298,7 @@ mod tests {
     fn native_slot_owner_admission_precedes_default_dispatch_and_erase() -> anyhow::Result<()> {
         for operation in ["generate", "cold generate", "prefill", "erase"] {
             let mut e = engine("tiny-native-random-state")?;
-            e.native_max_sessions = 1;
+            e.native_retention = crate::engine::NativeSessionRetention::Lru(1);
             let named = e.create_session()?;
             e.generate_in_session(named, request())?;
             let before = e.native_session.as_mut().unwrap().snapshot_past()?;

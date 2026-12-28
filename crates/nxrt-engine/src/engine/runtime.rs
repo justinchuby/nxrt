@@ -1571,8 +1571,10 @@ impl Engine {
     /// payload budget is enforced by the central resource governor, independent
     /// of this logical-session count limit.
     pub(super) fn evict_native_sessions(&mut self, keep: SessionId) {
-        while self.native_max_sessions != 0 && self.native_sessions.len() > self.native_max_sessions
-        {
+        let NativeSessionRetention::Lru(maximum) = self.native_retention else {
+            return;
+        };
+        while maximum != 0 && self.native_sessions.len() > maximum {
             let Some(victim) = self
                 .native_sessions
                 .iter()

@@ -644,6 +644,9 @@ impl ApiError {
 /// something that will never succeed, and hid a package defect behind an
 /// operational one.
 pub(crate) fn session_create_failure(error: anyhow::Error) -> ApiError {
+    if let Some(limit) = error.downcast_ref::<nxrt_engine::NativeSessionLimit>() {
+        return ApiError::too_many_requests(limit.to_string());
+    }
     if let Some(unavailable) = error
         .chain()
         .find_map(|source| source.downcast_ref::<crate::worker::WorkerUnavailable>())

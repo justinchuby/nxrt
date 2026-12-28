@@ -379,13 +379,12 @@ impl Engine {
         // The plan itself retains the actual funded boundary. An ordinary
         // source's advisory cache may retire under pressure after preparation;
         // that is not a new semantic commit and does not invalidate this proof.
-        if self.native_max_sessions != 0 && self.native_sessions.len() >= self.native_max_sessions {
-            return Err(SessionForkError::SessionLimit {
+        self.check_native_session_capacity()
+            .map_err(|limit| SessionForkError::SessionLimit {
                 session: source,
-                maximum: self.native_max_sessions,
+                maximum: limit.maximum,
                 backend: EngineDecodeBackend::Native,
-            });
-        }
+            })?;
         let prefix_scope = state.prefix_scope;
         self.native_sessions.try_reserve(1).map_err(|error| SessionForkError::Publication(format!("reserve the Native child entry before publication: {error}; release host memory and retry")))?;
         let child = self.next_native_session_id();

@@ -454,7 +454,12 @@ impl Default for RuntimeConfig {
             max_loaded_memory_bytes: None,
             reload_source: None,
             eviction_policy: EvictionPolicy::Lru,
-            engine_config: EngineConfig::default(),
+            // The registry bounds published sessions across workers. Hosts
+            // can additionally set a per-worker named session ceiling.
+            engine_config: EngineConfig {
+                native_max_sessions: 0,
+                ..EngineConfig::default()
+            },
             placement_plan: None,
         }
     }

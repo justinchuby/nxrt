@@ -458,6 +458,23 @@ preserve the previous session. Generation accounting travels separately
 from KV row counts. For a move that closes the source after successful
 restore use `Engine::migrate_workflow_session_state`.
 
+### Serving worker capacity
+
+The server registry owns eviction across workers. At `--max-sessions`,
+ordinary creation may retire an idle session in registry LRU order. A worker
+cannot tell whether an apparently idle session is leased or moving. The
+driver therefore calls `Engine::require_explicit_session_close` on each
+worker. Hosts using the driver directly must close the sessions they open.
+
+The server defaults to no additional worker count limit. Rust hosts can set
+`engine_config.native_max_sessions` to cap named Native decoder sessions per
+worker. The single private cache used by anonymous generation is separate.
+Memory budgets still apply. At this limit creation and restore return
+`NativeSessionLimit`, and fork returns `SessionForkError::SessionLimit`.
+HTTP create and fork report 429. Free capacity or choose another worker
+before retrying recovery with the same point. A standalone engine keeps its
+local LRU policy unless the host opts into explicit close.
+
 ### Serving worker recovery
 
 A Rust host can protect either a named Native decoder or a portable workflow.

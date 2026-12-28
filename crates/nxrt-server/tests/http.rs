@@ -998,10 +998,13 @@ async fn session_fork_endpoint_rejects_future_position_before_child() {
 
 #[tokio::test]
 async fn sessions_are_lru_evicted_at_configured_cap() {
+    // Cross the standalone Engine default and still let the registry
+    // choose the victim from client accesses.
+    let limit = nxrt_engine::EngineConfig::default().native_max_sessions + 1;
     let app = test_app_with_config(ServerConfig {
         parallel: nxrt_server::ParallelWorkerCount::ONE,
         max_output_tokens: 16,
-        max_sessions: 2,
+        max_sessions: limit,
         max_queue_depth: 8,
         enable_debug_endpoints: false,
         ..ServerConfig::default()
@@ -1010,6 +1013,10 @@ async fn sessions_are_lru_evicted_at_configured_cap() {
     let first = create_http_session(app.clone()).await;
     let second = create_http_session(app.clone()).await;
 
+    let mut retained = Vec::new();
+    for _ in 2..limit {
+        retained.push(create_http_session(app.clone()).await);
+    }
     let touch_first = app
         .clone()
         .oneshot(
@@ -1032,7 +1039,8 @@ async fn sessions_are_lru_evicted_at_configured_cap() {
         .unwrap();
     assert_eq!(touch_first.status(), StatusCode::OK);
 
-    let third = create_http_session(app.clone()).await;
+    retained.push(create_http_session(app.clone()).await);
+    retained.push(first);
 
     let evicted = app
         .clone()
@@ -1047,7 +1055,7 @@ async fn sessions_are_lru_evicted_at_configured_cap() {
         .unwrap();
     assert_eq!(evicted.status(), StatusCode::NOT_FOUND);
 
-    for id in [first, third] {
+    for id in retained {
         let response = app
             .clone()
             .oneshot(
@@ -3056,6 +3064,27 @@ async fn native_core_fork_http_engine_session_limit_is_retryable_without_source_
     .unwrap());
     let source = create_http_session(app.clone()).await;
     for _ in 0..3 {
+        let (status, body) = response_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/sessions")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("engine session limit 1"),
+            "{body}"
+        );
         let (status, body) = response_json(
             post_json(
                 app.clone(),
