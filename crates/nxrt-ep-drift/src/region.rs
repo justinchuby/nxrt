@@ -2909,32 +2909,12 @@ impl Kernel for HalfConv3dKernel {
                 } else {
                     builder::WordFormat::BFloat16
                 });
-                let src = if format.is_some() {
-                    let flat = b.flat_float_input(src_shape.iter().product(), format)?;
-                    b.reshape(flat, src_shape)?
-                } else {
-                    b.float_input(src_shape)?
-                };
-                let weights = b.word_input([1, 1, 1, self.w_words])?;
-                let bias = match bias_dtype {
-                    Some(DataType::Float32) => {
-                        Some((b.float_input([1, self.spec.oc, 1, 1])?, DataType::Float32))
-                    }
-                    Some(dt @ (DataType::BFloat16 | DataType::Float16)) => {
-                        if self.spec.oc % 2 != 0 {
-                            return Err(EpError::KernelFailed(
-                                "ML Drift HalfConv3d half bias requires even OC".into(),
-                            ));
-                        }
-                        Some((b.word_input([1, 1, 1, self.spec.oc / 2])?, dt))
-                    }
-                    _ => None,
-                };
-                let result = spatial::convolution_3d_half(
-                    &mut b,
-                    src,
-                    weights,
-                    bias,
+                let program = spatial::build_conv3d_half_program(
+                    b.supports_subgroup(),
+                    b.supports_tensor_ops(),
+                    self.spec.batch,
+                    self.spec.ic,
+                    bias_dtype,
                     w_dtype,
                     packed,
                     self.spec.in_dhw,
@@ -2944,8 +2924,30 @@ impl Kernel for HalfConv3dKernel {
                     self.spec.dilations,
                     self.spec.pads,
                     self.spec.oc,
-                )?;
-                let handle = if format.is_some() {
+                );
+                let src = if program.direct {
+                    b.word_input([1, 1, 1, src_shape.iter().product::<i32>() / 2])?
+                } else if format.is_some() {
+                    let flat = b.flat_float_input(src_shape.iter().product(), format)?;
+                    b.reshape(flat, src_shape)?
+                } else {
+                    b.float_input(src_shape)?
+                };
+                let weights = b.word_input([1, 1, 1, self.w_words])?;
+                let bias = match bias_dtype {
+                    Some(DataType::Float32) => Some(b.float_input([1, self.spec.oc, 1, 1])?),
+                    Some(DataType::BFloat16 | DataType::Float16) => {
+                        if self.spec.oc % 2 != 0 {
+                            return Err(EpError::KernelFailed(
+                                "ML Drift HalfConv3d half bias requires even OC".into(),
+                            ));
+                        }
+                        Some(b.word_input([1, 1, 1, self.spec.oc / 2])?)
+                    }
+                    _ => None,
+                };
+                let result = program.emit(&mut b, src, weights, bias)?;
+                let handle = if format.is_some() && !program.direct {
                     let count = self.spec.output.iter().product::<usize>() as i32;
                     let flat = b.reshape(result, [1, 1, 1, count])?;
                     b.finish_flat_float(flat, count, format)?
