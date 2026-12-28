@@ -259,6 +259,23 @@ impl InvocationSession {
             }
             None => (None, None),
         };
+        let order = &resources.providers;
+        let (fixed, state_allocator) = if let Some(options) = &resources.fixed_bundles
+            && let InvocationGraph::Native(graph) = &admitted
+            && !owners.is_empty()
+            && graph.plan().kv().is_none()
+        {
+            let plan =
+                fixed::Fixed::prepare(graph, &resources, options, &in_ports, &out_ports, &owners)?;
+            (Some(Box::new(plan)), Some(options.host.clone()))
+        } else {
+            let state_allocator = std::iter::once(&order.primary)
+                .chain(&order.additional)
+                .find(|p| p.device_id().is_host_accessible())
+                .map(|p| crate::HostTensorAllocator::new(p.clone()))
+                .transpose()?;
+            (None, state_allocator)
+        };
         let mut bindings = HashMap::with_capacity(owners.len());
         for port in &in_ports {
             if let Some(owner) = owners.remove(&port.id) {
@@ -266,13 +283,9 @@ impl InvocationSession {
                 bindings.insert(port.id, input);
             }
         }
-        let order = &resources.providers;
-        let state_allocator = std::iter::once(&order.primary)
-            .chain(&order.additional)
-            .find(|p| p.device_id().is_host_accessible())
-            .map(|p| crate::HostTensorAllocator::new(p.clone()))
-            .transpose()?;
-        let execution = if state_allocator.is_some()
+        let execution = if let Some(plan) = fixed {
+            Execution::Fixed(plan)
+        } else if state_allocator.is_some()
             && matches!(&admitted, InvocationGraph::Native(graph) if graph.only_bundle_appends())
         {
             Execution::Appends

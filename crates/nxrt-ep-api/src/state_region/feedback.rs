@@ -140,6 +140,12 @@ impl FeedbackFieldOrder {
 /// An immutable, pinned tuple. Read fields in source input order, then
 /// schema order. The version must remain readable after kernel destruction.
 pub trait FeedbackSnapshot: Any {
+    /// Opt into moving an idle completed bank with a session between threads.
+    /// This never transfers a pending submission or permits concurrent use.
+    fn into_movable(self: Box<Self>) -> Option<Box<dyn FeedbackSnapshot + Send>> {
+        None
+    }
+
     fn read(&self, fields: &mut [TensorMut]) -> Result<()>;
 }
 
@@ -196,6 +202,12 @@ pub trait FixedBundleFactory: Send + Sync {
 /// Ordinary ports stay in graph order. Check all Host views and reject
 /// foreign versions before execution. Never retain borrowed Host storage.
 pub trait FixedBundleKernel {
+    /// Opt into moving an idle execution instance with a session between threads.
+    /// This never transfers a pending submission or permits concurrent use.
+    fn into_movable(self: Box<Self>) -> Option<Box<dyn FixedBundleKernel + Send>> {
+        None
+    }
+
     /// Opt into rebinding a completed snapshot as a local read-only input.
     /// Prove physical compatibility, including device context, layout and
     /// synchronization. Pin the original storage and funding through the

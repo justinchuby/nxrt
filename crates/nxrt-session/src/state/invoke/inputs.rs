@@ -10,6 +10,13 @@ pub(super) enum Input<'a> {
 }
 
 impl<'a> Input<'a> {
+    pub(super) fn host(self) -> Result<crate::HostTensorRef<'a>> {
+        Ok(match self {
+            Self::Tensor(value) => value.borrow_host()?,
+            Self::Host(value) => *value,
+        })
+    }
+
     pub(super) fn dtype(self) -> DataType {
         match self {
             Self::Tensor(t) => t.dtype,

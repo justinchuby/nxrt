@@ -7406,3 +7406,128 @@ fn native_routing_preserves_ties_batch_offsets_and_repeated_updates() {
     assert_eq!(out[3], [7., 7., 5., 6.]);
     assert_eq!(out[4], [3., 6., 4., 8., 15., 20., 18., 24.]);
 }
+
+#[test]
+#[ignore = "requires Apple Neural Engine and IOSurfaces"]
+fn fixed_invocation_reuses_only_exact_snapshots_across_private_frames() -> Result<()> {
+    use crate::feedback::funding_tests::{Books, take_traffic};
+    use fp16_pair::fill;
+    use nxrt_ep_api::state_region::FeedbackCapacity;
+    use nxrt_session::{
+        ExecutionProviderOrder, HostTensorAllocator, SessionResources,
+        state::{BundleOwner, InvocationSession, ResidentTransferLimits, SlotBinding, StateSlots},
+    };
+    use std::sync::Arc;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    let books = Books::new(nxrt_memory_api::DeviceKey::HOST);
+    let mut ep =
+        crate::AneExecutionProvider::default().with_feedback_funding(books.funding.clone())?;
+    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?);
+    let host = HostTensorAllocator::new(cpu.clone())?;
+    let resources =
+        SessionResources::from(ExecutionProviderOrder::new(Arc::new(ep)).then(cpu.clone()));
+    let source = fp16_pair::graph("Add")?;
+    let g = source.graph();
+    let input = g.value(g.inputs()[0]).name.as_deref().unwrap();
+    let output = g.value(g.outputs()[0]).name.as_deref().unwrap();
+    let owner = BundleOwner::new();
+    let open = |resources: SessionResources| -> Result<_> {
+        Ok(InvocationSession::new(
+            g.clone(),
+            Arc::new(nxrt_loader::WeightStore::new()),
+            resources,
+            &[("prior", owner.clone())],
+        )?)
+    };
+    let profile = |host_staging, device_inputs| {
+        resources.clone().fixed_bundle_feedback(
+            FeedbackCapacity {
+                banks: 2,
+                lanes: 1,
+                max_buffer_bytes: 1 << 20,
+            },
+            ResidentTransferLimits {
+                host_staging,
+                device_inputs,
+            },
+            host.clone(),
+        )
+    };
+    for limits in [profile(95, 96), profile(96, 95)] {
+        let err = open(limits).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("96 Host staging bytes and 96 new Device input bytes"),
+            "{err}"
+        );
+        books.check(0);
+    }
+    let session = open(profile(96, 96))?;
+    assert!(!session.has_tensor_projection());
+    assert_eq!(session.fixed_feedback().unwrap().1.state_bytes, 64);
+    let tensor = |n| {
+        host.from_raw(
+            DataType::Float16,
+            vec![1, 16],
+            bytemuck::cast_slice(&fill(n)),
+        )
+    };
+    let seed = session.initial_fields(
+        "prior",
+        vec![("field_2", tensor(1.)?), ("field_0", tensor(4.)?)],
+    )?;
+    let binding = [SlotBinding {
+        input: "prior",
+        slot: "pair",
+        successor: Some("next"),
+    }];
+    let mut call = session.bind_slots(&binding)?;
+    let head = StateSlots::start(&[("pair", seed)])?;
+    let x = tensor(2.)?;
+    let first = head.version()?;
+    take_traffic();
+    // The first candidate is abandoned after the whole forward.
+    drop(call.stage(head.reserve(&first)?, &[(input, &x)])?);
+    assert_eq!(head.version()?, first);
+    assert_eq!(take_traffic().seed, 64);
+    for (expected, upload) in [(9., 64), (14., 0)] {
+        let result = call.run(head.reserve(&head.version()?)?, &[(input, &x)])?;
+        let traffic = take_traffic();
+        assert_eq!(
+            (traffic.seed, traffic.input, traffic.output, traffic.read),
+            (upload, 32, 32, 64)
+        );
+        assert_eq!(
+            result.outputs[output]
+                .as_tensor()
+                .unwrap()
+                .try_as_host_bytes()?,
+            bytemuck::cast_slice::<_, u8>(&fill(expected))
+        );
+    }
+    let mut frame = Arc::new(head.pin()?.get().clone());
+    let fork = frame.clone();
+    call.apply(&mut frame, &[(input, &x)])?;
+    assert_eq!(take_traffic().seed, 0);
+    let mut restored = fork;
+    let result = call.apply(&mut restored, &[(input, &x)])?;
+    assert_eq!(take_traffic().seed, 64);
+    assert_eq!(
+        result[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(21.))
+    );
+    drop(call);
+    books.check(0);
+    let mut sibling = open(ExecutionProviderOrder::new(cpu).into())?.bind_slots(&binding)?;
+    let resumed = sibling.apply(&mut restored, &[(input, &x)])?;
+    assert_eq!(
+        resumed[output].as_tensor().unwrap().try_as_host_bytes()?,
+        bytemuck::cast_slice::<_, u8>(&fill(30.))
+    );
+    Ok(())
+}

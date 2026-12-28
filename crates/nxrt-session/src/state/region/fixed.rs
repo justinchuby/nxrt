@@ -1,6 +1,7 @@
 //! Ordered selection of a whole fixed-bank program. The session owns the
 //! identity check. Only the provider understands the state representation.
 mod checkpoint;
+pub(in crate::state) use checkpoint::FixedInvocation;
 mod step;
 use super::*;
 use crate::state::StateSlots;
@@ -33,6 +34,23 @@ struct Origin {
 }
 
 impl Origin {
+    // A retained Host input can lose its completion proof between binding
+    // and dispatch (including while uploading the state checkpoint).
+    fn check_backing(&self, inputs: &[TensorView]) -> Result<()> {
+        for (index, input) in inputs.iter().enumerate() {
+            if input
+                .retained_backing()
+                .is_some_and(|owner| !owner.completion_is_valid())
+            {
+                return Err(rejected(format!(
+                    "fixed {} input #{index} lost its completion proof. Retry with fresh Host storage",
+                    self.provider
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn error(&self, phase: &'static str, source: EpError) -> SessionError {
         SessionError::StateProvider {
             profile: PROFILE,
@@ -305,29 +323,12 @@ impl FixedBundleProgram {
 
     /// One field per source bundle input in declaration order, then schema order.
     pub fn seed(&mut self, fields: &[TensorView]) -> Result<FixedBundleVersion> {
-        self.check_backing(fields)?;
+        self.origin.check_backing(fields)?;
         let state = self
             .kernel
             .seed(fields)
             .map_err(|e| self.origin.error("seed", e))?;
         Ok(self.origin.version(state))
-    }
-
-    // A retained Host input can lose its completion proof between binding
-    // and dispatch (including while uploading the state checkpoint).
-    fn check_backing(&self, inputs: &[TensorView]) -> Result<()> {
-        for (index, input) in inputs.iter().enumerate() {
-            if input
-                .retained_backing()
-                .is_some_and(|owner| !owner.completion_is_valid())
-            {
-                return Err(rejected(format!(
-                    "fixed {} input #{index} lost its completion proof. Retry with fresh Host storage",
-                    self.provider()
-                )));
-            }
-        }
-        Ok(())
     }
 
     fn owns(&self, base: &FixedBundleVersion) -> bool {
@@ -353,7 +354,7 @@ impl FixedBundleProgram {
         outputs: &mut [TensorMut],
     ) -> Result<FixedBundleVersion> {
         self.check(base)?;
-        self.check_backing(inputs)?;
+        self.origin.check_backing(inputs)?;
         let state = self
             .kernel
             .stage(&*base.value, inputs, outputs)
@@ -369,7 +370,7 @@ impl FixedBundleProgram {
         inputs: &[TensorView],
     ) -> Result<PendingFixedBundle> {
         self.check(base)?;
-        self.check_backing(inputs)?;
+        self.origin.check_backing(inputs)?;
         let pending = self
             .kernel
             .submit(&*base.value, inputs)

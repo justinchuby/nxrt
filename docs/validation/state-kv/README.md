@@ -977,12 +977,26 @@ bazel-bin/_nxrt-ep-ane-test --ignored --exact --test-threads=1 --nocapture \
   specialize::tests::resident_history_and_linear_attention_match_host_feedback \
   specialize::tests::reordered_slots_borrow_original_surfaces_with_one_free_bank \
   specialize::tests::fixed_banks_cross_compiled_transitions_under_one_authority \
+  specialize::tests::fixed_invocation_reuses_only_exact_snapshots_across_private_frames \
   specialize::tests::opaque_fp16_fields_share_one_publication \
   feedback::pending::tests::delayed_completion_holds_both_banks
 bazel-bin/_nxrt-ep-ane-test-transformer --ignored --exact --test-threads=1 --nocapture \
   feedback::resident_feedback_keeps_pinned_versions_across_abort_and_reuse \
   feedback::async_feedback_isolates_cancelled_and_replacement_writers
 ```
+
+On Apple M5 Ultra, `fixed_invocation_reuses_only_exact_snapshots_across_private_frames`
+uses two FP16 fields and one input and output of 32 bytes each. The first
+call uploads a 64-byte seed. Continuing from both returned fields uploads
+zero state bytes. Discarding the candidate or restoring a prior fork requires
+another 64-byte seed. Every step still transfers the input, output and
+64-byte state readback. The CPU sibling resumes after ANE teardown.
+These are logical payload counts from a functional test.
+
+The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
+loads a relocated archive with two same-schema slots and a mock compiler.
+A fault after copying the first field preserves both published scalars.
+Retrying starts from the previous Host cut and advances exactly once.
 
 On Apple M5 Ultra, `fixed_banks_cross_compiled_transitions_under_one_authority`
 also completes an asynchronous forward with only one free bank and
