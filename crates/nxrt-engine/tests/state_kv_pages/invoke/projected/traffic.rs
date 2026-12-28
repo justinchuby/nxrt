@@ -135,11 +135,16 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
         past = out.state("extended")?.clone();
         linear = next.state("extended")?.clone();
         control = want.state("extended")?.clone();
-        // Positive control using the same store and the actual K and V size.
-        let (pair, hits) = allocation_observer::watched([one_field, (prefix + 1) * LANE], || {
-            past.export().map_err(anyhow::Error::from)
+        // A process-wide standalone cache hit can hide both allocations.
+        // Give this positive control its own cold pool for each extent.
+        let final_field = (prefix + 1) * LANE;
+        let payload = (2 * final_field) as u64;
+        let (host, ledger, _memory) = staging_allocator(payload)?;
+        let (pair, hits) = allocation_observer::watched([one_field, final_field], || {
+            past.export_in(&host).map_err(anyhow::Error::from)
         });
         let pair = pair?;
+        assert_eq!(ledger.used(Tier::Host), payload);
         assert_eq!(
             hits,
             [0, 2],

@@ -330,6 +330,22 @@ impl FixedBundleProgram {
         Ok(source.verified_replica(replica))
     }
 
+    /// Move an idle Host or fixed writer onto a completed replica of its
+    /// current version. No provider call, upload or free bank is needed.
+    /// Retains the replica's existing standby policy. A failed move leaves
+    /// the pin available for retry and never revokes the writer.
+    pub fn take_over_replica<T>(
+        &self,
+        head: &StateHandle<T>,
+        replica: &VersionPin<FixedBundleVersion>,
+    ) -> Result<StateHandle<FixedBundleVersion>> {
+        self.check(replica.get())?;
+        // Only a verified replica can carry the writer's lineage and epoch
+        // across representations. transfer_to also checks the physical pin
+        // and writer under the same lock that retires all old aliases.
+        Ok(head.transfer_to(&head.pin()?, replica.clone())?)
+    }
+
     /// Resume a Host writer at its exact version. Failure leaves the
     /// original handle live unless a competing operation retired it.
     pub fn take_over_host(

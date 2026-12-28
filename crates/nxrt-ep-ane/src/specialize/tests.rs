@@ -2766,7 +2766,18 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
             .is_err()
     );
     assert_eq!(head.version()?, *old.version());
-    let moved = next.take_over_checkpoint(&head, &cut, upload)?;
+    // One bank belongs to an unrelated request. The other already
+    // contains the exact recovery cut. A fresh upload cannot fit.
+    let neighbor = next.seed(&[view(&fill(3.)), view(&fill(-2.))])?;
+    let replica = next.replicate(&cut, upload)?;
+    let busy = next
+        .take_over_checkpoint(&head, &cut, upload)
+        .err()
+        .unwrap();
+    assert!(busy.to_string().contains("pinned"), "{busy}");
+    assert_eq!(head.version()?, *cut.version());
+    let moved = next.take_over_replica(&head, &replica)?;
+    assert!(std::ptr::eq(moved.pin()?.get(), replica.get()));
     assert_eq!(head.version(), Err(StateConflict::Revoked));
     assert_eq!(moved.version()?, *old.version());
     moved.pin()?.get().read(&mut [out(&mut a), out(&mut b)])?;
@@ -2776,6 +2787,15 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     // invocation and upload its successor into the resident program.
     let host_head = cut.take_over_fixed(&moved)?;
     assert_eq!(moved.version(), Err(StateConflict::Revoked));
+    // A Host round trip at the same epoch can reuse that very bank.
+    let resumed = next.take_over_replica(&host_head, &replica)?;
+    assert_eq!(host_head.version(), Err(StateConflict::Revoked));
+    assert!(std::ptr::eq(resumed.pin()?.get(), replica.get()));
+    let host_head = cut.take_over_fixed(&resumed)?;
+    neighbor.read(&mut [out(&mut a), out(&mut b)])?;
+    assert_eq!((a, b), (fill(3.), fill(-2.)));
+    books.check(bank + total);
+    drop((neighbor, replica));
     let graph = source.graph();
     let name = |id| graph.value(id).name.as_deref().unwrap();
     let input = name(graph.inputs()[0]);
