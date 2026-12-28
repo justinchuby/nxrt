@@ -85,7 +85,8 @@ fn projection_regions(
     order: &[NodeId],
     positions: &HashMap<NodeId, usize>,
 ) -> Vec<(Vec<NodeId>, Node)> {
-    let mut groups = Vec::new();
+    let mut regions: Vec<HashSet<NodeId>> = Vec::new();
+    let mut siblings = HashMap::<ValueId, usize>::new();
     let mut visited = HashSet::new();
     let matcher = OnceCell::new();
     let eligible = |id| {
@@ -137,20 +138,66 @@ fn projection_regions(
         // Private producers have no consumers outside this group. Visit them
         // only once even if the extracted graph fails admission.
         visited.extend(members.iter().copied());
-        if members.len() < 2
+        if let Some(x) = sibling_input(g, &members) {
+            let index = *siblings.entry(x).or_insert(regions.len());
+            if let Some(group) = regions.get_mut(index) {
+                group.extend(members);
+                continue;
+            }
+        } else if members.len() < 2
             || !members
                 .iter()
                 .any(|&id| half_projection::is_product(g, g.node(id)))
         {
             continue;
         }
-        let mut nodes = members.iter().copied().collect::<Vec<_>>();
-        nodes.sort_unstable_by_key(|id| positions[id]);
-        if let Some(group) = extract(g, nodes, &members) {
-            groups.push(group);
+        regions.push(members);
+    }
+    regions
+        .into_iter()
+        .filter(|members| members.len() >= 2)
+        .filter_map(|members| {
+            let mut nodes = members.iter().copied().collect::<Vec<_>>();
+            nodes.sort_unstable_by_key(|id| positions[id]);
+            extract(g, nodes, &members)
+        })
+        .collect()
+}
+
+// Branches fed by a common matrix and source parameters are independent.
+// Requiring every other external operand to be a graph source prevents
+// creating a cycle across a later branch's computed weight or bias.
+fn sibling_input(g: &Graph, members: &HashSet<NodeId>) -> Option<ValueId> {
+    if members.len() > 2 {
+        return None;
+    }
+    let mut products = members
+        .iter()
+        .map(|&id| g.node(id))
+        .filter(|n| n.op_type != "Add");
+    let product = products.next()?;
+    if products.next().is_some() || !half_projection::is_product(g, product) {
+        return None;
+    }
+    let x = product.inputs()[0]?;
+    if g.value(x).tensor_shape()?.len() != 2
+        || g.uses(x).len() < 2
+        || g.value(x).producer().is_some_and(|p| members.contains(&p))
+    {
+        return None;
+    }
+    for &id in members {
+        for input in g.node(id).input_values() {
+            if input != x
+                && g.value(input)
+                    .producer()
+                    .is_some_and(|p| !members.contains(&p))
+            {
+                return None;
+            }
         }
     }
-    groups
+    Some(x)
 }
 
 fn plan(g: &Graph, order: &[NodeId]) -> Option<(Vec<NodeId>, Node)> {
@@ -488,6 +535,50 @@ mod tests {
             nxrt_ir::TensorData::from_raw(DataType::Int64, dims, value.to_le_bytes().to_vec());
         g.set_initializer(id, WeightRef::Inline(data.into()));
         id
+    }
+
+    #[test]
+    fn projection_siblings_require_independent_parameters() {
+        for computed in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let dtype = DataType::Float16;
+            let [x, a, y, side, b, z] =
+                std::array::from_fn(|_| g.create_value(dtype, static_shape([2, 32])));
+            let [w1, w2] = std::array::from_fn(|_| g.create_value(dtype, static_shape([32, 32])));
+            let bias = g.create_value(dtype, static_shape([32]));
+            g.set_inputs(vec![x, w1, w2, bias]);
+            for (id, name, inputs, out) in [
+                (0, "Gemm", vec![x, w1], a),
+                (1, "Add", vec![a, bias], y),
+                (2, "Swish", vec![y], side),
+                (3, "Gemm", vec![x, w2], b),
+                (4, "Add", vec![b, if computed { side } else { bias }], z),
+            ] {
+                g.insert_node(Node::new(
+                    NodeId(id),
+                    name,
+                    inputs.into_iter().map(Some).collect(),
+                    vec![out],
+                ));
+            }
+            g.set_outputs(vec![side, z]);
+            Fuse.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            g.topological_order().unwrap();
+            assert_eq!(g.outputs(), &[side, z]);
+            let groups = g
+                .nodes()
+                .values()
+                .filter_map(|n| body(&g, n))
+                .collect::<Vec<_>>();
+            assert_eq!(groups.len(), if computed { 2 } else { 1 });
+            if !computed {
+                assert_eq!(groups[0].num_nodes(), 4);
+                assert!(groups[0].outputs().contains(&y));
+                assert!(groups[0].outputs().contains(&z));
+            }
+        }
     }
 
     #[test]
