@@ -2799,7 +2799,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         })?;
         match self
             .session
-            .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block))
+            .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, None))
         {
             Ok(()) => {
                 store.record_restored_tokens(matched);

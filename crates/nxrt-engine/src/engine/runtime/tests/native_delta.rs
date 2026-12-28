@@ -1287,6 +1287,55 @@ fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow
 }
 
 #[test]
+fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let cache = dir.path().join("cache");
+    engine.tiered_prefix_store = Some(tiered_store(&cache)?);
+    let full = || request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
+    let peer = engine.create_session()?;
+    let expected = engine.generate_in_session(peer, full())?;
+    engine.close_session(peer)?;
+    engine.flush_tiered_prefix_cache();
+    let store = tiered_store(&cache)?;
+    engine.tiered_prefix_store = Some(store.clone());
+
+    let live = engine.create_session()?;
+    engine.generate_in_session(live, request(vec![1, 2, 3], SessionPromptMode::Full))?;
+    let version = engine.native_session_version(live)?;
+    let before = engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .snapshot_past()?
+        .host_contents();
+    let control = crate::GenerationControl::new();
+    let stop = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_native_at_version(version, full(), Some(control))
+        .unwrap_err();
+    assert!(error.is::<crate::GenerationCancelled>(), "{error:#}");
+    assert_eq!(store.stats().ssd_hits, 1);
+    assert_eq!(store.stats().restored_tokens, 6);
+    assert_eq!(engine.native_session_version(live)?, version);
+    let native = engine.native_session.as_mut().unwrap();
+    assert_eq!(native.current_len(), 3);
+    assert!(native.snapshot_past()?.host_contents() == before);
+    let result = engine.generate_native_at_version(version, full(), None)?;
+    assert_eq!(result.prefix_cache_hit_len, 6);
+    assert_eq!(result.token_ids, expected.token_ids);
+    assert_eq!(store.stats().ram_hits, 1);
+    assert_eq!(store.stats().puts, 0);
+    Ok(())
+}
+
+#[test]
 fn tiered_prefix_waits_for_commit_before_ram_or_ssd_publication() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;

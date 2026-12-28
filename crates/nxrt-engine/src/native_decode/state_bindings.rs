@@ -2596,6 +2596,59 @@ pub(super) mod fixed_slot_tests {
 
     #[cfg(unix)]
     #[test]
+    fn tiered_import_preserves_in_place_append_undo() -> anyhow::Result<()> {
+        let (_directory, plugin) = fixture_plugin(true, false)?;
+        let mut active = verify_fixture_decoder(plugin.clone(), true)?;
+        let mut peer = verify_fixture_decoder(plugin, true)?;
+        active.decode(&[1, 2], 0)?;
+        peer.decode(&[1, 2, 3, 4], 0)?;
+        // Model the resolved alias properties after the plugin forwards.
+        // No kernel is dispatched with these test-only permissions.
+        for decoder in [&mut active, &mut peer] {
+            let kv = decoder.state_bindings.ports.get_mut("past").unwrap();
+            kv.single_slot_alias = true;
+            kv.multi_slot_alias = Some(MultiSlotAlias::FixedRows(2));
+            decoder.kv_dirty_rows = decoder.current_len();
+        }
+        let block = peer.export_tiered_prefix_block(Some("hybrid"))?;
+        let before = active.past["past"].as_bytes().to_vec();
+        let counter = active.past["counter"].as_bytes().to_vec();
+        let address = active.past["past"].as_bytes().as_ptr();
+        let mut undo = active.capture_host_past_checkpoint().unwrap();
+        assert!(undo.full_past().is_none());
+        let err = peer
+            .import_tiered_prefix_block(&block, Some(&mut undo))
+            .unwrap_err();
+        assert!(err.to_string().contains("original append boundary"));
+
+        let scope = crate::ProcessorAllocationScope::standalone(1 << 20);
+        active.bind_semantic_payload_scope(scope.clone())?;
+        let pressure =
+            scope.reserve_external(1 << 20, crate::ProcessorAllocationRole::SemanticState)?;
+        let refused = active
+            .import_tiered_prefix_block(&block, Some(&mut undo))
+            .unwrap_err();
+        assert!(refused.is::<nxrt_memory_api::MemoryError>(), "{refused:#}");
+        assert!(undo.full_past().is_none());
+        assert_eq!(active.current_len(), 2);
+        assert_eq!(active.past["past"].as_bytes().as_ptr(), address);
+        assert_eq!(active.past["counter"].as_bytes(), counter);
+        drop(pressure);
+
+        active.import_tiered_prefix_block(&block, Some(&mut undo))?;
+        assert!(undo.full_past().is_some());
+        assert_eq!(active.current_len(), 4);
+        assert_eq!(active.past["past"].as_bytes(), peer.past["past"].as_bytes());
+        active.restore_host_past_checkpoint(undo)?;
+        assert_eq!(active.current_len(), 2);
+        assert_eq!(active.past["past"].as_bytes().as_ptr(), address);
+        assert_eq!(active.past["past"].as_bytes(), before);
+        assert_eq!(active.past["counter"].as_bytes(), counter);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn compact_host_verify_replays_hybrid_state_atomically() -> anyhow::Result<()> {
         let (_directory, plugin) = fixture_plugin(true, false)?;
         let mut staged = verify_fixture_decoder(plugin.clone(), true)?;

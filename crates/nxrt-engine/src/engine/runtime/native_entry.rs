@@ -495,7 +495,11 @@ impl Engine {
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?;
-                match native.import_tiered_prefix_block(&block) {
+                let append_undo = match &mut turn.baseline {
+                    NativeTurnBaseline::PreservedPrefix { host_past, .. } => host_past.as_mut(),
+                    _ => None,
+                };
+                match native.import_tiered_prefix_block(&block, append_undo) {
                     Ok(()) => {
                         native.bind_logical_state(identity)?;
                         resume_from = matched;
