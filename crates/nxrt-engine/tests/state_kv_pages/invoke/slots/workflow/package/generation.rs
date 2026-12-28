@@ -250,6 +250,118 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
 }
 
 #[test]
+fn generation_storage_policy_follows_live_branches() -> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedKvStorage;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let (tokens, kv) = explicit(&root)?;
+    let archive = temp.path().join("generate.nxrtpackage");
+    pack(&root, &archive)?;
+    for managed_kv in [ManagedKvStorage::Paged, ManagedKvStorage::Contiguous] {
+        let config = EngineConfig {
+            managed_kv,
+            page_size: 2,
+            ..Default::default()
+        };
+        let mut engine =
+            Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
+        let accounting = engine.governor().memory_accounting();
+        let parent = engine.create_session()?;
+        let reply = engine.generate_in_session(parent, input("unused").request)?;
+        assert_eq!(reply.token_ids.as_slice(), tokens);
+        let plan = engine.prepare_session_fork(parent, engine.session_position(parent)?)?;
+        let child = engine.fork_session(plan)?;
+        engine.close_session(parent)?;
+        for (actual, expected) in engine
+            .export_workflow_kv(&child.to_string(), "left")?
+            .iter()
+            .zip(&kv)
+        {
+            assert_eq!(actual.to_vec_f32(), expected.to_vec_f32());
+        }
+        engine.generate_in_session(child, input("unused").request)?;
+        let rows = engine.export_workflow_kv(&child.to_string(), "left")?[0].shape[2];
+        assert!(rows > 5);
+        let before = accounting.host_snapshot().used;
+        engine.close_session(child)?;
+        let released = before - accounting.host_snapshot().used;
+        // FP32 key and value each have two elements per row. Closing the
+        // final branch must retire its pool or its capacity-sized bank.
+        let min_rows = if managed_kv == ManagedKvStorage::Paged {
+            rows.next_multiple_of(2)
+        } else {
+            32
+        };
+        assert!(
+            released >= (min_rows * 16) as u64,
+            "{managed_kv:?} released {released}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn generation_storage_policy_rejects_invalid_pages_at_load() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    fixture(temp.path())?;
+    for (page_size, expected) in [
+        (0, "page_size must be greater than zero"),
+        (usize::MAX, "addressable pages"),
+    ] {
+        let config = EngineConfig {
+            managed_kv: nxrt_engine::managed::ManagedKvStorage::Paged,
+            page_size,
+            ..Default::default()
+        };
+        let error = Engine::from_workflow_package(temp.path(), None, &config, 32.try_into()?, None)
+            .err()
+            .expect("invalid page size was admitted");
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn generation_storage_policy_charges_on_use_and_honors_slot_overrides() -> anyhow::Result<()> {
+    use nxrt_engine::managed::{ManagedKvStorage, PreparedWorkflowPackage};
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    // A single page needs 32 MiB. Discovery and admission do not reserve it.
+    let mut config = EngineConfig {
+        managed_kv: ManagedKvStorage::Paged,
+        page_size: 2 << 20,
+        ..Default::default()
+    };
+    config.limits.host_ram_limit = nxrt_engine::ResourceLimit::Bytes(16 << 20);
+    let discover = || {
+        PreparedWorkflowPackage::discover(root.path(), None, &config)
+            .map(|p| p.expect("managed package"))
+    };
+    let mut engine = discover()?.into_engine(32.try_into()?, None)?;
+    for _ in 0..2 {
+        let error = engine
+            .generate_with_pipeline_request(input("a"))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Host memory budget"),
+            "{error:#}"
+        );
+        assert!(engine.export_workflow_kv("a", "left").is_err());
+    }
+    drop(engine);
+    let mut engine = discover()?.into_engine_with(32.try_into()?, None, |bindings| {
+        bindings
+            .kv_stores
+            .insert("left", Arc::new(bindings.contiguous_kv()));
+        Ok(())
+    })?;
+    let reply = engine.generate_with_pipeline_request(input("a"))?;
+    assert_eq!(reply.token_ids.as_slice(), [4, 5]);
+    Ok(())
+}
+
+#[test]
 fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> {
     use nxrt_engine::managed::{ManagedPreparation, PreparedWorkflowPackage};
     use nxrt_kv::LayerTensorConfig;
@@ -262,6 +374,8 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
     let archive = temp.path().join("generate.nxrtpackage");
     pack(&root, &archive)?;
     let config = EngineConfig {
+        // Explicit per-slot pools must win over the configured engine policy.
+        managed_kv: nxrt_engine::managed::ManagedKvStorage::Contiguous,
         host_placement: Some(Arc::new(placement::Route::default())),
         context_limit: Some(12.try_into()?),
         ..Default::default()

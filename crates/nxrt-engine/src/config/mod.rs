@@ -860,6 +860,8 @@ pub struct EngineConfig {
     /// fp32-activation int4/block-32 GPU decoder onto the fp16-fused kernels.
     /// A strict no-op for every other model, so the default path is unchanged.
     pub decode_precision: nxrt_session::DecodePrecision,
+    /// Host storage for managed generation KV slots without explicit stores.
+    pub managed_kv: crate::managed::ManagedKvStorage,
     /// Tokens per KV page.
     pub page_size: usize,
     /// Scheduler config.
@@ -1104,6 +1106,7 @@ impl Default for EngineConfig {
             native_decode_batch: None,
             native_state_files: NativeStateFilePolicy::Disabled,
             decode_precision: nxrt_session::DecodePrecision::Model,
+            managed_kv: Default::default(),
             page_size: 16,
             scheduler: SchedulerConfig::default(),
             draft_model: None,

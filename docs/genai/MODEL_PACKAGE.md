@@ -393,9 +393,27 @@ graph. Leave store-only updates and direct row kernels unrouted. A failed
 route rejects the load before the first request. Placements retain their
 reservations until the last execution on the engine has finished.
 
-The ordinary `into_engine` path selects dense Host history. To share immutable
-weights, choose physical KV storage or admit a prepared component at load,
-use the same pinned `PreparedWorkflowPackage` with `into_engine_with`.
+Set `EngineConfig::managed_kv` before discovery or use `--managed-kv` on
+`nxrt generate` and `nxrt-server`. This selects Host storage for managed
+generation KV slots. The graph defines the logical dimensions, including
+independent key and value widths. The deployment chooses physical storage.
+
+| CLI | `nxrt_engine::managed::ManagedKvStorage` | Lifetime |
+| --- | --- | --- |
+| `dense` (default) | `Dense` | Ordinary Host tensor pairs |
+| `paged` | `Paged` | Each independent history starts its own page pool. Forks share pages until a write needs a private tail. The last branch or snapshot releases the pool. |
+| `contiguous` | `Contiguous` | Reserve capacity-sized banks on demand and copy the live prefix on divergence. |
+
+Paged and contiguous require a single lane and store exact FP32 rows.
+The engine validates the shared slot geometry before serving. It charges
+allocation and growth to the Host budget on use. A failed reservation
+leaves committed state intact. Pages use `EngineConfig::page_size` rows.
+This setting is independent of the decoder mirror dtype and leaves
+non-KV state unchanged.
+
+Use `PreparedWorkflowPackage::into_engine_with` to share immutable weights,
+override individual KV slots or admit a prepared component at load.
+An explicit store wins over the engine policy.
 
 ```rust,ignore
 let capacity = package.generation_capacity()?;
@@ -437,7 +455,7 @@ archive or its expanded directory. Both accept `.nxpkg` and
 ```sh
 nxrt show assistant.nxpkg
 nxrt generate assistant.nxpkg --prompt "Hello" --stream
-nxrt-server assistant.nxpkg --model-id assistant
+nxrt-server assistant.nxpkg --model-id assistant --managed-kv paged
 ```
 
 `show` reports declared components, ports, state groups and prompt assets.

@@ -1060,6 +1060,26 @@ mod tests {
     }
 
     #[test]
+    fn generate_managed_kv_reaches_cold_load_configuration() {
+        let parsed = Cli::try_parse_from([
+            "nxrt",
+            "generate",
+            "model.nxrtpackage",
+            "hi",
+            "--managed-kv",
+            "paged",
+        ])
+        .unwrap();
+        let Commands::Generate(args) = parsed.command else {
+            panic!("expected generate");
+        };
+        assert_eq!(
+            super::generate::load_config(&args).unwrap().managed_kv,
+            nxrt_engine::managed::ManagedKvStorage::Paged
+        );
+    }
+
+    #[test]
     fn generate_context_reaches_cold_load_configuration() {
         let parsed =
             Cli::try_parse_from(["nxrt", "generate", "./m", "hi", "--max-context", "16"]).unwrap();

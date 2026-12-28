@@ -47,8 +47,23 @@ async fn post_turn(url: &str, body: Value, session: Option<&str>) -> anyhow::Res
     Ok(text)
 }
 
-async fn exercise(root: &Path, expected: &str) -> anyhow::Result<()> {
-    let state = AppState::load(root, Some("served".into()))?;
+async fn exercise(root: &Path, expected: &str, args: &[&str]) -> anyhow::Result<()> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Runtime {
+        #[command(flatten)]
+        engine: crate::runtime_args::EngineArgs,
+    }
+    let engine =
+        Runtime::try_parse_from(std::iter::once("test").chain(args.iter().copied()))?.engine;
+    let state = AppState::load_with_config(
+        root,
+        Some("served".into()),
+        ServerConfig {
+            engine_config: engine.to_config()?,
+            ..Default::default()
+        },
+    )?;
     let handle = state.registry.lookup_loaded("served")?.unwrap();
     assert_eq!(
         handle.generation_defaults().and_then(|d| d.do_sample),
@@ -165,13 +180,13 @@ async fn loopback_uses_the_same_generation_after_relocation_and_restart() -> any
     let archive = clean.path().join("only.nxrtpackage");
     pack(&original, &archive)?;
     source.close()?;
-    exercise(&archive, &expected).await?;
-    exercise(&archive, &expected).await?;
+    exercise(&archive, &expected, &[]).await?;
+    exercise(&archive, &expected, &["--managed-kv", "paged"]).await?;
     let dir = clean.path().join("expanded");
     fixture(&dir)?;
     save(&dir, &metadata)?;
     fs::write(dir.join("chat_template.jinja"), "{% invalid %}")?;
-    exercise(&dir, &expected).await?;
+    exercise(&dir, &expected, &["--managed-kv", "contiguous"]).await?;
     Ok(())
 }
 

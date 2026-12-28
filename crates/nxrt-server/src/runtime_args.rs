@@ -51,6 +51,10 @@ pub enum AnePhase {
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    /// Host KV storage for managed generation workflows. Paged and contiguous
+    /// use single-lane FP32 storage. Explicit per-slot bindings take precedence.
+    #[arg(long, value_name="dense|paged|contiguous", value_parser=parse_managed_kv)]
+    pub managed_kv: Option<nxrt_engine::managed::ManagedKvStorage>,
     /// Trusted JSON file mapping workflow components to exclusive Host plugins.
     #[arg(long, value_name = "ROUTES.json", conflicts_with = "device")]
     pub component_plugins: Option<std::path::PathBuf>,
@@ -349,6 +353,18 @@ fn parse_gguf_source_config(value: &str) -> Result<(String, std::path::PathBuf),
     Ok((role.into(), path.into()))
 }
 
+fn parse_managed_kv(value: &str) -> Result<nxrt_engine::managed::ManagedKvStorage, String> {
+    use nxrt_engine::managed::ManagedKvStorage;
+    match value {
+        "dense" => Ok(ManagedKvStorage::Dense),
+        "paged" => Ok(ManagedKvStorage::Paged),
+        "contiguous" => Ok(ManagedKvStorage::Contiguous),
+        _ => Err(format!(
+            "unknown managed KV storage {value:?}, choose dense, paged or contiguous"
+        )),
+    }
+}
+
 impl EngineArgs {
     /// Fold these flags into an [`EngineConfig`].
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
@@ -357,6 +373,9 @@ impl EngineArgs {
             self.mmproj.clone(),
             self.hf_config.clone(),
         )?;
+        if let Some(storage) = self.managed_kv {
+            config.managed_kv = storage;
+        }
         {
             // The windowed worker currently accepts only F32 append state.
             // Keep explicit requests below so incompatible choices fail visibly.
@@ -628,6 +647,33 @@ impl CpuArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_kv_is_explicit_and_independent_of_mirror_dtype() -> anyhow::Result<()> {
+        use clap::Parser;
+        use nxrt_engine::managed::ManagedKvStorage;
+        let default = EngineArgs::default().to_config()?;
+        assert_eq!(default.managed_kv, ManagedKvStorage::Dense);
+        for (name, storage) in [
+            ("paged", ManagedKvStorage::Paged),
+            ("contiguous", ManagedKvStorage::Contiguous),
+            ("dense", ManagedKvStorage::Dense),
+        ] {
+            let config = NgramCli::try_parse_from(["test", "--managed-kv", name])?
+                .engine
+                .to_config()?;
+            assert_eq!(config.managed_kv, storage);
+            assert_eq!(config.kv_cache_dtype, default.kv_cache_dtype);
+        }
+        let err = NgramCli::try_parse_from(["test", "--managed-kv", "f16"])
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("dense, paged or contiguous"),
+            "{err}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn component_plugins_select_native_workflow_placement() -> anyhow::Result<()> {
