@@ -287,7 +287,9 @@ mod tests {
     }
 }
 
+mod temporal;
 pub use attention::MotionTransformer;
+pub use temporal::{TemporalAttention, TemporalBlock, TemporalResidual};
 pub mod flow;
 pub mod policy;
 #[cfg(test)]

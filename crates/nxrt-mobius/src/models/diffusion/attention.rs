@@ -25,11 +25,20 @@ impl Module for ContextBlock {
     type Inputs = (Value, Value);
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, (rows, context): Self::Inputs) -> Result<Value> {
-        self.attend(op, rows, Some(context), None)
+        self.attend(op, rows, Some(context), None, None)
     }
 }
 
 impl ContextBlock {
+    pub(super) fn clip_attention(
+        &self,
+        op: &mut OpBuilder<'_>,
+        rows: Value,
+        context: &Value,
+        batch: i64,
+    ) -> Result<Value> {
+        self.attend(op, rows, Some(context.clone()), None, Some(batch))
+    }
     // Temporal blocks use a second self-attention and add the same position
     // table after both norms. Spatial blocks use external keys and values.
     fn attend(
@@ -38,6 +47,7 @@ impl ContextBlock {
         rows: Value,
         context: Option<Value>,
         positions: Option<&Value>,
+        clips: Option<i64>,
     ) -> Result<Value> {
         let normalize = |op: &mut OpBuilder<'_>, i: usize, x: &Value| -> Result<Value> {
             let norm = self.norms[i].forward(op, x.clone())?;
@@ -99,9 +109,19 @@ impl ContextBlock {
         let rows = op.add(&rows, &attended)?;
         let norm = normalize(op, 1, &rows)?;
         let context = context.unwrap_or_else(|| norm.clone());
-        let attended = self
-            .context
-            .forward(op, [&norm, &context, &context], heads, None)?;
+        // Fold spatial sites or frames into the query axis. Each clip's
+        // context K/V is projected just once for the entire block.
+        let attended = if let Some(b) = clips {
+            let shape = op.shape(&norm)?;
+            let q = op.reshape_to(&norm, &[b, -1, width as i64])?;
+            let y = self
+                .context
+                .forward(op, [&q, &context, &context], heads, None)?;
+            op.reshape(&y, &shape)?
+        } else {
+            self.context
+                .forward(op, [&norm, &context, &context], heads, None)?
+        };
         let rows = op.add(&rows, &attended)?;
         let norm = self.norms[2].forward(op, rows.clone())?;
         let (value, gate) = self.value_gate.forward(op, norm)?;
@@ -121,6 +141,7 @@ pub enum RasterProjection {
 }
 
 pub struct SpatialTransformer {
+    pub temporal: Option<Box<super::TemporalAttention>>,
     pub norm: GroupNorm,
     pub projections: RasterProjection,
     pub layers: Vec<ContextBlock>,
@@ -162,8 +183,12 @@ impl SpatialTransformer {
             }
             rows = pair[0].forward(op, rows)?;
         }
-        for layer in &self.layers {
-            rows = layer.forward(op, (rows, text.clone()))?;
+        if let Some(time) = &self.temporal {
+            rows = time.forward(op, &self.layers, rows, text)?;
+        } else {
+            for layer in &self.layers {
+                rows = layer.forward(op, (rows, text.clone()))?;
+            }
         }
         if let RasterProjection::Affine(pair) = &self.projections {
             rows = pair[1].forward(op, rows)?;
@@ -239,7 +264,7 @@ impl MotionTransformer {
         for (block, table) in &self.layers {
             let pos = crate::nn::read_parameter(op, table, ctx.dtype)?;
             let pos = super::flow::slice_axis(op, &pos, 0, f, 1)?;
-            rows = block.attend(op, rows, None, Some(&pos))?;
+            rows = block.attend(op, rows, None, Some(&pos), None)?;
         }
         let y = self.output.forward(op, rows)?;
         let y = op.reshape_to(&y, &[b, -1, f, c])?;

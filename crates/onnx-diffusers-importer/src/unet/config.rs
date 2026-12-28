@@ -9,7 +9,15 @@ pub(super) struct Motion {
     pub middle: Option<usize>,
 }
 
+pub(super) struct SpatioTemporal {
+    pub geometry: VideoUnet,
+    pub dim: usize,
+    pub ids: usize,
+}
+
 pub(super) struct Config {
+    pub temporal: Option<SpatioTemporal>,
+    pub output_channels: usize,
     pub motion: Option<Motion>,
     pub frame_layout: Option<[std::num::NonZeroUsize; 2]>,
     pub widths: Vec<usize>,
@@ -74,7 +82,40 @@ impl Config {
         ] {
             fields.remove(key);
         }
-        if video.is_some() {
+        let temporal = if let Some(geometry) =
+            video.filter(|_| c["_class_name"] == "UNetSpatioTemporalConditionModel")
+        {
+            let dim: usize = serde_json::from_value(
+                fields
+                    .remove("addition_time_embed_dim")
+                    .context("missing time dimension")?,
+            )?;
+            let proj: usize = serde_json::from_value(
+                fields
+                    .remove("projection_class_embeddings_input_dim")
+                    .context("missing additional projection width")?,
+            )?;
+            ensure!(
+                (2..=65536).contains(&dim)
+                    && dim.is_multiple_of(2)
+                    && proj > 0
+                    && proj <= 65536
+                    && proj.is_multiple_of(dim),
+                "invalid additional time dimensions"
+            );
+            if let Some(n) = fields.remove("num_frames") {
+                ensure!(n.as_u64().is_some_and(|v| v > 0), "invalid num_frames");
+            }
+            Some(SpatioTemporal {
+                geometry,
+                dim,
+                ids: proj / dim,
+            })
+        } else {
+            None
+        };
+        let svd = temporal.is_some();
+        if video.is_some() && !svd {
             for key in [
                 "reverse_motion_num_attention_heads",
                 "reverse_temporal_transformer_layers_per_block",
@@ -117,6 +158,8 @@ impl Config {
                 "_class_name",
                 json!(if pixel {
                     "UNet2DModel"
+                } else if svd {
+                    "UNetSpatioTemporalConditionModel"
                 } else if video.is_some() {
                     "UNetMotionModel"
                 } else {
@@ -191,8 +234,16 @@ impl Config {
         } else {
             per_stage(&depth, n)?
         };
-        let groups: usize = serde_json::from_value(take("norm_num_groups"))?;
-        let eps: f32 = serde_json::from_value(take("norm_eps"))?;
+        let groups: usize = if svd {
+            32
+        } else {
+            serde_json::from_value(take("norm_num_groups"))?
+        };
+        let eps: f32 = if svd {
+            1e-5
+        } else {
+            serde_json::from_value(take("norm_eps"))?
+        };
         let layers: usize = serde_json::from_value(take("layers_per_block"))?;
         ensure!(
             groups > 0 && eps.is_finite() && eps > 0. && (1..=16).contains(&layers),
@@ -214,7 +265,7 @@ impl Config {
                 *head = width / *head;
             }
         }
-        let motion = if let Some(geometry) = video {
+        let motion = if let Some(geometry) = video.filter(|_| !svd) {
             let heads = per_stage(&take("motion_num_attention_heads"), n)?;
             let depths = per_stage(&take("temporal_transformer_layers_per_block"), n)?;
             let capacity: usize = serde_json::from_value(take("motion_max_seq_length"))?;
@@ -249,14 +300,20 @@ impl Config {
         } else {
             None
         };
-        if video.is_some() {
+        if motion.is_some() {
             let mid = take("transformer_layers_per_mid_block");
             ensure!(
                 mid.is_null() || mid == depths[n - 1],
                 "unsupported middle transformer depth"
             );
         }
-        let suffix = if video.is_some() { "Motion" } else { "2D" };
+        let suffix = if svd {
+            "SpatioTemporal"
+        } else if video.is_some() {
+            "Motion"
+        } else {
+            "2D"
+        };
         let prefix = if pixel { "Attn" } else { "CrossAttn" };
         let blocks = |v: Value, kind: &str| -> Result<Vec<bool>> {
             let names: Vec<String> = serde_json::from_value(v)?;
@@ -275,13 +332,15 @@ impl Config {
         };
         let down = blocks(take("down_block_types"), "Down")?;
         let up = blocks(take("up_block_types"), "Up")?;
-        let affine = match take("use_linear_projection") {
-            Value::Null => false,
-            v => serde_json::from_value(v)?,
-        };
+        let affine = svd
+            || match take("use_linear_projection") {
+                Value::Null => false,
+                v => serde_json::from_value(v)?,
+            };
         let channels: usize = serde_json::from_value(take("in_channels"))?;
+        let output_channels: usize = serde_json::from_value(take("out_channels"))?;
         ensure!(
-            channels > 0 && take("out_channels") == channels,
+            channels > 0 && output_channels > 0 && (svd || output_channels == channels),
             "check latent and text widths"
         );
         let cross = if let Some(i) = inventory {
@@ -339,6 +398,8 @@ impl Config {
         );
         let time = widths[0] * 4;
         Ok(Self {
+            output_channels,
+            temporal,
             motion,
             frame_layout: None,
             mid_attention,

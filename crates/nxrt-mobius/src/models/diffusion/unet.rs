@@ -18,6 +18,7 @@ pub enum UnetAttention {
 }
 
 pub struct ConditionedLayer {
+    pub temporal: Option<Box<super::TemporalResidual>>,
     pub motion: Option<Box<super::MotionTransformer>>,
     pub residual: ResidualBlock,
     pub attention: Option<UnetAttention>,
@@ -30,6 +31,8 @@ pub struct ResolutionStage {
 }
 
 pub struct ConditionalUnet {
+    pub output_channels: usize,
+    pub clips: Option<[i64; 2]>,
     pub channels: usize,
     pub input: SpatialProjection,
     pub time: TimeEmbedding,
@@ -52,6 +55,9 @@ impl Condition<'_> {
         let (mut y, width) = layer
             .residual
             .forward(op, self.ctx, &x, c, Some(&self.time))?;
+        if let Some(time) = &layer.temporal {
+            y = time.forward(op, self.ctx, &y, width, &self.time)?;
+        }
         if let Some(attn) = &layer.attention {
             y = match attn {
                 UnetAttention::Context(layer) => layer.forward(
@@ -119,11 +125,23 @@ impl ConditionalUnet {
         if let Some(extra) = extra {
             embedding = op.add(&embedding, extra)?;
         }
-        let cond = Condition {
-            ctx,
-            time: Activation::Silu.forward(op, embedding)?,
-            text,
-        };
+        // Embed each timestep once per clip. For a single clip the projected
+        // time vector broadcasts directly at each residual addition.
+        let mut time = Activation::Silu.forward(op, embedding)?;
+        if let Some([b, f]) = self.clips
+            && b > 1
+            && f > 1
+        {
+            let d = self.time.output.output_width() as i64;
+            time = op.reshape_to(&time, &[b, 1, d])?;
+            time = op.onnx(
+                "Expand",
+                &[(&time).into(), crate::builder::Input::Ints(&[b, f, d])],
+                &[],
+            )?;
+            time = op.reshape_to(&time, &[-1, d])?;
+        }
+        let cond = Condition { ctx, time, text };
         let mut h = ctx.conv(op, &self.input, sample, self.channels, 3)?;
         let mut skips = vec![h.clone()];
         for stage in &self.down {
@@ -177,9 +195,9 @@ impl ConditionalUnet {
         let y = self.norm.forward(op, ctx, &h.0, h.1)?;
         let y = Activation::Silu.forward(op, y)?;
         let (prediction, width) = ctx.conv(op, &self.output, &y, h.1, 3)?;
-        if width != self.channels {
+        if width != self.output_channels {
             return Err(invalid(
-                "denoiser must predict one value per latent channel",
+                "denoiser output width differs from prediction channels",
             ));
         }
         Ok(prediction)

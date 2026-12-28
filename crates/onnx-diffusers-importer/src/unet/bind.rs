@@ -2,16 +2,16 @@ use super::*;
 use nxrt_mobius::nn::{LayerNorm, ProjectionPair};
 
 impl Bindings<'_, Config> {
+    fn block_norm(&self, name: &str, c: usize) -> Result<LayerNorm> {
+        Ok(LayerNorm::new(
+            self.parameter(format!("{name}.weight"), &[c])?,
+            Some(self.parameter(format!("{name}.bias"), &[c])?),
+            1e-5,
+            self.dtype,
+        )?)
+    }
     fn block(&self, n: &str, c: usize, heads: usize, context: usize) -> Result<ContextBlock> {
-        let norm = |j| -> Result<LayerNorm> {
-            let name = format!("{n}.norm{j}");
-            Ok(LayerNorm::new(
-                self.parameter(format!("{name}.weight"), &[c])?,
-                Some(self.parameter(format!("{name}.bias"), &[c])?),
-                1e-5,
-                self.dtype,
-            )?)
-        };
+        let norm = |j| self.block_norm(&format!("{n}.norm{j}"), c);
         let attention = |j, d| self.prompt_attention(&format!("{n}.attn{j}"), c, d, false);
         Ok(ContextBlock {
             frame_layout: self.config.frame_layout,
@@ -36,7 +36,42 @@ impl Bindings<'_, Config> {
         } else {
             RasterProjection::Pointwise([self.conv(&a, c, c, 1, 1)?, self.conv(&b, c, c, 1, 1)?])
         };
+        let temporal = if let Some(t) = &self.config.temporal {
+            Some(Box::new(TemporalAttention {
+                batch: t.geometry.batch.try_into()?,
+                frames: t.geometry.frames.try_into()?,
+                position: TimeEmbedding {
+                    features: features(c),
+                    input: self.linear(&format!("{n}.time_pos_embed.linear_1"), c, c * 4, true)?,
+                    output: self.linear(&format!("{n}.time_pos_embed.linear_2"), c * 4, c, true)?,
+                    dtype: self.dtype,
+                },
+                mixer: self.parameter(format!("{n}.time_mixer.mix_factor"), &[1])?,
+                layers: (0..self.config.depths[j])
+                    .map(|k| {
+                        let path = format!("{n}.temporal_transformer_blocks.{k}");
+                        Ok(TemporalBlock {
+                            norm: self.block_norm(&format!("{path}.norm_in"), c)?,
+                            pair: ProjectionPair::concatenated(
+                                self.linear(&format!("{path}.ff_in.net.0.proj"), c, c * 8, true)?,
+                                [c * 4; 2],
+                            )?,
+                            output: self.linear(&format!("{path}.ff_in.net.2"), c * 4, c, true)?,
+                            block: self.block(
+                                &path,
+                                c,
+                                self.config.heads[j],
+                                self.config.cross.context("missing clip context")?,
+                            )?,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+            }))
+        } else {
+            None
+        };
         Ok(SpatialTransformer {
+            temporal,
             norm: self.norm(&format!("{n}.norm"), 1e-6),
             projections,
             layers: (0..self.config.depths[j])
@@ -91,6 +126,42 @@ impl Bindings<'_, Config> {
             output: self.linear(&format!("{n}.proj_out"), c, c, true)?,
         })))
     }
+    fn residual_paths(
+        &self,
+        n: &str,
+        input: usize,
+        c: usize,
+        small_epsilon: bool,
+    ) -> Result<(ResidualBlock, Option<Box<TemporalResidual>>)> {
+        let Some(t) = &self.config.temporal else {
+            return Ok((self.residual(n, input, c)?, None));
+        };
+        let mut spatial = self.residual(&format!("{n}.spatial_res_block"), input, c)?;
+        // Diffusers up-block factories use the 1e-6 constructor default,
+        // as do cross-attending down blocks. Plain down and mid use 1e-5.
+        let eps = if small_epsilon { 1e-6 } else { 1e-5 };
+        for norm in &mut spatial.norms {
+            norm.epsilon = eps;
+        }
+        let path = format!("{n}.temporal_res_block");
+        let kernel = |j| -> Result<_> {
+            Ok((
+                self.parameter(format!("{path}.conv{j}.weight"), &[c, c, 3, 1, 1])?,
+                self.parameter(format!("{path}.conv{j}.bias"), &[c])?,
+            ))
+        };
+        Ok((
+            spatial,
+            Some(Box::new(TemporalResidual {
+                batch: t.geometry.batch.try_into()?,
+                frames: t.geometry.frames.try_into()?,
+                norms: [1, 2].map(|j| self.norm(&format!("{path}.norm{j}"), eps)),
+                kernels: [kernel(1)?, kernel(2)?],
+                time: self.linear(&format!("{path}.time_emb_proj"), self.config.time, c, true)?,
+                mixer: self.parameter(format!("{n}.time_mixer.mix_factor"), &[1])?,
+            })),
+        ))
+    }
     fn stages(&self, up: bool) -> Result<Vec<ResolutionStage>> {
         let cfg = self.config;
         let kind = if up { "up" } else { "down" };
@@ -117,13 +188,16 @@ impl Bindings<'_, Config> {
                     } else {
                         out
                     };
+                    let (residual, temporal) = self.residual_paths(
+                        &format!("{name}.resnets.{k}"),
+                        width + skip,
+                        out,
+                        up || attend,
+                    )?;
                     layers.push(ConditionedLayer {
                         motion: self.motion(&format!("{name}.motion_modules.{k}"), j, false)?,
-                        residual: self.residual(
-                            &format!("{name}.resnets.{k}"),
-                            width + skip,
-                            out,
-                        )?,
+                        residual,
+                        temporal,
                         attention: attend
                             .then(|| self.attention(&format!("{name}.attentions.{k}"), j))
                             .transpose()?,
@@ -151,7 +225,18 @@ impl Bindings<'_, Config> {
         let first = c.widths[0];
         let j = c.widths.len() - 1;
         let last = c.widths[j];
+        let (first_mid, first_time) =
+            self.residual_paths("mid_block.resnets.0", last, last, false)?;
+        let (last_mid, last_time) =
+            self.residual_paths("mid_block.resnets.1", last, last, false)?;
+        let geometry = c
+            .motion
+            .as_ref()
+            .map(|m| m.geometry)
+            .or_else(|| c.temporal.as_ref().map(|t| t.geometry));
         Ok(ConditionalUnet {
+            clips: geometry.map(|g| [g.batch as i64, g.frames as i64]),
+            output_channels: c.output_channels,
             channels: c.channels,
             input: self.conv("conv_in", c.channels, first, 3, 1)?,
             time: TimeEmbedding {
@@ -164,7 +249,8 @@ impl Bindings<'_, Config> {
             middle: vec![
                 ConditionedLayer {
                     motion: self.motion("mid_block.motion_modules.0", j, true)?,
-                    residual: self.residual("mid_block.resnets.0", last, last)?,
+                    residual: first_mid,
+                    temporal: first_time,
                     attention: c
                         .mid_attention
                         .then(|| self.attention("mid_block.attentions.0", j))
@@ -172,13 +258,14 @@ impl Bindings<'_, Config> {
                 },
                 ConditionedLayer {
                     motion: None,
-                    residual: self.residual("mid_block.resnets.1", last, last)?,
+                    residual: last_mid,
+                    temporal: last_time,
                     attention: None,
                 },
             ],
             up: self.stages(true)?,
             norm: self.norm("conv_norm_out", c.eps),
-            output: self.conv("conv_out", first, c.channels, 3, 1)?,
+            output: self.conv("conv_out", first, c.output_channels, 3, 1)?,
         })
     }
 }
