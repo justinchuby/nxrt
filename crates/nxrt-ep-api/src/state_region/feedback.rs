@@ -78,6 +78,19 @@ pub trait FixedBundleCompiler: Send + Sync {
     /// Inspect all ports and operations without compiling, reserving buffers
     /// or touching request state. Decline unsupported precision or layout.
     fn probe(&self, graph: &FixedBundleFeedback, capacity: FeedbackCapacity) -> StateSupport;
+    /// Compile without allocating feedback banks, staging or request mappings.
+    /// A returned factory must support movable instances. Check the compiled
+    /// layout against capacity now and check actual allocations again on bind.
+    /// None declines this allocation policy before compilation. Errors after
+    /// acceptance are terminal and must not trigger eager allocation.
+    fn prepare_movable(
+        &self,
+        _graph: &FixedBundleFeedback,
+        _capacity: FeedbackCapacity,
+    ) -> Result<Option<Arc<dyn FixedBundleFactory>>> {
+        Ok(None)
+    }
+
     /// A compile error after acceptance is terminal. Own all dependencies.
     fn compile(
         &self,

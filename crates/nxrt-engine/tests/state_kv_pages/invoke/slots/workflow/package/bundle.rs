@@ -1,7 +1,7 @@
 //! One stochastic recurrence through named calls, slots and packaged execution.
 use super::*;
 use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
-use nxrt_session::state::{BundleOwner, SlotRecovery};
+use nxrt_session::state::{BundleOwner, FixedPoolAllocation, SlotRecovery};
 
 fn source(schema: &str) -> anyhow::Result<Vec<u8>> {
     let mut g = GraphBuilder::new(Limits {
@@ -598,9 +598,19 @@ fn fixed_resources(
     device_inputs: usize,
     host: HostTensorAllocator,
 ) -> nxrt_session::SessionResources {
+    pool_resources(order, device_inputs, host, FixedPoolAllocation::Eager)
+}
+
+fn pool_resources(
+    order: nxrt_session::ExecutionProviderOrder,
+    device_inputs: usize,
+    host: HostTensorAllocator,
+    allocation: FixedPoolAllocation,
+) -> nxrt_session::SessionResources {
     use nxrt_ep_api::state_region::FeedbackCapacity;
     use nxrt_session::state::ResidentTransferLimits;
     nxrt_session::SessionResources::from(order).fixed_bundle_feedback(
+        allocation,
         FeedbackCapacity {
             banks: 2,
             lanes: 1,
@@ -645,15 +655,20 @@ fn fixed_reuse_requires_every_root_even_with_the_same_owner() -> anyhow::Result<
 
 #[test]
 fn fixed_package_maps_reversed_successors_and_retries_a_failed_readback() -> anyhow::Result<()> {
-    run_fixed_package(false)
+    run_fixed_package(false, FixedPoolAllocation::Eager)
 }
 
 #[test]
 fn fixed_package_switches_components_by_logical_slot_without_host_staging() -> anyhow::Result<()> {
-    run_fixed_package(true)
+    run_fixed_package(true, FixedPoolAllocation::Eager)
 }
 
-fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
+#[test]
+fn fixed_package_defers_all_pools_until_invoked_and_retries_first_bind() -> anyhow::Result<()> {
+    run_fixed_package(true, FixedPoolAllocation::OnDemand)
+}
+
+fn run_fixed_package(switched: bool, allocation: FixedPoolAllocation) -> anyhow::Result<()> {
     use crate::negotiation::fixed::Counter;
     let root = tempfile::tempdir()?;
     let dst = tempfile::tempdir()?;
@@ -687,17 +702,38 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     let counter = Counter::default();
     let open = |order, device_inputs| -> anyhow::Result<_> {
         let mut opts = options(Arc::new(Mappings::default()))?;
-        opts.resources = fixed_resources(order, device_inputs, opts.allocator.clone());
+        opts.resources = pool_resources(order, device_inputs, opts.allocator.clone(), allocation);
         ManagedWorkflow::open_package(&zip, None, opts)
     };
     for (order, limit, reason) in [
         (cpu()?, 12, "no fixed bundle compiler"),
-        (counter.order()?, 11, "12 new Device input bytes"),
+        (Counter::default().order()?, 11, "12 new Device input bytes"),
     ] {
         let err = open(order, limit).err().unwrap();
         assert!(format!("{err:#}").contains(reason), "{err:#}");
     }
+    let count = if switched { 2 } else { 1 };
+    let deferred = allocation == FixedPoolAllocation::OnDemand;
+    if deferred {
+        counter.no_factory.store(true, Ordering::Relaxed);
+        let err = open(counter.order()?, 12).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("no on-demand movable feedback factory"),
+            "{err:#}"
+        );
+        counter.no_factory.store(false, Ordering::Relaxed);
+    }
     let mut program = open(counter.order()?, 12)?;
+    let binds_before_park = if deferred { count + 1 } else { 0 };
+    assert_eq!(
+        counter.prepared.load(Ordering::Relaxed),
+        if deferred { count } else { 0 }
+    );
+    assert_eq!(
+        counter.eager.load(Ordering::Relaxed),
+        if deferred { 0 } else { count }
+    );
+    assert_eq!(counter.rebinds.load(Ordering::Relaxed), 0);
     let seed = |name, n| program.initial_fields(name, vec![("sum", Tensor::from_f32(&[1], &[n])?)]);
     let mut state = program.start(&[("carry", seed("carry", 1.)?), ("aux", seed("aux", 10.)?)])?;
     let feeds = || -> anyhow::Result<nxrt_engine::PipelineTensors> {
@@ -705,6 +741,22 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
             .into_iter()
             .collect())
     };
+    if deferred {
+        assert!(program.park_fixed_feedback().is_empty());
+        counter.refuse_bind.store(1, Ordering::Relaxed);
+        let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("pool funding refused"),
+            "{err:#}"
+        );
+        assert_eq!(state.turn(), 0);
+        assert_eq!(counter.seeds.load(Ordering::Relaxed), 0);
+        assert_eq!(counter.stages.load(Ordering::Relaxed), 0);
+        assert!(program.park_fixed_feedback().is_empty());
+        // Retain the original factory even if an individual kernel
+        // cannot issue another one.
+        counter.no_factory.store(true, Ordering::Relaxed);
+    }
     for expected in if switched { [15., 25.] } else { [6., 16.] } {
         let out = program.run_tensors(&mut state, feeds()?)?;
         assert_eq!(out["total"].to_vec_f32()?, [expected]);
@@ -739,14 +791,16 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
     assert_eq!(counter.reads.load(Ordering::Relaxed), 4);
     assert_eq!(counter.stages.load(Ordering::Relaxed), 8);
 
+    assert_eq!(counter.rebinds.load(Ordering::Relaxed), binds_before_park);
     let pools = program.park_fixed_feedback();
-    let count = if switched { 2 } else { 1 };
     assert_eq!(pools.len(), count);
     assert_eq!(pools["step"].bank_bytes, 16);
     assert!(program.park_fixed_feedback().is_empty());
     // Fail the last binding. A partial private chain never reaches
     // workflow publication, and retry only provisions missing pools.
-    counter.refuse_bind.store(count, Ordering::Relaxed);
+    counter
+        .refuse_bind
+        .store(binds_before_park + count, Ordering::Relaxed);
     let turn = state.turn();
     let err = program.run_tensors(&mut state, feeds()?).err().unwrap();
     assert!(
@@ -767,7 +821,10 @@ fn run_fixed_package(switched: bool) -> anyhow::Result<()> {
         [if switched { 85. } else { 76. }]
     );
     assert_eq!(state.turn(), turn + 1);
-    assert_eq!(counter.rebinds.load(Ordering::Relaxed), count + 1);
+    assert_eq!(
+        counter.rebinds.load(Ordering::Relaxed),
+        binds_before_park + count + 1
+    );
     assert_eq!(counter.reads.load(Ordering::Relaxed), 5);
     Ok(())
 }

@@ -1,7 +1,9 @@
 //! Host-visible invocation with one opportunistic, exact Device replica.
 //! A miss always restarts from the caller's entire immutable input tuple.
 use super::*;
-use crate::state::{ResidentTransferLimits, StateValue, invoke::SnapshotIdentity};
+use crate::state::{
+    FixedFeedbackStatus, FixedPoolAllocation, StateValue, invoke::SnapshotIdentity,
+};
 
 struct Replica {
     keys: Vec<SnapshotIdentity>,
@@ -20,12 +22,14 @@ impl Replica {
 pub(in crate::state) struct FixedInvocation {
     origin: Arc<Origin>,
     capacity: FeedbackCapacity,
-    storage: FeedbackStorage,
+    state_bytes: usize,
     pool: Pool,
 }
 
 enum Pool {
     Live {
+        storage: FeedbackStorage,
+        factory: Option<Arc<dyn FixedBundleFactory>>,
         kernel: Box<dyn FixedBundleKernel + Send>,
         replica: Option<Replica>,
     },
@@ -45,30 +49,67 @@ pub(in crate::state) enum FixedBase<R> {
 }
 
 impl FixedInvocation {
-    pub(in crate::state) fn new(
-        plan: FixedBundleProgram,
-        capacity: FeedbackCapacity,
-        limits: ResidentTransferLimits,
-    ) -> Result<Self> {
-        let inputs = plan.origin.inputs.layout("input")?.bytes;
-        let cold = inputs
-            .checked_add(plan.storage.state_bytes)
-            .ok_or_else(|| {
+    pub(in crate::state) fn select(
+        source: &NativeStateGraph,
+        providers: &[&dyn ExecutionProvider],
+        options: &crate::FixedFeedbackOptions,
+        bindings: &[FixedBundleBinding<'_>],
+    ) -> Result<StateSelection<Self>> {
+        let capacity = options.capacity;
+        let selection = match options.allocation {
+            FixedPoolAllocation::Eager => {
+                let selected = FixedBundleProgram::select(source, providers, capacity, bindings)?;
+                StateSelection {
+                    declines: selected.declines,
+                    program: selected
+                        .program
+                        .map(|plan| Self::live(plan, capacity, None))
+                        .transpose()?,
+                }
+            }
+            FixedPoolAllocation::OnDemand => FixedBundleProgram::choose(
+                source,
+                providers.iter().map(|&ep| (ep, ep.fixed_bundle_compiler())),
+                capacity,
+                bindings,
+                |compiler, graph| compiler.prepare_movable(graph, capacity),
+                |origin, factory, state_bytes| {
+                    Ok(Self {
+                        origin,
+                        capacity,
+                        state_bytes,
+                        pool: Pool::Parked(factory),
+                    })
+                },
+            )?,
+        };
+        if let Some(plan) = &selection.program {
+            let inputs = plan.origin.inputs.layout("input")?.bytes;
+            let cold = inputs.checked_add(plan.state_bytes).ok_or_else(|| {
                 rejected("fixed invocation input bytes overflow. Select a smaller profile".into())
             })?;
-        limits.check("fixed invocation", plan.host_return_bytes()?, cold)?;
-        Self::live(plan, capacity)
+            options
+                .limits
+                .check("fixed invocation", plan.origin.host_return()?.2, cold)?;
+        }
+        Ok(selection)
     }
 
-    fn live(plan: FixedBundleProgram, capacity: FeedbackCapacity) -> Result<Self> {
+    fn live(
+        plan: FixedBundleProgram,
+        capacity: FeedbackCapacity,
+        factory: Option<Arc<dyn FixedBundleFactory>>,
+    ) -> Result<Self> {
         let kernel = plan.kernel.into_movable().ok_or_else(|| rejected(format!(
             "{} only offers thread-local fixed feedback. Use FixedBundleProgram directly or select a movable provider", plan.origin.provider
         )))?;
         Ok(Self {
             origin: plan.origin,
             capacity,
-            storage: plan.storage,
+            state_bytes: plan.storage.state_bytes,
             pool: Pool::Live {
+                storage: plan.storage,
+                factory,
                 kernel,
                 replica: None,
             },
@@ -78,11 +119,18 @@ impl FixedInvocation {
     // All published states already have a Host cut. Discard the replica
     // and private buffers together, only if the EP can provision them again.
     pub(in crate::state) fn park(&mut self) -> Option<FeedbackStorage> {
-        let Pool::Live { kernel, .. } = &self.pool else {
+        let Pool::Live {
+            kernel,
+            storage,
+            factory,
+            ..
+        } = &self.pool
+        else {
             return None;
         };
-        self.pool = Pool::Parked(kernel.factory()?);
-        Some(self.storage)
+        let released = *storage;
+        self.pool = Pool::Parked(factory.clone().or_else(|| kernel.factory())?);
+        Some(released)
     }
 
     pub(in crate::state) fn activate(&mut self) -> Result<()> {
@@ -92,17 +140,17 @@ impl FixedInvocation {
         let kernel = factory
             .clone()
             .bind(self.capacity)
-            .map_err(|e| self.origin.error("resume fixed feedback", e))?;
+            .map_err(|e| self.origin.error("bind fixed feedback", e))?;
         // Same graph, ports and logical bytes keep the original transfer
         // proof. Validate the new physical pool against the original cap.
         let plan = FixedBundleProgram::checked(
             self.origin.clone(),
             kernel,
             self.capacity,
-            self.storage.state_bytes,
+            self.state_bytes,
         )?;
         // Keep the factory for a later retry on any admission failure.
-        *self = Self::live(plan, self.capacity)?;
+        *self = Self::live(plan, self.capacity, Some(factory.clone()))?;
         Ok(())
     }
 
@@ -216,8 +264,16 @@ impl FixedInvocation {
         Ok(true)
     }
 
-    pub(in crate::state) fn placement(&self) -> (&str, FeedbackStorage) {
-        (&self.origin.provider, self.storage)
+    pub(in crate::state) fn status(&self) -> FixedFeedbackStatus<'_> {
+        FixedFeedbackStatus {
+            provider: &self.origin.provider,
+            capacity: self.capacity,
+            state_bytes: self.state_bytes,
+            resident: match &self.pool {
+                Pool::Live { storage, .. } => Some(*storage),
+                Pool::Parked(_) => None,
+            },
+        }
     }
 
     pub(in crate::state) fn stage<'a, 'b>(
@@ -234,7 +290,10 @@ impl FixedInvocation {
         if let FixedBase::Step(previous) = &base {
             self.check(previous)?;
         }
-        let Pool::Live { kernel, replica } = &mut self.pool else {
+        let Pool::Live {
+            kernel, replica, ..
+        } = &mut self.pool
+        else {
             unreachable!("activated before dispatch")
         };
         let (base, fields) = match base {
@@ -270,7 +329,7 @@ impl FixedInvocation {
                         origin.upload(
                             &mut **kernel,
                             &StateSlots::new(&values)?,
-                            self.storage.state_bytes,
+                            self.state_bytes,
                         )?
                     }
                 };

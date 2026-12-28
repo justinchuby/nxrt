@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Use loader admission for named binary, TextFormat and ProtoJSON model sources. Keep unnamed buffers binary and execution format-independent.
-- Retain reusable fixed-bundle code and schemas independently of live instances. Reauthorize checkpoint slots and validate capacity on each binding. Park idle fixed invocations only with a reusable EP factory and retain no private pool or replica while parked.
+- Retain reusable fixed-bundle code and schemas independently of live instances. Honor explicit eager or on-demand allocation and report current residency. Reauthorize checkpoint slots and validate capacity on each binding. Park idle fixed invocations only with a reusable EP factory and retain no private pool or replica while parked.
 - Keep Host-visible fixed invocations under the outer workflow writer. Retain at most one movable bank per fixed invocation. Reuse a local or peer replica only for the exact complete tuple of immutable snapshots selected by the caller.
 - Select fixed-bundle programs in provider order. Scope snapshots to one compiled program and validate the reported capacity before dispatch. Replicate complete, explicitly bound Host checkpoints matching slot, owner and schema. Keep retention, writer transfer, fallback and publication explicit. Allow moving a completion wait independently of the write ticket when the provider permits it.
 - Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.

@@ -121,7 +121,7 @@ cut needs to survive device teardown or transfer to a sibling session.
 
 ```rust
 let fixed = SessionResources::from(order)
-    .fixed_bundle_feedback(capacity, limits, host.clone());
+    .fixed_bundle_feedback(FixedPoolAllocation::OnDemand, capacity, limits, host.clone());
 // Use these resources for InvocationSession::new or a package component.
 let mut entry = ManagedEntrypoint::default();
 entry.components.insert("step", &fixed);
@@ -132,7 +132,17 @@ let programs = ManagedWorkflow::open_package_group(path, &[entry], options)?;
   Use dense checkpoints, static ports, inline constants and a provider
   that accepts exact transfer and a movable instance. Incompatible profiles
   and tensor EPContext policies fail during preparation. Inspect
-  `InvocationSession::fixed_feedback()` for the provider and pool size.
+  `InvocationSession::fixed_feedback()` for the provider, logical state
+  bytes and capacity. Its `resident` field reports the current pool, if any.
+- Choose `FixedPoolAllocation::Eager` to allocate during construction.
+  Choose `OnDemand` when only some components will run. Both compile and
+  check static capacity and cold transfer limits at open. On demand, an
+  EP without a movable factory can decline so the next EP can try.
+  Compilation errors stop selection. There is no implicit eager allocation.
+- First use and use after `park_fixed_feedback()` follow the same path.
+  Each binds a private pool and validates actual storage. If funding fails,
+  the factory and published cut survive for retry. Pools stay live until
+  explicitly parked or dropped. Budget for all concurrently live pools.
 - `device_inputs` covers all ordinary inputs plus a cold seed.
   `host_staging` covers all ordinary outputs plus the entire successor.
   These limits apply per invocation. Bank capacity is separate. Managed

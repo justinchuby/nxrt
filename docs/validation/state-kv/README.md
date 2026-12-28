@@ -1010,6 +1010,15 @@ and returns 1163. Restoring the full budget lets Mul borrow the new bank
 and return 1159 without another upload. Teardown returns both counters
 to zero. These counts exclude compiled code and driver memory.
 
+With `OnDemand` the same test prepares Add and Mul under a 1 B feedback
+limit. Both start without a pool. A denied Add call transfers zero bytes
+and leaves both factories available. Raising the limit to 98,304 B lets
+Add produce 69 while Mul stays unbound. Parking Add returns both counters
+to zero. The portable test
+`fixed_package_defers_all_pools_until_invoked_and_retries_first_bind`
+also verifies that an unsupported factory never invokes eager compilation
+and a failed first bind leaves the relocated package ready for retry.
+
 The portable package check `fixed_package_maps_reversed_successors_and_retries_a_failed_readback`
 loads a relocated archive with two same-schema slots and a mock compiler.
 Each turn feeds the first score into a second invocation with a single

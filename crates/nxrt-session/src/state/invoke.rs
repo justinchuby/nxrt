@@ -180,11 +180,10 @@ impl InvocationSession {
             Execution::Tensor(_) | Execution::Appends | Execution::Fixed(_) => None,
         }
     }
-    /// Whole fixed feedback with exact Host results. The storage report
-    /// describes the last admitted pool, including while parked.
-    pub fn fixed_feedback(&self) -> Option<(&str, nxrt_ep_api::state_region::FeedbackStorage)> {
+    /// Inspect the fixed profile and current pool without binding it.
+    pub fn fixed_feedback(&self) -> Option<crate::state::FixedFeedbackStatus<'_>> {
         match &self.execution {
-            Execution::Fixed(plan) => Some(plan.placement()),
+            Execution::Fixed(plan) => Some(plan.program.status()),
             _ => None,
         }
     }

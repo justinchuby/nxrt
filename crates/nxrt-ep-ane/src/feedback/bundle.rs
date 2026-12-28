@@ -91,6 +91,16 @@ impl FixedBundleCompiler for AneExecutionProvider {
         Whole
     }
 
+    fn prepare_movable(
+        &self,
+        fixed: &FixedBundleFeedback,
+        capacity: FeedbackCapacity,
+    ) -> Result<Option<Arc<dyn FixedBundleFactory>>> {
+        let prepared = self.prepare_feedback(&fixed.projection.graph, &fixed.links, capacity)?;
+        prepared.requirements(capacity, &prepared.output_specs()?)?;
+        Ok(Some(prepared))
+    }
+
     fn compile(
         &self,
         fixed: &FixedBundleFeedback,

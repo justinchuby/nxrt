@@ -262,21 +262,10 @@ impl FixedBundleProgram {
         Ok(run(self, layout.bytes, &views))
     }
 
-    fn host_return(&self) -> Result<(&Slots, &Arc<NamedPorts>, usize)> {
-        let slots = self.origin.bindings()?;
-        let layout = self.origin.outputs.layout("output")?;
-        let bytes = layout.bytes.checked_add(slots.bytes).ok_or_else(|| {
-            rejected(
-                "combined fixed state and output size overflow. Select a smaller profile".into(),
-            )
-        })?;
-        Ok((slots, layout, bytes))
-    }
-
     /// Peak Host staging for the complete result, including state fields
     /// and all ordinary outputs. An input bridge reuses the field buffers.
     pub fn host_return_bytes(&self) -> Result<usize> {
-        Ok(self.host_return()?.2)
+        Ok(self.origin.host_return()?.2)
     }
 
     pub(super) fn reserve_return(
@@ -284,7 +273,7 @@ impl FixedBundleProgram {
         host: &HostTensorAllocator,
         limits: crate::state::ResidentTransferLimits,
     ) -> Result<FixedHostReadback> {
-        let (slots, layout, bytes) = self.host_return()?;
+        let (slots, layout, bytes) = self.origin.host_return()?;
         limits.check("fixed Host result", bytes, 0)?;
         Ok(FixedHostReadback {
             ordinary: FixedOutputReadback::reserve(layout, host)?,
@@ -668,6 +657,17 @@ impl Slots {
 }
 
 impl Origin {
+    fn host_return(&self) -> Result<(&Slots, &Arc<NamedPorts>, usize)> {
+        let slots = self.bindings()?;
+        let layout = self.outputs.layout("output")?;
+        let bytes = layout.bytes.checked_add(slots.bytes).ok_or_else(|| {
+            rejected(
+                "combined fixed state and output size overflow. Select a smaller profile".into(),
+            )
+        })?;
+        Ok((slots, layout, bytes))
+    }
+
     fn bindings(&self) -> Result<&Slots> {
         self.slots.as_ref().ok_or_else(|| rejected(format!(
             "{} program has no checkpoint bindings, select it with one FixedBundleBinding per input", self.provider
