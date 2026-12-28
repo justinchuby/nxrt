@@ -52,3 +52,10 @@ impl std::fmt::Debug for NativeSessionVersion {
 pub struct NativeSessionConflict {
     pub session: SessionId,
 }
+
+/// The supplied input cannot be reconciled with a versioned decoder turn.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Versioned Native generation needs exact token IDs for Append mode or the complete text or token IDs for Full mode. Use a workflow for multi-row inputs or media"
+)]
+pub struct InvalidNativeSessionPrompt;

@@ -10,7 +10,7 @@ use nxrt_engine::{
     ContinuousBatchAdmission, ContinuousBatchEvent, ContinuousBatchHandle, ContinuousBatchManager,
     FimConfig, GenerationControl, GovernorSnapshot, PipelineGenerateRequest,
 };
-use nxrt_engine::{Engine, GenerateOptions, GenerateRequest, GenerateToken, SessionId};
+use nxrt_engine::{Engine, GenerateOptions, GenerateRequest, GenerateToken};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::image_generation::ProducedImage;
@@ -128,14 +128,7 @@ pub(super) fn run_static_engine_driver(
     let mut deferred = std::collections::VecDeque::new();
     loop {
         while let Ok(command) = rx.try_recv() {
-            match command {
-                command @ DriverCommand::Generate {
-                    session_id: None,
-                    input: None,
-                    ..
-                } => deferred.push_back(command),
-                command => deferred.push_back(command),
-            }
+            deferred.push_back(command);
         }
 
         if stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -169,8 +162,7 @@ pub(super) fn run_static_engine_driver(
         match first {
             DriverCommand::Generate {
                 delivery_mode,
-                session_id: None,
-                lease,
+                session: None,
                 request,
                 tool_call_policy,
                 input: None,
@@ -189,7 +181,6 @@ pub(super) fn run_static_engine_driver(
                         delivery_mode,
                         request: *request,
                         tool_call_policy,
-                        lease,
                         admission,
                         events,
                         permit,
@@ -236,8 +227,7 @@ pub(super) fn run_static_batch_until_idle(
             match deferred.pop_front() {
                 Some(DriverCommand::Generate {
                     delivery_mode,
-                    session_id: None,
-                    lease,
+                    session: None,
                     request,
                     tool_call_policy,
                     input: None,
@@ -249,7 +239,6 @@ pub(super) fn run_static_batch_until_idle(
                         delivery_mode,
                         request: *request,
                         tool_call_policy,
-                        lease,
                         admission,
                         events,
                         permit,
@@ -267,8 +256,7 @@ pub(super) fn run_static_batch_until_idle(
             match rx.try_recv() {
                 Ok(DriverCommand::Generate {
                     delivery_mode,
-                    session_id: None,
-                    lease,
+                    session: None,
                     request,
                     tool_call_policy,
                     input: None,
@@ -280,7 +268,6 @@ pub(super) fn run_static_batch_until_idle(
                         delivery_mode,
                         request: *request,
                         tool_call_policy,
-                        lease,
                         admission,
                         events,
                         permit,
@@ -421,8 +408,7 @@ pub(super) fn run_static_batch_until_idle(
             match deferred.pop_front() {
                 Some(DriverCommand::Generate {
                     delivery_mode,
-                    session_id: None,
-                    lease,
+                    session: None,
                     request,
                     tool_call_policy,
                     input: None,
@@ -438,7 +424,6 @@ pub(super) fn run_static_batch_until_idle(
                             delivery_mode,
                             request: *request,
                             tool_call_policy,
-                            lease,
                             admission,
                             events,
                             permit,
@@ -456,8 +441,7 @@ pub(super) fn run_static_batch_until_idle(
             match command {
                 DriverCommand::Generate {
                     delivery_mode,
-                    session_id: None,
-                    lease,
+                    session: None,
                     request,
                     tool_call_policy,
                     input: None,
@@ -468,8 +452,7 @@ pub(super) fn run_static_batch_until_idle(
                     if tool_call_policy.observes_output() {
                         deferred.push_back(DriverCommand::Generate {
                             delivery_mode,
-                            session_id: None,
-                            lease,
+                            session: None,
                             request,
                             tool_call_policy,
                             input: None,
@@ -486,7 +469,6 @@ pub(super) fn run_static_batch_until_idle(
                                 delivery_mode,
                                 request: *request,
                                 tool_call_policy,
-                                lease,
                                 admission,
                                 events,
                                 permit,
@@ -495,8 +477,7 @@ pub(super) fn run_static_batch_until_idle(
                     } else {
                         deferred.push_back(DriverCommand::Generate {
                             delivery_mode,
-                            session_id: None,
-                            lease,
+                            session: None,
                             request,
                             tool_call_policy,
                             input: None,
@@ -704,7 +685,6 @@ pub(super) fn submit_to_continuous_manager(
         delivery_mode: _delivery_mode,
         mut request,
         tool_call_policy,
-        lease,
         admission,
         events,
         permit,
@@ -722,10 +702,6 @@ pub(super) fn submit_to_continuous_manager(
                     admission: Some(admission),
                     events,
                     _permit: permit,
-                    // The row now owns the lease: whichever way it is retired —
-                    // finished, rejected, or abandoned by a disconnected client —
-                    // the route is dropped and the session becomes leasable again.
-                    _lease: lease,
                     metrics: GenerationMetrics::start(),
                 },
             );
@@ -1116,6 +1092,12 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
+        DriverCommand::NativeSessionVersion {
+            session_id,
+            response,
+        } => {
+            let _ = response.send(engine.native_session_version(session_id));
+        }
         DriverCommand::SessionTokenCount {
             session_id,
             response,
@@ -1132,8 +1114,7 @@ pub(super) fn handle_driver_command(
         }
         DriverCommand::Generate {
             delivery_mode,
-            session_id,
-            lease,
+            session,
             request,
             tool_call_policy,
             input,
@@ -1143,13 +1124,12 @@ pub(super) fn handle_driver_command(
         } => run_generation(
             engine,
             completion,
-            session_id,
+            session,
             input,
             PendingGeneration {
                 delivery_mode,
                 request: *request,
                 tool_call_policy,
-                lease,
                 admission,
                 events,
                 permit,
@@ -1545,7 +1525,7 @@ pub(super) fn generation_control_for_events(events: &DriverEventSender) -> Gener
 pub(super) fn run_generation(
     engine: &mut Engine,
     completion: &mut Option<crate::slots::SlotExecution>,
-    session_id: Option<SessionId>,
+    session: Option<GenerationSession>,
     input: Option<GenerationMedia>,
     pending: PendingGeneration,
 ) {
@@ -1553,7 +1533,6 @@ pub(super) fn run_generation(
         delivery_mode,
         request,
         tool_call_policy,
-        lease,
         admission,
         events,
         permit,
@@ -1581,20 +1560,35 @@ pub(super) fn run_generation(
     let stream = sink
         .as_mut()
         .map(|s| s as &mut dyn nxrt_engine::TokenBatchSink);
-    let result = engine.serve(
-        nxrt_engine::ServingRequest {
-            request,
-            session_id,
-            media: input,
-            tool_call_policy,
-            control: generation_control_for_events(&events),
-        },
-        nxrt_engine::ServingCallbacks {
-            admitted: Some(&mut admitted),
-            token: Some(&mut callback),
-            stream,
-        },
-    );
+    let turn = nxrt_engine::ServingRequest {
+        request,
+        session_id: session
+            .as_ref()
+            .map(|bound| bound.lease.placement().engine_session_id),
+        media: input,
+        tool_call_policy,
+        control: generation_control_for_events(&events),
+    };
+    let callbacks = nxrt_engine::ServingCallbacks {
+        admitted: Some(&mut admitted),
+        token: Some(&mut callback),
+        stream,
+    };
+    let result = match session.as_ref().and_then(|bound| bound.receipt.as_ref()) {
+        Some(receipt) => {
+            let expected = receipt.expected();
+            let result = engine.serve_native_at_version(expected, turn, callbacks);
+            // A failed observation cannot undo a committed result. Never
+            // substitute the base stamp or observe again after lease release.
+            if result.is_ok()
+                && let Ok(version) = engine.native_session_version(expected.session_id())
+            {
+                receipt.record(version);
+            }
+            result
+        }
+        None => engine.serve(turn, callbacks),
+    };
     // Commit the readable owner state before any terminal channel can wake a client.
     publish_slot_completion(engine, completion);
     // The engine has committed whatever this turn wrote to the session, so the
@@ -1604,7 +1598,7 @@ pub(super) fn run_generation(
     // otherwise race the guard's drop and be told its own completed turn is
     // still in flight. A turn admitted at this instant still runs after this
     // one — the worker that would run it is this thread, and it is here.
-    drop(lease);
+    drop(session);
     // Completion also makes admission capacity available before the client can
     // observe its terminal event and immediately submit another request.
     drop(permit);

@@ -302,6 +302,14 @@ runs against the paged cache. Run [scheduler fairness](fair-prefill.md)
 separately. External tool journaling, compaction policy and end-to-end agent
 latency belong to separate application experiments.
 
+The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
+use two Native CPU workers with colliding local session IDs. Compare a
+buffered turn followed by a streamed delta against fresh full input. Reject
+wrong leases, stale edits, ambiguous text and an old stamp after restoring
+the same tokens and length. Drop the receiver while each delivery mode is
+queued. The owner must release its lease without advancing or issuing a
+new version.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

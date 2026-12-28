@@ -4647,8 +4647,7 @@ async fn stalled_output_route_does_not_block_another_completion() {
         .send(DriverCommand::Generate {
             delivery_mode: crate::driver::GenerationDelivery::Buffered,
             input: None,
-            session_id: None,
-            lease: None,
+            session: None,
             request: Box::new(build_generate_request(&slow_request, &fixture_tokenizer()).unwrap()),
             tool_call_policy: nxrt_engine::ToolCallPolicy::Disabled,
             admission: slow_admission,

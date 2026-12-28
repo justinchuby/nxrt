@@ -197,6 +197,46 @@ pub enum SpeculativeControlOp {
     },
 }
 
+/// The worker publishes a new observation before releasing the turn lease.
+/// Use it only with the matching Finished result. Dropping this handle
+/// never cancels execution or pins any conversation data.
+#[derive(Clone)]
+pub struct NativeTurnReceipt(Arc<CheckedTurn>);
+
+struct CheckedTurn {
+    expected: nxrt_engine::NativeSessionVersion,
+    committed: std::sync::OnceLock<nxrt_engine::NativeSessionVersion>,
+}
+
+impl NativeTurnReceipt {
+    pub(super) fn new(expected: nxrt_engine::NativeSessionVersion) -> Self {
+        Self(Arc::new(CheckedTurn {
+            expected,
+            committed: Default::default(),
+        }))
+    }
+
+    pub(super) fn expected(&self) -> nxrt_engine::NativeSessionVersion {
+        self.0.expected
+    }
+
+    pub(super) fn record(&self, version: nxrt_engine::NativeSessionVersion) {
+        let _ = self.0.committed.set(version);
+    }
+
+    /// None before completion or when no reusable version was captured.
+    /// Reconcile with the current owner before sending another delta.
+    pub fn committed_version(&self) -> Option<nxrt_engine::NativeSessionVersion> {
+        self.0.committed.get().copied()
+    }
+}
+
+/// The lease is the sole authority for routing and session identity.
+pub struct GenerationSession {
+    pub(super) lease: SessionLeaseGuard,
+    pub(super) receipt: Option<NativeTurnReceipt>,
+}
+
 pub enum DriverCommand {
     Shutdown,
     SpeculativeControl {
@@ -244,6 +284,10 @@ pub enum DriverCommand {
         reservation: SessionPlacementReservation,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
     },
+    NativeSessionVersion {
+        session_id: SessionId,
+        response: oneshot::Sender<anyhow::Result<nxrt_engine::NativeSessionVersion>>,
+    },
     SessionTokenCount {
         session_id: SessionId,
         response: tokio::sync::oneshot::Sender<anyhow::Result<usize>>,
@@ -261,13 +305,8 @@ pub enum DriverCommand {
     /// absent, and neither says anything about what kind of package is loaded —
     /// which is the point: a route no longer has to know.
     Generate {
-        session_id: Option<SessionId>,
-        /// The exclusive turn lease this generation holds, for a session-bound
-        /// turn. It travels with the command rather than being released by the
-        /// submitting task, so every way this command can end — accepted and
-        /// run, never accepted because the channel closed, dropped because the
-        /// worker stopped — releases the lease by dropping the guard.
-        lease: Option<SessionLeaseGuard>,
+        // The command keeps exclusive ownership until completion or drop.
+        session: Option<GenerationSession>,
         request: Box<GenerateRequest>,
         tool_call_policy: ToolCallPolicy,
         delivery_mode: GenerationDelivery,
@@ -387,6 +426,7 @@ pub enum DriverEvent {
 pub enum DriverFailureKind {
     Internal,
     InvalidRequest,
+    SessionConflict,
     MemoryOverload,
     WorkerUnavailable,
     /// The caller asked the loaded package for something it cannot serve as
@@ -714,6 +754,12 @@ impl DriverFailure {
     }
 
     pub fn from_engine_error(error: &anyhow::Error) -> Self {
+        if error.is::<nxrt_engine::NativeSessionConflict>() {
+            return Self {
+                message: error.to_string(),
+                kind: DriverFailureKind::SessionConflict,
+            };
+        }
         if error
             .chain()
             .any(|cause| cause.is::<crate::shutdown::ServerStopping>())
@@ -769,7 +815,9 @@ impl DriverFailure {
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
-        if error.is::<nxrt_engine::decision::DecisionPreparationError>() {
+        if error.is::<nxrt_engine::decision::DecisionPreparationError>()
+            || error.is::<nxrt_engine::InvalidNativeSessionPrompt>()
+        {
             return Self {
                 message: format!("{error:#}"),
                 kind: DriverFailureKind::InvalidRequest,
@@ -859,9 +907,6 @@ pub(super) struct DriverRoute {
     pub(super) admission: Option<oneshot::Sender<Result<(), DriverFailure>>>,
     pub(super) events: DriverEventSender,
     pub(super) _permit: WorkerPermit,
-    /// Held for as long as the row is: a route that is retired, rejected, or
-    /// abandoned mid-stream drops it, and the session is leasable again.
-    pub(super) _lease: Option<SessionLeaseGuard>,
     pub(super) metrics: GenerationMetrics,
 }
 
@@ -869,7 +914,6 @@ pub(super) struct PendingGeneration {
     pub(super) request: GenerateRequest,
     pub(super) tool_call_policy: ToolCallPolicy,
     pub(super) delivery_mode: GenerationDelivery,
-    pub(super) lease: Option<SessionLeaseGuard>,
     pub(super) admission: oneshot::Sender<Result<(), DriverFailure>>,
     pub(super) events: DriverEventSender,
     pub(super) permit: WorkerPermit,

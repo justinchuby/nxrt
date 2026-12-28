@@ -35,7 +35,7 @@ use types::*;
 pub use types::{
     BatchingReport, DriverEvent, DriverEventReceiver, DriverEventSender, DriverFailure,
     DriverFailureKind, DriverGeneration, GenerateSubmitError, GenerationDelivery, GenerationMedia,
-    PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
+    NativeTurnReceipt, PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 pub use types::{DriverSpeechStream, SpeechEvent, WorkflowMigrationError};
@@ -1249,6 +1249,25 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?
     }
 
+    /// Observe a named Native decoder while holding its lease. This
+    /// engine-local stamp carries no KV and cannot authorize another owner.
+    pub async fn native_session_version(
+        &self,
+        lease: &SessionLeaseGuard,
+    ) -> anyhow::Result<nxrt_engine::NativeSessionVersion> {
+        self.validate_session_binding(lease.binding())?;
+        let placement = lease.placement();
+        let (response, rx) = oneshot::channel();
+        self.session_commands(placement)?
+            .send(DriverCommand::NativeSessionVersion {
+                session_id: placement.engine_session_id,
+                response,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
+        rx.await.context("engine driver stopped")?
+    }
+
     pub async fn session_token_count(&self, session: SessionPlacement) -> anyhow::Result<usize> {
         let (response, rx) = tokio::sync::oneshot::channel();
         self.session_commands(session)
@@ -1307,8 +1326,61 @@ impl EngineDriver {
         // HTTP chat and completion requests carry their complete rendered prompt,
         // including when a named session or slot supplies reusable decoder state.
         request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Full;
-        if let Some(lease) = session.as_ref() {
-            self.validate_session_binding(lease.binding())
+        self.enqueue_generation(
+            session.map(|lease| GenerationSession {
+                lease,
+                receipt: None,
+            }),
+            request,
+            tool_call_policy,
+            input,
+            delivery_mode,
+            selected_worker,
+        )
+        .await
+    }
+
+    /// Submit an explicit version-checked Native decoder turn. Use Append
+    /// only for exact token extensions, or Full to reconcile an edited prompt.
+    /// The worker checks the stamp before admission even for streaming turns.
+    /// Pair the receipt with Finished. After a conflict or stream error, read
+    /// the current state under a new lease before deciding what to retry.
+    pub async fn generate_native_at_version(
+        &self,
+        lease: SessionLeaseGuard,
+        expected: nxrt_engine::NativeSessionVersion,
+        request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        delivery_mode: GenerationDelivery,
+    ) -> Result<(DriverGeneration, NativeTurnReceipt), GenerateSubmitError> {
+        let receipt = NativeTurnReceipt::new(expected);
+        let generation = self
+            .enqueue_generation(
+                Some(GenerationSession {
+                    lease,
+                    receipt: Some(receipt.clone()),
+                }),
+                request,
+                tool_call_policy,
+                None,
+                delivery_mode,
+                None,
+            )
+            .await?;
+        Ok((generation, receipt))
+    }
+
+    async fn enqueue_generation(
+        &self,
+        session: Option<GenerationSession>,
+        mut request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        input: Option<GenerationMedia>,
+        delivery_mode: GenerationDelivery,
+        selected_worker: Option<WorkerId>,
+    ) -> Result<DriverGeneration, GenerateSubmitError> {
+        if let Some(bound) = session.as_ref() {
+            self.validate_session_binding(bound.lease.binding())
                 .map_err(|error| {
                     GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error))
                 })?;
@@ -1321,10 +1393,10 @@ impl EngineDriver {
         debug_assert!(
             session
                 .as_ref()
-                .is_none_or(|lease| lease.model() == &self.model),
+                .is_none_or(|bound| bound.lease.model() == &self.model),
             "a turn's lease names the engine it runs on",
         );
-        let placement = session.as_ref().map(SessionLeaseGuard::placement);
+        let placement = session.as_ref().map(|bound| bound.lease.placement());
         if let (Some(slot), Some(placement)) = (selected_worker, placement)
             && slot != placement.worker
         {
@@ -1336,36 +1408,8 @@ impl EngineDriver {
                 )),
             ));
         }
-        let (worker, turn) = match placement {
-            Some(placement) => (
-                placement.worker,
-                self.workers
-                    .reserve_turn(placement.worker)
-                    .map_err(generate_submit_worker_error)?,
-            ),
-            None => match selected_worker {
-                Some(worker) => (
-                    worker,
-                    self.workers
-                        .reserve_turn(worker)
-                        .map_err(generate_submit_worker_error)?,
-                ),
-                None => self
-                    .workers
-                    .reserve_stateless_turn()
-                    .map_err(generate_submit_worker_error)?,
-            },
-        };
-        let admission_permit = self
-            .generation_capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| GenerateSubmitError::Overloaded)?;
-        let permit = WorkerPermit::new(admission_permit, turn, &self.execution_metrics);
-        let commands = self
-            .workers
-            .sender_for(worker)
-            .map_err(generate_submit_worker_error)?;
+        let owner = placement.map(|p| p.worker).or(selected_worker);
+        let (worker, commands, permit) = self.reserve_command_on(owner)?;
         let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
@@ -1376,8 +1420,7 @@ impl EngineDriver {
         if commands
             .send(DriverCommand::Generate {
                 delivery_mode,
-                session_id: placement.map(|placement| placement.engine_session_id),
-                lease: session,
+                session,
                 request: Box::new(request),
                 tool_call_policy,
                 input,
@@ -1425,8 +1468,7 @@ impl EngineDriver {
         let (admission, _admission_rx) = oneshot::channel();
         let command = DriverCommand::Generate {
             delivery_mode: GenerationDelivery::Buffered,
-            session_id: None,
-            lease: None,
+            session: None,
             request: Box::new(request),
             tool_call_policy: ToolCallPolicy::Disabled,
             input: None,

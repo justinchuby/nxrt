@@ -106,8 +106,9 @@ mod tool_catalog;
 pub mod transcription;
 
 pub use engine::{
-    NativeSessionCheckpoint, NativeSessionConflict, NativeSessionSnapshot, NativeSessionVersion,
-    NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
+    InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionConflict,
+    NativeSessionSnapshot, NativeSessionVersion, NativeSlotState, NativeStateFileReadError,
+    NativeStateFileSummary,
 };
 pub use native_decode::NativeStateFileLimits;
 

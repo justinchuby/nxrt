@@ -40,6 +40,45 @@ impl Engine {
         control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<GenerateResult> {
         let session = expected.session_id();
+        self.validate_native_turn(expected, &request)?;
+        // This exclusive borrow spans validation, admission and publication.
+        self.generate_in_session_with_tool_policy_callbacks(
+            session,
+            request,
+            ToolCallPolicy::Disabled,
+            control,
+            None,
+            None,
+        )
+    }
+
+    /// Serve a named decoder turn against the exact observed history. The
+    /// leased session and stamp must agree. Validation precedes admission,
+    /// callbacks and any streamed commit. Reconcile from the current owner
+    /// after a failed stream, which can already have committed a prefix.
+    pub fn serve_native_at_version(
+        &mut self,
+        expected: NativeSessionVersion,
+        turn: crate::ServingRequest,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        if turn.session_id != Some(expected.session_id()) {
+            return Err(NativeSessionConflict {
+                session: expected.session_id(),
+            }
+            .into());
+        }
+        self.validate_native_turn(expected, &turn.request)?;
+        anyhow::ensure!(turn.media.is_none(), InvalidNativeSessionPrompt);
+        self.serve(turn, callbacks)
+    }
+
+    fn validate_native_turn(
+        &self,
+        expected: NativeSessionVersion,
+        request: &GenerateRequest,
+    ) -> anyhow::Result<()> {
+        let session = expected.session_id();
         let current = self
             .native_sessions
             .get(&session)
@@ -53,17 +92,9 @@ impl Engine {
                 (GeneratePrompt::TokenIds(_), _)
                     | (GeneratePrompt::Text(_), SessionPromptMode::Full)
             ),
-            "Versioned Native generation needs exact token IDs for Append mode or the complete text or token IDs for Full mode. Use a workflow for multi-row inputs"
+            InvalidNativeSessionPrompt
         );
-        // This exclusive borrow spans validation, admission and publication.
-        self.generate_in_session_with_tool_policy_callbacks(
-            session,
-            request,
-            ToolCallPolicy::Disabled,
-            control,
-            None,
-            None,
-        )
+        Ok(())
     }
 
     // Raw named workflows share the interpreter namespace. A number
