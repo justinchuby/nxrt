@@ -146,8 +146,15 @@ fn contract(dtype: &str, dims: &[usize]) -> Result<TensorContract> {
     })
 }
 
-fn spatial_contract(shape: &[usize; 4], prefix: &str) -> Result<TensorContract> {
+fn spatial_contract(
+    shape: &[usize; 4],
+    prefix: &str,
+    dynamic_batch: bool,
+) -> Result<TensorContract> {
     let mut port = contract("float32", shape)?;
+    if dynamic_batch {
+        port.shape[0] = TensorDimension::Symbol("image_batch".into());
+    }
     port.shape[2] = TensorDimension::Symbol(format!("{prefix}_height"));
     port.shape[3] = TensorDimension::Symbol(format!("{prefix}_width"));
     Ok(port)
@@ -450,16 +457,30 @@ fn assemble(
             && vae.graph.value(vae.graph.inputs()[0]).tensor_dtype() == Some(f),
         "this reference workflow requires FP32 graph inputs"
     );
+    let max_batch = if switchable {
+        let seq = usize::try_from(
+            i.components[&Role::TextEncoder].dimension("max_position_embeddings")?,
+        )?;
+        Some(
+            MAX_TEXT_TOKENS
+                .checked_div(2)
+                .and_then(|n| n.checked_div(seq))
+                .context("invalid CLIP length")?,
+        )
+    } else {
+        None
+    };
     let profile = dynamic.then_some(ImageGeometry {
-        batch: b,
+        max_batch,
         channels: c,
         expansion: factor,
         max_pixels: o.max_output_pixels,
-        time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline).then_some(rows),
+        time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline)
+            .then_some(if switchable { 1 } else { rows }),
     });
     let cell = state_cell(
         if dynamic {
-            spatial_contract(&latent, "latent")?
+            spatial_contract(&latent, "latent", switchable)?
         } else {
             contract("float32", &state_shape)?
         },
@@ -533,7 +554,7 @@ fn assemble(
         "image",
         rgb_output(
             if dynamic {
-                spatial_contract(&image, "image")?
+                spatial_contract(&image, "image", switchable)?
             } else {
                 contract("float32", &image)?
             },
@@ -759,8 +780,9 @@ fn assemble(
                 "tokenizer_2.json" => ("input_ids_2", if flow { "t5" } else { "clip2" }),
                 _ => anyhow::bail!("unknown text tokenizer {name}"),
             };
-            let mut rows = vec![TextRow::NegativePrompt; if guided { o.batch } else { 0 }];
-            rows.extend(std::iter::repeat_n(TextRow::Prompt, o.batch));
+            let copies = if switchable { 1 } else { o.batch };
+            let mut rows = vec![TextRow::NegativePrompt; if guided { copies } else { 0 }];
+            rows.extend(std::iter::repeat_n(TextRow::Prompt, copies));
             preprocessing.text.insert(
                 input.into(),
                 TextTokenization {
@@ -793,6 +815,8 @@ fn assemble(
     let metadata = builder.build()?;
     Ok(model.metadata(metadata)?.finish()?)
 }
+
+const MAX_TEXT_TOKENS: usize = 1_048_576;
 
 struct TextConditioning {
     switchable: bool,
@@ -850,7 +874,7 @@ fn conditioning(
 
     let tokens = rows.checked_mul(seq).context("token shape overflow")?;
     ensure!(
-        tokens <= 1_048_576,
+        tokens <= MAX_TEXT_TOKENS,
         "token batch exceeds the reference profile"
     );
     let clip = Stage {
@@ -871,13 +895,18 @@ fn conditioning(
             )
         })
         .transpose()?;
-    let mut workflow = wf
-        .application_input("input_ids", "input_ids", contract("int64", &[rows, seq])?)
-        .literal_input(
+    let mut ids_contract = contract("int64", &[rows, seq])?;
+    if switchable {
+        ids_contract.shape[0] = TensorDimension::Symbol("prompt_rows".into());
+    }
+    let mut workflow = wf.application_input("input_ids", "input_ids", ids_contract.clone());
+    if !switchable {
+        workflow = workflow.literal_input(
             "mask",
             contract("int64", &[rows, seq])?,
             LiteralValue::Elements(vec![ScalarValue::Integer(1); tokens]),
         );
+    }
     if let Some(scale) = o.guidance_scale {
         workflow = workflow.application_control(
             "guidance_scale",
@@ -891,7 +920,7 @@ fn conditioning(
         let mut feeds = vec![
             ("scale", "guidance_scale"),
             ("ids", "input_ids"),
-            ("mask", "mask"),
+            ("batch", "actual_batch"),
         ];
         let mut results = vec![
             ("enabled", "cfg_enabled"),
@@ -996,6 +1025,15 @@ fn conditioning(
                 nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
                 contract("bool", &[])?,
             );
+            if !switchable {
+                workflow = workflow.literal_input(
+                    "actual_batch",
+                    contract("int64", &[])?,
+                    LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(o.batch)?)),
+                );
+            }
+            let batch = join.input("batch", DataType::Int64, vec![])?;
+            join_inputs.push(("batch", "actual_batch"));
             let present = join.input("present", DataType::Bool, vec![])?;
             let width = second.projected_width.context("missing projection width")?;
             let pooled = join.input("projection", f, vec![row_dim, width.into()])?;
@@ -1005,7 +1043,7 @@ fn conditioning(
                     &present,
                     &context,
                     &pooled,
-                    o.batch,
+                    &batch,
                 )?;
             join.output("pooled", &projection)?;
             pooled_output = "projection_rows";
@@ -1038,11 +1076,7 @@ fn conditioning(
             );
         }
         workflow = workflow
-            .application_input(
-                "input_ids_2",
-                "input_ids_2",
-                contract("int64", &[rows, seq])?,
-            )
+            .application_input("input_ids_2", "input_ids_2", ids_contract)
             .step(invoke("clip", first_ids, [("hidden_states", "first_rows")]))
             .step(invoke(
                 "clip2",
@@ -1134,6 +1168,13 @@ fn scheduled(
             ("height_present", "height_present"),
             ("width_present", "width_present"),
         ]);
+        if image.max_batch.is_some() {
+            inputs.extend([
+                ("batch", "requested_batch"),
+                ("batch_present", "batch_present"),
+            ]);
+            outputs.push(("actual_batch", "actual_batch"));
+        }
         if image.time_id_rows.is_some() {
             outputs.push(("time_ids", "geometry"));
         }

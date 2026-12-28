@@ -62,7 +62,15 @@ Both dimensions must be positive multiples of the VAE expansion. The
 exported pixel limit covers the whole batch. SDXL derives original and
 target sizes from the request and uses a zero crop.
 
-Batch and T5 length remain fixed. FLUX, checked images, frame sequences,
+Dynamic text packages accept an optional positive INT64 scalar `batch`
+(role `batch_size`). Explicit noise determines the batch when omitted.
+With a seed, a full negative-first token matrix of 2B rows determines B.
+A single pair broadcasts to all images and uses the export default when
+no size is requested. Both towers must agree and explicit sizes must match.
+The limit is 1,048,576 padded tokens per tower across both groups, in
+addition to the pixel budget. One Philox draw spans the full NCHW tensor.
+
+Other profiles retain fixed batch and T5 length. FLUX, checked images, frame sequences,
 editing and explicit stream profiles still require their exported dimensions.
 
 `--model-format binary|textproto|json` applies to every graph. Use

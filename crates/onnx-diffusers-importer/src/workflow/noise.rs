@@ -25,10 +25,32 @@ pub(super) fn spatial(
     profile: ImageGeometry,
 ) -> Result<(WorkflowBuilder, Stage)> {
     let mut wf = WorkflowBuilder::new();
-    for (name, role, extent) in [
-        ("height", nxrt_metadata::RuntimeInputRole::Height, latent[2]),
-        ("width", nxrt_metadata::RuntimeInputRole::Width, latent[3]),
-    ] {
+    let mut axes = vec![
+        (
+            "height",
+            nxrt_metadata::RuntimeInputRole::Height,
+            latent[2] * profile.expansion,
+        ),
+        (
+            "width",
+            nxrt_metadata::RuntimeInputRole::Width,
+            latent[3] * profile.expansion,
+        ),
+    ];
+    if profile.max_batch.is_some() {
+        axes.push((
+            "batch",
+            nxrt_metadata::RuntimeInputRole::BatchSize,
+            latent[0],
+        ));
+    } else {
+        wf = wf.literal_input(
+            "requested_batch",
+            contract("int64", &[])?,
+            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(latent[0])?)),
+        );
+    }
+    for (name, role, extent) in axes {
         let predicate = format!("{name}_present");
         let default = format!("default_{name}");
         wf = wf
@@ -42,9 +64,7 @@ pub(super) fn spatial(
             .literal_input(
                 &default,
                 contract("int64", &[])?,
-                LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(
-                    extent * profile.expansion,
-                )?)),
+                LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(extent)?)),
             )
             .step(WorkflowStep::Branch {
                 predicate,
@@ -64,15 +84,23 @@ pub(super) fn spatial(
                 )]),
             });
     }
+    let mut feeds = vec![
+        ("seed", "seed"),
+        ("batch", "requested_batch"),
+        ("height", "requested_height"),
+        ("width", "requested_width"),
+    ];
+    if profile.max_batch.is_some() {
+        feeds.extend([("batch_present", "batch_present"), ("ids", "input_ids")]);
+        if profile.time_id_rows.is_some() {
+            feeds.push(("ids_2", "input_ids_2"));
+        }
+    }
     select(
         wf,
-        spatial_contract(&latent, "latent")?,
+        spatial_contract(&latent, "latent", profile.max_batch.is_some())?,
         profile.draw(limits)?,
-        vec![
-            ("seed", "seed"),
-            ("height", "requested_height"),
-            ("width", "requested_width"),
-        ],
+        feeds,
     )
 }
 

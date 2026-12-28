@@ -1064,7 +1064,7 @@ fn packaged_text_assets_prepare_independent_clip_rows() -> Result<()> {
     assert_eq!(model.assets().len(), 2);
     for (missing, message) in [
         (true, "declared standalone JSON"),
-        (false, "matching fixed int64"),
+        (false, "matching int64"),
     ] {
         let mut invalid = model.metadata().unwrap().clone();
         let binding = invalid
@@ -2041,6 +2041,117 @@ fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<(
             assert_eq!(&render(&mut dynamic, req)?, expected);
         }
         assert_eq!(render(&mut dynamic, seeded()?)?, positive);
+    }
+    Ok(())
+}
+
+#[test]
+fn image_batch_reuses_one_engine_across_request_sizes() -> Result<()> {
+    for xl in [false, true] {
+        let root = snapshot(xl);
+        write_clip_tokenizers(root.path())?;
+        let build = |noise, batch| {
+            let mut options = media_options(noise, batch, 2);
+            options.max_output_pixels = 180;
+            options.guidance_scale = Some(2.);
+            import_diffusers(root.path(), Arc::new(Admission), options)
+        };
+        let mut engine = package(root.path(), build(NoiseInput::Supplied, 1)?)?;
+        let request = || {
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_negative_prompt("b")
+        };
+        let seeded = || -> Result<_> {
+            Ok(request().with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    42u64.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            ))
+        };
+        let scalar = |b| Tensor::from_slice_i64(&[b], &[]);
+        let render = |engine: &mut Engine, req, b| -> Result<_> {
+            let result = engine.run_pipeline_outputs(req)?;
+            let image = result.aggregate("image").unwrap();
+            assert_eq!(image.shape(), [b, 3, 6, 10]);
+            Ok(image.to_vec_f32()?)
+        };
+        let baseline = render(&mut engine, seeded()?, 1)?;
+        for b in [3, 2] {
+            let actual = render(&mut engine, seeded()?.with_input("batch", scalar(b)?), b)?;
+            let explicit = || -> Result<_> {
+                let ids = || {
+                    let mut tokens = [1, 4, 2].repeat(b as usize);
+                    tokens.extend([1, 6, 2].repeat(b as usize));
+                    Tensor::from_slice_i64(&tokens, &[2 * b, 3])
+                };
+                let mut req = PipelineGenerateRequest::new(GenerateRequest::new(
+                    GeneratePrompt::TokenIds(vec![]),
+                ))
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                )
+                .with_input("input_ids", ids()?);
+                if xl {
+                    req = req.with_input("input_ids_2", ids()?);
+                }
+                Ok(req)
+            };
+            assert_eq!(actual, render(&mut engine, explicit()?, b)?);
+            assert!(
+                engine
+                    .run_pipeline_outputs(explicit()?.with_input("batch", scalar(1)?))
+                    .is_err()
+            );
+            let dir = tempdir()?;
+            let mut reference = package(dir.path(), build(NoiseInput::Philox, b as usize)?)?;
+            let words = PhiloxSeed::new(42)
+                .root()
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let req = request().with_input(
+                "stream",
+                Tensor::from_raw_bytes(words, &[6], nxrt_model_io::DataType::Uint32)?,
+            );
+            assert_eq!(actual, render(&mut reference, req, b)?);
+        }
+        let supplied = || -> Result<_> {
+            Ok(request().with_input("noise", Tensor::from_slice_f32(&data(120), &[2, 4, 3, 5])?))
+        };
+        let inferred = render(&mut engine, supplied()?, 2)?;
+        assert_eq!(
+            inferred,
+            render(&mut engine, supplied()?.with_input("batch", scalar(2)?), 2)?
+        );
+        assert!(
+            engine
+                .run_pipeline_outputs(supplied()?.with_input("batch", scalar(1)?))
+                .is_err()
+        );
+        for invalid in [0, -1, 4, i64::MIN, i64::MAX] {
+            assert!(
+                engine
+                    .run_pipeline_outputs(seeded()?.with_input("batch", scalar(invalid)?))
+                    .is_err()
+            );
+        }
+        let bad =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input("noise", Tensor::from_slice_f32(&data(120), &[2, 4, 3, 5])?)
+                .with_input(
+                    "input_ids",
+                    Tensor::from_slice_i64(&[1, 6, 2].repeat(3), &[3, 3])?,
+                );
+        assert!(engine.run_pipeline_outputs(bad).is_err());
+        assert_eq!(baseline, render(&mut engine, seeded()?, 1)?);
     }
     Ok(())
 }

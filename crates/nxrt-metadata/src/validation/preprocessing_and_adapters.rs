@@ -124,9 +124,7 @@ pub(super) fn validate_program_companion_roles(
 }
 
 fn validate_text_inputs(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
-    use crate::schema::{
-        RuntimeInputRole, SemanticInputRole, TensorDimension::Fixed, TextRow, WorkflowInputSource,
-    };
+    use crate::schema::{RuntimeInputRole, SemanticInputRole, TextRow, WorkflowInputSource};
     if let Some(pipeline) = &metadata.pipeline {
         for (name, input) in &pipeline.workflow.inputs {
             if matches!(
@@ -190,17 +188,12 @@ fn validate_text_inputs(metadata: &InferenceMetadata, errors: &mut Vec<String>) 
             ));
         }
         let valid = workflow.inputs.get(name).is_some_and(|input| {
-            let [Fixed(rows), Fixed(width)] = input.contract.shape.as_slice() else {
-                return false;
-            };
             matches!(input.source, WorkflowInputSource::Application { .. })
                 && input.default.is_none()
-                && input.contract.dtype == "int64"
-                && *width > 0
-                && usize::try_from(*rows).ok() == Some(binding.rows.len())
+                && binding.encoded_shape(&input.contract).is_some()
         });
         if !valid || !binding.rows.contains(&TextRow::Prompt) {
-            errors.push(format!("{location} requires a prompt row and a matching fixed int64 [rows, tokens] application input without a default"));
+            errors.push(format!("{location} requires a prompt row and a matching int64 application input without a default, with fixed token width and fixed or symbolic rows"));
         }
     }
 }

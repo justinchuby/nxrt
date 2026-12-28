@@ -69,6 +69,23 @@ pub struct TextTokenization {
     pub rows: Vec<TextRow>,
 }
 
+impl TextTokenization {
+    /// Shape produced by the packaged tokenizer. A symbolic row axis also
+    /// permits callers to supply a different number of pretokenized rows.
+    pub fn encoded_shape(&self, contract: &TensorContract) -> Option<[i64; 2]> {
+        use TensorDimension::{Fixed, Symbol};
+        let [rows, Fixed(width)] = contract.shape.as_slice() else {
+            return None;
+        };
+        let count = i64::try_from(self.rows.len()).ok()?;
+        (contract.dtype == "int64"
+            && *width > 0
+            && count > 0
+            && (matches!(rows, Symbol(_)) || rows == &Fixed(count)))
+            .then_some([count, *width])
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextRow {
