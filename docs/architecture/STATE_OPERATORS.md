@@ -2047,6 +2047,44 @@ moves opaque recurrent and KV slots. The [mixed test](../../crates/nxrt-engine/t
 keeps two KV histories, LSTM state, an accumulator, a random stream and a
 pending draw consistent across a change of worker.
 
+#### Resuming the same package on another provider
+
+Switching providers in the middle of a run must preserve the committed
+turn and output cursors. Reapplying an empty initializer would erase
+history. Serializing a checkpoint would copy even the pages both workers
+can already read. Choose the operation by the boundary being crossed.
+
+| Operation | Destination | Turn and output streams | Opaque slots |
+| --- | --- | --- | --- |
+| `plan_handoff` | Another workflow | Start fresh | Required inputs with shared owners |
+| `plan_migration` | Another workflow | Start fresh | Required inputs, exact owner changes allowed |
+| `plan_resume` | Same package program, independently loaded | Keep the committed cut | Keep all slots, including automatically initialized ones |
+| `write_checkpoint` and `read_checkpoint` | Independent restart | Keep the committed cut | Rebuild under the receiving owners |
+
+```rust,ignore
+// Both workflows were opened by the host in the same isolation domain.
+let plan = replacement.plan_resume(&mut state, max_host_bytes)?;
+let bytes = plan.host_copy_bytes();
+plan.install()?;
+let next = replacement.run_tensors(&mut state, inputs)?;
+```
+
+Both loads must permit branching and portable checkpoints. The receiving
+worker checks the same admitted program identity as file recovery,
+including entrypoint, graphs, weights, input assets and tokenizers. A
+directory and its relocated archive can match. A programmatic binding
+lacks the loaded package evidence. Use explicit handoff or a checkpoint
+file with a trusted deployment digest in that case. The caller still
+authorizes the move within its deployment.
+
+Installation stages a private worker using the existing fork machinery.
+An absent carry remains absent. Cross-scope copies include retained output
+payloads as well as session cells and migrating slots. Shared owners and
+a shared allocation scope allow zero payload copies. State tables still
+need space. Installation exchanges the worker and slots together, starts
+a fresh lineage and grants no promotion or replay rights from the previous
+worker. A failed import leaves the source runnable at the original turn.
+
 ### Opening a managed package
 
 A selected program can own its graph bindings. The application supplies

@@ -27,7 +27,15 @@ pub use workflow::{
     WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
 };
 
+// Only package admission also fingerprints the actual executable assets.
+// A caller-supplied graph needs an external deployment digest for recovery.
+enum CheckpointIdentity {
+    Program([u8; 32]),
+    Package([u8; 32]),
+}
+
 struct BundlePolicy {
+    checkpoint: Option<CheckpointIdentity>,
     blocked_branch: Option<String>,
     private_group: Option<String>,
 }
@@ -84,6 +92,7 @@ impl BundlePolicy {
             }
         }
         Ok(Self {
+            checkpoint: None,
             blocked_branch,
             private_group,
         })

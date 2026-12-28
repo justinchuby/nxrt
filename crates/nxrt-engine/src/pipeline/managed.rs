@@ -69,6 +69,34 @@ impl ManagedPlan {
         }
     }
 
+    /// After package identity has been proven, price the same values as
+    /// capture_committed_maps. An uninitialized cell stays absent on resume.
+    pub(crate) fn resume_copy_bytes(
+        &self,
+        source: &WorkflowRuntime,
+        session: &str,
+    ) -> anyhow::Result<u64> {
+        source.require_session_idle(session)?;
+        let values = source.worker.session_state.borrow();
+        let outputs = source.worker.session_outputs.borrow();
+        let cells = carries(source.resolved_state_plan())
+            .filter_map(|(name, _)| values.get_cell(session, name).map(|value| (name, value)));
+        let retained = outputs
+            .iter()
+            .filter(|((owner, _, _), _)| owner == session)
+            .filter_map(|((_, name, _), state)| state.payload.as_ref().map(|v| (name.as_str(), v)));
+        cells
+            .chain(retained)
+            .try_fold(0u64, |total, (name, value)| {
+                let bytes = value
+                    .host_copy_bytes(&self.scope)
+                    .with_context(|| format!("cannot resume committed workflow value {name:?}"))?;
+                total
+                    .checked_add(bytes)
+                    .context("resume payload exceeds u64, reduce retained workflow state")
+            })
+    }
+
     /// Validate both inventories before allocating any destination storage.
     /// Component names and control flow may differ. Session leases and the
     /// interpretation of each committed tensor must agree across the cut.

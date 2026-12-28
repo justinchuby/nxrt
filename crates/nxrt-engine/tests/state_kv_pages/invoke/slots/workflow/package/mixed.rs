@@ -465,6 +465,11 @@ fn migrate_fixed_feedback_and_history_across_independent_loads() -> anyhow::Resu
 
     let mut consumer = ManagedWorkflow::open_package(root.path(), None, options(Arc::default())?)?;
     assert!(consumer.plan_handoff(&mut state).is_err());
+    let private = consumer.plan_resume(&mut state, 32).err().unwrap();
+    assert!(
+        private.to_string().contains("checkpoint-enabled"),
+        "{private:#}"
+    );
     let plan = consumer.plan_migration(&mut state, 32)?;
     assert_eq!(
         plan.migrated_slots().collect::<Vec<_>>(),
@@ -1091,6 +1096,125 @@ fn committed_mixed_package(
     drop((cut, state, p));
     fs::rename(path, dest.path().join("moved.nxrtpackage"))?;
     Ok(dest)
+}
+
+#[test]
+fn live_resume_shares_a_cut_and_retries_owner_migration() -> anyhow::Result<()> {
+    live_resume(cpu()?)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Drift Metal plugin and bridge"]
+fn live_resume_from_cpu_through_metal_back_to_paged_rows() -> anyhow::Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/onnx-genai-hostlock-darwin.flock")?;
+    lock.lock()?;
+    live_resume(ExecutionProviderOrder::new(crate::replica::metal()?))
+}
+
+fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut doc = manifest()?;
+    doc["pipeline"]["workflow"]["slot_groups"]["coupled"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    fs::write(root.path().join("step.onnx"), bytes()?)?;
+    save(root.path(), &doc)?;
+    let dest = tempfile::tempdir()?;
+    let archive = dest.path().join("live.nxrtpackage");
+    pack(root.path(), &archive)?;
+    let pages = limited_pool(2, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
+    let history = KvOwner::with_store(16.try_into()?, Arc::new(pages.clone()));
+    let carry = BundleOwner::new();
+    let scope = ProcessorAllocationScope::standalone(4 * 1024 * 1024);
+    let shared = || -> anyhow::Result<_> {
+        let mut opts = options(Arc::default())?;
+        opts.scope = scope.clone();
+        opts.owners.insert("history".into(), history.clone().into());
+        opts.owners.insert("carry".into(), carry.clone().into());
+        Ok(opts)
+    };
+    let mut first = ManagedWorkflow::open_package(root.path(), None, shared()?)?;
+    let mut opts = shared()?;
+    opts.resources = providers.into();
+    let mut second = ManagedWorkflow::open_package(&archive, None, opts)?;
+    let mut oracle = ManagedWorkflow::open_package(&archive, None, options(Arc::default())?)?;
+    let start = |p: &ManagedWorkflow| p.start(&[("carry", p.initial_fields("carry", initial()?)?)]);
+    let mut state = start(&first)?;
+    let mut reference = start(&oracle)?;
+    let seed = [1., 2.];
+    first.run_tensors(&mut state, feeds(seed)?)?;
+    oracle.run_tensors(&mut reference, feeds(seed)?)?;
+    let old = first.checkpoint(&state)?;
+    assert!(second.plan_migration(&mut state, 100).is_err());
+    let plan = second.plan_resume(&mut state, 0)?;
+    assert_eq!(plan.host_copy_bytes(), 0);
+    assert_eq!(plan.migrated_slots().count(), 0);
+    plan.install()?;
+    assert_eq!(pages.live_page_counts()?, (1, 0));
+    assert!(first.fork(&state).is_err());
+    assert!(second.fork_for_replay(&state, &old).is_err());
+    compare_mixed_cut(&state, &reference, 1)?;
+    let input = [3., 4.];
+    let got = second.run_tensors(&mut state, feeds(input)?)?;
+    let want = oracle.run_tensors(&mut reference, feeds(input)?)?;
+    close(
+        &got["result"].to_vec_f32()?,
+        want["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&state, &reference, 2)?;
+    assert_eq!(pages.live_page_counts()?, (2, 0));
+    drop((old, first));
+
+    // Occupy the only destination page. The carry stages before the KV import.
+    let full = limited_pool(1, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(full.clone())).into(),
+    );
+    let mut blocked = ManagedWorkflow::open_package(&archive, None, opts)?;
+    let mut blocker = start(&blocked)?;
+    blocked.run_tensors(&mut blocker, feeds(seed)?)?;
+    // Two pairs of two floats, two two-float fields and a retained output.
+    let short = blocked.plan_resume(&mut state, 55).err().unwrap();
+    assert!(
+        short.to_string().contains("56 Host payload bytes"),
+        "{short:#}"
+    );
+    let plan = blocked.plan_resume(&mut state, 56)?;
+    assert_eq!(
+        plan.migrated_slots().collect::<Vec<_>>(),
+        [("carry", 16), ("history", 32)]
+    );
+    let error = plan.install().expect_err("full pool must reject import");
+    assert!(format!("{error:#}").contains("history"), "{error:#}");
+    assert_eq!(full.live_page_counts()?, (1, 0));
+    compare_mixed_cut(&state, &reference, 2)?;
+    drop(second.fork(&state)?);
+
+    let rows = pool(4)?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(rows.clone())).into(),
+    );
+    let mut last = ManagedWorkflow::open_package(&archive, None, opts)?;
+    last.plan_resume(&mut state, 56)?.install()?;
+    drop(second);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    compare_mixed_cut(&state, &reference, 2)?;
+    let next = [-4., 6.];
+    let want = oracle.run_tensors(&mut reference, feeds(next)?)?;
+    let got = last.run_tensors(&mut state, feeds(next)?)?;
+    assert!(rows.invocation_bytes_read() > 0);
+    close(
+        &got["result"].to_vec_f32()?,
+        want["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&state, &reference, 3)
 }
 
 #[test]

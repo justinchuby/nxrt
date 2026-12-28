@@ -1409,8 +1409,12 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
     let open = |path: &Path| ManagedWorkflow::open_package(path, None, options(Arc::default())?);
     let mut original = open(&dir)?;
     let mut state = original.start(&[])?;
+    // An uninitialized session carry is absent. Preserve that fact, and
+    // rebind both empty histories to new owners before the first turn.
+    let mut empty = original.fork(&state)?;
     original.run_tensors(&mut state, inputs(1.)?)?;
     let cut = original.checkpoint(&state)?;
+    let mut moving = original.fork(&state)?;
     let expected = original.run_tensors(&mut state, inputs(2.)?)?;
     // The original admitted seed is independent of later path contents.
     let initial = fs::read(dir.join("initial.f32"))?;
@@ -1419,6 +1423,47 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
     original.write_checkpoint(&cut, scope, &mut file, Default::default())?;
     drop((cut, state, original));
     let mut relocated = open(&archive)?;
+    let plan = relocated.plan_resume(&mut empty, 0)?;
+    assert_eq!(
+        plan.migrated_slots().collect::<Vec<_>>(),
+        [("left", 0), ("right", 0)]
+    );
+    plan.install()?;
+    assert_eq!(empty.turn(), 0);
+    relocated.run_tensors(&mut empty, inputs(1.)?)?;
+    let mut started = Vec::new();
+    relocated.write_checkpoint(
+        &relocated.checkpoint(&empty)?,
+        scope,
+        &mut started,
+        Default::default(),
+    )?;
+    assert_eq!(started, file);
+
+    // 64 B of KV, 8 B of session carry and 16 B of committed output.
+    let short = relocated.plan_resume(&mut moving, 87).err().unwrap();
+    assert!(
+        short.to_string().contains("88 Host payload bytes"),
+        "{short:#}"
+    );
+    let plan = relocated.plan_resume(&mut moving, 88)?;
+    assert_eq!(plan.host_copy_bytes(), 88);
+    plan.install()?;
+    assert_eq!(moving.turn(), 1);
+    // Compare the complete canonical cut, including output revision and cursor.
+    let mut resumed = Vec::new();
+    relocated.write_checkpoint(
+        &relocated.checkpoint(&moving)?,
+        scope,
+        &mut resumed,
+        Default::default(),
+    )?;
+    assert_eq!(resumed, file);
+    let live = relocated.run_tensors(&mut moving, inputs(2.)?)?;
+    assert_eq!(
+        live["average"].to_vec_f32()?,
+        expected["average"].to_vec_f32()?
+    );
     let mut state = relocated.read_checkpoint(scope, &mut file.as_slice(), Default::default())?;
     assert_eq!(state.turn(), 1);
     let got = relocated.run_tensors(&mut state, inputs(2.)?)?;
@@ -1426,8 +1471,11 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
         got["average"].to_vec_f32()?,
         expected["average"].to_vec_f32()?
     );
-    let reject = |path: &Path| -> anyhow::Result<()> {
+    let mut reject = |path: &Path| -> anyhow::Result<()> {
         let program = open(path)?;
+        let err = program.plan_resume(&mut moving, u64::MAX).err().unwrap();
+        assert!(err.to_string().contains("package identity"), "{err:#}");
+        assert_eq!(moving.turn(), 2);
         let mut remaining = file.as_slice();
         let error = program
             .read_checkpoint(scope, &mut remaining, Default::default())
