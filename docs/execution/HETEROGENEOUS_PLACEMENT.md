@@ -1741,8 +1741,14 @@ the copy path. Caller inputs and initializers retain their original owners.
   on unified hardware. Native Host buffers use the Host tier.
   Mixed Device placement still requires governed static registration and
   independent compilation for automatic selection. The standard MLX
-  Device factory retains whole-program execution. The mixed unified-memory
-  regression uses a governed test plugin with an MLX placement label.
+  Device factory retains whole-program execution. The [governed MLX
+  factory](../../crates/nxrt-ep-mlx/README.md#resident-device-tensors)
+  supports both whole and mixed plans. The Metal regression compares
+  Neg → Relu → Neg as a single MLX region and with Relu pinned to CPU.
+  For four Float32 elements the single region uploads and reads back
+  16 bytes each with one Flush. The split plan transfers 32 bytes each way
+  with two Flush calls. These are plugin ABI counts. Separate fixtures cover
+  failed readback, capture and refusal to share opaque peer storage.
   Streamed calls share one binding pass for geometry, uploads and output
   loans. Retained lanes reuse the empty Host tables for output slots and
   eager ordered calls. Binding moves exclusive loans into the pending work.

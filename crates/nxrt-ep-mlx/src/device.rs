@@ -69,6 +69,9 @@ impl Drop for Stored {
 struct Allocation {
     layout: Layout,
     entries: BTreeMap<usize, Stored>,
+    // One admission per opaque address range, retained until all offset
+    // entries retire. MLX array handles and their views do not reserve again.
+    _binding: Option<nxrt_ep_api::abi::DeviceBindingLease>,
 }
 
 static ALLOCATIONS: OnceLock<Mutex<BTreeMap<usize, Allocation>>> = OnceLock::new();
@@ -445,14 +448,33 @@ struct Allocator {
     base: ort::OrtAllocator,
     api: *const ort::OrtApi,
     info: *mut ort::OrtMemoryInfo,
+    governor: Option<nxrt_ep_api::abi::ForeignDeviceGovernor>,
 }
 
-unsafe extern "C" fn allocate(_: *mut ort::OrtAllocator, size: usize) -> *mut c_void {
+unsafe extern "C" fn allocate(allocator: *mut ort::OrtAllocator, size: usize) -> *mut c_void {
+    let allocator = unsafe { &*allocator.cast::<Allocator>() };
+    allocate_range(allocator.governor.as_ref(), size)
+}
+
+fn allocate_range(
+    governor: Option<&nxrt_ep_api::abi::ForeignDeviceGovernor>,
+    size: usize,
+) -> *mut c_void {
     let Ok(layout) = Layout::from_size_align(size.max(1), 64) else {
         log::error!(
             "MLX device allocation size {size} exceeds address space; reduce tensor capacity"
         );
         return ptr::null_mut();
+    };
+    let binding = match governor
+        .map(|g| g.reserve_binding(layout.size() as u64))
+        .transpose()
+    {
+        Ok(binding) => binding,
+        Err(error) => {
+            log::error!("MLX cannot admit {size} bytes for a Device binding: {error}");
+            return ptr::null_mut();
+        }
     };
     let data = unsafe { alloc(layout) };
     if data.is_null() {
@@ -469,6 +491,7 @@ unsafe extern "C" fn allocate(_: *mut ort::OrtAllocator, size: usize) -> *mut c_
         Allocation {
             layout,
             entries: BTreeMap::new(),
+            _binding: binding,
         },
     );
     data.cast()
@@ -481,9 +504,10 @@ unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
     match allocations().lock() {
         Ok(mut index) => {
             if let Some(allocation) = index.remove(&(data as usize)) {
-                let layout = allocation.layout;
+                // Never call the host governor while holding the array index.
+                drop(index);
+                unsafe { dealloc(data.cast(), allocation.layout) };
                 drop(allocation);
-                unsafe { dealloc(data.cast(), layout) };
             } else {
                 log::error!(
                     "MLX device Free received an unknown allocation; check tensor ownership"
@@ -502,6 +526,7 @@ unsafe extern "C" fn info(allocator: *const ort::OrtAllocator) -> *const ort::Or
 
 pub(crate) unsafe fn create_allocator(
     api: *const ort::OrtApi,
+    governor: Option<nxrt_ep_api::abi::ForeignDeviceGovernor>,
 ) -> Result<*mut ort::OrtAllocator, MlxError> {
     let memory = unsafe { memory_info(&*api) }?;
     let mut base: ort::OrtAllocator = unsafe { std::mem::zeroed() };
@@ -514,6 +539,7 @@ pub(crate) unsafe fn create_allocator(
         base,
         api,
         info: memory,
+        governor,
     }))
     .cast())
 }
@@ -788,9 +814,7 @@ mod tests {
         let dtype = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
         let values = [1_f32, 2., 3., 4.];
         let array = Array::from_data(values.as_ptr().cast(), &[2, 2], mlx::mlx_dtype__MLX_FLOAT32);
-        // SAFETY: these callbacks ignore their allocator argument. Free
-        // exactly this device token after the last access on this thread.
-        let token = unsafe { allocate(ptr::null_mut(), 32) };
+        let token = allocate_range(None, 32);
         assert!(!token.is_null());
         store(token, 16, dtype, &array).unwrap();
         assert!(load(token, 12, dtype, &[3], Access::HostCopy).is_ok());
@@ -818,6 +842,7 @@ mod tests {
             .is_err()
         );
         assert!(load(token, 16, dtype, &[2, 2], Access::Exact).is_ok());
+        // SAFETY: Free ignores the allocator and this test owns the token.
         unsafe { free(ptr::null_mut(), token) };
     }
 

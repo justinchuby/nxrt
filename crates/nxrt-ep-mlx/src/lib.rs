@@ -94,7 +94,7 @@ pub(crate) fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> 
 pub unsafe extern "C" fn CreateEpFactories(
     registration_name: *const c_char,
     ort_api_base: *const ort::OrtApiBase,
-    default_logger: *const ort::OrtLogger,
+    _default_logger: *const ort::OrtLogger,
     factories: *mut *mut ort::OrtEpFactory,
     max_factories: usize,
     num_factories: *mut usize,
@@ -102,17 +102,13 @@ pub unsafe extern "C" fn CreateEpFactories(
     // Derive a status-capable API up front (outside the guard) so a caught panic can still be
     // reported: prefer the requested version, fall back to the legacy v1 API for the status.
     logging::init();
-    let api_for_status: *const ort::OrtApi = unsafe {
-        let get_api = (*ort_api_base).GetApi.unwrap();
-        let a = get_api(factory::ORT_API_VERSION);
-        if a.is_null() { get_api(1) } else { a }
-    };
+    let api_for_status = unsafe { status_api(ort_api_base) };
     unsafe {
         guard_ffi_status(api_for_status, "CreateEpFactories", || {
             CreateEpFactories_impl(
                 registration_name,
                 ort_api_base,
-                default_logger,
+                None,
                 factories,
                 max_factories,
                 num_factories,
@@ -121,11 +117,19 @@ pub unsafe extern "C" fn CreateEpFactories(
     }
 }
 
+unsafe fn status_api(base: *const ort::OrtApiBase) -> *const ort::OrtApi {
+    unsafe {
+        let get_api = (*base).GetApi.unwrap();
+        let api = get_api(factory::ORT_API_VERSION);
+        if api.is_null() { get_api(1) } else { api }
+    }
+}
+
 #[allow(non_snake_case)]
 unsafe fn CreateEpFactories_impl(
     registration_name: *const c_char,
     ort_api_base: *const ort::OrtApiBase,
-    _default_logger: *const ort::OrtLogger,
+    governed: Option<nxrt_ep_api::abi::ForeignDeviceGovernor>,
     factories: *mut *mut ort::OrtEpFactory,
     max_factories: usize,
     num_factories: *mut usize,
@@ -152,7 +156,7 @@ unsafe fn CreateEpFactories_impl(
         }
 
         mlx::install_error_handler();
-        let factory = match MlxEpFactory::new(registration_name, ort_api, ep_api) {
+        let factory = match MlxEpFactory::new(registration_name, ort_api, ep_api, governed) {
             Ok(factory) => factory,
             Err(status) => return status,
         };
@@ -162,10 +166,85 @@ unsafe fn CreateEpFactories_impl(
     }
 }
 
-/// Free a factory created by `CreateEpFactories`.
+/// Negotiate optional Native callbacks without changing the ORT entry points.
 ///
 /// # Safety
-/// `factory` must have come from `CreateEpFactories`.
+/// The host supplies the initialized header and writable table and diagnostic
+/// storage required by `respond_extensions_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
+    out: *mut nxrt_ep_api::abi::extensions::NxrtEpExtensionsV1,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    use nxrt_ep_api::abi::extensions::{
+        CAP_GOVERNED_FACTORY_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, NxrtEpExtensionsV1,
+        respond_extensions_v1,
+    };
+    // Device mode disables shadow forwarding before Compile. Each successful
+    // batch then owns its plans and callbacks independently of later discovery,
+    // failed compilation and release of another batch on the same EP.
+    extern "C" fn independent() -> u8 {
+        1
+    }
+    let table = if device::enabled() {
+        NxrtEpExtensionsV1 {
+            capabilities: CAP_GOVERNED_FACTORY_V1 | CAP_INDEPENDENT_COMPUTE_INFOS_V1,
+            create_governed_factory: Some(create_governed_factory),
+            independent_compute_infos: Some(independent),
+            ..Default::default()
+        }
+    } else {
+        NxrtEpExtensionsV1::default()
+    };
+    unsafe { respond_extensions_v1(out, error, capacity, table) }
+}
+
+unsafe extern "C" fn create_governed_factory(
+    memory: *const nxrt_ep_api::abi::GovernedDeviceV1,
+    registration_name: *const c_char,
+    base: *const ort::OrtApiBase,
+    out: *mut *mut ort::OrtEpFactory,
+) -> *mut ort::OrtStatus {
+    // SAFETY: Native supplies the same live OrtApiBase and output contract
+    // as CreateEpFactories and lends the governor until this call returns.
+    unsafe {
+        let api = status_api(base);
+        guard_ffi_status(api, "MLX governed factory", || {
+            if out.is_null() {
+                return device::status(
+                    &*api,
+                    "MLX governed factory requires a writable factory output".into(),
+                );
+            }
+            *out = ptr::null_mut();
+            logging::init();
+            let Some(governor) = nxrt_ep_api::abi::ForeignDeviceGovernor::retain(memory) else {
+                return device::status(
+                    &*api,
+                    "MLX requires a live Native device governor. Bind the authority for GPU 0"
+                        .into(),
+                );
+            };
+            if governor.ordinal() != 0 {
+                return device::status(
+                    &*api,
+                    format!(
+                        "MLX cannot bind governed GPU {}. Bind the Native memory authority for GPU 0",
+                        governor.ordinal()
+                    ),
+                );
+            }
+            let mut count = 0;
+            CreateEpFactories_impl(registration_name, base, Some(governor), out, 1, &mut count)
+        })
+    }
+}
+
+/// Free a factory returned through either the ORT or Native entry point.
+///
+/// # Safety
+/// `factory` must have come from this image and still be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *mut ort::OrtStatus {
     unsafe {
@@ -227,6 +306,19 @@ mod ffi_tests {
         } else {
             std::ptr::null()
         }
+    }
+
+    #[test]
+    fn governed_registration_declines_missing_authority_without_publishing_a_factory() {
+        let mut base: ort::OrtApiBase = unsafe { std::mem::zeroed() };
+        base.GetApi = Some(legacy_only_api);
+        let mut factory = std::ptr::dangling_mut();
+        // SAFETY: this test host provides a status API and a writable output.
+        let status = unsafe {
+            super::create_governed_factory(std::ptr::null(), std::ptr::null(), &base, &mut factory)
+        };
+        assert!(!status.is_null());
+        assert!(factory.is_null());
     }
 
     #[test]
