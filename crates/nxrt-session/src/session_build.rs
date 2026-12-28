@@ -1196,14 +1196,16 @@ fn build_selected_for_session_with_failure_phase(
     environment: BuildEnvironment,
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     let options = selected_options(placement, &weights, &environment, false);
-    Executor::build_selected_with_failure_phase(
-        graph,
-        weights,
-        ep,
-        environment,
-        options,
-        Some(&|request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)),
-    )
+    // A whole assignment is as final as one region of a split. Only
+    // candidates can consult session policy about another provider.
+    let authorize = |request: FallbackRequest<'_>| {
+        mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)
+    };
+    let fallback: Option<crate::executor::FallbackAuthorizer<'_>> = match placement.selection {
+        Selection::Assigned(_) => None,
+        Selection::Automatic | Selection::Ordered(_) => Some(&authorize),
+    };
+    Executor::build_selected_with_failure_phase(graph, weights, ep, environment, options, fallback)
 }
 
 /// A finalized placement owns its provider. Do not enter placement again or

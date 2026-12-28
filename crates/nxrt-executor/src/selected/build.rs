@@ -313,26 +313,10 @@ fn needs_source_diagnostics(graph: &Graph) -> bool {
         || graph.subgraphs().values().any(needs_source_diagnostics)
 }
 
-/// A CUDA graph may legitimately delegate unsupported nodes to a CPU fallback
-/// (see [`cuda_fallback_report`]), so an unsupported op is not fatal there; the
-/// check is limited to the terminal (non-CUDA) EP. Only nodes with fully static
-/// declared input shapes are pre-validated: a symbolic/data-dependent shape is
-/// resolved and validated at run time, so pre-checking a contrib op whose
-/// support is shape-conditional would change behavior for valid graphs.
-/// An explicit ordered probe also checks symbolic shapes and unclaimed
-/// control-flow bodies, since declining after execution starts is too late.
-fn reject_unsupported_operators(
-    graph: &Graph,
-    ep: &dyn ExecutionProvider,
-    ordered_probe: bool,
-    coverage: Coverage,
-) -> Result<()> {
-    if ep.device_type() == DeviceType::Cuda {
-        return Ok(());
-    }
-    check_operator_coverage(graph, graph, ep, ordered_probe, "graph", coverage)
-}
-
+/// Validate terminal regions without opening a speculative kernel factory.
+/// A shape-conditional kernel with unresolved inputs is checked at execution.
+/// Ordered candidates must also check symbolic shapes and unclaimed bodies,
+/// since declining after execution starts is too late.
 fn check_operator_coverage(
     graph: &Graph,
     opset_graph: &Graph,
@@ -461,6 +445,17 @@ fn reject_managed_device_strings(
     ep: &dyn ExecutionProvider,
     claims: Option<&nxrt_ep_api::GraphKernelClaims>,
 ) -> Result<()> {
+    if let Some(id) = super::host_strings::producerless_string_outputs(graph).next() {
+        return Err(RuntimeError::UnsupportedModel {
+            reason: format!(
+                "provider '{}' cannot publish graph output '{}' (value#{}): {}. Keep the output on Host",
+                ep.name(),
+                graph.value(id).name.as_deref().unwrap_or("<unnamed>"),
+                id.0,
+                super::host_strings::MANAGED_STRING_DEVICE_DECLINE,
+            ),
+        });
+    }
     // Managed strings have no Device representation, even at a shape that
     // ordinary kernel admission would defer until execution.
     for (node_id, node) in graph.nodes().iter() {
