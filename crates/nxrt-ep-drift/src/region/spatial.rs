@@ -1246,17 +1246,128 @@ pub(crate) fn emit_graph_conv3d_half(
         oc,
     );
     let out_desc = Tensor::new(program.output_shape, Scalar::F32)?;
+    emit_graph_program(
+        builder,
+        &program,
+        input,
+        weights,
+        bias.map(|v| v.0),
+        out_desc,
+    )
+}
+
+impl super::Conv3d {
+    pub(super) fn half_program(
+        &self,
+        subgroup: bool,
+        tensor_ops: bool,
+        bias_dtype: Option<nxrt_ir::DataType>,
+        dtype: nxrt_ir::DataType,
+        packed: bool,
+    ) -> Conv3dProgram {
+        build_conv3d_half_program(
+            subgroup,
+            tensor_ops,
+            self.batch,
+            self.ic,
+            bias_dtype,
+            dtype,
+            packed,
+            self.in_dhw,
+            self.k_dhw,
+            self.out_dhw,
+            self.strides,
+            self.dilations,
+            self.pads,
+            self.oc,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_packed_conv(
+    builder: &mut crate::drift::builder::Builder,
+    subgroup: bool,
+    node: &nxrt_ir::Node,
+    version: u64,
+    inputs: &[crate::drift::builder::Value],
+    shapes: &[Vec<usize>],
+    dtype: nxrt_ir::DataType,
+    output: &[usize],
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let fail = || {
+        nxrt_ep_api::EpError::KernelFailed("Drift packed Conv needs matching dense half input, filter, optional bias and output geometry".into())
+    };
+    let c = super::Conv2d::new(node, version, shapes)
+        .and_then(|c| super::packed_conv(&c, shapes))
+        .ok_or_else(fail)?;
+    if output != c.output
+        || inputs.len() != shapes.len()
+        || inputs
+            .iter()
+            .zip(shapes)
+            .any(|(v, s)| v.shape() != [1, 1, 1, (s.iter().product::<usize>() / 2) as i32])
+    {
+        return Err(fail());
+    }
+    let program = c.half_program(
+        subgroup,
+        builder.supports_tensor_ops()?,
+        c.has_bias.then_some(dtype),
+        dtype,
+        true,
+    );
+    let count = output.iter().product::<usize>();
+    let target = Tensor::new([1, 1, 1, (count / 2) as i32], Scalar::I32)?;
+    let [input, weights, rest @ ..] = inputs else {
+        return Err(fail());
+    };
+    if program.direct {
+        return emit_graph_program(builder, &program, input, weights, rest.first(), target);
+    }
+    // Partial vectors and devices without native half MMA retain the same
+    // FP32 staging boundaries as the standalone packed convolution.
+    let src = Tensor::new([c.batch, c.ic, c.in_dhw[1], c.in_dhw[2]], Scalar::F32)?;
+    let x = crate::cast::emit_graph_packed_float(
+        builder,
+        input,
+        dtype,
+        src,
+        shapes[0].iter().product(),
+        true,
+    )?;
+    let y = emit_graph_program(
+        builder,
+        &program,
+        &x,
+        weights,
+        rest.first(),
+        Tensor::new(program.output_shape, Scalar::F32)?,
+    )?;
+    crate::cast::emit_graph_packed_float(builder, &y, dtype, target, count, false)
+}
+
+fn emit_graph_program(
+    builder: &mut crate::drift::builder::Builder,
+    program: &Conv3dProgram,
+    input: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    bias: Option<&crate::drift::builder::Value>,
+    out_desc: crate::drift::builder::Tensor,
+) -> Result<crate::drift::builder::Value> {
     let (grid, group) = match program.workgroup {
         Some((g, wg)) => (Some([g[0] as u32, g[1] as u32, g[2] as u32]), Some(wg)),
         None => (None, None),
     };
     let mut sh_ins: Vec<(&std::ffi::CStr, &crate::drift::builder::Value)> =
         vec![(c"src", input), (c"weights", weights)];
-    if let Some((b, _)) = bias {
+    if let Some(b) = bias {
         sh_ins.push((c"bias", b));
     }
-    // SAFETY: coordinates and packed weight/bias indices are validated against
-    // exact `[batch, ic, id*ih, iw]`, `[oc, ic, kd, kh, kw]`, and `[batch, oc, od*oh, ow]` extents.
+    // SAFETY: Both callers validate dense logical extents and packed filter
+    // and bias spans. Direct programs require complete input and output
+    // vectors in flat words. Staged programs use the matching FP32 shapes.
     let res = unsafe {
         builder.shader(
             &program.code,
