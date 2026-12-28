@@ -151,9 +151,23 @@ pub trait FeedbackDrain {
     fn discard(self: Box<Self>) -> Result<()>;
 }
 
-/// One accepted submission. Only finish may expose a successor.
+/// Private, completed result. Only a compatible provider can interpret
+/// the immutable ordinary outputs. They independently pin their storage.
+pub struct ResidentFeedback {
+    pub state: Box<dyn FeedbackSnapshot>,
+    pub outputs: Box<dyn Any>,
+}
+
+/// One accepted submission. Only successful completion may expose a successor.
 pub trait FeedbackSubmission: FeedbackDrain {
     fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>>;
+    /// Wait for success without materializing Host outputs. A provider
+    /// without this capability retires the submission and returns None.
+    fn finish_resident(self: Box<Self>) -> Result<Option<ResidentFeedback>> {
+        self.discard()?;
+        Ok(None)
+    }
+
     /// Give up the result and transfer the leases to a movable drain
     /// without waiting. Thread-affine providers return `Err(self)` intact.
     fn try_into_drain(
@@ -209,6 +223,20 @@ pub trait FixedBundleKernel {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
     ) -> Result<Box<dyn FeedbackSnapshot>>;
+    /// Bind completed ordinary outputs directly, with one source index
+    /// per ordinary input in graph order. Check the opaque output type,
+    /// indices, layout, access and funding independently of the local base.
+    /// Retain every borrowed allocation through retirement. No payload
+    /// copies or implicit staging. None declines without submitting work.
+    fn submit_resident(
+        &mut self,
+        _base: &dyn FeedbackSnapshot,
+        _outputs: &dyn Any,
+        _indices: &[usize],
+    ) -> Result<Option<Box<dyn FeedbackSubmission>>> {
+        Ok(None)
+    }
+
     fn submit(
         &mut self,
         base: &dyn FeedbackSnapshot,

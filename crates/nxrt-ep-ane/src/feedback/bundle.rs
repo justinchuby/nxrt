@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_ep_api::state_region::{
     FeedbackDrain, FeedbackSnapshot, FeedbackSubmission, FixedBundleCompiler, FixedBundleFactory,
-    FixedBundleKernel, StateSupport,
+    FixedBundleKernel, ResidentFeedback, StateSupport,
 };
 use nxrt_ir::state::FixedBundleFeedback;
 use std::{any::Any, time::Duration};
@@ -122,6 +122,19 @@ impl FixedBundleFactory for PreparedFeedback {
     }
 }
 
+fn compatible(grant: Option<&ResourceGrant>, funding: Option<&ResourceFunding>) -> bool {
+    match (grant, funding) {
+        (Some(grant), Some(funding)) => grant.shares_physical_authority(funding),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+struct LaneOutputs {
+    lane: Arc<Lane>,
+    dtype: DataType,
+}
+
 impl Layout {
     fn accepts_bank(
         &self,
@@ -131,10 +144,8 @@ impl Layout {
     ) -> bool {
         // Always prove compatibility against the original allocation.
         // A previous importer may have needed less trailing padding.
-        match (&bank.grant, funding) {
-            (Some(grant), Some(funding)) if grant.shares_physical_authority(funding) => {}
-            (None, None) => {}
-            _ => return false,
+        if !compatible(bank.grant.as_ref(), funding) {
+            return false;
         }
         // The allocation-time proof is positional. A permutation can
         // change both shape and padding even between sibling instances.
@@ -193,6 +204,45 @@ impl FixedBundleKernel for AneFeedback {
     ) -> Result<Box<dyn FeedbackSnapshot>> {
         Ok(Box::new(self.stage(local(base)?, inputs, outputs)?))
     }
+    fn submit_resident(
+        &mut self,
+        base: &dyn FeedbackSnapshot,
+        outputs: &dyn Any,
+        indices: &[usize],
+    ) -> Result<Option<Box<dyn FeedbackSubmission>>> {
+        let Some(source) = outputs.downcast_ref::<LaneOutputs>() else {
+            return Ok(None);
+        };
+        let lane = &source.lane;
+        if indices.len() != self.prepared.input_count
+            || indices.iter().any(|&i| i >= lane.outputs.len())
+            || !compatible(
+                lane.grant.as_ref(),
+                self.prepared.provider.feedback_funding.as_ref(),
+            )
+        {
+            return Ok(None);
+        }
+        for feed in &self.prepared.feeds {
+            if let Port::Host(i) = self.prepared.inputs[feed.index] {
+                let out = &lane.outputs[indices[i]];
+                if out.restore_nan
+                    || feed.transform.is_some()
+                    || feed.dtype != source.dtype
+                    || feed.shape != out.shape
+                    || feed.spec.validate(&out.data).is_err()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(Box::new(self.enqueue(
+            local(base)?,
+            Inputs::Resident(lane, indices),
+            None,
+        )?)))
+    }
+
     fn submit(
         &mut self,
         base: &dyn FeedbackSnapshot,
@@ -214,6 +264,14 @@ impl FeedbackDrain for PendingAneFeedback {
 impl FeedbackSubmission for PendingAneFeedback {
     fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> Result<Box<dyn FeedbackSnapshot>> {
         Ok(Box::new((*self).finish(outputs)?))
+    }
+    fn finish_resident(self: Box<Self>) -> Result<Option<ResidentFeedback>> {
+        let (state, lane) = self.into_resident()?;
+        let dtype = state.layout.dtype;
+        Ok(Some(ResidentFeedback {
+            state: Box::new(state),
+            outputs: Box::new(LaneOutputs { lane, dtype }),
+        }))
     }
     fn try_into_drain(
         self: Box<Self>,

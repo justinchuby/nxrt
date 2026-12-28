@@ -194,6 +194,22 @@ impl FixedBundleKernel for Driver {
         base.read(outputs)?;
         Ok(self.successor(base))
     }
+    fn submit_resident(
+        &mut self,
+        base: &dyn FeedbackSnapshot,
+        outputs: &dyn std::any::Any,
+        indices: &[usize],
+    ) -> EpResult<Option<Box<dyn FeedbackSubmission>>> {
+        let source = outputs.downcast_ref::<Snapshot>().unwrap();
+        let state = (base as &dyn std::any::Any)
+            .downcast_ref::<Snapshot>()
+            .unwrap();
+        assert!(Arc::ptr_eq(&source.0, &state.0));
+        if indices != [1, 0] {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(transition::Submitted(self.successor(base)))))
+    }
     fn submit(
         &mut self,
         base: &dyn FeedbackSnapshot,

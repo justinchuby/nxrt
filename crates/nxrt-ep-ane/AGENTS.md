@@ -13,7 +13,7 @@ Keep fixed IOSurface feedback banks, in-flight leases and layout checks inside t
 Share loaded code and immutable feed descriptions across feedback instances. Keep request mappings and grants private to each instance.
 Probe live bindings and the minimum IOSurface budget before claiming fixed-bundle feedback.
 For funded feedback, reserve page-rounded Host capacity once per bank and lane.
-Retain grants through device completion and the last pinned surface.
+Retain grants through device completion and the last pinned surface. Bind compatible ordinary outputs directly only with a producer lane lease and request mappings scoped to the consumer submission.
 The caller owns version selection, publication and cross-plan transfers.
 
 - Within its admission scope, the EP may select, rewrite, fuse, lower, or compile graph regions in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep ANE-specific optimizations out of the generic runtime.

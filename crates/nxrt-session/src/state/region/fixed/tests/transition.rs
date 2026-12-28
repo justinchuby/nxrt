@@ -190,6 +190,19 @@ impl FeedbackDrain for Submitted {
 }
 
 impl FeedbackSubmission for Submitted {
+    fn finish_resident(
+        self: Box<Self>,
+    ) -> EpResult<Option<nxrt_ep_api::state_region::ResidentFeedback>> {
+        let Some(snapshot) = (&*self.0 as &dyn std::any::Any).downcast_ref::<Snapshot>() else {
+            return Ok(None);
+        };
+        let outputs = Box::new(snapshot.clone());
+        Ok(Some(nxrt_ep_api::state_region::ResidentFeedback {
+            state: self.0,
+            outputs,
+        }))
+    }
+
     fn finish(self: Box<Self>, outputs: &mut [TensorMut]) -> EpResult<Box<dyn FeedbackSnapshot>> {
         self.0.read(outputs)?;
         Ok(self.0)

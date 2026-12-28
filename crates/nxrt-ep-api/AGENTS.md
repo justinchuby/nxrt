@@ -5,7 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Share immutable runtime resources by weight identity. Leave verification and caching of source mapping digests to the loader.
 - Let providers offer reusable fixed-bundle code with independent request bindings. Keep model caching and request ownership out of the contract layer.
-- Define the optional in-process fixed-bundle compiler, storage report, snapshot and submission contracts. Require explicit provider consent for bit-exact transfer and movable completion waits. Keep concrete buffers and synchronization inside the provider.
+- Define the optional in-process fixed-bundle compiler, storage report, snapshot and submission contracts. Require explicit provider consent for bit-exact transfer, direct resident outputs and movable completion waits. Keep concrete buffers and synchronization inside the provider.
 - Expose runtime quarantine separately from stream idleness. A health check on an already fenced Device result grants no new submission or transfer rights.
 - Provide checked Host staging for a compiled Device input. Run caller fills outside the transaction lock and keep their owned bytes through synchronous upload or quarantine. Leave state shape and migration policy with the caller.
 - Check completed Device inputs against the issuing runtime and the resolved consumer port before transfer. Keep transfer provenance, synchronous staging and quarantine with the owning runtime. Share read-only backing only within that exact runtime.

@@ -741,6 +741,79 @@ fn linked_pair(owner: &BundleOwner) -> Result<(BoundInvocation, FixedBundleProgr
 }
 
 #[test]
+fn resident_links_validate_names_authority_and_retire_declines() -> Result<()> {
+    let owner = BundleOwner::new();
+    let (_, mut first) = linked_pair(&owner)?;
+    let (_, mut last) = linked_pair(&owner)?;
+    let (_, mut foreign) = linked_pair(&BundleOwner::new())?;
+    let head = StateHandle::new(first.seed(&[view(&[7; 4]), view(&[2; 4])])?);
+    let old = head.pin()?;
+    let host = HostTensorAllocator::standalone();
+    let mut start = || {
+        first.plan_step(head.reserve(old.version())?)?.submit(
+            &host,
+            ResidentTransferLimits {
+                host_staging: 0,
+                device_inputs: 0,
+            },
+            &[view(&[0; 4]), view(&[1; 4])],
+        )
+    };
+    let frame = TensorLink {
+        output: "right",
+        input: "frame",
+    };
+    let bias = TensorLink {
+        output: "left",
+        input: "bias",
+    };
+    let links = [frame, bias];
+    for (invalid, reason) in [
+        (&[frame][..], "missing"),
+        (&[frame, frame], "duplicate"),
+        (
+            &[
+                frame,
+                TensorLink {
+                    output: "a_next",
+                    ..bias
+                },
+            ],
+            "unknown fixed output",
+        ),
+        (
+            &[frame, TensorLink { input: "a", ..bias }],
+            "unknown fixed input",
+        ),
+        (
+            &[
+                frame,
+                TensorLink {
+                    output: "right",
+                    ..bias
+                },
+            ],
+            "submit_for_link",
+        ),
+    ] {
+        let err = start()?.then_resident(&mut last, invalid).err().unwrap();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    assert!(start()?.then_resident(&mut foreign, &links).is_err());
+    let pending = start()?.then_resident(&mut last, &links)?;
+    drop(first);
+    drop(last);
+    assert!(std::ptr::eq(head.pin()?.get(), old.get()));
+    let mut values = [[0; 4]; 2];
+    let new = pending
+        .finish(&mut values.each_mut().map(output))?
+        .publish()?;
+    assert_eq!(values, [[7; 4], [2; 4]]);
+    assert_eq!(new.version().epoch(), 1);
+    Ok(())
+}
+
+#[test]
 fn linked_fixed_steps_share_state_and_reject_cancelled_results() -> Result<()> {
     let owner = BundleOwner::new();
     let (_, mut first) = linked_pair(&owner)?;
