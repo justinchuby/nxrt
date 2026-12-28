@@ -244,6 +244,14 @@ impl ExecutionProvider for CudaExecutionProvider {
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
+    fn lower_capacity_appends(
+        &self,
+        graph: &mut Graph,
+        eligible: fn(&Graph) -> std::collections::HashSet<NodeId>,
+    ) -> bool {
+        crate::kernels::kv_cache_capacity_append::lower(graph, self, eligible)
+    }
+
     fn prepare_weights(
         &self,
         _ctx: &nxrt_ir::graph_rewrite::PassContext,

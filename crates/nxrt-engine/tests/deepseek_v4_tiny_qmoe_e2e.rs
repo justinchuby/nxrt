@@ -341,29 +341,12 @@ fn deepseek_v4_tiny_native_cpu_eager_decode_locks_anchor_ids() -> anyhow::Result
 /// variant of the original crash (an ever-growing, wrong output length)
 /// rather than becoming capture-safe.
 ///
-/// The fix is `rewrite_kv_capacity_appends`
-/// (`nxrt-session/src/executor/build.rs`), invoked from `place_graph`
-/// right after EP-scoped passes run. It structurally identifies every
-/// KV-cache-growth `Concat` the existing #1838 mask-cone classifier already
-/// proves capacity-safe (`geometry::kv_capacity_write_eligible_concats` --
-/// unchanged from #1838, generalized there to cover both the K-role
-/// `Add(score, mask)` chain and a new forward V-role `Softmax` -> `MatMul`
-/// walk) and, only when the active EP's `supports_op` actually accepts the
-/// new op (a per-candidate capability gate, not a model/op-name allowlist),
-/// replaces it in place with `pkg.nxrt._private::KvCacheCapacityAppend`. That op's CUDA
-/// kernel (`nxrt-ep-cuda/src/kernels/kv_cache_capacity_append.rs`)
-/// resolves the one legitimately step-varying quantity -- the destination
-/// row -- from `position_ids`'s *device memory contents* at execute time,
-/// instead of baking it into host-side launch parameters the way `Concat`'s
-/// grid-size-from-logical-length launch does; every other launch parameter
-/// stays frozen across replays, which is what makes the captured graph
-/// replay-safe as the logical length grows. `geometry.rs::kernel_input_uses_
-/// physical_capacity` was extended with a matching arm so the capture-
-/// eligibility predicate itself recognizes the rewritten op the same way it
-/// already recognized `Attention`/`GroupQueryAttention`/`pkg.nxrt._private::IndexShare`.
-/// No DeepSeek-specific branch exists anywhere in this path: CPU (which has
-/// no such kernel) leaves the `Concat` untouched and remains exactly as
-/// eager as before.
+/// The CUDA EP requests the executor's mask-flow proof on its stabilized
+/// private graph. Its `kernels::kv_cache_capacity_append::lower` checks the
+/// sequence axis and kernel contract, then replaces eligible key and value
+/// appends with `pkg.nxrt._private::KvCacheCapacityAppend`. The kernel reads
+/// the destination row from `position_ids` on device. The launch geometry
+/// stays fixed while the logical sequence grows. CPU retains ordinary Concat.
 ///
 /// GLM-5.2's own concat/logical decode form
 /// (`glm_tiny_qmoe_native_cuda_e2e.rs`'s `..._declines_capture` test)
@@ -407,7 +390,7 @@ fn deepseek_v4_tiny_native_cuda_matches_cpu() -> anyhow::Result<()> {
         "S3 capacity emission must make whole-step capture succeed outright -- any \
          runtime capture-attempt fallback here is a regression, not an expected cost"
     );
-    // S3 capacity emission (`rewrite_kv_capacity_appends`) makes this fixture's
+    // CUDA capacity lowering makes this fixture's
     // decomposed KV-cache growth capture-eligible: see the doc comment above.
     // A regression back to `captures == 0` would mean either the rewrite no
     // longer fires (e.g. the CUDA EP stopped advertising

@@ -6266,18 +6266,13 @@ fn kv_capacity_eligible_concats_is_empty_when_mask_cone_is_rejected() {
     );
 }
 
-/// A minimal test-double `ExecutionProvider` for exercising
-/// [`rewrite_kv_capacity_appends`] in isolation: it wraps a real
-/// `CpuExecutionProvider` for everything (so `supports_op` still gives
-/// truthful answers for ordinary ops, `Graph::validate()`-adjacent behavior
-/// stays realistic, etc.), and overrides only the one decision this pass
-/// actually asks of an EP — whether `pkg.nxrt._private::KvCacheCapacityAppend` is
-/// supported — via a constructor flag. This directly models the real
-/// contract: CPU (accept = false) leaves every candidate Concat untouched;
-/// CUDA (accept = true) is the only EP that has ever registered the kernel.
+/// Exercise the real CUDA lowering with a host-only provider. Registering
+/// the kernel and requesting a graph rewrite are independent decisions.
 struct KvCapacityAppendTestEp {
     cpu: CpuExecutionProvider,
     accept_capacity_append: bool,
+    lower_appends: bool,
+    lowered: AtomicBool,
 }
 
 impl KvCapacityAppendTestEp {
@@ -6287,11 +6282,24 @@ impl KvCapacityAppendTestEp {
         Self {
             cpu,
             accept_capacity_append,
+            lower_appends: true,
+            lowered: AtomicBool::new(false),
         }
     }
 }
 
 impl ExecutionProvider for KvCapacityAppendTestEp {
+    fn lower_capacity_appends(
+        &self,
+        graph: &mut Graph,
+        eligible: fn(&Graph) -> std::collections::HashSet<NodeId>,
+    ) -> bool {
+        let changed = self.lower_appends
+            && nxrt_ep_cuda::kernels::kv_cache_capacity_append::lower(graph, self, eligible);
+        self.lowered.store(changed, Ordering::Relaxed);
+        changed
+    }
+
     fn name(&self) -> &str {
         "kv_capacity_append_test_ep"
     }
@@ -6321,6 +6329,11 @@ impl ExecutionProvider for KvCapacityAppendTestEp {
         layouts: &[TensorLayout],
     ) -> KernelMatch {
         if op.domain() == "pkg.nxrt._private" && op.op_type == "KvCacheCapacityAppend" {
+            // Simulate a final coverage decline after the provider's
+            // initial capability check accepted both append sites.
+            if self.lowered.load(Ordering::Relaxed) {
+                return KernelMatch::unsupported("fixture declined the lowered append");
+            }
             return if self.accept_capacity_append {
                 KernelMatch::Supported {
                     workspace_planning: nxrt_ep_api::WorkspacePlanning::Metadata,
@@ -6382,7 +6395,7 @@ impl ExecutionProvider for KvCapacityAppendTestEp {
 /// operand shapes to a realistic rank-4 `[batch, heads, capacity/1,
 /// head_dim]` physical layout and stamps its mandatory `axis` attribute to
 /// `2` (the sequence axis) — the shape/axis precondition
-/// [`rewrite_kv_capacity_appends`] now requires before it will rewrite a
+/// [`nxrt_ep_cuda::kernels::kv_cache_capacity_append::lower`] now requires before it will rewrite a
 /// candidate `Concat` (see that function's axis-normalization comment). The
 /// rest of the cone (`mask`/`score`/`softmax`/etc.) is deliberately left at
 /// its placeholder rank-1 `[1]` shape: the classifier's proof and the pass's
@@ -6410,7 +6423,7 @@ fn shape_kv_growth_concat_as_rank4_axis2(graph: &mut Graph, concat_id: NodeId) {
 
 /// Adds a `position_ids` graph input to
 /// [`decomposed_kv_growth_score_and_value_graph`]'s cone — the load-bearing
-/// signal [`rewrite_kv_capacity_appends`] requires before it will even run
+/// signal [`nxrt_ep_cuda::kernels::kv_cache_capacity_append::lower`] requires before it will even run
 /// the classifier — and shapes both KV-growth `Concat`s (see
 /// [`shape_kv_growth_concat_as_rank4_axis2`]) to satisfy the rewrite's
 /// rank-4/axis-2 precondition. Returns the same tuple plus the new value id.
@@ -6425,6 +6438,102 @@ fn decomposed_kv_growth_cone_with_position_ids() -> (Graph, NodeId, NodeId, Valu
     (graph, key_concat_id, value_concat_id, position_ids)
 }
 
+#[test]
+fn capacity_append_final_coverage_checks_the_lowered_graph() {
+    let (mut graph, key, value, _) = decomposed_kv_growth_cone_with_position_ids();
+    for name in ["current_key", "current_value", "q"] {
+        let id = graph
+            .values()
+            .iter()
+            .find(|(_, v)| v.name.as_deref() == Some(name))
+            .unwrap()
+            .0;
+        graph.add_input(id);
+    }
+    for admission in [RegionAdmission::Assigned, RegionAdmission::Candidate] {
+        let error = Executor::build_selected(
+            graph.clone(),
+            Arc::new(WeightStore::new()),
+            Arc::new(KvCapacityAppendTestEp::new(true)),
+            BuildEnvironment {
+                load_limits: Default::default(),
+                node_state_scope: None,
+                fallback_ep: None,
+                execution_resources: None,
+                model_path: None,
+                shared_weights: None,
+            },
+            SelectedBuildOptions {
+                preallocated_outputs: false,
+                pass_context: nxrt_ir::graph_rewrite::PassContext::new(),
+                require_cuda: false,
+                log_growing_symbols: false,
+                ordered_probe: true,
+                preserve_single_opset: false,
+                child_compiler: test_build::child_compiler(false),
+                default_host_provider: None,
+            },
+            admission,
+        )
+        .err()
+        .expect("the selected program must decline before creating a kernel");
+        assert!(
+            matches!(&error, RuntimeError::OrderedProviderDeclined { reason }
+            if reason.contains("fixture declined the lowered append") && reason.contains("KvCacheCapacityAppend")),
+            "{error}"
+        );
+        for id in [key, value] {
+            assert_eq!(graph.node(id).op_type, "Concat");
+        }
+        assert!(!graph.opset_imports().contains_key(nxrt_ir::RUNTIME_DOMAIN));
+    }
+}
+
+#[test]
+fn capacity_append_kernel_registration_does_not_request_a_rewrite() {
+    let (mut graph, key, value, _) = decomposed_kv_growth_cone_with_position_ids();
+    let mut ep = KvCapacityAppendTestEp::new(true);
+    ep.lower_appends = false;
+    assert!(!ep.cpu.lower_capacity_appends(&mut graph, |_| {
+        panic!("providers without capacity lowering must skip the mask walk")
+    }));
+    assert!(!prepare_capacity_appends(
+        &mut graph,
+        &ep,
+        &nxrt_ir::graph_rewrite::PassContext::new()
+    ));
+    for id in [key, value] {
+        assert_eq!(graph.node(id).op_type, "Concat");
+    }
+    assert!(!graph.opset_imports().contains_key(nxrt_ir::RUNTIME_DOMAIN));
+}
+
+#[test]
+fn capacity_append_respects_fixed_and_export_transactions() {
+    use nxrt_ir::graph_rewrite::PassContext;
+    let (mut graph, key, value, _) = decomposed_kv_growth_cone_with_position_ids();
+    let ep = KvCapacityAppendTestEp::new(true);
+    for ctx in [
+        PassContext::new().with_required_only(),
+        PassContext::new().with_folding_only(),
+        PassContext::new().with_preserved_opsets(),
+        PassContext::new().with_serializable_graph(),
+    ] {
+        assert!(!prepare_capacity_appends(&mut graph, &ep, &ctx));
+        assert!(!graph.opset_imports().contains_key(nxrt_ir::RUNTIME_DOMAIN));
+    }
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 2);
+    assert!(!prepare_capacity_appends(
+        &mut graph,
+        &ep,
+        &PassContext::new()
+    ));
+    assert_eq!(graph.opset_imports()[nxrt_ir::RUNTIME_DOMAIN], 2);
+    for id in [key, value] {
+        assert_eq!(graph.node(id).op_type, "Concat");
+    }
+}
+
 /// The core positive case: given a cone with both a K-role and a V-role
 /// KV-cache-growth `Concat` (both proven eligible by the classifier), a
 /// `position_ids` input, and an EP that accepts the new op, both Concats must
@@ -6432,14 +6541,31 @@ fn decomposed_kv_growth_cone_with_position_ids() -> (Graph, NodeId, NodeId, Valu
 /// `NodeId`, inputs `[past, current, position_ids]`, output unchanged — and
 /// the `pkg.nxrt._private` opset-import must be recorded.
 #[test]
-fn rewrite_kv_capacity_appends_rewrites_every_eligible_concat_when_ep_supports_the_op() {
+fn cuda_capacity_append_rewrites_every_eligible_concat_when_ep_supports_the_op() {
     let (mut graph, key_concat_id, value_concat_id, position_ids) =
         decomposed_kv_growth_cone_with_position_ids();
+    graph
+        .node_mut(key_concat_id)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(-2));
+    let original = graph.clone();
     let ep = KvCapacityAppendTestEp::new(true);
 
-    let rewritten = rewrite_kv_capacity_appends(&mut graph, &ep);
+    let rewritten =
+        prepare_capacity_appends(&mut graph, &ep, &nxrt_ir::graph_rewrite::PassContext::new());
 
     assert!(rewritten, "an eligible cone with a supporting EP must fire");
+    assert!(!prepare_capacity_appends(
+        &mut graph,
+        &ep,
+        &nxrt_ir::graph_rewrite::PassContext::new()
+    ));
+    assert_eq!(graph.inputs(), original.inputs());
+    assert_eq!(graph.outputs(), original.outputs());
+    for id in [key_concat_id, value_concat_id] {
+        assert_eq!(graph.node(id).outputs(), original.node(id).outputs());
+        assert_eq!(original.node(id).op_type, "Concat");
+    }
     for (id, expected_past_name, expected_current_name) in [
         (key_concat_id, "past_key", "current_key"),
         (value_concat_id, "past_value", "current_value"),
@@ -6496,7 +6622,7 @@ fn rewrite_kv_capacity_appends_rewrites_every_eligible_concat_when_ep_supports_t
 /// physical dimension. Covers both an explicit non-2 axis and a negative
 /// axis that normalizes away from 2.
 #[test]
-fn rewrite_kv_capacity_appends_is_a_no_op_when_concat_axis_is_not_the_sequence_axis() {
+fn cuda_capacity_append_is_a_no_op_when_concat_axis_is_not_the_sequence_axis() {
     for wrong_axis in [1_i64, -1_i64] {
         let (mut graph, key_concat_id, value_concat_id, _position_ids) =
             decomposed_kv_growth_cone_with_position_ids();
@@ -6510,7 +6636,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_concat_axis_is_not_the_sequence_a
         // correctly-shaped value-role Concat below is rewritten), so this
         // test asserts on the per-node outcome, not the pass's aggregate
         // "did anything change" return value.
-        rewrite_kv_capacity_appends(&mut graph, &ep);
+        prepare_capacity_appends(&mut graph, &ep, &nxrt_ir::graph_rewrite::PassContext::new());
 
         assert_eq!(
             graph.node(key_concat_id).op_type,
@@ -6534,7 +6660,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_concat_axis_is_not_the_sequence_a
 /// to even ask about, so the rewrite must leave it as a plain `Concat`
 /// regardless of what its `axis` attribute says.
 #[test]
-fn rewrite_kv_capacity_appends_is_a_no_op_when_past_is_not_rank4() {
+fn cuda_capacity_append_is_a_no_op_when_past_is_not_rank4() {
     let (mut graph, key_concat_id, value_concat_id, _position_ids) =
         decomposed_kv_growth_cone_with_position_ids();
     let past = graph.node(key_concat_id).inputs()[0].unwrap();
@@ -6545,7 +6671,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_past_is_not_rank4() {
 
     // As above: the sibling value-role Concat is still rank-4/axis-2 and is
     // legitimately rewritten, so only the per-node outcome is asserted.
-    rewrite_kv_capacity_appends(&mut graph, &ep);
+    prepare_capacity_appends(&mut graph, &ep, &nxrt_ir::graph_rewrite::PassContext::new());
 
     assert_eq!(
         graph.node(key_concat_id).op_type,
@@ -6566,12 +6692,13 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_past_is_not_rank4() {
 /// capability-gated rewrite instead of a model/op allowlist that assumes the
 /// kernel always exists.
 #[test]
-fn rewrite_kv_capacity_appends_is_a_no_op_when_ep_does_not_support_the_op() {
+fn cuda_capacity_append_is_a_no_op_when_ep_does_not_support_the_op() {
     let (mut graph, key_concat_id, value_concat_id, _position_ids) =
         decomposed_kv_growth_cone_with_position_ids();
     let ep = KvCapacityAppendTestEp::new(false);
 
-    let rewritten = rewrite_kv_capacity_appends(&mut graph, &ep);
+    let rewritten =
+        prepare_capacity_appends(&mut graph, &ep, &nxrt_ir::graph_rewrite::PassContext::new());
 
     assert!(
         !rewritten,
@@ -6600,7 +6727,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_ep_does_not_support_the_op() {
 /// must bail before even consulting the classifier, leaving every Concat
 /// untouched.
 #[test]
-fn rewrite_kv_capacity_appends_is_a_no_op_without_a_position_ids_input() {
+fn cuda_capacity_append_is_a_no_op_without_a_position_ids_input() {
     let (mut graph, _mask, key_concat_id, value_concat_id) =
         decomposed_kv_growth_score_and_value_graph();
     assert!(
@@ -6612,7 +6739,8 @@ fn rewrite_kv_capacity_appends_is_a_no_op_without_a_position_ids_input() {
     );
     let ep = KvCapacityAppendTestEp::new(true);
 
-    let rewritten = rewrite_kv_capacity_appends(&mut graph, &ep);
+    let rewritten =
+        prepare_capacity_appends(&mut graph, &ep, &nxrt_ir::graph_rewrite::PassContext::new());
 
     assert!(
         !rewritten,
@@ -6630,7 +6758,7 @@ fn rewrite_kv_capacity_appends_is_a_no_op_without_a_position_ids_input() {
 /// granted merely because a `Concat` and `position_ids` happen to coexist in
 /// the graph.
 #[test]
-fn rewrite_kv_capacity_appends_is_a_no_op_when_classifier_rejects_the_cone() {
+fn cuda_capacity_append_is_a_no_op_when_classifier_rejects_the_cone() {
     let (mut graph, mask, _kv_growth_score) = decomposed_kv_growth_score_graph();
     let foreign_score =
         graph.create_named_value("foreign_score", DataType::Float32, static_shape([1]));
@@ -6657,7 +6785,8 @@ fn rewrite_kv_capacity_appends_is_a_no_op_when_classifier_rejects_the_cone() {
     );
     let ep = KvCapacityAppendTestEp::new(true);
 
-    let rewritten = rewrite_kv_capacity_appends(&mut graph, &ep);
+    let rewritten =
+        prepare_capacity_appends(&mut graph, &ep, &nxrt_ir::graph_rewrite::PassContext::new());
 
     assert!(
         !rewritten,
