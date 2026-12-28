@@ -7,6 +7,8 @@ struct PatternGraphEp {
     cpu: CpuExecutionProvider,
     claims: AtomicUsize,
     claim_queries: AtomicUsize,
+    if_queries: AtomicUsize,
+    if_states: AtomicUsize,
     leaf_alignments: std::sync::Mutex<Vec<usize>>,
     reject_contiguous: bool,
     probe: bool,
@@ -26,6 +28,8 @@ impl PatternGraphEp {
             cpu,
             claims: AtomicUsize::new(0),
             claim_queries: AtomicUsize::new(0),
+            if_queries: AtomicUsize::new(0),
+            if_states: AtomicUsize::new(0),
             leaf_alignments: std::sync::Mutex::default(),
             reject_contiguous: false,
             probe: false,
@@ -223,7 +227,21 @@ impl ExecutionProvider for PatternGraphEp {
         self.cpu.get_kernel(op, shapes, opset)
     }
 
+    fn create_node_run_state(
+        &self,
+        node: &Node,
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        if node.op_type == "If" {
+            self.if_states.fetch_add(1, Ordering::Relaxed);
+        }
+        self.cpu.create_node_run_state(node, opset)
+    }
+
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        if graph.nodes().values().any(|node| node.op_type == "If") {
+            self.if_queries.fetch_add(1, Ordering::Relaxed);
+        }
         use nxrt_ir::pattern::{MatchBudgetScope, MatchOptions, MatchSession};
         self.claim_queries.fetch_add(1, Ordering::Relaxed);
         if self.data_dependent_rows {
@@ -580,6 +598,72 @@ fn final_coverage_drives_kernel_ownership_and_workspace_without_a_second_probe()
         );
         check();
     }
+}
+
+#[test]
+fn state_inventory_uses_the_selected_control_flow_owner() {
+    for claimed in [false, true] {
+        let mut provider = PatternGraphEp::new(false);
+        if !claimed {
+            provider.claim_override = Some(Vec::new());
+        }
+        let ep = Arc::new(provider);
+        let mut executor = crate::session_build::build(
+            if_graph(),
+            Arc::new(WeightStore::new()),
+            ep.clone(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let check = || {
+            assert_eq!(
+                (
+                    ep.if_queries.load(Ordering::Relaxed),
+                    ep.if_states.load(Ordering::Relaxed)
+                ),
+                (1, usize::from(claimed)),
+                "the final If claim must also decide who supplies semantic state, claimed={claimed}"
+            );
+        };
+        check();
+        let x = Tensor::from_f32(&[2], &[3., -4.]).unwrap();
+        for flag in [true, false, true] {
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(flag)]).unwrap();
+            let output = executor
+                .run(&[("x", &x), ("condition", &condition)])
+                .unwrap();
+            assert_eq!(
+                output[0].to_vec_f32(),
+                [3., -4.].repeat(if flag { 1 } else { 2 })
+            );
+        }
+        check();
+        assert_eq!(
+            executor.control_flow_stats().subgraph_runs,
+            if claimed { 0 } else { 3 }
+        );
+    }
+}
+
+#[test]
+fn unresolved_template_owner_does_not_certify_stateless_control_flow() {
+    let mut provider = PatternGraphEp::new(false);
+    provider.claim_override = Some(vec![NodeId(0), NodeId(0)]);
+    let ep = Arc::new(provider);
+    let scope = NodeStateScope::root(&if_graph(), ep.clone());
+    let error = scope.require_stateless_inventory().unwrap_err();
+    assert!(
+        matches!(error, RuntimeError::NodeExecutionStateInventory { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("duplicate whole-graph claim"),
+        "{error}"
+    );
+    assert_eq!(ep.if_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(ep.if_states.load(Ordering::Relaxed), 0);
 }
 
 #[test]

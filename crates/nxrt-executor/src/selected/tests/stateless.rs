@@ -31,7 +31,8 @@ fn classifier() -> Graph {
 fn classifier_state_admission_and_inventory_allocate_nothing() {
     let graph = classifier();
     let provider = auto_detect_cpu_ep().unwrap();
-    let (scope, count) = count_host_allocations(|| NodeStateScope::for_executor(&graph, &provider));
+    let (scope, count) =
+        count_host_allocations(|| NodeStateScope::for_executor(&graph, &provider, |_| false));
     assert!(scope.is_none());
     assert_eq!(
         count,
@@ -80,7 +81,8 @@ fn container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes() {
     graph.add_output(maps);
 
     let cpu = auto_detect_cpu_ep().unwrap();
-    let (scope, count) = count_host_allocations(|| NodeStateScope::for_executor(&graph, &cpu));
+    let (scope, count) =
+        count_host_allocations(|| NodeStateScope::for_executor(&graph, &cpu, |_| false));
     assert!(scope.is_none());
     assert_eq!(count, 0);
     let mut executor = build_main_exec(graph.clone());
@@ -96,11 +98,11 @@ fn container_predictions_need_no_state_scope_and_do_not_hide_mutable_nodes() {
     assert!(executor.cache.node_run_states.is_none());
 
     graph.node_mut(score_node).set_op_type("RandomUniformLike");
-    let scope = NodeStateScope::for_executor(&graph, &cpu).unwrap();
+    let scope = NodeStateScope::for_executor(&graph, &cpu, |_| false).unwrap();
     scope.ensure_inventory(false).unwrap();
     assert!(scope.ensure_inventory(true).is_err());
     graph.remove_opset_import("ai.onnx.ml");
-    let incomplete = NodeStateScope::for_executor(&graph, &cpu).unwrap();
+    let incomplete = NodeStateScope::for_executor(&graph, &cpu, |_| false).unwrap();
     assert!(incomplete.ensure_inventory(false).is_err());
 }
 
@@ -112,7 +114,7 @@ fn stream() -> Arc<dyn nxrt_ep_api::NodeRunState> {
 fn stateless_is_distinct_from_unknown_and_nested() {
     let graph = classifier();
     let cpu = auto_detect_cpu_ep().unwrap();
-    let scope = NodeStateScope::for_executor(&graph, &cpu);
+    let scope = NodeStateScope::for_executor(&graph, &cpu, |_| false);
     let id = graph.nodes().keys().next().unwrap();
     let registry = scope.as_ref().map(|s| s.registry().as_ref());
     let error = NodeRunStateRegistry::bind(registry, id, stream())
@@ -121,7 +123,7 @@ fn stateless_is_distinct_from_unknown_and_nested() {
     assert!(error.to_string().contains("declared stateless"), "{error}");
 
     let unknown: Arc<dyn ExecutionProvider> = Arc::new(DeferredValidationEp::new());
-    let scope = NodeStateScope::for_executor(&graph, &unknown).unwrap();
+    let scope = NodeStateScope::for_executor(&graph, &unknown, |_| false).unwrap();
     assert!(scope.ensure_inventory(false).is_err());
     let registry = Some(scope.registry().as_ref());
     let first = NodeRunStateRegistry::bind(registry, id, stream()).unwrap();
@@ -130,7 +132,8 @@ fn stateless_is_distinct_from_unknown_and_nested() {
     assert!(NodeRunStateRegistry::bind(registry, NodeId(999), stream()).is_err());
     assert!(scope.ensure_inventory(false).is_err());
 
-    let parent = NodeStateScope::for_executor(&inplace_capture_if_graph(), &cpu).unwrap();
+    let parent =
+        NodeStateScope::for_executor(&inplace_capture_if_graph(), &cpu, |_| false).unwrap();
     parent.ensure_inventory(true).unwrap();
     assert!(
         NodeRunStateRegistry::bind(Some(parent.registry().as_ref()), NodeId(0), stream()).is_err()

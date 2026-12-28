@@ -1407,8 +1407,11 @@ The final root coverage result carries graph-kernel ownership and each
 accepted leaf's workspace policy into compilation. This evidence belongs
 to the exact provider transaction and frozen graph. Source diagnostics and
 nested probes contribute no entries. A child or independently prepared
-verification lane resolves its own contracts. A deferred symbolic check
-still uses the workspace metadata path.
+verification lane resolves its own contracts. Semantic-state inventory consumes the
+same ownership decision as dispatch for each selected control-flow node.
+Uncompiled child templates and independent logical roots resolve ownership
+in their own scopes. A failed claim leaves the inventory uncertified for
+portable state. A deferred symbolic check still uses workspace metadata.
 
 A caller-provided region has a final owner. Its boundary carries no
 candidate probe or session child compiler. If control flow survives private
