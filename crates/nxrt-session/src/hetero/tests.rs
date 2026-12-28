@@ -25028,6 +25028,19 @@ fn deferred_region_provider(
     Arc<nxrt_memory_governor::LeaseLedger>,
     impl Fn() -> [usize; 4],
 ) {
+    deferred_region_provider_on(path, profile, DeviceType::Custom(42))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn deferred_region_provider_on(
+    path: std::path::PathBuf,
+    profile: &str,
+    device_type: DeviceType,
+) -> (
+    Arc<crate::PluginExecutionProvider>,
+    Arc<nxrt_memory_governor::LeaseLedger>,
+    impl Fn() -> [usize; 4],
+) {
     use crate::{
         PluginExecutionProvider,
         plugin_interop::{PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec},
@@ -25065,7 +25078,7 @@ fn deferred_region_provider(
                 .into(),
             ),
             "fixture",
-            DeviceType::Custom(42),
+            device_type,
             Default::default(),
             PluginDeviceFactory::Governed(memory),
             if profile == "symbolic" {
@@ -35326,6 +35339,161 @@ fn ordinary_governed_distinct_fallback_authorizes_only_a_complete_program() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn opaque_placement_budgets_follow_storage_on_unified_hardware() {
+    use nxrt_cost_model::MemoryTopology;
+    use nxrt_memory_governor::LedgerGovernor;
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "opaque-budget",
+        "plugin_ordered_regions.c",
+    );
+    for (kind, topology) in [
+        (DeviceType::Mlx, MemoryTopology::UnifiedHost),
+        (DeviceType::Custom(42), MemoryTopology::DiscreteDevice),
+    ] {
+        let (device, ledger, _) = deferred_region_provider_on(path.clone(), "ordered", kind);
+        let governor = LedgerGovernor::new(ledger);
+        let opaque = EpCandidate::from_provider(EpId(1), device);
+        assert_eq!(opaque.hardware_profile.memory_topology, topology);
+        assert_eq!(
+            opaque
+                .clone()
+                .with_memory_governor(&governor)
+                .remaining_device_bytes,
+            Some(64 << 20)
+        );
+        assert_eq!(
+            opaque
+                .with_remaining_device_bytes(17)
+                .with_memory_governor(&governor)
+                .remaining_device_bytes,
+            Some(17)
+        );
+        // The same unified topology with Native Host buffers uses the
+        // ledger's empty Host tier.
+        let host = EpCandidate::from_provider(EpId(0), accel_slot(0, vec!["Relu"]).provider);
+        assert_eq!(
+            host.hardware_profile.memory_topology,
+            MemoryTopology::UnifiedHost
+        );
+        assert_eq!(
+            host.with_memory_governor(&governor).remaining_device_bytes,
+            Some(0)
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn governed_opaque_cuts_preserve_transfers_on_unified_memory() {
+    use nxrt_ep_api::abi::PluginDeviceIo;
+    use nxrt_memory_api::Tier;
+
+    // Same governed callbacks on both placements. The MLX label describes
+    // unified memory, but the fixture still returns opaque Device tokens.
+    for kind in [DeviceType::Mlx, DeviceType::Custom(42)] {
+        let label = format!("opaque-cuts-{kind:?}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        // SAFETY: this private test image offers both increments independently.
+        let image = unsafe { libloading::Library::new(&path).unwrap() };
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+                .unwrap()();
+        }
+        let (fixture, ledger, _) = deferred_region_provider_on(path, "record", kind);
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu_slot(0).provider)
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let (mut graph, [first, middle]) = deferred_device_host_relu_graph();
+        let y = graph.node(first).outputs()[0].unwrap();
+        let z = graph.outputs()[0];
+        let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
+        let mut node = Node::new(NodeId(0), "Deferred", vec![Some(z)], vec![out]);
+        node.set_domain("fixture");
+        let last = graph.insert_node(node);
+        // Both cuts are public. Only the Device-to-Host cut can supply
+        // a readback mirror, and the Host result must survive the upload.
+        graph.set_outputs(vec![y, z, out]);
+        let exec = crate::session_build::build_with_heterogeneous_enabled(
+            graph,
+            weights(),
+            device,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        let mut session = crate::InferenceSession::from_region_plan(exec);
+        let plan = session.heterogeneous_plan().unwrap();
+        let [head, bridge, tail] = plan.partitions.as_slice() else {
+            panic!("expected a Device/Host/Device cover");
+        };
+        let gpu = DeviceId::new(kind, 7);
+        assert_eq!(
+            [head.nodes[0], bridge.nodes[0], tail.nodes[0]],
+            [first, middle, last]
+        );
+        assert_eq!(
+            [head.device, bridge.device, tail.device],
+            [gpu, DeviceId::cpu(), gpu]
+        );
+        assert!(head.is_compiled_device() && tail.is_compiled_device());
+        assert_eq!(plan.transfers.len(), 2);
+        // A different plugin on the same GPU cannot consume the first
+        // plugin's private backing just by reporting the same ordinal.
+        let mut peer = tail.clone();
+        peer.ep = EpId(2);
+        peer.inputs = vec![y];
+        let error = plan_transfers(&[head.clone(), peer], &HashMap::from([(y, 0)]))
+            .expect_err("opaque peer copies need an explicit contract");
+        assert!(error.to_string().contains("compiled Host endpoint"));
+        let mut copies = Vec::new();
+        plan.visit_public_device_copies(session.graph(), |value, _, from, to| {
+            copies.push((value, from, to));
+        });
+        assert_eq!(
+            copies,
+            [
+                (session.graph().inputs()[0], DeviceId::cpu(), gpu),
+                (out, gpu, DeviceId::cpu()),
+            ]
+        );
+        let mut lane = session.execution_lane();
+        lane.enable_fixed_sequence_capture().unwrap();
+        for (step, value) in [3.0_f32, -4.0, 3.0].into_iter().enumerate() {
+            let input = Tensor::from_f32(&[1], &[value]).unwrap();
+            let (outputs, io) = PluginDeviceIo::measure(|| lane.run(&[("x", &input)]).unwrap());
+            let y = value + 1.;
+            let z = y.max(0.);
+            assert_eq!(
+                outputs
+                    .iter()
+                    .map(|t| t.to_vec_f32()[0])
+                    .collect::<Vec<_>>(),
+                [y, z, z + 1.]
+            );
+            assert_eq!((io.upload.calls, io.upload.bytes), (2, 8));
+            assert_eq!((io.readback.calls, io.readback.bytes), (2, 8));
+            assert_eq!(io.local.calls, 0);
+            // Each region fences warmup, recording and replay on the
+            // first call. Later calls only fence the two replays.
+            assert_eq!(io.flush.calls, if step == 0 { 6 } else { 2 });
+        }
+        assert_eq!(lane.captured_device_sequence_count(), 2);
+        drop(lane);
+        drop(session);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_declines() {
     let (mut graph, head) = deferred_device_graph();
     let y = graph.outputs()[0];
@@ -37120,20 +37288,27 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
 fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
     use nxrt_ep_api::abi::PluginOutputDisposition;
     use nxrt_memory_api::Tier;
-    for (mixed, fail) in [(false, false), (true, false), (true, true)] {
-        let label = format!("sync-ports-{mixed}-{fail}");
+    for (kind, mixed, fail) in [
+        (DeviceType::Custom(42), false, false),
+        (DeviceType::Custom(42), true, false),
+        (DeviceType::Custom(42), true, true),
+        (DeviceType::Mlx, true, false),
+        (DeviceType::Mlx, true, true),
+    ] {
+        let label = format!("sync-ports-{kind:?}-{mixed}-{fail}");
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
         );
         let address = crate::plugin_provider::domain_tests::readback_address(&path);
-        let (provider, ledger, stats) = deferred_region_provider(
+        let (provider, ledger, stats) = deferred_region_provider_on(
             path,
             if fail {
                 "synchronous-failure"
             } else {
                 "synchronous"
             },
+            kind,
         );
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
