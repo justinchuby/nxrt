@@ -259,7 +259,7 @@ impl Executor {
                 return Err(RuntimeError::UnsupportedModel { reason: "run-scoped host input addresses cannot enter capture/replay or a pinned workspace lane; use persistent device bindings for captured execution".into() });
             }
             self.decode_view_plan = None;
-            self.cap_mut().capture_warm_signature = None;
+            self.capture.capture_warm_signature = None;
         }
         self.resolve_awaiting_validation()?;
         self.workspace_completion = WorkspaceCompletion::Pending;
@@ -378,17 +378,16 @@ impl Executor {
             && stage2.plan.is_none()
             && activation_memory_planning_enabled();
         if streaming_transient {
-            // Streaming transient runs reclaim and recycle internal executor
-            // buffers during execution. Retire any installed device graphs
-            // across all slots first so a subsequent replay can never launch
-            // against freed or repurposed addresses.
-            self.reset_all_device_graphs()?;
+            // Retire recorded addresses before recycling transient buffers.
+            if self.capture.device_graph.is_some() {
+                self.reset_device_graph()?;
+            }
             self.streaming_view_refcounts.clear();
             self.streaming_dead_view_roots.clear();
         }
         self.streaming_transient_run = streaming_transient;
         let replay_captured_views = if mode == RunMode::Replay {
-            self.cap()
+            self.capture
                 .capture_schedule
                 .as_ref()
                 .map(CaptureSchedule::captured_view_values)
@@ -498,13 +497,13 @@ impl Executor {
         if replay && (outcome.is_err() || sync.is_err()) {
             // A prefix may have launched. Even a failed fence or retirement
             // must leave no schedule that can launch the executable again.
-            self.cap_mut().capture_schedule = None;
+            self.capture.capture_schedule = None;
         }
         let completion = sync
             .map_err(RuntimeError::from)
             .and_then(|()| self.finish_device_validation_boundary_after_sync(route_residency))
             .and_then(|()| {
-                if replay && self.cap().capture_schedule.is_none() {
+                if replay && self.capture.capture_schedule.is_none() {
                     self.retire_synchronized_graph()?;
                 }
                 Ok(())
@@ -1335,7 +1334,7 @@ impl Executor {
                 // bindings cannot supply a cross-call signature.
                 if self.needs_capture_warm_shapes && external.lifetime != RunBindingLifetime::Scoped
                 {
-                    let cap = self.cap_mut();
+                    let cap = &mut self.capture;
                     cap.capture_warm_shapes
                         .retain(|vid, _| resolved.contains_key(vid));
                     for (&vid, shape) in resolved.iter() {
@@ -1403,13 +1402,13 @@ impl Executor {
                                 self.last_capture_failed_node.take().and_then(|node_id| {
                                     let node = self.graph.node(node_id);
                                     let key = (canonical_domain(node), node.op_type.clone());
-                                    self.cap_mut()
+                                    self.capture
                                         .capture_quarantine_ops
                                         .insert(key)
                                         .then_some(())
                                 });
                             if quarantined.is_some()
-                                && self.cap().capture_quarantine_ops.len() < max_capture_attempts
+                                && self.capture.capture_quarantine_ops.len() < max_capture_attempts
                             {
                                 // Re-plan with the offending op-type forced eager.
                                 self.if_last_predicate.clear();
@@ -1417,7 +1416,7 @@ impl Executor {
                                 self.pinned.clear();
                                 continue 'capture;
                             }
-                            let cap = self.cap_mut();
+                            let cap = &mut self.capture;
                             cap.capture_schedule = None;
                             cap.capture_segmentation.clear();
                             cap.capture_cf_shapes.clear();
@@ -1437,7 +1436,7 @@ impl Executor {
                 // and decline: the caller re-warms and either re-captures (if
                 // the shape restabilizes) or keeps this op eager. This upholds
                 // "recapture when any shape changes; never replay a stale graph."
-                let warm = self.cap();
+                let warm = &self.capture;
                 if let Some(&vid) = warm
                     .capture_warm_seeded
                     .iter()
@@ -1456,7 +1455,7 @@ impl Executor {
                             reset,
                         ));
                     }
-                    let cap = self.cap_mut();
+                    let cap = &mut self.capture;
                     cap.capture_schedule = None;
                     cap.capture_segmentation.clear();
                     cap.capture_cf_shapes.clear();
@@ -1478,7 +1477,7 @@ impl Executor {
                 if logging {
                     log_capture_segmentation(&schedule);
                 }
-                let cap = self.cap_mut();
+                let cap = &mut self.capture;
                 cap.capture_cf_shapes = cf_shapes;
                 cap.capture_segmentation = boundaries;
                 cap.capture_schedule = Some(schedule);
@@ -1486,7 +1485,7 @@ impl Executor {
             RunMode::Replay => {
                 // Move the schedule out so the segmented runner can take `&mut
                 // self`; restore it afterwards for the next step's replay.
-                let Some(mut schedule) = self.cap_mut().capture_schedule.take() else {
+                let Some(mut schedule) = self.capture.capture_schedule.take() else {
                     return Ok(Some(ScopedRunResult::NotCapturable(
                         CaptureDeclineReport::one(CaptureDecline::graph(
                             "segmented device graph replay requested without a capture schedule",
@@ -1502,7 +1501,7 @@ impl Executor {
                     outer_scope,
                     external,
                 )? {
-                    self.cap_mut().capture_schedule = Some(schedule);
+                    self.capture.capture_schedule = Some(schedule);
                 }
             }
         }

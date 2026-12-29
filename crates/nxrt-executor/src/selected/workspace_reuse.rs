@@ -21,13 +21,13 @@ pub(super) enum WorkspaceReplacement {
 }
 
 impl WorkspaceReplacement {
-    pub(super) fn for_captures(captures: &[SlotCaptureState]) -> Self {
-        if captures.iter().any(|capture| {
-            capture.device_graph.is_some()
-                || capture.capture_schedule.as_ref().is_some_and(|schedule| {
-                    schedule.segments.iter().any(|segment| segment.captured)
-                })
-        }) {
+    pub(super) fn for_capture(capture: &CaptureState) -> Self {
+        if capture.device_graph.is_some()
+            || capture
+                .capture_schedule
+                .as_ref()
+                .is_some_and(|schedule| schedule.segments.iter().any(|segment| segment.captured))
+        {
             Self::CapturePinned
         } else {
             Self::Allowed
@@ -54,7 +54,7 @@ impl WorkspaceReplacement {
             })
         {
             return Err(EpError::KernelFailed(format!(
-                "cannot grow {:?} workspace to {} bytes aligned to {} while an installed device graph may reference its current address; reset_device_graph for every installed graph slot, then prepare the larger shape again",
+                "cannot grow {:?} workspace to {} bytes aligned to {} while an installed device graph may reference its current address; call reset_device_graph on the recording owner, then prepare the larger shape again",
                 requirement.lifetime, requirement.capacity.minimum(), requirement.alignment
             )).into());
         }
@@ -527,7 +527,7 @@ impl Executor {
     }
 
     pub(super) fn workspace_replacement(&self) -> WorkspaceReplacement {
-        WorkspaceReplacement::for_captures(&self.slot_capture).including(
+        WorkspaceReplacement::for_capture(&self.capture).including(
             self.parent_workspace_policy
                 .map(|policy| policy.replacement),
         )

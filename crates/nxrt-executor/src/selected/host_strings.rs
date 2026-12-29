@@ -165,7 +165,7 @@ impl Executor {
                 shape_facts,
                 &mut self.provider_artifacts,
                 self.ep.as_ref(),
-                [None; DeviceGraphSlot::COUNT],
+                None,
                 None,
                 None,
             )?;

@@ -11,8 +11,11 @@ The usual case is steady single-token decode. A compatible decoder keeps
 working buffers and outputs at fixed addresses, writes the next token and
 position into its input buffers, then replays the recorded work. Kernel and
 buffer preparation happen before capture. Eligible speculative verification
-can also use a separate graph with a fixed verify width. Direct executors
-pin the Verify slot's workspace. Routed sessions can keep [two execution
+can also use a separate graph with a fixed verify width. Use
+`enable_verify_sibling` to prepare a second executor with its own pinned
+workspace. Each executor owns one recording. The primary continues to
+decode while the sibling retains its own warm shapes, capture schedule
+and bindings. Routed sessions can keep [two execution
 lanes](HETEROGENEOUS_PLACEMENT.md#interleaved-verification) alive to replay
 eligible regions independently.
 
@@ -191,8 +194,12 @@ singleton Flash nodes, not row or eager fallback.
 
 ## Replay lifetime
 
-Each installed executable is named by an immutable executor owner, graph slot,
-and monotonically increasing installation generation. Models sharing a device
+Each installed executable is named by an immutable executor owner, a
+scheduling role and a monotonically increasing installation generation.
+The provider ABI encodes the role as a slot number. A running executor
+cannot switch roles. Kernel replacement, binding release and executor
+cleanup retire the same registration, so only the first successful
+retirement revokes that generation. Models sharing a device
 or provider can keep independent graphs for their own sessions and stages.
 Replay, liveness checks, reset, and invalidation require the exact token.
 Changes to captured bindings, including physical capacity, address, or a logical

@@ -1086,6 +1086,7 @@ impl Executor {
     #[doc(hidden)]
     pub fn rebuild_sibling(
         &self,
+        role: DeviceGraphSlot,
         mut graph: Graph,
         pass_context: nxrt_ir::graph_rewrite::PassContext,
         log_growing_symbols: bool,
@@ -1103,7 +1104,7 @@ impl Executor {
             model_path: None,
             shared_weights: self.graph.shared_weights().cloned(),
         };
-        Self::build_selected(
+        let mut sibling = Self::build_selected(
             graph,
             self.weights().clone(),
             self.ep.clone(),
@@ -1125,7 +1126,9 @@ impl Executor {
                     child_compiler
                 },
             },
-        )
+        )?;
+        sibling.graph_role = role;
+        Ok(sibling)
     }
 
     /// A verified Host program can lend the selected source to a
@@ -1180,6 +1183,7 @@ impl Executor {
         })
         .map_err(SelectedBuildFailure::into_error)?;
         context.adopted_host_program = self.adopted_host_program;
+        context.graph_role = DeviceGraphSlot::Verify;
         Ok(Some(context))
     }
 
@@ -1425,7 +1429,7 @@ impl Executor {
             ep,
             fallback_ep,
             child_context,
-            graph_slot: DeviceGraphSlot::Primary,
+            graph_role: DeviceGraphSlot::Primary,
             graph_owner: DeviceGraphOwner::new(),
             validation_registration: None,
             pending_device_validation: None,
@@ -1463,7 +1467,7 @@ impl Executor {
             subgraph_execs: HashMap::new(),
             control_flow_stats: ControlFlowStats::default(),
             if_last_predicate: HashMap::new(),
-            slot_capture: std::array::from_fn(|_| SlotCaptureState::default()),
+            capture: CaptureState::default(),
             control_flow_output_values,
             capture_growing_symbols,
             kernel_shape_facts,
@@ -2883,7 +2887,7 @@ impl Executor {
             let node = self.graph.node(node_id);
             let opset = effective_opset(&self.graph, node);
             let shape_facts = self.kernel_shape_facts[i];
-            let graph_tokens = self.captured_graph_tokens_for_plan_index(i);
+            let recording = self.capture.registration_for(i);
 
             let (_, key) = self.cache.get_or_create(
                 node_id,
@@ -2896,7 +2900,7 @@ impl Executor {
                 shape_facts,
                 &mut self.provider_artifacts,
                 self.ep.as_ref(),
-                graph_tokens,
+                recording,
                 self.plan[i]
                     .graph_kernel
                     .then_some(crate::SelectedGraphRequest {

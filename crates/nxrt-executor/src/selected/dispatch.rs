@@ -693,15 +693,15 @@ impl Executor {
                             let kernels = self.collect_segment_kernels(seg, resolved)?;
                             ep.begin_owned_device_graph_capture(
                                 self.graph_owner,
-                                self.graph_slot,
-                                self.cap().device_graph_token(),
+                                self.graph_role,
+                                self.capture.device_graph_token(),
                                 &kernels,
                                 resources,
                             )?
                         };
                         let capture_guard = SegmentCaptureGuard::arm(ep.as_ref(), token);
                         // Every segment of a recording shares its exact installation.
-                        self.cap_mut()
+                        self.capture
                             .device_graph
                             .get_or_insert_with(|| DeviceGraphRegistration::new(&ep, token));
                         for pi in seg.start..seg.end {
@@ -926,7 +926,7 @@ impl Executor {
 
         // Eager seam variants are not baked into the installed executable, so
         // evicting one must not reset an otherwise valid segmented graph.
-        let graph_tokens = self.captured_graph_tokens_for_plan_index(pi);
+        let recording = self.capture.registration_for(pi);
 
         // Bind the mutated fields as disjoint borrows so `self` is never borrowed
         // whole while the kernel (from `cache`) and the buffers/views are held.
@@ -1044,7 +1044,7 @@ impl Executor {
                     shape_facts,
                     provider_artifacts,
                     ep.as_ref(),
-                    graph_tokens,
+                    recording,
                     graph_kernel.then_some(crate::SelectedGraphRequest {
                         source: &self.graph,
                         execution_resources: ctx.execution_resources,

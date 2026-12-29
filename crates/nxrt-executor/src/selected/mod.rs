@@ -797,7 +797,8 @@ impl Executor {
             }
         }
         let mut graphs_reset = true;
-        for cap in &mut self.slot_capture {
+        {
+            let cap = &mut self.capture;
             if let Some(graph) = &cap.device_graph {
                 match cleanup_provider_call(
                     self.ep.as_ref(),

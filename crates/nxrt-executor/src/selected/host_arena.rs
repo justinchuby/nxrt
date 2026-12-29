@@ -113,7 +113,7 @@ struct HostArenaStorage {
     scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     port_storage: PortStorage,
     scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
-    slot_capture: [SlotCaptureState; DeviceGraphSlot::COUNT],
+    capture: CaptureState,
     workspaces: WorkspaceLane,
     workspace_completion: WorkspaceCompletion,
     workspace_collection_memo: Option<Arc<WorkspaceCollectionMemo>>,
@@ -190,7 +190,7 @@ impl HostArenaStorage {
             scratch_materialized_inputs: Default::default(),
             port_storage: Default::default(),
             scratch_resolved_shapes: Default::default(),
-            slot_capture: Default::default(),
+            capture: Default::default(),
             workspaces: WorkspaceLane::private(),
             workspace_completion: Default::default(),
             workspace_collection_memo: Default::default(),
@@ -268,7 +268,7 @@ impl HostArenaStorage {
             &mut self.scratch_resolved_shapes,
             &mut executor.scratch_resolved_shapes,
         );
-        swap(&mut self.slot_capture, &mut executor.slot_capture);
+        swap(&mut self.capture, &mut executor.capture);
         swap(&mut self.workspaces, &mut executor.workspaces);
         swap(
             &mut self.workspace_completion,

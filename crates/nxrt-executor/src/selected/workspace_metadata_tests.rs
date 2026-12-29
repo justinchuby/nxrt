@@ -1006,7 +1006,7 @@ struct RebindFixture {
     facts: KernelShapeFacts,
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     graph_request: bool,
-    tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
+    recording: Option<Arc<DeviceGraphRegistration>>,
 }
 impl RebindFixture {
     fn new() -> Self {
@@ -1043,7 +1043,7 @@ impl RebindFixture {
             facts: Default::default(),
             resources: None,
             graph_request: true,
-            tokens: [None; DeviceGraphSlot::COUNT],
+            recording: None,
         }
     }
     fn get(&mut self, rows: usize) -> Result<(usize, KernelKey)> {
@@ -1075,7 +1075,7 @@ impl RebindFixture {
             self.facts,
             &mut self.artifacts,
             self.provider.as_ref(),
-            self.tokens,
+            self.recording.as_deref(),
             request,
             None,
         )?;
@@ -1247,11 +1247,9 @@ fn graph_kernel_rekey_reset_failure_preserves_old_binding_and_readiness() {
     let validity = collection_evidence(&fixture.cache.entries[&old]);
     let epoch = fixture.artifacts.checked_next_epoch().unwrap();
     let misses = fixture.cache.misses;
-    fixture.tokens[0] = Some(DeviceGraphToken::new(
-        nxrt_ep_api::DeviceGraphOwner::new(),
-        DeviceGraphSlot::Primary,
-        1,
-    ));
+    let provider: Arc<dyn ExecutionProvider> = fixture.provider.clone();
+    let token = DeviceGraphToken::new(DeviceGraphOwner::new(), DeviceGraphSlot::Primary, 1);
+    fixture.recording = Some(DeviceGraphRegistration::new(&provider, token));
     fixture.provider.0.fail_reset.store(true, Ordering::Relaxed);
     assert!(
         fixture
@@ -1267,5 +1265,11 @@ fn graph_kernel_rekey_reset_failure_preserves_old_binding_and_readiness() {
     assert_eq!(fixture.artifacts.checked_next_epoch().unwrap(), epoch);
     assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.get(3).unwrap().0, pointer);
+    assert!(!fixture.recording.as_ref().unwrap().retire().unwrap());
+    assert_eq!(
+        fixture.provider.0.resets.load(Ordering::Relaxed),
+        2,
+        "one failed reset, one successful retirement"
+    );
     assert!(!validity.is_current());
 }

@@ -1486,8 +1486,7 @@ impl KernelCache {
     fn evict_surplus_variants(
         &mut self,
         node: u32,
-        ep: &dyn ExecutionProvider,
-        graph_tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
+        recording: Option<&DeviceGraphRegistration>,
     ) -> Result<()> {
         self.ensure_node_index();
         let bound = variants_per_node();
@@ -1510,13 +1509,8 @@ impl KernelCache {
         }
         variants.sort_by_key(|(used, _)| *used);
         let surplus = variants.len() - bound;
-        // Evicting kernel variants can retire kernels baked into a captured
-        // device graph in EITHER slot, so defensively reset both the Primary
-        // (M=1 decode) and Verify (M=K speculative) slots here — resetting an
-        // empty slot is a cheap no-op. This keeps the eviction path slot-correct
-        // without threading the caller's active slot through the whole cache API.
-        for token in graph_tokens.into_iter().flatten() {
-            ep.reset_owned_device_graph(token)?;
+        if let Some(graph) = recording {
+            graph.retire()?;
         }
         for (_, key) in variants.into_iter().take(surplus) {
             if self.remove_entry(&key).is_some() {
@@ -1595,7 +1589,7 @@ impl KernelCache {
         shape_facts: KernelShapeFacts,
         provider_artifacts: &mut CompiledProviderArtifacts,
         ep: &dyn ExecutionProvider,
-        graph_tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
+        recording: Option<&DeviceGraphRegistration>,
         graph_request: Option<crate::SelectedGraphRequest<'_>>,
         admitted: Option<&mut crate::kernel::AdmittedLeaves>,
     ) -> Result<(&CachedKernel, KernelKey)> {
@@ -1644,8 +1638,8 @@ impl KernelCache {
                 let previous = previous.clone();
                 // Retire captures before changing any cache or readiness state.
                 // A reset failure preserves the old binding and workspace memo.
-                for token in graph_tokens.into_iter().flatten() {
-                    ep.reset_owned_device_graph(token)?;
+                if let Some(graph) = recording {
+                    graph.retire()?;
                 }
                 let mut cached = self
                     .remove_entry(&previous)
@@ -1688,7 +1682,7 @@ impl KernelCache {
                 // not in selected callers, so build preflight, binding preparation,
                 // and runtime dispatch cannot disagree about readiness.
                 provider_artifacts.advance_to(next_readiness);
-                self.evict_surplus_variants(key.node, ep, graph_tokens)?;
+                self.evict_surplus_variants(key.node, recording)?;
                 if let Some(shared) = shared {
                     // Publishing this owner never replaces an unrecognized
                     // load-time provider owner. Both die before source buffers.
