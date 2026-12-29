@@ -24,12 +24,22 @@ pub(super) fn projection_constant(
     shape: &[usize],
     transpose: bool,
 ) -> Result<Tensor> {
+    pack_projection(g, b, id, shape, transpose, 1.)
+}
+fn pack_projection(
+    g: &Source,
+    b: &Builder,
+    id: ValueId,
+    shape: &[usize],
+    transpose: bool,
+    scale: f32,
+) -> Result<Tensor> {
     if transpose && !matches!(shape, [_, _] | [_, _, 1, 1]) {
         return Err("expected a matrix or pointwise projection".into());
     }
     let count = nxrt_ir::checked_numel(shape).ok_or("projection constant size overflow")?;
     let indices = transpose.then(|| (0..count).map(|i| (i % shape[1]) * shape[0] + i / shape[1]));
-    pack(g, b, id, shape, indices, 1.)
+    pack(g, b, id, shape, indices, scale)
 }
 
 // build_source validates the target of every Reshape, including folded views.
@@ -382,6 +392,7 @@ pub(super) fn gemm(
     n: &Node,
     x: &Tensor,
     output: ValueId,
+    scale: f32,
 ) -> Result<Tensor> {
     let nd = g
         .effective_opset(n)
@@ -433,7 +444,7 @@ pub(super) fn gemm(
         if dims(g, id)? != [out] {
             return Err("expected Gemm channel bias".into());
         }
-        Some(projection_constant(g, b, id, &[out], false)?)
+        Some(pack_projection(g, b, id, &[out], false, scale)?)
     } else {
         None
     };
@@ -478,7 +489,7 @@ pub(super) fn gemm(
             b.transpose(x, [0, 2, 1])?
         };
         let t = b.reshape(&t, [batch, k, tokens, 1])?;
-        let w = projection_constant(g, b, weight, &[out, k, 1, 1], !trans_b)?;
+        let w = pack_projection(g, b, weight, &[out, k, 1, 1], !trans_b, scale)?;
         let y = b.convolution_2d(&t, &w, bias.as_ref(), &Default::default())?;
         let y = if out > 1 && tokens > 1 {
             b.transpose(&b.reshape(&y, [batch, out, tokens])?, [0, 2, 1])?
@@ -490,7 +501,7 @@ pub(super) fn gemm(
         }
         return super::reshape(b, &y, &target);
     }
-    let w = projection_constant(g, b, weight, &[out, k], !trans_b)?;
+    let w = pack_projection(g, b, weight, &[out, k], !trans_b, scale)?;
     Ok(b.linear(x, &w, bias.as_ref())?)
 }
 
