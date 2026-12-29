@@ -122,6 +122,16 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
         );
         assert_eq!(node.attr("axis").and_then(Attribute::as_int), Some(2));
     }
+    crate::quality::assert_clean(&graph);
+    // The same mask rotates once, while the two payload versions stay distinct.
+    assert_eq!(
+        graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "GatherElements")
+            .count(),
+        1
+    );
     let mut session = session(graph);
     let cache = (1..=12).map(|n| n as f32).collect::<Vec<_>>();
     let pairs = |values: &[f32]| values.iter().flat_map(|&x| [x, -x]).collect::<Vec<_>>();

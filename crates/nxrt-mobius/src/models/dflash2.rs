@@ -431,7 +431,11 @@ fn build_dflash2_conv(
 
     // dynamic [1, R, 2*K*G] -> rank-4 [R, 2, K, G] -> slice side -> [R, K, G, 1]
     // -> Expand [R, K, G, GS] -> [1, R, K, H] (stays <= 4D for Drift Metal whole-graph).
-    let coeffs = op.reshape_to(dynamic, &[-1, 2, k, g])?;
+    // Both sides select from the same projected coefficient bank.
+    let mut key = b"dflash2.coefficients".to_vec();
+    key.extend_from_slice(&k.to_le_bytes());
+    key.extend_from_slice(&g.to_le_bytes());
+    let coeffs = op.memo_value(dynamic, key, |op| op.reshape_to(dynamic, &[-1, 2, k, g]))?;
     let coeffs_side = slice_axis(op, &coeffs, side as i64, side as i64 + 1, 1)?;
     let coeffs_side = op.reshape_to(&coeffs_side, &[-1, k, g, 1])?;
     let coeff_expanded = op.onnx(
@@ -936,6 +940,30 @@ mod tests {
         assert_eq!(built.inject_graph.outputs().len(), 4);
         assert_eq!(built.draft_graph.inputs().len(), 4 + 4);
         let draft = &built.draft_graph;
+        crate::quality::assert_clean(&built.inject_graph);
+        crate::quality::assert_clean(draft);
+        let mut banks = 0;
+        for projection in draft.nodes().values().filter(|n| {
+            n.op_type == "Gemm"
+                && n.inputs()[1]
+                    .and_then(|v| draft.value(v).name.as_deref())
+                    .is_some_and(|name| name.ends_with("_conv_proj.weight"))
+        }) {
+            banks += 1;
+            // The last attention also slices a shorter post-conv prefix.
+            // Only compare views that read the full projection.
+            assert_eq!(
+                draft
+                    .nodes()
+                    .values()
+                    .filter(|view| view.op_type == "Reshape"
+                        && view.inputs()[0] == projection.outputs()[0])
+                    .count(),
+                1,
+                "share the pre/post coefficient view"
+            );
+        }
+        assert_eq!(banks, 4);
         let pred_positions = draft
             .inputs()
             .iter()

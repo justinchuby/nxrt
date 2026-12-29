@@ -13,6 +13,10 @@ pub mod metadata;
 pub mod models;
 pub mod nn;
 pub mod proposal;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/quality.rs"]
+mod quality;
 pub mod state;
 use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 

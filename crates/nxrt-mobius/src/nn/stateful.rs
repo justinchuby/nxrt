@@ -170,7 +170,10 @@ impl CausalDepthwiseConv {
     fn parameters(&self, op: &mut OpBuilder<'_>) -> Result<(Value, Option<Value>)> {
         let mut weight = read_parameter(op, &self.weight, self.dtype)?;
         if self.weight.binding().logical_shape.len() == 2 {
-            weight = op.reshape_to(&weight, &[self.channels as i64, 1, self.kernel as i64])?;
+            // The source matrix fixes both channels and kernel width.
+            weight = op.memo_value(&weight, b"causal.depthwise.filter".to_vec(), |op| {
+                op.reshape_to(&weight, &[self.channels as i64, 1, self.kernel as i64])
+            })?;
         }
         let bias = self
             .bias

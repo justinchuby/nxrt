@@ -378,7 +378,8 @@ fn tiled_fp8_keeps_original_storage_and_applies_each_rectangular_scale_native() 
     graph.output("w", &matrix).unwrap();
     graph.output("y", &y).unwrap();
     graph.output("dynamic_y", &dynamic).unwrap();
-    let graph = graph.finish().unwrap();
+    // The dequantized reference and dynamic projection read the same FP8 bank.
+    let graph = quality::comparison(graph.finish().unwrap());
     assert_eq!(graph.opset_import(""), Some(29));
     let external = graph
         .initializers()

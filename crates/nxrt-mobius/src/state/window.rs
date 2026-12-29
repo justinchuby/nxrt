@@ -171,9 +171,9 @@ impl OpBuilder<'_> {
         let rounded = self.onnx("Add", &[(&bound).into(), Input::I64(hop - 1)], &[])?;
         let full = self.onnx("Div", &[(&rounded).into(), Input::I64(hop)], &[])?;
         let advance = self.onnx("Mul", &[(&full).into(), Input::I64(hop)], &[])?;
-        let pending = self.sub(&total, &advance)?;
         let flushing = self.onnx("And", &[(&apply).into(), end_of_stream.into()], &[])?;
         let frame_end = if matches!(state.spec.tail, WindowTail::ZeroPad) {
+            let pending = self.sub(&total, &advance)?;
             let partial = self.onnx("Greater", &[(&pending).into(), Input::I64(0)], &[])?;
             let emit = self.onnx("And", &[(&flushing).into(), (&partial).into()], &[])?;
             let extra = select(self, &emit, Input::I64(1), Input::I64(0))?;

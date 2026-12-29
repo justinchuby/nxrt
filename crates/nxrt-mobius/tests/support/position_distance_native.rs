@@ -95,8 +95,10 @@ fn position_distance_native_signed_slopes_exact_i32_history_and_typed_window_mas
     graph.output("boolean", &boolean).unwrap();
     graph.output("additive", &additive).unwrap();
     graph.output("context", &context).unwrap();
+    // Independent mask formulations deliberately share the input coordinates.
+    let graph = quality::comparison(graph.finish().unwrap());
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
+        .model_graph_with_keyed_weights(graph, Vec::<KeyedWeightFile>::new())
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
