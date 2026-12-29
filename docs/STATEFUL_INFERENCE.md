@@ -7,6 +7,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 
 | What do you have? | Start with |
 | --- | --- |
+| No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
@@ -16,9 +17,88 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |
 
+## Run a streaming sum
+
+From the repository root, run the [complete Rust example](../crates/nxrt-engine/examples/streaming_sum.rs).
+It builds a one-field model in memory and runs it on the Native CPU provider.
+You need no model files, inference metadata, accelerator or ONNX Runtime.
+
+```sh
+cargo run -p nxrt-engine --example streaming_sum
+```
+
+The model adds each sensor reading to a running sum. The application
+decides which readings count. Look for these four lines.
+
+```text
+first sample -> 2
+discarded preview -> 102
+accepted branch -> 5
+next sample -> 9
+```
+
+The graph has two kinds of output. Read `total` to display a number.
+Pass the opaque `next` value into `prior` to continue. The graph computes
+both outputs from the same sum, but only the second carries state.
+
+```text
+first session    0 + 2 ──► 2    keep next, drop the session
+                           │
+second session             ├── +100 ──► 102   discard
+                           ├── fork ──► 2 + 3 ──► 5
+                           │                      │ promote
+sensor slot                2 ────────────────────► 5 ── +4 ──► 9
+```
+
+Follow the example in three steps.
+
+1. **Carry one value.** `model()` declares a bundle with one Float32 field
+   named `sum`. `initial_fields` supplies zero. After `invoke`, clone
+   `out.state("next")?` to keep the value beyond the call. For a simple
+   loop, feed it back to `prior` and stop here. No slot or fork is required.
+2. **Choose when to commit.** A second session uses a clone of the same
+   `BundleOwner`. `StateSlots::start` puts the saved value in an application
+   slot named `sensor`. `bind_slots` maps that slot to the graph's
+   `prior → next` transition. Reserve against the version you read.
+   `stage` runs the forward and `inspect` lets you check the provisional
+   total. Call `publish()` to accept it or drop the pending result to
+   discard it. Use `run` when every successful reading should count.
+3. **Try a correction independently.** `fork_for_promotion` lets a child
+   commit its own reading while the parent stays available. The parent
+   accepts the child snapshot with `promote` only if the original parent
+   version is still current. The last call reads the parent to prove the
+   correction took effect.
+
+If you see `StateConflict::Stale`, another commit has changed the head.
+Pin it again and decide whether the reading still applies. Replaying a
+reading already accepted by another writer would count it twice. A dropped
+preview cannot undo an external action, so deliver accepted readings only
+after the corresponding commit succeeds.
+
+### Adapt it to your graph
+
+Replace `model()` and the empty weight store in the example with the
+graph and weights loaded together. Supply the model directory so external
+weight paths resolve relative to the ONNX file.
+
+```rust
+let dir = std::path::Path::new("models/sensor");
+let (graph, weights) = nxrt_loader::load_model_ir_bytes_with_weights(
+    &std::fs::read(dir.join("step.onnx"))?, dir, &Default::default(),
+)?;
+```
+
+Use a graph with native state ports. Match the names, field types and
+initial values to its signature. For a model with KV history, use
+[`KvOwner` and `empty`](#pass-a-state-value) instead of the sum bundle.
+For a standard ONNX graph with ordinary past and present tensors, see
+[sharing a history with a standard ONNX graph](architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph).
+For a deployed package with its own loop, [run the workflow](#run-a-workflow).
+
 ## Try it on CPU
 
-Run this from the repository root with [Bazel](../bazel/README.md).
+To try KV history, cancellation and package checkpoints, run this from
+the repository root with [Bazel](../bazel/README.md).
 The tests create the graphs and a tiny package locally. No model download,
 accelerator or ORT installation is needed.
 
