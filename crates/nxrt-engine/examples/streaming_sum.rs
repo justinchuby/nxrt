@@ -120,3 +120,41 @@ pub fn main() -> Result<()> {
     println!("next sample -> {next}");
     Ok(())
 }
+
+#[test]
+fn cursor_follows_the_selected_reading() -> Result<()> {
+    use nxrt_session::state::StateHandle;
+    let session = InvocationSession::new(
+        model()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)),
+        &[("prior", BundleOwner::new())],
+    )?;
+    let value = |x| Tensor::from_f32(&[1], &[x]);
+    let zero = session.initial_fields("prior", vec![("sum", value(0.)?)])?;
+    let slots = StateSlots::new(&[("sensor", zero)])?;
+    let head = StateHandle::new(slots.with_carry(0_u64));
+    let mut step = session.bind_slots(&[SlotBinding {
+        slot: "sensor",
+        input: "prior",
+        successor: Some("next"),
+    }])?;
+    let base = head.pin()?;
+    let readings = step
+        .stage(head.reserve(base.version())?, &[("sample", &value(2.)?)])?
+        .retain(2.try_into()?)
+        .advance(&mut step, &[("sample", &value(100.)?)])?;
+    assert_eq!(*head.pin()?.get().carry(), 0);
+    let first = readings.publish_with(1.try_into()?, 1)?;
+    assert_eq!(total(&first.outputs)?, 2.);
+    assert_eq!(*first.state.get().carry(), 1);
+    let next = step
+        .stage(
+            head.reserve(first.state.version())?,
+            &[("sample", &value(3.)?)],
+        )?
+        .publish_with(2)?;
+    assert_eq!(total(&next.outputs)?, 5.);
+    assert_eq!(*next.state.get().carry(), 2);
+    Ok(())
+}

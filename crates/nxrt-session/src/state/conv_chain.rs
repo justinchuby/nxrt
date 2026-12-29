@@ -163,7 +163,7 @@ pub struct ConvChain {
 }
 
 pub struct StagedConvChain {
-    /// Only accepted samples, compacted per row in [B,C,accepted] order.
+    /// Only accepted samples, compacted per row in `[B,C,accepted]` order.
     pub signal: Vec<f32>,
     pub state: ConvChainState,
 }
@@ -274,7 +274,7 @@ impl ConvChain {
         matches!(self.execution, Execution::Whole(_))
     }
 
-    /// Start from explicit raw histories, one [B,C,H] array per stage.
+    /// Start from explicit raw histories, one `[B,C,H]` array per stage.
     pub fn initial(&self, histories: Vec<Vec<f32>>) -> Result<ConvChainState> {
         if histories.len() != self.stages.len() {
             return Err(rejected(format!(

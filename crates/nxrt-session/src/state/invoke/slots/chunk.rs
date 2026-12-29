@@ -6,8 +6,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[must_use = "select or publish a nonempty row prefix, or drop to reject the chunk"]
-pub struct PendingAppendChunk {
-    pending: PendingInvocation,
+pub struct PendingAppendChunk<C = ()> {
+    pending: PendingInvocation<StateSlots<C>>,
     rows: NonZeroUsize,
     // Original logical lengths can differ even when the width is shared.
     cuts: BTreeMap<Arc<str>, Cut>,
@@ -24,11 +24,11 @@ impl BoundInvocation {
     /// depend on earlier rows through proven causal reads. Other inputs
     /// may be read-only. Only the caller can assert that a row denotes
     /// the same decision across all slots.
-    pub fn stage_append_chunk<'a>(
+    pub fn stage_append_chunk<'a, C>(
         &mut self,
-        ticket: WriteTicket<StateSlots>,
+        ticket: WriteTicket<StateSlots<C>>,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<PendingAppendChunk> {
+    ) -> Result<PendingAppendChunk<C>> {
         ticket.ensure_active()?;
         let tensors = tensors.into();
         let feeds = tensors.iter().collect::<HashMap<_, _>>();
@@ -137,7 +137,7 @@ impl BoundInvocation {
     }
 }
 
-impl PendingAppendChunk {
+impl<C> PendingAppendChunk<C> {
     pub fn rows(&self) -> NonZeroUsize {
         self.rows
     }
@@ -151,17 +151,13 @@ impl PendingAppendChunk {
         self.pending.inspect()
     }
 
-    /// Publish only state. Drop this object to accept zero rows without
-    /// spending an epoch. Failed cuts release every private version.
-    pub fn publish(self, accepted: NonZeroUsize) -> Result<VersionPin<StateSlots>> {
-        Ok(self.select_prefix(accepted)?.publish()?.state)
-    }
-
     /// Keep the selected state private under the original writer. Continue
     /// with [PendingInvocation::then] or [PendingInvocation::retain].
     /// The result has no tensor outputs, even at full width. Inspect the
     /// original chunk before selection. A failed selection aborts the writer.
-    pub fn select_prefix(self, accepted: NonZeroUsize) -> Result<PendingInvocation> {
+    /// For application data, pass the carry at the chosen cut to
+    /// [PendingInvocation::publish_with] after all corrections.
+    pub fn select_prefix(self, accepted: NonZeroUsize) -> Result<PendingInvocation<StateSlots<C>>> {
         let PendingInvocation { ticket, point } = self.pending;
         ticket.ensure_active()?;
         if accepted > self.rows {
@@ -203,5 +199,13 @@ impl PendingAppendChunk {
                 outputs: HashMap::new(),
             },
         })
+    }
+}
+
+impl PendingAppendChunk {
+    /// Publish only state. Drop this object to accept zero rows without
+    /// spending an epoch. Failed cuts release every private version.
+    pub fn publish(self, accepted: NonZeroUsize) -> Result<VersionPin<StateSlots>> {
+        Ok(self.select_prefix(accepted)?.publish()?.state)
     }
 }

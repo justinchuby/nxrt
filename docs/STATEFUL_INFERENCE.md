@@ -15,6 +15,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
+| A sampler or input cursor that must match graph state | [Commit application data with slots](#commit-application-data-with-slots) |
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A rejected suffix that needs replacement before commit | [Rewind a private trajectory](#rewind-a-private-trajectory) under the same writer |
@@ -487,6 +488,90 @@ assert_eq!(fork.pin()?.get().get("first")?.history()?.length, 1);
   and decide whether the request still applies. A fork has its own version.
 - See [creating the head and binding the producer](architecture/STATE_OPERATORS.md#managed-slots-in-memory)
   and [budgeting concurrent writes](genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
+
+## Commit application data with slots
+
+Suppose you consume readings from a file. If you save the new sum before
+advancing the cursor, a retry can count a reading twice. Use one
+`StateHandle<StateSlots<C>>` when both values must change together.
+Here `C` is the index of the next unread sample. A decoder could use a
+struct containing its sampler checkpoint and pending token.
+
+Start with the zero state and bound `step` from the
+[streaming sum test](../crates/nxrt-engine/examples/streaming_sum.rs).
+The application reads two samples and accepts only the first.
+
+```rust,ignore
+use nxrt_session::state::{StateHandle, StateSlots};
+
+let slots = StateSlots::new(&[("sensor", zero)])?;
+let head = StateHandle::new(slots.with_carry(0_u64));
+let base = head.pin()?;
+let readings = step
+    .stage(head.reserve(base.version())?, &[("sample", &value(2.)?)])?
+    .retain(2.try_into()?)
+    .advance(&mut step, &[("sample", &value(100.)?)])?;
+
+assert_eq!(*head.pin()?.get().carry(), 0);
+let first = readings.publish_with(1.try_into()?, 1)?;
+assert_eq!(total(&first.outputs)?, 2.);
+assert_eq!(*first.state.get().carry(), 1);
+```
+
+The arguments to `publish_with` here are the retained step and its
+matching cursor. The caller keeps the cursor for each selectable step.
+Continue from `first.state` with the corrected reading 3. The test checks
+that the sum becomes 5 and the cursor becomes 2.
+
+| What you want to commit | How to publish it |
+| --- | --- |
+| One forward or a chain ending in `then` | `pending.publish_with(next_cursor)?` |
+| A retained whole call | `trajectory.publish_with(step_id, cursor_at_step)?` |
+| Part of a [row chunk](#select-a-row-prefix) | `chunk.select_prefix(count)?.publish_with(cursor_at_cut)?` |
+| A prefix followed by a correction | `chunk.select_prefix(count)?.then(&mut correct, &[], &inputs)?.publish_with(after_correction)?` |
+
+Keep the carry immutable. Prepare its successor privately from the same
+pin you reserve against. A cancelled publication leaves both values at
+the old version. Drop the candidate on error and read a fresh pin before
+retrying. A stale writer cannot install its cursor over a successful
+retry. Deliver outputs or acknowledge a file offset only after success.
+
+This is an in-process Rust API. A pin, fork, promotion or restore covers
+the entire pair. The graph never sees the carry. The caller owns its
+meaning, size and any durable encoding. For a value computed by the graph,
+use a state port. If you need only graph state, keep using
+`StateSlots::start` and `publish()`.
+
+**Using managed components.** If your program already maps component
+ports to slot groups, keep those bindings. For the
+[two-group example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs),
+the second slot needs an initial value. The first slot starts empty.
+
+```rust,ignore
+let state = program.start_with_carry(&[("second", second)], 0_u64)?;
+let base = state.snapshot()?;
+let chunk = program.stage_append_chunk("populate", &state, base.version(), &feeds)?;
+let saved = chunk.publish_with(2.try_into()?, 2)?;
+assert_eq!(*saved.carry(), 2);
+let output = program.read("inspect", &saved, &query)?;
+```
+
+The last line reads the saved version even if the live head has advanced.
+Use a read-only component from the same program. For several calls use
+`program.stage`, then `program.advance` and
+`trial.publish_with(step_id, cursor_at_step)?`. The component bindings
+and branch permissions still apply.
+
+Run all three examples on CPU. They check whole-step selection, a
+cancelled KV correction followed by retry, and reads of both versions
+after promoting a managed branch.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=streaming_sum::cursor_ \
+  --test_arg=invoke::slots::chunk::carry_ --test_output=all --nocache_test_results
+```
 
 ## Publish a descendant
 

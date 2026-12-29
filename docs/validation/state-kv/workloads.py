@@ -298,6 +298,8 @@ CASES = {
         "semantic_session_fork_clones_token_and_convolution_histories_for_both_geometries",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::chunk::carry_with_managed_groups_follows_the_pinned_version",
+        "invoke::slots::chunk::carry_and_corrected_slots_survive_cancellation_retry_and_promotion",
         "invoke::slots::chunk::every_interior_cut_resumes_without_rejected_rows",
         "invoke::slots::chunk::managed_cut_uses_per_slot_starts_and_one_ticket",
         "invoke::slots::coordinates::interior_cuts_keep_kv_and_positions_at_one_decision",
@@ -351,6 +353,7 @@ CASES = {
         "checkpoint_reply_quickstart",
         "checkpoint_reply::rejects_conflicts_before_io_and_keeps_the_live_version_on_damage",
         "streaming_sum_quickstart",
+        "streaming_sum::cursor_follows_the_selected_reading",
         "invoke::slots::workflow::package::checkpoint_example::resume_on_another_store",
         "invoke::slots::workflow::package::checkpoint_example::stream_one_value",
         "invoke::kv_stream_respects_batch_order_and_slot_boundaries",
