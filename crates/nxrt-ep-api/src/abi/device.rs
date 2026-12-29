@@ -5181,6 +5181,8 @@ mod tests {
                 assert_eq!(COMPUTES.load(Relaxed), computes);
                 assert_eq!(FLUSHES.load(Relaxed), flushes);
 
+                let completed_calls = || invocation.kernel().shared.calls.load(Relaxed);
+                let before = completed_calls();
                 // Fan out the first output to a non-adjacent consumer.
                 let mut sequence = [prepare(&seed, vec![]), linked(0), linked(1), linked(0)];
                 let allocations = DEVICE_ALLOCS.load(Relaxed);
@@ -5188,6 +5190,7 @@ mod tests {
                 let mut ran = false;
                 let completed = stream
                     .run_certified_dispatches_during(&mut sequence, || {
+                        assert_eq!(completed_calls(), before);
                         assert_eq!(COMPUTES.load(Relaxed), computes + 4);
                         assert_eq!(FLUSHES.load(Relaxed), flushes);
                         assert!(
@@ -5206,6 +5209,7 @@ mod tests {
                 assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
                 assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
                 assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+                assert_eq!(completed_calls(), before + 4);
                 assert_eq!(completed.len(), 4);
                 for (call, expected) in completed.iter().zip([8_u32, 9, 10, 9]) {
                     assert_eq!(
@@ -5222,6 +5226,7 @@ mod tests {
                 }));
                 assert!(unwind.is_err());
                 assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+                assert_eq!(completed_calls(), before + 4, "unwind must not publish");
                 // Admission failures preserved both the singleton and the
                 // forwarded input used in the fixed sequence below.
                 let mut ran = false;
@@ -5237,6 +5242,7 @@ mod tests {
                     stream.readback(&result.outputs[0]).unwrap(),
                     8_u32.to_ne_bytes()
                 );
+                assert_eq!(completed_calls(), before + 5);
                 let rejected = stream
                     .run_certified_dispatch_during(&mut single, || panic!("duplicate Compute"))
                     .err()
@@ -5492,6 +5498,8 @@ mod tests {
                 }
                 if fault == QueueFault::None {
                     let mut fixed = a.prepare_fixed_sequence(&mut prepare_sequence()).unwrap();
+                    let completed_calls = || invocation.kernel().shared.calls.load(Relaxed);
+                    let before = completed_calls();
                     let storage = fixed.notification_storage();
                     let allocations = DEVICE_ALLOCS.load(Relaxed);
                     let flushes = FLUSHES.load(Relaxed);
@@ -5522,6 +5530,7 @@ mod tests {
                     fixed
                         .run_during(|| {
                             assert_eq!(NOTIFICATIONS.get(), 2);
+                            assert_eq!(completed_calls(), before + 3);
                             assert_eq!(WAITS.get(), 4);
                             assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
                         })
@@ -5537,6 +5546,7 @@ mod tests {
                     assert!(error.contains("failed after enqueueing wait"), "{error}");
                     assert_eq!(FLUSHES.load(Relaxed), flushes + 6);
                     assert_eq!(NOTIFICATIONS.get(), 0);
+                    assert_eq!(completed_calls(), before + 6, "failed wait cannot publish");
                     assert!(fixed.readback(2, 0).is_err());
                     assert!(fixed.run().is_err());
                     a.ensure_idle().unwrap();

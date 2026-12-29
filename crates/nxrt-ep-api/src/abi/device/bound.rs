@@ -253,7 +253,6 @@ impl BoundCall {
     }
 
     fn publish(self) -> CompletedDeviceDispatch {
-        self.state.record_completion();
         let Self {
             state, mut context, ..
         } = self;
@@ -804,7 +803,7 @@ impl PluginDeviceStream {
         admitted
             .submit()
             .during(independent)
-            .finish(|calls, _| calls.into_iter().map(BoundCall::publish).collect())
+            .finish_compute(|calls, _| calls.into_iter().map(BoundCall::publish).collect())
     }
 
     fn admit_dispatches(
@@ -1483,7 +1482,7 @@ impl FixedDeviceSequence {
                     reservation,
                     Vec::new(),
                 );
-                self.fixed = Some(pending.finish(|fixed, _| fixed)?);
+                self.fixed = Some(pending.settle(|fixed, _| fixed)?);
                 Ok(true)
             }
             (result, _, callback_error, executable) => {
@@ -1708,6 +1707,7 @@ impl FixedDeviceSequence {
             None => Vec::new(),
         };
         let fixed = self.fixed.take().expect("validated fixed Device sequence");
+        let replay = fixed.executable.is_some();
         let pending = PendingCalls::launch(fixed, reservation, edges, |fixed, edges| {
             if let Some(graph) = &fixed.executable {
                 return graph.replay_segment(0);
@@ -1716,19 +1716,20 @@ impl FixedDeviceSequence {
                 call.context.reset_bound_device_outputs();
             }
             submit_calls(&mut fixed.calls, edges)
-        });
-        self.fixed = Some(pending.during(independent).finish(|mut fixed, edges| {
+        })
+        .during(independent);
+        let publish = |mut fixed: FixedCalls, edges| {
             if let Some(queues) = &mut self.queues {
                 queues.recycle(edges);
             }
-            if fixed.executable.is_none() {
-                for call in &fixed.calls {
-                    call.state.record_completion();
-                }
-            }
             fixed.completed = true;
             fixed
-        })?);
+        };
+        self.fixed = Some(if replay {
+            pending.settle(publish)?
+        } else {
+            pending.finish_compute(publish)?
+        });
         Ok(())
     }
 
@@ -2125,7 +2126,7 @@ impl PendingDeviceDispatch {
     fn finish_during(self, independent: impl FnOnce()) -> Result<CompletedDeviceDispatch> {
         self.pending
             .during(independent)
-            .finish(|[call], _| call.publish())
+            .finish_compute(|[call], _| call.publish())
     }
 }
 
@@ -2184,7 +2185,7 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
             // Finish without publication, retaining owners on an unknown fence.
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(independent))
             {
-                if let Err(error) = self.finish(|_, _| ()) {
+                if let Err(error) = self.settle(|_, _| ()) {
                     eprintln!("Device fence failed while unwinding independent Host work: {error}");
                 }
                 std::panic::resume_unwind(panic);
@@ -2193,7 +2194,18 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
         self
     }
 
-    fn finish<T>(mut self, publish: impl FnOnce(C, Vec<QueueEdge>) -> T) -> Result<T> {
+    // Only actual Compute batches contribute to the compiled call counters.
+    // Capture, graph launch and unwind drain the same queues without counting.
+    fn finish_compute<T>(self, publish: impl FnOnce(C, Vec<QueueEdge>) -> T) -> Result<T> {
+        self.settle(|calls, edges| {
+            for call in calls.as_ref() {
+                call.state.record_completion();
+            }
+            publish(calls, edges)
+        })
+    }
+
+    fn settle<T>(mut self, publish: impl FnOnce(C, Vec<QueueEdge>) -> T) -> Result<T> {
         let (calls, _) = self.submitted.as_ref().expect("pending Device calls");
         let first = &calls.as_ref()[0];
         let shared = first.state.shared.clone();

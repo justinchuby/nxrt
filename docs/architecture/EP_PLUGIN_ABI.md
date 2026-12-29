@@ -671,8 +671,11 @@ bindings. A retained replay keeps its original stream across invocations.
 Immediate calls and retained replay check scratch requests and acquisition
 of every output before the first readback. A call counts as complete only
 after all requested copies succeed, including when it has no Host outputs.
-A queued sequence validates descriptors before forwarding them and defers
-its completion count until the sequence fence.
+Single, batched and fixed queued dispatches validate descriptors before
+forwarding them. They count all Compute calls together after every touched
+queue has fenced. A failed submission or an unwinding Host callback publishes
+none. Graph capture and replay use the same fence without counting fresh
+Compute calls.
 
 A successful fence permits retirement of a rejected call only when the
 binding contract allows discarding its writes. A failed fence preserves
