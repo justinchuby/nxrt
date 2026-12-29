@@ -2635,6 +2635,61 @@ fn native_long_attention_preserves_small_products_and_large_heads() {
     }
 }
 
+fn wide_grouped_attention(width: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [q, k, v] = [4, 2, 2].map(|heads| {
+        let id = g.create_value(DataType::Float32, static_shape([1, heads, 8, width]));
+        g.add_input(id);
+        id
+    });
+    let out = op(&mut g, "Attention", &[q, k, v], &[1, 4, 8, width], &[]);
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn wide_grouped_attention_preserves_head_width() {
+    for width in [256, 512] {
+        let p = plan(&wide_grouped_attention(width)).unwrap();
+        assert_eq!(p.outputs[0].shape(), [1, 4, 8, width]);
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_wide_grouped_attention_uses_last_lane_and_full_width_scale() {
+    for width in [256, 512] {
+        // Only the final lane contributes to QK. Alternate query signs
+        // within each group and give each KV head a distinct value pattern.
+        let mut q = vec![0.; 4 * 8 * width];
+        let mut k = vec![0.; 2 * 8 * width];
+        let mut v = k.clone();
+        for (i, row) in q.chunks_exact_mut(width).enumerate() {
+            row[width - 1] = if i / 8 % 2 == 0 { 4. } else { -4. };
+        }
+        for i in 0..16 {
+            if i % 8 < 4 {
+                k[(i + 1) * width - 1] = 4.;
+                v[i * width..(i + 1) * width].fill(if i < 8 { 1. } else { -1. });
+            }
+        }
+        let out = run_native(wide_grouped_attention(width), &[&q, &k, &v]);
+        assert_eq!(out[0].len(), q.len());
+        for (head, values) in out[0].chunks_exact(8 * width).enumerate() {
+            let sign = if head % 2 == 0 { 1. } else { -1. };
+            let mass = 1. / (1. + (-sign * 16. / (width as f32).sqrt()).exp());
+            let expected = if head < 2 { mass } else { -mass };
+            for &actual in values {
+                assert!(
+                    (actual - expected).abs() < 0.002,
+                    "width={width} head={head}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn two_key_attention_widens_only_the_softmax_domain() {
     for keys in [2, 3] {
