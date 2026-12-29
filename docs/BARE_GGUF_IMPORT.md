@@ -690,6 +690,12 @@ via three controls:
   which can contain a prepared package, and files replaced by other
   writers. If no candidate qualifies, compilation continues in memory.
   The directory-wide byte cap still applies independently.
+  Each writer serializes and syncs its own temporary file before taking
+  the cache lock. Under the lock it revalidates the file, selects a slot,
+  publishes the archive and prunes old snapshots. To check lock availability
+  during serialization, run `python3 scripts/check_metal_archive_lock.py --`
+  followed by a command that compiles Metal pipelines. The probe provides
+  a fresh private cache and removes it on exit.
 
 ## Validation scope
 

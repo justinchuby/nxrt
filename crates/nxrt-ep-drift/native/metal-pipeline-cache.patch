@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,861 @@
+@@ -268,9 +301,863 @@
      }
    }
  #endif
@@ -1427,64 +1427,66 @@
 +    bool flushed = false;
 +    size_t written_bytes = 0;
 +
-+    // Re-verify our retained directory fd still maps to the same trusted
-+    // canonical path (including ACL checks) before acquiring the cross-process
-+    // lock and writing via *at().
++    // Metal serialization and file sync can take seconds. Only this
++    // process owns the temporary file. Lock the shared directory for
++    // slot selection, atomic publication and pruning, then revalidate
++    // the directory and choose against the current snapshot identities.
 +    if (TrustedDirectory()) {
-+      ScopedFileLock file_lock(entry->dir_fd);
-+      if (file_lock.Locked()) {
-+        if (!SelectSlot()) {
-+          // A lost race in the mirror ring must not disable later writes
-+          // of genuinely new pipelines.
-+          if (added_count == promoted) pending = 0;
-+          else frozen = true;
-+        } else {
-+          std::string tmp_path = entry->dir + "/.archive.XXXXXX";
-+          const int fd = mkstemp(tmp_path.data());
-+          if (fd >= 0) {
-+            const std::string tmp_name = tmp_path.substr(entry->dir.size() + 1);
-+            (void)fchmod(fd, 0600);
-+            close(fd);
-+            id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
-+            NSURL* tmp_url =
-+                [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
-+            NSError* err = nil;
-+            const BOOL saved = [archive serializeToURL:tmp_url error:&err];
-+            struct stat st {};
-+            if (saved &&
-+                fstatat(entry->dir_fd, tmp_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-+                S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= kMaxArchiveBytes) {
-+              (void)fchmodat(entry->dir_fd, tmp_name.c_str(), 0600, AT_SYMLINK_NOFOLLOW);
-+              bool file_synced = false;
-+              const int sfd = openat(entry->dir_fd, tmp_name.c_str(),
-+                                     O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-+              if (sfd >= 0) {
-+                file_synced = (fsync(sfd) == 0);
-+                close(sfd);
-+              }
-+              if (file_synced &&
-+                  renameat(entry->dir_fd, tmp_name.c_str(),
-+                           entry->dir_fd, entry->filename.c_str()) == 0) {
-+                if (fsync(entry->dir_fd) == 0) {
-+                  flushed = true;
-+                  written_bytes = static_cast<size_t>(st.st_size);
-+                  entry->checkpoint = Snapshot::From(st);
-+                  mirror_checkpoint = added_count == promoted;
-+                  PruneObsoleteArchivesLocked(entry->dir_fd, entry->filename);
-+                  if (!closing) SealWriter();
-+                }
-+              } else {
-+                (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
-+              }
-+            } else {
-+              if (saved &&
-+                  fstatat(entry->dir_fd, tmp_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-+                  st.st_size > kMaxArchiveBytes) {
-+                entry->frozen = true;
-+              }
-+              (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
-+            }
++      std::string tmp_path = entry->dir + "/.archive.XXXXXX";
++      const int fd = mkstemp(tmp_path.data());
++      if (fd >= 0) {
++        const std::string tmp_name = tmp_path.substr(entry->dir.size() + 1);
++        (void)fchmod(fd, 0600);
++        close(fd);
++        id<MTLBinaryArchive> archive = static_cast<id<MTLBinaryArchive>>(entry->archive);
++        NSURL* tmp_url =
++            [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp_path.c_str()]];
++        NSError* err = nil;
++        const BOOL saved = [archive serializeToURL:tmp_url error:&err];
++        struct stat st {};
++        if (saved &&
++            fstatat(entry->dir_fd, tmp_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
++            S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= kMaxArchiveBytes) {
++          (void)fchmodat(entry->dir_fd, tmp_name.c_str(), 0600, AT_SYMLINK_NOFOLLOW);
++          bool file_synced = false;
++          const int sfd = openat(entry->dir_fd, tmp_name.c_str(),
++                                 O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++          if (sfd >= 0) {
++            file_synced = (fsync(sfd) == 0);
++            close(sfd);
 +          }
++          ScopedFileLock file_lock(entry->dir_fd);
++          struct stat live {};
++          bool publish = file_synced && file_lock.Locked() && TrustedDirectory() &&
++                         ValidateExistingArchiveAt(dir_fd, tmp_name.c_str(), &live) &&
++                         Snapshot::From(st).Matches(Snapshot::From(live));
++          if (publish && !SelectSlot()) {
++            // A lost mirror race must not disable future regular writes.
++            if (added_count == promoted) pending = 0;
++            else frozen = true;
++            publish = false;
++          }
++          if (publish &&
++              renameat(entry->dir_fd, tmp_name.c_str(),
++                       entry->dir_fd, entry->filename.c_str()) == 0) {
++            if (fsync(entry->dir_fd) == 0) {
++              flushed = true;
++              written_bytes = static_cast<size_t>(st.st_size);
++              entry->checkpoint = Snapshot::From(st);
++              mirror_checkpoint = added_count == promoted;
++              PruneObsoleteArchivesLocked(entry->dir_fd, entry->filename);
++              if (!closing) SealWriter();
++            }
++          } else {
++            (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
++          }
++        } else {
++          if (saved &&
++              fstatat(entry->dir_fd, tmp_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
++              st.st_size > kMaxArchiveBytes) {
++            entry->frozen = true;
++          }
++          (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
 +        }
 +      }
 +    }
@@ -1507,7 +1509,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1163,9 @@
+@@ -278,15 +1165,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1526,7 +1528,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1181,7 @@
+@@ -302,18 +1183,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1546,7 +1548,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1203,7 @@
+@@ -335,18 +1205,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
