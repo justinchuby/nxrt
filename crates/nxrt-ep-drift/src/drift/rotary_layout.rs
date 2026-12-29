@@ -14,6 +14,8 @@ use super::{
     rewrite::{closed_options, compile_pattern, no_artifacts_or_overload},
 };
 
+const MAX_RMS_WIDTH: i32 = 512;
+
 static PARTIAL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(input, cos, sin, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*], t_args:slots[2:*], cos_ax, sin_ax) => {
@@ -199,14 +201,14 @@ fn validate_rope_match(
     }
     let mut removed = matched.nodes().to_vec();
     // Fuse a private preceding `RMSNormalization` (e.g. QSA Q/K RMSNorm ->
-    // optional Reshape/no-op Transpose -> RoPE) when width <= 256 so one 32-lane
-    // simdgroup normalizes and rotates each head in registers + 1 KB threadgroup
+    // optional Reshape/no-op Transpose -> RoPE) when width <= MAX_RMS_WIDTH so one 32-lane
+    // simdgroup normalizes and rotates each head in registers + up to 2 KB of threadgroup
     // scratch without round-tripping through DRAM.
     let mut final_input = input;
     let mut fused_rms = None;
     if allow_rms
         && rows == 1
-        && width <= 256
+        && width <= MAX_RMS_WIDTH as usize
         && !graph.outputs().contains(&input)
         && !graph.value(input).is_graph_input()
         && graph
@@ -324,6 +326,52 @@ fn validate_rope_match(
     })
 }
 
+// Each lane keeps up to four float4 values across the reduction. Only the
+// rotated prefix needs cross-lane exchange, but the full head contributes to RMS.
+fn rms_rotary_body(width: i32, rotating: usize, read: &str, scale: &str, write: &str) -> String {
+    let slices = width / 4;
+    let stripes = (slices + 31) / 32;
+    let half = rotating / 2;
+    format!(
+        r#"
+  threadgroup float4 norm_sh[{rotating}];
+  float4 values[{stripes}];
+  float sum = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < {stripes}; ++i) {{
+    int s = lane + 32 * i;
+    if (s < {slices}) {{
+      values[i] = {read};
+      sum += dot(values[i], values[i]);
+    }}
+  }}
+  float rms = sqrt(ucl::SubGroupReduceAdd(sum) / float({width}) + eps);
+  #pragma unroll
+  for (int i = 0; i < {stripes}; ++i) {{
+    int s = lane + 32 * i;
+    if (s < {slices}) {{
+      values[i] = (values[i] / float4(rms)) * ({scale});
+      if (s < {rotating}) norm_sh[s] = values[i];
+    }}
+  }}
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (int i = 0; i < {stripes}; ++i) {{
+    int s = lane + 32 * i;
+    if (s < {slices}) {{
+      float4 res = values[i];
+      if (s < {rotating}) {{
+        float4 rotated = norm_sh[(s + {half}) % {rotating}];
+        if (s < {half}) rotated = -rotated;
+        res = res * args.cos.Read(0, 0, s) + rotated * args.sin.Read(0, 0, s);
+      }}
+      {write}
+    }}
+  }}
+"#
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     builder: &mut Builder,
@@ -343,12 +391,12 @@ pub(super) fn emit(
     if let (Some(rms), Some(scale)) = (&layout.rms, rms_scale) {
         if !subgroup
             || rows != 1
-            || width > 256
+            || width > MAX_RMS_WIDTH
             || width % 4 != 0
             || !builder.supports_x_workgroup(32)?
         {
             return Err(invalid(
-                "fused RMS+rotary requires subgroup support and single-row width <= 256",
+                "fused RMS+rotary requires subgroup support and a supported single-row width",
             ));
         }
         let slices = width / 4;
@@ -373,52 +421,26 @@ pub(super) fn emit(
             }
         };
         let scale_wire = builder.reshape(scale, [1, 1, 1, width])?;
-        let r0 = read_in("lane");
-        let r1 = read_in("lane + 32");
+        let body = rms_rotary_body(
+            width,
+            rotating,
+            &read_in("s"),
+            "args.scale.Read(0, 0, s)",
+            "args.output.Write(res, head, 0, s);",
+        );
         let eps_bits = rms.epsilon.to_bits();
         let code = format!(
             r#"
 MAIN_FUNCTION($0) {{
-  threadgroup float4 norm_sh[{slices}];
   int lane = ucl::GetLocalId<0>();
   int head = ucl::GetGlobalId<1>();
   if (head >= {heads}) return;
-  float4 v0 = lane < {slices} ? {r0} : float4(0.0f);
-  float4 v1 = lane + 32 < {slices} ? {r1} : float4(0.0f);
-  float total = ucl::SubGroupReduceAdd(dot(v0, v0) + dot(v1, v1));
-  float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({eps_bits}u));
-  if (lane < {slices}) {{
-    norm_sh[lane] = (v0 / float4(rms)) * args.scale.Read(0, 0, lane);
-  }}
-  if (lane + 32 < {slices}) {{
-    norm_sh[lane + 32] = (v1 / float4(rms)) * args.scale.Read(0, 0, lane + 32);
-  }}
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane < {slices}) {{
-    float4 res = norm_sh[lane];
-    if (lane < {rotating}) {{
-      int other = (lane + {half}) % {rotating};
-      float4 rotated = norm_sh[other];
-      if (lane < {half}) rotated = -rotated;
-      res = res * args.cos.Read(0, 0, lane) + rotated * args.sin.Read(0, 0, lane);
-    }}
-    args.output.Write(res, head, 0, lane);
-  }}
-  if (lane + 32 < {slices}) {{
-    int s = lane + 32;
-    float4 res = norm_sh[s];
-    if (s < {rotating}) {{
-      int other = (s + {half}) % {rotating};
-      float4 rotated = norm_sh[other];
-      if (s < {half}) rotated = -rotated;
-      res = res * args.cos.Read(0, 0, s) + rotated * args.sin.Read(0, 0, s);
-    }}
-    args.output.Write(res, head, 0, s);
-  }}
+  float eps = ucl::Reinterpret<uint, float>({eps_bits}u);
+  {body}
 }}
 "#
         );
-        // SAFETY: one 32-lane simdgroup per head covers all <= 64 float4 slices.
+        // SAFETY: one 32-lane simdgroup per head, with each stripe bounded by slices.
         let mut result = unsafe {
             builder.shader(
                 &code,
@@ -506,7 +528,7 @@ pub(super) fn emit_pair(
     if !subgroup
         || width != width_b
         || layout_a.rotary != layout_b.rotary
-        || width > 256
+        || width > MAX_RMS_WIDTH
         || width % 4 != 0
         || !builder.supports_x_workgroup(32)?
     {
@@ -514,7 +536,6 @@ pub(super) fn emit_pair(
     }
     let slices = width / 4;
     let rotating = layout_a.rotary / 4;
-    let half = rotating / 2;
     let total_heads = heads_a + heads_b;
 
     let bind_in = |builder: &mut Builder,
@@ -522,7 +543,7 @@ pub(super) fn emit_pair(
                    heads: i32,
                    port: &str,
                    head_expr: &str|
-     -> Result<(Value, String, String)> {
+     -> Result<(Value, String)> {
         let stored = input.storage_view()?;
         let flat = heads
             .checked_mul(width)
@@ -543,71 +564,35 @@ pub(super) fn emit_pair(
                 format!("args.{port}.Read({head_expr}, 0, {idx})")
             }
         };
-        Ok((val, mk("lane"), mk("lane + 32")))
+        Ok((val, mk("s")))
     };
-    let (in_a, ra0, ra1) = bind_in(builder, input_a, heads_a, "input_a", "head")?;
-    let (in_b, rb0, rb1) = bind_in(builder, input_b, heads_b, "input_b", "hb")?;
+    let (in_a, ra) = bind_in(builder, input_a, heads_a, "input_a", "head")?;
+    let (in_b, rb) = bind_in(builder, input_b, heads_b, "input_b", "hb")?;
     let sc_a = builder.reshape(scale_a, [1, 1, 1, width])?;
     let sc_b = builder.reshape(scale_b, [1, 1, 1, width])?;
     let eps_a = rms_a.epsilon.to_bits();
     let eps_b = rms_b.epsilon.to_bits();
+    let body = rms_rotary_body(
+        width,
+        rotating,
+        &format!("is_b ? {rb} : {ra}"),
+        "is_b ? args.scale_b.Read(0, 0, s) : args.scale_a.Read(0, 0, s)",
+        "if (!is_b) args.output_a.Write(res, head, 0, s); else args.output_b.Write(res, hb, 0, s);",
+    );
     let code = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  threadgroup float4 norm_sh[{slices}];
   int lane = ucl::GetLocalId<0>();
   int head = ucl::GetGlobalId<1>();
   if (head >= {total_heads}) return;
   bool is_b = head >= {heads_a};
   int hb = head - {heads_a};
-  float4 v0 = float4(0.0f);
-  float4 v1 = float4(0.0f);
-  if (!is_b) {{
-    if (lane < {slices}) v0 = {ra0};
-    if (lane + 32 < {slices}) v1 = {ra1};
-  }} else {{
-    if (lane < {slices}) v0 = {rb0};
-    if (lane + 32 < {slices}) v1 = {rb1};
-  }}
-  float total = ucl::SubGroupReduceAdd(dot(v0, v0) + dot(v1, v1));
   float eps = is_b ? ucl::Reinterpret<uint, float>({eps_b}u) : ucl::Reinterpret<uint, float>({eps_a}u);
-  float rms = sqrt(total / float({width}) + eps);
-  if (lane < {slices}) {{
-    float4 sc = is_b ? args.scale_b.Read(0, 0, lane) : args.scale_a.Read(0, 0, lane);
-    norm_sh[lane] = (v0 / float4(rms)) * sc;
-  }}
-  if (lane + 32 < {slices}) {{
-    float4 sc = is_b ? args.scale_b.Read(0, 0, lane + 32) : args.scale_a.Read(0, 0, lane + 32);
-    norm_sh[lane + 32] = (v1 / float4(rms)) * sc;
-  }}
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane < {slices}) {{
-    float4 res = norm_sh[lane];
-    if (lane < {rotating}) {{
-      int other = (lane + {half}) % {rotating};
-      float4 rotated = norm_sh[other];
-      if (lane < {half}) rotated = -rotated;
-      res = res * args.cos.Read(0, 0, lane) + rotated * args.sin.Read(0, 0, lane);
-    }}
-    if (!is_b) args.output_a.Write(res, head, 0, lane);
-    else args.output_b.Write(res, hb, 0, lane);
-  }}
-  if (lane + 32 < {slices}) {{
-    int s = lane + 32;
-    float4 res = norm_sh[s];
-    if (s < {rotating}) {{
-      int other = (s + {half}) % {rotating};
-      float4 rotated = norm_sh[other];
-      if (s < {half}) rotated = -rotated;
-      res = res * args.cos.Read(0, 0, s) + rotated * args.sin.Read(0, 0, s);
-    }}
-    if (!is_b) args.output_a.Write(res, head, 0, s);
-    else args.output_b.Write(res, hb, 0, s);
-  }}
+  {body}
 }}
 "#
     );
-    // SAFETY: one 32-lane simdgroup per head covers all <= 64 slices across both outputs.
+    // SAFETY: each simdgroup handles one complete head from exactly one output.
     let mut res = unsafe {
         builder.shader(
             &code,
