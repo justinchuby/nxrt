@@ -2,6 +2,10 @@ package ai.nxrt.consumer
 
 import ai.nxrt.HostAdmission
 import ai.nxrt.Session
+import ai.nxrt.LocalFileSource
+import ai.nxrt.ModelSource
+import ai.nxrt.StagingPolicy
+import ai.nxrt.ModelStore
 import ai.nxrt.Tensor
 import ai.nxrt.smoke
 import ai.nxrt.packagedGraphsSmoke
@@ -63,6 +67,14 @@ class Check : Instrumentation() {
                 model.outputStream().use { input.copyTo(it) }
             }
             result.putString("nxrtStartup", startup(model.absolutePath))
+            val source: ModelSource = LocalFileSource(model)
+            val copy = source.stage(targetContext.cacheDir, StagingPolicy(65536))
+            try {
+                check(copy.readBytes().contentEquals(model.readBytes()))
+                check(!ModelStore.destination(targetContext.cacheDir).exists())
+            } finally {
+                copy.delete()
+            }
             smoke(model.absolutePath)
             targetContext.assets.open("integers.onnx.textproto").use { input ->
                 model.outputStream().use { input.copyTo(it) }

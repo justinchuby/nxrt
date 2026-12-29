@@ -1,6 +1,7 @@
 package ai.nxrt.consumer
 
 import ai.nxrt.ChatMessage
+import ai.nxrt.ModelStore
 import ai.nxrt.GenerationEvent
 import ai.nxrt.GenerationModel
 import ai.nxrt.NxrtException
@@ -29,6 +30,23 @@ fun checkVariant(context: Context) {
             context.assets.open(name).use { input -> file.outputStream().use { input.copyTo(it) } }
         }
         runBlocking {
+            val library = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "library").toFile()
+            try {
+                val stage = File(library, "stage")
+                check(stage.mkdir())
+                File(dir, "chat.nxrtpackage").copyTo(File(stage, "chat.nxrtpackage"))
+                val bytes = ModelStore.payload(stage)
+                ModelStore.setLimit(library, bytes)
+                val root = ModelStore.publish(stage)
+                ModelStore.withLease(root) {
+                    ModelStore.remove(root)
+                    check(ModelStore.roots(library).isEmpty())
+                    check(File(root, "chat.nxrtpackage").length() == bytes)
+                }
+                check(ModelStore.budget(library).charged == 0L && !root.exists())
+            } finally {
+                library.deleteRecursively()
+            }
             withTimeout(30000L) {
                 check(runCatching { GenerationModel.load(File(dir, "missing")) }.exceptionOrNull() is NxrtException)
                 GenerationModel.withModel(File(dir, "chat.nxrtpackage")) { model ->

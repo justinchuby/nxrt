@@ -441,6 +441,32 @@ missing files, relaunch and leaving the screen during execution. Record OS,
 hardware, configuration, artifact size and observed result. A host pass or
 unsigned device build alone does not verify device execution.
 
+### Download a checked development snapshot
+
+In [Mobile SDK consumers](https://github.com/justinchuby/nxrt/actions/workflows/mobile-sdk.yml),
+choose **Run workflow** on a trusted revision and enable **Retain checked
+pre-release SDKs and Android native symbols for seven days**. Normal PR runs
+perform the checks without retaining these artifacts. A successful platform
+job attaches the following downloads to the workflow run. Select the same
+commit and run attempt when matching the Android binaries and symbols.
+
+| Artifact prefix | Contents |
+| --- | --- |
+| `nxrt-apple-` | `release/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories and SHA-256 sums |
+| `nxrt-maven-` | Local repository with all five Android coordinates, sources and inventory |
+| `nxrt-android-symbols-` | Matching unstripped JNI libraries by variant and ABI, with SHA-256 sums |
+
+Extract each Actions download into a separate empty directory. Check the
+commit in the SDK's `build-info.txt` against the workflow run. Use the offline
+checks below with the extracted Apple variant directory or Maven root. For
+Android symbols run `sha256sum -c SHA256SUMS` from their extracted root.
+Follow the [SwiftPM](apple/README.md) or [Gradle](android/README.md) consumer
+instructions. Use a fresh Gradle cache or refresh dependencies when switching
+between snapshots with the same development version.
+
+These are temporary CI builds. They do not publish a release, sign a shipping
+app, upload to Maven Central or establish physical device support.
+
 ### Offline SDK inventory
 
 Staging writes `nxrt-<distribution>-<version>.json` next to the Apple ZIPs

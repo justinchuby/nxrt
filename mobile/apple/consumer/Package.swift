@@ -14,6 +14,7 @@ let package = Package(
       dependencies: [
         .product(name: "NXRT", package: "apple"),
         .product(name: "NXRTText", package: "apple"),
+        .product(name: "NXRTModelSource", package: "apple"),
         .product(name: "NXRTHub", package: "apple"),
       ] + (generation ? [.product(name: "NXRTGenAI", package: "apple")] : []),
       swiftSettings: [.define("CHECK_HUB"), .define("CHECK_TEXT")]

@@ -2,6 +2,7 @@ import Foundation
 import NXRT
 #if CHECK_HUB
 import NXRTHub
+import NXRTModelSource
 #endif
 #if CHECK_TEXT
 import NXRTText
@@ -68,7 +69,35 @@ print("NXRT standalone inference passed")
 let descriptor = try Data(contentsOf: URL(fileURLWithPath: arguments[3]))
 let pin = try HubArtifact(descriptor: descriptor, maxBytes: 1_000_000)
 precondition(pin.url.host == "huggingface.co", "Hub SDK failed to restore the pin")
+let selection = try HubSelection(pin, maxBytes: 1_000_000)
+let restored = try HubSelection(descriptor: selection.descriptor, maxBytes: 1_000_000)
+precondition(restored.files.first?.url == pin.url)
 print("NXRT Hub pin passed")
+
+func checkStore(_ input: URL) async throws {
+  let library = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  let stage = library.appendingPathComponent("staging", isDirectory: true)
+  try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: library) }
+  let source: any ModelSource = LocalFileSource(input)
+  let copy = try await source.stage(in: stage, policy: StagingPolicy(maxBytes: 65536))
+  let name = "graph.onnx.textproto"
+  try FileManager.default.moveItem(at: copy, to: stage.appendingPathComponent(name))
+  let store = ModelStore.shared
+  try await store.setLimit(65536, in: library)
+  let root = try await store.publish(stage)
+  let values = try await store.withLease(root) {
+    try await store.remove(root)
+    let session = try await Session.load(root.appendingPathComponent(name))
+    let result = try await session.run(["X": Tensor([-1, 0, 2, 3], shape: [1, 4])], outputs: ["Y"])
+    await session.close()
+    return try result["Y"]?.floats()
+  }
+  let budget = try await store.budget(library)
+  precondition(values == [0, 0, 2, 3] && budget.charged == 0)
+}
+try await checkStore(file)
+print("NXRT offline model store passed")
 #endif
 #if CHECK_TEXT
 let json = #"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"hi":1},"unk_token":"[UNK]"}}"#
