@@ -166,6 +166,13 @@ fallback can complete the plan under that same condition. An unused implicit
 CPU outside the domain cannot take over publication. Without prepared
 resources, the fork trial cannot introduce a governed allocator.
 
+Automatic and ordered placement use the same priority selection as explicit
+planning. Classification can select direct ports without checking static interiors.
+For a split, the session checks whether each selected claim permits extraction.
+A closed region can recover an indivisible claim or a symbolic interior.
+An invalid tensor boundary never authorizes that retry. All admitted splits
+go directly to the session plan builder.
+
 On a flat source without live calls, ordered discovery can finish a split
 entirely with standalone regions. When the original provider list has
 already offered its kernels in priority order, the session keeps the

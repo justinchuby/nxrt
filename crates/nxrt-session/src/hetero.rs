@@ -42,6 +42,7 @@ use nxrt_cost_model::{Cost, PlacementCostModel};
 use nxrt_loader::OnnxLoadLimits;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -1005,9 +1006,8 @@ pub fn plan(
 ) -> Result<HeterogeneousPlan> {
     let (graph, legalized) = placement_source(graph, providers, limits, executor_owns_node)?;
     validate_execution_subset(&graph)?;
-    let cache = source_view_cache(&graph)?;
-    let regions = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?
-        .into_cover(&graph, &cache);
+    let (selection, cache) = standalone_regions(&graph, providers)?;
+    let regions = selection.into_cover(&graph, &cache);
     plan_placement_regions(graph, legalized, regions, providers)
 }
 
@@ -5241,6 +5241,15 @@ enum PriorityRegionSelection<'a> {
     NoRetainedRegion,
 }
 
+fn standalone_regions<'p>(
+    graph: &Graph,
+    providers: &'p [ProviderPlacement],
+) -> Result<(PriorityRegionSelection<'p>, GraphViewCache)> {
+    let cache = source_view_cache(graph)?;
+    let selection = select_priority_regions(graph, &cache, providers, Vec::new(), None, None)?;
+    Ok((selection, cache))
+}
+
 impl PriorityRegionSelection<'_> {
     fn into_cover(self, graph: &Graph, cache: &GraphViewCache) -> Vec<Partition> {
         match self {
@@ -6574,81 +6583,66 @@ fn validate_region_shape_relations<'a>(
 /// default session build path.
 #[derive(Debug)]
 pub enum PlacementDecision {
-    /// Every node is claimed by a single provider and no cross-provider transfer
-    /// is needed: the caller keeps its existing single-EP executor unchanged
-    /// (byte-identical fast path). Carries the winning [`EpId`].
+    /// A single provider can use direct ports without a routing table.
     SingleProvider(EpId),
-    /// Nodes are split across providers; realizing this requires the
-    /// heterogeneous executor. Carries the concrete [`HeterogeneousPlan`].
+    /// The session needs explicit region ports or transfers.
     Heterogeneous(Box<HeterogeneousPlan>),
 }
 
 /// Classify `graph` against `providers` (priority order, front = highest).
 ///
-/// Selects offers before validating the mixed execution subset: a graph is homogeneous
-/// iff every region landed on the same provider and outputs don't require separate
-/// managed host storage. (A single provider on a non-host
-/// device still needs its inputs staged H2D, so transfer count is not the
-/// signal — a lone provider's input staging is ordinary single-EP behavior, not
-/// a cross-EP split.) Homogeneous graphs return
-/// [`PlacementDecision::SingleProvider`] so the caller keeps its single-EP path
-/// untouched. A split is returned only after checking each selected provider's
-/// right to execute the extracted nodes independently.
+/// A whole owner with direct ports may handle dynamic interiors. Staging
+/// inputs on that device does not require routing. Managed Host outputs can
+/// still need a routed plan even when every node has the same owner. Every
+/// extracted region must have permission to execute independently.
 pub fn classify_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
-    discover_placement(graph, providers, limits)?.into_decision()
+    let source = placement_source(graph, providers, limits, executor_owns_node)?;
+    match place_regions(source, providers)? {
+        ControlFlow::Continue(decision) => Ok(decision),
+        ControlFlow::Break(placement_summary) => {
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+        }
+    }
 }
 
-pub(super) fn discover_placement(
-    graph: &Graph,
+/// A provider may require a closed region instead of standalone extraction.
+/// Keep that refusal separate from invalid sources and boundary errors.
+pub(super) fn place_regions(
+    (graph, legalized): (Cow<'_, Graph>, bool),
     providers: &[ProviderPlacement],
-    limits: &OnnxLoadLimits,
-) -> Result<OrderedMixedPlacement> {
-    let (source, legalized) = placement_source(graph, providers, limits, executor_owns_node)?;
-    classify_legalized_placement(source, legalized, providers)
-}
-
-pub(super) fn classify_legalized_placement(
-    graph: Cow<'_, Graph>,
-    legalized: bool,
-    providers: &[ProviderPlacement],
-) -> Result<OrderedMixedPlacement> {
-    let cache = source_view_cache(&graph)?;
-    let selection = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?;
-    match &selection {
+) -> Result<ControlFlow<String, PlacementDecision>> {
+    let (selection, cache) = standalone_regions(&graph, providers)?;
+    let direct = match &selection {
         PriorityRegionSelection::Whole(slot)
             if slot.provider.device_id().is_host_accessible()
                 || crate::executor::host_strings::producerless_string_outputs(&graph)
                     .next()
                     .is_none() =>
         {
-            return Ok(OrderedMixedPlacement::Admitted(
-                PlacementDecision::SingleProvider(slot.ep),
-            ));
+            Some(slot.ep)
         }
-        PriorityRegionSelection::Cover(regions) if regions.is_empty() => {
-            return Ok(OrderedMixedPlacement::Admitted(
-                PlacementDecision::SingleProvider(providers[0].ep),
-            ));
-        }
-        _ => {}
+        PriorityRegionSelection::Cover(regions) if regions.is_empty() => Some(providers[0].ep),
+        _ => None,
+    };
+    if let Some(ep) = direct {
+        return Ok(ControlFlow::Continue(PlacementDecision::SingleProvider(ep)));
     }
     validate_execution_subset(&graph)?;
     let regions = selection.into_cover(&graph, &cache);
-    if let Some(placement_summary) = standalone_claim_conflict(&graph, &regions, providers)? {
-        return Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary });
+    if let Some(reason) = standalone_claim_conflict(&graph, &regions, providers)? {
+        return Ok(ControlFlow::Break(reason));
     }
-    Ok(OrderedMixedPlacement::Admitted(
-        PlacementDecision::Heterogeneous(Box::new(select_placement_regions(
-            graph, legalized, regions, providers,
-        )?)),
-    ))
+    let plan = select_placement_regions(graph, legalized, regions, providers)?;
+    Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(
+        Box::new(plan),
+    )))
 }
 
-fn standalone_claim_conflict(
+pub(super) fn standalone_claim_conflict(
     graph: &Graph,
     regions: &[Partition],
     providers: &[ProviderPlacement],
@@ -6660,44 +6654,30 @@ fn standalone_claim_conflict(
     extracted_graph_claim_conflict(graph, regions, provider)
 }
 
-impl OrderedMixedPlacement {
-    fn into_decision(self) -> Result<PlacementDecision> {
-        match self {
-            Self::Admitted(decision) => Ok(decision),
-            Self::GraphClaimConflict { placement_summary }
-            | Self::NonStaticSource { placement_summary } => {
-                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum OrderedMixedPlacement {
-    Admitted(PlacementDecision),
-    NonStaticSource { placement_summary: String },
-    GraphClaimConflict { placement_summary: String },
-}
-
 #[cfg(test)]
 std::thread_local! {
-    static ORDERED_LEGACY_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ORDERED_REGION_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OPTIONAL_DEVICE_FIRST_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_FIRST_SPLIT_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ORDERED_DEVICE_COVER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ORDERED_REGION_DISCOVERY_AT_DEVICE_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOURCE_LEAF_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PORTABLE_HOST_SOURCE_AUDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
-pub(crate) fn note_ordered_device_cover_attempt() {
-    ORDERED_DEVICE_COVER_ATTEMPTS.set(ORDERED_DEVICE_COVER_ATTEMPTS.get() + 1);
-    ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT.set(ORDERED_LEGACY_DISCOVERY_CALLS.get());
+pub(super) fn note_ordered_region_search() {
+    ORDERED_REGION_DISCOVERY_CALLS.set(ORDERED_REGION_DISCOVERY_CALLS.get() + 1);
 }
 
-/// Validate the shared tensor source, then distinguish a legacy-only shape refusal.
-pub(crate) fn ordered_legacy_shape_refusal(graph: &Graph) -> Result<Option<String>> {
+#[cfg(test)]
+pub(crate) fn note_ordered_device_cover_attempt() {
+    ORDERED_DEVICE_COVER_ATTEMPTS.set(ORDERED_DEVICE_COVER_ATTEMPTS.get() + 1);
+    ORDERED_REGION_DISCOVERY_AT_DEVICE_ATTEMPT.set(ORDERED_REGION_DISCOVERY_CALLS.get());
+}
+
+/// Only a static geometry refusal can be retried against closed region boundaries.
+pub(crate) fn standalone_shape_refusal(graph: &Graph) -> Result<Option<String>> {
     validate_mixed_tensor_graph(graph)?;
     match validate_static_values(graph, graph.values().keys()) {
         Ok(()) => Ok(None),
@@ -6705,53 +6685,6 @@ pub(crate) fn ordered_legacy_shape_refusal(graph: &Graph) -> Result<Option<Strin
             Ok(Some(placement_summary))
         }
         Err(error) => Err(error),
-    }
-}
-
-/// Preserve the furthest completed stage on the original ordered cohort.
-/// A retained split still needs the same graph-backed claim checks as a
-/// newly discovered one.
-pub(super) enum OrderedRegionSource<'a> {
-    Original,
-    Legalized(Box<(Cow<'a, Graph>, bool)>),
-    Selected(Box<HeterogeneousPlan>),
-}
-
-impl OrderedRegionSource<'_> {
-    pub(super) fn classify(
-        self,
-        graph: &Graph,
-        providers: &[ProviderPlacement],
-        limits: &OnnxLoadLimits,
-    ) -> Result<OrderedMixedPlacement> {
-        #[cfg(test)]
-        if !matches!(self, Self::Selected(_)) {
-            ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
-        }
-        match self {
-            Self::Selected(plan) => {
-                if let Some(placement_summary) = standalone_claim_conflict(
-                    plan.legalized_graph.as_deref().unwrap_or(graph),
-                    &plan.partitions,
-                    providers,
-                )? {
-                    return Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary });
-                }
-                Ok(OrderedMixedPlacement::Admitted(
-                    PlacementDecision::Heterogeneous(plan),
-                ))
-            }
-            Self::Legalized(legalized) => {
-                let (source, changed) = *legalized;
-                classify_legalized_placement(source, changed, providers)
-            }
-            Self::Original => {
-                if let Some(placement_summary) = ordered_legacy_shape_refusal(graph)? {
-                    return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
-                }
-                discover_placement(graph, providers, limits)
-            }
-        }
     }
 }
 

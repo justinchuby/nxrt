@@ -1,8 +1,8 @@
 use super::*;
 use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, DeviceSearch, HeterogeneousPlan,
-    HostCompilerFork, HostTerminal, OrderedDeviceOffers, OrderedMixedPlacement, Partition,
-    PlacementDecision, ProviderPlacement, RegionSource, bind_discovered_host_cover,
+    HostCompilerFork, HostTerminal, OrderedDeviceOffers, Partition, PlacementDecision,
+    ProviderPlacement, RegionSource, bind_discovered_host_cover,
 };
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
@@ -1689,32 +1689,25 @@ fn try_build(
             Err(error) => return Err(error),
         }
     }
-    let discovery = if sole_closed_host && no_declared_fallback {
-        let (source, legalized) = nxrt_executor::placement_source(
-            graph,
-            &providers,
-            limits,
-            crate::executor::executor_owns_node,
-        )?;
-        if crate::hetero::is_unprepared_region_source(&source) {
-            // Both a whole implicit CPU assignment and a leaf miss defer to
-            // the requested compiler. Compatibility leaves can still form a split.
-            source.topological_order()?;
-            return Ok(None);
-        }
-        crate::hetero::classify_legalized_placement(source, legalized, &providers)
-    } else {
-        crate::hetero::discover_placement(graph, &providers, limits)
-    };
-    let plan = match discovery {
-        Ok(OrderedMixedPlacement::Admitted(PlacementDecision::Heterogeneous(plan))) => *plan,
-        Ok(OrderedMixedPlacement::Admitted(PlacementDecision::SingleProvider(_))) => {
-            return Ok(None);
-        }
-        Ok(
-            OrderedMixedPlacement::GraphClaimConflict { placement_summary }
-            | OrderedMixedPlacement::NonStaticSource { placement_summary },
-        ) => {
+    let (source, legalized) = nxrt_executor::placement_source(
+        graph,
+        &providers,
+        limits,
+        crate::executor::executor_owns_node,
+    )?;
+    if sole_closed_host
+        && no_declared_fallback
+        && crate::hetero::is_unprepared_region_source(&source)
+    {
+        // Both a whole implicit CPU assignment and a leaf miss defer to
+        // the requested compiler. Compatibility leaves can still form a split.
+        source.topological_order()?;
+        return Ok(None);
+    }
+    let plan = match crate::hetero::place_regions((source, legalized), &providers) {
+        Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(plan))) => *plan,
+        Ok(ControlFlow::Continue(PlacementDecision::SingleProvider(_))) => return Ok(None),
+        Ok(ControlFlow::Break(placement_summary)) => {
             if managed_strings {
                 return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
             }
@@ -1729,7 +1722,7 @@ fn try_build(
         }
         Err(error) => return Err(error),
     };
-    match build(
+    match SessionPlan::build_with_logging(
         plan,
         graph,
         weights,
@@ -1740,6 +1733,7 @@ fn try_build(
         environment.placement_mode.preparation,
         limits,
         environment.selected.shared_weights.clone(),
+        None,
     ) {
         Ok(session) => Ok(Some(session)),
         Err(SessionError::HeterogeneousExecutionUnsupported { .. }) if !managed_strings => {
@@ -1748,35 +1742,4 @@ fn try_build(
         }
         Err(error) => Err(error),
     }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Mixed coordinator carries explicit logging policy, immutable load limits, and optional shared-weight session guard."
-)]
-pub(super) fn build(
-    plan: HeterogeneousPlan,
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
-    providers: &[ProviderPlacement],
-    cpu: &Arc<dyn ExecutionProvider>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    log_growing_symbols: bool,
-    preparation: crate::PreparationOptions,
-    limits: &nxrt_loader::OnnxLoadLimits,
-    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-) -> Result<SessionPlan> {
-    SessionPlan::build_with_logging(
-        plan,
-        graph,
-        weights,
-        providers,
-        cpu,
-        execution_resources,
-        log_growing_symbols,
-        preparation,
-        limits,
-        shared_weights,
-        None,
-    )
 }
