@@ -1084,8 +1084,40 @@ Dropping the future while queued prevents admission. After admission a
 lost reply can follow a successful commit. Inspect the parent under a new
 lease before deciding how to recover. A repeat with the old base cannot
 commit twice. Never substitute the latest child version for the selected
-result. To choose a historical turn after exploring further, use the
-owner-local checkpoint API above. The driver transports no checkpoint data.
+result.
+
+### Scoring a branch after closing it
+
+Retain the turn you scored when a candidate may advance or close before
+selection. The data stays on its owner thread. The handle is cloneable and
+holds no lease, worker or live name. A package can allow this operation
+while refusing portable export of its private slots.
+
+```rust,ignore
+let parent = sessions.acquire(parent_binding.clone(), parent_id)?;
+let undo = driver.pin_session_at_version(parent, base.clone()).await?;
+let child = sessions.acquire(child_binding, child_id)?;
+let pin = driver.pin_session_at_version(child, selected).await?;
+driver.close_session(sessions.take_for_close(child_id)?).await?;
+
+let parent = sessions.acquire(parent_binding.clone(), parent_id)?;
+let chosen = pin.promote_at_version(driver, parent, base).await?;
+// Optional rollback guarded by the version returned by selection.
+let parent = sessions.acquire(parent_binding, parent_id)?;
+let restored = undo.restore_at_version(driver, parent, chosen).await?;
+```
+
+The destination lease must come from the same registry, loaded model and
+worker. Engine checks the exact destination version and fork or reset
+identity. Cancellation before admission skips publication. After admission
+inspect the destination if the reply is lost.
+
+The registry allows up to `max_sessions` separate pins in addition to its
+live names. Clones use one slot. The worker releases the cut and its slot
+after the last handle drops, including handles inside queued operations.
+Release wakes an idle owner even when its ordinary command queue is full.
+Shutdown or failure invalidates all local pins. To survive a worker loss,
+capture a portable `SessionRecoveryPoint` while the source is live.
 
 ### Retention and publication
 

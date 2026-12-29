@@ -3339,6 +3339,7 @@ mod admission_tests {
                 _permit: Arc::clone(&capacity).try_acquire_owned().unwrap(),
             },
             &mut completion,
+            &mut LocalPins::default(),
         );
         let result = reply.try_recv().unwrap().unwrap();
         assert_eq!(result["n_erased"], before);

@@ -269,7 +269,7 @@ impl SessionRegistry {
                 access_clock: 0,
                 gauge,
             })),
-            leases: SessionLeases::new(),
+            leases: SessionLeases::new(max_sessions),
             max_sessions,
         }
     }

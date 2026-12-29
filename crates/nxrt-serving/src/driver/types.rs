@@ -269,6 +269,18 @@ pub enum DriverCommand {
         child: crate::session::PendingBinding,
         response: oneshot::Sender<anyhow::Result<()>>,
     },
+    PinSession {
+        source: SessionLeaseGuard,
+        expected: nxrt_engine::SessionVersion,
+        response: oneshot::Sender<anyhow::Result<super::LocalSessionPin>>,
+    },
+    ApplyPin {
+        target: SessionLeaseGuard,
+        expected: nxrt_engine::SessionVersion,
+        pin: super::LocalSessionPin,
+        action: super::pins::PinAction,
+        response: oneshot::Sender<anyhow::Result<nxrt_engine::SessionVersion>>,
+    },
     PromoteSession {
         parent: SessionLeaseGuard,
         expected_parent: nxrt_engine::SessionVersion,
