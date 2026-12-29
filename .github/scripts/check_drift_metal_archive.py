@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -62,6 +63,26 @@ def main(command):
         warm = exercise(command, directory, first, second)
         if not warm[0] or not warm[1] or warm[2]:
             raise RuntimeError(f"Expected hits from both Metal snapshots with no misses, got {warm}")
+
+        # Make the last mirror the only source of the second graph's extra
+        # pipelines. Fill every other slot with the first graph's archive.
+        slots = [files[0]] + [Path(directory) / f"{predicted}.{i}.metallib" for i in range(1, 36)]
+        slots[1].rename(slots[-1])
+        for slot in slots[1:-1]:
+            shutil.copyfile(files[0], slot)
+            slot.chmod(0o600)
+        full = exercise(command, directory, first, second)
+        if full != warm:
+            raise RuntimeError(f"Full cache did not reuse the last mirror: {full} vs {warm}")
+
+        # A new compilation must rotate a regular secondary slot even when
+        # a mirror is older. Never replace the package or any mirror.
+        os.utime(slots[-1], (1, 1))
+        before = [slot.stat().st_ino for slot in slots]
+        third = exercise(command, directory, "drift::graph::math29::tests::metal_math29_half")
+        changed = [i for i, slot in enumerate(slots) if slot.stat().st_ino != before[i]]
+        if not third[2] or len(changed) != 1 or not 1 <= changed[0] < 32:
+            raise RuntimeError(f"Unexpected rotation under cache pressure: {changed}, {third}")
 
 
 if __name__ == "__main__":
