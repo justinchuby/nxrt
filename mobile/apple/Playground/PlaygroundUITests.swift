@@ -181,6 +181,68 @@ extension PlaygroundUITests {
 }
 
 extension PlaygroundUITests {
+  #if DEBUG && targetEnvironment(simulator)
+  @MainActor
+  func testLiveCamera() throws {
+    let app = XCUIApplication()
+    func launch(_ fixture: String) {
+      app.launchEnvironment["NXRT_TEST_CAMERA"] = fixture
+      app.launch()
+      app.tabBars.buttons["Models"].tap()
+    }
+    func tap(_ name: String) {
+      let button = app.buttons[name]
+      if !button.waitForExistence(timeout: 2) || !button.isHittable { app.swipeUp() }
+      XCTAssertTrue(button.waitForExistence(timeout: 5), app.debugDescription)
+      button.tap()
+    }
+    launch("frames")
+    if !app.buttons["Download MobileNetV2"].waitForExistence(timeout: 4) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+    }
+    tap("Download MobileNetV2")
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 75), app.debugDescription)
+    func classify() {
+      tap("Start live camera")
+      XCTAssertTrue(app.buttons["Stop camera"].waitForExistence(timeout: 8), app.debugDescription)
+      let labels = app.staticTexts["photoLabels"]
+      if !labels.waitForExistence(timeout: 3) { app.swipeUp() }
+      XCTAssertTrue(labels.waitForExistence(timeout: 15), app.debugDescription)
+      XCTAssertTrue(labels.label.contains("cat") || labels.label.contains("tabby"), labels.label)
+      let count = app.staticTexts["cameraFrames"]
+      if !count.exists { app.swipeUp() }
+      XCTAssertTrue(count.waitForExistence(timeout: 5), app.debugDescription)
+      let repeated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != 'Classified frames 1'"), object: count)
+      XCTAssertEqual(XCTWaiter.wait(for: [repeated], timeout: 8), .completed)
+    }
+    classify()
+    app.buttons["Stop camera"].tap()
+    XCTAssertTrue(app.buttons["Start live camera"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["photoLabels"].exists)
+    classify()
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+    app.activate()
+    XCTAssertTrue(app.buttons["Start live camera"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["photoLabels"].exists)
+    for (mode, expected) in [("denied", "Camera access denied"), ("unavailable", "Rear camera unavailable")] {
+      app.terminate()
+      launch(mode)
+      XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 10))
+      tap("Start live camera")
+      let message = app.staticTexts["cameraError"]
+      if !message.waitForExistence(timeout: 2) { app.swipeUp() }
+      XCTAssertTrue(message.waitForExistence(timeout: 5), app.debugDescription)
+      XCTAssertTrue(message.label.contains(expected), message.label)
+      XCTAssertTrue(app.buttons["Try sample photo"].isEnabled)
+      XCTAssertFalse(app.buttons["Stop camera"].exists)
+    }
+    if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
+  }
+  #endif
+
   @MainActor
   func testVision() throws {
     let app = XCUIApplication()

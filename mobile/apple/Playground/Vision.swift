@@ -36,6 +36,10 @@ struct Photo: Transferable {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 1536
           ] as CFDictionary) else { throw PhotoError.image }
+    try self.init(image)
+  }
+
+  init(_ image: CGImage) throws {
     let edge = 224
     let count = edge * edge
     guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -73,11 +77,15 @@ struct Photo: Transferable {
     return photo
   }
 
-  func normalized(admission: HostAdmission) async throws -> Tensor {
+  static func normalizer(_ admission: HostAdmission) async throws -> Session {
     guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx", withExtension: "textproto") else {
       throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
     }
-    let prepare = try await Session.load(graph, admission: admission)
+    return try await Session.load(graph, admission: admission)
+  }
+
+  func normalized(admission: HostAdmission) async throws -> Tensor {
+    let prepare = try await Self.normalizer(admission)
     let inputs: [String: Tensor]
     do {
       inputs = try await prepare.run(["rgb": rgb], outputs: ["input"])
@@ -91,23 +99,42 @@ struct Photo: Transferable {
     return input
   }
 
-  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (preview: CGImage, labels: String, subject: String) {
-    let photo = try await load(item)
-    let inputs = ["input": try await photo.normalized(admission: admission)]
-    let session = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
-    let output: [String: Tensor]
+  typealias Prediction = (preview: CGImage, labels: String, subject: String)
+
+  static func withClassifier(pin: HubArtifact, root: URL, admission: HostAdmission,
+                             run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
+    guard let url = Bundle.main.url(forResource: "synset", withExtension: "txt") else { throw PhotoError.scores }
+    let labels = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+    let prepare = try await normalizer(admission)
     do {
-      output = try await session.run(inputs, outputs: ["output"])
+      let model = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
+      do {
+        try await run(Classifier(prepare: prepare, model: model, labels: labels))
+      } catch {
+        await model.close()
+        throw error
+      }
+      await model.close()
     } catch {
-      await session.close()
+      await prepare.close()
       throw error
     }
-    await session.close()
-    guard let url = Bundle.main.url(forResource: "synset", withExtension: "txt"),
-          let scores = try output["output"]?.floats(), scores.count == 1000,
+    await prepare.close()
+  }
+}
+
+struct Classifier: Sendable {
+  let prepare: Session
+  let model: Session
+  let labels: [Substring]
+
+  func classify(_ photo: Photo) async throws -> Photo.Prediction {
+    try Task.checkCancellation()
+    let inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
+    try Task.checkCancellation()
+    let output = try await model.run(inputs, outputs: ["output"])
+    guard let scores = try output["output"]?.floats(), scores.count == 1000, labels.count == scores.count,
           scores.allSatisfy(\.isFinite), let best = scores.max() else { throw PhotoError.scores }
-    let labels = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
-    guard labels.count == scores.count else { throw PhotoError.scores }
     let weights = scores.map { exp(Double($0) - Double(best)) }
     let total = weights.reduce(0, +)
     let top = weights.indices.sorted { weights[$0] > weights[$1] }.prefix(3)
@@ -117,6 +144,21 @@ struct Photo: Transferable {
       let label = name(i)
       return "\(label) · " + String(format: "%.1f%%", 100 * weights[i] / total)
     }.joined(separator: "\n"), name(first))
+  }
+}
+
+// Use the scene that owns this form, including in a multi-window app.
+private struct CameraViewport: UIViewRepresentable {
+  let anchor = UIView()
+  func makeUIView(context: Context) -> UIView { anchor }
+  func updateUIView(_ view: UIView, context: Context) {}
+  var rotation: CGImagePropertyOrientation {
+    switch anchor.window?.windowScene?.interfaceOrientation {
+    case .landscapeRight: .up
+    case .landscapeLeft: .down
+    case .portraitUpsideDown: .left
+    default: .right
+    }
   }
 }
 
@@ -131,20 +173,29 @@ struct PhotoLab: View {
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
-  @State private var result: (preview: CGImage, labels: String, subject: String)?
+  @Binding var capturing: Bool
+  @State private var viewport = CameraViewport()
+  @State private var result: Photo.Prediction?
+  @State private var count = 0
+  @State private var cameraError: String?
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
     Section("Classify a photo · CPU") {
       Text("Only the center square is classified. Photos stay on this device.").font(.footnote)
+        .background(viewport)
       Button("Try sample photo") { predict(nil) }
       PhotosPicker("Choose photo", selection: $item, matching: .images)
         .onChange(of: item) { selected in
           if let selected { item = nil; predict(selected) }
         }
+      if !capturing { Button("Start live camera") { live() } }
+      if let cameraError { Text(cameraError).foregroundStyle(.red).accessibilityIdentifier("cameraError") }
       if let (preview, labels, subject) = result {
         Text(labels).accessibilityIdentifier("photoLabels")
-        if let openStory {
+        if capturing {
+          Text("Classified frames \(count)").accessibilityIdentifier("cameraFrames")
+        } else if let openStory {
           Button("Use top label in story") { openStory("Once upon a time, there was a \(subject)") }
         } else {
           Text("Install TinyStories first to write a story from the top label.").font(.footnote)
@@ -157,10 +208,49 @@ struct PhotoLab: View {
 
   private func predict(_ selected: PhotosPickerItem?) {
     result = nil
+    cameraError = nil
     start {
-      let prediction = try await Photo.classify(selected, pin: pin, root: root, admission: admission)
-      try Task.checkCancellation()
-      result = prediction
+      let photo = try await Photo.load(selected)
+      try await Photo.withClassifier(pin: pin, root: root, admission: admission) { classifier in
+        let prediction = try await classifier.classify(photo)
+        try Task.checkCancellation()
+        result = prediction
+      }
+    }
+  }
+
+  private func live() {
+    start {
+      cameraError = nil
+      result = nil
+      count = 0
+      do {
+        try await LiveCamera.authorize()
+        // A system permission sheet briefly makes the scene inactive.
+        while phase == .inactive { try await Task.sleep(for: .milliseconds(50)) }
+        try Task.checkCancellation()
+        guard phase == .active else { return }
+        capturing = true
+        defer { capturing = false; result = nil }
+        try await Photo.withClassifier(pin: pin, root: root, admission: admission) { classifier in
+          let camera = LiveCamera()
+          do {
+            while true {
+              let frame = try await camera.next(viewport.rotation)
+              let prediction = try await classifier.classify(frame)
+              try Task.checkCancellation()
+              result = prediction
+              count += 1
+              try await Task.sleep(for: .milliseconds(250))
+            }
+          } catch {
+            await camera.stop()
+            throw error
+          }
+        }
+      } catch {
+        if !Task.isCancelled { cameraError = error.localizedDescription }
+      }
     }
   }
 }
