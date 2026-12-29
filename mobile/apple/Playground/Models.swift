@@ -2,6 +2,8 @@ import NXRTGenAI
 import Foundation
 import NXRT
 import NXRTHub
+import NXRTModelSource
+import NXRTHuggingFace
 import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
@@ -129,7 +131,8 @@ private enum Library {
       for file in missing {
         try Task.checkCancellation()
         let base = completed
-        try await file.download(to: root, cache: cache) { received, _ in
+        let source: any ModelSource = HuggingFaceSource(file)
+        _ = try await source.stage(in: root, policy: StagingPolicy(maxBytes: file.bytes, partials: cache)) { received, _ in
           progress.completedUnitCount = base + Int64(received)
         }
         completed += Int64(file.bytes)
@@ -150,15 +153,32 @@ private enum Library {
     return try plan.inspectInstall(availableBytes: availableBytes()).explanation
   }
 
-  static func install(hub: HubArtifact?, localFile: URL?, bundled: String? = nil,
-                      companions: [HubArtifact] = [], progress: Progress? = nil, budget: UInt64 = Downloads.limit) async throws -> URL {
-    if let bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == bundled }) {
-      throw LabError("This example is already installed. Select it from the library.")
-    }
-    if let hub, try await entries().contains(where: { $0.source == hub.url }) {
+  static func install(hub: HubArtifact, companions: [HubArtifact], progress: Progress, budget: UInt64) async throws -> URL {
+    if try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
     }
-    if let hub { return try await Downloads.shared.install(hub, companions: companions, progress: progress, budget: budget) }
+    return try await Downloads.shared.install(hub, companions: companions, progress: progress, budget: budget)
+  }
+
+  static func install(bundled name: String) async throws -> URL {
+    if try await entries().contains(where: { localFile(in: $0.id).lastPathComponent == name }) {
+      throw LabError("This example is already installed. Select it from the library.")
+    }
+    guard let file = Bundle.main.url(forResource: name, withExtension: nil) else {
+      throw LabError("Bundled model missing. Reinstall Playground.")
+    }
+    return try await publish(LocalFileSource(file), as: name, budget: Downloads.limit)
+  }
+
+  static func install(_ source: any ModelSource, budget: UInt64) async throws -> URL {
+    guard supported(source.filename) else {
+      throw LabError("Choose a .nxrtpackage or self-contained binary .onnx file.")
+    }
+    let name = source.filename.lowercased().hasSuffix(".onnx") ? "local.onnx" : "local.nxrtpackage"
+    return try await publish(source, as: name, budget: budget)
+  }
+
+  private static func publish(_ source: any ModelSource, as name: String, budget: UInt64) async throws -> URL {
     let root = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
     let fm = FileManager.default
     let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
@@ -168,40 +188,19 @@ private enum Library {
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
-    if let bundled {
-      guard let file = Bundle.main.url(forResource: bundled, withExtension: nil) else {
-        throw LabError("Bundled model missing. Reinstall Playground.")
-      }
-      try fm.copyItem(at: file, to: stage.appendingPathComponent(bundled))
-      try Data(bundled.utf8).write(to: stage.appendingPathComponent("title"))
-    } else if let source = localFile {
-      let scoped = source.startAccessingSecurityScopedResource()
-      defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-      guard Library.supported(source.lastPathComponent) else {
-        throw LabError("Choose a .nxrtpackage or self-contained binary .onnx file.")
-      }
-      try Data(source.lastPathComponent.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
-      let cap = min(budget, selectionLimit(source.lastPathComponent), Downloads.ceiling)
-      let input = try FileHandle(forReadingFrom: source)
-      defer { try? input.close() }
-      let path = stage.appendingPathComponent("local." + source.pathExtension.lowercased())
-      try Data().write(to: path)
-      let output = try FileHandle(forWritingTo: path)
-      do {
-        var total: UInt64 = 0
-        while let data = try input.read(upToCount: 65536), !data.isEmpty {
-          try Task.checkCancellation()
-          total += UInt64(data.count)
-          guard total <= cap else { throw LabError("File exceeds \(cap / 1048576) MiB. Raise the model limit or choose a smaller file.") }
-          try output.write(contentsOf: data)
-        }
-        guard total > 0 else { throw LabError("Empty file. Choose a .nxrtpackage or binary ONNX model.") }
-        try output.close()
-      } catch {
-        try? output.close()
-        throw error
-      }
-    } else { throw LabError("Select a local file or resolve a Hub file first.") }
+    let cap = min(budget, selectionLimit(name), Downloads.ceiling)
+    let policy = StagingPolicy(maxBytes: cap, availableBytes: availableBytes())
+    let file = try await source.stage(in: stage, policy: policy)
+    let staged = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard file.isFileURL, staged.isRegularFile == true, staged.isSymbolicLink == false,
+          let size = staged.fileSize, size > 0, UInt64(size) <= cap,
+          file.deletingLastPathComponent().standardizedFileURL.path == stage.standardizedFileURL.path,
+          try fm.contentsOfDirectory(atPath: stage.path) == [file.lastPathComponent] else {
+      throw LabError("Expected one complete file in staging. Check the model source and size limit.")
+    }
+    let target = stage.appendingPathComponent(name)
+    if file.path != target.path { try fm.moveItem(at: file, to: target) }
+    try Data(source.filename.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
     try Task.checkCancellation()
     let bytes = try await ModelFiles.shared.payload(stage)
     try await ModelFiles.shared.reserving(root, adding: bytes) {
@@ -455,7 +454,7 @@ struct Models: View {
       }
       .fileImporter(isPresented: $picker, allowedContentTypes: [.data]) { choice in
         start {
-          let root = try await Library.install(hub: nil, localFile: choice.get(), budget: modelLimit)
+          let root = try await Library.install(LocalFileSource(choice.get()), budget: modelLimit)
           try await refresh(preferred: root)
         }
       }
@@ -531,7 +530,7 @@ struct Models: View {
       TextField("Model name or owner", text: $query).onChange(of: query) { _ in hits = nil }
       Button("Search Hugging Face") {
         start {
-          let models = try await HubSnapshot.search(query)
+          let models = try await HuggingFaceCatalog.search(query)
           try Task.checkCancellation()
           hits = models
         }
@@ -551,7 +550,7 @@ struct Models: View {
     Section {
       Button("Add bundled ReLU") {
         start {
-          let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.example)
+          let root = try await Library.install(bundled: Library.example)
           try await refresh(preferred: root)
         }
       }
@@ -660,20 +659,20 @@ struct Models: View {
       ForEach(Library.mediaGraphs, id: \.name) { graph in
         Button(graph.title) {
           start {
-            let root = try await Library.install(hub: nil, localFile: nil, bundled: graph.name)
+            let root = try await Library.install(bundled: graph.name)
             try await refresh(preferred: root)
           }
         }
       }
       Button("Add text generation example") {
         start {
-          let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.generation)
+          let root = try await Library.install(bundled: Library.generation)
           try await refresh(preferred: root)
         }
       }
       Button("Add bundled .nxrtpackage") {
         start {
-          let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.package)
+          let root = try await Library.install(bundled: Library.package)
           try await refresh(preferred: root)
         }
       }
@@ -685,7 +684,7 @@ struct Models: View {
     let progress = Progress(totalUnitCount: ([pin] + companions).reduce(0) { $0 + Int64($1.bytes) })
     transfer = progress
     defer { transfer = nil }
-    let root = try await Library.install(hub: pin, localFile: nil, companions: companions, progress: progress, budget: modelLimit)
+    let root = try await Library.install(hub: pin, companions: companions, progress: progress, budget: modelLimit)
     try await refresh(preferred: root)
   }
 

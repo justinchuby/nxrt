@@ -114,7 +114,7 @@ final class DownloadTests: XCTestCase {
   }
 
   func testPackageDirectoryHints() throws {
-    for (name, graph) in [("external", true), ("generation", false)] {
+    for (name, graph) in [("external", true), ("chat", false)] {
       let url = try XCTUnwrap(Bundle.main.url(forResource: name, withExtension: "nxrtpackage"))
       let data = try Data(contentsOf: url)
       let hints = try PackagePreview(tail: data, totalBytes: UInt64(data.count))
@@ -221,6 +221,7 @@ final class DownloadTests: XCTestCase {
     let result = try await store.install(item.files[0], companions: [item.files[1]], progress: nil)
     let usage = try await ModelFiles.shared.budget(directory)
     XCTAssertEqual(usage.charged, 5)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: result.appendingPathComponent(".transfers").path))
     XCTAssertEqual(try Data(contentsOf: model.open(in: result)), Data("abc".utf8))
     XCTAssertEqual(try Data(contentsOf: tokenizer.open(in: result)), Data("{}".utf8))
     let remaining = try await store.list()

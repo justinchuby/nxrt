@@ -55,7 +55,7 @@
             developmentRegion = en;
             knownRegions = (en, Base);
             mainGroup = 100000000000000000000003;
-            packageReferences = (100000000000000000000010,);
+            packageReferences = (100000000000000000000010, 400000000000000000000001,);
             productRefGroup = 100000000000000000000004;
             projectDirPath = "";
             projectRoot = "";
@@ -85,7 +85,7 @@
             buildRules = ();
             dependencies = ();
             name = Playground;
-            packageProductDependencies = (100000000000000000000014, 100000000000000000000032, 100000000000000000000042, 100000000000000000000089, 100000000000000000000101,);
+            packageProductDependencies = (100000000000000000000014, 100000000000000000000032, 100000000000000000000042, 100000000000000000000089, 100000000000000000000101, 400000000000000000000002, 400000000000000000000004,);
             productName = Playground;
             productReference = 100000000000000000000013;
             productType = "com.apple.product-type.application";
@@ -131,6 +131,11 @@
             buildSettings = {};
             name = Release;
         };
+        400000000000000000000001 = { isa = XCLocalSwiftPackageReference; relativePath = ../HuggingFace; };
+        400000000000000000000002 = { isa = XCSwiftPackageProductDependency; productName = NXRTHuggingFace; };
+        400000000000000000000003 = { isa = PBXBuildFile; productRef = 400000000000000000000002; };
+        400000000000000000000004 = { isa = XCSwiftPackageProductDependency; productName = NXRTModelSource; };
+        400000000000000000000005 = { isa = PBXBuildFile; productRef = 400000000000000000000004; };
         100000000000000000000010 = { isa = XCLocalSwiftPackageReference; relativePath = ..; };
         100000000000000000000011 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaygroundApp.swift; sourceTree = "<group>"; };
         100000000000000000000035 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Handwriting.swift; sourceTree = "<group>"; };
@@ -159,7 +164,7 @@
         100000000000000000000034 = { isa = PBXBuildFile; productRef = 100000000000000000000032; };
         100000000000000000000044 = { isa = PBXBuildFile; productRef = 100000000000000000000042; };
         100000000000000000000020 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000016, 100000000000000000000036, 100000000000000000000043, 100000000000000000000106, 100000000000000000000108, 100000000000000000000110, 100000000000000000000052, 100000000000000000000084, 100000000000000000000072, 100000000000000000000062,); runOnlyForDeploymentPostprocessing = 0; };
-        100000000000000000000021 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000018, 100000000000000000000034, 100000000000000000000044, 100000000000000000000090, 100000000000000000000102,); runOnlyForDeploymentPostprocessing = 0; };
+        100000000000000000000021 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000018, 100000000000000000000034, 100000000000000000000044, 100000000000000000000090, 100000000000000000000102, 400000000000000000000003, 400000000000000000000005,); runOnlyForDeploymentPostprocessing = 0; };
         100000000000000000000099 = {
             isa = PBXShellScriptBuildPhase;
             alwaysOutOfDate = 1;

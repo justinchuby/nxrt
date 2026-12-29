@@ -7,7 +7,7 @@ SDK has no network dependency.
 | Consumer | Build and test |
 | --- | --- |
 | C | [Build an archive and check the C ABI](native/README.md) |
-| Swift | [Build the XCFramework, test Swift and open the SwiftUI app](apple/README.md) |
+| Swift | [Build the XCFramework, test Swift and open the SwiftUI app](apple/README.md) · [Local files and optional Hugging Face SDK](apple/README.md#choose-a-model-source) |
 | Kotlin | [Check JNI on a host JVM, build the AAR and install the Compose app](android/README.md) |
 
 For a graph with opaque state ports, use the SDK's `InvocationSession`.
