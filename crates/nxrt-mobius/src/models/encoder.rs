@@ -1020,6 +1020,28 @@ impl NonCausalEncoder {
             .map(|mask| graph.ops().kv_padding(mask))
             .transpose()?;
 
+        // SqueezeBERT and ConvBERT use a finite additive penalty, including
+        // on fully masked rows. Keep that behavior when using ONNX Attention.
+        let conv_bias = if self.def.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                EncoderLayer::GroupedConv(_) | EncoderLayer::DynamicConv(_)
+            )
+        }) {
+            padding_mask
+                .as_ref()
+                .map(|mask| {
+                    graph.ops().onnx(
+                        "Where",
+                        &[mask.into(), Input::F32(0.), Input::F32(f32::MIN)],
+                        &[],
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
         let mut order = SequenceOrder::default();
 
         // Input embeddings (or pre-conditioned `inputs_embeds` for voice/stress TTS encoders)
@@ -1188,12 +1210,12 @@ impl NonCausalEncoder {
                     EncoderLayer::Attention(layer) => (layer, None),
                     EncoderLayer::Fourier(layer) => return self.fourier_layer(lscope, layer, &x),
                     EncoderLayer::GroupedConv(layer) => {
-                        return layer.forward(self, lscope, &x, padding_mask.as_ref());
+                        return layer.forward(self, lscope, &x, conv_bias.as_ref());
                     }
                     EncoderLayer::DynamicConv(layer) => {
                         let positions_1d = order.indices(lscope, &seq_port)?;
                         return self.dynamic_conv_layer(
-                            lscope, layer, &x, &positions_1d, padding_mask.as_ref(),
+                            lscope, layer, &x, &positions_1d, conv_bias.as_ref(),
                         );
                     }
                     EncoderLayer::Windowed { layer, radius } => (layer, Some(*radius)),

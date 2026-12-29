@@ -4743,7 +4743,7 @@ impl DenseForward<'_> {
         }
         if let Some(position) = &decoder.learned_position {
             let ids = if decoder.position_history {
-                op.cast(&input.positions, DataType::Int64)?
+                op.position_cast(&input.positions, DataType::Int64)?
             } else {
                 input.positions.clone()
             };

@@ -6,7 +6,7 @@ use crate::{
     functional::{ConvGeometry, conv},
     nn::Activation,
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::DataType;
 
 /// A pointwise convolution with original `[out, in / groups, 1]` weights.
 #[derive(Clone, Debug)]
@@ -80,7 +80,7 @@ impl GroupedConvEncoderLayer {
         encoder: &NonCausalEncoder,
         op: &mut OpBuilder<'_>,
         x: &Value,
-        key_mask: Option<&Value>,
+        bias: Option<&Value>,
     ) -> Result<Value> {
         let channels = self
             .heads
@@ -102,24 +102,17 @@ impl GroupedConvEncoderLayer {
         let v = op.reshape_to(&v, &head_shape)?;
         let q = op.transpose(&q, &[0, 1, 3, 2])?;
         let v = op.transpose(&v, &[0, 1, 3, 2])?;
-        let scores = op.matmul(&q, &k)?;
-        let divisor = (self.head_width as f64).sqrt() as f32;
-        let mut scores = op.onnx("Div", &[(&scores).into(), Input::F32(divisor)], &[])?;
-        if let Some(mask) = key_mask {
-            // Finite additive bias preserves the original softmax on fully masked rows.
-            let bias = op.onnx(
-                "Where",
-                &[mask.into(), Input::F32(0.), Input::F32(f32::MIN)],
-                &[],
-            )?;
-            scores = op.add(&scores, &bias)?;
-        }
-        let probs = op.onnx(
-            "Softmax",
-            &[(&scores).into()],
-            &[("axis", Attribute::Int(-1))],
+        let k = op.transpose(&k, &[0, 1, 3, 2])?;
+        let ctx = op.onnx(
+            "Attention",
+            &[
+                (&q).into(),
+                (&k).into(),
+                (&v).into(),
+                bias.map_or(Input::Missing, Input::Value),
+            ],
+            &[],
         )?;
-        let ctx = op.matmul(&probs, &v)?;
         let ctx = op.transpose(&ctx, &[0, 1, 3, 2])?;
         let ctx = op.reshape_to(&ctx, &[0, channels, -1])?;
         let attn = self.attention_output.forward(encoder, op, &ctx)?;

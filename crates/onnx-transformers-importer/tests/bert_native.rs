@@ -1,5 +1,8 @@
 #[path = "support/cpu_for_test.rs"]
 mod cpu_for_test;
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use cpu_for_test::cpu_for_test;
 use nxrt_ir::DataType;
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};

@@ -118,8 +118,8 @@ pub(super) fn validate(op: &OpBuilder<'_>, input: &PositionBiasInputs) -> Result
     Ok(())
 }
 pub(super) fn layout(op: &mut OpBuilder<'_>, input: PositionBiasInputs) -> Result<(Value, Value)> {
-    let query = op.cast(&input.query_positions, DataType::Int64)?;
-    let key = op.cast(&input.key_positions, DataType::Int64)?;
+    let query = op.position_cast(&input.query_positions, DataType::Int64)?;
+    let key = op.position_cast(&input.key_positions, DataType::Int64)?;
     let query = op.onnx("Unsqueeze", &[(&query).into(), Input::Ints(&[1, 3])], &[])?;
     let key = op.onnx("Unsqueeze", &[(&key).into(), Input::Ints(&[1, 2])], &[])?;
     Ok((query, key))
@@ -238,19 +238,31 @@ impl Module for PositionCausalMask {
         input: PositionBiasInputs,
     ) -> Result<PositionMaskValue> {
         validate(op, &input)?;
-        let (query, key) = layout(op, input)?;
-        let valid = op.onnx("LessOrEqual", &[(&key).into(), (&query).into()], &[])?;
-        match &self.bias {
-            None => Ok(PositionMaskValue {
-                kind: PositionMaskKind::Boolean(valid),
-            }),
-            Some(bias) => {
-                let bias = bias.forward_layout(op, &query, &key)?;
-                let value = PositionMaskValue::restrict_bias(op, bias, Some(&valid))?;
-                Ok(PositionMaskValue {
-                    kind: PositionMaskKind::Additive(value),
-                })
-            }
+        // The widened coordinates and the quadratic mask can be shared only
+        // when both SSA inputs and every head coefficient agree.
+        let mut signature = b"position_causal/".to_vec();
+        signature.extend_from_slice(&op.builder.check(&input.key_positions)?.0.to_le_bytes());
+        if let Some(bias) = &self.bias {
+            signature.extend_from_slice(&bias.slopes.data);
         }
+        let anchor = input.query_positions.clone();
+        let (valid, additive) = op.memo_pair(&anchor, signature, |op| {
+            let (query, key) = layout(op, input)?;
+            let valid = op.onnx("LessOrEqual", &[(&key).into(), (&query).into()], &[])?;
+            let masked = if let Some(bias) = &self.bias {
+                let bias = bias.forward_layout(op, &query, &key)?;
+                PositionMaskValue::restrict_bias(op, bias, Some(&valid))?
+            } else {
+                valid.clone()
+            };
+            Ok((valid, masked))
+        })?;
+        Ok(PositionMaskValue {
+            kind: if self.bias.is_some() {
+                PositionMaskKind::Additive(additive)
+            } else {
+                PositionMaskKind::Boolean(valid)
+            },
+        })
     }
 }
