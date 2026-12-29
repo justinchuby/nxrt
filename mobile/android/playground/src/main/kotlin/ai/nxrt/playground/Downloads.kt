@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.StagingPolicy
 import android.os.StatFs
 import java.io.File
 import java.nio.file.Files
@@ -105,7 +106,7 @@ internal class Downloads(private val directory: File) {
                 task.ensureActive()
                 if (runCatching { artifact.open(root) }.isFailure) {
                     val free = runCatching { StatFs(root.path).availableBytes }.getOrNull()
-                    artifact.download(root, availableBytes = free, progress = { received, _ ->
+                    artifact.stage(root, StagingPolicy(artifact.bytes, free), progress = { received, _ ->
                         progress(completed + received, total)
                     }) { task.ensureActive() }
                 }
@@ -113,7 +114,16 @@ internal class Downloads(private val directory: File) {
                 progress(completed, total)
             }
             task.ensureActive()
+            // A verified file can bypass a stale partial from a previous attempt.
+            // Keep the journal through cancellation, never in the published model.
+            val journal = File(root, ".transfers").toPath()
+            if (Files.exists(journal, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                Files.walk(journal).use { paths ->
+                    paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
+                }
+            }
             File(root, "hub.json").writeText(pin.descriptor)
+            task.ensureActive()
             Files.move(root.toPath(), dest.toPath(), ATOMIC_MOVE)
             File(dest, record).delete()
             return dest

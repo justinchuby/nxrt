@@ -7,6 +7,9 @@ import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
+import ai.nxrt.LocalFileSource
+import ai.nxrt.ModelSource
+import ai.nxrt.StagingPolicy
 import ai.nxrt.HubGroup
 import ai.nxrt.HubFileLink
 import ai.nxrt.HubModel
@@ -153,7 +156,7 @@ private class Library(private val context: Context) {
                 try {
                     for (file in missing) {
                         task.ensureActive()
-                        file.download(root, File(context.cacheDir, "HubTransfers"), progress = { received, _ ->
+                        file.stage(root, StagingPolicy(file.bytes, availableBytes(), File(context.cacheDir, "HubTransfers")), progress = { received, _ ->
                             transfer.value = (completed + received) to total
                         }) { task.ensureActive() }
                         completed += file.bytes
@@ -187,40 +190,26 @@ private class Library(private val context: Context) {
         val stage = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "selection").toFile()
         try {
             val task = currentCoroutineContext()
-            if (bundled != null) {
-                context.assets.open(bundled).use { input ->
-                    File(stage, bundled).outputStream().use { output -> input.copyTo(output) }
-                }
-                File(stage, "title").writeText(bundled)
+            val source: ModelSource = if (bundled != null) {
+                LocalFileSource(bundled) { context.assets.open(bundled) }
             } else {
-                val source = requireNotNull(uri)
-                val input = context.contentResolver.openInputStream(source)
-                    ?: error("Cannot open the selected file. Check your read permission.")
-                input.use {
-                    val title = runCatching {
-                        val columns = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
-                        context.contentResolver.query(source, columns, null, null, null)?.use { cursor ->
-                            if (cursor.moveToFirst()) cursor.getString(0) else null
-                        }
-                    }.getOrNull()
-                    File(stage, "title").writeText(title?.take(128) ?: "Local ONNX")
-                    val file = if (title?.endsWith(".nxrtpackage", true) == true) "local.nxrtpackage" else "local.onnx"
-                    val cap = minOf(budget, selectionLimit(file), Downloads.ceiling)
-                    File(stage, file).outputStream().use { output ->
-                        val buffer = ByteArray(65536)
-                        var total = 0L
-                        while (true) {
-                            task.ensureActive()
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            total += n
-                            require(total <= cap) { "File exceeds ${cap / 1048576} MiB. Raise the model limit or choose a smaller file." }
-                            output.write(buffer, 0, n)
-                        }
-                        require(total > 0) { "Empty file. Choose a .nxrtpackage or binary ONNX model." }
+                val selected = requireNotNull(uri)
+                val title = runCatching {
+                    val columns = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
+                    context.contentResolver.query(selected, columns, null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
                     }
+                }.getOrNull()
+                LocalFileSource(title ?: "Local ONNX") {
+                    context.contentResolver.openInputStream(selected)
+                        ?: error("Cannot open the selected file. Check your read permission.")
                 }
             }
+            val name = bundled ?: if (source.filename.endsWith(".nxrtpackage", true)) "local.nxrtpackage" else "local.onnx"
+            val cap = minOf(budget, selectionLimit(name), Downloads.ceiling)
+            val file = source.stage(stage, StagingPolicy(cap, availableBytes())) { task.ensureActive() }
+            Files.move(file.toPath(), File(stage, name).toPath())
+            File(stage, "title").writeText(source.filename.take(128))
             task.ensureActive()
             ModelFiles.reserving(root, ModelFiles.payload(stage)) {
                 task.ensureActive()

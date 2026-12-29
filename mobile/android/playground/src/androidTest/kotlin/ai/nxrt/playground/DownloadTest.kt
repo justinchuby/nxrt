@@ -1,6 +1,9 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.ModelSource
+import ai.nxrt.StagingPolicy
+import ai.nxrt.LocalFileSource
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.nio.file.Files
@@ -10,6 +13,39 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Test
 
 class DownloadTest {
+    @Test fun localSource() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val stage = Files.createTempDirectory(context.cacheDir.toPath(), "source").toFile()
+        try {
+            val data = ByteArray(70000) { it.toByte() }
+            val source: ModelSource = LocalFileSource("../bad.onnx") { data.inputStream() }
+            val policy = StagingPolicy(data.size.toLong())
+            for (small in listOf(StagingPolicy(69999), policy.copy(availableBytes = 65536))) {
+                check(runCatching { source.stage(stage, small) }.exceptionOrNull() is IllegalArgumentException)
+                check(stage.list()!!.isEmpty())
+            }
+            var cancel = false
+            val failure = runCatching {
+                source.stage(stage, policy, progress = { _, _ -> cancel = true }) {
+                    if (cancel) throw java.util.concurrent.CancellationException()
+                }
+            }.exceptionOrNull()
+            check(failure is java.util.concurrent.CancellationException && stage.list()!!.isEmpty())
+            val empty = LocalFileSource("empty") { byteArrayOf().inputStream() }
+            check(runCatching { empty.stage(stage, policy) }.exceptionOrNull() is IllegalArgumentException)
+            val progress = mutableListOf<Long>()
+            val file = source.stage(stage, policy, progress = { size, expected ->
+                check(expected == null)
+                progress.add(size)
+            })
+            check(stage.listFiles()!!.single() == file && file.readBytes().contentEquals(data))
+            check(progress == listOf(65536L, 70000L))
+            check(LocalFileSource(file).stage(stage, policy).readBytes().contentEquals(data))
+        } finally {
+            stage.deleteRecursively()
+        }
+    }
+
     @Test fun largeModelBudget() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "budget").toFile()
@@ -60,6 +96,9 @@ class DownloadTest {
                 limit,
             )
             val model = pin("model.onnx", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            val source: ModelSource = model
+            check(source.filename == "model.onnx")
+            check(runCatching { source.stage(directory, StagingPolicy(2)) }.exceptionOrNull() is IllegalArgumentException)
             val tokenizer = pin("tokenizer.json", 2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
             launch {
                 cancel()
@@ -74,9 +113,11 @@ class DownloadTest {
             model.file(item.root).writeText("abc")
             val cache = File(item.root, ".transfers")
             check(cache.mkdir())
+            File(cache, "stale.part").writeText("partial")
             File(cache, tokenizer.file(cache).name + ".2.part").writeText("{}")
             val result = store.install(item.files.first(), item.files.drop(1)) { _, _ -> }
             check(model.open(result).readText() == "abc" && tokenizer.open(result).readText() == "{}")
+            check(!File(result, ".transfers").exists())
             check(store.list().isEmpty())
             check(item.root.mkdir())
             check(store.list().single().files.isEmpty())
