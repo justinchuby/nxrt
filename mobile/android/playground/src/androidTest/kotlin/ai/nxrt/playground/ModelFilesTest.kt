@@ -40,6 +40,45 @@ class ModelFilesTest {
         }
     }
 
+    @Test fun quotaReservationsAndDeletion() = runBlocking {
+        val directory = File(context.cacheDir, UUID.randomUUID().toString())
+        val root = File(directory, "ModelLab-${UUID.randomUUID()}")
+        val other = File(directory, "ModelLab-${UUID.randomUUID()}")
+        check(root.mkdirs())
+        try {
+            File(root, "local.onnx").writeText("abc")
+            File(root, "title").writeText("metadata")
+            ModelFiles.setLimit(directory, 8)
+            assertEquals(ModelFiles.Budget(3, 8), ModelFiles.budget(directory))
+            val admitted = CompletableDeferred<Unit>()
+            val writer = launch {
+                ModelFiles.reserving(root, 5) {
+                    File(root, "weights.bin").writeText("ab")
+                    admitted.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            withTimeout(5000) { admitted.await() }
+            assertEquals(8L, ModelFiles.budget(directory).charged)
+            try {
+                ModelFiles.reserving(other, 1) { fail("Overcommit") }
+                fail("Missing quota error")
+            } catch (_: IllegalStateException) {}
+            writer.cancelAndJoin()
+            assertEquals(5L, ModelFiles.budget(directory).charged)
+            ModelFiles.withLease(root) {
+                ModelFiles.remove(root)
+                assertEquals(5L, ModelFiles.budget(directory).charged)
+                assertThrows(IllegalStateException::class.java) { ModelFiles.setLimit(directory, 4) }
+            }
+            ModelFiles.reserving(other, 8) {}
+            ModelFiles.setLimit(directory, null)
+            assertEquals(ModelFiles.Budget(0, null), ModelFiles.budget(directory))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun cancellationAndRecovery() = runBlocking {
         val directory = File(context.cacheDir, UUID.randomUUID().toString())
         val root = File(directory, "ModelLab")

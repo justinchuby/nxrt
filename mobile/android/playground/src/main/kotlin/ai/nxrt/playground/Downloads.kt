@@ -56,6 +56,14 @@ internal class Downloads(private val directory: File) {
     suspend fun install(pin: HubArtifact, companions: List<HubArtifact>, progress: (Long, Long) -> Unit): File {
         val files = listOf(pin) + companions
         require(files.size <= 2)
+        val dest = File(directory, "ModelLab-${UUID.randomUUID()}")
+        return ModelFiles.reserving(dest, files.sumOf { it.bytes }) {
+            transfer(pin, files, dest, progress)
+        }
+    }
+
+    private suspend fun transfer(pin: HubArtifact, files: List<HubArtifact>, dest: File,
+                                 progress: (Long, Long) -> Unit): File {
         val root = stage(pin)
         check(active.add(root)) { "This download is already active." }
         try {
@@ -87,7 +95,6 @@ internal class Downloads(private val directory: File) {
             }
             task.ensureActive()
             File(root, "hub.json").writeText(pin.descriptor)
-            val dest = File(directory, "ModelLab-${UUID.randomUUID()}")
             Files.move(root.toPath(), dest.toPath(), ATOMIC_MOVE)
             File(dest, record).delete()
             return dest

@@ -403,8 +403,8 @@ extension PlaygroundUITests {
     let inspect = app.buttons["Inspect model"]
     XCTAssertTrue(inspect.waitForExistence(timeout: 5), app.debugDescription)
     inspect.tap()
-    XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
     app.swipeUp()
+    XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
     #if TEST_DRIFT_METAL
     app.buttons["placement"].tap()
     app.buttons["Require Drift Metal"].tap()

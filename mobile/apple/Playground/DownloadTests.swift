@@ -58,6 +58,50 @@ final class DownloadTests: XCTestCase {
     XCTAssertTrue(try fm.contentsOfDirectory(atPath: directory.path).isEmpty)
   }
 
+  func testQuotaReservationsAndDeletion() async throws {
+    let fm = FileManager.default
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let root = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
+    let other = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: directory) }
+    let files = ModelFiles()
+    try Data("abc".utf8).write(to: root.appendingPathComponent("local.onnx"))
+    try Data("metadata".utf8).write(to: root.appendingPathComponent("title"))
+    try await files.setLimit(8, in: directory)
+    let reopened = try await ModelFiles().budget(directory)
+    XCTAssertEqual(reopened.limit, 8)
+    XCTAssertEqual(reopened.charged, 3)
+    do {
+      try await files.reserving(root, adding: 5) {
+        try Data("ab".utf8).write(to: root.appendingPathComponent("weights.bin"))
+        let active = try await files.budget(directory)
+        XCTAssertEqual(active.charged, 8)
+        do {
+          try await files.reserving(other, adding: 1) { XCTFail("Overcommit") }
+          XCTFail("Missing quota error")
+        } catch is LabError {}
+        throw CancellationError()
+      }
+    } catch is CancellationError {}
+    let partial = try await files.budget(directory)
+    XCTAssertEqual(partial.charged, 5)
+    try await files.withLease(root) {
+      try await files.remove(root)
+      let hidden = try await files.budget(directory)
+      XCTAssertEqual(hidden.charged, 5)
+      do {
+        try await files.setLimit(4, in: directory)
+        XCTFail("Released quota before the last reader closed")
+      } catch is LabError {}
+    }
+    try await files.reserving(other, adding: 8) {}
+    try await files.setLimit(nil, in: directory)
+    let empty = try await files.budget(directory)
+    XCTAssertEqual(empty.charged, 0)
+    XCTAssertNil(empty.limit)
+  }
+
   func testResumeOffline() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -91,7 +135,18 @@ final class DownloadTests: XCTestCase {
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
     let part = tokenizer.file(in: cache).appendingPathExtension("2.part")
     try Data("{}".utf8).write(to: part)
+    try await ModelFiles.shared.setLimit(4, in: directory)
+    do {
+      _ = try await store.install(item.files[0], companions: [item.files[1]], progress: nil)
+      XCTFail("Quota did not include the tokenizer")
+    } catch let error as LabError {
+      XCTAssertTrue(error.message.contains("quota"))
+    }
+    XCTAssertEqual(try Data(contentsOf: part), Data("{}".utf8))
+    try await ModelFiles.shared.setLimit(5, in: directory)
     let result = try await store.install(item.files[0], companions: [item.files[1]], progress: nil)
+    let usage = try await ModelFiles.shared.budget(directory)
+    XCTAssertEqual(usage.charged, 5)
     XCTAssertEqual(try Data(contentsOf: model.open(in: result)), Data("abc".utf8))
     XCTAssertEqual(try Data(contentsOf: tokenizer.open(in: result)), Data("{}".utf8))
     let remaining = try await store.list()
