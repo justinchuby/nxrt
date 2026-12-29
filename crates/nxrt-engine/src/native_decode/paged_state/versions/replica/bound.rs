@@ -116,7 +116,20 @@ impl BoundPools {
         );
         let loan = store.read()?;
         let cache = loan.cache();
-        let rows = index_rows(store, cache, layout, inputs, super::Indices::Table)?;
+        // Hints can arrive before all requests are known. Keep the physical
+        // pool geometry and validate only the supplied histories. Demand
+        // always requires the entire compiled batch.
+        let partial = max_upload_bytes.is_some() && inputs.len() < layout.batch;
+        let requested = if partial {
+            ReplicaLayout {
+                batch: inputs.len(),
+                queries: inputs.len(),
+                ..layout
+            }
+        } else {
+            layout
+        };
+        let rows = index_rows(store, cache, requested, inputs, super::Indices::Table)?;
         let placement = &mut self.placement;
         placement.build(
             cache,
@@ -125,7 +138,10 @@ impl BoundPools {
             self.resident.as_deref(),
             max_upload_bytes.is_some(),
         )?;
-        let sparse = max_upload_bytes.is_some() && placement.required.len() < layout.blocks;
+        // A single history can cover every physical block without specifying
+        // the other lanes' indices. Never price or write a partial table.
+        let sparse =
+            partial || (max_upload_bytes.is_some() && placement.required.len() < layout.blocks);
         let complete = self.complete && self.resident.is_some();
         let size = cache.page_table.page_size();
         let needed = |(_, update): &(usize, super::PageUpdate)| !sparse || update.source.is_some();

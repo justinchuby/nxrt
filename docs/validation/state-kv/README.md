@@ -2888,11 +2888,51 @@ The [layer tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispa
 bind each read-only program to a KV pair with `compile_bound_layer`.
 While one worker computes a context, another can call `prefetch` on the
 next reader with absolute row ranges from the same pinned bundle. Supply
-one table row per lane and start each range at a page boundary. The caller
+one table row per ready history and start each range at a page boundary. The caller
 owns scheduling and sets separate limits for persistent binding storage
 and each speculative upload. A budget refusal leaves resident pages intact.
 Once Q is ready, `read_bundles` checks the graph's actual visibility and
 the live page generations. The hint grants no write or publication rights.
+
+#### Prefetch before the batch is ready
+
+Use a bound read-only reader. Pass any nonempty subset up to the compiled
+batch size. A partial hint uploads only the requested pages, including
+tail padding. It leaves the block table alone even when those pages fill
+the pool. Keep the source pin for as long as you want to read its history.
+Dropping a cancelled request releases its pin independently of the replica.
+
+For example, take a two-lane reader with two 16-row blocks, one KV head
+and two FP32 components each for K and V. The 17-row version shares its
+first page with the 16-row version. Only the longer request is ready at
+first. It ends up **second** at execution.
+
+```rust
+let ready = full.get().replica_input(std::num::NonZeroUsize::MIN);
+let range = 0..17;
+let warm = reader.prefetch(&[(ready, std::slice::from_ref(&range))], 512)?;
+assert_eq!(warm.index_bytes, 0);
+
+// Supply the full compiled batch here, in its final order.
+let q = [("q", &[0.; 4][..])];
+let row = KvRowInputs::unmasked(&q);
+let (_, demand) = reader.read(&[(prefix.get(), row), (full.get(), row)])?;
+assert_eq!((demand.kv_bytes, demand.index_bytes), (0, 16));
+```
+
+The cold upload costs 272 live bytes and 240 padding bytes. A 511-byte
+limit rejects it before any write. When a hint is too large, skip it
+and run the ordinary read. The read validates the complete batch and
+loads any missing rows. Check the example and cancelled-lane replacement
+on Native CPU with no model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=partial_prefetch_ --test_output=all --nocache_test_results
+```
+
+#### Sparse ranges across layers
 
 In the 33-row CPU fixture, the second layer holds two FP32 key and three
 FP32 value components per row. Warming rows 0..16 and 32..33 costs 640

@@ -720,9 +720,10 @@ impl ReplicaRowSession {
     }
 
     /// Warm selected absolute page ranges before Q is ready on this reader.
-    /// Supply one replica input per lane (one table row each) and ordered,
-    /// non-overlapping ranges with page-aligned starts. The last page of
-    /// each range can be partial. The byte limit includes padding and indices.
+    /// Supply one to `layout.batch` ready histories (one table row each) and ordered,
+    /// non-overlapping ranges with page-aligned starts. A partial batch warms
+    /// pages only, without assigning final lanes or uploading a table.
+    /// Each range may end mid-page. The byte limit includes padding and indices.
     /// Call on a separate execution owner to overlap another layer's work.
     /// A later read always derives visibility from its own graph and inputs.
     pub fn prefetch(
@@ -740,8 +741,8 @@ impl ReplicaRowSession {
             anyhow::bail!("prefetch requires persistent bindings, compile a bound reader");
         };
         ensure!(
-            batch.len() == layout.batch,
-            "prefetch expects {} lanes, got {}",
+            (1..=layout.batch).contains(&batch.len()),
+            "prefetch expects 1 to {} ready histories, got {}, supply a nonempty subset of the batch",
             layout.batch,
             batch.len()
         );
