@@ -4,6 +4,74 @@
 //! fallback, charging each retained allocation once across both phases.
 use std::num::{NonZeroU64, NonZeroUsize};
 
+/// Compare mutually exclusive placements over one forecast. Headroom is
+/// additional Host space while the current placement and its pins are live.
+#[derive(Clone, Copy, Debug)]
+pub struct SwitchBudget {
+    pub turns: std::num::NonZeroU32,
+    pub current_turn_ns: NonZeroU64,
+    /// Stay put on ties and when the net saving only reaches this margin.
+    pub min_savings_ns: u64,
+    pub host_headroom: u64,
+}
+
+/// Caller estimates for the same workload and concurrency as the incumbent.
+#[derive(Clone, Copy, Debug)]
+pub struct SwitchEstimate {
+    pub turn_ns: NonZeroU64,
+    /// One-time costs other than the logical payload transfer.
+    pub setup_ns: u64,
+    /// Effective end-to-end throughput, including any packing.
+    pub copy_bytes_per_second: NonZeroU64,
+    /// Peak additional Host bytes beyond copied payload and transfer scratch.
+    /// Include reserved capacity, padding, private writes and execution workspace.
+    pub extra_host_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchQuote {
+    pub copy_bytes: u64,
+    pub staging_bytes: u64,
+    pub peak_host_bytes: u128,
+    pub conversion_ns: u128,
+    /// Signed saving over all turns after paying setup and conversion once.
+    pub savings_ns: i128,
+    pub eligible: bool,
+}
+
+impl SwitchBudget {
+    /// Price a proven transfer without reserving memory. Callers must still
+    /// admit actual allocations before replacing the incumbent.
+    pub fn quote(
+        self,
+        estimate: SwitchEstimate,
+        copy_bytes: u64,
+        staging_bytes: u64,
+    ) -> SwitchQuote {
+        let peak_host_bytes = u128::from(copy_bytes)
+            + u128::from(staging_bytes)
+            + u128::from(estimate.extra_host_bytes);
+        // A u64 payload scaled by 1e9 and u64 timings scaled by a u32
+        // horizon both fit in i128. Round transfer time against switching.
+        let conversion_ns = (u128::from(copy_bytes) * 1_000_000_000)
+            .div_ceil(u128::from(estimate.copy_bytes_per_second.get()));
+        let savings_ns = (i128::from(self.current_turn_ns.get())
+            - i128::from(estimate.turn_ns.get()))
+            * i128::from(self.turns.get())
+            - i128::from(estimate.setup_ns)
+            - conversion_ns as i128;
+        SwitchQuote {
+            copy_bytes,
+            staging_bytes,
+            peak_host_bytes,
+            conversion_ns,
+            savings_ns,
+            eligible: peak_host_bytes <= u128::from(self.host_headroom)
+                && savings_ns > i128::from(self.min_savings_ns),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ResidencyBudget {
     pub bytes: u64,
@@ -113,6 +181,33 @@ pub fn plan_residency(offers: &[ResidencyOffer], budget: ResidencyBudget) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_requires_net_savings_and_peak_headroom() {
+        let budget = SwitchBudget {
+            turns: 4.try_into().unwrap(),
+            current_turn_ns: 10.try_into().unwrap(),
+            min_savings_ns: 5,
+            host_headroom: 12,
+        };
+        let mut offer = SwitchEstimate {
+            turn_ns: 7.try_into().unwrap(),
+            setup_ns: 4,
+            copy_bytes_per_second: 2_000_000_000.try_into().unwrap(),
+            extra_host_bytes: 5,
+        };
+        let tie = budget.quote(offer, 5, 2);
+        assert_eq!((tie.conversion_ns, tie.savings_ns), (3, 5));
+        assert!(!tie.eligible);
+        offer.setup_ns -= 1;
+        assert!(budget.quote(offer, 5, 2).eligible);
+        assert!(!budget.quote(offer, 5, 3).eligible);
+        offer.copy_bytes_per_second = NonZeroU64::MIN;
+        offer.extra_host_bytes = u64::MAX;
+        let huge = budget.quote(offer, u64::MAX, u64::MAX);
+        assert_eq!(huge.peak_host_bytes, 3 * u128::from(u64::MAX));
+        assert!(huge.savings_ns < 0 && !huge.eligible);
+    }
     fn bytes(bytes: u64) -> ResidencyBudget {
         ResidencyBudget {
             bytes,

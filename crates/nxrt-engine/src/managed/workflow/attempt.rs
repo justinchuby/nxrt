@@ -133,10 +133,20 @@ impl WorkflowAttempt<'_> {
     }
 
     fn advance_inner(
+        self,
+        program: &mut ManagedWorkflow,
+        inputs: PipelineTensors,
+        transfer: Option<Transfer>,
+    ) -> Result<Self> {
+        self.advance_checked(program, inputs, transfer, |_| Ok(()))
+    }
+
+    pub(super) fn advance_checked(
         mut self,
         program: &mut ManagedWorkflow,
         inputs: PipelineTensors,
         transfer: Option<Transfer>,
+        check: impl FnOnce(&WorkflowHandoff<'_>) -> Result<()>,
     ) -> Result<Self> {
         ensure!(
             self.turns() < self.limit.get(),
@@ -162,6 +172,7 @@ impl WorkflowAttempt<'_> {
                     "handoff requires {} Host payload bytes, share the allocation scope or use advance_migrated with an explicit budget",
                     plan.host_copy_bytes()
                 );
+                check(&plan)?;
                 plan.stage()?.1
             }
             None => program.fork(source)?,

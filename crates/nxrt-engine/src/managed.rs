@@ -3,6 +3,7 @@
 //! interpret workflow steps or authorize package entrypoints. Use
 //! [ManagedWorkflow] to run an authored program with these same bindings.
 mod storage;
+pub use nxrt_scheduler::residency::{SwitchBudget, SwitchEstimate, SwitchQuote};
 pub use storage::ManagedKvStorage;
 mod workflow;
 use anyhow::{Context, Result, ensure};
@@ -24,7 +25,7 @@ pub(crate) use workflow::{ManagedBackend, ManagedFork};
 pub use workflow::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
-    ProvisionalTensor, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
+    ProvisionalTensor, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff, WorkflowPlacement,
 };
 
 /// Payload accounting for an installed in-process managed session handoff.

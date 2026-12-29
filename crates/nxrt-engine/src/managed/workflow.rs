@@ -4,6 +4,7 @@ use super::*;
 mod attempt;
 pub use attempt::{ProvisionalTensor, WorkflowAttempt};
 mod package;
+mod placement;
 use crate::pipeline::{
     self, ManagedPlan, PipelineGenerateRequest, PipelineOutputs, WorkflowNodeHost,
     WorkflowNodeRequest, WorkflowRuntime,
@@ -17,6 +18,7 @@ pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, PreparedWorkflowPackage,
 };
+pub use placement::WorkflowPlacement;
 use sha2::{Digest, Sha256};
 use std::{cell::OnceCell, collections::BTreeSet};
 
