@@ -310,6 +310,55 @@ Java_ai_nxrt_HubNative_install(JNIEnv *env, jobject, jbyteArray json, jlong limi
                                 utf8(env, transfer).c_str(), out);
     });
 }
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_HubNative_begin(
+    JNIEnv *env, jobject, jbyteArray json, jlong limit, jbyteArray cache, jlongArray position) {
+    return guarded<jlong>(env, [&] {
+        NxrtHubTransfer *transfer = nullptr;
+        uint64_t offset = 0;
+        check(env, nxrt_hub_transfer_begin(utf8(env, json).c_str(), limit, utf8(env, cache).c_str(),
+                                          &transfer, &offset));
+        std::unique_ptr<NxrtHubTransfer, decltype(&nxrt_hub_transfer_release)>
+            owned(transfer, nxrt_hub_transfer_release);
+        const jlong value = static_cast<jlong>(offset);
+        env->SetLongArrayRegion(required(position), 0, 1, &value);
+        checked(env);
+        return reinterpret_cast<jlong>(owned.release());
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_HubNative_accept(
+    JNIEnv *env, jobject, jlong handle, jint status, jbyteArray range) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_hub_transfer_accept(reinterpret_cast<NxrtHubTransfer *>(handle), status,
+                                           range ? utf8(env, range).c_str() : nullptr));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_HubNative_write(
+    JNIEnv *env, jobject, jlong handle, jbyteArray data, jint count) {
+    guarded<int>(env, [&] {
+        if (count <= 0 || count > env->GetArrayLength(required(data)))
+            throw std::length_error("Invalid Hub chunk length. Pass a nonempty buffer.");
+        std::vector<uint8_t> chunk(count);
+        env->GetByteArrayRegion(data, 0, count, reinterpret_cast<jbyte *>(chunk.data()));
+        checked(env);
+        check(env, nxrt_hub_transfer_write(reinterpret_cast<NxrtHubTransfer *>(handle), chunk.data(), chunk.size()));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_HubNative_finish(
+    JNIEnv *env, jobject, jlong handle, jbyteArray root) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_transfer_finish(reinterpret_cast<NxrtHubTransfer *>(handle), utf8(env, root).c_str(), out);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_HubNative_release(JNIEnv *, jobject, jlong handle) {
+    nxrt_hub_transfer_release(reinterpret_cast<NxrtHubTransfer *>(handle));
+}
 #endif
 
 extern "C" JNIEXPORT jobjectArray JNICALL

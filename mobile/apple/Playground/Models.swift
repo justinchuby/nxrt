@@ -68,7 +68,8 @@ private enum Library {
     return try plan.inspectInstall(availableBytes: budget)
   }
 
-  static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false, companions: [HubArtifact] = []) async throws -> URL {
+  static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false,
+                      companions: [HubArtifact] = [], progress: Progress? = nil) async throws -> URL {
     if bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == example }) {
       throw LabError("ReLU is already installed. Select it from the library.")
     }
@@ -85,11 +86,17 @@ private enum Library {
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
     if let hub {
+      var completed: Int64 = 0
       for artifact in [hub] + companions {
         try Task.checkCancellation()
         let report = try await inspect(artifact)
         guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
-        try await artifact.download(to: stage)
+        let base = completed
+        let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
+        try await artifact.download(to: stage, cache: cache) { received, _ in
+          progress?.completedUnitCount = base + Int64(received)
+        }
+        completed += Int64(artifact.bytes)
       }
       try hub.descriptor.write(to: stage.appendingPathComponent(pin))
     } else if bundled {
@@ -237,6 +244,7 @@ struct Models: View {
   @State private var selected: Entry?
   @State private var showingLibrary = false
   @State private var picker = false
+  @State private var transfer: Progress?
   @State private var job: Task<Void, Never>?
   @State private var message: String?
   @State private var declaration: ModelDeclaration?
@@ -251,7 +259,7 @@ struct Models: View {
           Text("Offline library · 64 MiB per file")
           Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
-          if job != nil { Button("Cancel") { job?.cancel() } }
+          if job != nil && transfer == nil { Button("Cancel") { job?.cancel() } }
         }
         Group {
           if entries != nil {
@@ -261,6 +269,17 @@ struct Models: View {
             if let selected { library(selected) } else { sources }
           }
         }.disabled(job != nil)
+      }
+      .safeAreaInset(edge: .bottom) {
+        if let transfer {
+          HStack {
+            VStack(alignment: .leading) {
+              Text(transfer.isFinished ? "Verifying files…" : "Downloading · retry to resume").font(.caption)
+              ProgressView(transfer)
+            }
+            Button("Pause") { job?.cancel() }
+          }.padding().background(.regularMaterial)
+        }
       }
       .id(selected?.id)
       .navigationTitle("Models")
@@ -316,8 +335,7 @@ struct Models: View {
         Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
         Button("Install model") {
           start {
-            let root = try await Library.install(hub: plan, localFile: nil)
-            try await refresh(preferred: root)
+            try await download(plan)
           }
         }
         Button("Change file") { self.plan = nil }
@@ -342,8 +360,7 @@ struct Models: View {
         Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
         Button("Download MobileNetV2") {
           start {
-            let root = try await Library.install(hub: pin, localFile: nil)
-            try await refresh(preferred: root)
+            try await download(pin)
           }
         }
       }
@@ -353,8 +370,7 @@ struct Models: View {
         Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
         Button("Download NeMo") {
           start {
-            let root = try await Library.install(hub: pin, localFile: nil)
-            try await refresh(preferred: root)
+            try await download(pin)
           }
         }
       }
@@ -365,13 +381,20 @@ struct Models: View {
         Link("Review model card", destination: URL(string: "https://huggingface.co/onnx-community/TinyStories-1M-ONNX")!)
         Button("Download TinyStories") {
           start {
-            let root = try await Library.install(hub: stories.model, localFile: nil, companions: [stories.tokenizer])
-            try await refresh(preferred: root)
+            try await download(stories.model, companions: [stories.tokenizer])
           }
         }
       }
     }
     Section { Button("Choose local ONNX") { picker = true } }
+  }
+
+  private func download(_ pin: HubArtifact, companions: [HubArtifact] = []) async throws {
+    let progress = Progress(totalUnitCount: ([pin] + companions).reduce(0) { $0 + Int64($1.bytes) })
+    transfer = progress
+    defer { transfer = nil }
+    let root = try await Library.install(hub: pin, localFile: nil, companions: companions, progress: progress)
+    try await refresh(preferred: root)
   }
 
   private func select(_ entry: Entry?) {

@@ -90,14 +90,23 @@ Run the blocking methods on an I/O worker. Pass a cancellation check to interrup
 between network reads. Use `install(transfer, directory)` for your own transport.
 
 ```kotlin
+import kotlinx.coroutines.ensureActive
+
+// Inside a worker coroutine with an Android Context
 val plan = HubArtifact.resolve("onnxmodelzoo/mnist-12", "mnist-12.onnx", maxBytes = 1_000_000)
 // Show plan.url and plan.bytes before accepting the transfer.
-val model = plan.download(directory)
 val saved = plan.descriptor
+val task = kotlinx.coroutines.currentCoroutineContext()
+val model = plan.download(directory, cache = java.io.File(context.cacheDir, "HubTransfers"),
+    progress = { received, total -> println("$received / $total") },
+    checkCancelled = { task.ensureActive() })
 // Later, even offline
 val verified = HubArtifact(saved, 1_000_000).open(directory)
 ```
 
+Save the descriptor before starting. Cancel the worker to pause, then call
+`download` again with the same cache to [resume](../README.md#pause-and-resume).
+Progress callbacks run synchronously on the worker.
 See [storage and verification limits](../README.md). `file(directory)` only
 computes the destination. Use `open` to check integrity.
 

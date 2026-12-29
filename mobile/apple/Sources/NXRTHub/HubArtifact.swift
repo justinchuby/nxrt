@@ -77,25 +77,39 @@ public struct HubArtifact: Sendable {
     return try JSONDecoder().decode(InstallReport.self, from: Data(text.utf8))
   }
 
-  /// Transfer to a temporary file and publish only after native integrity checks.
-  /// Budget space for both the download and the verified copy during installation.
+  /// Pause by cancelling the task. Retry with the same private cache to resume.
+  /// Progress runs on the transfer executor and can reset when Range is ignored.
+  /// Only a successful return denotes a verified installation.
   @discardableResult
-  public func download(to directory: URL) async throws -> URL {
-    _ = try localPath(directory)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let temp = directory.appendingPathComponent(UUID().uuidString + ".part")
-    try Data().write(to: temp, options: .withoutOverwriting)
-    defer { try? FileManager.default.removeItem(at: temp) }
-    let file = try FileHandle(forWritingTo: temp)
-    do {
-      try await read(url, maxBytes: bytes) { try file.write(contentsOf: $0) }
-      try file.close()
-    } catch {
-      try? file.close()
-      throw error
+  public func download(to directory: URL, cache: URL? = nil,
+                       progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> URL {
+    let root = try localPath(directory)
+    let partials = try localPath(cache ?? directory.appendingPathComponent(".transfers"))
+    try Task.checkCancellation()
+    var transfer: OpaquePointer?
+    var offset: UInt64 = 0
+    try checkTransfer(nxrt_hub_transfer_begin(json, limit, partials, &transfer, &offset))
+    defer { nxrt_hub_transfer_release(transfer) }
+    progress(offset, bytes)
+    try Task.checkCancellation()
+    if offset < bytes {
+      let start = offset
+      try await read(url, maxBytes: bytes, offset: start, accept: { status, range in
+        try checkTransfer(nxrt_hub_transfer_accept(transfer, status, range))
+        if status == 200 && start != 0 {
+          offset = 0
+          progress(offset, bytes)
+        }
+      }) { chunk in
+        try chunk.withUnsafeBytes { raw in
+          try checkTransfer(nxrt_hub_transfer_write(transfer, raw.bindMemory(to: UInt8.self).baseAddress, raw.count))
+        }
+        offset += UInt64(chunk.count)
+        progress(offset, bytes)
+      }
     }
     try Task.checkCancellation()
-    return try install(transfer: temp, in: directory)
+    return URL(fileURLWithPath: try result { nxrt_hub_transfer_finish(transfer, root, $0) })
   }
 
   /// Use a caller-owned file, for example a background URLSession download.
@@ -129,31 +143,44 @@ private func result(_ operation: (UnsafeMutablePointer<UnsafeMutablePointer<CCha
   throws -> String
 {
   var out: UnsafeMutablePointer<CChar>?
-  if let error = operation(&out) {
-    defer { nxrt_release_status(error) }
-    throw HubError(String(cString: nxrt_get_error_message(error)),
-                   code: nxrt_get_error_code(error).rawValue)
-  }
+  try checkTransfer(operation(&out))
   guard let out else { throw HubError("NXRT returned an empty Hub result.") }
   defer { nxrt_hub_release_string(out) }
   return String(cString: out)
 }
 
-private func read(_ url: URL, maxBytes: UInt64, consume: (Data) throws -> Void) async throws {
+private func checkTransfer(_ error: OpaquePointer?) throws {
+  if let error {
+    defer { nxrt_release_status(error) }
+    throw HubError(String(cString: nxrt_get_error_message(error)),
+                   code: nxrt_get_error_code(error).rawValue)
+  }
+}
+
+private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
+                  accept: ((UInt32, String?) throws -> Void)? = nil,
+                  consume: (Data) throws -> Void) async throws {
   let session = URLSession(configuration: .ephemeral)
   defer { session.invalidateAndCancel() }
-  let (stream, response) = try await session.bytes(from: url)
+  var request = URLRequest(url: url)
+  request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+  if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+  let (stream, response) = try await session.bytes(for: request)
   guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else {
     throw HubError("Expected an HTTPS response from Hugging Face.")
   }
-  guard http.statusCode == 200 else {
+  var remaining = http.statusCode == 206 ? maxBytes - offset : maxBytes
+  if http.expectedContentLength >= 0 && UInt64(http.expectedContentLength) > remaining {
+    throw HubError("Hugging Face response exceeds \(remaining) bytes. Check the selected revision.")
+  }
+  if let accept {
+    let encoding = http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity"
+    guard encoding.lowercased() == "identity" else { throw HubError("Retry with an uncompressed Hub response.") }
+    try accept(UInt32(http.statusCode), http.value(forHTTPHeaderField: "Content-Range"))
+  } else if http.statusCode != 200 {
     throw HubError("Hugging Face returned HTTP \(http.statusCode). Check public access and revision.")
   }
-  if http.expectedContentLength >= 0 && UInt64(http.expectedContentLength) > maxBytes {
-    throw HubError("Hugging Face response exceeds \(maxBytes) bytes. Check the selected revision.")
-  }
   var chunk = Data()
-  var remaining = maxBytes
   for try await byte in stream {
     guard remaining > 0 else { throw HubError("Hugging Face exceeded \(maxBytes) bytes. Retry the pinned revision.") }
     remaining -= 1

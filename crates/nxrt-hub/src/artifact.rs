@@ -13,6 +13,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug)]
+pub(crate) struct DigestMismatch(String);
+
+impl std::fmt::Display for DigestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SHA-256 mismatch for {:?}; discard the transfer and retry",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for DigestMismatch {}
+
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -275,8 +290,7 @@ impl Artifact {
         );
         ensure!(
             hex::encode(digest.finalize()) == self.0.sha256,
-            "SHA-256 mismatch for {:?}; discard the transfer and retry",
-            self.0.filename
+            DigestMismatch(self.0.filename.clone())
         );
         Ok(())
     }

@@ -244,6 +244,134 @@ pub unsafe extern "C" fn nxrt_hub_open(
     })
 }
 
+/// Exclusive, serialized download. Release after success, cancellation or failure.
+pub struct NxrtHubTransfer(Option<nxrt_hub::Transfer>);
+
+fn transfer_error(error: impl std::fmt::Display) -> Failure {
+    (OrtErrorCode::Fail, format!("Hub transfer: {error:#}"))
+}
+
+impl NxrtHubTransfer {
+    fn live(handle: Option<&mut Self>) -> Result<&mut nxrt_hub::Transfer, Failure> {
+        handle
+            .and_then(|t| t.0.as_mut())
+            .ok_or_else(|| invalid("begin a new Hub transfer first"))
+    }
+}
+
+/// Lock a partial download in a private cache. Request identity encoding and
+/// bytes starting at offset. At the pinned length, skip HTTP and finish directly.
+///
+/// # Safety
+/// Supply live C strings, a writable handle slot and a disjoint writable offset.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_transfer_begin(
+    descriptor: *const c_char,
+    max_bytes: u64,
+    cache: *const c_char,
+    out: *mut *mut NxrtHubTransfer,
+    offset: *mut u64,
+) -> *mut OrtStatus {
+    // SAFETY: the caller guarantees readable strings and separate output slots.
+    guard(|| unsafe {
+        let out = out
+            .as_mut()
+            .ok_or_else(|| invalid("provide a Hub transfer output slot"))?;
+        *out = ptr::null_mut();
+        let offset = offset
+            .as_mut()
+            .ok_or_else(|| invalid("provide a Hub offset slot"))?;
+        let artifact = Artifact::from_json(string(descriptor, "descriptor")?.as_bytes(), max_bytes)
+            .map_err(invalid)?;
+        let transfer = nxrt_hub::Transfer::begin(artifact, Path::new(string(cache, "cache")?))
+            .map_err(transfer_error)?;
+        *offset = transfer.offset();
+        *out = Box::into_raw(Box::new(NxrtHubTransfer(Some(transfer))));
+        Ok(())
+    })
+}
+
+/// Validate the final HTTP status and Content-Range before writing any bytes.
+/// A complete 200 response restarts the download at zero.
+///
+/// # Safety
+/// Provide exclusive access to a live handle and a null or live C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_transfer_accept(
+    transfer: *mut NxrtHubTransfer,
+    status: u32,
+    content_range: *const c_char,
+) -> *mut OrtStatus {
+    // SAFETY: the caller guarantees the exclusive handle and borrowed header.
+    guard(|| unsafe {
+        let range = if content_range.is_null() {
+            None
+        } else {
+            Some(string(content_range, "Content-Range")?)
+        };
+        NxrtHubTransfer::live(transfer.as_mut())?
+            .accept(status, range)
+            .map_err(transfer_error)
+    })
+}
+
+/// Append a nonempty response chunk. The input is borrowed until return.
+///
+/// # Safety
+/// Provide exclusive access to a live handle and length readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_transfer_write(
+    transfer: *mut NxrtHubTransfer,
+    data: *const u8,
+    length: usize,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees the handle and byte span remain live and disjoint.
+    guard(|| unsafe {
+        if data.is_null() || length == 0 || length > isize::MAX as usize {
+            return Err(invalid("provide a nonempty Hub transfer chunk"));
+        }
+        NxrtHubTransfer::live(transfer.as_mut())?
+            .append(std::slice::from_raw_parts(data, length))
+            .map_err(transfer_error)
+    })
+}
+
+/// Verify and publish the complete download. Release the handle even on error.
+///
+/// # Safety
+/// Provide exclusive access to a live handle, a live C string and a disjoint writable slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_transfer_finish(
+    transfer: *mut NxrtHubTransfer,
+    directory: *const c_char,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees exclusive access and a valid directory string.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            let root = Path::new(string(directory, "directory")?);
+            let t = transfer
+                .as_mut()
+                .and_then(|t| t.0.take())
+                .ok_or_else(|| invalid("begin a new Hub transfer first"))?;
+            let path = t.finish(root).map_err(transfer_error)?;
+            Ok(path.into_os_string().into_encoded_bytes())
+        })
+    })
+}
+
+/// Pause an unfinished download or release a finished one.
+///
+/// # Safety
+/// Provide null or a live, exclusively owned handle exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_transfer_release(transfer: *mut NxrtHubTransfer) {
+    if !transfer.is_null() {
+        // SAFETY: the caller transfers ownership of the unique handle.
+        drop(unsafe { Box::from_raw(transfer) });
+    }
+}
+
 /// Free an owned Hub result string.
 ///
 /// # Safety

@@ -17,3 +17,9 @@ esac
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icrates/nxrt-capi/include \
     mobile/native/history.c "$out/libnxrt_capi.a" "${libs[@]}" -o "$out/nxrt-history"
 "$out/nxrt-history" mobile/native/history.onnx.textproto
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icrates/nxrt-capi/include \
+    mobile/native/resume.c "$out/libnxrt_capi.a" "${libs[@]}" -o "$out/nxrt-resume"
+cache="$(mktemp -d)"
+trap 'rm -rf "$cache"' EXIT
+"$out/nxrt-resume" "$cache" pause
+"$out/nxrt-resume" "$cache" resume

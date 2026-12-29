@@ -91,7 +91,30 @@ Store the returned descriptor with your app and call open for offline validation
 The digest checks the bytes against the chosen source. It does not establish
 publisher trust, graph safety or runtime compatibility. Use app-private storage
 and serialize deletion with active readers. Single-file installation does not
-resolve external data, resume after process death or load a package automatically.
+resolve external data or load a package automatically.
+
+### Pause and resume
+
+In **Models**, choose **Pause** during transfer. Start the same download again
+to reuse its partial file, including after relaunch if the OS kept the cache.
+After relaunch, a manually selected Hub file needs the same pinned revision.
+The apps never restart downloads in the background. Progress counts received
+bytes. Wait for the offline entry before using the model.
+
+The SDK defaults to a private `.transfers` directory under the installation
+root. Pass a stable private cache when the install directory is temporary.
+Use the same descriptor and cache on retry. The cache key includes the
+SHA-256, length and extension. One writer can hold a file at a time. A second
+writer fails with a retryable lock diagnostic. Pause takes effect between
+network reads, before the final synchronous verification. An interrupted
+multi-file install can redownload previously completed companions.
+
+A 206 response must match the exact remaining interval. A full 200 response
+restarts the file at zero. A complete cached file goes straight to verification.
+NXRT checks the whole digest before atomic publication and resets corrupt data.
+A successful install releases the partial payload and retains a zero-byte
+lock file. Evict the private cache only when no downloads are active.
+Budget for a full transfer even on retry. The preflight remains conservative.
 
 Repository search, multi-file installs, managed workflows from
 `.nxrtpackage` archives and text streaming have separate integration work in

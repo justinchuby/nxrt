@@ -32,6 +32,7 @@ import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -85,6 +86,8 @@ private class Library(private val context: Context) {
         }
         .sortedBy { it.label }
 
+    val transfer = MutableStateFlow<Pair<Long, Long>?>(null)
+
     fun inspect(plan: HubArtifact) = plan.inspectInstall(
         try { android.os.StatFs(context.noBackupFilesDir.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
@@ -104,11 +107,17 @@ private class Library(private val context: Context) {
         try {
             val task = currentCoroutineContext()
             if (plan != null) {
-                for (artifact in listOf(plan) + companions) {
+                val files = listOf(plan) + companions
+                val total = files.sumOf { it.bytes }
+                var completed = 0L
+                for (artifact in files) {
                     task.ensureActive()
                     val report = inspect(artifact)
                     check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
-                    artifact.download(stage) { task.ensureActive() }
+                    artifact.download(stage, File(context.cacheDir, "HubTransfers"), progress = { received, _ ->
+                        transfer.value = (completed + received) to total
+                    }) { task.ensureActive() }
+                    completed += artifact.bytes
                 }
                 File(stage, "hub.json").writeText(plan.descriptor)
             } else if (bundled) {
@@ -147,6 +156,7 @@ private class Library(private val context: Context) {
             Files.move(stage.toPath(), root.toPath(), StandardCopyOption.ATOMIC_MOVE)
             root
         } finally {
+            transfer.value = null
             stage.deleteRecursively()
         }
     }
@@ -361,16 +371,18 @@ internal fun Models(lifecycle: Lifecycle) {
         report = stats
     }
 
+    val transfer by library.transfer.collectAsState()
     val idle = job == null
-    Column(
-        Modifier.safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),
+    @Composable
+    fun ModelContent() = Column(
+        Modifier.verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
         Text("Offline library · 64 MiB per file")
         Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (!idle) TextButton({ job?.cancel() }) { Text("Cancel") }
+        if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
         val slot = selectedEntry
         if (items.isNotEmpty()) {
@@ -500,5 +512,20 @@ internal fun Models(lifecycle: Lifecycle) {
             }, enabled = idle) { Text("Download TinyStories") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX") }
         }
+    }
+
+    Column(
+        Modifier.safeDrawingPadding().imePadding().padding(horizontal = 20.dp)
+    ) {
+        transfer?.let { (received, total) ->
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(if (received == total) "Verifying files…" else "Downloading · retry to resume")
+                    LinearProgressIndicator(progress = { received.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+                }
+                TextButton({ job?.cancel() }) { Text("Pause") }
+            }
+        }
+        ModelContent()
     }
 }

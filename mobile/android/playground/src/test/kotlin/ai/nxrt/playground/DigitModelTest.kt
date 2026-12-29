@@ -35,7 +35,22 @@ class DigitModelTest {
             val resolved = HubArtifact.resolve(model.repository, model.filename, model.bytes.toLong(), model.revision)
             assertEquals(model.artifact.url.toString(), resolved.url.toString())
             assertEquals(model.file, resolved.file(temp.root))
-            resolved.download(temp.root)
+            val cache = temp.newFolder("resume")
+            val installed = resolved.download(temp.root, cache)
+            val partial = checkNotNull(cache.listFiles()).single()
+            partial.writeBytes(installed.readBytes().copyOf(1024))
+            check(installed.delete())
+            var position = -1L
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                resolved.download(temp.root, cache, progress = { count, _ -> position = count }) {
+                    if (position >= 0) throw java.util.concurrent.CancellationException()
+                }
+            }
+            assertEquals(1024L, position)
+            assertEquals(1024L, partial.length())
+            check(!installed.exists())
+            resolved.download(temp.root, cache)
+            assertEquals(0L, partial.length())
         } else model.artifact.install(File(requireNotNull(source)), temp.root)
         val pixels = FloatArray(784)
         for (y in 4..23) for (x in 13..15) pixels[28 * y + x] = 1f

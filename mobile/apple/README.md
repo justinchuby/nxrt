@@ -90,18 +90,24 @@ Link the NXRTHub product for explicit downloads. The base NXRT Swift module
 does not initiate network access.
 
 ```swift
+import Foundation
 import NXRTHub
 
 let plan = try await HubArtifact.resolve(repository: "onnxmodelzoo/mnist-12",
                                          filename: "mnist-12.onnx", maxBytes: 1_000_000)
 // Show plan.url and plan.bytes before accepting the transfer.
-let model = try await plan.download(to: directory)
 let saved = plan.descriptor
+let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
+let model = try await plan.download(to: directory, cache: cache) { received, total in
+  print(received, total)
+}
 // Later, even offline, on a worker thread
 let verified = try HubArtifact(descriptor: saved, maxBytes: 1_000_000).open(in: directory)
 ```
 
-For your own transport use synchronous `install(transfer:in:)` on a worker.
+Save the descriptor before starting. Cancel the task to pause, then call
+`download` again with the same cache to [resume](../README.md#pause-and-resume).
+The progress callback runs off the main actor. For your own transport use synchronous `install(transfer:in:)` on a worker.
 See [storage and verification limits](../README.md). `file(in:)` only computes
 the destination. Use `open` to check integrity.
 

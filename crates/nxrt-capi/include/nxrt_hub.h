@@ -14,6 +14,11 @@ extern "C" {
 #endif
 
 /*
+ Exclusive, serialized download. Release after success, cancellation or failure.
+ */
+typedef struct NxrtHubTransfer NxrtHubTransfer;
+
+/*
  Construct a metadata URL without credentials.
 
  # Safety
@@ -87,6 +92,58 @@ struct NxrtStatus *nxrt_hub_open(const char *descriptor,
                                  uint64_t max_bytes,
                                  const char *directory,
                                  char **out);
+
+/*
+ Lock a partial download in a private cache. Request identity encoding and
+ bytes starting at offset. At the pinned length, skip HTTP and finish directly.
+
+ # Safety
+ Supply live C strings, a writable handle slot and a disjoint writable offset.
+ */
+struct NxrtStatus *nxrt_hub_transfer_begin(const char *descriptor,
+                                           uint64_t max_bytes,
+                                           const char *cache,
+                                           struct NxrtHubTransfer **out,
+                                           uint64_t *offset);
+
+/*
+ Validate the final HTTP status and Content-Range before writing any bytes.
+ A complete 200 response restarts the download at zero.
+
+ # Safety
+ Provide exclusive access to a live handle and a null or live C string.
+ */
+struct NxrtStatus *nxrt_hub_transfer_accept(struct NxrtHubTransfer *transfer,
+                                            uint32_t status,
+                                            const char *content_range);
+
+/*
+ Append a nonempty response chunk. The input is borrowed until return.
+
+ # Safety
+ Provide exclusive access to a live handle and length readable bytes.
+ */
+struct NxrtStatus *nxrt_hub_transfer_write(struct NxrtHubTransfer *transfer,
+                                           const uint8_t *data,
+                                           size_t length);
+
+/*
+ Verify and publish the complete download. Release the handle even on error.
+
+ # Safety
+ Provide exclusive access to a live handle, a live C string and a disjoint writable slot.
+ */
+struct NxrtStatus *nxrt_hub_transfer_finish(struct NxrtHubTransfer *transfer,
+                                            const char *directory,
+                                            char **out);
+
+/*
+ Pause an unfinished download or release a finished one.
+
+ # Safety
+ Provide null or a live, exclusively owned handle exactly once.
+ */
+void nxrt_hub_transfer_release(struct NxrtHubTransfer *transfer);
 
 /*
  Free an owned Hub result string.
