@@ -2,14 +2,17 @@
 use crate::{
     ParallelWorkerCount, Runtime, RuntimeConfig,
     completion_control::{Registration, new_id},
-    conversation::{ChatTarget, SubmittedChat, submit_chat},
+    conversation::{ChatTarget, NamedVersion, SubmittedChat, lease_owner, submit_chat},
     driver::{DriverEvent, DriverEventReceiver, DriverGeneration, GenerationDelivery, TurnReceipt},
     prompt::{ChannelDelta, ChannelGate},
     registry::ModelRequestLease,
     types::{ChatCompletionRequest, ChatMessage},
 };
 use anyhow::{Context, Result};
-use nxrt_engine::{GenerateRequest, GenerateResult, ToolCallPolicy};
+use nxrt_engine::{
+    GeneratePrompt, GenerateRequest, GenerateResult, SessionPromptMode, SessionVersion,
+    ToolCallPolicy,
+};
 use std::path::PathBuf;
 
 /// Configure a single model. Use Runtime::load_from_specs for a catalog.
@@ -86,17 +89,56 @@ impl Runtime {
         self.generate_prompt(model, request, Some(scope)).await
     }
 
+    fn validate_raw_budget(&self, request: &GenerateRequest) -> Result<()> {
+        anyhow::ensure!(
+            request.options.max_new_tokens <= self.config.max_output_tokens,
+            "max_new_tokens exceeds the configured output limit of {}, reduce the request budget",
+            self.config.max_output_tokens
+        );
+        Ok(())
+    }
+
+    /// Run a buffered raw turn on the registered owner. Native requests
+    /// default to Append and require exact new token IDs. Set Full for an
+    /// edit or raw text. Workflow inputs retain their declared semantics.
+    /// The returned receipt belongs to this turn even after the next edit.
+    pub async fn generate_at_version(
+        &self,
+        target: NamedVersion<'_>,
+        request: GenerateRequest,
+    ) -> Result<(Generation, TurnReceipt)> {
+        self.validate_raw_budget(&request)?;
+        if matches!(target.version, SessionVersion::Native(_))
+            && request.options.session_prompt_mode == SessionPromptMode::Append
+        {
+            anyhow::ensure!(
+                matches!(request.prompt, GeneratePrompt::TokenIds(_)),
+                "Native Append requires exact new token IDs. Use SessionPromptMode::Full with the complete prompt for text or edits"
+            );
+        }
+        let (handle, session) = lease_owner(self, target.id)?;
+        let _lease = handle.acquire_lease();
+        let (generation, receipt) = handle
+            .engine
+            .generate_at_version(
+                session,
+                target.version.clone(),
+                request,
+                ToolCallPolicy::Disabled,
+                None,
+                GenerationDelivery::Buffered,
+            )
+            .await?;
+        Ok((collect(admit(generation).await?).await?, receipt))
+    }
+
     async fn generate_prompt(
         &self,
         model: &str,
         request: GenerateRequest,
         scope: Option<nxrt_engine::PrefixCacheScope>,
     ) -> Result<Generation> {
-        anyhow::ensure!(
-            request.options.max_new_tokens <= self.config.max_output_tokens,
-            "max_new_tokens exceeds the configured output limit of {}, reduce the request budget",
-            self.config.max_output_tokens
-        );
+        self.validate_raw_budget(&request)?;
         let handle = self.registry.resolve_or_load(model).await?;
         let _lease = handle.acquire_lease();
         let generation = match scope {

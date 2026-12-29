@@ -236,6 +236,85 @@ survives a lost reply. The worker can accept another command without waiting
 for the transport to poll the response. A fork request has no durable
 deduplication key, so retrying a lost reply can create a second branch.
 
+## Choose a branch and keep an undo point
+
+Use the Rust API when an application wants to try a candidate without
+changing the main conversation. A `NamedVersion` borrows the public name
+and a committed version. It holds no worker lease. Call `pin` before
+continuing if you may need the old state.
+
+```text
+parent at A  ── fork ──► child ── generate ──► B ── pin B ── close child
+    │                                           │
+    ├── pin A                                   │
+    └── promote B if still at A ◄───────────────┘
+          │
+          └── restore pin A if still at the promoted version
+```
+
+This example starts with an existing Native session on a loaded CPU
+model. Supply the version from the response that triggered the work.
+The new token IDs must extend the committed history exactly, including
+its generated output. The worker handles any pending token.
+
+```rust
+use anyhow::Context;
+use nxrt_serving::{
+    GeneratePrompt, GenerateRequest, Runtime, SessionVersion,
+    conversation::{Branch, NamedVersion, delete_session, fork_session, session_version},
+};
+
+async fn try_branch(
+    runtime: &Runtime, id: &str, base: &SessionVersion, extra: Vec<u32>,
+) -> anyhow::Result<SessionVersion> {
+    let parent = NamedVersion::new(id, base);
+    let undo = parent.pin(runtime).await?;
+    let child = fork_session(runtime, id, base.clone()).await?;
+    let candidate = async {
+        let fork = session_version(runtime, &child).await?;
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(extra));
+        request.options.max_new_tokens = 2;
+        let (_, receipt) = runtime.generate_at_version(
+            NamedVersion::new(&child, &fork), request,
+        ).await?;
+        let tip = receipt.committed_version().context("reconcile the child before selection")?;
+        NamedVersion::new(&child, &tip).pin(runtime).await
+    }.await;
+    delete_session(runtime, &child).await?;
+    let saved = candidate?;
+    let chosen = parent.promote(runtime, &[], Branch::Pinned(&saved)).await?;
+
+    // Demonstrate undo. To keep the winner, return Ok(chosen) instead.
+    NamedVersion::new(id, &chosen).restore(runtime, &undo).await
+}
+```
+
+- **Live selection.** Keep the child open and pass
+  `Branch::Live(NamedVersion::new(&child, &tip))` to skip capturing a
+  pin. For a grandchild, replace `&[]` with `&[middle]` where `middle`
+  names the exact turn that forked the grandchild. List all intermediate
+  turns in fork order. Only the destination advances.
+- **Input rules.** Native raw generation defaults to `SessionPromptMode::Append`.
+  For a complete replacement, set `request.options.session_prompt_mode`
+  to `nxrt_serving::SessionPromptMode::Full`. Use full input for raw text
+  or uncertain token boundaries. Changing an inherited prefix can invalidate
+  selection. A workflow always uses its declared inputs. A package with a
+  three-token prompt port expects three tokens on each call.
+- **Lifetime.** Keep every live participant on the same worker and idle
+  during selection. A local pin survives closing the captured child.
+  Drop the last clone to free it. For worker loss or migration use a
+  [portable checkpoint](NATIVE_SESSION_STATE.md). Restore issues a new
+  version even when the tokens match a previous turn.
+- **Refusal.** A stale generation reports `DriverFailureKind::SessionConflict`.
+  Stale pin, restore and promotion errors can be checked with
+  `error.is::<nxrt_serving::SessionVersionConflict>()`. Reconcile before
+  retrying if a reply is lost. Selection changes model state only. Track
+  delivered output and external tool effects in the application.
+
+Run [the CPU and package tests](validation/state-kv/fair-prefill.md#named-branch-selection)
+to compare the winning branch to fresh generation and check the next
+HTTP turn after closing the child.
+
 ## Implement a custom owner loop
 
 Run the [lower-level Axum example](../crates/nxrt/examples/serving.rs) from the workspace root.

@@ -194,6 +194,7 @@ CASES = {
         "sessions_are_lru_evicted_at_configured_cap",
     ],
     "nxrt-server-test": [
+        "tests::managed_package::named_version_publishes_packaged_history_to_http",
         "tests::chat_revision_delayed_response_keeps_its_workflow_count_after_close",
         "tests::concurrent_turns_on_one_session_do_not_lose_a_conversation",
         "tests::a_prompt_continuation_turn_is_charged_for_what_is_prepended",
@@ -208,6 +209,8 @@ CASES = {
         "tests::managed_package::parked_package_rejects_replacement_then_resumes_after_reload",
     ],
     "nxrt-serving-test-runtime": [
+        "named_version_selects_closed_leaf_and_restores_without_replaying_the_branch",
+        "named_version_releases_partial_paths_and_rejects_ambiguous_deltas",
         "chat_revision_fences_edits_streams_and_forks",
         "chat_revision_rejects_reused_name_on_reloaded_owner",
         "session_admission_scoped_chat_requires_a_live_name_after_eviction",
