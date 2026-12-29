@@ -18,8 +18,8 @@ use nxrt_model_io::PipelineAssets;
 use crate::config::{GenerateResult, GenerateTokenCallback};
 use crate::engine::Engine;
 use crate::pipeline::{
-    PipelineGenerateRequest, PipelineOutputs, PipelineTensors, WorkflowExecutionPlan,
-    WorkflowPerformanceDiagnostic, WorkflowRuntime,
+    PipelineGenerateRequest, PipelineOutputs, PipelineTensors, RetainedWorkflowPass,
+    WorkflowExecutionPlan, WorkflowPerformanceDiagnostic, WorkflowRuntime,
 };
 
 // Raw workflow names are arbitrary strings. Only the spelling emitted by
@@ -491,12 +491,12 @@ impl Engine {
 
     /// Execute one workflow request and keep its intermediate values for
     /// [chained proposals](Self::propose_chained). Normal session updates
-    /// still apply. Drop the map when finished to release its tensor handles.
+    /// still apply. Drop the pass when finished to release its tensor handles.
     /// Candidate-tree and DFlash packages require their managed entry points.
     pub fn run_pipeline_retained(
         &mut self,
         request: PipelineGenerateRequest,
-    ) -> anyhow::Result<PipelineTensors> {
+    ) -> anyhow::Result<RetainedWorkflowPass> {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_pipeline_retained")?;
         self.reject_dflash_raw_workflow_api("Engine::run_pipeline_retained")?;
         let request = self.apply_pipeline_request_defaults(request)?;
@@ -1059,7 +1059,7 @@ impl Engine {
     /// turns in any session do not supply missing state for this proposal.
     pub fn propose_chained(
         &self,
-        run: &PipelineTensors,
+        run: &RetainedWorkflowPass,
         options: crate::pipeline::speculative::ChainedProposalOptions,
     ) -> anyhow::Result<crate::pipeline::speculative::ChainedProposal> {
         self.workflow_runtime().propose_chained(run, options)
@@ -1074,13 +1074,14 @@ impl Engine {
             .accept_chained_proposal(proposal, target_tokens)
     }
 
-    /// Collect the final values of the declared rollback cells from a
-    /// [retained pass](Self::run_pipeline_retained), keyed by cell name.
-    /// This leaves the live session alone. Only complete append histories
+    /// Extract the declared rollback cells from a [retained verification
+    /// pass](Self::run_pipeline_retained), keyed by cell name. Use the engine
+    /// that ran it. This consumes the pass even on error and leaves the live
+    /// session alone. Only complete append histories
     /// support [dense prefix recovery](Self::rollback_speculative_state).
     pub fn speculative_rollback_state(
         &self,
-        run: &PipelineTensors,
+        run: RetainedWorkflowPass,
     ) -> anyhow::Result<PipelineTensors> {
         self.workflow_runtime().speculative_rollback_state(run)
     }

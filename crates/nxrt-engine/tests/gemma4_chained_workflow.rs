@@ -126,25 +126,55 @@ fn proposal_acceptance_follows_the_target() -> anyhow::Result<()> {
         .accept_chained_proposal(&proposal, &target_tokens)?;
 
     assert!(
-        acceptance.accepted >= 1,
+        !acceptance.materialized().is_empty(),
         "position 0 is always the target's token"
     );
     assert_eq!(
-        acceptance.committed.len(),
-        acceptance.accepted + 1,
+        acceptance.committed().len(),
+        acceptance.materialized().len() + 1,
         "a verification pass always commits one token beyond its accepted prefix"
     );
     // Every committed token must be what plain greedy decoding would produce.
     let mut expected = Vec::new();
     let mut token = *PROMPT_TOKENS.last().expect("prompt is non-empty");
-    for _ in 0..acceptance.committed.len() {
+    for _ in 0..acceptance.committed().len() {
         token = greedy[token as usize];
         expected.push(token);
     }
     assert_eq!(
-        acceptance.committed, expected,
+        acceptance.committed(),
+        expected,
         "speculative commits must equal plain greedy decoding"
     );
+    Ok(())
+}
+
+#[test]
+fn verification_separates_materialized_inputs_from_pending_token() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::speculative::ChainedProposal;
+    let e = engine(&fixture_root())?;
+    let mut proposal = ChainedProposal {
+        tokens: vec![2, 7, 8],
+        proposer_invocations: 3,
+    };
+    for (target, confirmed, pending) in [
+        ([2, 3, 4, 5], 1, 3),
+        ([2, 7, 4, 5], 2, 4),
+        ([2, 7, 8, 5], 3, 5),
+    ] {
+        let decision = e.accept_chained_proposal(&proposal, &target)?;
+        assert_eq!(decision.materialized(), &proposal.tokens[..confirmed]);
+        assert_eq!(decision.pending_token(), pending);
+        assert_eq!(decision.committed(), &target[..=confirmed]);
+        assert_eq!(
+            decision.requires_rollback(),
+            confirmed < proposal.tokens.len()
+        );
+    }
+    proposal.tokens.clear();
+    assert!(proposal.drafts().is_empty());
+    let error = e.accept_chained_proposal(&proposal, &[3]).unwrap_err();
+    assert!(error.to_string().contains("empty proposal"), "{error:#}");
     Ok(())
 }
 
@@ -152,15 +182,53 @@ fn proposal_acceptance_follows_the_target() -> anyhow::Result<()> {
 /// accepted length, and leaves the folded carry alone.
 #[test]
 fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
-    let mut fixture = ChainedFixture::new(engine(&fixture_root())?)?;
-    let proposal = fixture.propose(PROMPT_TOKENS, 4)?;
-    let target_tokens = fixture.verify(&proposal.tokens)?;
-    let acceptance = fixture
-        .engine()
-        .accept_chained_proposal(&proposal, &target_tokens)?;
+    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+    use std::fs;
 
+    // The base fixture fills every KV row with zeros. Encode the consumed
+    // token in each row so stale tails and wrong strides are observable.
+    let scratch = editable_fixture()?;
+    let dir = scratch.path();
+    let manifest = "inference_metadata.yaml";
+    fs::copy(fixture_root().join(manifest), dir.join(manifest))?;
+    let path = dir.join("target/model.onnx.textproto");
+    let graph = fs::read_to_string(&path)?
+        .replace(r#"input: "new_kv_zeros""#, r#"input: "token_rows""#)
+        .replacen(
+            r#"    input: "past_key_values.0.key""#,
+            r#"
+    input: "input_ids" output: "ids_f32" op_type: "Cast"
+    attribute { name: "to" i: 1 type: INT }
+  }
+  initializer { name: "axes" dims: 2 data_type: 7 int64_data: 1 int64_data: 3 }
+  node { input: "ids_f32" input: "axes" output: "ids_4d" op_type: "Unsqueeze" }
+  node { input: "new_kv_zeros" input: "ids_4d" output: "token_rows" op_type: "Add" }
+  node {
+    input: "past_key_values.0.key""#,
+            1,
+        );
+    fs::write(path, graph)?;
+    let mut engine = engine(dir)?;
+    let request = |tokens: &[i64]| chained::verification_request(tokens, 0, chained::HOMOGENEOUS);
+    let pass = engine.run_pipeline_retained(request(PROMPT_TOKENS)?)?;
+    let proposal = engine.propose_chained(
+        &pass,
+        ChainedProposalOptions {
+            seed_token: *PROMPT_TOKENS.last().unwrap(),
+            guaranteed_token: i64::from(pass.get("logits").unwrap().argmax_last_row()?),
+            width: 4,
+        },
+    )?;
+    drop(pass);
+
+    // Predictions and rollback cells must come from the same verification.
     let prefix = PROMPT_TOKENS.len();
-    let mut state = fixture.verification_state(&proposal.tokens)?;
+    let mut block = PROMPT_TOKENS.to_vec();
+    block.extend_from_slice(&proposal.tokens);
+    let verified = engine.run_pipeline_retained(request(&block)?)?;
+    let predictions = chained::block_aligned_predictions(&verified, prefix, proposal.tokens.len())?;
+    let acceptance = engine.accept_chained_proposal(&proposal, &predictions)?;
+    let mut state = engine.speculative_rollback_state(verified)?;
     let before = state
         .get("past_key_values.1.key")
         .expect("target KV cell")
@@ -172,21 +240,28 @@ fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
         "verification extends the KV by the whole proposal block"
     );
 
-    let committed = prefix + acceptance.committed.len();
-    fixture
-        .engine()
-        .rollback_speculative_state(&mut state, committed)?;
-    for cell in &fixture
-        .engine()
-        .speculative_contract()
-        .unwrap()
-        .rollback_state
-    {
+    assert!(acceptance.requires_rollback());
+    let materialized = prefix + acceptance.materialized().len();
+    assert_ne!(block[materialized], acceptance.pending_token());
+    let rows = state["past_key_values.1.key"].to_vec_f32()?;
+    assert_eq!(
+        rows[materialized * chained::HEAD_DIM],
+        block[materialized] as f32
+    );
+    engine.rollback_speculative_state(&mut state, materialized)?;
+    let fresh = engine.run_pipeline_retained(request(&block[..materialized])?)?;
+    let reference = engine.speculative_rollback_state(fresh)?;
+    for cell in &engine.speculative_contract().unwrap().rollback_state {
         let rolled = state.get(cell).expect("rolled back cell");
         assert_eq!(
+            rolled.as_raw_bytes()?,
+            reference[cell].as_raw_bytes()?,
+            "{cell}"
+        );
+        assert_eq!(
             rolled.shape()[2] as usize,
-            committed,
-            "state cell '{cell}' was not rolled back to the committed length"
+            materialized,
+            "state cell '{cell}' retained an unverified row"
         );
     }
     assert!(
@@ -274,6 +349,45 @@ fn editable_fixture() -> anyhow::Result<tempfile::TempDir> {
 }
 
 #[test]
+fn retained_pass_rejects_another_worker_with_identical_bindings() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+
+    let root = fixture_root();
+    let mut original = engine(&root)?;
+    let other = engine(&root)?;
+    let pass = original.run_pipeline_retained(chained::verification_request(
+        PROMPT_TOKENS,
+        0,
+        chained::HOMOGENEOUS,
+    )?)?;
+    let options = ChainedProposalOptions {
+        seed_token: *PROMPT_TOKENS.last().unwrap(),
+        guaranteed_token: i64::from(pass.get("logits").unwrap().argmax_last_row()?),
+        width: 3,
+    };
+    let expected = original.propose_chained(&pass, options)?;
+    let foreign_draft = other.propose_chained(&pass, options);
+    let second = original.run_pipeline_retained(chained::verification_request(
+        PROMPT_TOKENS,
+        0,
+        chained::HOMOGENEOUS,
+    )?)?;
+    let foreign_state = other.speculative_rollback_state(second);
+    assert!(
+        foreign_draft.is_err() && foreign_state.is_err(),
+        "foreign worker accepted draft={}, rollback={}",
+        foreign_draft.is_ok(),
+        foreign_state.is_ok()
+    );
+    for error in [foreign_draft.err().unwrap(), foreign_state.err().unwrap()] {
+        assert!(error.to_string().contains("original engine"), "{error:#}");
+    }
+    assert_eq!(original.propose_chained(&pass, options)?, expected);
+    assert_eq!(original.speculative_rollback_state(pass)?.len(), 4);
+    Ok(())
+}
+
+#[test]
 fn chained_recurrence_belongs_to_the_retained_pass() -> anyhow::Result<()> {
     use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
     use nxrt_model_io::Value;
@@ -326,10 +440,10 @@ fn chained_recurrence_belongs_to_the_retained_pass() -> anyhow::Result<()> {
                 .with_session_id(session.to_owned()),
         )
     };
-    let mut a = e.run_pipeline_retained(request("a", 7, 8)?)?;
+    let a = e.run_pipeline_retained(request("a", 7, 8)?)?;
     let b = e.run_pipeline_retained(request("b", 9, 10)?)?;
     let newer = e.run_pipeline_retained(request("a", 7, 8)?)?;
-    let propose = |run: &nxrt_engine::PipelineTensors| {
+    let propose = |run: &nxrt_engine::RetainedWorkflowPass| {
         e.propose_chained(
             run,
             ChainedProposalOptions {
@@ -342,13 +456,14 @@ fn chained_recurrence_belongs_to_the_retained_pass() -> anyhow::Result<()> {
     assert_eq!(propose(&a)?.tokens, [2, 7, 8]);
     assert_eq!(propose(&b)?.tokens, [2, 9, 10]);
     assert_eq!(propose(&newer)?.tokens, [2, 8, 7]);
-    let mut saved = e.speculative_rollback_state(&a)?;
+    let memory = a.get("after").unwrap().to_vec_f32()?;
+    let mut saved = e.speculative_rollback_state(a)?;
     assert_eq!(saved.len(), 5);
-    assert_eq!(saved["memory"].to_vec_f32()?, a["after"].to_vec_f32()?);
+    assert_eq!(saved["memory"].to_vec_f32()?, memory);
     assert!(e.rollback_speculative_state(&mut saved, 1).is_err());
-    a.remove("after").unwrap();
-    assert!(propose(&a).is_err());
-    assert!(e.speculative_rollback_state(&a).is_err());
+    let mut exported = b.into_tensors();
+    exported.remove("after").unwrap();
+    assert_eq!(propose(&newer)?.tokens, [2, 8, 7]);
     Ok(())
 }
 

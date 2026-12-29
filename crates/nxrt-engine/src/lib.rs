@@ -280,10 +280,10 @@ pub use pipeline::generation::CommittedOutputDeliveryError;
 pub use pipeline::{
     AdapterActivation, AdapterLifecycleDiagnostic, AdapterSelection, AudioOutputFormat,
     EncodedAudio, GenerationBoundary, GenerationCancelled, GenerationControl, GenerationStopReason,
-    PipelineGenerateRequest, PipelineTensors, RowPlan, RowScopedState, RowTable,
-    StagedOutputCheckpoint, StagedOutputObservation, StagedOutputObservationError,
-    ToolCallStagedOutputObserver, WorkflowSessionCheckpoint, WorkflowStateValue,
-    is_missing_required_input, select_portable_adapter_source,
+    PipelineGenerateRequest, PipelineTensors, RetainedTensor, RetainedWorkflowPass, RowPlan,
+    RowScopedState, RowTable, StagedOutputCheckpoint, StagedOutputObservation,
+    StagedOutputObservationError, ToolCallStagedOutputObserver, WorkflowSessionCheckpoint,
+    WorkflowStateValue, is_missing_required_input, select_portable_adapter_source,
 };
 pub use sampling::{CategoricalSampler, GreedySampler, Sampler};
 pub use speculative::{

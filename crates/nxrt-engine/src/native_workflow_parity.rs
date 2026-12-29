@@ -176,8 +176,8 @@ fn assert_retained_parity_with(
 ) -> anyhow::Result<Engine> {
     let mut ort = ort_engine(root)?;
     let mut native = build_native(root)?;
-    let ort_values = ort.run_pipeline_retained(request()?)?;
-    let native_values = native.run_pipeline_retained(request()?)?;
+    let ort_values = ort.run_pipeline_retained(request()?)?.into_tensors();
+    let native_values = native.run_pipeline_retained(request()?)?.into_tensors();
     for value in values {
         let ort_value = ort_values
             .get(*value)

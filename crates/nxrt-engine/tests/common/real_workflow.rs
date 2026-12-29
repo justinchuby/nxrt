@@ -33,7 +33,7 @@ use anyhow::Context as _;
 use nxrt_engine::pipeline::speculative::{ChainedProposal, ChainedProposalOptions};
 use nxrt_engine::{
     Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
-    PipelineTensors,
+    RetainedWorkflowPass,
 };
 use nxrt_metadata::{ComponentImplementation, TensorDimension, WorkflowSpec, WorkflowStep};
 use nxrt_model_io::DataType;
@@ -183,7 +183,7 @@ impl RealWorkflowPackage {
     }
 
     /// Run one pass and keep the whole SSA map, which a proposal chain reads.
-    pub fn run(&mut self, tokens: &[i64]) -> anyhow::Result<PipelineTensors> {
+    pub fn run(&mut self, tokens: &[i64]) -> anyhow::Result<RetainedWorkflowPass> {
         let request = self.request(tokens)?;
         self.engine.run_pipeline_retained(request)
     }
@@ -266,18 +266,18 @@ impl RealWorkflowPackage {
             // Position 0 of a block is the target's own guaranteed token, so
             // the *drafts* accepted are one fewer than the block positions.
             tally.rounds += 1;
-            tally.accepted_drafts += acceptance.accepted.saturating_sub(1);
-            if acceptance.accepted > 1 {
+            tally.accepted_drafts += acceptance.materialized().len().saturating_sub(1);
+            if acceptance.materialized().len() > 1 {
                 tally.rounds_with_an_accepted_draft += 1;
             }
             tally.rejected_drafts += proposal
                 .drafts()
                 .len()
-                .saturating_sub(acceptance.accepted.saturating_sub(1));
-            if acceptance.rejected_at.is_some() {
+                .saturating_sub(acceptance.materialized().len().saturating_sub(1));
+            if acceptance.requires_rollback() {
                 tally.rejections += 1;
-                let mut state = self.engine.speculative_rollback_state(&verified)?;
-                let length = context.len() + acceptance.committed.len();
+                let mut state = self.engine.speculative_rollback_state(verified)?;
+                let length = context.len() + acceptance.materialized().len();
                 self.engine.rollback_speculative_state(&mut state, length)?;
                 for (cell, value) in &state {
                     // Each cell's position axis comes from *its own* service
@@ -305,7 +305,7 @@ impl RealWorkflowPackage {
             } else {
                 tally.full_accepts += 1;
             }
-            committed.extend_from_slice(&acceptance.committed);
+            committed.extend_from_slice(acceptance.committed());
         }
         committed.truncate(budget);
         Ok((committed, tally))
@@ -339,7 +339,7 @@ pub struct SpeculativeTally {
 }
 
 /// The emitted logits of a pass.
-pub fn logits_of(values: &PipelineTensors) -> anyhow::Result<&Value> {
+pub fn logits_of(values: &RetainedWorkflowPass) -> anyhow::Result<nxrt_engine::RetainedTensor<'_>> {
     values
         .get("logits")
         .context("the package did not emit a 'logits' output for this pass")
@@ -350,7 +350,7 @@ pub fn logits_of(values: &PipelineTensors) -> anyhow::Result<&Value> {
 /// Verification consumes `context + block` in one pass, so the target's token
 /// for block position `i` is its prediction at index `context_len - 1 + i`.
 pub fn block_aligned_predictions(
-    values: &PipelineTensors,
+    values: &RetainedWorkflowPass,
     context_len: usize,
     block_len: usize,
 ) -> anyhow::Result<Vec<i64>> {

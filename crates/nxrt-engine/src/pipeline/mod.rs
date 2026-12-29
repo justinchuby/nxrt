@@ -473,6 +473,60 @@ impl GenerationControl {
 
 pub type PipelineTensors = HashMap<String, Value>;
 
+/// The bindings of one completed workflow invocation. Holds the producer's
+/// identity without borrowing its engine or pinning its session. The pass
+/// remains usable after later turns on that worker.
+///
+/// The bindings cannot be edited or rebuilt from an arbitrary tensor map.
+/// Consume the pass with [Self::into_tensors] for unrestricted inspection.
+pub struct RetainedWorkflowPass {
+    origin: std::rc::Rc<()>,
+    tensors: PipelineTensors,
+}
+
+impl RetainedWorkflowPass {
+    /// Inspect one binding without exposing a writable tensor handle.
+    pub fn get(&self, name: &str) -> Option<RetainedTensor<'_>> {
+        self.tensors.get(name).map(RetainedTensor)
+    }
+
+    /// Give up the ability to draft or recover from this pass and transfer
+    /// the existing tensor handles to the caller without copying them.
+    pub fn into_tensors(self) -> PipelineTensors {
+        self.tensors
+    }
+
+    fn ensure_owner(&self, runtime: &WorkflowRuntime) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::rc::Rc::ptr_eq(&self.origin, &runtime.worker.publication_origin),
+            "retained pass belongs to a different workflow worker, use the original engine or run verification again on this engine"
+        );
+        Ok(())
+    }
+}
+
+/// Read access to one retained binding. Even a shared reference to a
+/// `Value` can write through to its backing, so keep it private.
+pub struct RetainedTensor<'a>(&'a Value);
+
+impl RetainedTensor<'_> {
+    pub fn shape(&self) -> &[i64] {
+        self.0.shape()
+    }
+
+    pub fn argmax_last_row(&self) -> nxrt_model_io::Result<u32> {
+        self.0.argmax_last_row()
+    }
+
+    pub fn to_vec_f32(&self) -> nxrt_model_io::Result<Vec<f32>> {
+        self.0.to_vec_f32()
+    }
+
+    pub fn to_vec_f32_lossy(&self) -> nxrt_model_io::Result<Vec<f32>> {
+        self.0.to_vec_f32_lossy()
+    }
+}
+
 /// Structured workflow outputs with request-aligned rows.
 ///
 /// Rows are positional: row `i` of a request-aligned output belongs to batch
@@ -2811,10 +2865,14 @@ impl WorkflowRuntime {
     pub fn run_pipeline_retained(
         &mut self,
         request: PipelineGenerateRequest,
-    ) -> anyhow::Result<PipelineTensors> {
+    ) -> anyhow::Result<RetainedWorkflowPass> {
         self.reject_candidate_tree_raw_execution("WorkflowRuntime::run_pipeline_retained")?;
         self.reject_dflash_raw_execution("WorkflowRuntime::run_pipeline_retained")?;
-        self.run_workflow_retained(request)
+        let tensors = self.run_workflow_retained(request)?;
+        Ok(RetainedWorkflowPass {
+            origin: self.worker.publication_origin.clone(),
+            tensors,
+        })
     }
 
     /// Encode text with the same tokenizer this pipeline uses for prompts.

@@ -915,7 +915,8 @@ use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
 
 let pass = engine.run_pipeline_retained(request)?;
 let seed_token = *tokens.last().expect("nonempty committed prefix");
-let guaranteed_token = i64::from(pass["logits"].argmax_last_row()?);
+let logits = pass.get("logits").expect("fixture emits logits");
+let guaranteed_token = i64::from(logits.argmax_last_row()?);
 // Other requests may run here. Keep both token IDs with this pass.
 let proposal = engine.propose_chained(&pass, ChainedProposalOptions {
     seed_token,
@@ -923,23 +924,52 @@ let proposal = engine.propose_chained(&pass, ChainedProposalOptions {
     width: 3,
 })?;
 assert_eq!(proposal.tokens[0], guaranteed_token);
-let mut saved = engine.speculative_rollback_state(&pass)?;
-drop(pass); // Release intermediate tensors once all consumers finish.
+drop(pass); // Release intermediates once drafting is complete.
 ```
 
-The pass keeps intermediate tensors and applies normal session updates.
-Keep its map intact. It is caller-editable, so the engine cannot detect
-values you splice in from another turn. It resolves borrowed KV and
-recurrent seeds from the final writer of each cell in this pass. A missing
-writer result fails the call even if a live session holds a newer value.
+Keep the `RetainedWorkflowPass` on the original engine. Another engine
+loading the same package has a different worker and rejects the pass.
+The engine reads borrowed KV and recurrent seeds from each cell's final
+writer in that pass, even when the live session has advanced. Use `get`
+for a read-only view. For diagnostics, `pass.into_tensors()` transfers
+the raw bindings and consumes the pass. A raw map cannot be used to draft.
 
-`saved` contains the declared `rollback_state` values keyed by cell name.
-For complete append histories starting at zero, use
-`engine.rollback_speculative_state(&mut saved, accepted_length)?`.
-The length is the **total retained prefix**,
-including the prompt. This edits only the supplied map. If even one cell
-is recurrent, retain an exact result at the desired position or recompute
-it. Dense truncation rejects the whole request and leaves the map intact.
+**Which KV rows survive verification?** Suppose the proposal is
+`[2, 7, 8]` and the target predicts `[2, 7, 4, 5]`. The third KV row
+contains the rejected input `8`. Keep the rows for `[2, 7]`, commit
+`[2, 7, 4]` to your transcript, and feed `4` once on the next call.
+If all drafts match, the target's extra prediction is also pending.
+
+Verify the prefix plus the proposal in a **new** retained pass. The
+fixture's [helpers](../crates/nxrt-engine/tests/common/chained.rs) build
+the request and align predictions starting at the last prefix position.
+For complete append histories starting at zero, recover as follows.
+
+```rust
+let prefix = tokens.len();
+let mut block = tokens.to_vec();
+block.extend_from_slice(&proposal.tokens);
+let verified = engine.run_pipeline_retained(
+    chained::verification_request(&block, 0, chained::HOMOGENEOUS)?
+)?;
+let predicted = chained::block_aligned_predictions(&verified, prefix, proposal.tokens.len())?;
+let decision = engine.accept_chained_proposal(&proposal, &predicted)?;
+let mut saved = engine.speculative_rollback_state(verified)?;
+if decision.requires_rollback() {
+    let keep = prefix + decision.materialized().len();
+    engine.rollback_speculative_state(&mut saved, keep)?;
+}
+let output = decision.committed();
+let next_input = decision.pending_token();
+```
+
+Extraction consumes `verified` even on error. It moves the declared
+`rollback_state` values into `saved` by cell name. Dense truncation edits
+only that map. If any cell is recurrent or has a trimmed history, retain
+an exact result at the desired prefix or recompute it. A failed truncation
+leaves the map intact. Normal workflow calls can update a named session,
+so use an isolated branch for tentative work. Editing `saved` cannot
+rewind a live session.
 
 Run the [two-session example](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
 on CPU. It verifies A, B, A in order, then expects drafts `[2, 7, 8]`,
@@ -947,6 +977,5 @@ on CPU. It verifies A, B, A in order, then expects drafts `[2, 7, 8]`,
 
 ```sh
 bazelisk test //:nxrt-engine-test-gemma4_chained_workflow \
-  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
-  --test_arg=chained_recurrence_belongs_to_the_retained_pass
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
 ```
