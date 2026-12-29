@@ -7,6 +7,21 @@ use nxrt_tensor::TensorError;
 
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
+/// The provider accepted this operator but could not construct its kernel.
+/// This is a terminal build failure, distinct from a capability decline.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "provider '{provider}' kernel creation failed for {op_type} at {node}, opset {opset}: {source}. Check the provider's handler for this operator and opset"
+)]
+pub struct KernelCreationFailure {
+    pub provider: String,
+    pub node: String,
+    pub op_type: String,
+    pub opset: OpsetVersion,
+    #[source]
+    pub source: EpError,
+}
+
 /// Typed failures from selected kernel compilation, compiled state, and artifacts.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -53,13 +68,8 @@ pub enum RuntimeError {
         #[source]
         source: EpError,
     },
-    #[error("CUDA kernel creation failed for {op_type} at {node}, opset {opset}: {source}")]
-    CudaKernelCreationFailed {
-        node: String,
-        op_type: String,
-        opset: OpsetVersion,
-        source: EpError,
-    },
+    #[error(transparent)]
+    KernelCreationFailed(Box<KernelCreationFailure>),
     #[error(transparent)]
     UnsupportedOp(Box<UnsupportedOperator>),
     #[error("internal executor error: {0}")]
@@ -170,6 +180,23 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
+    pub(crate) fn kernel_creation_failed(
+        provider: &str,
+        scope: &str,
+        node_id: nxrt_ir::NodeId,
+        node: &nxrt_ir::Node,
+        opset: u64,
+        source: EpError,
+    ) -> Self {
+        Self::KernelCreationFailed(Box::new(KernelCreationFailure {
+            provider: provider.into(),
+            node: crate::format_node_identity(scope, node_id, node),
+            op_type: node.op_type.clone(),
+            opset: opset.into(),
+            source,
+        }))
+    }
+
     pub(crate) fn device_graph_cleanup_failed(operation: Self, cleanup: impl Into<Self>) -> Self {
         Self::DeviceGraphCleanupFailed {
             operation: Box::new(operation),

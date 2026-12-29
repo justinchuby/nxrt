@@ -68,8 +68,8 @@ pub use nxrt_ep_api::DeviceBuffer;
 pub use nxrt_ep_api::DeviceGraphSlot;
 pub use nxrt_ep_api::WorkspaceRequirement;
 pub use nxrt_executor::{
-    DeviceBindingOutputs, SessionBufferAllocation, SessionBufferStorage, SessionOutput,
-    WorkspaceBounds, WorkspacePreparationReport,
+    DeviceBindingOutputs, KernelCreationFailure, SessionBufferAllocation, SessionBufferStorage,
+    SessionOutput, WorkspaceBounds, WorkspacePreparationReport,
 };
 pub use nxrt_loader::OnnxLoadLimits;
 #[cfg(test)]
@@ -327,13 +327,8 @@ mod error {
         )]
         HeterogeneousPlacementRequired { unsupported_nodes: String },
 
-        #[error("CUDA kernel creation failed for {op_type} at {node}, opset {opset}: {source}")]
-        CudaKernelCreationFailed {
-            node: String,
-            op_type: String,
-            opset: OpsetVersion,
-            source: nxrt_ep_api::EpError,
-        },
+        #[error(transparent)]
+        KernelCreationFailed(Box<nxrt_executor::KernelCreationFailure>),
 
         #[error("provider '{provider}' failed to build {region}: {source}")]
         RegionBuild {
@@ -643,17 +638,7 @@ mod error {
                 E::ArtifactCommitCleanupFailed { source } => {
                     Self::ArtifactCommitCleanupFailed { source }
                 }
-                E::CudaKernelCreationFailed {
-                    node,
-                    op_type,
-                    opset,
-                    source,
-                } => Self::CudaKernelCreationFailed {
-                    node,
-                    op_type,
-                    opset,
-                    source,
-                },
+                E::KernelCreationFailed(failure) => Self::KernelCreationFailed(failure),
                 E::UnsupportedOp(source) => (*source).into(),
                 E::Internal(reason) => Self::Internal(reason),
                 E::Ep(source) => Self::Ep(source),

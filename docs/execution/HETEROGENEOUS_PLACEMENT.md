@@ -1449,6 +1449,14 @@ graph, skips claimed bodies and applies the chosen diagnostic policy. A
 factory probe can collect multiple declines while a direct build fails at
 the first unsupported operator.
 
+After the provider accepts a concrete layout or a graph, a missing handler
+fails kernel creation for both whole and split assignments. The error names
+the provider, node and opset and preserves the underlying provider error.
+The C API reports `EpFail`. An ordered candidate probing factories may
+decline a missing handler before assignment. Other factory errors stop
+ordered search. A required factory probe treats either failure as terminal.
+The session translates strict CUDA selection into that requirement.
+
 When placement controls select a single provider for the
 entire graph, that assignment has the same authority as a region in a split.
 Even with a configured CPU fallback, a missing kernel fails the assignment.

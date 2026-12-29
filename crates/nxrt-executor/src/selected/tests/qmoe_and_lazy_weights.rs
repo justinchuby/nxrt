@@ -3864,7 +3864,7 @@ fn coverage_collector_surfaces_ep_decline_reason() {
     let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
     let artifact_config = transaction.scope();
     let Err(RuntimeError::CoverageDeclined(report)) =
-        Coverage::factories(artifact_config, false).validate(&graph, ep.as_ref(), false)
+        Coverage::factories(artifact_config, FactoryProbe::Candidate).validate(&graph, ep.as_ref(), false)
     else {
         panic!("the candidate must decline the unsupported operator");
     };
@@ -3931,7 +3931,7 @@ fn coverage_walk_keeps_unclaimed_branch_declines_in_their_own_scopes() {
         "{reason}"
     );
     let Err(RuntimeError::CoverageDeclined(report)) =
-        Coverage::factories(transaction.scope(), false).validate(&graph, ep.as_ref(), false)
+        Coverage::factories(transaction.scope(), FactoryProbe::Candidate).validate(&graph, ep.as_ref(), false)
     else {
         panic!("both unsupported branches must block admission");
     };
@@ -3991,7 +3991,7 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
     let artifact_config = transaction.scope();
     let report = || {
         let Err(RuntimeError::CoverageDeclined(report)) =
-            Coverage::factories(artifact_config, false).validate(&graph, ep.as_ref(), false)
+            Coverage::factories(artifact_config, FactoryProbe::Candidate).validate(&graph, ep.as_ref(), false)
         else {
             panic!("the candidate must report missing nodes");
         };
@@ -5587,9 +5587,11 @@ fn strict_cuda_partial_multinode_admission_rolls_back_once() {
         Ok(_) => panic!("strict CUDA must reject partial multi-node admission"),
         Err(error) => error,
     };
-    let RuntimeError::CudaKernelCreationFailed { node, source, .. } = error else {
+    let RuntimeError::KernelCreationFailed(failure) = error else {
         panic!("expected a kernel creation failure, not a provider decline: {error}");
     };
+    assert_eq!(failure.provider, "build_transaction_probe");
+    let crate::KernelCreationFailure { node, source, .. } = *failure;
     assert!(node.contains("decline_after_two_publications"), "{node}");
     assert!(matches!(source, EpError::KernelFailed(message)
         if message.contains("injected kernel admission failure at decline_after_two_publications")));

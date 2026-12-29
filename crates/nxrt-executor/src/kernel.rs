@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use nxrt_ep_api::{
     EpError, GraphKernelRequest, Kernel, KernelConstantInput, KernelMatch, KernelShapeFacts,
 };
-use nxrt_ir::{DataType, DeviceType, Dim, Graph, Node, NodeId, Shape, TensorLayout, ValueId};
+use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, Shape, TensorLayout, ValueId};
 use nxrt_loader::WeightStore;
 
 use crate::{
@@ -450,31 +450,16 @@ impl PreparedKernelCompilation<'_> {
         };
         let mut kernel = match compiled {
             Ok(kernel) => kernel,
-            Err(source @ EpError::NoEpForOp { .. }) if ep.device_type() == DeviceType::Cuda => {
-                // This is reached only after admission, so a missing CUDA
-                // handler is a creation failure, not a capability decline.
-                return Err(RuntimeError::CudaKernelCreationFailed {
-                    node: format_node_identity("graph", node_id, node),
-                    op_type: node.op_type.clone(),
-                    opset: opset.into(),
-                    source,
-                });
-            }
-            Err(EpError::NoEpForOp {
-                domain,
-                op_type,
-                opset,
-            }) => {
-                // Opset-aware claims should make this unreachable. Preserve
-                // the actionable diagnostic if an EP's claim drifts.
-                return Err(unsupported_op(
-                    node,
-                    node_id,
-                    opset,
+            // The concrete layout or graph was already admitted. A missing
+            // handler cannot reopen placement on a different provider.
+            Err(source @ EpError::NoEpForOp { .. }) => {
+                return Err(RuntimeError::kernel_creation_failed(
                     ep.name(),
-                    format!(
-                        "no handler for {domain}::{op_type} at opset {opset} — add a claim+handler"
-                    ),
+                    "graph",
+                    node_id,
+                    node,
+                    opset,
+                    source,
                 ));
             }
             Err(error) => return Err(error.into()),

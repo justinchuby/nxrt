@@ -942,8 +942,9 @@ pub use state::{ChildBuildRequest, ChildCompiler, Executor};
 mod kernel_cache;
 use build::*;
 pub use build::{
-    BuildEnvironment, DefaultHostProvider, RegionAdmission, RegionBoundary, SelectedBuildFailure,
-    SelectedBuildOptions, bind_execution_resources, ensure_execution_supported, prepare_execution,
+    BuildEnvironment, DefaultHostProvider, FactoryProbe, RegionAdmission, RegionBoundary,
+    SelectedBuildFailure, SelectedBuildOptions, bind_execution_resources,
+    ensure_execution_supported, prepare_execution,
 };
 use capture::*;
 pub use capture::{

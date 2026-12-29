@@ -1,24 +1,30 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
+/// Whether a missing factory during preflight can still decline placement.
+/// Only the session can authorize a replacement after a decline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FactoryProbe {
+    Candidate,
+    Required,
+}
+
 /// An executor prepares exactly one provider. Only a candidate can
 /// return a coverage decline to the session for another placement.
 pub enum RegionAdmission {
     /// Compile against the final owner without speculative factory calls.
     Direct,
     /// Check concrete factories before committing this candidate.
-    ProbeFactories {
-        require_cuda: bool,
-    },
+    ProbeFactories(FactoryProbe),
     Replacement(Box<CoverageDecline>),
 }
 
 impl RegionAdmission {
     /// Only unassigned candidates can request speculative kernel creation.
     /// The caller owns any decision to retain the source and retry.
-    pub fn candidate(ep: &dyn ExecutionProvider, require_cuda: bool) -> Self {
+    pub fn candidate(ep: &dyn ExecutionProvider, probe: FactoryProbe) -> Self {
         if ep.requires_candidate_kernel_probe() {
-            Self::ProbeFactories { require_cuda }
+            Self::ProbeFactories(probe)
         } else {
             Self::Direct
         }
@@ -239,7 +245,7 @@ fn place_graph(
     optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
     let exclusive = ep.requires_exclusive_graph_claim();
     if !exclusive
-        && !matches!(admission, RegionAdmission::ProbeFactories { .. })
+        && !matches!(admission, RegionAdmission::ProbeFactories(_))
         && needs_source_diagnostics(graph)
     {
         Coverage::SourceDeclarations.validate(graph, ep.as_ref(), ordered_probe)?;
@@ -270,9 +276,7 @@ fn place_graph(
     let lowered_appends = !preserve_single_opset
         && prepare_capacity_appends(graph, ep.as_ref(), &options.pass_context);
     let coverage = match &admission {
-        RegionAdmission::ProbeFactories { require_cuda } => {
-            Coverage::factories(artifacts, *require_cuda)
-        }
+        RegionAdmission::ProbeFactories(probe) => Coverage::factories(artifacts, *probe),
         RegionAdmission::Direct | RegionAdmission::Replacement(_) => Coverage::Prepared,
     };
     let (evidence, admitted) = coverage.validate(graph, ep.as_ref(), ordered_probe)?;
@@ -281,7 +285,7 @@ fn place_graph(
         RegionAdmission::Replacement(decline) => {
             ProviderSelection::Replaced(decline.into_report(graph, ep.name()))
         }
-        RegionAdmission::Direct | RegionAdmission::ProbeFactories { .. } => {
+        RegionAdmission::Direct | RegionAdmission::ProbeFactories(_) => {
             ProviderSelection::Original(admitted)
         }
     };
