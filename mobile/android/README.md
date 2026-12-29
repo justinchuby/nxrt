@@ -68,3 +68,10 @@ mobile/android/smoke.sh
 The smoke test runs with JNI checks enabled. It validates tensor values and
 shape after session close, a missing graph, invalid sizes and names, UTF-8
 error details, thread ownership, double close and a refused run after close.
+
+## Playground
+
+With the same prerequisites, attach an ARM64 Android device and run
+`mobile/android/build-aar.sh :playground:installDebug` from the repository root.
+Open **NXRT Playground**. The bundled ReLU graph maps −1, 0, 2, 3 to 0, 0, 2, 3.
+Adjust the four sliders and run again. The sample requires no network permission.
