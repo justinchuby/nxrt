@@ -44,6 +44,28 @@ pub struct SlotGroupTransfer {
     pub kv_staging_bytes: usize,
 }
 
+/// A forecast for one committed source group. Counts describe the selected
+/// transfers, including empty values. Shared slots need no import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotGroupEstimate {
+    pub transfer: SlotGroupTransfer,
+    /// New Host storage and maximum simultaneous scratch for this group.
+    pub host: nxrt_session::state::HostTransferFootprint,
+    pub bundle_copies: usize,
+    /// A dense endpoint can supply or retain the pair without staging.
+    pub kv_pairs: usize,
+    pub kv_direct: usize,
+    pub kv_blocks: usize,
+    /// Borrowing source rows avoids a staging block but still copies them.
+    pub kv_row_loans: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionEstimate {
+    pub quote: SwitchQuote,
+    pub groups: Vec<(String, SlotGroupEstimate)>,
+}
+
 pub(crate) enum HandoffLimit {
     Logical(u64),
     Quoted(SwitchQuote),

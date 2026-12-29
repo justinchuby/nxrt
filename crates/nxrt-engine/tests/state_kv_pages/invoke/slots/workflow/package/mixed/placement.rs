@@ -208,6 +208,7 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
         pool: pool(8)?,
         blocks: AtomicBool::new(true),
         grown: AtomicBool::default(),
+        forecasts: AtomicUsize::default(),
     });
     let mut target = open(&archive, KvOwner::with_store(16.try_into()?, store.clone()))?;
     let mut state = source.start(&[("carry", source.initial_fields("carry", initial()?)?)])?;

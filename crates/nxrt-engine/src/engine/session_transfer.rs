@@ -3,7 +3,8 @@
 mod payload;
 use super::*;
 use crate::managed::{
-    HandoffLimit, ManagedSessionHandoff, SwitchBudget, SwitchEstimate, SwitchQuote,
+    HandoffLimit, ManagedSessionHandoff, SessionEstimate, SlotGroupEstimate, SwitchBudget,
+    SwitchEstimate, SwitchQuote,
 };
 use crate::{SessionRevision, SessionStateFileSummary};
 use payload::CheckpointPayload;
@@ -25,13 +26,22 @@ pub struct SessionTransferLimits {
 pub struct ManagedSessionOffer {
     source: SessionVersion,
     target: SessionVersion,
-    quote: SwitchQuote,
+    estimate: SessionEstimate,
 }
 
 impl ManagedSessionOffer {
     /// Inspect a copy. Editing it cannot authorize a move.
     pub fn quote(&self) -> SwitchQuote {
-        self.quote
+        self.estimate.quote
+    }
+
+    /// The same forecasts used to compute [Self::quote], grouped by the
+    /// committed source contract. Empty before the first committed frame.
+    pub fn slot_group_estimates(&self) -> impl Iterator<Item = (&str, SlotGroupEstimate)> {
+        self.estimate
+            .groups
+            .iter()
+            .map(|(name, group)| (name.as_str(), *group))
     }
 
     /// Commit this cut without running a generation step. Recheck both
@@ -43,17 +53,18 @@ impl ManagedSessionOffer {
         source: &mut Engine,
         destination: &mut Engine,
     ) -> anyhow::Result<ManagedSessionHandoff> {
+        let quote = self.quote();
         anyhow::ensure!(
-            self.quote.eligible,
+            quote.eligible,
             "ineligible managed handoff ({} peak Host bytes, {} ns net savings), keep the current session or replan with sufficient headroom and savings",
-            self.quote.peak_host_bytes,
-            self.quote.savings_ns
+            quote.peak_host_bytes,
+            quote.savings_ns
         );
         source.install_managed_handoff(
             &self.source,
             destination,
             &self.target,
-            HandoffLimit::Quoted(self.quote),
+            HandoffLimit::Quoted(quote),
         )
     }
 }
@@ -331,7 +342,7 @@ impl Engine {
         estimate: SwitchEstimate,
     ) -> anyhow::Result<ManagedSessionOffer> {
         self.check_managed_handoff(source, destination, target)?;
-        let quote = destination.workflow.quote_managed_handoff(
+        let estimate = destination.workflow.quote_managed_handoff(
             &target.session_id().to_string(),
             &self.workflow,
             &source.session_id().to_string(),
@@ -341,7 +352,7 @@ impl Engine {
         Ok(ManagedSessionOffer {
             source: source.clone(),
             target: target.clone(),
-            quote,
+            estimate,
         })
     }
 

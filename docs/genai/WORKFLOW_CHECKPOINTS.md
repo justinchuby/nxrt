@@ -387,6 +387,51 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=generation_offers_bind --test_output=all --nocache_test_results
 ```
 
+#### Find which group needs the memory
+
+Before calling `install`, inspect the same figures used for the offer.
+The report contains source group names and costs. Reading it again does
+not query the stores or export state.
+
+```rust
+for (name, group) in offer.slot_group_estimates() {
+    println!(
+        "{name} shares {} B, copies {} B, needs {} B new storage and {} B scratch",
+        group.transfer.shared_bytes, group.transfer.host_copy_bytes,
+        group.host.retained_bytes, group.host.scratch_bytes,
+    );
+}
+```
+
+For the two-row pages above you should see the following line.
+
+```text
+history shares 0 B, copies 80 B, needs 96 B new storage and 0 B scratch
+```
+
+The 80 B is the logical history. Three pages take 96 B. Add the 8 B
+retained output outside this group and 8 B for future execution to reach
+112 B. A shared owner would keep the 80 B under its existing grant and
+charge no new storage for that history.
+
+Each counter below counts **slots**, including empty values. A session
+without a committed slot frame has no group entries.
+
+| Counter | Transfer path |
+| --- | --- |
+| `transfer.shared_slots` | Reuse the original immutable value and its grant. |
+| `kv_row_loans` | Read borrowed rows into a new store. The rows still move. |
+| `kv_direct` | Fill the private destination bank in place. |
+| `kv_blocks` | Stream through a temporary block. |
+| `kv_pairs` | Supply a complete pair. A dense endpoint can avoid staging. |
+| `bundle_copies` | Copy the fields of one TensorBundle. |
+
+For tensor workflows, call `plan.slot_group_estimates()` on the
+[handoff plan](../architecture/STATE_OPERATORS.md#changing-owners-explicitly).
+Each entry is fallible because a custom store may lack an import forecast.
+Use `plan.slot_group_transfers()` for logical counts alone. For bare graphs,
+inspect `migration.kv_transfer()` on a `StateMigration`.
+
 ### Compare storage before moving a tensor workflow
 
 Use `ManagedWorkflow::placement` with authorized loads of the same

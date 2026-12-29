@@ -45,7 +45,9 @@ impl<'a, K> WorkflowPlacement<'a, K> {
         estimate: SwitchEstimate,
     ) -> Result<SwitchQuote> {
         let plan = destination.plan_resume(self.state, u64::MAX)?;
-        let quote = plan.slot_plan.quote(self.budget, estimate)?;
+        let quote = plan
+            .slot_plan
+            .quote(self.budget, estimate, plan.host_footprint()?);
         drop(plan);
         if quote.eligible
             && self

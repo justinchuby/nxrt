@@ -97,7 +97,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     use nxrt_ir::state::KvHistory;
     use nxrt_session::{
         SessionError,
-        state::{KvBlocks, KvImport, KvRowAccess, KvRowStore, StoredKv},
+        state::{KvBlocks, KvImport, KvRowAccess, KvRowStore, KvTransfer, StoredKv},
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -163,6 +163,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     let dest = KvOwner::with_store(8.try_into()?, store.clone());
     let target = bank(None, dest, false)?.shared_state_input("bank")?;
     let loan = target.plan_migration(&old)?.unwrap();
+    assert_eq!(loan.kv_transfer(), Some(KvTransfer::BorrowRows));
     assert_eq!(loan.kv_staging_bytes(), 0);
     // Unknown import costs must never be forecast as zero. The caller
     // may still negotiate and install explicit transfers below.
@@ -180,6 +181,9 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     assert!(err.to_string().contains("replan"), "{err}");
     assert_eq!(store.pool.live_page_counts()?, (0, 0));
     let plan = target.plan_migration(&old)?.unwrap();
+    assert!(
+        matches!(plan.kv_transfer(), Some(KvTransfer::Import(KvImport::Blocks(rows))) if rows.get() == 2)
+    );
     assert_eq!(plan.kv_staging_bytes(), 48);
     store.blocks.store(false, Ordering::Relaxed);
     let allocator = nxrt_session::HostTensorAllocator::standalone();
@@ -191,6 +195,10 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     assert_eq!(store.pool.live_page_counts()?, (0, 0));
     assert_eq!(source.live_page_counts()?, (4, 0));
     let retry = target.plan_migration(&old)?.unwrap();
+    assert_eq!(
+        retry.kv_transfer(),
+        Some(KvTransfer::Import(KvImport::Pair))
+    );
     assert_eq!(retry.kv_staging_bytes(), 192);
     target.validate(&retry.stage(&allocator)?)?;
 
