@@ -20,9 +20,10 @@ enum Cut {
 
 impl BoundInvocation {
     /// Stage one synchronized row chunk. All selected successors must be
-    /// direct appends to bound inputs from row-local producers, with the same
-    /// positive row count. Other inputs may be read-only. Only the caller
-    /// can assert that a row denotes the same decision across all slots.
+    /// direct appends with the same positive row count. Each row may
+    /// depend on earlier rows through proven causal reads. Other inputs
+    /// may be read-only. Only the caller can assert that a row denotes
+    /// the same decision across all slots.
     pub fn stage_append_chunk<'a>(
         &mut self,
         ticket: WriteTicket<StateSlots>,
@@ -90,7 +91,7 @@ impl BoundInvocation {
                 )))?;
                 let Some(operands) = appends.get(&(port.id, output.id)) else {
                     return Err(rejected(format!(
-                        "slot {slot:?} needs one direct append with proven row-local inputs for interior cuts, use whole invocations or validated replay"
+                        "slot {slot:?} needs one direct append with row-local or proven causal inputs for interior cuts, use whole invocations or validated replay"
                     )));
                 };
                 for operand in operands.feeds() {

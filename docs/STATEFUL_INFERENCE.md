@@ -673,11 +673,30 @@ the shorter input.
 For example, you can feed token IDs directly if each row goes through
 an immutable embedding table, feature normalization and a projection.
 There is no need to export K/V or split the graph at the embedding.
-If a later layer also writes a slot and its input reads an attention
-result, that layer can depend on rejected rows. The runtime then declines
-the entire cut. An explicit causal mask alone does not prove this path.
 See the [projection examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
 for both opaque ports and ONNX tensor pairs.
+
+**Several decoder layers.** Bind every layer's history to a separate
+slot on the same head. Build Q, K and V from the same input rows. When
+a layer reads its newly appended history, express causality directly
+on the reader. In Mobius, with split heads and a KV input `past`, use
+
+```rust,ignore
+use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
+
+let next = past.append(&mut op, &k, &v)?;
+let options = KvAttentionOptions {
+    visibility: KvVisibility { causal: true, ..Default::default() },
+    ..Default::default()
+};
+let context = next.attention_with_options(&mut op, &q, options, None)?;
+```
+
+Feed the context into the next block and expose `next` as this slot's
+successor. This needs no triangular mask input. Keep any additional
+mask your model requires. If a later write depends on such a masked
+read, use a shorter run instead. See the
+[conditions for a safe cut](architecture/STATE_OPERATORS.md#selecting-rows-inside-one-invocation).
 
 **Rotary positions.** Supply one position per proposed row, including
 rows you may later reject. For example, accepting two rows from positions
@@ -687,12 +706,27 @@ You can also supply matching cosine and sine rows. A mismatch in any
 required input rejects the proposal before the write. See
 [which phase computations permit a cut](architecture/STATE_OPERATORS.md#rotary-projections).
 
-Start with a [bound writer](#bind-named-slots) and a compatible correction
-session. Pass the proposal inputs to
-`writer.stage_append_chunk(head.reserve(&base)?, &proposal)?`, where
-`base` is the current version. Inspect the returned chunk to decide
-how many rows to keep. For this example, pass `2.try_into()?` as
-`accepted` and the new row as `inputs`.
+**Stage four rows.** Start with a [bound writer](#bind-named-slots)
+and a store that supports exact prefix selection. These are the input
+names and shapes from the three-layer CPU example.
+
+```rust,ignore
+use nxrt_session::Tensor;
+
+let base = head.version()?;
+let ids = Tensor::from_i64(&[1, 4], &[1, 3, 0, 2])?;
+let positions = Tensor::from_i64(&[1, 4], &[7, 1, 4, 0])?;
+let proposal = [("indices", &ids), ("positions", &positions)];
+let chunk = writer.stage_append_chunk(head.reserve(&base)?, &proposal)?;
+assert_eq!(chunk.rows().get(), 4);
+let logits = chunk.inspect()?["logits"].as_tensor().unwrap();
+assert_eq!(head.version()?, base);
+```
+
+Use the speculative logits to decide how many rows to keep. To accept
+two and finish, call `chunk.publish(2.try_into()?)?`. To include a
+replacement in the same commit, pass the chunk, `2.try_into()?`, a
+compatible bound session and its one-row inputs to this function.
 
 ```rust
 use std::num::NonZeroUsize;
@@ -709,12 +743,15 @@ pub fn correct_chunk(
 }
 ```
 
-The empty link list matters. Even the first query may have read all four
-rows. Selection discards every ordinary output, including at full width.
+The empty link list matters. The proof covers only the retained state.
+An unrelated output may have read all four rows. Selection discards
+every ordinary output, including at full width.
 Only the correction's outputs accompany the new state.
 
-- **Accept zero** by dropping the chunk. **Finish immediately** with
-  `chunk.publish(accepted)?` to receive just the state pin.
+- **Accept zero** by dropping the chunk. The head keeps its version.
+- **If staging rejects a slot**, check the named slot's producer, the
+  widths of all position and data inputs and the store's support for
+  exact prefixes. Reserve again before running a shorter input.
 - **Use managed components** by staging with
   `components.stage_append_chunk("verify", &state, &base, &proposal)?`.
   Call `chunk.select_prefix(accepted, 2.try_into()?)?` to get a trajectory.
@@ -727,12 +764,17 @@ Only the correction's outputs accompany the new state.
 
 Run the [direct and managed examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
 on CPU. They compare all four nonempty prefixes to shorter executions,
-check the next read and exercise a failed correction.
+check the next read and exercise a failed correction. The
+[three-layer example](../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
+starts with one saved token. After accepting two of four new tokens,
+each history has three rows. The next session reads those rows directly,
+even when switching between opaque inputs and recognized tensor pairs.
 
 ```sh
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=invoke::projected::embedded_prefixes_ \
+  --test_arg=invoke::stack::embedded::causal_ \
   --test_arg=invoke::stack::embedded::tensor_feedback_and_opaque_inputs_ \
   --test_arg=invoke::rotary:: \
   --test_arg=invoke::slots::chunk:: --test_output=all --nocache_test_results

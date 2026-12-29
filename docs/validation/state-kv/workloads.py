@@ -9,6 +9,7 @@ from pathlib import Path
 # run. Each target must report its own successes, even on a Bazel cache hit.
 CASES = {
     "nxrt-ir-test": [
+        "state::projection::hidden::causal_prefix_requires_matching_rows_and_observed_append",
         "state::projection::hidden::shared_input_keeps_its_own_prefix_proof_across_attention_joins",
     ],
     "nxrt-context-compaction-test": [
@@ -411,6 +412,8 @@ CASES = {
         "invoke::projected::traffic::eight_branches_copy_a_partial_tail_only_on_conflict",
         "invoke::projected::traffic::tensor_fallback_keeps_all_full_pages_across_32k",
         "invoke::stack::last_store_failure_releases_all_private_layers_without_retry",
+        "invoke::stack::embedded::causal_prefix_matches_shorter_runs_across_three_layers",
+        "invoke::stack::embedded::causal_prefix_stops_at_a_bidirectional_middle_reader",
         "invoke::stack::embedded::tensor_feedback_and_opaque_inputs_prove_the_same_transitions",
         "invoke::rotary::rotary_prefix_matches_short_execution_and_checks_every_phase_feed",
         "invoke::rotary::indexed_rotation_needs_immutable_tables_for_interior_cuts",

@@ -80,7 +80,15 @@ pub(super) fn input(
     // A failed dependency proof only rules out cutting this append.
     // Whole invocations can still run the original phase computation.
     if let Some(feeds) = prefix
-        && phase_inputs(g, [*cos, *sin], tail, [batch, time], half, feeds).is_none()
+        && phase_inputs(
+            g,
+            [*cos, *sin],
+            tail,
+            [batch, time],
+            half,
+            Arc::make_mut(feeds),
+        )
+        .is_none()
     {
         *prefix = None;
     }
