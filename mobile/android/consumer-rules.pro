@@ -9,3 +9,6 @@
 -keep class ai.nxrt.NxrtException { <init>(int, byte[]); }
 -keep class ai.nxrt.HubNative { native <methods>; }
 -keep class ai.nxrt.ModelPort { <init>(byte[], int, long[]); }
+-keep class ai.nxrt.SessionDiagnostics {
+    <init>(byte[], boolean, boolean, long, long, long, long, long, long, long, long);
+}

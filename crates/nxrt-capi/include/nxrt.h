@@ -60,6 +60,45 @@ typedef struct NxrtStatus NxrtStatus;
 typedef struct NxrtValue NxrtValue;
 
 /*
+ Local counters for this session. Timings use monotonic nanoseconds and
+ saturate at INT64_MAX. A negative value denotes an unavailable measurement.
+ Cache counters reflect all executor activity, including failed executions.
+ */
+typedef struct NxrtSessionDiagnostics {
+  /*
+   Borrowed UTF-8 session device type. Copy before the next session call.
+   */
+  const uint8_t *device;
+  size_t device_len;
+  /*
+   Time spent building this session, excluding SDK setup and download.
+   */
+  int64_t load_ns;
+  /*
+   Successful nxrt_run calls only. Times cover InferenceSession::run,
+   excluding native argument validation and language bridge copies.
+   */
+  int64_t runs;
+  int64_t last_run_ns;
+  int64_t total_run_ns;
+  int64_t cache_hits;
+  int64_t cache_misses;
+  int64_t prebind_hits;
+  /*
+   Most recent complete activation plan, not process peak memory.
+   */
+  int64_t planned_activation_bytes;
+  /*
+   Nonzero for heterogeneous placement. Device alone does not prove coverage.
+   */
+  int32_t mixed;
+  /*
+   Nonzero when the whole session fell back to a different provider.
+   */
+  int32_t fallback;
+} NxrtSessionDiagnostics;
+
+/*
  Prepared graph facts, not an execution guarantee. Copy before the next session call.
  */
 typedef struct NxrtPort {
@@ -315,6 +354,35 @@ struct NxrtStatus *nxrt_run(struct NxrtSession *session,
                             const char *const *output_names,
                             size_t n_outputs,
                             struct NxrtValue **out_values);
+
+/*
+ Enable local timing for sessions created with these options. Off by default.
+
+ # Safety
+ Supply a live, exclusively borrowed options handle.
+ */
+struct NxrtStatus *nxrt_enable_session_diagnostics(struct NxrtSessionOptions *options);
+
+/*
+ Tighten the default binary, text, expanded protobuf and inline tensor
+ byte limits independently to at most max_bytes. Repeated calls only
+ tighten limits. External mappings and execution allocations are separate.
+
+ # Safety
+ Supply a live, exclusively borrowed options handle.
+ */
+struct NxrtStatus *nxrt_limit_model_load_bytes(struct NxrtSessionOptions *options,
+                                               size_t max_bytes);
+
+/*
+ Read session-local statistics without resetting them. Requires opt-in
+ before session creation. No paths, model data or graph names are returned.
+
+ # Safety
+ Supply a live owner-thread session and a separate, writable output slot.
+ */
+struct NxrtStatus *nxrt_session_diagnostics(const struct NxrtSession *session,
+                                            struct NxrtSessionDiagnostics *out);
 
 /*
  Return the number of session ports. Pass output=0 for inputs or 1 for outputs.

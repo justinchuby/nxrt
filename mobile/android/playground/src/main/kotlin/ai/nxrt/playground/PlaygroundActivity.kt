@@ -40,7 +40,7 @@ class PlaygroundActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
                         when (tab) {
                             0 -> Handwriting()
-                            1 -> Models()
+                            1 -> Models(this@PlaygroundActivity.lifecycle)
                             else -> TensorLab()
                         }
                     }

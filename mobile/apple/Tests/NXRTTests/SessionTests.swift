@@ -82,3 +82,28 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
     }
   }
 }
+
+@Test func boundedSessionDiagnostics() async throws {
+  let plain = try await Session.load(fixture)
+  await #expect(throws: NXRTError.self) { try await plain.diagnostics() }
+  await plain.close()
+  for limit in [0, -1, 1] {
+    await #expect(throws: NXRTError.self) { try await Session.load(fixture, maxLoadBytes: limit) }
+  }
+  let session = try await Session.load(fixture, diagnostics: true, maxLoadBytes: 65536)
+  await #expect(throws: NXRTError.self) { try await session.run(["X": input], outputs: ["bad"]) }
+  let before = try await session.diagnostics()
+  #expect(before.successfulRuns == 0)
+  #expect(before.lastRunNanoseconds == nil)
+  for _ in 0..<2 { _ = try await session.run(["X": input], outputs: ["Y"]) }
+  let snapshot = try await session.diagnostics()
+  await session.close()
+  await #expect(throws: NXRTError.self) { try await session.diagnostics() }
+  #expect(snapshot.device == "cpu")
+  #expect(snapshot.successfulRuns == 2)
+  #expect(snapshot.totalRunNanoseconds >= (try #require(snapshot.lastRunNanoseconds)))
+  #expect(snapshot.loadNanoseconds >= 0)
+  #expect(!snapshot.fallback && !snapshot.mixedPlacement)
+  let encoded = try JSONEncoder().encode(snapshot)
+  #expect(!String(decoding: encoded, as: UTF8.self).contains(fixture.lastPathComponent))
+}

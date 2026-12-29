@@ -34,6 +34,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+pub mod diagnostics;
 #[cfg(feature = "hub")]
 pub mod hub;
 pub mod ports;
@@ -263,6 +264,7 @@ pub unsafe extern "C" fn nxrt_release_status(status: *mut OrtStatus) {
 /// Opaque session handle wrapping an [`InferenceSession`].
 pub struct OrtSession {
     inner: InferenceSession,
+    timing: Option<Box<diagnostics::Timing>>,
 }
 
 /// Create a session from an on-disk model path, writing an owned session handle
@@ -281,31 +283,8 @@ pub unsafe extern "C" fn nxrt_create_session(
     model_path: *const c_char,
     out: *mut *mut OrtSession,
 ) -> *mut OrtStatus {
-    guard(|| {
-        if out.is_null() {
-            return Err((OrtErrorCode::InvalidArgument, "out pointer is null".into()));
-        }
-        // SAFETY: `out` is non-null and writable per the precondition.
-        unsafe { *out = ptr::null_mut() };
-        if model_path.is_null() {
-            return Err((OrtErrorCode::InvalidArgument, "model_path is null".into()));
-        }
-        // SAFETY: non-null NUL-terminated C string per the precondition.
-        let path = unsafe { CStr::from_ptr(model_path) }
-            .to_str()
-            .map_err(|_| {
-                (
-                    OrtErrorCode::InvalidArgument,
-                    "model_path is not valid UTF-8".into(),
-                )
-            })?;
-
-        let inner = InferenceSession::load(path).map_err(session_err)?;
-        let handle = Box::into_raw(Box::new(OrtSession { inner }));
-        // SAFETY: `out` validated non-null and writable above.
-        unsafe { *out = handle };
-        Ok(())
-    })
+    // SAFETY: identical path and output contract, with default settings.
+    unsafe { nxrt_create_session_with_options(model_path, ptr::null(), out) }
 }
 
 /// Free a session created by [`nxrt_create_session`]. Null-tolerant. Must be
@@ -338,6 +317,8 @@ pub unsafe extern "C" fn nxrt_release_session(session: *mut OrtSession) {
 #[derive(Default)]
 pub struct OrtSessionOptions {
     entries: Vec<(String, String)>,
+    diagnostics: bool,
+    load_limits: nxrt_loader::OnnxLoadLimits,
 }
 
 /// Create an empty session-options handle, writing it to `*out`.
@@ -470,15 +451,21 @@ pub unsafe extern "C" fn nxrt_create_session_with_options(
             })?;
 
         let mut builder = SessionBuilder::new().model(path);
-        if !options.is_null() {
-            // SAFETY: non-null and an unreleased handle per the precondition.
-            for (key, value) in &unsafe { &*options }.entries {
+        // SAFETY: optional borrowed handle is live by contract.
+        let options = unsafe { options.as_ref() };
+        if let Some(options) = options {
+            builder = builder.load_limits(options.load_limits);
+            for (key, value) in &options.entries {
                 builder = builder.option(key, value);
             }
         }
 
+        let start = options
+            .is_some_and(|o| o.diagnostics)
+            .then(std::time::Instant::now);
         let inner = builder.build().map_err(session_err)?;
-        let handle = Box::into_raw(Box::new(OrtSession { inner }));
+        let timing = start.map(|start| diagnostics::Timing::loaded(start, &inner));
+        let handle = Box::into_raw(Box::new(OrtSession { inner, timing }));
         // SAFETY: `out` validated non-null and writable above.
         unsafe { *out = handle };
         Ok(())
@@ -872,7 +859,9 @@ pub unsafe extern "C" fn nxrt_run(
             want.push(pos);
         }
 
+        let start = session.timing.as_ref().map(|_| std::time::Instant::now());
         let outputs = session.inner.run(&inputs).map_err(session_err)?;
+        let elapsed = start.map(diagnostics::nanos);
         // Wrap in `Option` so we can move selected tensors out by index.
         let mut outputs: Vec<Option<Tensor>> = outputs.into_iter().map(Some).collect();
 
@@ -896,6 +885,9 @@ pub unsafe extern "C" fn nxrt_run(
             produced.push(Box::into_raw(Box::new(OrtValue { inner: tensor })));
         }
 
+        if let (Some(timing), Some(ns)) = (session.timing.as_mut(), elapsed) {
+            timing.record(ns);
+        }
         // Commit: write handles into the caller's slots.
         for (i, handle) in produced.into_iter().enumerate() {
             // SAFETY: `out_values` holds `n_outputs == produced.len()` slots.

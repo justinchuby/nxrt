@@ -116,7 +116,36 @@ private func feeds(_ signature: ModelSignature, _ edits: [String: String]) throw
   return tensors
 }
 
+// A fixed-size, explicitly requested comparison. No URL, names, shapes or values.
+private struct Measurement: Encodable {
+  let schema = "nxrt.mobile.run.v1"
+  let platform = "iOS"
+  let osVersion: String
+  let runtime: String
+  let samplesNanoseconds: [Int64]
+  let session: SessionDiagnostics
+
+  var summary: String {
+    func ms(_ ns: Int64) -> String { String(format: "%.3f", Double(ns) / 1e6) }
+    let placement = session.mixedPlacement ? "mixed" : session.device
+    let route = placement + (session.fallback ? " · fallback" : "")
+    let warm = samplesNanoseconds.dropFirst().map(ms).joined(separator: ", ")
+    let activation = session.plannedActivationBytes.map { "\($0) bytes" } ?? "unavailable"
+    return """
+    \(route) · \(session.successfulRuns) runs
+    Load \(ms(session.loadNanoseconds)) ms
+    First \(ms(samplesNanoseconds[0])) ms
+    Next four (ms) \(warm)
+    Kernel hits \(session.cacheHits) · misses \(session.cacheMisses) · prebound \(session.prebindHits)
+    Activation plan \(activation)
+    Process peak unavailable
+    """
+  }
+}
+
 struct Models: View {
+  @Environment(\.scenePhase) private var phase
+  @State private var report: Measurement?
   @State private var repo = "onnxmodelzoo/mnist-12"
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
@@ -151,6 +180,7 @@ struct Models: View {
         }
       }
       .onDisappear { job?.cancel() }
+      .onChange(of: phase) { if $0 == .background { job?.cancel() } }
       .onAppear { installed = Slot.exists }
     }
   }
@@ -210,25 +240,51 @@ struct Models: View {
           Text(label(port))
           TextField("Comma-separated floats", text: Binding(
             get: { edits[port.name, default: ""] },
-            set: { edits[port.name] = $0; result = nil }))
+            set: { edits[port.name] = $0; result = nil; report = nil }))
         }
       }
       Section("Outputs") {
         ForEach(signature.outputs.indices, id: \.self) { i in Text(label(signature.outputs[i])) }
         Button("Run locally") { start { try await inspect(run: true) } }
+        Button("Measure 5 runs") { start { try await inspect(run: true, measure: true) } }
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
+      }
+      if let report {
+        Section("Local measurements") {
+          Text(report.summary).monospacedDigit().accessibilityIdentifier("runMeasurements")
+          Text("One session, same inputs. Native times exclude transfer to the app. Only the final output is shown.")
+            .font(.footnote)
+          if let payload = try? JSONEncoder().encode(report) {
+            ShareLink("Share diagnostics", item: String(decoding: payload, as: UTF8.self))
+          }
+        }
       }
     }
   }
 
-  private func inspect(run: Bool) async throws {
-    let session = try await Session.load(Slot.open())
+  private func inspect(run: Bool, measure: Bool = false) async throws {
+    let session = try await Session.load(Slot.open(), diagnostics: measure, maxLoadBytes: Int(Slot.limit))
     do {
       let ports = try await session.signature()
       signature = ports
       if run {
-        let outputs = try await session.run(feeds(ports, edits), outputs: ports.outputs.map(\.name))
-        result = try ports.outputs.map { port in
+        let inputs = try feeds(ports, edits)
+        let names = ports.outputs.map(\.name)
+        var outputs: [String: Tensor] = [:]
+        var samples: [Int64] = []
+        var last: SessionDiagnostics?
+        for _ in 0..<(measure ? 5 : 1) {
+          outputs.removeAll()
+          outputs = try await session.run(inputs, outputs: names)
+          if measure {
+            let snapshot = try await session.diagnostics()
+            guard let ns = snapshot.lastRunNanoseconds else { throw LabError("No native timing available.") }
+            samples.append(ns)
+            last = snapshot
+          }
+        }
+        try Task.checkCancellation()
+        let previewText = try ports.outputs.map { port in
           guard let tensor = outputs[port.name] else { throw LabError("Missing output \(port.name).") }
           var text = "\(port.name) · \(tensor.shape) · \(tensor.bytes.count) bytes"
           if tensor.dataType == 1 {
@@ -238,6 +294,10 @@ struct Models: View {
           }
           return text
         }.joined(separator: "\n")
+        if let last {
+          report = Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion, samplesNanoseconds: samples, session: last)
+        }
+        result = previewText
       }
     } catch {
       await session.close()
@@ -249,6 +309,7 @@ struct Models: View {
   private func start(_ operation: @escaping @MainActor () async throws -> Void) {
     message = nil
     result = nil
+    report = nil
     job = Task {
       defer { job = nil }
       do { try await operation() }

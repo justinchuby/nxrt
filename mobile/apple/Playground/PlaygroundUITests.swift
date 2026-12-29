@@ -72,6 +72,13 @@ extension PlaygroundUITests {
     let output = app.staticTexts["modelResult"]
     XCTAssertTrue(output.waitForExistence(timeout: 15), app.debugDescription)
     XCTAssertTrue(output.label.contains("Plus214_Output_0 · [1, 10] · 40 bytes"))
+    let measure = app.buttons["Measure 5 runs"]
+    if !measure.isHittable { app.swipeUp() }
+    measure.tap()
+    let timings = app.staticTexts["runMeasurements"]
+    if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(timings.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertTrue(timings.label.contains("cpu · 5 runs"))
     if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(resolve.waitForExistence(timeout: 5))
