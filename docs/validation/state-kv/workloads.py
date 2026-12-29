@@ -206,6 +206,8 @@ CASES = {
         "driver::tests::admission_tests::workflow_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::backpressured_close_reports_owner_failure_and_releases_lease",
         "driver::tests::admission_tests::version::versioned_fork_and_checkpoint_reject_rewrites_and_foreign_owners",
+        "driver::tests::admission_tests::version::leased_session_path_keeps_every_intermediate_until_the_decision",
+        "driver::tests::admission_tests::version::leased_session_path_rejects_unrelated_guards_and_stale_turns",
         "driver::tests::admission_tests::version::local_pin_selects_closed_candidates_and_rejects_stale_or_foreign_targets",
         "driver::tests::admission_tests::version::pinned_fork_serving_checks_registry_reused_names_and_cancelled_publication",
         "driver::tests::admission_tests::version::local_pin_capacity_follows_last_clone_and_owner_lifetime",

@@ -1056,15 +1056,18 @@ pub(super) fn handle_driver_command(
             }
             let result = pins
                 .checkpoint(&pin, target.local_pin_capacity())
-                .and_then(|cut| match action {
+                .and_then(|cut| match &action {
                     pins::PinAction::Restore => cut.restore_at_version(engine, &expected),
-                    pins::PinAction::Promote => cut.promote_at_version(engine, &expected),
+                    pins::PinAction::Promote(path) => {
+                        cut.promote_path_at_version(engine, &expected, path.versions())
+                    }
                 });
-            complete_driver_reply(engine, completion, response, result, (target, pin));
+            complete_driver_reply(engine, completion, response, result, (target, pin, action));
         }
         DriverCommand::PromoteSession {
             parent,
             expected_parent,
+            path,
             child,
             selected,
             response,
@@ -1074,8 +1077,12 @@ pub(super) fn handle_driver_command(
             if response.is_closed() {
                 return;
             }
-            let result = engine.promote_session_at_version(&expected_parent, &selected);
-            complete_driver_reply(engine, completion, response, result, (parent, child));
+            let result = engine.promote_session_path_at_version(
+                &expected_parent,
+                path.versions(),
+                &selected,
+            );
+            complete_driver_reply(engine, completion, response, result, (parent, path, child));
         }
         DriverCommand::SpeculativeControl {
             operation,

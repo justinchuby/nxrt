@@ -459,8 +459,16 @@ unchanged advisory counters and a second music take with a new draw offset.
 For a versioned pin, advance the candidate, close it, then select the earlier
 cut. Check the parent revision, generated count, KV and next draws. Retry a
 nested selection under a restored Host limit. Reject a stale rollback and
-selection into a grandparent. Rewinding across the inherited prefix removes
-the live branch's selection rights while an exact saved cut remains valid.
+selection into a grandparent without the intermediate. Rewinding across
+the inherited prefix removes the live branch's selection rights while
+an exact saved cut remains valid.
+
+[Serving path selection](../../NATIVE_SESSION_STATE.md#select-a-nested-result-under-serving-leases)
+uses two intermediate leases. Block dispatch and drop the caller before
+admission, then repeat with a lost reply after publication. Check all
+leases through completion, unchanged intermediates, the next root output,
+and refusal of mixed registries, colliding local IDs across workers and
+stale revisions.
 
 [Versioned forks and checkpoints](../../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
 use Native decoder and workflow owners with colliding local IDs. Reject

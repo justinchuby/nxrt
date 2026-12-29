@@ -1292,8 +1292,8 @@ a complete Host cut that extends every ancestor's token prefix and
 preserves its conditioning and materialized position. A workflow stages
 the chosen state once, including private slots. Intermediates need no
 new snapshots. To update the draft too, use separate direct promotions,
-each with its own commit. The serving lease API below selects direct
-children only.
+each with its own commit. For a serving worker, use
+[the leased path API](#select-a-nested-result-under-serving-leases).
 
 From the repository root, run the CPU examples without downloading a model.
 
@@ -1327,20 +1327,107 @@ let next = driver.promote_session_at_version(
 ).await?;
 ```
 
-Both leases must belong to the same worker and model instance. Hold them
+Both leases must belong to the same registry, worker and model instance. Hold them
 only for selection. The owner checks both versions and direct ancestry
 before capture. For Native decode, a dormant child shares its retained
 Host boundary. An active child can reuse a matching pinned boundary or
 must fund a new capture. Missing state or insufficient headroom fails without replay.
 The parent advances once, the child stays runnable and the worker releases
-both leases before replying. A nested selection uses the returned version
-as the child stamp for the next edge.
+both leases before replying. Use the returned version as the child stamp
+for the next edge only if you want separate commits.
 
 Dropping the future while queued prevents admission. After admission a
 lost reply can follow a successful commit. Inspect the parent under a new
 lease before deciding how to recover. A repeat with the old base cannot
 commit twice. Never substitute the latest child version for the selected
 result.
+
+### Select a nested result under serving leases
+
+Use this Rust API for named sessions owned by one `EngineDriver`. Capture
+versions at the same points as in the [single-engine example](#choose-a-nested-result-on-one-engine).
+Release turn leases while scoring. When you have chosen a result, acquire
+fresh leases for the original versions and submit one command.
+
+```text
+live       root lease ── draft lease ── completion lease
+saved      root lease ── draft lease ── local pin
+               ▲              │
+               └─ only root changes, draft stays available
+```
+
+In this example the registry names are `root`, `draft` and `completion`.
+The application supplies the versions it observed before each fork.
+For deeper paths add each intermediate pair to the vector in fork order.
+
+```rust
+use anyhow::Context;
+use nxrt_engine::SessionVersion;
+use nxrt_serving::{
+    driver::{EngineDriver, LocalSessionPin},
+    lease::SessionLeaseGuard,
+    session::SessionRegistry,
+};
+
+fn lease(sessions: &SessionRegistry, id: &str) -> anyhow::Result<SessionLeaseGuard> {
+    let binding = sessions.get(id)?.with_context(|| format!("session {id} closed"))?;
+    Ok(sessions.acquire(binding, id)?)
+}
+
+pub async fn select_live(
+    driver: &EngineDriver,
+    sessions: &SessionRegistry,
+    root: SessionVersion,
+    draft: SessionVersion,
+    completion: SessionVersion,
+) -> anyhow::Result<SessionVersion> {
+    driver.promote_session_path_at_version(
+        lease(sessions, "root")?, root,
+        vec![(lease(sessions, "draft")?, draft)],
+        lease(sessions, "completion")?, completion,
+    ).await
+}
+
+pub async fn select_saved(
+    driver: &EngineDriver,
+    sessions: &SessionRegistry,
+    root: SessionVersion,
+    draft: SessionVersion,
+    saved: &LocalSessionPin,
+) -> anyhow::Result<SessionVersion> {
+    saved.promote_path_at_version(
+        driver, lease(sessions, "root")?, root,
+        vec![(lease(sessions, "draft")?, draft)],
+    ).await
+}
+```
+
+Use [a local pin](#scoring-a-branch-after-closing-it) if the completion
+will keep running or close. The pin stays on its original worker. Its
+saved turn can win even if another session now uses the old name. All
+live leases must come from that same registry, model instance and worker.
+A busy session or changed placement can prevent lease acquisition. Let
+the other guards drop before retrying.
+
+The worker holds the entire path until it finishes the command. If you
+cancel while queued, leases can still be busy until the worker discards
+the command. Once admitted, a commit can succeed even if the reply is
+lost. Reacquire the root, read `driver.session_version(&root_lease).await?`
+and reconcile with the original version before delivering any effects.
+A changed version alone does not identify which request won. Never retry
+the old result against a substituted version.
+
+Run from the repository root. Expect six passes, including both worker
+types, cancellation before admission, lost replies after commit, and
+rejection of stale revisions and leases from another worker or registry.
+
+```sh
+bazelisk test //:nxrt-serving-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=leased_session_path_ --test_arg=driver_selects_exact_live \
+  --test_arg=native_promotion_refuses_distinct --test_arg=local_pin_selects_closed \
+  --test_arg=local_pin_disconnect --test_output=all --nocache_test_results
+```
 
 ### Scoring a branch after closing it
 

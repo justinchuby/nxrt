@@ -250,6 +250,10 @@ pub struct SessionLeaseGuard {
 }
 
 impl SessionLeaseGuard {
+    pub(crate) fn shares_registry(&self, other: &Self) -> bool {
+        self.belongs_to(&other.leases)
+    }
+
     pub(crate) fn belongs_to(&self, leases: &Arc<SessionLeases>) -> bool {
         Arc::ptr_eq(&self.leases, leases)
     }
