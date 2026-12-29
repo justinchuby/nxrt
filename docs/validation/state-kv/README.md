@@ -665,7 +665,11 @@ compare three forks before and after two independent writes. Check that
 equal contents in separate pools never alias and closing an unselected
 session leaves the result unchanged. Count a segmented tensor base once
 across three versions. Reject a mixed query with unknown backing before
-any row read or export.
+any row read or export. A query restricted to another group must
+still succeed. In the split workflow, start both groups from one 32 B
+page, then verify that two independent appends leave four distinct pages.
+In the coupled workflow, count the KV page and both TensorBundle fields
+once across a fork.
 
 The [generation offer test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
 compares two peers with an 88 B logical copy. Check 112 B peak for pages

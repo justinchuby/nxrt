@@ -29,6 +29,68 @@ use std::{cell::OnceCell, collections::BTreeSet};
 // workers and the caller cannot substitute a different session ID.
 const SESSION: &str = "managed";
 
+/// Select committed opaque state for a live storage query. Group names and
+/// slot names belong to separate namespaces. Tensor carries, retained outputs
+/// and provider replicas are outside all three scopes.
+#[derive(Clone, Copy, Debug)]
+pub enum SlotScope<'a> {
+    /// A single logical slot.
+    Slot(&'a str),
+    /// All slots in this declared group, resolved in each selected workflow.
+    Group(&'a str),
+    /// All declared opaque slots, deduplicating backing across groups.
+    All,
+}
+
+impl SlotScope<'_> {
+    pub(crate) fn measure<'a>(
+        self,
+        frames: impl IntoIterator<Item = Result<(&'a WorkflowRuntime, &'a StateSlots)>>,
+    ) -> Result<nxrt_session::state::StateStorageUsage> {
+        let mut values = Vec::new();
+        for frame in frames {
+            let (runtime, slots) = frame?;
+            let mut collect = |binding: &nxrt_metadata::OpaqueStateBinding| -> Result<()> {
+                values
+                    .try_reserve(binding.slots.len())
+                    .context("cannot inspect this many state slots, select fewer branches")?;
+                for id in binding.slots.keys() {
+                    values.push(slots.get(id)?);
+                }
+                Ok(())
+            };
+            match self {
+                Self::Slot(name) => values.push(slots.get(name)?),
+                Self::Group(name) => {
+                    let groups = runtime.resolved_state_plan().opaque_slots().groups();
+                    let group = groups.get(name).with_context(|| {
+                        format!(
+                            "unknown opaque group {name:?}, choose a name from workflow.slot_groups"
+                        )
+                    })?;
+                    collect(&group.binding)?;
+                }
+                Self::All => {
+                    for group in runtime
+                        .resolved_state_plan()
+                        .opaque_slots()
+                        .groups()
+                        .values()
+                    {
+                        collect(&group.binding)?;
+                    }
+                }
+            }
+        }
+        ensure!(
+            !values.is_empty(),
+            "no slots selected for {self:?}, supply at least one committed branch"
+        );
+        nxrt_session::state::StateStorageUsage::measure(values)
+            .with_context(|| format!("measuring backing for {self:?}"))
+    }
+}
+
 /// One immutable interpreter plan, with reusable component sessions.
 pub struct ManagedWorkflow {
     plan: ManagedPlan,
@@ -379,17 +441,17 @@ impl ManagedWorkflowState {
         })
     }
 
-    /// Measure the union of a slot across these committed branches. Count
-    /// every supplied reference, even when two branches still share a frame.
+    /// Measure selected opaque slots across committed branches. Every supplied
+    /// reference counts, even when two branches still share one frame.
     pub fn slot_storage(
         branches: &[&Self],
-        slot: &str,
+        scope: SlotScope<'_>,
     ) -> Result<nxrt_session::state::StateStorageUsage> {
-        let mut values = Vec::with_capacity(branches.len());
-        for branch in branches {
-            values.push(branch.slots.get(slot)?);
-        }
-        Ok(nxrt_session::state::StateStorageUsage::measure(values)?)
+        scope.measure(
+            branches
+                .iter()
+                .map(|branch| Ok((&branch.runtime, branch.slots.as_ref()))),
+        )
     }
 
     /// Logical payload bytes of one Host export of this committed slot.

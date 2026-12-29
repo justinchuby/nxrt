@@ -462,6 +462,8 @@ Use the name from your package's `slot_groups` and replace the example
 token IDs with valid inputs for your model.
 
 ```rust
+use nxrt_engine::managed::SlotScope;
+
 let next_request = GenerateRequest {
     prompt: GeneratePrompt::TokenIds(vec![1, 2, 3]),
     options: GenerateOptions {
@@ -475,16 +477,17 @@ let child = engine.fork_session(plan)?;
 let p = id.to_string();
 let c = child.to_string();
 let names = [p.as_str(), c.as_str()];
-let before = engine.workflow_slot_storage(&names, "left")?;
+let before = engine.workflow_slot_storage(&names, SlotScope::Slot("left"))?;
 engine.generate_in_session(child, next_request)?;
-let after = engine.workflow_slot_storage(&names, "left")?;
+let after = engine.workflow_slot_storage(&names, SlotScope::Slot("left"))?;
 println!("shared {} -> {} B", before.shared_bytes, after.shared_bytes);
 println!("together {} B, saved {} B", after.unique_bytes, after.saved_bytes());
 engine.close_session(child)?;
 ```
 
-Pass each authorized session once. A duplicate, a closed session, a
-session without a committed turn or a missing slot returns an error.
+Pass at least one authorized session and include each name once. A
+duplicate, a closed session, a session without a committed turn or a
+missing slot or group returns an error.
 Other sessions in the pool do not affect the result. Inspecting the
 parent alone reports zero shared bytes even while its child is live.
 
@@ -513,12 +516,60 @@ The first contiguous writer can extend the bank beyond the protected
 prefix. The second needs its own bank. Equal contents in independent
 banks or pools never count as shared.
 
-For a tensor workflow, use
-`ManagedWorkflowState::slot_storage(&[&state, &fork], "carry")?`.
+#### Inspect one group or the whole opaque state
+
+Choose a scope from `nxrt_engine::managed::SlotScope`. The scope replaces
+the previous string argument to both storage queries. Use `SlotScope::Slot("left")`
+for a single slot. Use `SlotScope::Group("history")` for the group that declares
+it, even if a slot also happens to be named `history`.
+
+Before closing the child in the example above, compare the group with
+the union of **all opaque slots** across the same sessions.
+
+```rust
+let history = engine.workflow_slot_storage(&names, SlotScope::Group("history"))?;
+let all = engine.workflow_slot_storage(&names, SlotScope::All)?;
+println!("history {} B, all slots {} B", history.unique_bytes, all.unique_bytes);
+```
+
+Use `All` for the total. Adding individual groups can overcount a page
+shared across groups. In the [two-group test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+each group references one 32 B page. The groups initially share that
+page, so `All` reports 32 B of backing and 32 B saved. After both slots
+append independently, each uses two pages and `All` reports 128 B with
+no sharing. Two slots can therefore share storage within one session.
+
+```text
+Before writes                        After both slots append
+history.left ─┐                      history.left ── [32 B][32 B]
+              ├── [32 B]
+peer.right ───┘                      peer.right ──── [32 B][32 B]
+All.unique_bytes = 32                All.unique_bytes = 128
+```
+
+For a tensor-driven workflow, pass committed states directly. The
+[mixed example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+uses one group named `coupled` containing KV and a TensorBundle.
+
+```rust
+use nxrt_engine::managed::{ManagedWorkflowState, SlotScope};
+
+let fork = workflow.fork(&state)?;
+let usage = ManagedWorkflowState::slot_storage(&[&state, &fork], SlotScope::Group("coupled"))?;
+println!("{} B shared across {} units", usage.shared_bytes, usage.shared_units);
+```
+
+The example shares one 32 B page and two fields totaling 16 B.
+Each workflow resolves the group against its own declaration. Only the
+selected slots need storage support. An unknown store in another group
+does not prevent measuring this one. `All` fails if any slot cannot
+report its backing. Ordinary tensor carries and retained outputs are
+outside these scopes.
+
 For bare graph outputs, pass references to `StateValue` into
 `nxrt_session::state::StateStorageUsage::measure([&base, &next])?`.
-Both count each supplied reference. A segmented TensorBundle counts
-its original fields and each immutable append chunk separately.
+Each supplied reference counts. A segmented TensorBundle counts its
+original fields and each immutable append chunk separately.
 
 Queries run on demand and read backing metadata without exporting rows.
 An unsupported store returns an error. Use `StateValue::export_bytes()`
@@ -527,13 +578,14 @@ allocator overhead, temporary buffers and device replicas. They measure
 current sharing. Use [placement estimates](#compare-storage-before-moving-a-tensor-workflow)
 for migration headroom and transfer costs.
 
-Run both the generation and segmented examples from the repository root.
-Expect two tests to pass.
+Run the generation, segmented, mixed and cross-group examples from
+the repository root. Expect four tests to pass.
 
 ```sh
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=live_slot_storage_counts --test_arg=immutable_segments_cross \
+  --test_arg=live_resume_shares --test_arg=live_storage_deduplicates \
   --test_output=all --nocache_test_results
 ```
 

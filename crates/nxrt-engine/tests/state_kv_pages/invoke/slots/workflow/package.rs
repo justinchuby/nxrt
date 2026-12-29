@@ -262,6 +262,77 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
     Ok(())
 }
 
+fn split_history_groups(groups: &mut serde_json::Value) {
+    groups["peer"] = groups["history"].clone();
+    for (group, remove) in [("history", "right"), ("peer", "left")] {
+        groups[group]["binding"]["slots"]
+            .as_object_mut()
+            .unwrap()
+            .remove(remove);
+    }
+}
+
+#[test]
+fn live_storage_deduplicates_aliases_across_opaque_groups() -> anyhow::Result<()> {
+    use nxrt_engine::managed::{
+        ManagedWorkflowState,
+        SlotScope::{All, Group, Slot},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("split");
+    let mut doc = write_package(&root)?;
+    let groups = &mut doc["pipeline"]["workflow"]["slot_groups"];
+    for name in ["left", "right"] {
+        groups["history"]["binding"]["slots"][name]["initializer"] = json!("required");
+    }
+    split_history_groups(groups);
+    save(&root, &doc)?;
+    let mut opts = options(Default::default())?;
+    let owner = KvOwner::with_store(16.try_into()?, Arc::new(pool(8)?));
+    for name in ["left", "right"] {
+        opts.owners.insert(name.into(), owner.clone().into());
+    }
+    let mut program = ManagedWorkflow::open_package(&root, None, opts)?;
+    let seed = program.initial_kv(
+        "left",
+        [
+            Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?,
+            Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?,
+        ],
+    )?;
+    let mut state = program.start(&[("left", seed.clone()), ("right", seed)])?;
+    let single = ManagedWorkflowState::slot_storage(&[&state], Slot("left"))?;
+    assert_eq!(
+        single,
+        ManagedWorkflowState::slot_storage(&[&state], Group("history"))?
+    );
+    assert_eq!(
+        single,
+        ManagedWorkflowState::slot_storage(&[&state], Group("peer"))?
+    );
+    assert_eq!(
+        (
+            single.logical_bytes,
+            single.unique_bytes,
+            single.shared_bytes
+        ),
+        (16, 32, 0)
+    );
+    let both = ManagedWorkflowState::slot_storage(&[&state], All)?;
+    assert_eq!((both.logical_bytes, both.referenced_bytes), (32, 64));
+    assert_eq!(
+        (both.unique_bytes, both.shared_bytes, both.saved_bytes()),
+        (32, 32, 32)
+    );
+    // Each writer detaches the same partial page and fills its own history.
+    program.run_tensors(&mut state, inputs(1.)?)?;
+    let after = ManagedWorkflowState::slot_storage(&[&state], All)?;
+    assert_eq!((after.logical_bytes, after.unique_bytes), (96, 128));
+    assert_eq!(after.shared_units, 0);
+    assert_eq!(state.turn(), 1);
+    Ok(())
+}
+
 #[test]
 fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -270,13 +341,7 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
     // The consumer combines the two source groups. Attribute copies to
     // the original owners even though their group names change.
     let groups = &mut doc["pipeline"]["workflow"]["slot_groups"];
-    groups["peer"] = groups["history"].clone();
-    for (group, remove) in [("history", "right"), ("peer", "left")] {
-        groups[group]["binding"]["slots"]
-            .as_object_mut()
-            .unwrap()
-            .remove(remove);
-    }
+    split_history_groups(groups);
     save(&root, &doc)?;
     let shared = KvOwner::dense(16.try_into()?);
     let counts = Arc::new(StoreCounts::default());
@@ -301,6 +366,15 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
     let mut sibling = producer.fork(&state)?;
     let mut consumer = open(Some("next"), KvOwner::dense(16.try_into()?), shared)?;
     let before = counts.exported_bytes();
+    // The left store has no backing hook. Observing the peer group must
+    // neither query the left store nor hide its absence in a full report.
+    use nxrt_engine::managed::{ManagedWorkflowState, SlotScope};
+    let branches = [&state, &sibling];
+    let peer = ManagedWorkflowState::slot_storage(&branches, SlotScope::Group("peer"))?;
+    assert_eq!((peer.logical_bytes, peer.shared_bytes), (64, 32));
+    let err = ManagedWorkflowState::slot_storage(&branches, SlotScope::All).unwrap_err();
+    assert!(format!("{err:#}").contains("record_storage"), "{err:#}");
+    assert_eq!(counts.exported_bytes(), before);
     assert!(consumer.plan_handoff(&mut state).is_err());
     let err = consumer
         .plan_migration(&mut state, 39)
