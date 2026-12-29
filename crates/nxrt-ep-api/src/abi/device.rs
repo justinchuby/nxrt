@@ -1150,22 +1150,6 @@ impl Transfer {
         self.copy_with_stream(index, action, src, dst, None)
     }
 
-    // The caller owns all destinations until the complete batch succeeds.
-    fn readback<'a>(
-        &self,
-        index: usize,
-        pairs: impl Iterator<Item = (&'a HostOrtValue, &'a mut HostOrtValue)>,
-    ) -> Result<()> {
-        for (src, dst) in pairs {
-            #[cfg(test)]
-            if let Some(probe) = self.runtime.device.as_ref().unwrap().readback_probe.get() {
-                probe(dst)?;
-            }
-            self.copy(index, "device-to-Host readback", src, dst)?;
-        }
-        Ok(())
-    }
-
     fn copy_with_stream(
         &self,
         index: usize,
@@ -1383,6 +1367,14 @@ struct State {
 }
 
 impl State {
+    // Count a successful invocation only after its required transfers and
+    // completion checks have succeeded, including replay and fixed calls.
+    fn record_completion(&self) {
+        self.shared
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn compute(&self, context: &mut HostKernelContext<'_>) -> Result<()> {
         let shared = &self.shared;
         invoke_device_compute(context, &shared.runtime, shared.index, |context| unsafe {
@@ -1728,14 +1720,6 @@ pub(super) trait ReadbackTarget: Copy {
     type Output;
     fn prepare_readback(self, spec: &TensorSpec, host: &HostProvider) -> Result<HostOrtValue>;
     fn finish(self, host: HostOrtValue) -> Self::Output;
-
-    fn prepare_all(self, contract: &Partition, host: &HostProvider) -> Result<Vec<HostOrtValue>> {
-        contract
-            .outputs
-            .iter()
-            .map(|spec| self.prepare_readback(spec, host))
-            .collect()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1871,31 +1855,63 @@ impl ReadbackTarget for &Arc<dyn crate::ExecutionProvider> {
     }
 }
 
-// A blocking Host call keeps its synchronous upload contract. Streamed
-// calls use the invocation stream even when every output needs readback.
-// An empty readback list leaves all the completed outputs on Device.
-enum SubmissionCompletion {
-    Blocking(Vec<HostOrtValue>),
-    Streamed(Vec<(usize, HostOrtValue)>),
+// The ORT adapter uploads synchronously and reads every port. Prepared
+// calls upload on the stream even when all their outputs go to Host.
+// Slot numbers belong to the plan, never to the per-call destinations.
+#[derive(Clone, Copy)]
+enum ReadbackPlan<'a> {
+    Blocking,
+    Prepared(&'a [usize]),
 }
 
-impl SubmissionCompletion {
-    fn streamed(
-        host: &HostProvider,
+impl ReadbackPlan<'_> {
+    fn slots(self, outputs: usize) -> impl ExactSizeIterator<Item = usize> {
+        let count = match self {
+            Self::Blocking => outputs,
+            Self::Prepared(slots) => slots.len(),
+        };
+        (0..count).map(move |i| match self {
+            Self::Blocking => i,
+            Self::Prepared(slots) => slots[i],
+        })
+    }
+
+    fn prepare(
+        self,
         contract: &Partition,
-        host_slots: &[usize],
+        host: &HostProvider,
         target: impl ReadbackTarget,
-    ) -> Result<Self> {
-        let staging = host_slots
-            .iter()
-            .map(|&index| {
-                Ok((
-                    index,
-                    target.prepare_readback(&contract.outputs[index], host)?,
-                ))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self::Streamed(staging))
+    ) -> Result<Vec<HostOrtValue>> {
+        self.slots(contract.output_count())
+            .map(|i| target.prepare_readback(&contract.outputs[i], host))
+            .collect()
+    }
+
+    // Keep every destination private until the entire batch succeeds.
+    fn readback(
+        self,
+        transfer: &Transfer,
+        index: usize,
+        written: &[HostOrtValue],
+        destinations: &mut [HostOrtValue],
+    ) -> Result<()> {
+        let slots = self.slots(written.len());
+        debug_assert_eq!(slots.len(), destinations.len());
+        for (slot, dst) in slots.zip(destinations) {
+            #[cfg(test)]
+            if let Some(probe) = transfer
+                .runtime
+                .device
+                .as_ref()
+                .unwrap()
+                .readback_probe
+                .get()
+            {
+                probe(dst)?;
+            }
+            transfer.copy(index, "device-to-Host readback", &written[slot], dst)?;
+        }
+        Ok(())
     }
 }
 
@@ -1994,7 +2010,8 @@ fn submit_streamed<T: ReadbackTarget>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: StreamInputs<'_>,
-    plan: ReadbackPlan<'_, T>,
+    plan: ReadbackPlan<'_>,
+    target: T,
 ) -> Result<Vec<HostOrtValue>> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
@@ -2005,18 +2022,9 @@ fn submit_streamed<T: ReadbackTarget>(
         StreamInputs::External(_) => 0,
     };
     let host = &shared.host_provider;
-    let mut completion = match plan {
-        ReadbackPlan::Blocking(target) => {
-            SubmissionCompletion::Blocking(target.prepare_all(contract, host)?)
-        }
-        ReadbackPlan::Prepared { host_slots, target } => {
-            SubmissionCompletion::streamed(host, contract, host_slots, target)?
-        }
-    };
-    let (blocking, readback) = match &completion {
-        SubmissionCompletion::Blocking(_) => (true, true),
-        SubmissionCompletion::Streamed(slots) => (false, !slots.is_empty()),
-    };
+    let mut readbacks = plan.prepare(contract, host, target)?;
+    let blocking = matches!(plan, ReadbackPlan::Blocking);
+    let readback = !readbacks.is_empty();
     // Bind resident inputs directly into their final slots and protect all
     // live tokens before asking the Device allocator for writable storage.
     let mut live = HashSet::new();
@@ -2127,41 +2135,29 @@ fn submit_streamed<T: ReadbackTarget>(
         let written = context.acquired_device_outputs()?;
         if readback {
             let transfer = transfer.as_ref().expect("readback transfer");
-            match &mut completion {
-                SubmissionCompletion::Blocking(staging) => {
-                    transfer.readback(shared.index, written.iter().zip(staging))?;
-                }
-                SubmissionCompletion::Streamed(staging) => {
-                    transfer.readback(
-                        shared.index,
-                        staging.iter_mut().map(|(slot, dst)| (&written[*slot], dst)),
-                    )?;
-                }
-            }
+            plan.readback(transfer, shared.index, written, &mut readbacks)?;
         }
         Ok(())
     })();
     if let Err(failure) = submitted {
         return Err(failure.resolve(
             reservation,
-            (state, context, transfer, uploads, completion, producer),
+            (state, context, transfer, uploads, readbacks, producer),
         ));
     }
-    shared
-        .calls
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.record_completion();
     drop(state);
     drop(transfer);
-    Ok(match completion {
-        SubmissionCompletion::Blocking(staging) => staging,
-        SubmissionCompletion::Streamed(staging) => {
-            let (_, mut outputs) = context.into_device_ports();
-            for (index, host) in staging {
-                outputs[index] = host;
-            }
-            outputs
-        }
-    })
+    // Host slots are a unique, ordered subsequence of the compiled ports.
+    // A full readback is already the result in publication order.
+    if readbacks.len() == contract.output_count() {
+        return Ok(readbacks);
+    }
+    let (_, mut outputs) = context.into_device_ports();
+    for (slot, host) in plan.slots(outputs.len()).zip(readbacks) {
+        outputs[slot] = host;
+    }
+    Ok(outputs)
 }
 
 fn bind_resident_input(
@@ -2649,7 +2645,8 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
         shared,
         contract,
         inputs,
-        ReadbackPlan::Prepared { host_slots, target },
+        ReadbackPlan::Prepared(host_slots),
+        target,
         ports,
     )?;
     Ok(values
@@ -2695,18 +2692,12 @@ fn validate_device_inputs(
     Ok(uploads)
 }
 
-// Prepared calls select readback slots. The ORT kernel adapter always
-// supplies dense Host ports and uses blocking transfers, even on a stream.
-enum ReadbackPlan<'a, T> {
-    Blocking(T),
-    Prepared { host_slots: &'a [usize], target: T },
-}
-
 fn submit_device_inputs<T: ReadbackTarget>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
-    plan: ReadbackPlan<'_, T>,
+    plan: ReadbackPlan<'_>,
+    target: T,
     ports: &mut PluginDevicePorts,
 ) -> Result<Vec<HostOrtValue>> {
     let host = &shared.host_provider;
@@ -2715,17 +2706,17 @@ fn submit_device_inputs<T: ReadbackTarget>(
             shared,
             contract,
             inputs,
-            |_| match plan {
-                ReadbackPlan::Blocking(target) => target.prepare_all(contract, host),
-                ReadbackPlan::Prepared { host_slots, target } => {
-                    debug_assert!(host_slots.iter().copied().eq(0..contract.output_count()));
-                    target.prepare_all(contract, host)
-                }
+            |_| {
+                debug_assert!(
+                    plan.slots(contract.output_count())
+                        .eq(0..contract.output_count())
+                );
+                plan.prepare(contract, host, target)
             },
             ports,
         );
     }
-    submit_streamed(shared, contract, StreamInputs::Ports(inputs), plan)
+    submit_streamed(shared, contract, StreamInputs::Ports(inputs), plan, target)
 }
 
 pub(super) fn requires_stream() -> EpError {
@@ -2804,10 +2795,8 @@ impl ExternalDeviceInvocation {
             shared,
             contract,
             StreamInputs::External(producer),
-            ReadbackPlan::Prepared {
-                host_slots,
-                target: StagedReadback,
-            },
+            ReadbackPlan::Prepared(host_slots),
+            StagedReadback,
         )?;
         Ok(outputs.pop().expect("one prepared external output"))
     }
@@ -2892,7 +2881,8 @@ pub(super) fn execute(
         shared,
         contract,
         host_inputs,
-        ReadbackPlan::Blocking(StagedReadback),
+        ReadbackPlan::Blocking,
+        StagedReadback,
         &mut PluginDevicePorts::default(),
     )?;
     // Publish only after all readbacks have succeeded.
@@ -2909,6 +2899,51 @@ pub(super) fn execute(
 mod tests {
     use super::super::host;
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    fn check_dense_readback(kernel: super::super::PluginCompiledKernel) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let invocation = kernel
+            .prepare_device_invocation(&[PluginOutputDisposition::Host; 2])
+            .unwrap();
+        let run = || invocation.run(vec![PluginDeviceInput::Host(&7_u32.to_ne_bytes())], None);
+        let results = run().unwrap();
+        let [
+            PluginDeviceOutput::Host(first),
+            PluginDeviceOutput::Host(second),
+        ] = results.as_slice()
+        else {
+            panic!("both output ports must publish in compiled order");
+        };
+        assert_eq!(first, &8_u32.to_ne_bytes());
+        assert_eq!(second, &18_u32.to_ne_bytes());
+        assert_eq!(kernel.shared.calls.load(Relaxed), 1);
+
+        // Reject the second destination after the first has received data.
+        thread_local! {
+            static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let boundary = kernel.shared.runtime.device.as_ref().unwrap();
+        boundary
+            .readback_probe
+            .set(|_| {
+                if COPIES.replace(COPIES.get() + 1) == 0 {
+                    Ok(())
+                } else {
+                    Err(kernel_error("injected second readback failure"))
+                }
+            })
+            .unwrap();
+        let error = run().err().unwrap().to_string();
+        assert!(error.contains("second readback failure"), "{error}");
+        assert_eq!(COPIES.get(), 2);
+        assert_eq!(kernel.shared.calls.load(Relaxed), 1);
+        assert_eq!(
+            *boundary.transaction.lock().unwrap(),
+            DeviceTransaction::Quarantined
+        );
+    }
 
     #[cfg(any(unix, windows))]
     fn check_readback_admission(shared: &Arc<PluginKernelShared>) {
@@ -5502,6 +5537,9 @@ mod tests {
             OTHER_QUEUE.set(0);
             CERTIFIED_STREAM.with(|expected| expected.set(0));
         }
+        check_dense_readback(super::super::PluginCompiledKernel {
+            shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 1),
+        });
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
