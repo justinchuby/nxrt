@@ -483,27 +483,7 @@ impl<'a> InlineTensorBudget<'a> {
         limits: &'a OnnxLoadLimits,
     ) -> Result<Self, LoaderError> {
         let mut budget = Self::new(limits);
-        if let Some(graph) = &model.graph {
-            budget.graph(graph)?;
-        }
-        for f in &model.functions {
-            for a in &f.attribute_proto {
-                budget.attribute(a)?;
-            }
-            for n in &f.node {
-                for a in &n.attribute {
-                    budget.attribute(a)?;
-                }
-            }
-        }
-        for training in &model.training_info {
-            if let Some(g) = &training.initialization {
-                budget.graph(g)?;
-            }
-            if let Some(g) = &training.algorithm {
-                budget.graph(g)?;
-            }
-        }
+        budget.model(model)?;
         Ok(budget)
     }
     pub(crate) fn charge(&mut self, t: &onnx::TensorProto) -> Result<(), LoaderError> {
@@ -525,11 +505,56 @@ impl<'a> InlineTensorBudget<'a> {
             self.limits.inline_tensor_bytes.get(),
         )
     }
-    pub(crate) fn graph(&mut self, g: &onnx::GraphProto) -> Result<(), LoaderError> {
-        for t in &g.initializer {
-            if t.data_location != 1 {
-                self.charge(t)?;
+}
+impl TensorVisitor for InlineTensorBudget<'_> {
+    fn tensor(&mut self, tensor: &onnx::TensorProto) -> Result<(), LoaderError> {
+        self.charge(tensor)
+    }
+
+    fn initializer(&mut self, tensor: &onnx::TensorProto) -> Result<(), LoaderError> {
+        if tensor.data_location == 1 {
+            return Ok(());
+        }
+        self.charge(tensor)
+    }
+}
+
+/// Walk decoded tensors across every model scope, including merged singular fields.
+pub(crate) trait TensorVisitor {
+    fn tensor(&mut self, tensor: &onnx::TensorProto) -> Result<(), LoaderError>;
+
+    fn initializer(&mut self, tensor: &onnx::TensorProto) -> Result<(), LoaderError> {
+        self.tensor(tensor)
+    }
+
+    fn model(&mut self, model: &onnx::ModelProto) -> Result<(), LoaderError> {
+        if let Some(graph) = &model.graph {
+            self.graph(graph)?;
+        }
+        for f in &model.functions {
+            for a in &f.attribute_proto {
+                self.attribute(a)?;
             }
+            for n in &f.node {
+                for a in &n.attribute {
+                    self.attribute(a)?;
+                }
+            }
+        }
+        for training in &model.training_info {
+            if let Some(g) = &training.initialization {
+                self.graph(g)?;
+            }
+            if let Some(g) = &training.algorithm {
+                self.graph(g)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn graph(&mut self, g: &onnx::GraphProto) -> Result<(), LoaderError> {
+        for t in &g.initializer {
+            self.initializer(t)?;
         }
         for t in &g.sparse_initializer {
             self.sparse(t)?;
@@ -541,9 +566,9 @@ impl<'a> InlineTensorBudget<'a> {
         }
         Ok(())
     }
-    pub(crate) fn attribute(&mut self, a: &onnx::AttributeProto) -> Result<(), LoaderError> {
+    fn attribute(&mut self, a: &onnx::AttributeProto) -> Result<(), LoaderError> {
         for t in a.t.iter().chain(&a.tensors) {
-            self.charge(t)?;
+            self.tensor(t)?;
         }
         for t in a.sparse_tensor.iter().chain(&a.sparse_tensors) {
             self.sparse(t)?;
@@ -555,10 +580,10 @@ impl<'a> InlineTensorBudget<'a> {
     }
     fn sparse(&mut self, t: &onnx::SparseTensorProto) -> Result<(), LoaderError> {
         if let Some(v) = &t.values {
-            self.charge(v)?;
+            self.tensor(v)?;
         }
         if let Some(i) = &t.indices {
-            self.charge(i)?;
+            self.tensor(i)?;
         }
         Ok(())
     }

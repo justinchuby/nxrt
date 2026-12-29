@@ -50,6 +50,9 @@ pub use package_graphs::{PackageGraphs, PackageMembers, PackageRoot};
 mod graph_keyed_weights;
 pub use graph_keyed_weights::bind_graph_keyed_weights;
 
+mod external_files;
+pub use external_files::read_external_files;
+
 mod declared_ports;
 pub use declared_ports::{
     DeclaredGraphPorts, DeclaredPort, declared_graph_ports, read_declared_graph_ports,

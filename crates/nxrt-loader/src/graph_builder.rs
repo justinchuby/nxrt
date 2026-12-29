@@ -575,7 +575,10 @@ fn mark_unknown_type_info(graph: &mut Graph, value: ValueId, type_known: bool, s
 /// failing closed when the runtime does not model the type. This prevents an
 /// unmodeled dtype (e.g. `COMPLEX64` = 14) from being silently mislabeled as
 /// `Float32` at any tensor-type decode site.
-fn decode_dtype(raw: i32, context: impl FnOnce() -> String) -> Result<DataType, LoaderError> {
+pub(crate) fn decode_dtype(
+    raw: i32,
+    context: impl FnOnce() -> String,
+) -> Result<DataType, LoaderError> {
     DataType::from_onnx(raw).ok_or_else(|| LoaderError::UnsupportedDataType {
         raw,
         context: context(),
@@ -852,7 +855,7 @@ fn convert_sparse_tensor(
     })
 }
 
-fn checked_dims(dims: &[i64], context: &str) -> Result<Vec<usize>, LoaderError> {
+pub(crate) fn checked_dims(dims: &[i64], context: &str) -> Result<Vec<usize>, LoaderError> {
     dims.iter().map(|&dim| usize::try_from(dim).map_err(|_| {
         LoaderError::GraphBuild(format!(
             "{context}: dimension {dim} is negative or exceeds the host index range; repair the concrete tensor shape"
