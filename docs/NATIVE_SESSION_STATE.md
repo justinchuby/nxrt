@@ -81,6 +81,45 @@ even if the old and new histories have identical lengths. Tool execution
 and durable result delivery stay with the caller.
 See the [100-turn, wait and middle-edit traces](validation/state-kv/delta.md).
 
+#### Stream a tool result
+
+Capture `base` before leaving for the tool. After the tool returns, reacquire
+the engine and keep the same exclusive borrow from the version check through
+the stream. This example assumes the new token IDs form an exact extension.
+
+```rust
+use nxrt_engine::{
+    Engine, GeneratePrompt, GenerateRequest, GenerateResult, GenerateTokenCallback,
+    NativeSessionVersion, SessionPromptMode, SessionVersion, ToolCallPolicy,
+    pipeline::StreamingGenerationControl,
+};
+
+fn stream_return(
+    engine: &mut Engine,
+    base: NativeSessionVersion,
+    new_tokens: Vec<u32>,
+    deliver: &mut GenerateTokenCallback<'_>,
+) -> anyhow::Result<GenerateResult> {
+    let id = base.session_id();
+    engine.require_session_version(id, &SessionVersion::Native(base))?;
+    let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(new_tokens));
+    request.options.session_prompt_mode = SessionPromptMode::Append;
+    engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(id), request, ToolCallPolicy::Disabled,
+        StreamingGenerationControl::new(), None, Some(deliver),
+    )
+}
+```
+
+After success, capture the next version before releasing the engine.
+A failed callback can leave a committed prefix. Reconcile what was
+delivered with the session before retrying. Keep the tool's own effect
+and delivery records in the application. To measure how long the caller
+waits, start when the tool result is available and stop on the first
+committed token callback. [Run the CPU comparison](validation/state-kv/delta.md#measure-time-to-first-token-after-a-tool).
+
+#### Park the session during a long wait
+
 For a longer wait, an application can save a dormant session without
 interrupting the peer's history. Check the expected version while holding
 exclusive access. Stage and publish the file before closing the saved

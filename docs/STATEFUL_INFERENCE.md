@@ -12,6 +12,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
+| A tool result ready after a wait | [Check the session version and append](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work) or [stream committed tokens](NATIVE_SESSION_STATE.md#stream-a-tool-result) |
 | A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |
 

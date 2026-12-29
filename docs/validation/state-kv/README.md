@@ -541,6 +541,8 @@ case extends a shorter saved prefix after cancellation and compares the
 result with fresh segmented and whole-prompt execution. Eight-way forks exercise the paged cache and
 a Native CPU decoder. The latter compares the Host budget of eight
 independent snapshots with eight branches from one 32K version.
+To compare fresh, full reuse, buffered delta and committed streaming, run
+the [time-to-first-token comparison](delta.md#measure-time-to-first-token-after-a-tool).
 Run [scheduler fairness](fair-prefill.md) separately.
 The [optional compaction harness](../../../crates/nxrt-context-compaction/README.md)
 compares a shorter prompt to a fresh Native run and separately checks
