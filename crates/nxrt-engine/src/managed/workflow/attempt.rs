@@ -5,7 +5,7 @@ use super::*;
 use crate::{GenerationBoundary, GenerationControl, PipelineTensors};
 
 struct Cut {
-    // Attempt-local position, independent of any program's turn cursor.
+    // Attempt-local ID, independent of any program's turn cursor.
     turn: NonZeroUsize,
     state: ManagedWorkflowState,
     // A round trip may end on the original program but still crosses an
@@ -32,15 +32,20 @@ pub struct WorkflowAttempt<'a> {
     // Publication must include every accepted output, even if its worker
     // has already advanced and can no longer serve as a rewind point.
     outputs: Vec<PipelineOutputs>,
+    // Keep IDs separate so publication can hand off the output vector
+    // directly. Rewind truncates both vectors but never reissues an ID.
+    output_turns: Vec<NonZeroUsize>,
+    issued: usize,
     cuts: Vec<Cut>,
     limit: NonZeroUsize,
     control: GenerationControl,
 }
 
 impl ManagedWorkflow {
-    /// Admit at most `limit` turns on the current path, including turns
-    /// without a retained worker. A group denying branch access declines
-    /// before dispatch. Normal single-turn execution needs no history.
+    /// Admit at most `limit` turns in the entire attempt, including turns
+    /// discarded by a rewind or left without a retained worker.
+    /// Require branch access before dispatch. Normal single-turn
+    /// execution needs no history.
     /// Supply one fresh control for the entire attempt.
     pub fn attempt<'a>(
         &self,
@@ -53,6 +58,8 @@ impl ManagedWorkflow {
         Ok(WorkflowAttempt {
             parent,
             outputs: Vec::new(),
+            output_turns: Vec::new(),
+            issued: 0,
             cuts: Vec::new(),
             limit,
             control,
@@ -61,9 +68,15 @@ impl ManagedWorkflow {
 }
 
 impl WorkflowAttempt<'_> {
-    /// Number of completed turns on this path, including output-only turns.
-    pub fn turns(&self) -> usize {
-        self.outputs.len()
+    /// Number of turns executed against the limit, including discarded turns.
+    pub fn issued_turns(&self) -> usize {
+        self.issued
+    }
+
+    /// IDs for inspection, in delivery order on the current path. IDs are
+    /// local to this attempt. Only [Self::retained_turns] can be selected.
+    pub fn output_turns(&self) -> &[NonZeroUsize] {
+        &self.output_turns
     }
 
     /// Measure intermediate workers over the parent and current tip.
@@ -123,7 +136,7 @@ impl WorkflowAttempt<'_> {
         Ok(Some(self.cuts[first].turn))
     }
 
-    /// One-based attempt positions available for both rewind and publication.
+    /// Increasing attempt-local IDs available for both rewind and publication.
     pub fn retained_turns(
         &self,
     ) -> impl DoubleEndedIterator<Item = NonZeroUsize> + ExactSizeIterator + '_ {
@@ -136,14 +149,15 @@ impl WorkflowAttempt<'_> {
     /// Neither the attempt limit nor the tip's ownership history changes.
     pub fn retain_turns(mut self, mut keep: impl FnMut(NonZeroUsize) -> bool) -> Result<Self> {
         self.check_active()?;
-        let tip = self.turns();
+        let tip = self.cuts.last().map(|cut| cut.turn);
         self.cuts
-            .retain(|cut| cut.turn.get() == tip || keep(cut.turn));
+            .retain(|cut| Some(cut.turn) == tip || keep(cut.turn));
         Ok(self)
     }
 
-    /// Find the latest complete worker at or before `requested`. Zero
-    /// denotes the unchanged parent, which can be selected by rewind only.
+    /// Find the latest complete worker at or before the requested ID.
+    /// For a prefix of N surviving outputs, use the Nth [Self::output_turns]
+    /// entry. Zero denotes the parent, selectable by rewind only.
     pub fn latest_retained_at_or_before(&self, requested: usize) -> Result<usize> {
         self.check_active()?;
         Ok(self
@@ -152,11 +166,11 @@ impl WorkflowAttempt<'_> {
             .map_or(0, |cut| cut.turn.get()))
     }
 
-    fn cuts_through(&self, turns: usize) -> &[Cut] {
-        if turns >= self.turns() {
+    fn cuts_through(&self, turn: usize) -> &[Cut] {
+        if turn >= self.issued {
             return &self.cuts;
         }
-        let end = self.cuts.partition_point(|cut| cut.turn.get() <= turns);
+        let end = self.cuts.partition_point(|cut| cut.turn.get() <= turn);
         &self.cuts[..end]
     }
 
@@ -175,13 +189,21 @@ impl WorkflowAttempt<'_> {
     /// turns. Publication records stay private until the attempt commits.
     pub fn inspect(&self, turn: NonZeroUsize, output: &str) -> Result<ProvisionalTensor<'_>> {
         self.check_active()?;
-        let staged = self
-            .outputs
-            .get(turn.get() - 1)
-            .with_context(|| format!(
-                "cannot inspect {output:?} at turn {turn} after {} completed turns, advance the workflow first or choose an existing output on this path",
-                self.turns()
-            ))?;
+        // Until the first discarded turn, IDs index the output path directly.
+        let staged = if self.issued == self.outputs.len() {
+            self.outputs.get(turn.get() - 1)
+        } else {
+            self.output_turns
+                .binary_search(&turn)
+                .ok()
+                .map(|i| &self.outputs[i])
+        };
+        let staged = staged.with_context(|| {
+            format!(
+                "cannot inspect {output:?} at turn {turn} after {} issued turns, advance the workflow first or choose an ID from output_turns()",
+                self.issued
+            )
+        })?;
         let value = staged.aggregate(output).with_context(|| {
             format!("turn {turn} has no aggregate output {output:?}, choose a materialized tensor")
         })?;
@@ -301,11 +323,14 @@ impl WorkflowAttempt<'_> {
 
     fn prepare_turn(&mut self) -> Result<()> {
         ensure!(
-            self.turns() < self.limit.get(),
-            "managed workflow reached its limit of {} turns, shorten the attempt or increase the limit",
+            self.issued < self.limit.get(),
+            "managed workflow reached its limit of {} turns including discarded work, start a fresh attempt or increase the limit",
             self.limit
         );
         self.control.check(GenerationBoundary::BeforeWorkflowNode)?;
+        self.output_turns
+            .try_reserve(1)
+            .context("reserve provisional workflow turn ID")?;
         self.outputs
             .try_reserve(1)
             .context("reserve provisional workflow outputs")
@@ -325,31 +350,41 @@ impl WorkflowAttempt<'_> {
             GenerationControl::from_cancellation_probe(move || outer.cancellation_requested());
         let request = tensor_request(inputs).with_generation_control(local);
         let outputs = program.run(&mut state, request)?;
+        // prepare_turn checked the attempt-wide bound before dispatch.
+        self.issued += 1;
+        let turn = NonZeroUsize::new(self.issued).expect("just issued a turn");
         self.outputs.push(outputs);
+        self.output_turns.push(turn);
         self.cuts.push(Cut {
-            turn: NonZeroUsize::new(self.turns()).expect("just added an output"),
+            turn,
             state,
             crossed_owner,
         });
         Ok(self)
     }
 
-    /// Discard a suffix before taking a different path. Zero returns to the
-    /// parent. The next ordinary advance must use the retained worker's
-    /// program. No participant is sliced or inferred from a token count.
-    pub fn rewind(mut self, turns: usize) -> Result<Self> {
-        let retained = self.cuts_through(turns);
+    /// Return to a retained turn ID or zero for the parent. Discard
+    /// later outputs and workers. The next turn receives a fresh ID and
+    /// consumes the original attempt budget. Continue on the retained
+    /// worker's program or request an explicit transfer.
+    pub fn rewind(mut self, turn: usize) -> Result<Self> {
+        let retained = self.cuts_through(turn);
         ensure!(
-            turns == 0 || retained.last().is_some_and(|cut| cut.turn.get() == turns),
-            "cannot rewind to turn {turns} after {} turns, choose a position from retained_turns() or zero for the parent",
-            self.turns()
+            turn == 0 || retained.last().is_some_and(|cut| cut.turn.get() == turn),
+            "cannot rewind to turn {turn} after {} issued turns, choose an ID from retained_turns() or zero for the parent",
+            self.issued
         );
         self.cuts.truncate(retained.len());
-        self.outputs.truncate(turns);
+        if turn < self.issued {
+            let len = self.output_turns.partition_point(|id| id.get() <= turn);
+            self.output_turns.truncate(len);
+            self.outputs.truncate(len);
+        }
         Ok(self)
     }
 
-    /// Publish exactly the requested prefix and return its outputs in order.
+    /// Publish through a retained turn ID. Return the surviving outputs
+    /// in order, including turns whose workers have been released.
     /// For zero accepted turns drop this attempt, or rewind to zero and run
     /// the caller's decision turn before publishing.
     pub fn publish(self, turn: NonZeroUsize) -> Result<Vec<PipelineOutputs>> {

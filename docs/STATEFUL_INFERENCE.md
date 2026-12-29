@@ -996,6 +996,13 @@ let second = workflow.run_tensors(&mut state, second_inputs)?;
 
 Use `workflow.start(&[])?` when all slots initialize themselves. Pass the
 same state to continue or start another state for an independent request.
+To evaluate several turns before deciding, use a
+[bounded workflow attempt](genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
+Budget every execution, including discarded turns. After a rewind,
+[choose by turn ID](genai/AUTHORING_GUIDE.md#choose-a-turn-after-a-rewind)
+so a delayed decision cannot commit a replacement with the same output
+position.
+
 The [required-slot test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 shows how an invalid seed is rejected before any turn runs.
 

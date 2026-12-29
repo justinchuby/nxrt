@@ -969,7 +969,7 @@ fn mixed_attempt_selects_the_decision_turn() -> anyhow::Result<()> {
             for x in proposals {
                 attempt = attempt.advance(&mut p, step_inputs(Some(x), 1)?)?;
             }
-            assert_eq!(attempt.turns(), 4);
+            assert_eq!(attempt.issued_turns(), 4);
             let preview = attempt.inspect(NonZeroUsize::MIN, "preview_draw")?;
             assert_eq!(preview.shape, [4]);
             assert_eq!(preview.dtype, DataType::Uint32);
@@ -980,7 +980,7 @@ fn mixed_attempt_selects_the_decision_turn() -> anyhow::Result<()> {
             let out = attempt
                 .rewind(accepted)?
                 .advance(&mut p, step_inputs(None, draws)?)?
-                .publish((accepted + 1).try_into()?)?;
+                .publish(5.try_into()?)?;
             assert!(!control.cancel());
             assert_eq!(out.len(), accepted + 1);
             assert_eq!(state.turn(), accepted as u64 + 2);
@@ -1050,7 +1050,7 @@ fn sparse_workflow_keeps_all_outputs_and_only_selected_workers() -> anyhow::Resu
                 .advance_replacing_tip(&mut p, step_inputs(Some(2.), 1)?)?
                 .advance(&mut p, step_inputs(Some(4.), 1)?)?
                 .advance_replacing_tip(&mut p, step_inputs(Some(8.), 1)?)?;
-            assert_eq!(attempt.turns(), 4);
+            assert_eq!(attempt.issued_turns(), 4);
             assert!(attempt.retained_turns().eq([two, four]));
             // The two-row checkpoint shares the first pages with the
             // four-row tip. Dense replacement keeps both older KV pairs.
@@ -1160,7 +1160,7 @@ fn pruning_workflow_workers_refunds_headroom_and_preserves_outputs() -> anyhow::
         let scope = ProcessorAllocationScope::standalone(budget);
         let mut program = bind_program(&owner, &spec()?, scope.clone())?;
         let mut state = program.start(&[])?;
-        let mut attempt = program.attempt(&mut state, 4.try_into()?, GenerationControl::new())?;
+        let mut attempt = program.attempt(&mut state, 5.try_into()?, GenerationControl::new())?;
         for x in [1., 2., 4., 8.] {
             attempt = attempt.advance(&mut program, step_inputs(Some(x), 1)?)?;
         }
@@ -1193,7 +1193,16 @@ fn pruning_workflow_workers_refunds_headroom_and_preserves_outputs() -> anyhow::
             .advance(&mut program, step_inputs(Some(5.), 1)?)?
             .retain_turns(|_| false)?;
         assert_eq!(attempt.latest_retained_at_or_before(2)?, 0);
-        let outputs = attempt.publish(3.try_into()?)?;
+        assert_eq!(attempt.issued_turns(), 5);
+        assert_eq!(attempt.latest_retained_at_or_before(4)?, 0);
+        assert!(attempt.retained_turns().eq([5.try_into()?]));
+        assert!(attempt.output_turns().iter().map(|t| t.get()).eq([1, 2, 5]));
+        assert_eq!(
+            words(attempt.inspect(5.try_into()?, "preview_draw")?.bytes),
+            BLOCKS[3]
+        );
+        assert!(attempt.inspect(3.try_into()?, "preview_draw").is_err());
+        let outputs = attempt.publish(5.try_into()?)?;
         assert_eq!(outputs.len(), 3);
         for (i, output) in outputs.iter().enumerate() {
             check_output(output, &[1., 2., 5.][..=i], i + 1)?;
@@ -1234,30 +1243,31 @@ fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyho
     fn staged<'a>(
         p: &mut ManagedWorkflow,
         state: &'a mut ManagedWorkflowState,
+        limit: NonZeroUsize,
         control: GenerationControl,
     ) -> anyhow::Result<nxrt_engine::managed::WorkflowAttempt<'a>> {
-        p.attempt(state, 3.try_into()?, control)?
+        p.attempt(state, limit, control)?
             .advance(p, step_inputs(Some(1.), 1)?)?
             .advance(p, step_inputs(Some(2.), 1)?)?
             .advance_replacing_tip(p, step_inputs(Some(3.), 1)?)
     }
-    let error = staged(&mut p, &mut state, GenerationControl::new())?
+    let error = staged(&mut p, &mut state, limit, GenerationControl::new())?
         .rewind(2)
         .err()
         .unwrap();
     assert!(error.to_string().contains("retained_turns"), "{error:#}");
     assert!(
-        staged(&mut p, &mut state, GenerationControl::new())?
+        staged(&mut p, &mut state, limit, GenerationControl::new())?
             .publish(two)
             .is_err()
     );
     assert!(
-        staged(&mut p, &mut state, GenerationControl::new())?
+        staged(&mut p, &mut state, limit, GenerationControl::new())?
             .advance_replacing_tip(&mut p, step_inputs(None, 1)?)
             .is_err()
     );
     let control = GenerationControl::new();
-    let attempt = staged(&mut p, &mut state, control.clone())?;
+    let attempt = staged(&mut p, &mut state, limit, control.clone())?;
     assert!(control.cancel());
     assert!(
         attempt
@@ -1267,7 +1277,7 @@ fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyho
     assert_eq!(state.turn(), 0);
     assert_eq!(store.live_page_counts()?, (0, 0));
     let control = GenerationControl::new();
-    let attempt = staged(&mut p, &mut state, control.clone())?;
+    let attempt = staged(&mut p, &mut state, limit, control.clone())?;
     assert!(control.cancel());
     assert!(attempt.latest_retained_at_or_before(2).is_err());
     assert!(
@@ -1284,16 +1294,20 @@ fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyho
     assert_eq!(state.turn(), 0);
     assert_eq!(store.live_page_counts()?, (0, 0));
 
-    let attempt = staged(&mut p, &mut state, GenerationControl::new())?;
+    let attempt = staged(&mut p, &mut state, 4.try_into()?, GenerationControl::new())?;
     assert!(attempt.retained_turns().eq([one, limit]));
     let cut = attempt.latest_retained_at_or_before(2)?;
     assert_eq!(cut, 1);
     let retry = attempt.rewind(cut)?;
-    assert_eq!(retry.turns(), 1);
+    assert_eq!(retry.issued_turns(), 3);
+    assert_eq!(retry.output_turns(), &[one]);
     assert!(retry.inspect(two, "score").is_err());
-    let out = retry
-        .advance(&mut p, step_inputs(Some(9.), 1)?)?
-        .publish(two)?;
+    let retry = retry.advance(&mut p, step_inputs(Some(9.), 1)?)?;
+    let four = 4.try_into()?;
+    assert_eq!(retry.output_turns(), &[one, four]);
+    assert!(retry.retained_turns().eq([one, four]));
+    assert_eq!(retry.latest_retained_at_or_before(3)?, 1);
+    let out = retry.publish(four)?;
     assert_eq!(out.len(), 2);
     check_output(&out[1], &[1., 9.], 2)?;
     history(&state, &[1., 10.])?;
@@ -1574,7 +1588,7 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
 
     // Returning to the parent discards the provisional executor too.
     let rewound = a
-        .attempt(&mut state, one, GenerationControl::new())?
+        .attempt(&mut state, two, GenerationControl::new())?
         .advance_resumed(&mut b, step_inputs(Some(9.), 2)?, budget)?
         .rewind(0)?;
     assert_eq!(pb.live_page_counts()?, (0, 0));
@@ -1625,5 +1639,105 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
     let next = b.run_tensors(&mut parent, step_inputs(Some(5.), 1)?)?;
     check_output(&next, &[1., 2., 3., 4., 5.], 5)?;
     history(&parent, &[1., 3., 6., 10., 15.])?;
+    Ok(())
+}
+
+#[test]
+fn rewind_never_retargets_a_discarded_workflow_decision() -> anyhow::Result<()> {
+    let store = pool(24)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut p = program(&owner)?;
+    let mut state = p.start(&[])?;
+    let two = NonZeroUsize::new(2).unwrap();
+    let attempt = p
+        .attempt(&mut state, 3.try_into()?, GenerationControl::new())?
+        .advance(&mut p, step_inputs(Some(1.), 1)?)?
+        .advance(&mut p, step_inputs(Some(2.), 1)?)?;
+    // The caller made its decision against the original second input.
+    assert_eq!(
+        words(attempt.inspect(two, "preview_draw")?.bytes),
+        BLOCKS[2]
+    );
+    let corrected = attempt
+        .rewind(1)?
+        .advance(&mut p, step_inputs(Some(9.), 1)?)?;
+    assert!(corrected.inspect(two, "preview_draw").is_err());
+    assert!(
+        corrected.publish(two).is_err(),
+        "discarded ID committed a different turn"
+    );
+    assert_eq!(state.turn(), 0);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn rewind_to_parent_does_not_refund_workflow_budget() -> anyhow::Result<()> {
+    let store = pool(24)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut p = program(&owner)?;
+    let mut state = p.start(&[])?;
+    let restart = p
+        .attempt(&mut state, 2.try_into()?, GenerationControl::new())?
+        .advance(&mut p, step_inputs(Some(1.), 1)?)?
+        .advance_replacing_tip(&mut p, step_inputs(Some(2.), 1)?)?
+        .rewind(0)?;
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    let error = restart
+        .advance(&mut p, step_inputs(Some(9.), 1)?)
+        .err()
+        .expect("rewind refunded two completed forwards");
+    assert!(error.to_string().contains("limit of 2"), "{error:#}");
+    assert_eq!(state.turn(), 0);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn rewind_keeps_delivery_order_across_multiple_workflow_gaps() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut p = program(&owner)?;
+    let mut state = p.start(&[])?;
+    let step = |x| step_inputs(Some(x), 1);
+    let attempt = p
+        .attempt(&mut state, 7.try_into()?, GenerationControl::new())?
+        .advance(&mut p, step(1.)?)?
+        .advance(&mut p, step(99.)?)?
+        .advance(&mut p, step(98.)?)?
+        .rewind(1)?
+        .advance(&mut p, step(2.)?)?
+        .advance(&mut p, step(97.)?)?
+        .rewind(4)?
+        .advance_replacing_tip(&mut p, step(3.)?)?
+        .advance(&mut p, step(96.)?)?;
+    // Turn 4 survives as output only. Turn 6 selects three outputs and
+    // a complete worker, despite the gaps before and after turn 4.
+    assert_eq!(attempt.issued_turns(), 7);
+    assert!(
+        attempt
+            .output_turns()
+            .iter()
+            .map(|id| id.get())
+            .eq([1, 4, 6, 7])
+    );
+    assert!(attempt.retained_turns().map(|id| id.get()).eq([1, 6, 7]));
+    assert_eq!(attempt.latest_retained_at_or_before(5)?, 1);
+    assert_eq!(attempt.latest_retained_at_or_before(6)?, 6);
+    assert_eq!(
+        words(attempt.inspect(4.try_into()?, "preview_draw")?.bytes),
+        BLOCKS[2]
+    );
+    assert!(attempt.inspect(5.try_into()?, "preview_draw").is_err());
+    let selected = attempt.output_turns()[2];
+    let outputs = attempt.publish(selected)?;
+    assert_eq!(outputs.len(), 3);
+    for (i, out) in outputs.iter().enumerate() {
+        check_output(out, &[1., 2., 3.][..=i], i + 1)?;
+    }
+    history(&state, &[1., 3., 6.])?;
+    check_output(&p.run_tensors(&mut state, step(4.)?)?, &[1., 2., 3., 4.], 4)?;
+    drop(state);
+    assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
