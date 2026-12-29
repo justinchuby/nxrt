@@ -128,7 +128,7 @@ impl std::fmt::Debug for ProviderArtifactRequirement {
 
 /// The exact requirement, including a certified absence of a lease, baked
 /// into a capture after its provider artifacts completed finalization.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CapturedProviderArtifactRequirement {
     config: ExecutorArtifactConfig,
     requirement: Option<ProviderArtifactRequirement>,
@@ -143,6 +143,25 @@ enum ProviderArtifactOutcome {
         route_residency: ExecutorRouteResidency,
         requirement: Option<ProviderArtifactRequirement>,
     },
+}
+
+/// Lease and completion policy from the same executor readiness observation.
+/// A submission keeps the guard through the fence. Releasing it gives the
+/// caller the policy for consuming telemetry at the validation boundary.
+pub(crate) struct SubmissionArtifacts {
+    lease: Option<Box<dyn ExecutorArtifactUseGuard>>,
+    route: ExecutorRouteResidency,
+}
+
+impl SubmissionArtifacts {
+    pub(crate) fn can_defer(&self) -> bool {
+        self.lease.is_none() && !self.route.is_required()
+    }
+
+    pub(crate) fn release(self) -> ExecutorRouteResidency {
+        drop(self.lease);
+        self.route
+    }
 }
 
 /// Resolved route behavior. This reports, but does not confer, artifact authority.
@@ -313,7 +332,7 @@ impl ProviderArtifactReadiness {
                 }
             }
         }
-        self.require_complete(ep.name(), executor)
+        self.route_residency(ep.name(), executor).map(|_| ())
     }
 
     /// Acquire the exact provider-owned use lease selected by private session
@@ -323,8 +342,8 @@ impl ProviderArtifactReadiness {
         provider: &str,
         config: ExecutorArtifactConfig,
         exact_requirement: Option<&CapturedProviderArtifactRequirement>,
-    ) -> Result<Option<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>> {
-        self.require_complete(provider, config.executor())?;
+    ) -> Result<SubmissionArtifacts> {
+        let route = self.route_residency(provider, config.executor())?;
         let current = self.requirement();
         let requirement = if let Some(captured) = exact_requirement {
             if captured.config != config {
@@ -348,10 +367,10 @@ impl ProviderArtifactReadiness {
         } else {
             current
         };
-        requirement
+        let lease = requirement
             .map(|requirement| requirement.0.acquire_use())
-            .transpose()
-            .map_err(Into::into)
+            .transpose()?;
+        Ok(SubmissionArtifacts { lease, route })
     }
 
     fn requirement(&self) -> Option<&ProviderArtifactRequirement> {
@@ -366,16 +385,22 @@ impl ProviderArtifactReadiness {
         provider: &str,
         config: ExecutorArtifactConfig,
     ) -> Result<CapturedProviderArtifactRequirement> {
-        self.require_complete(provider, config.executor())?;
+        self.route_residency(provider, config.executor())?;
         Ok(CapturedProviderArtifactRequirement {
             config,
             requirement: self.requirement().cloned(),
         })
     }
 
-    fn require_complete(&self, provider: &str, executor: ExecutorInstanceId) -> Result<()> {
+    fn route_residency(
+        &self,
+        provider: &str,
+        executor: ExecutorInstanceId,
+    ) -> Result<ExecutorRouteResidency> {
         match &self.outcome {
-            ProviderArtifactOutcome::Complete { .. } => Ok(()),
+            ProviderArtifactOutcome::Complete {
+                route_residency, ..
+            } => Ok(*route_residency),
             ProviderArtifactOutcome::Unfinalized => {
                 Err(RuntimeError::ExecutionProviderArtifactsPending {
                     provider: provider.to_string(),
@@ -401,20 +426,6 @@ impl ProviderArtifactReadiness {
                     reason: reason.clone(),
                 })
             }
-        }
-    }
-
-    fn route_residency(
-        &self,
-        provider: &str,
-        executor: ExecutorInstanceId,
-    ) -> Result<ExecutorRouteResidency> {
-        self.require_complete(provider, executor)?;
-        match self.outcome {
-            ProviderArtifactOutcome::Complete {
-                route_residency, ..
-            } => Ok(route_residency),
-            _ => unreachable!("require_complete accepted only a complete outcome"),
         }
     }
 }
@@ -718,10 +729,10 @@ impl CompiledProviderArtifacts {
         )
     }
 
-    pub fn acquire_use(
+    pub(crate) fn acquire_use(
         &self,
         exact_requirement: Option<&CapturedProviderArtifactRequirement>,
-    ) -> Result<Option<Box<dyn ExecutorArtifactUseGuard>>> {
+    ) -> Result<SubmissionArtifacts> {
         let _active_build = self.active_build_guard()?;
         self.readiness.acquire_use(
             self.authority.ep.name(),
@@ -812,12 +823,12 @@ mod initial_artifact_boundary_tests {
         };
         let requirement = readiness.captured_requirement("test", first).unwrap();
 
-        drop(
-            readiness
-                .acquire_use("test", first, Some(&requirement))
-                .expect("exact baked generation acquires")
-                .expect("required capture has a lease"),
-        );
+        let artifacts = readiness
+            .acquire_use("test", first, Some(&requirement))
+            .expect("exact baked generation acquires");
+        assert!(artifacts.lease.is_some());
+        assert!(!artifacts.can_defer());
+        assert_eq!(artifacts.release().owner(), Some(executor));
         let error = match readiness.acquire_use("test", second, Some(&requirement)) {
             Ok(_) => panic!("another generation cannot reuse the baked requirement"),
             Err(error) => error,
@@ -863,7 +874,7 @@ mod initial_artifact_boundary_tests {
             readiness
                 .acquire_use("test", config, Some(&captured))
                 .unwrap()
-                .is_none()
+                .can_defer()
         );
         assert!(
             readiness
@@ -883,6 +894,7 @@ mod initial_artifact_boundary_tests {
             readiness
                 .acquire_use("test", config, None)
                 .unwrap()
+                .lease
                 .is_some()
         );
     }

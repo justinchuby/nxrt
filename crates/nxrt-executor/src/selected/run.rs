@@ -1,4 +1,5 @@
 use super::*;
+use crate::artifacts::SubmissionArtifacts;
 use smallvec::SmallVec;
 
 /// Index the finalized graph once. Every occurrence of one source value
@@ -55,18 +56,39 @@ pub(super) enum RunBoundary {
     ControlFlow,
     Eager(Option<DeviceValidationSubmission>),
     Capture,
-    Replay(
-        DeviceValidationSubmission,
-        CapturedProviderArtifactRequirement,
-    ),
+    Replay(DeviceValidationSubmission),
 }
 
 /// Only successful eager execution with persistent outputs can delegate
 /// completion to a binding read. A replay result is a publication boundary.
-pub(super) enum SubmissionBoundary {
+enum SubmissionBoundary {
     Immediate,
     BindingRead,
     Replay,
+}
+
+/// Declaration order matters on unwind. The validation guard fences and
+/// aborts first, while the provider lease still protects submitted addresses.
+struct RegionSubmission {
+    validation: Option<DeviceValidationSubmission>,
+    artifacts: SubmissionArtifacts,
+    boundary: SubmissionBoundary,
+}
+
+/// A failed or unwinding launch may have executed a prefix. Revoke only
+/// permission to replay. The registration still pins all addresses until
+/// synchronization and explicit retirement have succeeded.
+struct RegionLaunch<'a> {
+    executor: &'a mut Executor,
+    revoke_replay: bool,
+}
+
+impl Drop for RegionLaunch<'_> {
+    fn drop(&mut self) {
+        if self.revoke_replay {
+            self.executor.capture.capture_schedule = None;
+        }
+    }
 }
 
 struct Stage2RunState {
@@ -296,14 +318,14 @@ impl Executor {
         // Reject missing/invalid inputs before issuing a default validation
         // receipt: no kernel work exists to validate on this early failure.
         // Binding callers retain their already-issued submission unchanged.
-        let (validation_submission, artifact_requirement) = match boundary {
-            RunBoundary::ControlFlow if nested => (None, None),
-            RunBoundary::Replay(submission, requirement) => (Some(submission), Some(requirement)),
-            RunBoundary::Eager(Some(submission)) => (Some(submission), None),
-            RunBoundary::ControlFlow | RunBoundary::Eager(None) | RunBoundary::Capture => (
-                Some(self.begin_device_validation_submission(&mut [], &mut [])?),
-                None,
-            ),
+        let validation = match boundary {
+            RunBoundary::ControlFlow if nested => None,
+            RunBoundary::Replay(submission) | RunBoundary::Eager(Some(submission)) => {
+                Some(submission)
+            }
+            RunBoundary::ControlFlow | RunBoundary::Eager(None) | RunBoundary::Capture => {
+                Some(self.begin_device_validation_submission(&mut [], &mut [])?)
+            }
         };
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
@@ -361,10 +383,26 @@ impl Executor {
             );
         }
         self.supplied_host_inputs.restore_extents(bindings);
-        let route_residency = self.provider_artifacts.route_residency()?;
-        let artifact_use = self
-            .provider_artifacts
-            .acquire_use(artifact_requirement.as_ref())?;
+        let boundary = match mode {
+            RunMode::Replay => SubmissionBoundary::Replay,
+            RunMode::Eager
+                if external.lifetime == RunBindingLifetime::Persistent
+                    && !self.graph.outputs().is_empty()
+                    && self
+                        .graph
+                        .outputs()
+                        .iter()
+                        .all(|output| external.outputs.contains_key(output)) =>
+            {
+                SubmissionBoundary::BindingRead
+            }
+            _ => SubmissionBoundary::Immediate,
+        };
+        let submission = RegionSubmission {
+            validation,
+            artifacts: self.submission_artifacts(mode)?,
+            boundary,
+        };
         let streaming_transient = self
             .should_stream_transient_buffers(&resolved, external, mode, nested)
             || (self.release_dead_values_enabled
@@ -416,39 +454,19 @@ impl Executor {
         // From here on a borrowed input handle may be installed in `buffers`;
         // every exit path must go through `unbind_borrowed_inputs` before the
         // caller's tensors can be dropped.
-        let outcome = self.execute_and_collect(
-            mode,
-            nested,
-            outer_scope,
-            external,
-            &mut resolved,
-            decode_memo_eligible,
-            stage2,
-            measure_activation_plan,
-            outputs,
-        );
-        let outcome = if let Some(submission) = validation_submission {
-            let boundary = match mode {
-                RunMode::Replay => SubmissionBoundary::Replay,
-                RunMode::Eager
-                    if external.lifetime == RunBindingLifetime::Persistent
-                        && !self.graph.outputs().is_empty()
-                        && self
-                            .graph
-                            .outputs()
-                            .iter()
-                            .all(|output| external.outputs.contains_key(output)) =>
-                {
-                    SubmissionBoundary::BindingRead
-                }
-                _ => SubmissionBoundary::Immediate,
-            };
-            self.complete_submission(outcome, boundary, submission, artifact_use, route_residency)
-        } else {
-            // A lexical child shares its parent's validation receipt.
-            drop(artifact_use);
-            outcome
-        };
+        let outcome = self.submit_region(submission, |executor| {
+            executor.execute_and_collect(
+                mode,
+                nested,
+                outer_scope,
+                external,
+                &mut resolved,
+                decode_memo_eligible,
+                stage2,
+                measure_activation_plan,
+                outputs,
+            )
+        });
         let unbound = self.unbind_borrowed_inputs();
         if streaming_transient {
             self.finish_streaming_transient_run(external);
@@ -463,42 +481,88 @@ impl Executor {
         outcome.and_then(|result| unbound.map(|()| result))
     }
 
-    /// Drain one submission before publishing its result or retiring its
-    /// addresses. Keep the artifact lease through the fence, then release it
-    /// before route residency can change at the validation boundary.
-    pub(super) fn complete_submission<T>(
+    fn submission_artifacts(&self, mode: RunMode) -> Result<SubmissionArtifacts> {
+        let requirement = match mode {
+            RunMode::Replay => Some(&self.capture.installed_graph()?.requirement),
+            RunMode::Eager | RunMode::Capture => None,
+        };
+        self.provider_artifacts.acquire_use(requirement)
+    }
+
+    /// Both replay schedules attach the current bindings once. A single
+    /// recorded segment needs no port table or shape specialization. For
+    /// eager seams acquire the exact lease after shape preparation instead.
+    pub(super) fn run_replay(
         &mut self,
-        outcome: Result<T>,
-        boundary: SubmissionBoundary,
-        mut submission: DeviceValidationSubmission,
-        artifact_use: Option<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>,
-        route_residency: ExecutorRouteResidency,
+        bindings: &mut [DeviceIoBinding],
+        whole: bool,
+    ) -> Result<ScopedRunResult> {
+        let direct = whole
+            .then(|| self.submission_artifacts(RunMode::Replay))
+            .transpose()?;
+        let validation = self.begin_device_validation_submission(bindings, &mut [])?;
+        if let Some(artifacts) = direct {
+            let submission = RegionSubmission {
+                validation: Some(validation),
+                artifacts,
+                boundary: SubmissionBoundary::Replay,
+            };
+            return self.submit_region(submission, |executor| {
+                executor.launch_installed_segment(0)?;
+                Ok(ScopedRunResult::Executed)
+            });
+        }
+
+        let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
+        let mut outputs =
+            crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
+        scope.executor.run_scoped_mode::<&Tensor>(
+            &[],
+            &HashMap::new(),
+            &scope.bindings,
+            RunBoundary::Replay(validation),
+            RegionOutputs::device(&mut outputs),
+        )
+    }
+
+    /// Keep admission and completion paired, including early return and unwind.
+    fn submit_region<T>(
+        &mut self,
+        mut submission: RegionSubmission,
+        launch: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let replay = matches!(submission.boundary, SubmissionBoundary::Replay);
+        let mut attempt = RegionLaunch {
+            executor: self,
+            revoke_replay: replay,
+        };
+        let outcome = launch(attempt.executor);
+        let Some(validation) = submission.validation.as_mut() else {
+            // A lexical child shares its parent's validation receipt.
+            return outcome;
+        };
         if matches!(&outcome, Err(RuntimeError::DeviceGraphCleanupFailed { .. })) {
             // Recording may still be active. Ordinary synchronization is unsafe.
-            submission.disarm();
+            validation.disarm();
             return outcome;
         }
-        if matches!(boundary, SubmissionBoundary::BindingRead)
+        if matches!(submission.boundary, SubmissionBoundary::BindingRead)
             && outcome.is_ok()
-            && artifact_use.is_none()
-            && !route_residency.is_required()
-            && self.ep.defers_device_validation()
+            && submission.artifacts.can_defer()
+            && attempt.executor.ep.defers_device_validation()
         {
-            self.workspace_completion = WorkspaceCompletion::AwaitingValidation;
-            submission.disarm();
+            attempt.executor.workspace_completion = WorkspaceCompletion::AwaitingValidation;
+            validation.disarm();
             return outcome;
         }
 
-        let replay = matches!(boundary, SubmissionBoundary::Replay);
-        self.workspace_completion = WorkspaceCompletion::Pending;
-        let sync = self.ep.sync();
-        drop(artifact_use);
-        if replay && (outcome.is_err() || sync.is_err()) {
-            // A prefix may have launched. Even a failed fence or retirement
-            // must leave no schedule that can launch the executable again.
-            self.capture.capture_schedule = None;
+        attempt.executor.workspace_completion = WorkspaceCompletion::Pending;
+        let sync = attempt.executor.ep.sync();
+        if outcome.is_ok() && sync.is_ok() {
+            attempt.revoke_replay = false;
         }
+        drop(attempt);
+        let route_residency = submission.artifacts.release();
         let completion = sync
             .map_err(RuntimeError::from)
             .and_then(|()| self.finish_device_validation_boundary_after_sync(route_residency))
@@ -508,7 +572,7 @@ impl Executor {
                 }
                 Ok(())
             });
-        submission.disarm();
+        validation.disarm();
         if outcome.is_err() || completion.is_err() {
             self.workspace_completion = WorkspaceCompletion::Pending;
         }

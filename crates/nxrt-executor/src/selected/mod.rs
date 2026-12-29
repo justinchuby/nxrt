@@ -154,11 +154,13 @@ impl Drop for DeviceValidationSubmission {
         if !self.active {
             return;
         }
-        let result = self.ep.sync().map_err(RuntimeError::from).and_then(|()| {
-            self.ep
-                .abort_device_validation_submission(self.token)
-                .map_err(RuntimeError::from)
-        });
+        // The launch may already be unwinding. A second provider panic must
+        // not abort the process or replace the original failure.
+        let result =
+            cleanup_provider_call(self.ep.as_ref(), "recovering a device submission", || {
+                self.ep.sync()?;
+                self.ep.abort_device_validation_submission(self.token)
+            });
         match result {
             Ok(0) => {}
             Ok(flags) => eprintln!(

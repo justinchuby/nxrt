@@ -292,18 +292,25 @@ struct DeferredValidationState {
     owners: HashMap<nxrt_ep_api::DeviceValidationOwner, Option<(u64, u32)>>,
 }
 
-struct TestArtifactUseGuard;
+struct TestArtifactUseGuard(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl Drop for TestArtifactUseGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("release");
+    }
+}
 
 impl nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard for TestArtifactUseGuard {}
 
-struct TestArtifactRequirement;
+struct TestArtifactRequirement(Arc<std::sync::Mutex<Vec<&'static str>>>);
 
 impl nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState for TestArtifactRequirement {
     fn acquire_use(
         &self,
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>
     {
-        Ok(Box::new(TestArtifactUseGuard))
+        self.0.lock().unwrap().push("lease");
+        Ok(Box::new(TestArtifactUseGuard(self.0.clone())))
     }
 }
 
@@ -747,7 +754,7 @@ impl ExecutionProvider for DeferredValidationEp {
                 .store(true, Ordering::Relaxed);
         }
         let mut events = self.route_lifecycle_events.lock().unwrap();
-        if !events.ends_with(&["sync", "receipt"]) {
+        if !events.ends_with(&["sync", "release", "receipt"]) {
             self.route_boundary_before_validation
                 .store(true, Ordering::Relaxed);
         }
@@ -831,7 +838,7 @@ impl ExecutionProvider for DeferredValidationEp {
             .route_boundary_required
             .load(Ordering::Relaxed)
             .then(|| {
-                Arc::new(TestArtifactRequirement)
+                Arc::new(TestArtifactRequirement(self.route_lifecycle_events.clone()))
                     as Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>
             }))
     }
@@ -1653,6 +1660,29 @@ fn panicking_bound_run_consumes_deferred_validation_before_reuse() {
 }
 
 #[test]
+fn a_panicking_unwind_fence_leaves_validation_for_explicit_recovery() {
+    let (mut executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    ep.panic_next.store(true, Ordering::Relaxed);
+    ep.panic_workspace_sync.store(true, Ordering::Relaxed);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = executor.run_with_device_bindings(&[], &mut bindings);
+    }))
+    .unwrap_err();
+    assert_eq!(
+        panic.downcast_ref::<&str>().copied(),
+        Some("forced deferred validation kernel panic")
+    );
+    assert!(ep.validation_state.lock().unwrap().active.is_some());
+    let error = executor.finish_pending_device_validation().unwrap_err();
+    assert!(error.to_string().contains("flags=0x40"), "{error}");
+    assert!(ep.validation_state.lock().unwrap().active.is_none());
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    bindings[1].read_bytes_range(0, 4).unwrap();
+}
+
+#[test]
 fn foreign_ports_cannot_begin_validation_or_retire_an_installed_graph() {
     let (mut executor, ep, mut own) = deferred_validation_bound_fixture();
     let (_other, _, mut foreign) = deferred_validation_bound_fixture();
@@ -1903,7 +1933,7 @@ fn route_residency_owner_boundary_forces_device_bound_receipt_synchronization() 
     assert_eq!(ep.route_boundary_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
         ep.route_lifecycle_events.lock().unwrap().as_slice(),
-        &["sync", "receipt", "boundary"]
+        &["lease", "sync", "release", "receipt", "boundary"]
     );
     assert_eq!(
         ep.route_boundary_executors.lock().unwrap().as_slice(),
@@ -1925,6 +1955,30 @@ fn route_residency_owner_boundary_forces_device_bound_receipt_synchronization() 
         1,
         "a failed owner receipt must prevent route-boundary consumption"
     );
+}
+
+#[test]
+fn region_unwind_fences_before_releasing_artifacts_and_allows_retry() {
+    let ep = Arc::new(DeferredValidationEp::new());
+    ep.route_boundary_required.store(true, Ordering::Relaxed);
+    let (mut executor, mut bindings) =
+        deferred_validation_bound_fixture_for_provider(Arc::clone(&ep));
+    ep.panic_next.store(true, Ordering::Relaxed);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = executor.run_with_device_bindings(&[], &mut bindings);
+    }));
+    assert!(panic.is_err());
+    let events = std::mem::take(&mut *ep.route_lifecycle_events.lock().unwrap());
+    assert_eq!(events, ["lease", "sync", "receipt", "release"]);
+    assert_eq!(ep.route_boundary_calls.load(Ordering::Relaxed), 0);
+
+    ep.fail_next.store(false, Ordering::Relaxed);
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    let events = std::mem::take(&mut *ep.route_lifecycle_events.lock().unwrap());
+    assert_eq!(events, ["lease", "sync", "release", "receipt", "boundary"]);
+    assert_eq!(ep.route_boundary_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -2059,7 +2059,6 @@ impl Executor {
         // latched until a later cache miss advances the epoch.
         self.provider_artifacts
             .finalize_if_needed(&self.graph, &self.finalized_expert_banks)?;
-        let route_residency = self.provider_artifacts.route_residency()?;
         let installed = self.capture.installed_graph()?;
         if !self.bindings_match_graph_signature(&installed.signature, bindings) {
             self.reset_device_graph()?;
@@ -2075,35 +2074,7 @@ impl Executor {
             self.reset_device_graph()?;
             return Ok(DeviceGraphReplayResult::NotExecuted);
         };
-        let exact_requirement = &installed.requirement;
-        if schedule.is_single_graph() {
-            let artifact_use = self
-                .provider_artifacts
-                .acquire_use(Some(exact_requirement))?;
-            let submission = self.begin_device_validation_submission(bindings, &mut [])?;
-            let replay = self.launch_installed_segment(0);
-            self.complete_submission(
-                replay,
-                run::SubmissionBoundary::Replay,
-                submission,
-                artifact_use,
-                route_residency,
-            )?;
-            return Ok(DeviceGraphReplayResult::Replayed);
-        }
-        let artifact_requirement = exact_requirement.clone();
-        let validation_submission = self.begin_device_validation_submission(bindings, &mut [])?;
-        let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
-        let mut outputs =
-            crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
-        let result = scope.executor.run_scoped_mode::<&Tensor>(
-            &[],
-            &HashMap::new(),
-            &scope.bindings,
-            run::RunBoundary::Replay(validation_submission, artifact_requirement),
-            RegionOutputs::device(&mut outputs),
-        );
-        drop(scope);
+        let result = self.run_replay(bindings, schedule.is_single_graph());
         self.release_workspaces()?;
         match result? {
             // `run_scoped_mode` clears `capture_schedule` when a branch flip
