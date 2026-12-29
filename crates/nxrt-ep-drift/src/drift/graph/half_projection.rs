@@ -229,23 +229,28 @@ MAIN_FUNCTION($0) {{
 "#
         );
         if let Some(tile) = tile {
+            // Tiled K is a nonzero multiple of eight. Each flat port
+            // holds exactly K/2 words per row of X or column of B.
+            let words = k / 2;
             let area = tile * tile;
             let rhs = if self.trans_b {
                 format!(
-                    "auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w + col0 * {k}, dextents<int32_t, 2>({k}, min({tile}, {n} - col0)));"
+                    "auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w + col0 * {k}, dextents<int32_t, 2>({k}, min({tile}, cols - col0)));"
                 )
             } else {
                 format!(
-                    "auto bank = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w, dextents<int32_t, 2>({n}, {k})); auto rhs = bank.slice(col0, 0);"
+                    "auto bank = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w, dextents<int32_t, 2>(cols, {k})); auto rhs = bank.slice(col0, 0);"
                 )
             };
             let trans = self.trans_b;
             let src = format!(
                 r#"{prefix}
+  int rows = args.x.Channels() / {words};
+  int cols = args.weights.Channels() / {words};
   int row0 = ucl::GetGroupId<1>() * {tile};
   int col0 = ucl::GetGroupId<2>() * {tile};
   auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-      x + row0 * {k}, dextents<int32_t, 2>({k}, min({tile}, {rows} - row0)));
+      x + row0 * {k}, dextents<int32_t, 2>({k}, min({tile}, rows - row0)));
   {rhs}
   mpp::tensor_ops::matmul2d<
       mpp::tensor_ops::matmul2d_descriptor({tile}, {tile}, mpp::tensor_ops::dynamic_length_v<int>, false, {trans}, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
@@ -260,7 +265,7 @@ MAIN_FUNCTION($0) {{
   for (int i = ucl::GetLocalId<0>(); i < {area}; i += 128) {{
     int row = row0 + i / {tile};
     int col = col0 + i % {tile};
-    if (row < {rows} && col < {n}) y[row * {n} + col] = {elem}(tile[i]{bias});
+    if (row < rows && col < cols) y[row * cols + col] = {elem}(tile[i]{bias});
   }}
 }}
 "#
@@ -347,6 +352,28 @@ mod tests {
         g.set_outputs(vec![y]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn tiled_projection_reuses_source_across_outer_dimensions() {
+        for trans_b in [false, true] {
+            let projection = Projection {
+                dtype: DataType::Float16,
+                trans_b,
+                bias: true,
+            };
+            let shader = |rows, k, n| {
+                let b = if trans_b { [n, k] } else { [k, n] };
+                let geo = GemmGeometry::new(&[rows, k], &b, false, trans_b, true).unwrap();
+                projection.shader(geo, projection_tile(rows, k, n, 16384), false)
+            };
+            let (source, grid, _) = shader(129, 128, 136);
+            let (other, larger, _) = shader(256, 128, 320);
+            assert_eq!(source, other);
+            assert_ne!(grid, larger);
+            assert_ne!(source, shader(129, 256, 136).0);
+            assert_ne!(source, shader(37, 128, 136).0);
+        }
     }
 
     #[test]

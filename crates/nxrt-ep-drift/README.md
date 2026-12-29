@@ -244,6 +244,9 @@ per I32 transport word, accumulate in FP32 and round once on output.
 They need no separate transpose or FP32 weight buffer. An odd final
 element requires staging with padding. Certified, word-aligned weight
 mappings can be reused across changes in the leading dimensions.
+Tiled Metal kernels derive the row and output channel counts from the
+packed buffers, so changing either can reuse the compiled pipeline when
+the reduction width, tile, precision, weight layout and bias stay fixed.
 Run the ignored `strict_mapped_half_projection` test with Metal timing
 enabled to check weight uploads and mapped fallback bytes for 1, 37
 and 1 rows in sequence.
