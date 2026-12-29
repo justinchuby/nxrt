@@ -219,6 +219,12 @@ impl Config {
         ] {
             fields.remove(key);
         }
+        ensure!(
+            fields
+                .remove("dropout")
+                .is_none_or(|v| v.as_f64() == Some(0.)),
+            "unsupported dropout"
+        );
         let lite = if matches!(source, Source::Lite) {
             Some(lite::Settings::parse(&mut fields)?)
         } else {
@@ -255,7 +261,6 @@ impl Config {
             for (key, expected) in [
                 ("downsample_type", json!("conv")),
                 ("upsample_type", json!("conv")),
-                ("dropout", json!(0.0)),
                 ("attn_norm_num_groups", Value::Null),
                 ("num_train_timesteps", Value::Null),
             ] {

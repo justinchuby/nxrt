@@ -9,6 +9,10 @@ pub enum Grid {
         terminal_one: bool,
         retry: bool,
     },
+    DdimTrailing {
+        alpha: Vec<f64>,
+        terminal_one: bool,
+    },
     DdimLinspace {
         alpha: Vec<f64>,
         terminal_one: bool,
@@ -392,7 +396,8 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } | Self::FlowLinspace { .. } => 10000,
-            Self::DdimLinspace { alpha, .. }
+            Self::DdimTrailing { alpha, .. }
+            | Self::DdimLinspace { alpha, .. }
             | Self::EulerLinspace { alpha }
             | Self::EulerTrailing { alpha } => alpha.len().min(10000),
             Self::Euler { alpha, offset } | Self::Epsilon { alpha, offset, .. } => {
@@ -507,11 +512,16 @@ impl Grid {
             }
             grid => {
                 let linspace = matches!(grid, Self::DdimLinspace { .. });
-                let trailing = matches!(grid, Self::EulerTrailing { .. });
+                let trailing =
+                    matches!(grid, Self::EulerTrailing { .. } | Self::DdimTrailing { .. });
                 let (alpha, offset, euler, terminal_one) = match grid {
                     Self::Euler { alpha, offset } => (alpha, offset, true, false),
                     Self::EulerTrailing { alpha } => (alpha, 0, true, false),
-                    Self::DdimLinspace {
+                    Self::DdimTrailing {
+                        alpha,
+                        terminal_one,
+                    }
+                    | Self::DdimLinspace {
                         alpha,
                         terminal_one,
                     } => (alpha, 0, false, terminal_one),
@@ -551,10 +561,15 @@ impl Grid {
                     (t, prior)
                 } else if trailing {
                     let next = op.onnx("Add", &[(&seq).into(), Input::I64(1)], &[])?;
-                    (
-                        trailing_time(&mut op, &next, n, &steps)?,
-                        trailing_time(&mut op, &seq, n, &steps)?,
-                    )
+                    let t = trailing_time(&mut op, &next, n, &steps)?;
+                    // Euler uses adjacent grid points. DDIM takes a fixed
+                    // training stride even across unevenly spaced points.
+                    let prior = if euler {
+                        trailing_time(&mut op, &seq, n, &steps)?
+                    } else {
+                        op.sub(&t, &stride)?
+                    };
+                    (t, prior)
                 } else {
                     let base = op.mul(&seq, &stride)?;
                     let t = op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?;

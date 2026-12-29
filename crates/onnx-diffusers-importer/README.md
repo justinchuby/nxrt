@@ -366,8 +366,10 @@ Select the source-free workflow to omit the source and strength. Use the latent-
 export below when the source snapshot has no encoder weights.
 
 Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, discrete Euler, or flow
-matching. DDIM supports leading and linspace spacing. It rounds linspace
-model times to the nearest integer with ties to even. The DDIM update uses
+matching. DDIM supports leading, trailing and linspace spacing. For training
+length N and S inference steps, trailing step i (zero-based) uses
+`round((S - i) * N / S) - 1`. Trailing and linspace round to the nearest
+integer with ties to even. The DDIM update uses
 the training length divided by the requested steps, rounded down, as its
 stride even when the gap to the next model time differs.
 Euler supports leading, trailing and the default linspace spacing.
@@ -577,7 +579,7 @@ width. Image encoding, the sampler and video decoding are separate stages.
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local
 `DDIMPipeline` with `UNet2DModel` and an unclipped epsilon
-`DDIMScheduler` with leading or linspace spacing. Supply a UINT64 `seed` or standard normal FP32 `noise`
+`DDIMScheduler` with leading, trailing or linspace spacing. Supply a UINT64 `seed` or standard normal FP32 `noise`
 in [batch,3,height,width]. Read FP32 `image` in [0,1] with the same shape.
 Optional INT64 controls `batch`, `height` and `width` override the export
 defaults for a seeded request. Explicit noise determines omitted extents

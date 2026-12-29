@@ -16,6 +16,8 @@ pub(super) fn checkpoint(xl: bool, dtype: &str) -> TempDir {
     });
     let cross = if xl { 24 } else { 8 };
     let mut c = json!({"_class_name":"UNet2DConditionModel","in_channels":4,"out_channels":4,"norm_num_groups":1,"norm_eps":1e-5,"attention_head_dim":[2,2],"layers_per_block":1,"cross_attention_dim":cross,"block_out_channels":[4,8],"down_block_types":["CrossAttnDownBlock2D","DownBlock2D"],"up_block_types":["UpBlock2D","CrossAttnUpBlock2D"]});
+    // Diffusers save_pretrained writes the default explicitly.
+    c["dropout"] = json!(0.0);
     if xl {
         write(
             root.path(),
@@ -171,6 +173,7 @@ fn incompatible_conditioning_and_unknown_features_fail_closed() {
         ("addition_time_embed_dim", json!(8)),
         ("attention_head_dim", json!([3, 2])),
         ("new_feature", json!(true)),
+        ("dropout", json!(0.1)),
         ("use_linear_projection", json!(false)),
         ("transformer_layers_per_block", json!([1, 1])),
     ] {
