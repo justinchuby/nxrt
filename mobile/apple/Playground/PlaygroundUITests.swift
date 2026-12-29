@@ -382,9 +382,15 @@ extension PlaygroundUITests {
     app.buttons["placement"].tap()
     app.buttons["Require Drift Metal"].tap()
     #endif
-    app.buttons["Run locally"].tap()
+    app.buttons["Check placement"].tap()
     let result = app.staticTexts["modelResult"]
     XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertTrue(result.label.contains("Placement prepared"), result.label)
+    XCTAssertTrue(result.label.contains("Execution and peak memory unverified"))
+    XCTAssertFalse(result.label.contains("Y · [1]"))
+    app.buttons["Run locally"].tap()
+    let inferred = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Y · [1]"), object: result)
+    XCTAssertEqual(XCTWaiter.wait(for: [inferred], timeout: 10), .completed)
     #if TEST_DRIFT_METAL
     XCTAssertTrue(result.label.contains("Provider · ml_drift"), result.label)
     #else

@@ -38,7 +38,10 @@ class DriftTest {
             val reference = Session.open(file.absolutePath).use { run(it) }
             check(reference.first().getValue("y").toFloatArray().first() == 1.25f)
             Session.open(file.absolutePath, placement = PlacementPolicy.RequireDriftGles).use { drift ->
-                check(drift.placement().fallbackReason == null && drift.executionRegion(0).provider == "ml_drift")
+                val evidence = drift.preparationReport()
+                check(evidence.requestedPlacement === PlacementPolicy.RequireDriftGles)
+                check(evidence.unresolvedInputs.map { it.name }.toSet() == setOf("pk", "pv"))
+                check(evidence.placement.fallbackReason == null && evidence.regions.first().provider == "ml_drift")
                 run(drift).forEachIndexed { step, result ->
                     for (name in names) {
                         val actual = result.getValue(name).toFloatArray()

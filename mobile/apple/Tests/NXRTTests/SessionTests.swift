@@ -73,8 +73,10 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
     #expect(source.signature.outputs.first?.shape == declared)
     #expect(declared == (replacement.isEmpty ? [] : [-1, 4]))
     let session = try await Session.load(url)
-    let signature = try await session.signature()
+    let evidence = try await session.preparationReport()
+    let signature = evidence.signature
     await session.close()
+    #expect(evidence.unresolvedInputs.count == (replacement.isEmpty ? 0 : 1))
     let shape = try #require(signature.inputs.first?.shape)
     #expect(signature.outputs.first?.shape == shape)
     if replacement.isEmpty {
@@ -171,11 +173,16 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   }
   await #expect(throws: NXRTError.self) { try await Session.load(missing, placement: .prefer(.coreML)) }
   let cpu = try await Session.load(fixture, placement: .require(.cpu))
-  let plan = try await cpu.placement()
+  let evidence = try await cpu.preparationReport()
+  let plan = evidence.placement
   let region = try await cpu.executionRegion(at: 0)
   await #expect(throws: NXRTError.self) { try await cpu.executionRegion(at: -1) }
   await #expect(throws: NXRTError.self) { try await cpu.executionRegion(at: 1) }
   await cpu.close()
+  #expect(evidence.regions.first?.provider == region.provider)
+  #expect(evidence.omittedRegions == 0)
+  #expect(evidence.summary.contains("Execution and peak memory unverified"))
+  #expect(evidence.runtimeVersion == Session.runtimeVersion)
   #expect(!region.provider.isEmpty)
   #expect(region.device == "cpu" && region.deviceIndex == 0)
   #expect(region.sourceNodes == (plan.regions == nil ? nil : 1))
@@ -186,7 +193,11 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   await #expect(throws: NXRTError.self) { try await cpu.placement() }
 
   let model = try await Session.load(fixture, diagnostics: true, placement: .prefer(.coreML))
-  let fallback = try await model.placement()
+  let partial = try await model.preparationReport()
+  #expect(partial.requestedPlacement == .prefer(.coreML))
+  #expect(partial.summary.contains("Partial · CPU fallback"))
+  #expect(try await model.diagnostics().successfulRuns == 0)
+  let fallback = partial.placement
   let output = try await model.run(["X": input], outputs: ["Y"])
   let stats = try await model.diagnostics()
   await model.close()

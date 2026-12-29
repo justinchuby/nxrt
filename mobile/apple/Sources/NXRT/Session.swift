@@ -86,7 +86,11 @@ public final class Session: Sendable {
   public static var runtimeVersion: String { String(cString: nxrt_get_version_string()) }
   private let worker = Worker()
 
-  private init() {}
+  public let requestedPlacement: PlacementPolicy
+
+  private init(placement: PlacementPolicy) {
+    requestedPlacement = placement
+  }
 
   /// maxLoadBytes tightens loader limits on source, expanded protobuf and inline tensors.
   /// It does not limit external mappings or execution memory.
@@ -101,7 +105,7 @@ public final class Session: Sendable {
       throw NXRTError(
         "Expected a local ONNX file URL without NUL bytes. Download the file before loading it.")
     }
-    let session = Session()
+    let session = Session(placement: placement)
     try await session.worker.start(release: { nxrt_release_session($0) }) {
       var handle: OpaquePointer?
       if diagnostics || maxLoadBytes != nil || placement != .automatic || admission != nil {

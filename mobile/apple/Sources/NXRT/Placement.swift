@@ -63,3 +63,55 @@ public struct ExecutionRegion: Sendable {
     sourceNodes = value.source_nodes < 0 ? nil : value.source_nodes
   }
 }
+
+/// Immutable evidence from one prepared session. No feeds are bound and no
+/// inference is requested. Provider diagnostics can contain local paths.
+public struct PreparationReport: Sendable {
+  public let runtimeVersion: String
+  public let requestedPlacement: PlacementPolicy
+  public let signature: ModelSignature
+  public let placement: SessionPlacement
+  /// Bounded preview in partition order. Use executionRegion for the full list.
+  public let regions: [ExecutionRegion]
+  public var omittedRegions: Int64 { (placement.regions ?? 1) - Int64(regions.count) }
+
+  /// Unknown rank, type or at least one unbound dimension. Scalars are concrete.
+  public var unresolvedInputs: [ModelPort] {
+    signature.inputs.filter { port in
+      guard port.dataType != 0, let shape = port.shape else { return true }
+      return shape.contains { $0 < 0 }
+    }
+  }
+
+  public var routeSummary: String {
+    var text = placement.mixed ? "Mixed devices" : "Device · \(placement.device):\(placement.deviceIndex)"
+    for region in regions {
+      text += "\nProvider · \(region.provider) · \(region.device):\(region.deviceIndex)"
+      if let nodes = region.sourceNodes { text += " · \(nodes) source nodes" }
+    }
+    if omittedRegions > 0 { text += "\n\(omittedRegions) more regions" }
+    if let count = placement.transfers { text += "\nPlanned transfers · \(count)" }
+    if let reason = placement.fallbackReason { text += "\nCPU fallback · \(reason)" }
+    return text
+  }
+
+  public var summary: String {
+    let status = placement.fallbackReason == nil ? "Placement prepared" : "Partial · CPU fallback"
+    let next = unresolvedInputs.isEmpty ? "Run with representative inputs." :
+      "Resolve input types or shapes (\(unresolvedInputs.count)) before running."
+    return "\(status) · NXRT \(runtimeVersion)\n\(routeSummary)\nExecution and peak memory unverified. \(next)"
+  }
+}
+
+extension Session {
+  /// Read the plan without enabling diagnostics or allocating input tensors.
+  public func preparationReport() async throws -> PreparationReport {
+    let plan = try await placement()
+    var preview: [ExecutionRegion] = []
+    for index in 0..<min(plan.regions ?? 1, 8) {
+      preview.append(try await executionRegion(at: Int(index)))
+    }
+    return try await PreparationReport(runtimeVersion: Self.runtimeVersion, requestedPlacement: requestedPlacement,
+                                       signature: signature(), placement: plan, regions: preview)
+  }
+}

@@ -43,6 +43,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+private enum class Inspection { Source, Placement, Run, Measure }
+
 private val devicePolicies = listOf(
     "Automatic" to PlacementPolicy.Automatic,
     "CPU only" to PlacementPolicy.Require(ExecutionDevice.CPU),
@@ -431,9 +433,10 @@ internal fun Models(lifecycle: Lifecycle) {
         if (uri != null) start { refresh(library.install(null, uri)) }
     }
 
-    fun inspect(run: Boolean, measure: Boolean = false) = start {
+    fun inspect(mode: Inspection) = start {
+        val measure = mode == Inspection.Measure
         val slot = checkNotNull(selectedEntry)
-        if (!run) {
+        if (mode == Inspection.Source) {
             val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
             declaration = source
             ports = source.signature
@@ -449,20 +452,11 @@ internal fun Models(lifecycle: Lifecycle) {
             val before = if (measure) HostConditions(context, host) else null
             Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement, admission = host).use { session ->
                 ensureActive()
-                val plan = session.placement()
-                val route = if (plan.mixed) "Mixed devices" else "Device · ${plan.device}:${plan.deviceIndex}"
-                val detail = buildString {
-                    val assignments = plan.regions ?: 1L
-                    for (i in 0L until minOf(assignments, 8L)) {
-                        val region = session.executionRegion(i)
-                        append("\nProvider · ${region.provider} · ${region.device}:${region.deviceIndex}")
-                        region.sourceNodes?.let { append(" · $it source nodes") }
-                    }
-                    if (assignments > 8) append("\n${assignments - 8} more regions")
-                    plan.transfers?.let { append("\nPlanned transfers · $it") }
-                    plan.fallbackReason?.let { append("\nCPU fallback · $it") }
+                val evidence = session.preparationReport()
+                if (mode == Inspection.Placement) {
+                    return@use Triple(source.signature, evidence.summary, null)
                 }
-                val signature = source.usingDefaults(session.signature())
+                val signature = source.usingDefaults(evidence.signature)
                 val tensors = feeds(signature, inputs, axis)
                 val names = signature.outputs.map { it.name }
                 val samples = mutableListOf<Long>()
@@ -478,7 +472,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         samples.add(checkNotNull(snapshot.lastRunNanoseconds))
                         last = snapshot
                     }
-                    if (index == count - 1) text = "$route$detail\n${preview(outputs)}"
+                    if (index == count - 1) text = "${evidence.routeSummary}\n${preview(outputs)}"
                 }
                 Triple(signature, text, last?.let {
                     Measurement(it, samples, checkNotNull(before), HostConditions(context, host))
@@ -538,7 +532,7 @@ internal fun Models(lifecycle: Lifecycle) {
             }
             Text(slot.label)
             slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Button({ inspect(false) }, enabled = idle) { Text("Inspect model") }
+            Button({ inspect(Inspection.Source) }, enabled = idle) { Text("Inspect model") }
             TextButton({
                 start {
                     withContext(Dispatchers.IO) { slot.delete() }
@@ -622,8 +616,10 @@ internal fun Models(lifecycle: Lifecycle) {
                 if (policy.second.device == ExecutionDevice.QNN) {
                     Text("This build has no QNN provider. Prefer allows CPU fallback. Require rejects the run.")
                 }
-                Button({ inspect(true) }, enabled = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Run locally") }
-                OutlinedButton({ inspect(true, measure = true) }, enabled = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Measure 5 runs") }
+                val ready = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))
+                OutlinedButton({ inspect(Inspection.Placement) }, enabled = ready) { Text("Check placement") }
+                Button({ inspect(Inspection.Run) }, enabled = ready) { Text("Run locally") }
+                OutlinedButton({ inspect(Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)

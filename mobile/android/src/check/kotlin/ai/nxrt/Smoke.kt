@@ -49,7 +49,11 @@ fun smoke(path: String) {
     Session.open(path, placement = PlacementPolicy.Require(ExecutionDevice.CPU)).use {
         val plan = it.placement()
         check(plan.device == "cpu" && !plan.mixed && plan.fallbackReason == null)
+        val evidence = it.preparationReport()
+        check(evidence.runtimeVersion == Session.runtimeVersion && evidence.unresolvedInputs.isEmpty())
+        check(evidence.omittedRegions == 0L && evidence.summary.contains("Execution and peak memory unverified"))
         val region = it.executionRegion(0)
+        check(evidence.regions.single().provider == region.provider)
         check(region.provider.isNotBlank() && region.device == "cpu" && region.deviceIndex == 0L)
         check(region.sourceNodes == plan.regions?.let { 1L })
         failure<IllegalArgumentException>("nonnegative") { it.executionRegion(-1) }
@@ -58,6 +62,9 @@ fun smoke(path: String) {
     Session.open(path, diagnostics = true, placement = prefer).use {
         val plan = it.placement()
         check(plan.device == "cpu" && plan.deviceIndex == 0L && !plan.mixed)
+        check(it.preparationReport().requestedPlacement === prefer)
+        check(it.preparationReport().summary.contains("Partial · CPU fallback"))
+        check(it.diagnostics().successfulRuns == 0L)
         check(plan.fallbackReason.orEmpty().contains("Qnn") && it.diagnostics().fallback)
         val x = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
         check(it.run(mapOf("X" to x), listOf("Y")).getValue("Y").toFloatArray().last() == 3f)
