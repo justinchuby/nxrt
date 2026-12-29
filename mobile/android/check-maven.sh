@@ -14,20 +14,22 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
-mkdir -p "$work/src/main/assets" "$work/src/hub/assets" build/consumer
-cp ../native/{relu,history,accumulator}.onnx.textproto "$work/src/main/assets/"
-cp ../native/{external,history}.nxrtpackage "$work/src/main/assets/"
+mkdir -p "$work/src/sdkChecks/assets" "$work/src/hub/assets" build/consumer
+cp ../native/{relu,history,accumulator}.onnx.textproto "$work/src/sdkChecks/assets/"
+cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
 cp ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
 mkdir -p "$work/src/genai/assets/tiny-llm"
 cp ../native/generation.nxrtpackage "$work/src/genai/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
-cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/main/kotlin/"
+cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
+baseline=build/consumer/empty.apk
+cp "$work/build/outputs/apk/empty/release/consumer-empty-release.apk" "$baseline"
 for variant in core hub text hubText genai; do
     artifact=${variant/hubText/hub-text}
     apk="build/consumer/$variant.apk"
     cp "$work/build/outputs/apk/$variant/release/consumer-$variant-release.apk" "$apk"
-    python3 check-artifact.py "$variant" "$repo/ai/nxrt/nxrt-$artifact/$version/nxrt-$artifact-$version.aar" "$apk"
+    python3 check-artifact.py "$variant" "$repo/ai/nxrt/nxrt-$artifact/$version/nxrt-$artifact-$version.aar" "$apk" "$baseline"
     "${ANDROID_HOME:?}/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
     if [[ -n "${ANDROID_SERIAL:-}" ]]; then
         adb -s "$ANDROID_SERIAL" install -r "$apk"
