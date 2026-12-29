@@ -53,6 +53,14 @@ without an installed graph is an error. Only `DeviceGraphReplayResult::NotExecut
 permits a retry after a replay request. A retired executable may already
 have completed the step.
 
+A whole replay and a replay with eager segments both wait for the final
+submission and consume its validation receipt before returning success.
+Only eager runs with persistent outputs may defer validation to an output
+read. A launch failure revokes the schedule immediately. The executor
+retires the executable after the same fence, including when an eager suffix
+finished a changed control-flow branch. If completion cannot be confirmed,
+keep the bindings alive until reset succeeds.
+
 On a routed plan, capture, replay, reset and changes to lane recordings
 first resolve outstanding transfers and Native validation and check Device
 fences without opening a stream. A completion failure takes precedence

@@ -365,8 +365,7 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
             executor.validate_binding_domain(binding)?;
         }
-        let submission =
-            executor.begin_device_validation_submission_for_bindings(bindings, regional)?;
+        let submission = executor.begin_device_validation_submission(bindings, regional)?;
         let scope = Self::device(executor, bindings, regional, mode)?;
         Ok((scope, submission))
     }

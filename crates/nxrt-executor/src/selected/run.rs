@@ -61,6 +61,14 @@ pub(super) enum RunBoundary {
     ),
 }
 
+/// Only successful eager execution with persistent outputs can delegate
+/// completion to a binding read. A replay result is a publication boundary.
+pub(super) enum SubmissionBoundary {
+    Immediate,
+    BindingRead,
+    Replay,
+}
+
 struct Stage2RunState {
     plan: Option<DecodeViewPlan>,
     candidate: Option<DecodeViewPlan>,
@@ -103,21 +111,6 @@ impl Drop for RunInputScope<'_> {
 
 impl Executor {
     pub(super) fn begin_device_validation_submission(
-        &mut self,
-    ) -> Result<DeviceValidationSubmission> {
-        self.resolve_awaiting_validation()?;
-        self.workspace_completion = WorkspaceCompletion::Pending;
-        let registration = self
-            .validation_registration
-            .as_ref()
-            .expect("executor validation registration exists until Drop");
-        let submission = DeviceValidationSubmission::begin(&self.ep, registration)?;
-        submission.activate()?;
-        self.pending_device_validation = Some(submission.token());
-        Ok(submission)
-    }
-
-    pub(super) fn begin_device_validation_submission_for_bindings(
         &mut self,
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
@@ -303,13 +296,14 @@ impl Executor {
         // Reject missing/invalid inputs before issuing a default validation
         // receipt: no kernel work exists to validate on this early failure.
         // Binding callers retain their already-issued submission unchanged.
-        let (mut validation_submission, artifact_requirement) = match boundary {
+        let (validation_submission, artifact_requirement) = match boundary {
             RunBoundary::ControlFlow if nested => (None, None),
             RunBoundary::Replay(submission, requirement) => (Some(submission), Some(requirement)),
             RunBoundary::Eager(Some(submission)) => (Some(submission), None),
-            RunBoundary::ControlFlow | RunBoundary::Eager(None) | RunBoundary::Capture => {
-                (Some(self.begin_device_validation_submission()?), None)
-            }
+            RunBoundary::ControlFlow | RunBoundary::Eager(None) | RunBoundary::Capture => (
+                Some(self.begin_device_validation_submission(&mut [], &mut [])?),
+                None,
+            ),
         };
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
@@ -434,39 +428,28 @@ impl Executor {
             measure_activation_plan,
             outputs,
         );
-        let capture_unsettled =
-            matches!(&outcome, Err(RuntimeError::DeviceGraphCleanupFailed { .. }));
-        let validation = if validation_submission.is_none() || capture_unsettled {
-            drop(artifact_use);
-            Ok(())
-        } else {
-            // A scoped output may go straight to the next region. Its
-            // temporary binding can disappear without any caller read.
-            let defer_until_binding_read = external.lifetime == RunBindingLifetime::Persistent
-                && !self.graph.outputs().is_empty()
-                && mode != RunMode::Capture
-                && outcome.is_ok()
-                && self
-                    .graph
-                    .outputs()
-                    .iter()
-                    .all(|output| external.outputs.contains_key(output))
-                && !route_residency.is_required();
-            if artifact_use.is_some() {
-                let sync = self.ep.sync();
-                drop(artifact_use);
-                match sync {
-                    Ok(()) => self.finish_device_validation_boundary_after_sync(route_residency),
-                    Err(error) => Err(error.into()),
+        let outcome = if let Some(submission) = validation_submission {
+            let boundary = match mode {
+                RunMode::Replay => SubmissionBoundary::Replay,
+                RunMode::Eager
+                    if external.lifetime == RunBindingLifetime::Persistent
+                        && !self.graph.outputs().is_empty()
+                        && self
+                            .graph
+                            .outputs()
+                            .iter()
+                            .all(|output| external.outputs.contains_key(output)) =>
+                {
+                    SubmissionBoundary::BindingRead
                 }
-            } else {
-                drop(artifact_use);
-                self.finish_device_validation(defer_until_binding_read, route_residency)
-            }
+                _ => SubmissionBoundary::Immediate,
+            };
+            self.complete_submission(outcome, boundary, submission, artifact_use, route_residency)
+        } else {
+            // A lexical child shares its parent's validation receipt.
+            drop(artifact_use);
+            outcome
         };
-        if let Some(submission) = validation_submission.as_mut() {
-            submission.disarm();
-        }
         let unbound = self.unbind_borrowed_inputs();
         if streaming_transient {
             self.finish_streaming_transient_run(external);
@@ -475,27 +458,68 @@ impl Executor {
         if !decode_memo_eligible {
             self.scratch_resolved_shapes = resolved;
         }
-        if outcome.is_err() || validation.is_err() || unbound.is_err() {
+        if outcome.is_err() || unbound.is_err() {
             self.workspace_completion = WorkspaceCompletion::Pending;
         }
-        match (outcome, validation, unbound) {
-            (_, Err(e), _) => Err(e),
-            (Err(e), _, _) => Err(e),
-            (Ok(_), Ok(()), Err(e)) => Err(e),
-            (Ok(result), Ok(()), Ok(())) => Ok(result),
-        }
+        outcome.and_then(|result| unbound.map(|()| result))
     }
 
-    fn finish_device_validation(
+    /// Drain one submission before publishing its result or retiring its
+    /// addresses. Keep the artifact lease through the fence, then release it
+    /// before route residency can change at the validation boundary.
+    pub(super) fn complete_submission<T>(
         &mut self,
-        defer_until_binding_read: bool,
+        outcome: Result<T>,
+        boundary: SubmissionBoundary,
+        mut submission: DeviceValidationSubmission,
+        artifact_use: Option<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>,
         route_residency: ExecutorRouteResidency,
-    ) -> Result<()> {
-        if defer_until_binding_read && self.ep.defers_device_validation() {
-            self.workspace_completion = WorkspaceCompletion::AwaitingValidation;
-            return Ok(());
+    ) -> Result<T> {
+        if matches!(&outcome, Err(RuntimeError::DeviceGraphCleanupFailed { .. })) {
+            // Recording may still be active. Ordinary synchronization is unsafe.
+            submission.disarm();
+            return outcome;
         }
-        self.finish_device_validation_boundary_with(route_residency)
+        if matches!(boundary, SubmissionBoundary::BindingRead)
+            && outcome.is_ok()
+            && artifact_use.is_none()
+            && !route_residency.is_required()
+            && self.ep.defers_device_validation()
+        {
+            self.workspace_completion = WorkspaceCompletion::AwaitingValidation;
+            submission.disarm();
+            return outcome;
+        }
+
+        let replay = matches!(boundary, SubmissionBoundary::Replay);
+        self.workspace_completion = WorkspaceCompletion::Pending;
+        let sync = self.ep.sync();
+        drop(artifact_use);
+        if replay && (outcome.is_err() || sync.is_err()) {
+            // A prefix may have launched. Even a failed fence or retirement
+            // must leave no schedule that can launch the executable again.
+            self.cap_mut().capture_schedule = None;
+        }
+        let completion = sync
+            .map_err(RuntimeError::from)
+            .and_then(|()| self.finish_device_validation_boundary_after_sync(route_residency))
+            .and_then(|()| {
+                if replay && self.cap().capture_schedule.is_none() {
+                    self.retire_synchronized_graph()?;
+                }
+                Ok(())
+            });
+        submission.disarm();
+        if outcome.is_err() || completion.is_err() {
+            self.workspace_completion = WorkspaceCompletion::Pending;
+        }
+        match (outcome, completion) {
+            (Err(error), Err(cleanup)) if replay => {
+                Err(RuntimeError::device_graph_cleanup_failed(error, cleanup))
+            }
+            (_, Err(error)) => Err(error),
+            (result, Ok(())) => result,
+        }
     }
 
     pub fn finish_device_validation_boundary(&mut self) -> Result<()> {
@@ -534,7 +558,7 @@ impl Executor {
         self.finish_device_validation_boundary_after_sync(route_residency)
     }
 
-    pub(super) fn finish_device_validation_boundary_after_sync(
+    fn finish_device_validation_boundary_after_sync(
         &mut self,
         route_residency: ExecutorRouteResidency,
     ) -> Result<()> {
@@ -1469,32 +1493,16 @@ impl Executor {
                         )),
                     )));
                 };
-                match self.run_plan_segmented(
+                // A branch flip runs the suffix eagerly. Leave the stale
+                // schedule out so completion retires it after the last launch.
+                if self.run_plan_segmented(
                     &mut schedule,
                     RunMode::Replay,
                     resolved,
                     outer_scope,
                     external,
-                ) {
-                    Ok(true) => {
-                        self.cap_mut().capture_schedule = Some(schedule);
-                    }
-                    Ok(false) => {
-                        // A control-flow branch flip changed a seeded output shape:
-                        // the remaining plan already ran eagerly this step (correct
-                        // token), but the installed segments are stale. Retire the
-                        // device graph so the caller re-warms and re-captures for the
-                        // new branch. `capture_schedule` stays `None`.
-                        self.reset_device_graph()?;
-                    }
-                    Err(error) => {
-                        // Retire the installed graph on replay failure so the
-                        // missing schedule can never leave a stale token active.
-                        return Err(match self.reset_device_graph() {
-                            Ok(_) => error,
-                            Err(reset) => RuntimeError::device_graph_cleanup_failed(error, reset),
-                        });
-                    }
+                )? {
+                    self.cap_mut().capture_schedule = Some(schedule);
                 }
             }
         }
