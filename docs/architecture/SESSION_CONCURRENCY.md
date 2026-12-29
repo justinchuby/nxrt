@@ -645,7 +645,7 @@ rather than treating Rule A as complete.
 
 The engine no longer extends a borrowed `&Session` to `'static` for persistent
 decode runners. `DecodeSession`, `StaticCacheDecodeSession`,
-`MtpDecodeSession`, and `Eagle3DecodeSession` use the same named borrowed/shared
+and `ProposalSession` use the same named borrowed/shared
 session owner: the shared form retains `Arc<Session>`, while each runner still
 owns its own mutable `IoBinding`, allocator, device values, KV/cache state, and
 graph-capture state. `Arc` preserves the stable pointee address that the old box

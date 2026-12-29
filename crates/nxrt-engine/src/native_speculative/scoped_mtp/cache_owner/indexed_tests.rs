@@ -69,7 +69,7 @@ fn load(
     config: &ResolvedMtpConfig,
 ) -> anyhow::Result<(
     Arc<NativeProposerGraph>,
-    MtpDecodeSession<'static>,
+    ProposalSession<'static, RecurrentHead>,
     CacheOwner,
 )> {
     let head = NativeProposerGraph::load(NativeProposerGraphLoad {
@@ -85,7 +85,7 @@ fn load(
     })?;
     head.bind_semantic_payload_scope(f.scope.clone())?;
     head.bind_scoped_host_inputs()?;
-    let session = MtpDecodeSession::from_executor_with_state_bindings(
+    let session = ProposalSession::<RecurrentHead>::from_executor_with_state_bindings(
         head.executor(),
         MtpDecodeOptions {
             kv_mode: ProposalCacheMode::GrowCache,

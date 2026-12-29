@@ -7,20 +7,17 @@
 
 #![allow(clippy::arc_with_non_send_sync)]
 
+use crate::ProposalSession;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
 use nxrt_metadata::ProposalCacheMode;
 use nxrt_mobius::proposal::eagle3::Eagle3DecodeOptions;
-use nxrt_mobius::proposal::{
-    CachePair,
-    eagle3::{Eagle3HeadSignature, detect_eagle3_head},
-};
+use nxrt_mobius::proposal::eagle3::{Eagle3HeadSignature, Eagle3Io, detect_eagle3_head};
 #[cfg(test)]
-use nxrt_model_io::GraphIo;
-use nxrt_model_io::{
-    DataType, ModelIoError, Result, TensorInfo, Value, interop::ProposerGraphExecution,
-};
+use nxrt_model_io::{DataType, GraphIo, TensorInfo};
+use nxrt_model_io::{ModelIoError, Result, Value, interop::ProposerGraphExecution};
 
 /// Outputs from one EAGLE-3 draft-head forward.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,82 +28,13 @@ pub struct Eagle3StepOutput {
     pub hidden: Vec<f32>,
 }
 
-/// Immutable, provider-bound draft-cache ownership. This includes every retained
-/// KV Value; kernel state remains owned by the graph execution adapter.
-#[derive(Clone)]
-pub struct Eagle3PastSnapshot {
-    origin: Arc<()>,
-    kv: Arc<HashMap<String, Arc<Value>>>,
-    len: usize,
-}
-/// Read-only view of retained KV. It cannot expose Value's mutable methods.
-pub struct Eagle3PastTensor<'a> {
-    value: &'a Value,
-}
-impl Eagle3PastTensor<'_> {
-    pub fn shape(&self) -> &[i64] {
-        self.value.shape()
-    }
-    pub fn dtype(&self) -> DataType {
-        self.value.dtype()
-    }
-    pub fn as_raw_bytes(&self) -> Result<&[u8]> {
-        self.value.as_raw_bytes()
-    }
-}
-impl Eagle3PastSnapshot {
-    pub fn shares_cache_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.origin, &other.origin) && Arc::ptr_eq(&self.kv, &other.kv)
-    }
-
-    pub fn tensors(&self) -> impl Iterator<Item = (&str, Eagle3PastTensor<'_>)> {
-        self.kv.iter().map(|(name, value)| {
-            (
-                name.as_str(),
-                Eagle3PastTensor {
-                    value: value.as_ref(),
-                },
-            )
-        })
-    }
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    pub fn payload_bytes(&self) -> Result<u64> {
-        self.kv.values().try_fold(0u64, |total, value| {
-            total
-                .checked_add(value.as_raw_bytes()?.len() as u64)
-                .ok_or_else(|| {
-                    ModelIoError::InvalidArgument(
-                        "EAGLE-3 retained KV byte count overflows; restore a smaller prefix".into(),
-                    )
-                })
-        })
-    }
-}
-/// Stateful runner for one EAGLE-3 draft-head forward at a time.
-pub struct Eagle3DecodeSession<'a> {
-    session: Box<dyn ProposerGraphExecution + 'a>,
+/// Admitted feature fusion and recycling bindings.
+pub struct FeatureDraft {
     signature: Eagle3HeadSignature,
-    mode: ProposalCacheMode,
-    batch_size: i64,
-    kv_pairs: Vec<CachePair>,
-    current_kv: Arc<HashMap<String, Arc<Value>>>,
-    origin: Arc<()>,
-    kv_len: usize,
-    embeds_input: String,
-    fused_hidden_input: String,
-    recycled_hidden_input: String,
-    mask_input: Option<String>,
-    position_input: Option<String>,
-    logits_output: String,
-    hidden_output: String,
+    io: Eagle3Io,
 }
 
-impl<'a> Eagle3DecodeSession<'a> {
+impl<'a> ProposalSession<'a, FeatureDraft> {
     /// Admit an actual graph backend under the same declared EAGLE port contract.
     pub fn from_executor(
         session: Box<dyn ProposerGraphExecution + 'a>,
@@ -120,33 +48,17 @@ impl<'a> Eagle3DecodeSession<'a> {
         }
         let (signature, kv_pairs, io) = detect_eagle3_head(session.as_ref()).map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?.ok_or_else(|| ModelIoError::InvalidArgument(
             "EAGLE-3 head requires declared inputs_embeds, fused_hidden, recycled_hidden, draft_logits and next_hidden ports; repair the exported graph contract".into()))?;
-        Ok(Self {
+        Ok(Self::bind(
             session,
-            signature,
-            mode: options.kv_mode,
-            batch_size: options.batch_size,
+            FeatureDraft { signature, io },
+            options.kv_mode,
+            options.batch_size,
             kv_pairs,
-            current_kv: Arc::new(HashMap::new()),
-            origin: Arc::new(()),
-            kv_len: 0,
-            embeds_input: io.embeds_input,
-            fused_hidden_input: io.fused_hidden_input,
-            recycled_hidden_input: io.recycled_hidden_input,
-            mask_input: io.mask_input,
-            position_input: io.position_input,
-            logits_output: io.logits_output,
-            hidden_output: io.hidden_output,
-        })
+        ))
     }
-
     /// The introspected head signature.
     pub fn signature(&self) -> &Eagle3HeadSignature {
-        &self.signature
-    }
-
-    /// Selected draft-cache strategy.
-    pub fn mode(&self) -> ProposalCacheMode {
-        self.mode
+        &self.head.signature
     }
 
     /// Host descriptor storage retained by one cache map/boundary. Tensor
@@ -191,7 +103,7 @@ impl<'a> Eagle3DecodeSession<'a> {
         let fail = || {
             ModelIoError::InvalidArgument("EAGLE-3 one-token host workspace overflows its declared port geometry; reduce its hidden/vocabulary dimensions or cache".into())
         };
-        let signature = &self.signature;
+        let signature = &self.head.signature;
         // Three input-value buffers coexist with returned logits/hidden rows.
         // Materializing the last row transiently holds one additional full row.
         let floats = signature
@@ -205,12 +117,12 @@ impl<'a> Eagle3DecodeSession<'a> {
         let float_bytes = floats
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or_else(fail)?;
-        let mask = if self.mask_input.is_some() {
-            self.kv_len.checked_add(1).ok_or_else(fail)?
+        let mask = if self.head.io.mask_input.is_some() {
+            self.past_len().checked_add(1).ok_or_else(fail)?
         } else {
             0
         };
-        let positions = usize::from(self.position_input.is_some());
+        let positions = usize::from(self.head.io.position_input.is_some());
         // from_slice_i64 copies each freshly authored mask/position vector.
         let integer_peak = mask.checked_mul(2).ok_or_else(fail)?.max(
             mask.checked_add(positions.checked_mul(2).ok_or_else(fail)?)
@@ -222,7 +134,7 @@ impl<'a> Eagle3DecodeSession<'a> {
         let ports = self
             .kv_pairs
             .len()
-            .checked_add(3 + usize::from(self.mask_input.is_some()) + positions)
+            .checked_add(3 + usize::from(self.head.io.mask_input.is_some()) + positions)
             .ok_or_else(fail)?;
         let input_descriptors = ports
             .checked_mul(2)
@@ -251,99 +163,6 @@ impl<'a> Eagle3DecodeSession<'a> {
             .and_then(|n| n.checked_add(self.cache_descriptor_bytes().ok()?))
             .ok_or_else(fail)
     }
-    /// Capture values without copying or detaching their actual storage owners.
-    pub fn snapshot_past(&self) -> Eagle3PastSnapshot {
-        Eagle3PastSnapshot {
-            origin: self.origin.clone(),
-            kv: self.current_kv.clone(),
-            len: self.kv_len,
-        }
-    }
-    pub fn validate_past(&self, snapshot: &Eagle3PastSnapshot) -> Result<()> {
-        if !Arc::ptr_eq(&self.origin, &snapshot.origin) {
-            return Err(ModelIoError::InvalidArgument("EAGLE-3 cache belongs to another actual head runner; restore through its original provider or a validated portable import".into()));
-        }
-        if snapshot.kv.len()
-            != if snapshot.len == 0 || self.mode == ProposalCacheMode::HiddenThreaded {
-                0
-            } else {
-                self.kv_pairs.len()
-            }
-        {
-            return Err(ModelIoError::InvalidArgument("EAGLE-3 cache inventory differs from its materialized cursor; restore a complete boundary".into()));
-        }
-        for pair in &self.kv_pairs {
-            if let Some(value) = snapshot.kv.get(&pair.past)
-                && (value.dtype() != pair.input.dtype
-                    || value.shape().len() != pair.input.shape.len()
-                    || value.shape()[pair.seq_axis] != i64::try_from(snapshot.len).map_err(|_|ModelIoError::InvalidArgument("EAGLE-3 cache cursor exceeds signed tensor dimensions; restore a smaller prefix".into()))?
-                    || pair.input.shape.iter().enumerate().any(|(axis,&dim)|axis!=pair.seq_axis&&dim>0&&value.shape()[axis]!=dim))
-                {
-                    return Err(ModelIoError::InvalidArgument(format!(
-                        "EAGLE-3 cache '{}' shape/dtype differs from its declared head contract; restore an intact boundary",
-                        pair.past
-                    )));
-            }
-        }
-        Ok(())
-    }
-    pub fn restore_past(&mut self, snapshot: &Eagle3PastSnapshot) -> Result<()> {
-        self.validate_past(snapshot)?;
-        self.current_kv = snapshot.kv.clone();
-        self.kv_len = snapshot.len;
-        Ok(())
-    }
-    /// Current internal draft-cache length.
-    pub fn past_len(&self) -> usize {
-        self.kv_len
-    }
-
-    /// Drop all internal draft state.
-    pub fn reset(&mut self) {
-        self.current_kv = Arc::new(HashMap::new());
-        self.kv_len = 0;
-    }
-
-    /// Rewind the internal draft cache to an accepted prefix.
-    pub fn rewind(&mut self, target_len: usize) -> Result<()> {
-        if target_len > self.kv_len {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "cannot rewind EAGLE-3 cache from {} to larger length {}",
-                self.kv_len, target_len
-            )));
-        }
-        if self.mode == ProposalCacheMode::HiddenThreaded {
-            self.kv_len = target_len;
-            return Ok(());
-        }
-        if target_len == 0 {
-            self.reset();
-            return Ok(());
-        }
-        let mut rewound = HashMap::with_capacity(self.current_kv.len());
-        for pair in &self.kv_pairs {
-            let value = self.current_kv.get(&pair.past).ok_or_else(|| {
-                ModelIoError::InvalidArgument(format!("missing EAGLE-3 KV tensor '{}'", pair.past))
-            })?;
-            let mut shape = value.shape().to_vec();
-            shape[pair.seq_axis] = i64::try_from(target_len)
-                .map_err(|_| ModelIoError::InvalidArgument("rewind length exceeds i64".into()))?;
-            let prefix_is_contiguous = shape.iter().take(pair.seq_axis).all(|&dim| dim == 1);
-            if !prefix_is_contiguous {
-                return Err(ModelIoError::InvalidArgument(
-                    "EAGLE-3 KV rewind requires a leading batch of 1".into(),
-                ));
-            }
-            rewound.insert(
-                pair.past.clone(),
-                Arc::new(Value::alias_with_shape(Arc::clone(value), &shape)?),
-            );
-        }
-        self.current_kv = Arc::new(rewound);
-        self.kv_len = target_len;
-        Ok(())
-    }
-
     /// Run one draft-head forward.
     ///
     /// Inputs are row-major tensors with shapes `[1, T, H]`, `[1, T, F]`,
@@ -355,7 +174,7 @@ impl<'a> Eagle3DecodeSession<'a> {
         recycled_hidden: &[f32],
         position_start: i64,
     ) -> Result<Eagle3StepOutput> {
-        let hidden = self.signature.hidden_size;
+        let hidden = self.head.signature.hidden_size;
         if inputs_embeds.is_empty() || !inputs_embeds.len().is_multiple_of(hidden) {
             return Err(ModelIoError::InvalidArgument(format!(
                 "inputs_embeds length {} must be a non-zero multiple of hidden {hidden}",
@@ -369,7 +188,7 @@ impl<'a> Eagle3DecodeSession<'a> {
             ));
         }
         let expected_fused = seq_len
-            .checked_mul(self.signature.fused_hidden_size)
+            .checked_mul(self.head.signature.fused_hidden_size)
             .ok_or_else(|| {
                 ModelIoError::InvalidArgument(
                     "EAGLE-3 sequence/fused-hidden geometry overflows; reduce the proposal width"
@@ -380,7 +199,7 @@ impl<'a> Eagle3DecodeSession<'a> {
             return Err(ModelIoError::InvalidArgument(format!(
                 "fused_hidden length {} != sequence {seq_len} * fused hidden {}",
                 fused_hidden.len(),
-                self.signature.fused_hidden_size
+                self.head.signature.fused_hidden_size
             )));
         }
 
@@ -389,70 +208,35 @@ impl<'a> Eagle3DecodeSession<'a> {
         let embeds = Value::from_f32_slice_as(
             inputs_embeds,
             &[self.batch_size, seq_i64, hidden as i64],
-            self.signature.activation_dtype,
+            self.head.signature.activation_dtype,
         )?;
         let fused = Value::from_f32_slice_as(
             fused_hidden,
             &[
                 self.batch_size,
                 seq_i64,
-                self.signature.fused_hidden_size as i64,
+                self.head.signature.fused_hidden_size as i64,
             ],
-            self.signature.activation_dtype,
+            self.head.signature.activation_dtype,
         )?;
         let recycled = Value::from_f32_slice_as(
             recycled_hidden,
             &[self.batch_size, seq_i64, hidden as i64],
-            self.signature.activation_dtype,
+            self.head.signature.activation_dtype,
         )?;
 
-        let past = if self.mode == ProposalCacheMode::GrowCache {
-            self.kv_len
-        } else {
-            0
-        };
-        let total = past.checked_add(seq_len).ok_or_else(|| {
-            ModelIoError::InvalidArgument(
-                "EAGLE-3 cache/sequence length overflows; reduce the retained prefix".into(),
-            )
-        })?;
-        let mask = if self.mask_input.is_some() {
-            let data = vec![1i64; self.batch_size as usize * total];
-            Some(Value::from_slice_i64(
-                &data,
-                &[self.batch_size, total as i64],
-            )?)
-        } else {
-            None
-        };
-        let positions = if self.position_input.is_some() {
-            let mut data = Vec::with_capacity(self.batch_size as usize * seq_len);
-            for _ in 0..self.batch_size {
-                for offset in 0..seq_len as i64 {
-                    data.push(position_start + offset);
-                }
-            }
-            Some(Value::from_slice_i64(&data, &[self.batch_size, seq_i64])?)
-        } else {
-            None
-        };
-
+        let step = self.step_inputs(
+            seq_len,
+            position_start,
+            self.head.io.mask_input.as_deref(),
+            self.head.io.position_input.as_deref(),
+        )?;
         let mut inputs = vec![
-            (self.embeds_input.as_str(), &embeds),
-            (self.fused_hidden_input.as_str(), &fused),
-            (self.recycled_hidden_input.as_str(), &recycled),
+            (self.head.io.embeds_input.as_str(), &embeds),
+            (self.head.io.fused_hidden_input.as_str(), &fused),
+            (self.head.io.recycled_hidden_input.as_str(), &recycled),
         ];
-        if let (Some(name), Some(value)) = (self.mask_input.as_ref(), mask.as_ref()) {
-            inputs.push((name.as_str(), value));
-        }
-        if let (Some(name), Some(value)) = (self.position_input.as_ref(), positions.as_ref()) {
-            inputs.push((name.as_str(), value));
-        }
-        let kv = self.kv_inputs()?;
-        inputs.extend(
-            kv.iter()
-                .map(|(name, value)| (name.as_str(), value.as_ref())),
-        );
+        step.extend(&mut inputs);
         let outputs = self.session.run(&inputs)?;
         if outputs.len() != self.session.output_names().len() {
             return Err(ModelIoError::InvalidArgument(format!(
@@ -470,84 +254,36 @@ impl<'a> Eagle3DecodeSession<'a> {
         let mut logits = None;
         let mut next_hidden = None;
         for (name, value) in self.session.output_names().iter().zip(outputs) {
-            if *name == self.logits_output {
+            if *name == self.head.io.logits_output {
                 logits = Some(last_row_f32(
                     self.session.materialize_f32_on_host(&value)?,
-                    self.signature.draft_vocab_size,
+                    self.head.signature.draft_vocab_size,
                     seq_len,
-                    &self.logits_output,
+                    &self.head.io.logits_output,
                 )?);
-            } else if *name == self.hidden_output {
+            } else if *name == self.head.io.hidden_output {
                 next_hidden = Some(last_row_f32(
                     self.session.materialize_f32_on_host(&value)?,
-                    self.signature.hidden_size,
+                    self.head.signature.hidden_size,
                     seq_len,
-                    &self.hidden_output,
+                    &self.head.io.hidden_output,
                 )?);
             } else if let Some(past_name) = present_to_past.get(name.as_str()) {
                 next_kv.insert((*past_name).to_string(), Arc::new(value));
             }
         }
-        if self.mode == ProposalCacheMode::GrowCache {
-            let candidate = Eagle3PastSnapshot {
-                origin: self.origin.clone(),
-                kv: Arc::new(next_kv),
-                len: total,
-            };
-            self.validate_past(&candidate)?;
-            self.current_kv = candidate.kv;
-            self.kv_len = total;
-        }
-        Ok(Eagle3StepOutput {
+        let output = Eagle3StepOutput {
             logits: logits.ok_or_else(|| {
                 ModelIoError::InvalidArgument("EAGLE-3 head did not produce draft_logits".into())
             })?,
             hidden: next_hidden.ok_or_else(|| {
                 ModelIoError::InvalidArgument("EAGLE-3 head did not produce next_hidden".into())
             })?,
-        })
-    }
-
-    fn kv_inputs(&self) -> Result<Vec<(String, Arc<Value>)>> {
-        let mut inputs = Vec::with_capacity(self.kv_pairs.len());
-        for pair in &self.kv_pairs {
-            let value = if self.mode == ProposalCacheMode::GrowCache
-                && let Some(value) = self.current_kv.get(&pair.past)
-            {
-                Arc::clone(value)
-            } else {
-                Arc::new(empty_past_value(
-                    &pair.input,
-                    pair.seq_axis,
-                    self.batch_size,
-                )?)
-            };
-            inputs.push((pair.past.clone(), value));
-        }
-        Ok(inputs)
-    }
-}
-
-fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Result<Value> {
-    let mut shape = Vec::with_capacity(info.shape.len());
-    for (axis, &dim) in info.shape.iter().enumerate() {
-        let value = if axis == 0 {
-            batch_size
-        } else if axis == seq_axis {
-            0
-        } else if dim > 0 {
-            dim
-        } else {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "cannot infer static dimension {axis} for empty EAGLE-3 KV input '{}'",
-                info.name
-            )));
         };
-        shape.push(value);
+        self.commit_cache(step.total, next_kv)?;
+        Ok(output)
     }
-    Value::empty(&shape, info.dtype)
 }
-
 fn last_row_f32(data: Vec<f32>, width: usize, rows: usize, output: &str) -> Result<Vec<f32>> {
     let expected=rows.checked_mul(width).ok_or_else(||ModelIoError::InvalidArgument(format!("EAGLE-3 output '{output}' sequence/width element count overflows; reduce its proposal width")))?;
     if width == 0 || rows == 0 || data.len() != expected {
@@ -557,54 +293,6 @@ fn last_row_f32(data: Vec<f32>, width: usize, rows: usize, output: &str) -> Resu
         )));
     }
     Ok(data[data.len() - width..].to_vec())
-}
-
-impl Eagle3PastSnapshot {
-    pub fn tensor(&self, name: &str) -> Option<Eagle3PastTensor<'_>> {
-        self.kv.get(name).map(|value| Eagle3PastTensor {
-            value: value.as_ref(),
-        })
-    }
-}
-impl Eagle3DecodeSession<'_> {
-    pub fn batch_size(&self) -> i64 {
-        self.batch_size
-    }
-    pub fn cache_inputs(&self) -> impl Iterator<Item = (&str, DataType, &[i64], usize)> {
-        self.kv_pairs.iter().map(|pair| {
-            (
-                pair.past.as_str(),
-                pair.input.dtype,
-                pair.input.shape.as_slice(),
-                pair.seq_axis,
-            )
-        })
-    }
-    /// Construct a separate provider-bound capsule without mutating the live head.
-    /// The caller admits all tensor and map storage before entering this method.
-    pub fn import_past_snapshot(
-        &self,
-        len: usize,
-        tensors: Vec<(String, Value)>,
-    ) -> Result<Eagle3PastSnapshot> {
-        let mut kv = HashMap::new();
-        kv.try_reserve(tensors.len()).map_err(|error| ModelIoError::InvalidArgument(format!("EAGLE-3 imported cache map allocation failed after admission: {error}; release Host headroom or restore a smaller frame")))?;
-        for (name, value) in tensors {
-            if !self.kv_pairs.iter().any(|pair| pair.past == name) || kv.contains_key(&name) {
-                return Err(ModelIoError::InvalidArgument(format!(
-                    "EAGLE-3 imported cache '{name}' is undeclared or duplicated; restore the original complete cache inventory"
-                )));
-            }
-            kv.insert(name, Arc::new(value));
-        }
-        let snapshot = Eagle3PastSnapshot {
-            origin: self.origin.clone(),
-            kv: Arc::new(kv),
-            len,
-        };
-        self.validate_past(&snapshot)?;
-        Ok(snapshot)
-    }
 }
 
 #[cfg(test)]
@@ -674,14 +362,14 @@ mod backend_execution_tests {
     #[test]
     fn backend_executor_receives_complete_hidden_ports_and_failed_output_keeps_cache() -> Result<()>
     {
-        let mut decode = Eagle3DecodeSession::from_executor(
+        let mut decode = ProposalSession::<FeatureDraft>::from_executor(
             Box::new(head()),
             Eagle3DecodeOptions {
                 kv_mode: ProposalCacheMode::GrowCache,
                 ..Default::default()
             },
         )?;
-        let step = |decode: &mut Eagle3DecodeSession<'_>| {
+        let step = |decode: &mut ProposalSession<'_, FeatureDraft>| {
             decode.step(
                 &[1.0, 2.0],
                 &[3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
@@ -689,6 +377,13 @@ mod backend_execution_tests {
                 0,
             )
         };
+        // Reject overflowing positions before calling the backend or updating KV.
+        assert!(
+            decode
+                .step(&[1.; 4], &[1.; 12], &[1.; 4], i64::MAX)
+                .is_err()
+        );
+        assert_eq!(decode.past_len(), 0);
         assert_eq!(step(&mut decode)?.hidden, vec![4.0, 5.0]);
         assert_eq!(decode.past_len(), 1);
         assert!(
@@ -700,11 +395,39 @@ mod backend_execution_tests {
         assert_eq!(decode.past_len(), 1);
         step(&mut decode)?;
         assert_eq!(decode.past_len(), 2);
+        let complete = decode.snapshot_past();
+        decode.rewind(2)?;
+        assert!(complete.shares_cache_storage(&decode.snapshot_past()));
+        decode.rewind(1)?;
+        let prefix = decode.snapshot_past();
+        let mut other = ProposalSession::<FeatureDraft>::from_executor(
+            Box::new(head()),
+            Eagle3DecodeOptions {
+                kv_mode: ProposalCacheMode::GrowCache,
+                ..Default::default()
+            },
+        )?;
+        assert!(other.restore_past(&prefix).is_err());
+        assert_eq!(other.past_len(), 0);
+        assert_eq!(
+            prefix.tensor("past_key_values.0.key").unwrap().shape()[2],
+            1
+        );
+        assert_eq!(
+            complete.tensor("past_key_values.0.key").unwrap().shape()[2],
+            2
+        );
+        assert!(decode.rewind(3).is_err());
+        assert!(decode.snapshot_past().shares_cache_storage(&prefix));
+        decode.reset();
+        assert!(decode.snapshot_past().is_empty());
+        decode.restore_past(&complete)?;
+        assert!(complete.shares_cache_storage(&decode.snapshot_past()));
         Ok(())
     }
     #[test]
     fn backend_executor_admission_rejects_unsupported_batch_before_execution() {
-        let result = Eagle3DecodeSession::from_executor(
+        let result = ProposalSession::<FeatureDraft>::from_executor(
             Box::new(head()),
             Eagle3DecodeOptions {
                 batch_size: 2,

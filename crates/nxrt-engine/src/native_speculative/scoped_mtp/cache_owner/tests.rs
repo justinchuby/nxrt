@@ -3,8 +3,8 @@ use crate::native_decode::NativeDecodeDevice;
 use crate::pipeline::{NativeProposerGraph, NativeProposerGraphLoad};
 use crate::{ProcessorAllocationRole, ProcessorExternalAdmission};
 use anyhow::Context;
-use nxrt_decode::recurrent_head::MtpDecodeSession;
 use nxrt_decode::recurrent_head::MtpStepOutput;
+use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
@@ -87,7 +87,7 @@ impl Fixture {
         &self,
     ) -> anyhow::Result<(
         Arc<NativeProposerGraph>,
-        MtpDecodeSession<'static>,
+        ProposalSession<'static, RecurrentHead>,
         CacheOwner,
     )> {
         self.head_portable(false)
@@ -97,7 +97,7 @@ impl Fixture {
         portable_files: bool,
     ) -> anyhow::Result<(
         Arc<NativeProposerGraph>,
-        MtpDecodeSession<'static>,
+        ProposalSession<'static, RecurrentHead>,
         CacheOwner,
     )> {
         let path = self.root.path().join("head.onnx.textproto");
@@ -113,7 +113,7 @@ impl Fixture {
             portable_files,
         })?;
         head.bind_semantic_payload_scope(self.scope.clone())?;
-        let session = MtpDecodeSession::from_executor(
+        let session = ProposalSession::<RecurrentHead>::from_executor(
             head.executor(),
             MtpDecodeOptions {
                 kv_mode: ProposalCacheMode::GrowCache,
@@ -125,7 +125,7 @@ impl Fixture {
     }
     fn forward(
         &self,
-        session: &mut MtpDecodeSession<'_>,
+        session: &mut ProposalSession<'_, RecurrentHead>,
         owner: &mut CacheOwner,
         value: f32,
         position: i64,
@@ -223,7 +223,7 @@ struct CacheRecord {
     dtype: nxrt_model_io::DataType,
     bytes: Vec<u8>,
 }
-fn cache_bytes(snapshot: &MtpPastSnapshot) -> anyhow::Result<BTreeMap<String, CacheRecord>> {
+fn cache_bytes(snapshot: &ProposalSnapshot) -> anyhow::Result<BTreeMap<String, CacheRecord>> {
     snapshot
         .tensors()
         .map(|(name, value)| {
@@ -863,7 +863,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     let (head, old_session, old_owner) = f.head_portable(true)?;
     drop((old_session, old_owner));
     let catchup_panic = Rc::new(std::cell::Cell::new(false));
-    let session = MtpDecodeSession::from_executor(
+    let session = ProposalSession::<RecurrentHead>::from_executor(
         Box::new(PanicAfterActualHead {
             inner: head.executor(),
             armed: catchup_panic.clone(),
@@ -1083,7 +1083,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     );
     let (reference, unused_session, unused_owner) = f.head()?;
     drop((unused_session, unused_owner));
-    let mut reference_session = MtpDecodeSession::from_executor(
+    let mut reference_session = ProposalSession::<RecurrentHead>::from_executor(
         reference.executor(),
         MtpDecodeOptions {
             kv_mode: ProposalCacheMode::GrowCache,
@@ -1685,7 +1685,7 @@ fn assert_conditioning_portable_roundtrip(
     // authority, but have independent initial cache origins and kernel owners.
     let (head, unused_session, unused_cache) = f.head_portable(true)?;
     drop((unused_session, unused_cache));
-    let session = MtpDecodeSession::from_executor(
+    let session = ProposalSession::<RecurrentHead>::from_executor(
         head.executor(),
         MtpDecodeOptions {
             kv_mode: ProposalCacheMode::GrowCache,

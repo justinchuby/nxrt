@@ -1,6 +1,7 @@
 //! Core `Engine` struct and speculative model holder structs.
 
 use super::*;
+use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
 
 pub(crate) type ExternalKvRequest = dyn Fn(
         &mut Engine,
@@ -435,13 +436,13 @@ impl MtpHeadModel {
         &self,
         options: nxrt_mobius::proposal::mtp::MtpDecodeOptions,
         config: &ResolvedMtpConfig,
-    ) -> anyhow::Result<nxrt_decode::recurrent_head::MtpDecodeSession<'static>> {
+    ) -> anyhow::Result<ProposalSession<'static, RecurrentHead>> {
         let bindings = config.indexed_state_bindings();
         if bindings.is_empty() {
             return self.decode(options);
         }
         Ok(
-            nxrt_decode::recurrent_head::MtpDecodeSession::from_executor_with_state_bindings(
+            ProposalSession::<RecurrentHead>::from_executor_with_state_bindings(
                 self.0.executor(),
                 options,
                 &bindings,
@@ -451,13 +452,11 @@ impl MtpHeadModel {
     pub(crate) fn decode(
         &self,
         options: nxrt_mobius::proposal::mtp::MtpDecodeOptions,
-    ) -> anyhow::Result<nxrt_decode::recurrent_head::MtpDecodeSession<'static>> {
-        Ok(
-            nxrt_decode::recurrent_head::MtpDecodeSession::from_executor(
-                self.0.executor(),
-                options,
-            )?,
-        )
+    ) -> anyhow::Result<ProposalSession<'static, RecurrentHead>> {
+        Ok(ProposalSession::<RecurrentHead>::from_executor(
+            self.0.executor(),
+            options,
+        )?)
     }
 }
 

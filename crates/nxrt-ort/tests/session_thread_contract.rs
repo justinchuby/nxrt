@@ -25,7 +25,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nxrt_decode::feature_draft::Eagle3DecodeSession;
+use nxrt_decode::{ProposalSession, feature_draft::FeatureDraft};
 use nxrt_mobius::proposal::eagle3::Eagle3DecodeOptions;
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
@@ -289,7 +289,7 @@ fn an_owned_eagle_runner_keeps_its_session_alive() {
             .expect("tiny EAGLE-3 session"),
     );
     let weak = Arc::downgrade(&session);
-    let runner = Eagle3DecodeSession::from_executor(
+    let runner = ProposalSession::<FeatureDraft>::from_executor(
         Arc::clone(&session)
             .owned_proposal_executor()
             .expect("reference executor"),

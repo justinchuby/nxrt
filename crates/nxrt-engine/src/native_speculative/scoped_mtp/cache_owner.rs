@@ -2,20 +2,20 @@
 //! Every replacement keeps only the one fixed initial/origin owner, never a
 //! chain of preceding maps. Tensor payload stays with the graph's real owner.
 use crate::ProcessorAllocationScope;
-use nxrt_decode::recurrent_head::MtpPastSnapshot;
+use nxrt_decode::ProposalSnapshot;
 use std::rc::Rc;
 
 struct MapOwner {
-    backing: MtpPastSnapshot,
+    backing: ProposalSnapshot,
     _origin_owner: Option<Rc<MapOwner>>,
 }
 #[derive(Clone)]
 pub(super) struct CacheState {
-    snapshot: MtpPastSnapshot,
+    snapshot: ProposalSnapshot,
     owner: Rc<MapOwner>,
 }
 impl CacheState {
-    pub(super) fn snapshot(&self) -> &MtpPastSnapshot {
+    pub(super) fn snapshot(&self) -> &ProposalSnapshot {
         &self.snapshot
     }
     pub(super) fn retained_bytes(&self) -> anyhow::Result<u64> {
@@ -37,7 +37,7 @@ pub(super) struct CacheOwner {
 impl CacheOwner {
     pub(super) fn new(
         scope: ProcessorAllocationScope,
-        snapshot: MtpPastSnapshot,
+        snapshot: ProposalSnapshot,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             snapshot.is_empty(),
@@ -72,7 +72,7 @@ impl CacheOwner {
         self.current.validate()?;
         Ok(self.current.clone())
     }
-    pub(super) fn adopt(&mut self, snapshot: MtpPastSnapshot) -> anyhow::Result<()> {
+    pub(super) fn adopt(&mut self, snapshot: ProposalSnapshot) -> anyhow::Result<()> {
         anyhow::ensure!(
             snapshot.shares_runner_origin(&self.initial.snapshot),
             "Native MTP cache belongs to another actual runner; validate/import its full provider-bound state before installing it"
@@ -90,7 +90,7 @@ impl CacheOwner {
         self.current = CacheState { snapshot, owner };
         self.current.validate()
     }
-    pub(super) fn imported(&self, snapshot: MtpPastSnapshot) -> anyhow::Result<CacheState> {
+    pub(super) fn imported(&self, snapshot: ProposalSnapshot) -> anyhow::Result<CacheState> {
         anyhow::ensure!(
             snapshot.shares_runner_origin(&self.initial.snapshot),
             "Native MTP imported cache has another runner origin; preflight against this actual participant before reading"
@@ -105,7 +105,7 @@ impl CacheOwner {
         state.validate()?;
         Ok(state)
     }
-    pub(super) fn finish_reset(&mut self, snapshot: MtpPastSnapshot) -> anyhow::Result<()> {
+    pub(super) fn finish_reset(&mut self, snapshot: ProposalSnapshot) -> anyhow::Result<()> {
         anyhow::ensure!(
             snapshot.shares_cache_storage(&self.initial.snapshot),
             "Native MTP private close did not restore its original empty map; keep its current backing and restore the complete undo boundary"

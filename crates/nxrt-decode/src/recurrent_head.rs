@@ -5,7 +5,7 @@
 //! state (`mtp_hidden`).
 //!
 //! The MTP head graph exposes no `logits` output and no embedding/LM-head
-//! weights. [`MtpDecodeSession`] owns only one head forward pass plus its KV
+//! weights. [`ProposalSession`] owns only one head forward pass plus its KV
 //! buffer state and rewind cursor. The engine owns embedding, LM-head
 //! projection, token selection, and the multi-step proposal loop.
 
@@ -28,20 +28,17 @@
 // Values may carry executor-owned handles. These Arcs provide shared ownership inside
 // one decode session; they are not used to move Values across threads.
 
+use crate::ProposalSession;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
 use nxrt_metadata::ProposalCacheMode;
 use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
-use nxrt_mobius::proposal::{
-    CachePair,
-    mtp::{MtpHeadSignature, detect_mtp_head},
-};
+use nxrt_mobius::proposal::mtp::{MtpHeadSignature, MtpIo, detect_mtp_head};
 #[cfg(test)]
-use nxrt_model_io::GraphIo;
-use nxrt_model_io::{
-    DataType, ModelIoError, Result, TensorInfo, Value, interop::ProposerGraphExecution,
-};
+use nxrt_model_io::{DataType, GraphIo, TensorInfo};
+use nxrt_model_io::{ModelIoError, Result, Value, interop::ProposerGraphExecution};
 
 /// Outputs from one MTP sidecar step.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,94 +49,14 @@ pub struct MtpStepOutput {
     pub state: Vec<f32>,
 }
 
-/// Stateful runner for an MTP-head ONNX graph.
-///
-/// Holds the head's own single-layer KV state (when growing) and runs one
-/// forward step at a time. It does not select tokens or drive a proposal loop.
-/// Immutable cache ownership captured from one actual head runner. Graph
-/// kernels and recurrent hidden state require their own enclosing boundary.
-#[derive(Clone)]
-pub struct MtpPastSnapshot {
-    origin: Arc<()>,
-    kv: Arc<HashMap<String, Arc<Value>>>,
-    len: usize,
-}
-/// A retained tensor view deliberately does not expose Value's mutable methods.
-pub struct MtpTensorView<'a> {
-    value: &'a Value,
-}
-impl MtpTensorView<'_> {
-    pub fn shape(&self) -> &[i64] {
-        self.value.shape()
-    }
-    pub fn dtype(&self) -> DataType {
-        self.value.dtype()
-    }
-    pub fn as_raw_bytes(&self) -> Result<&[u8]> {
-        self.value.as_raw_bytes()
-    }
-}
-impl MtpPastSnapshot {
-    pub fn shares_runner_origin(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.origin, &other.origin)
-    }
-    pub fn shares_cache_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.origin, &other.origin) && Arc::ptr_eq(&self.kv, &other.kv)
-    }
-    pub fn tensors(&self) -> impl Iterator<Item = (&str, MtpTensorView<'_>)> {
-        self.kv.iter().map(|(name, value)| {
-            (
-                name.as_str(),
-                MtpTensorView {
-                    value: value.as_ref(),
-                },
-            )
-        })
-    }
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    pub fn payload_bytes(&self) -> Result<u64> {
-        self.kv.values().try_fold(0u64, |total, value| {
-            let bytes = u64::try_from(value.as_raw_bytes()?.len()).map_err(|_| {
-                ModelIoError::InvalidArgument(
-                    "MTP retained tensor bytes exceed the portable byte range; use a smaller cache"
-                        .into(),
-                )
-            })?;
-            total.checked_add(bytes).ok_or_else(|| {
-                ModelIoError::InvalidArgument(
-                    "MTP retained cache byte count overflows; restore a smaller prefix".into(),
-                )
-            })
-        })
-    }
-}
-
-pub struct MtpDecodeSession<'a> {
-    session: Box<dyn ProposerGraphExecution + 'a>,
+/// Admitted recurrent conditioning and projection bindings.
+pub struct RecurrentHead {
     signature: MtpHeadSignature,
-    mode: ProposalCacheMode,
-    batch_size: i64,
-    kv_pairs: Vec<CachePair>,
-    current_kv: Arc<HashMap<String, Arc<Value>>>,
-    empty_kv: Arc<HashMap<String, Arc<Value>>>,
-    origin: Arc<()>,
-    kv_len: usize,
-    embeds_input: String,
-    hidden_input: String,
-    mask_input: Option<String>,
-    position_input: Option<String>,
-    hidden_output: String,
-    state_output: Option<String>,
+    io: MtpIo,
     hc_mult: usize,
-    hidden_state_rank4: bool,
 }
 
-impl<'a> MtpDecodeSession<'a> {
+impl<'a> ProposalSession<'a, RecurrentHead> {
     /// Admit a backend executor against the same metadata/KV/state contract.
     pub fn from_executor(
         session: Box<dyn ProposerGraphExecution + 'a>,
@@ -209,48 +126,27 @@ impl<'a> MtpDecodeSession<'a> {
                 io.hidden_rank
             )));
         }
-        let empty_kv = Arc::new(HashMap::new());
-        Ok(Self {
+        Ok(Self::bind(
             session,
-            signature,
-            mode: options.kv_mode,
-            batch_size: options.batch_size,
+            RecurrentHead {
+                signature,
+                io,
+                hc_mult: options.hc_mult,
+            },
+            options.kv_mode,
+            options.batch_size,
             kv_pairs,
-            current_kv: Arc::clone(&empty_kv),
-            empty_kv,
-            origin: Arc::new(()),
-            kv_len: 0,
-            embeds_input: io.embeds_input,
-            hidden_input: io.hidden_input,
-            mask_input: io.mask_input,
-            position_input: io.position_input,
-            hidden_output: io.hidden_output,
-            state_output: io.state_output,
-            hc_mult: options.hc_mult,
-            hidden_state_rank4: options.hidden_state_rank4,
-        })
-    }
-
-    /// Recognize the exact declared cache binding already owned by this runner.
-    pub fn owns_cache_binding(&self, input: &str, output: &str, axis: usize) -> bool {
-        self.kv_pairs
-            .iter()
-            .any(|pair| pair.past == input && pair.present == output && pair.seq_axis == axis)
+        ))
     }
 
     /// Inputs materialized from each actual MTP invocation. This does not
     /// include recurrent cache/fixed cells: their owners must be admitted
     /// separately against the loaded input/output inventory.
     pub fn supplies_invocation_input(&self, input: &str) -> bool {
-        input == self.embeds_input
-            || input == self.hidden_input
-            || self.mask_input.as_deref() == Some(input)
-            || self.position_input.as_deref() == Some(input)
-    }
-
-    /// Actual configured batch rows used by this head runner.
-    pub fn batch_size(&self) -> i64 {
-        self.batch_size
+        input == self.head.io.embeds_input
+            || input == self.head.io.hidden_input
+            || self.head.io.mask_input.as_deref() == Some(input)
+            || self.head.io.position_input.as_deref() == Some(input)
     }
 
     /// Conditioning geometry from the declared MTP layout and actual forward
@@ -261,10 +157,10 @@ impl<'a> MtpDecodeSession<'a> {
                 "MTP conditioning sequence exceeds signed dimensions".into(),
             )
         })?;
-        let hidden = i64::try_from(self.signature.hidden_size).map_err(|_| {
+        let hidden = i64::try_from(self.head.signature.hidden_size).map_err(|_| {
             ModelIoError::InvalidArgument("MTP hidden width exceeds signed dimensions".into())
         })?;
-        let lanes = i64::try_from(self.hc_mult).map_err(|_| {
+        let lanes = i64::try_from(self.head.hc_mult).map_err(|_| {
             ModelIoError::InvalidArgument(
                 "MTP conditioning lane count exceeds signed dimensions".into(),
             )
@@ -272,35 +168,21 @@ impl<'a> MtpDecodeSession<'a> {
         if sequence <= 0 || self.batch_size <= 0 {
             return Err(ModelIoError::InvalidArgument("MTP conditioning requires positive actual batch/sequence rows; supply a nonempty head input".into()));
         }
-        Ok(if self.hidden_state_rank4 {
+        Ok(if self.head.io.hidden_rank == 4 {
             vec![self.batch_size, sequence, lanes, hidden]
         } else {
             vec![self.batch_size, sequence, hidden]
         })
     }
 
-    /// Exact loaded graph contracts for explicitly declared recurrence bindings.
-    pub fn input_metadata(&self) -> &[TensorInfo] {
-        self.session.inputs()
-    }
-    /// Exact loaded output contracts, including explicit recurrent outputs.
-    pub fn output_metadata(&self) -> &[TensorInfo] {
-        self.session.outputs()
-    }
-
     /// The introspected head signature.
     pub fn signature(&self) -> &MtpHeadSignature {
-        &self.signature
-    }
-
-    /// Selected draft-cache strategy.
-    pub fn mode(&self) -> ProposalCacheMode {
-        self.mode
+        &self.head.signature
     }
 
     /// Number of Hyper-Connection lanes bound in `hidden_states`.
     pub fn hc_mult(&self) -> usize {
-        self.hc_mult
+        self.head.hc_mult
     }
 
     /// Temporary host storage needed by a valid declared head forward. Callers
@@ -320,30 +202,26 @@ impl<'a> MtpDecodeSession<'a> {
         }
         let rows = batch.checked_mul(sequence_len).ok_or_else(fail)?;
         let embeds = rows
-            .checked_mul(self.signature.hidden_size)
+            .checked_mul(self.head.signature.hidden_size)
             .ok_or_else(fail)?;
-        let hidden = embeds.checked_mul(self.hc_mult).ok_or_else(fail)?;
+        let hidden = embeds.checked_mul(self.head.hc_mult).ok_or_else(fail)?;
         let activation = embeds
             .checked_add(hidden)
-            .and_then(|n| n.checked_mul(self.signature.activation_dtype.byte_size()))
+            .and_then(|n| n.checked_mul(self.head.signature.activation_dtype.byte_size()))
             .ok_or_else(fail)?;
         let outputs = embeds
             .checked_add(hidden)
             .and_then(|n| n.checked_mul(2 * std::mem::size_of::<f32>()))
             .ok_or_else(fail)?;
-        let past = if self.mode == ProposalCacheMode::GrowCache {
-            self.kv_len
-        } else {
-            0
-        };
-        let mask = if self.mask_input.is_some() {
-            past.checked_add(sequence_len)
+        let mask = if self.head.io.mask_input.is_some() {
+            self.past_len()
+                .checked_add(sequence_len)
                 .and_then(|n| n.checked_mul(batch))
                 .ok_or_else(fail)?
         } else {
             0
         };
-        let positions = if self.position_input.is_some() {
+        let positions = if self.head.io.position_input.is_some() {
             rows
         } else {
             0
@@ -359,8 +237,8 @@ impl<'a> MtpDecodeSession<'a> {
             .kv_pairs
             .len()
             .checked_add(
-                2 + usize::from(self.mask_input.is_some())
-                    + usize::from(self.position_input.is_some()),
+                2 + usize::from(self.head.io.mask_input.is_some())
+                    + usize::from(self.head.io.position_input.is_some()),
             )
             .ok_or_else(fail)?;
         let input_descriptors = ports
@@ -368,9 +246,9 @@ impl<'a> MtpDecodeSession<'a> {
             .and_then(|n| n.checked_mul(std::mem::size_of::<(&str, &Value)>()))
             .ok_or_else(fail)?;
         let mut temporary_values = (3usize
-            + 2 * if self.hidden_state_rank4 { 4 } else { 3 }
-            + 2 * usize::from(self.mask_input.is_some())
-            + 2 * usize::from(self.position_input.is_some()))
+            + 2 * if self.head.io.hidden_rank == 4 { 4 } else { 3 }
+            + 2 * usize::from(self.head.io.mask_input.is_some())
+            + 2 * usize::from(self.head.io.position_input.is_some()))
         .checked_mul(std::mem::size_of::<i64>())
         .ok_or_else(fail)?;
         for pair in &self.kv_pairs {
@@ -434,152 +312,6 @@ impl<'a> MtpDecodeSession<'a> {
         u64::try_from(bytes).map_err(|_| fail())
     }
 
-    /// Share immutable cache backing; this does not capture graph kernels.
-    /// Native retained owners must retain the admission for this exact map.
-    pub fn snapshot_past(&self) -> MtpPastSnapshot {
-        MtpPastSnapshot {
-            origin: Arc::clone(&self.origin),
-            kv: Arc::clone(&self.current_kv),
-            len: self.kv_len,
-        }
-    }
-
-    /// Validate before modifying live state, using each declared cache port's
-    /// actual dtype, rank and sequence axis rather than a fixed layout.
-    pub fn validate_past(&self, snapshot: &MtpPastSnapshot) -> Result<()> {
-        if !Arc::ptr_eq(&self.origin, &snapshot.origin) {
-            return Err(ModelIoError::InvalidArgument("MTP cache belongs to another loaded head/provider; restore through its original runner or a complete validated portable import".into()));
-        }
-        if self.mode == ProposalCacheMode::HiddenThreaded && snapshot.len != 0 {
-            return Err(ModelIoError::InvalidArgument("MTP hidden-threaded cache has a nonzero retained cursor; restore its complete hidden/graph boundary instead".into()));
-        }
-        let expected = if snapshot.len == 0 || self.mode == ProposalCacheMode::HiddenThreaded {
-            0
-        } else {
-            self.kv_pairs.len()
-        };
-        if snapshot.kv.len() != expected {
-            return Err(ModelIoError::InvalidArgument("MTP cache inventory differs from its materialized cursor; restore a complete cache boundary".into()));
-        }
-        let len = i64::try_from(snapshot.len).map_err(|_| {
-            ModelIoError::InvalidArgument(
-                "MTP cache cursor exceeds signed tensor dimensions; restore a smaller prefix"
-                    .into(),
-            )
-        })?;
-        for pair in &self.kv_pairs {
-            if snapshot.len == 0 {
-                continue;
-            }
-            let value = snapshot.kv.get(&pair.past).ok_or_else(|| ModelIoError::InvalidArgument(format!("MTP retained cache is missing declared tensor '{}'; restore the complete inventory", pair.past)))?;
-            if value.dtype() != pair.input.dtype
-                || value.shape().len() != pair.input.shape.len()
-                || value.shape().get(pair.seq_axis) != Some(&len)
-                || pair.input.shape.iter().enumerate().any(|(axis, &dim)| {
-                    axis != pair.seq_axis && dim >= 0 && value.shape()[axis] != dim
-                })
-            {
-                return Err(ModelIoError::InvalidArgument(format!(
-                    "MTP cache '{}' shape/dtype/cursor differs from its declared head port; restore an intact boundary",
-                    pair.past
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Exact loaded bindings for portable preflight; callers must not infer
-    /// sequence axes or tensor names from naming conventions at import time.
-    pub fn cache_inputs(&self) -> impl Iterator<Item = (&str, DataType, &[i64], usize)> {
-        self.kv_pairs.iter().map(|pair| {
-            (
-                pair.past.as_str(),
-                pair.input.dtype,
-                pair.input.shape.as_slice(),
-                pair.seq_axis,
-            )
-        })
-    }
-    /// Build a detached, validated same-runner snapshot without installing it.
-    /// The caller retains admission for the map/Value descriptors; each Value
-    /// must retain its actual immutable payload owner independently.
-    pub fn import_past(
-        &self,
-        len: usize,
-        tensors: HashMap<String, Arc<Value>>,
-    ) -> Result<MtpPastSnapshot> {
-        let snapshot = MtpPastSnapshot {
-            origin: Arc::clone(&self.origin),
-            kv: Arc::new(tensors),
-            len,
-        };
-        self.validate_past(&snapshot)?;
-        Ok(snapshot)
-    }
-    /// Same-runner restoration shares the original immutable map and Values.
-    pub fn restore_past(&mut self, snapshot: &MtpPastSnapshot) -> Result<()> {
-        self.validate_past(snapshot)?;
-        self.current_kv = Arc::clone(&snapshot.kv);
-        self.kv_len = snapshot.len;
-        Ok(())
-    }
-
-    /// Current head KV length (always 0 in [`ProposalCacheMode::HiddenThreaded`]).
-    pub fn past_len(&self) -> usize {
-        self.kv_len
-    }
-
-    /// Drop head KV state and reset the cursor.
-    pub fn reset(&mut self) {
-        self.current_kv = Arc::clone(&self.empty_kv);
-        self.kv_len = 0;
-    }
-
-    /// Rewind the head cache to `target_len` (verify/reject support).
-    ///
-    /// Only meaningful for [`ProposalCacheMode::GrowCache`]; in
-    /// [`ProposalCacheMode::HiddenThreaded`] the cache is empty so this only
-    /// validates `target_len == 0`.
-    pub fn rewind(&mut self, target_len: usize) -> Result<()> {
-        if target_len > self.kv_len {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "cannot rewind MTP cache from {} to larger length {}",
-                self.kv_len, target_len
-            )));
-        }
-        if self.mode == ProposalCacheMode::HiddenThreaded {
-            self.kv_len = target_len;
-            return Ok(());
-        }
-        if target_len == 0 {
-            self.current_kv = Arc::clone(&self.empty_kv);
-            self.kv_len = 0;
-            return Ok(());
-        }
-        let mut rewound = HashMap::with_capacity(self.current_kv.len());
-        for pair in &self.kv_pairs {
-            let value = self.current_kv.get(&pair.past).ok_or_else(|| {
-                ModelIoError::InvalidArgument(format!("missing MTP KV tensor '{}'", pair.past))
-            })?;
-            let mut shape = value.shape().to_vec();
-            shape[pair.seq_axis] = i64::try_from(target_len)
-                .map_err(|_| ModelIoError::InvalidArgument("rewind length exceeds i64".into()))?;
-            let prefix_is_contiguous = shape.iter().take(pair.seq_axis).all(|&dim| dim == 1);
-            if !prefix_is_contiguous {
-                return Err(ModelIoError::InvalidArgument(
-                    "MTP KV rewind requires a leading batch of 1".into(),
-                ));
-            }
-            rewound.insert(
-                pair.past.clone(),
-                Arc::new(Value::alias_with_shape(Arc::clone(value), &shape)?),
-            );
-        }
-        self.current_kv = Arc::new(rewound);
-        self.kv_len = target_len;
-        Ok(())
-    }
-
     /// Run one legacy MTP-head forward and return `mtp_hidden`.
     ///
     /// Use [`Self::step_with_state`] when the sidecar exposes recurrent
@@ -620,28 +352,27 @@ impl<'a> MtpDecodeSession<'a> {
         hidden_states: &[f32],
         position_start: i64,
         cells: &[(&str, &Value)],
-        mut capture: impl for<'view> FnMut(&str, MtpTensorView<'view>) -> Result<()>,
+        mut capture: impl for<'view> FnMut(&str, crate::ProposalTensorView<'view>) -> Result<()>,
     ) -> Result<MtpStepOutput> {
-        let hidden = self.signature.hidden_size;
+        let hidden = self.head.signature.hidden_size;
         if inputs_embeds.is_empty() || !inputs_embeds.len().is_multiple_of(hidden) {
             return Err(ModelIoError::InvalidArgument(format!(
                 "inputs_embeds length {} must be a non-zero multiple of hidden {hidden}",
                 inputs_embeds.len()
             )));
         }
-        let expected_state_len =
-            inputs_embeds
-                .len()
-                .checked_mul(self.hc_mult)
-                .ok_or_else(|| {
-                    ModelIoError::InvalidArgument("MTP hidden state length overflow".into())
-                })?;
+        let expected_state_len = inputs_embeds
+            .len()
+            .checked_mul(self.head.hc_mult)
+            .ok_or_else(|| {
+                ModelIoError::InvalidArgument("MTP hidden state length overflow".into())
+            })?;
         if hidden_states.len() != expected_state_len {
             return Err(ModelIoError::InvalidArgument(format!(
                 "hidden_states length {} must equal inputs_embeds length {} * hc_mult {}",
                 hidden_states.len(),
                 inputs_embeds.len(),
-                self.hc_mult
+                self.head.hc_mult
             )));
         }
         let seq_len = inputs_embeds.len() / hidden;
@@ -651,56 +382,26 @@ impl<'a> MtpDecodeSession<'a> {
         let embeds = Value::from_f32_slice_as(
             inputs_embeds,
             &[self.batch_size, seq_i64, hidden as i64],
-            self.signature.activation_dtype,
+            self.head.signature.activation_dtype,
         )?;
         let hidden_shape = self.conditioning_shape(seq_len)?;
         let hidden_value = Value::from_f32_slice_as(
             hidden_states,
             &hidden_shape,
-            self.signature.activation_dtype,
+            self.head.signature.activation_dtype,
         )?;
 
-        let past = if self.mode == ProposalCacheMode::GrowCache {
-            self.kv_len
-        } else {
-            0
-        };
-        let total = past.checked_add(seq_len).ok_or_else(|| ModelIoError::InvalidArgument("MTP cache prefix plus forward sequence overflows; shorten or reset the retained prefix".into()))?;
-        let total_i64 = i64::try_from(total).map_err(|_| ModelIoError::InvalidArgument("MTP cache prefix exceeds signed tensor dimensions; shorten or reset the retained prefix".into()))?;
-        position_start.checked_add(seq_i64 - 1).ok_or_else(|| ModelIoError::InvalidArgument("MTP absolute position plus forward sequence overflows; shorten the prefix or correct its declared position".into()))?;
-        let mask: Option<Value> = if self.mask_input.is_some() {
-            let data = vec![1i64; self.batch_size as usize * total];
-            Some(Value::from_slice_i64(&data, &[self.batch_size, total_i64])?)
-        } else {
-            None
-        };
-        let positions: Option<Value> = if self.position_input.is_some() {
-            let mut data = Vec::with_capacity(self.batch_size as usize * seq_len);
-            for _ in 0..self.batch_size {
-                for offset in 0..seq_len as i64 {
-                    data.push(position_start + offset);
-                }
-            }
-            Some(Value::from_slice_i64(&data, &[self.batch_size, seq_i64])?)
-        } else {
-            None
-        };
-
-        let kv = self.kv_inputs()?;
+        let step = self.step_inputs(
+            seq_len,
+            position_start,
+            self.head.io.mask_input.as_deref(),
+            self.head.io.position_input.as_deref(),
+        )?;
         let mut inputs = vec![
-            (self.embeds_input.as_str(), &embeds),
-            (self.hidden_input.as_str(), &hidden_value),
+            (self.head.io.embeds_input.as_str(), &embeds),
+            (self.head.io.hidden_input.as_str(), &hidden_value),
         ];
-        if let (Some(name), Some(value)) = (self.mask_input.as_ref(), mask.as_ref()) {
-            inputs.push((name.as_str(), value));
-        }
-        if let (Some(name), Some(value)) = (self.position_input.as_ref(), positions.as_ref()) {
-            inputs.push((name.as_str(), value));
-        }
-        inputs.extend(
-            kv.iter()
-                .map(|(name, value)| (name.as_str(), value.as_ref())),
-        );
+        step.extend(&mut inputs);
         for &(name, value) in cells {
             if inputs.iter().any(|(bound, _)| *bound == name) {
                 return Err(ModelIoError::InvalidArgument(format!(
@@ -740,10 +441,10 @@ impl<'a> MtpDecodeSession<'a> {
             .collect::<HashMap<_, _>>();
         let mut next_kv = HashMap::with_capacity(self.kv_pairs.len());
         for (name, value) in self.session.output_names().iter().zip(outputs) {
-            capture(name, MtpTensorView { value: &value })?;
-            if *name == self.hidden_output {
+            capture(name, crate::ProposalTensorView { value: &value })?;
+            if *name == self.head.io.hidden_output {
                 mtp_hidden = Some(self.session.materialize_f32_on_host(&value)?);
-            } else if self.state_output.as_deref() == Some(name.as_str()) {
+            } else if self.head.io.state_output.as_deref() == Some(name.as_str()) {
                 mtp_state = Some(self.session.materialize_f32_on_host(&value)?);
             } else if let Some(past_name) = present_to_past.get(name.as_str()) {
                 next_kv.insert((*past_name).to_string(), Arc::new(value));
@@ -753,17 +454,17 @@ impl<'a> MtpDecodeSession<'a> {
         let hidden = mtp_hidden.ok_or_else(|| {
             ModelIoError::InvalidArgument(format!(
                 "MTP head did not produce '{}'",
-                self.hidden_output
+                self.head.io.hidden_output
             ))
         })?;
         let state = match mtp_state {
             Some(state) => state,
-            None if self.hc_mult == 1 => hidden.clone(),
+            None if self.head.hc_mult == 1 => hidden.clone(),
             None => {
                 return Err(ModelIoError::InvalidArgument(format!(
                     "MTP head did not produce recurrent state '{}' for hc_mult {}",
-                    self.state_output.as_deref().unwrap_or("mtp_state"),
-                    self.hc_mult
+                    self.head.io.state_output.as_deref().unwrap_or("mtp_state"),
+                    self.head.hc_mult
                 )));
             }
         };
@@ -781,59 +482,10 @@ impl<'a> MtpDecodeSession<'a> {
                 expected_state_len
             )));
         }
-        if self.mode == ProposalCacheMode::GrowCache {
-            let candidate = MtpPastSnapshot {
-                origin: Arc::clone(&self.origin),
-                kv: Arc::new(next_kv),
-                len: total,
-            };
-            self.validate_past(&candidate)?;
-            self.current_kv = candidate.kv;
-            self.kv_len = candidate.len;
-        }
+        self.commit_cache(step.total, next_kv)?;
         Ok(MtpStepOutput { hidden, state })
     }
-
-    fn kv_inputs(&self) -> Result<Vec<(String, Arc<Value>)>> {
-        let mut inputs = Vec::with_capacity(self.kv_pairs.len());
-        for pair in &self.kv_pairs {
-            let value = if self.mode == ProposalCacheMode::GrowCache
-                && let Some(value) = self.current_kv.get(&pair.past)
-            {
-                Arc::clone(value)
-            } else {
-                Arc::new(empty_past_value(
-                    &pair.input,
-                    pair.seq_axis,
-                    self.batch_size,
-                )?)
-            };
-            inputs.push((pair.past.clone(), value));
-        }
-        Ok(inputs)
-    }
 }
-
-fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Result<Value> {
-    let mut shape = Vec::with_capacity(info.shape.len());
-    for (axis, &dim) in info.shape.iter().enumerate() {
-        let value = if axis == 0 {
-            batch_size
-        } else if axis == seq_axis {
-            0
-        } else if dim > 0 {
-            dim
-        } else {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "cannot infer static dimension {axis} for empty MTP KV input '{}'",
-                info.name
-            )));
-        };
-        shape.push(value);
-    }
-    Value::empty(&shape, info.dtype)
-}
-
 #[cfg(test)]
 mod executor_contract_tests {
     use super::*;
@@ -898,7 +550,7 @@ mod executor_contract_tests {
     }
     #[test]
     fn executor_failure_does_not_commit_draft_cache() -> Result<()> {
-        let mut decode = MtpDecodeSession::from_executor(
+        let mut decode = ProposalSession::<RecurrentHead>::from_executor(
             Box::new(head()),
             MtpDecodeOptions {
                 kv_mode: ProposalCacheMode::GrowCache,
@@ -916,6 +568,25 @@ mod executor_contract_tests {
         assert_eq!(decode.past_len(), 1);
         decode.step(&[1.0, 2.0], &[0.0, 0.0], 1)?;
         assert_eq!(decode.past_len(), 2);
+        let complete = decode.snapshot_past();
+        decode.rewind(2)?;
+        assert!(complete.shares_cache_storage(&decode.snapshot_past()));
+        decode.rewind(1)?;
+        let prefix = decode.snapshot_past();
+        assert_eq!(
+            prefix.tensor("past_key_values.0.key").unwrap().shape()[2],
+            1
+        );
+        assert_eq!(
+            complete.tensor("past_key_values.0.key").unwrap().shape()[2],
+            2
+        );
+        assert!(decode.rewind(3).is_err());
+        assert!(decode.snapshot_past().shares_cache_storage(&prefix));
+        decode.reset();
+        assert!(decode.snapshot_past().is_empty());
+        decode.restore_past(&complete)?;
+        assert!(complete.shares_cache_storage(&decode.snapshot_past()));
         Ok(())
     }
 }

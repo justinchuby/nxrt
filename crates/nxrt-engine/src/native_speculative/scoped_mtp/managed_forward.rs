@@ -2,7 +2,7 @@ use super::cache_owner::CacheOwner;
 use crate::speculative::{LmHead, TokenEmbedder, argmax};
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, TokenId};
 use anyhow::Context;
-use nxrt_decode::recurrent_head::MtpDecodeSession;
+use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
 use std::{mem::size_of, rc::Rc};
 
 pub(super) struct MtpInputPosition(pub(super) usize);
@@ -45,7 +45,7 @@ impl ManagedMtpCarry {
 /// boundary; the outer transaction restores every participant or poisons it.
 pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
     scope: &ProcessorAllocationScope,
-    session: &mut MtpDecodeSession<'_>,
+    session: &mut ProposalSession<'_, RecurrentHead>,
     owner: &mut CacheOwner,
     mut cells: Option<&mut super::fixed_cells::FixedCells>,
     request: MtpForwardRequest<'_, E, L>,

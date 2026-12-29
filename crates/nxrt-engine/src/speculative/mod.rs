@@ -22,8 +22,8 @@ use crate::engine::Engine;
 use crate::logits::ProcessorChain;
 use crate::model_f32_weights::F32Weights;
 use anyhow::Context;
-use nxrt_decode::feature_draft::Eagle3DecodeSession;
-use nxrt_decode::recurrent_head::MtpDecodeSession;
+use nxrt_decode::recurrent_head::RecurrentHead;
+use nxrt_decode::{ProposalSession, feature_draft::FeatureDraft};
 use nxrt_ir::DataType as IrDataType;
 use nxrt_ir::WeightRef;
 use nxrt_loader::WeightStore;
@@ -1153,7 +1153,7 @@ impl SpeculativeProposer for NgramSimpleProposer {
 
 /// Multi-token-prediction proposer over the selected head executor.
 pub struct MtpProposer<'a, E = LinearEmbedder, L = LinearLmHead> {
-    session: MtpDecodeSession<'a>,
+    session: ProposalSession<'a, RecurrentHead>,
     embedder: E,
     lm_head: L,
     cache_scope: MtpCacheScope,
@@ -1188,8 +1188,9 @@ where
         lm_head: L,
         cache_scope: MtpCacheScope,
     ) -> anyhow::Result<Self> {
-        let session = MtpDecodeSession::from_executor(head.proposal_executor()?, options)
-            .context("Failed to create MTP decode session")?;
+        let session =
+            ProposalSession::<RecurrentHead>::from_executor(head.proposal_executor()?, options)
+                .context("Failed to create MTP decode session")?;
         Self::from_decode_session(session, embedder, lm_head, cache_scope)
     }
 
@@ -1200,27 +1201,27 @@ where
     }
     pub(crate) fn with_native_decode_ref<R>(
         &self,
-        run: impl FnOnce(&MtpDecodeSession<'a>) -> anyhow::Result<R>,
+        run: impl FnOnce(&ProposalSession<'a, RecurrentHead>) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         run(&self.session)
     }
     pub(crate) fn with_native_decode<R>(
         &mut self,
-        run: impl FnOnce(&mut MtpDecodeSession<'a>, &E, &L) -> anyhow::Result<R>,
+        run: impl FnOnce(&mut ProposalSession<'a, RecurrentHead>, &E, &L) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         run(&mut self.session, &self.embedder, &self.lm_head)
     }
-    pub(crate) fn tensor_snapshot(&self) -> nxrt_decode::recurrent_head::MtpPastSnapshot {
+    pub(crate) fn tensor_snapshot(&self) -> nxrt_decode::ProposalSnapshot {
         self.session.snapshot_past()
     }
     pub(crate) fn restore_tensor_snapshot(
         &mut self,
-        state: &nxrt_decode::recurrent_head::MtpPastSnapshot,
+        state: &nxrt_decode::ProposalSnapshot,
     ) -> anyhow::Result<()> {
         self.session.restore_past(state).map_err(Into::into)
     }
     pub fn from_decode_session(
-        session: MtpDecodeSession<'a>,
+        session: ProposalSession<'a, RecurrentHead>,
         embedder: E,
         lm_head: L,
         cache_scope: MtpCacheScope,
@@ -1254,8 +1255,11 @@ where
         lm_head: L,
         cache_scope: MtpCacheScope,
     ) -> anyhow::Result<Self> {
-        let session = MtpDecodeSession::from_executor(head.owned_proposal_executor()?, options)
-            .context("Failed to create MTP decode session")?;
+        let session = ProposalSession::<RecurrentHead>::from_executor(
+            head.owned_proposal_executor()?,
+            options,
+        )
+        .context("Failed to create MTP decode session")?;
         Self::from_decode_session(session, embedder, lm_head, cache_scope)
     }
 }
@@ -1364,7 +1368,7 @@ where
 
 /// EAGLE-3 proposer backed by an autoregressive ORT draft-head session.
 pub struct Eagle3Proposer<'a, E = LinearEmbedder> {
-    session: Eagle3DecodeSession<'a>,
+    session: ProposalSession<'a, FeatureDraft>,
     embedder: E,
     token_map: Option<Vec<TokenId>>,
 }
@@ -1379,8 +1383,11 @@ where
         options: Eagle3DecodeOptions,
         embedder: E,
     ) -> anyhow::Result<Self> {
-        let session = Eagle3DecodeSession::from_executor(head.proposal_executor()?, options)
-            .map_err(|error| anyhow::anyhow!("Failed to create EAGLE-3 decode session: {error}"))?;
+        let session =
+            ProposalSession::<FeatureDraft>::from_executor(head.proposal_executor()?, options)
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to create EAGLE-3 decode session: {error}")
+                })?;
         if session.signature().hidden_size != embedder.hidden_size() {
             anyhow::bail!(
                 "EAGLE-3 head hidden size {} does not match target embedding hidden size {}",
@@ -1437,8 +1444,11 @@ where
         options: Eagle3DecodeOptions,
         embedder: E,
     ) -> anyhow::Result<Self> {
-        let session = Eagle3DecodeSession::from_executor(head.owned_proposal_executor()?, options)
-            .map_err(|error| anyhow::anyhow!("Failed to create EAGLE-3 decode session: {error}"))?;
+        let session = ProposalSession::<FeatureDraft>::from_executor(
+            head.owned_proposal_executor()?,
+            options,
+        )
+        .map_err(|error| anyhow::anyhow!("Failed to create EAGLE-3 decode session: {error}"))?;
         if session.signature().hidden_size != embedder.hidden_size() {
             anyhow::bail!(
                 "EAGLE-3 head hidden size {} does not match target embedding hidden size {}",
