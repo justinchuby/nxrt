@@ -1,5 +1,6 @@
 //! `QLinearMatMul`: integer matrix multiplication with linear quantization.
 
+pub(super) mod integer;
 mod quant_sources;
 mod workspace;
 #[cfg(test)]
@@ -1121,21 +1122,26 @@ struct Geometry {
     output_shape: SmallVec<usize, 4>,
 }
 
-fn checked_elements(shape: &[usize], name: &str) -> Result<usize> {
+fn checked_elements(op: &str, shape: &[usize], name: &str) -> Result<usize> {
     if shape.contains(&0) {
         return Ok(0);
     }
     shape.iter().try_fold(1usize, |count, &dimension| count.checked_mul(dimension))
         .filter(|&count| count <= isize::MAX as usize)
-        .ok_or_else(|| EpError::KernelFailed(format!("QLinearMatMul {name} shape {shape:?} exceeds addressable element storage; reduce its dimensions")))
+        .ok_or_else(|| EpError::KernelFailed(format!("{op} {name} shape {shape:?} exceeds addressable element storage; reduce its dimensions")))
 }
 
 impl Geometry {
     fn new(a: &[usize], b: &[usize]) -> Result<Self> {
+        Self::for_op("QLinearMatMul", a, b)
+    }
+
+    fn for_op(op: &str, a: &[usize], b: &[usize]) -> Result<Self> {
+        let checked_elements = |shape: &[usize], name: &str| checked_elements(op, shape, name);
         if a.is_empty() || b.is_empty() {
-            return Err(EpError::KernelFailed(
-                "QLinearMatMul: operands must be at least 1-D".into(),
-            ));
+            return Err(EpError::KernelFailed(format!(
+                "{op}: operands must be at least 1-D"
+            )));
         }
         checked_elements(a, "A")?;
         checked_elements(b, "B")?;
@@ -1147,7 +1153,7 @@ impl Geometry {
         let n = if b_1d { 1 } else { b[b.len() - 1] };
         if k != b_k {
             return Err(EpError::KernelFailed(format!(
-                "QLinearMatMul: inner dims disagree ({k} vs {b_k})"
+                "{op}: inner dims disagree ({k} vs {b_k})"
             )));
         }
         let a_batch: SmallVec<usize, 4> = a[..a.len().saturating_sub(2)].iter().copied().collect();

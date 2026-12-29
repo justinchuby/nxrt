@@ -130,6 +130,53 @@ impl<'a> ZeroSource<'a> {
     }
 }
 
+/// Optional zero points for the unscaled integer product. Keep unchecked
+/// element reads private to the validated source and its bounded refill.
+pub(super) struct ZeroLane<'a>(Option<ZeroSource<'a>>);
+
+impl<'a> ZeroLane<'a> {
+    pub(super) fn new(
+        operand: &TensorView,
+        axis: QuantAxis,
+        view: Option<&TensorView<'a>>,
+    ) -> Result<Self> {
+        let Some(view) = view.filter(|v| !v.is_absent()) else {
+            return Ok(Self(None));
+        };
+        let name = axis.parameter_names().1;
+        if view.dtype != operand.dtype
+            || !(is_scalar_shape(view.shape) || is_axis_shape(view.shape, operand.shape, axis))
+        {
+            return Err(EpError::KernelFailed(format!(
+                "MatMulInteger: {name} must match its operand type and be scalar or per-axis"
+            )));
+        }
+        Ok(Self(Some(ZeroSource::new(name, view)?)))
+    }
+
+    pub(super) fn fill(&self, batch: usize, lane: &mut [i32]) -> Result<()> {
+        let Some(source) = &self.0 else {
+            lane.fill(0);
+            return Ok(());
+        };
+        let len = source.geometry().elements();
+        if len == 1 {
+            lane.fill(source.get(0));
+        } else {
+            let base = batch
+                .checked_mul(lane.len())
+                .filter(|&base| base.checked_add(lane.len()).is_some_and(|end| end <= len))
+                .ok_or_else(|| {
+                    EpError::KernelFailed("MatMulInteger: zero-point batch out of range".into())
+                })?;
+            for (i, item) in lane.iter_mut().enumerate() {
+                *item = source.get(base + i);
+            }
+        }
+        Ok(())
+    }
+}
+
 enum ParameterLayout {
     Scalar,
     PerAxis(usize),

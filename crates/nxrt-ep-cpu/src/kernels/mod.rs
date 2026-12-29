@@ -266,6 +266,12 @@ pub fn input_dtype_constraints_for_op(
         &[(1, U8_ONLY), (2, U8_ONLY), (3, U8_ONLY)];
     static BLOCK_SHORTCONV_SLOTS: &[(usize, &[DataType])] = &[(1, U8_ONLY), (4, U8_ONLY)];
     static BLOCK_MOE_SLOTS: &[(usize, &[DataType])] = &[(2, U8_ONLY), (4, U8_ONLY), (6, U8_ONLY)];
+    static INTEGER_SLOTS: &[(usize, &[DataType])] = &[
+        (0, QUANTIZED_STORAGE_DTYPES),
+        (1, QUANTIZED_STORAGE_DTYPES),
+        (2, QUANTIZED_STORAGE_DTYPES),
+        (3, QUANTIZED_STORAGE_DTYPES),
+    ];
     // a, a_scale, a_zero_point, b, b_scale, b_zero_point, y_scale, y_zp.
     static QLINEAR_MATMUL_SLOTS: &[(usize, &[DataType])] = &[
         (0, QUANTIZED_STORAGE_DTYPES),
@@ -371,6 +377,7 @@ pub fn input_dtype_constraints_for_op(
         ("BlockQuantizedSwiGLU", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_SWIGLU_SLOTS,
         ("BlockQuantizedShortConv", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_SHORTCONV_SLOTS,
         ("BlockQuantizedMoE", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
+        ("MatMulInteger", "") => INTEGER_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "com.microsoft") => MSFT_ROTARY_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,
@@ -701,6 +708,7 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
             DataType::Uint8,
             DataType::Int32,
         ],
+        ("MatMulInteger", "") => QUANTIZED_STORAGE_DTYPES,
         ("QuantizeLinear", "") | ("DynamicQuantizeLinear", "") | ("QLinearMatMul", "") => {
             ARITH_DTYPES
         }
@@ -1144,6 +1152,7 @@ pub const PHASE1_OPS: &[&str] = &[
     "DequantizeLinear",
     "DynamicQuantizeLinear",
     "QLinearMatMul",
+    "MatMulInteger",
     "Dropout",
 ];
 
@@ -2308,6 +2317,13 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(quantization::DynamicQuantizeLinearFactory),
     );
+    if standalone {
+        rec.register(
+            OpKey::new("MatMulInteger", "", 10),
+            nxrt_ep_api::WorkspacePlanning::Metadata,
+            Box::new(qlinear_matmul::integer::Factory),
+        );
+    }
     rec.register(
         OpKey::new("QLinearMatMul", "", 10),
         nxrt_ep_api::WorkspacePlanning::Metadata,
@@ -4673,6 +4689,7 @@ mod tests {
                 1,
             ),
             ("LinearAttention", "", 29),
+            ("MatMulInteger", "", 10),
             ("Cast", "", 19),
             ("Cast", "", 24),
             ("CastLike", "", 19),
