@@ -986,7 +986,6 @@ pub(super) fn handle_driver_command(
         }
         DriverCommand::ForkSession {
             source,
-            boundary,
             reservation,
             child: slot,
             response,
@@ -995,20 +994,28 @@ pub(super) fn handle_driver_command(
                 return;
             }
             let result = (|| -> anyhow::Result<()> {
-                let owner = source.placement();
-                let id = owner.engine_session_id;
-                let plan = match boundary {
-                    SessionForkBoundary::Position(position) => {
-                        engine.prepare_session_fork(id, position)?
+                let owner = source.binding().placement();
+                let (committed, child) = match &source {
+                    ForkSource::Live(_, boundary) => {
+                        let id = owner.engine_session_id;
+                        let plan = match boundary {
+                            SessionForkBoundary::Position(position) => {
+                                engine.prepare_session_fork(id, *position)?
+                            }
+                            SessionForkBoundary::Version(expected) => {
+                                engine.prepare_session_fork_at_version(id, expected)?
+                            }
+                        };
+                        (reservation.commit()?, engine.fork_session(plan)?)
                     }
-                    SessionForkBoundary::Version(expected) => {
-                        engine.prepare_session_fork_at_version(id, &expected)?
+                    ForkSource::Pinned(pin) => {
+                        let cut = pins.checkpoint(pin, slot.local_pin_capacity())?;
+                        (reservation.commit()?, cut.fork(engine)?)
                     }
                 };
-                let committed = reservation.commit()?;
-                let child = engine.fork_session(plan)?;
                 let placement = SessionPlacement::new(owner.worker, child, owner.instance());
-                let binding = ModelSessionPlacement::new(source.model().clone(), placement);
+                let binding =
+                    ModelSessionPlacement::new(source.binding().model().clone(), placement);
 
                 // Keep the final cancellation check and publication together.
                 // A late disconnect cannot roll back a visible binding.
@@ -1047,7 +1054,12 @@ pub(super) fn handle_driver_command(
             if response.is_closed() {
                 return;
             }
-            let result = pins.apply(engine, &target, &pin, &expected, action);
+            let result = pins
+                .checkpoint(&pin, target.local_pin_capacity())
+                .and_then(|cut| match action {
+                    pins::PinAction::Restore => cut.restore_at_version(engine, &expected),
+                    pins::PinAction::Promote => cut.promote_at_version(engine, &expected),
+                });
             complete_driver_reply(engine, completion, response, result, (target, pin));
         }
         DriverCommand::PromoteSession {

@@ -14,7 +14,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Expose bounded candidate selection and lineage-checked restoration and promotion of complete managed bundles. Only committed results may reach consumers.
 - Bind declared opaque slots to graph sessions. Keep the direct component API separate from workflow scheduling and reject unsupported tensor-only execution.
 - Select direct local branches across decoders and workflows. Keep workflow ancestry local, stage every participant and preserve the child after publication.
-- Enforce branch authorization for both Native and workflow session forks. Validate the live participants and their retained state before publishing a child.
+- Enforce branch authorization for both Native and workflow session forks. Validate the live turn or exact retained cut before publishing a child. A fork from a pin descends only from its captured version.
 - Exercise cross-session slot handoff and rollback against the real page pool. Keep slot validation and publication in the session layer.
 - Keep fixed contiguous KV banks behind the row-store contract. Charge Host capacity before allocation, protect every pinned extent and copy only the live prefix on divergence.
 - Revalidate complete prefix coverage before sharing pages for an exact recovery cut. Adapt the shared page pool to raw invocation. Keep pool loans, import layout conversion, private forks, failure cleanup and explicit export here. The session owns graph bindings and provider dispatch.

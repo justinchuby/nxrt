@@ -128,6 +128,16 @@ pub struct SessionLeases {
 }
 
 impl SessionLeases {
+    /// Each registry gives local snapshots their own capacity. A permit
+    /// also identifies the lease domain that may use the snapshot.
+    pub(crate) fn local_pin_capacity(&self) -> &Arc<tokio::sync::Semaphore> {
+        self.local_pins.get_or_init(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                self.pin_limit.min(tokio::sync::Semaphore::MAX_PERMITS),
+            ))
+        })
+    }
+
     /// The lease map for one server: every model loaded into one registry.
     pub(crate) fn new(max_sessions: usize) -> Arc<Self> {
         Self::build(DEFAULT_SHARDS, max_sessions)
@@ -244,16 +254,8 @@ impl SessionLeaseGuard {
         Arc::ptr_eq(&self.leases, leases)
     }
 
-    /// Each registry gives local snapshots their own capacity. A permit
-    /// also identifies the lease domain that may use the snapshot.
     pub(crate) fn local_pin_capacity(&self) -> &Arc<tokio::sync::Semaphore> {
-        self.leases.local_pins.get_or_init(|| {
-            Arc::new(tokio::sync::Semaphore::new(
-                self.leases
-                    .pin_limit
-                    .min(tokio::sync::Semaphore::MAX_PERMITS),
-            ))
-        })
+        self.leases.local_pin_capacity()
     }
 
     /// The leased conversation, model and placement together.

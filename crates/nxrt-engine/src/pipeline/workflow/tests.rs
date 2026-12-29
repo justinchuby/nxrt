@@ -1404,7 +1404,7 @@ graph {
         let parent = runtime.bind_session_turn_version("a")?;
         let snapshot =
             runtime.capture_session_state("a", &runtime.worker.session_allocation_scope)?;
-        runtime.install_session_fork("child", snapshot, Some((&parent, 3)))?;
+        runtime.install_session_fork("child", snapshot, Some(&parent))?;
         let can_select = |runtime: &WorkflowRuntime| -> anyhow::Result<bool> {
             Ok(runtime
                 .bind_session_turn_version("child")?

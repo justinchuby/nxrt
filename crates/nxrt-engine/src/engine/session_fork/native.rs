@@ -179,6 +179,7 @@ impl Engine {
         }
         Ok(crate::engine::NativeSessionCheckpoint {
             fork_point: logical.fork_point.clone(),
+            prefix_scope: logical.prefix_scope,
             version,
             tokens,
             boundary: super::super::native_session_snapshot::NativeCheckpointBoundary::Host(
@@ -365,6 +366,44 @@ impl Engine {
         {
             return Err(SessionForkError::StalePlan { session: source, position: position.get(), reason: "the source semantic commit/reset generation changed or became poisoned; token equality cannot stand in for its executable state version".into() });
         }
+        self.install_native_child(prepared, state.prefix_scope)
+    }
+
+    pub(in crate::engine) fn fork_native_checkpoint(
+        &mut self,
+        cut: &NativeSessionCheckpoint,
+    ) -> Result<SessionId, SessionForkError> {
+        let source = cut.session_id();
+        self.validate_session_fork_origin(source, cut.position(), cut.version.origin)?;
+        self.check_native_branch_policy()?;
+        let super::super::native_session_snapshot::NativeCheckpointBoundary::Host(boundary) =
+            &cut.boundary
+        else {
+            return Err(SessionForkError::UnsupportedParticipant {
+                participant: "native.complete_execution".into(),
+                state: source.to_string(),
+                state_type: "device-owned checkpoint".into(),
+                backend: "native-device".into(),
+                reason: "device checkpoint supports rollback on the original owner only, use a provider with a complete Host fork boundary".into(),
+            });
+        };
+        self.install_native_child(
+            PreparedNativeFork {
+                version: cut.version,
+                tokens: cut.tokens.clone(),
+                boundary: boundary.clone(),
+            },
+            cut.prefix_scope,
+        )
+    }
+
+    fn install_native_child(
+        &mut self,
+        prepared: PreparedNativeFork,
+        prefix_scope: Option<crate::PrefixCacheScope>,
+    ) -> Result<SessionId, SessionForkError> {
+        let source = prepared.version.session_id();
+        let position = SessionPosition::new(prepared.tokens.len());
         let native = self.native_session.as_ref().ok_or_else(|| {
             snapshot_error(source, "Native decoder is absent; reload this engine")
         })?;
@@ -390,7 +429,6 @@ impl Engine {
                 maximum: limit.maximum,
                 backend: EngineDecodeBackend::Native,
             })?;
-        let prefix_scope = state.prefix_scope;
         self.native_sessions.try_reserve(1).map_err(|error| SessionForkError::Publication(format!("reserve the Native child entry before publication: {error}; release host memory and retry")))?;
         let child = self.next_native_session_id();
         let last_access = self.touch_native_session();

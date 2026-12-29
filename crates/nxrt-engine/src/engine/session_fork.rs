@@ -417,7 +417,8 @@ impl Engine {
         position: SessionPosition,
         prepared: PreparedWorkflowFork,
     ) -> Result<SessionId, SessionForkError> {
-        self.workflow_sessions
+        let counted_tokens = self
+            .workflow_sessions
             .get(&source)
             .copied()
             .ok_or(SessionForkError::SessionNotFound { session: source })?;
@@ -438,6 +439,15 @@ impl Engine {
                 ),
             });
         }
+        self.install_workflow_child(&prepared.source_version, prepared.snapshot, counted_tokens)
+    }
+
+    pub(super) fn install_workflow_child(
+        &mut self,
+        parent: &crate::pipeline::SessionTurnVersion,
+        snapshot: crate::pipeline::WorkflowSessionSnapshot,
+        counted_tokens: usize,
+    ) -> Result<SessionId, SessionForkError> {
         self.workflow_sessions.try_reserve(1).map_err(|error| {
             SessionForkError::Publication(format!(
                 "failed to reserve the child workflow-session entry: {error}"
@@ -445,13 +455,9 @@ impl Engine {
         })?;
         let child = self.fresh_workflow_session_id();
         self.workflow
-            .install_session_fork(
-                &child.to_string(),
-                prepared.snapshot,
-                Some((&prepared.source_version, position.get())),
-            )
+            .install_session_fork(&child.to_string(), snapshot, Some(parent))
             .map_err(|error| SessionForkError::Publication(format!("{error:#}")))?;
-        self.workflow_sessions.insert(child, position.get());
+        self.workflow_sessions.insert(child, counted_tokens);
         Ok(child)
     }
 }

@@ -2333,7 +2333,7 @@ impl WorkflowRuntime {
         &self,
         session_id: &str,
         snapshot: WorkflowSessionSnapshot,
-        parent: Option<(&SessionTurnVersion, usize)>,
+        parent: Option<&SessionTurnVersion>,
     ) -> anyhow::Result<()> {
         self.require_session_idle(session_id)?;
         anyhow::ensure!(
@@ -2376,8 +2376,22 @@ impl WorkflowRuntime {
             session_id,
             snapshot.maps.turn_version,
         )?;
-        if let Some((base, position)) = parent {
-            replacement.set_fork_base(base, position);
+        if let Some(base) = parent {
+            // A rewind can only truncate a declared conversation. Derive the
+            // inherited extent from this snapshot, even when its owner closed
+            // or the number of generated tokens differs from prompt length.
+            let inherited = self
+                .session_continuation_cell()
+                .and_then(|history| {
+                    snapshot
+                        .maps
+                        .semantic_state
+                        .iter()
+                        .find(|(name, _)| name == history)
+                        .map(|(_, value)| value.numel())
+                })
+                .unwrap_or(0);
+            replacement.set_fork_base(base, inherited);
         }
         let component_publication = if let Some(state) = snapshot.native_components {
             let set = self.backend.native_components.as_ref()

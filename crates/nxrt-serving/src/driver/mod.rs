@@ -46,7 +46,7 @@ pub use types::{
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 #[cfg(feature = "test-support")]
-pub use types::{DriverCommand, SessionImport};
+pub use types::{DriverCommand, ForkSource, SessionImport};
 pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
@@ -1120,17 +1120,32 @@ impl EngineDriver {
         boundary: impl Into<SessionForkBoundary>,
         child_id: String,
     ) -> anyhow::Result<()> {
+        self.submit_fork(
+            registry,
+            ForkSource::Live(source, boundary.into()),
+            child_id,
+        )
+        .await
+    }
+
+    async fn submit_fork(
+        &self,
+        registry: SessionRegistry,
+        source: ForkSource,
+        child_id: String,
+    ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
-        registry.validate_source(&source)?;
+        if let ForkSource::Live(lease, _) = &source {
+            registry.validate_source(lease)?;
+        }
         let child = registry.admit_binding(child_id)?;
-        let worker = source.placement().worker;
+        let worker = source.binding().placement().worker;
         let reservation = self.workers.reserve_session_on(worker)?;
         let (response, rx) = oneshot::channel();
         self.workers
             .sender_for(worker)?
             .send(DriverCommand::ForkSession {
                 source,
-                boundary: boundary.into(),
                 reservation,
                 child,
                 response,

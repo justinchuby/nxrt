@@ -22,13 +22,31 @@ pub struct LocalSessionPin(Arc<PinIdentity>);
 #[derive(Debug)]
 struct PinIdentity {
     version: SessionVersion,
-    placement: SessionPlacement,
+    binding: ModelSessionPlacement,
     signal: Weak<OwnerSignal>,
 }
 
 impl LocalSessionPin {
     pub fn version(&self) -> &SessionVersion {
         &self.0.version
+    }
+
+    pub(super) fn binding(&self) -> &ModelSessionPlacement {
+        &self.0.binding
+    }
+
+    /// Publish an independent named child from the retained version. The
+    /// original owner can have advanced or closed. A lost reply may follow
+    /// publication, so inspect the child name before retrying.
+    pub async fn fork(
+        &self,
+        driver: &EngineDriver,
+        registry: SessionRegistry,
+        child_id: String,
+    ) -> anyhow::Result<()> {
+        driver
+            .submit_fork(registry, ForkSource::Pinned(self.clone()), child_id)
+            .await
     }
 
     /// Replace a direct parent at the exact fork point. The source may
@@ -63,7 +81,7 @@ impl LocalSessionPin {
     ) -> anyhow::Result<SessionVersion> {
         driver.validate_leased_version(&target, &expected)?;
         let placement = target.placement();
-        let origin = self.0.placement;
+        let origin = self.binding().placement();
         anyhow::ensure!(
             origin.instance() == placement.instance() && origin.worker == placement.worker,
             "local session pin belongs to another worker or model instance, use the original owner or a portable recovery point"
@@ -192,7 +210,7 @@ impl LocalPins {
             })
         });
         let identity = Arc::new(PinIdentity {
-            placement,
+            binding: source.binding().clone(),
             version: cut.version(),
             signal: Arc::downgrade(signal),
         });
@@ -204,25 +222,19 @@ impl LocalPins {
         Ok(LocalSessionPin(identity))
     }
 
-    pub(super) fn apply(
+    pub(super) fn checkpoint(
         &self,
-        engine: &mut Engine,
-        target: &SessionLeaseGuard,
         pin: &LocalSessionPin,
-        expected: &SessionVersion,
-        action: PinAction,
-    ) -> anyhow::Result<SessionVersion> {
+        capacity: &Arc<Semaphore>,
+    ) -> anyhow::Result<&SessionCheckpoint> {
         let key = Arc::downgrade(&pin.0);
         let entry = self.retained.iter().find(|entry| entry.identity.ptr_eq(&key))
             .context("local checkpoint unavailable, use the original worker or restore a portable checkpoint")?;
         anyhow::ensure!(
-            Arc::ptr_eq(entry.slot.semaphore(), target.local_pin_capacity()),
+            Arc::ptr_eq(entry.slot.semaphore(), capacity),
             "local pin belongs to another session registry, use a lease from the registry that issued it"
         );
-        match action {
-            PinAction::Restore => entry.cut.restore_at_version(engine, expected),
-            PinAction::Promote => entry.cut.promote_at_version(engine, expected),
-        }
+        Ok(&entry.cut)
     }
 
     pub(super) fn reap(&mut self) -> bool {

@@ -35,6 +35,15 @@ fn native_fork_requires_permission_and_complete_dependency_coverage() -> anyhow:
     engine.metadata.set_derived_decoder_io(io);
     let error = engine.prepare_session_fork(source, position).unwrap_err();
     assert!(error.to_string().contains("branch_access"), "{error}");
+    let base = engine.session_version(source)?;
+    let rollback = engine.checkpoint_session_at_version(&base)?;
+    assert!(
+        rollback
+            .fork(&mut engine)
+            .unwrap_err()
+            .to_string()
+            .contains("branch_access")
+    );
     let mut io = original.clone();
     io.state_groups[0]
         .recovery
@@ -488,6 +497,57 @@ fn fork(engine: &mut Engine, source: SessionId) -> anyhow::Result<SessionId> {
 fn extend(engine: &mut Engine, id: SessionId, count: usize) -> anyhow::Result<GenerateResult> {
     let history = engine.native_sessions[&id].tokens.clone();
     engine.generate_in_session(id, request(history, count))
+}
+
+#[test]
+fn pinned_fork_native_shares_funding_scope_and_only_the_original_parent() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    for fixture in [
+        "tiny-native-random-state",
+        "tiny-native-scalar-gqa",
+        "tiny-mtp-full",
+    ] {
+        let mut host = engine(fixture)?;
+        let mut foreign = engine(fixture)?;
+        let scope = crate::PrefixCacheScope::new([37; 32]);
+        let parent = host.create_native_session_in_scope(scope)?;
+        host.generate_in_session(parent, request([0], 2))?;
+        let base = host.session_version(parent)?;
+        let pin = host.checkpoint_session_at_version(&base)?;
+        assert!(pin.fork(&mut foreign).is_err());
+        let count = host.native_sessions.len();
+        host.native_retention = crate::engine::NativeSessionRetention::Lru(count);
+        assert!(matches!(
+            pin.fork(&mut host)
+                .unwrap_err()
+                .downcast_ref::<SessionForkError>(),
+            Some(SessionForkError::SessionLimit { .. })
+        ));
+        host.native_retention = crate::engine::NativeSessionRetention::Lru(0);
+        assert_eq!(host.session_version(parent)?, base);
+        let memory = host.governor.memory().clone();
+        let charged = MemoryGovernor::used(&memory, Tier::Host);
+        let child = pin.fork(&mut host)?;
+        assert_eq!(MemoryGovernor::used(&memory, Tier::Host), charged);
+        assert_eq!(host.native_active_session, Some(parent));
+        assert_eq!(host.native_sessions[&child].prefix_scope, Some(scope));
+        let oracle = extend(&mut host, child, 3)?.token_ids;
+        let selected = host.session_version(child)?;
+        let now = host.promote_session_at_version(&base, &selected)?;
+        let historical = pin.fork(&mut host)?;
+        let old_tip = host.session_version(historical)?;
+        assert!(host.promote_session_at_version(&now, &old_tip).is_err());
+        assert_eq!(host.session_version(parent)?, now);
+        host.close_session(parent)?;
+        host.close_session(child)?;
+        let late = pin.fork(&mut host)?;
+        assert_eq!(host.native_sessions[&late].prefix_scope, Some(scope));
+        drop(pin);
+        assert_eq!(extend(&mut host, late, 3)?.token_ids, oracle);
+        assert_eq!(extend(&mut host, historical, 3)?.token_ids, oracle);
+    }
+    Ok(())
 }
 
 #[test]

@@ -1632,6 +1632,7 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
         "a tensor emission is not a committed logical token position"
     );
     let observed = engine.session_version(owner)?;
+    let pin = engine.checkpoint_session_at_version(&observed)?;
     let stale = engine.prepare_session_fork_at_version(owner, &observed)?;
     let second = engine.run_pipeline_outputs(request())?;
     assert_eq!(values(&second)?, vec![0]);
@@ -1650,6 +1651,18 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
         .unwrap_err();
     assert!(error.is::<nxrt_engine::SessionVersionConflict>());
     let next = engine.session_version(owner)?;
+    // A historical fork intentionally branches from the earlier cut.
+    // Replay its next tensor draw and reject publication into the newer
+    // owner, even though both positions are zero and the outputs agree.
+    let earlier = pin.fork(&mut engine)?;
+    let replay = engine.run_pipeline_outputs(
+        PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(earlier.to_string()),
+    )?;
+    assert_eq!(values(&replay)?, values(&second)?);
+    assert_eq!(engine.session_position(earlier)?, position);
+    let old_tip = engine.session_version(earlier)?;
+    assert!(engine.promote_session_at_version(&next, &old_tip).is_err());
+    engine.close_session(earlier)?;
     let current = engine.prepare_session_fork_at_version(owner, &next)?;
     assert_eq!(current.position(), position);
     let child = engine.fork_session(current)?;
@@ -2536,6 +2549,57 @@ fn workflow_portable_declared_tokenizer_asset_uses_loaded_embedded_json_across_r
             .token_ids,
         &[expected[1]]
     );
+    Ok(())
+}
+
+#[test]
+fn pinned_fork_workflow_restores_one_cut_after_close_and_admission_failure() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut engine = portable_component_engine(package.path())?;
+    let mut foreign = portable_component_engine(package.path())?;
+    let draw = |e: &mut Engine, id| -> anyhow::Result<_> {
+        Ok(e.generate_in_session(id, tokens(&[2, 4, 3], 1))?.token_ids[0])
+    };
+    let source = engine.create_session()?;
+    assert_eq!(draw(&mut engine, source)?, expected[0]);
+    let base = engine.session_version(source)?;
+    let pin = engine.checkpoint_session_at_version(&base)?;
+    let bytes = workflow_file(&engine, source)?;
+    assert!(pin.fork(&mut foreign).is_err());
+    let child = pin.fork(&mut engine)?;
+    assert_eq!(draw(&mut engine, child)?, expected[1]);
+    let tip = engine.session_version(child)?;
+    let advanced = engine.promote_session_at_version(&base, &tip)?;
+    let other = pin.fork(&mut engine)?;
+    let sibling = engine.session_version(other)?;
+    assert!(
+        engine
+            .promote_session_at_version(&advanced, &sibling)
+            .is_err()
+    );
+    assert_eq!(engine.session_version(source)?, advanced);
+    engine.close_session(source)?;
+    engine.close_session(child)?;
+    engine.take_committed_workflow_publications();
+    let manager = engine.governor().process_memory_manager();
+    let baseline = manager.process_used(Tier::Host);
+    let limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, baseline)?;
+    let denied = pin.fork(&mut engine);
+    manager.set_process_limit(Tier::Host, limit)?;
+    assert!(denied.is_err());
+    assert_eq!(manager.process_used(Tier::Host), baseline);
+    let late = pin.fork(&mut engine)?;
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    drop(pin);
+    for id in [late, other] {
+        assert!(workflow_file(&engine, id)? == bytes);
+        for &token in expected.iter().skip(1).take(6) {
+            assert_eq!(draw(&mut engine, id)?, token);
+        }
+    }
     Ok(())
 }
 

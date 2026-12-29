@@ -125,6 +125,20 @@ impl SessionCheckpoint {
         }
     }
 
+    /// Create an independent child at this exact version without restoring
+    /// or reopening its source. The direct parent is the pinned turn itself.
+    /// Later turns on the source cannot accept this child's publications.
+    pub fn fork(&self, engine: &mut Engine) -> anyhow::Result<SessionId> {
+        match &*self.0 {
+            PinnedSession::Native(cut) => Ok(engine.fork_native_checkpoint(cut)?),
+            PinnedSession::Workflow(source, cut) => {
+                engine.check_session_branch_policy(*source)?;
+                let snapshot = engine.workflow.copy_local_checkpoint(cut)?;
+                Ok(engine.install_workflow_child(&cut.turn, snapshot, cut.counted_tokens)?)
+            }
+        }
+    }
+
     /// Roll this same owner back only if its current revision still matches
     /// the caller's observation. Reset, close or owner replacement invalidates
     /// the right to restore, even at an identical logical position.

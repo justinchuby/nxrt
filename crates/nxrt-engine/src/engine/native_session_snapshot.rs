@@ -11,6 +11,7 @@ use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 #[derive(Clone)]
 pub struct NativeSessionCheckpoint {
     pub(super) fork_point: Option<std::rc::Rc<model::NativeForkPoint>>,
+    pub(super) prefix_scope: Option<crate::PrefixCacheScope>,
     pub(super) version: NativeSessionVersion,
     pub(super) tokens: TokenIds,
     pub(super) boundary: NativeCheckpointBoundary,
@@ -211,6 +212,7 @@ impl Engine {
             let boundary = native.capture_cuda_session_boundary(identity)?;
             return Ok(NativeSessionCheckpoint {
                 fork_point: None,
+                prefix_scope: logical.prefix_scope,
                 version: NativeSessionVersion::capture(self.session_fork_origin, session, logical),
                 tokens: logical.tokens.clone(),
                 boundary: NativeCheckpointBoundary::Cuda(std::rc::Rc::new(boundary)),

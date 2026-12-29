@@ -550,6 +550,13 @@ exercise cancellation on both sides of publication and hold every command
 permit while the last clone drops. Check slot recovery on idle release,
 shutdown and owner failure.
 
+Fork a saved version after the source has advanced or closed. Compare a
+seeded stream and the next private KV write with continued execution. Check
+that a Native Host fork preserves prefix scope and adds no second charge
+for the retained boundary. Reject promotion across an intervening commit,
+a reused name, a skipped generation or a different registry. A cancelled
+queued fork must release both placement and pending name capacity.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that
