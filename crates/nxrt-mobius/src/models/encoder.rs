@@ -1179,6 +1179,7 @@ impl NonCausalEncoder {
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
         let mut masked_biases: Vec<(Value, Value, Value)> = Vec::new();
+        let mut buckets = RelativeBuckets::default();
         let mut relative_bias_cache: BTreeMap<(&str, usize, usize), Value> = BTreeMap::new();
 
         for (i, layer) in self.def.layers.iter().enumerate() {
@@ -1453,11 +1454,10 @@ impl NonCausalEncoder {
                             let bias = if let Some(bias) = relative_bias_cache.get(&key) {
                                 bias.clone()
                             } else {
-                                let positions_1d = order.indices(ascope, &seq_port)?;
-                                let bias = build_t5_relative_bias(
-                                    ascope, &positions_1d, &positions_1d, &self.param(table)?,
-                                    *num_buckets, *max_distance, true,
-                                )?;
+                                let qp = order.column(ascope, &seq_port)?;
+                                let kp = order.row(ascope, &seq_port)?;
+                                let indices = buckets.indices(ascope, &qp, &kp, *num_buckets, *max_distance, true)?;
+                                let bias = build_t5_relative_bias(ascope, &indices, &self.param(table)?)?;
                                 relative_bias_cache.insert(key, bias.clone());
                                 bias
                             };
@@ -1896,31 +1896,11 @@ impl NonCausalEncoder {
         }
 
         // Dynamic past_len + dec_seq positions for causal T5 relative position bias.
-        let (q_pos, k_pos) = {
+        let (q_pos, qp, kp, keep_4d) = {
             let mut op = graph.ops();
-            let id_shape = op.shape(&input_ids)?;
-            let dec_seq_1d = op.onnx(
-                "Slice",
-                &[
-                    (&id_shape).into(),
-                    Input::Ints(&[1]),
-                    Input::Ints(&[2]),
-                    Input::Ints(&[0]),
-                ],
-                &[],
-            )?;
+            let dec_seq_1d = op.shape_span(&input_ids, 1..2)?;
             let dec_seq = op.onnx("Squeeze", &[(&dec_seq_1d).into(), Input::Ints(&[0])], &[])?;
-            let pk_shape = op.shape(&past_kv[0].operands()[0])?;
-            let past_len_1d = op.onnx(
-                "Slice",
-                &[
-                    (&pk_shape).into(),
-                    Input::Ints(&[2]),
-                    Input::Ints(&[3]),
-                    Input::Ints(&[0]),
-                ],
-                &[],
-            )?;
+            let past_len_1d = op.shape_span(&past_kv[0].operands()[0], 2..3)?;
             let past_len = op.onnx("Squeeze", &[(&past_len_1d).into(), Input::Ints(&[0])], &[])?;
             let total_len = op.add(&past_len, &dec_seq)?;
             let q_pos = op.onnx(
@@ -1933,8 +1913,16 @@ impl NonCausalEncoder {
                 &[Input::I64(0), (&total_len).into(), Input::I64(1)],
                 &[],
             )?;
-            (q_pos, k_pos)
+            let qp = op.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[1])], &[])?;
+            let kp = op.onnx("Unsqueeze", &[(&k_pos).into(), Input::Ints(&[0])], &[])?;
+            let keep = op.onnx("LessOrEqual", &[(&kp).into(), (&qp).into()], &[])?;
+            let keep_4d = op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
+            (q_pos, qp, kp, keep_4d)
         };
+        // A relative table can be tied across decoder blocks. The positions,
+        // bucket policy and causal predicate are shared for this invocation.
+        let mut masks = BTreeMap::<&str, Value>::new();
+        let mut buckets = RelativeBuckets::default();
 
         let mut x = graph.ops().with_scope("decoder/embed", |scope| {
             read_parameter_rows(
@@ -2053,34 +2041,34 @@ impl NonCausalEncoder {
                             }
                             let present = s.kv_append(&past_kv[i], &k, &v)?;
                             let [pres_k, pres_v] = present.operands();
-                            let qp =
-                                s.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[1])], &[])?;
-                            let kp =
-                                s.onnx("Unsqueeze", &[(&k_pos).into(), Input::Ints(&[0])], &[])?;
-                            let keep = s.onnx("LessOrEqual", &[(&kp).into(), (&qp).into()], &[])?;
-                            let keep_4d =
-                                s.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
                             let mask = if let Some(rel_key) = &layer.self_rel_bias {
-                                let rel_bias = build_t5_relative_bias(
-                                    s,
-                                    &q_pos,
-                                    &k_pos,
-                                    &self.param(rel_key)?,
-                                    dec.num_buckets,
-                                    dec.max_distance,
-                                    false,
-                                )?;
-                                s.onnx(
-                                    "Where",
-                                    &[
-                                        (&keep_4d).into(),
-                                        (&rel_bias).into(),
-                                        Input::F32(f32::NEG_INFINITY),
-                                    ],
-                                    &[],
-                                )?
+                                if let Some(mask) = masks.get(rel_key.as_str()) {
+                                    mask.clone()
+                                } else {
+                                    let indices = buckets.indices(
+                                        s,
+                                        &qp,
+                                        &kp,
+                                        dec.num_buckets,
+                                        dec.max_distance,
+                                        false,
+                                    )?;
+                                    let rel_bias =
+                                        build_t5_relative_bias(s, &indices, &self.param(rel_key)?)?;
+                                    let mask = s.onnx(
+                                        "Where",
+                                        &[
+                                            (&keep_4d).into(),
+                                            (&rel_bias).into(),
+                                            Input::F32(f32::NEG_INFINITY),
+                                        ],
+                                        &[],
+                                    )?;
+                                    masks.insert(rel_key.as_str(), mask.clone());
+                                    mask
+                                }
                             } else {
-                                keep_4d
+                                keep_4d.clone()
                             };
                             let ctx = s.onnx(
                                 "Attention",
@@ -2385,32 +2373,58 @@ fn relative_buckets(
     op.add(&base_bucket, &val_bucket)
 }
 
+/// Scoped to a single encoder or decoder invocation. All layers in that
+/// stack have the same query/key positions, even with untied bias weights.
+#[derive(Default)]
+struct RelativeBuckets {
+    offsets: Option<Value>,
+    indices: BTreeMap<(usize, usize, bool), Value>,
+}
+
+impl RelativeBuckets {
+    fn indices(
+        &mut self,
+        op: &mut OpBuilder<'_>,
+        qp: &Value,
+        kp: &Value,
+        num_buckets: usize,
+        max_distance: usize,
+        bidirectional: bool,
+    ) -> Result<Value> {
+        let key = (num_buckets, max_distance, bidirectional);
+        if let Some(indices) = self.indices.get(&key) {
+            return Ok(indices.clone());
+        }
+        if num_buckets < 4 || max_distance < 2 {
+            return Err(bad(format!(
+                "T5 relative attention requires num_buckets >= 4 and max_distance >= 2, got ({num_buckets}, {max_distance})"
+            )));
+        }
+        let offsets = match &self.offsets {
+            Some(offsets) => offsets.clone(),
+            None => {
+                let value = op.onnx("Sub", &[kp.into(), qp.into()], &[])?;
+                self.offsets = Some(value.clone());
+                value
+            }
+        };
+        let indices = relative_buckets(op, &offsets, num_buckets, max_distance, bidirectional)?;
+        self.indices.insert(key, indices.clone());
+        Ok(indices)
+    }
+}
+
 /// Exact T5 relative position bucket bias `[1, heads, q_len, k_len]`.
 fn build_t5_relative_bias(
     op: &mut OpBuilder<'_>,
-    q_pos_1d: &Value,
-    k_pos_1d: &Value,
+    bucket_idx: &Value,
     table_param: &Parameter,
-    num_buckets: usize,
-    max_distance: usize,
-    bidirectional: bool,
 ) -> Result<Value> {
-    if num_buckets < 4 || max_distance < 2 {
-        return Err(bad(format!(
-            "T5 relative attention requires num_buckets >= 4 and max_distance >= 2, got ({num_buckets}, {max_distance})"
-        )));
-    }
-    let qp = op.onnx("Unsqueeze", &[q_pos_1d.into(), Input::Ints(&[1])], &[])?;
-    let kp = op.onnx("Unsqueeze", &[k_pos_1d.into(), Input::Ints(&[0])], &[])?;
-    // relative_position = k_pos - q_pos
-    let rel = op.onnx("Sub", &[(&kp).into(), (&qp).into()], &[])?;
-
-    let bucket_idx = relative_buckets(op, &rel, num_buckets, max_distance, bidirectional)?;
     // Gather from attn_rel_b [num_buckets, n_head] -> [q_len, k_len, n_head] -> [1, n_head, q_len, k_len]
     let table = read_parameter(op, table_param, DataType::Float32)?;
     let gathered = op.onnx(
         "Gather",
-        &[(&table).into(), (&bucket_idx).into()],
+        &[(&table).into(), bucket_idx.into()],
         &[("axis", Attribute::Int(0))],
     )?;
     let transposed = op.onnx(

@@ -261,6 +261,13 @@ impl AbsoluteSequence {
             .ok_or_else(|| invalid("selected text block exceeds encoder depth"))?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("absolute_text_conditioning");
+        if n == 0 && projection.is_none() {
+            // The embedding tap has no attention layers. Keep the mask port
+            // for the same request signature without materializing its bias.
+            let (_, rows, _, _) = self.token_embeddings(&mut graph, &encoder.input, true)?;
+            graph.output("hidden_states", &rows)?;
+            return graph.finish();
+        }
         let (ids, x, bias, _) = self.token_features(&mut graph, &encoder.input, true)?;
         let stack = &encoder.input.stack_norm;
         let heads = encoder.input.heads;
@@ -440,27 +447,38 @@ impl AbsoluteSequence {
         Ok((ids, x, mask))
     }
 
+    fn token_embeddings(
+        &self,
+        graph: &mut GraphBuilder,
+        input: &TokenInput,
+        causal: bool,
+    ) -> Result<(Value, Value, Value, Option<Value>)> {
+        let batch = graph.symbol("batch")?;
+        let seq = graph.symbol("source_sequence")?;
+        let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
+        let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
+        let mut op = graph.ops();
+        let positions = causal
+            .then(|| sequence_positions(&mut op, &ids))
+            .transpose()?;
+        let x = self.embed(&mut op, &ids, positions.as_ref(), None, input)?;
+        Ok((ids, x, mask, positions))
+    }
+
     fn token_features(
         &self,
         graph: &mut GraphBuilder,
         input: &TokenInput,
         causal: bool,
     ) -> Result<(Value, Value, Value, Value)> {
-        let batch = graph.symbol("batch")?;
-        let seq = graph.symbol("source_sequence")?;
-        let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
-        let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
+        let (ids, x, mask, positions) = self.token_embeddings(graph, input, causal)?;
         let mut op = graph.ops();
         let mut keep = key_visibility(&mut op, &mask)?;
-        let positions = causal
-            .then(|| sequence_positions(&mut op, &ids))
-            .transpose()?;
         if let Some(positions) = &positions {
             let visible = causal_visibility(&mut op, positions, positions)?;
             keep = op.onnx("And", &[(&keep).into(), (&visible).into()], &[])?;
         }
         let bias = additive_mask(&mut op, &keep)?;
-        let x = self.embed(&mut op, &ids, positions.as_ref(), None, input)?;
         Ok((ids, x, bias, mask))
     }
 

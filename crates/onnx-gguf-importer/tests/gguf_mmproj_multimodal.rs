@@ -185,16 +185,15 @@ fn run_vision_case(
     );
 
     if name == "internvl" {
-        assert!(
-            built
-                .model
-                .artifact
-                .graph()
-                .nodes()
-                .values()
-                .any(|n| n.op_type == "Shape"
-                    && matches!(n.attr("end"), Some(nxrt_ir::Attribute::Int(1))))
-        );
+        // Only a symbolic batch needs a runtime batch extent for the CLS row.
+        let reads_batch = |graph: &nxrt_ir::Graph| {
+            graph.nodes().values().any(|n| {
+                n.op_type == "Shape" && matches!(n.attr("end"), Some(nxrt_ir::Attribute::Int(1)))
+            })
+        };
+        assert!(!reads_batch(built.model.artifact.graph()));
+        let dynamic = clip::build_with_batch(&idx, opts(), true).unwrap();
+        assert!(reads_batch(dynamic.model.artifact.graph()));
     }
     check_attention_graph(name, built.model.artifact.graph());
     let mut session = InferenceSession::builder()

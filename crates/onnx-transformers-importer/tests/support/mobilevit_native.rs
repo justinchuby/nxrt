@@ -390,7 +390,10 @@ fn mobilevit_logits_match_scalar_interleaved_patch_attention_and_fusion() {
         assert_eq!(imported.graph.opset_import(""), Some(29));
         let nodes = imported.graph.nodes();
         assert!(nodes.values().all(|n| n.is_default_domain()));
-        assert_eq!(nodes.values().filter(|n| n.op_type == "Softmax").count(), 9);
+        assert_eq!(
+            nodes.values().filter(|n| n.op_type == "Attention").count(),
+            9
+        );
         assert_eq!(nodes.values().filter(|n| n.op_type == "Concat").count(), 3);
         for (name, tensor) in &weights {
             let bound = imported.weights.named_initializer(name).unwrap();
