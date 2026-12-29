@@ -406,6 +406,7 @@ struct Models: View {
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
   @State private var selected: Entry?
+  @State private var ticket = billingTicket
   @State private var storyPrompt = "Once upon a time"
   @State private var showingLibrary = false
   @State private var picker = false
@@ -555,6 +556,7 @@ struct Models: View {
         if (capturing || speechControl != nil) && $0 != .active { job?.cancel() }
         if $0 == .background {
           job?.cancel()
+          ticket = billingTicket
           storyPrompt = ""
           if media != nil { media = nil; result = nil; report = nil }
         }
@@ -842,6 +844,7 @@ struct Models: View {
 
   private func select(_ entry: Entry?) {
     selected = entry
+    ticket = billingTicket
     storyPrompt = "Once upon a time"
     weights = nil
     dimensions = [:]
@@ -918,6 +921,15 @@ struct Models: View {
     }
   }
 
+  private var openTicket: ((String) -> Void)? {
+    guard let decision = Decision.pins,
+          let destination = entries?.first(where: { $0.source == decision.model.url }) else { return nil }
+    return { text in
+      select(destination)
+      ticket = text
+    }
+  }
+
   private var openStory: ((String) -> Void)? {
     guard let stories = Stories.pins,
           let destination = entries?.first(where: { $0.source == stories.model.url }) else { return nil }
@@ -937,7 +949,7 @@ struct Models: View {
       }
     }
     if let decision = Decision.pins, entry.source == decision.model.url {
-      DecisionLab(decision: decision, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+      DecisionLab(decision: decision, root: entry.id, admission: admission, start: { useModel(entry, $0) }, ticket: $ticket)
         .id(entry.id)
     }
     if let stories = Stories.pins, entry.source == stories.model.url {
@@ -968,7 +980,7 @@ struct Models: View {
       }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
-      SpeechLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
+      SpeechLab(pin: pin, root: entry.id, admission: admission, openTicket: openTicket, openStory: openStory,
                 start: { useModel(entry, $0) }, control: $speechControl)
     }
     if let pin = KolamLab.pin, entry.source == pin.url {

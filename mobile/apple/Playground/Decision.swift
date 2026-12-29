@@ -4,7 +4,7 @@ import NXRTHub
 import NXRTText
 import SwiftUI
 
-private let billing = "I was charged twice. Please refund my money today."
+let billingTicket = "I was charged twice. Please refund my money today."
 private let technical = "My computer crashes when I open the app."
 private let refund = "The customer wants a refund."
 
@@ -86,14 +86,14 @@ struct DecisionLab: View {
   let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Environment(\.scenePhase) private var phase
-  @State private var ticket = billing
+  @Binding var ticket: String
   @State private var claim = refund
   @State private var results: [String] = []
 
   var body: some View {
     Section("Decision · MobileBERT · CPU") {
-      TextField("English ticket", text: $ticket, axis: .vertical)
-      Button("Switch example") { ticket = ticket == billing ? technical : billing }
+      TextField("English ticket", text: $ticket, axis: .vertical).accessibilityIdentifier("ticket")
+      Button("Switch example") { ticket = ticket == billingTicket ? technical : billingTicket }
       TextField("Claim to check", text: $claim, axis: .vertical)
       Button("Analyze ticket") {
         let input = ticket, statement = claim
@@ -113,7 +113,7 @@ struct DecisionLab: View {
     .onChange(of: ticket) { _ in results = [] }
     .onChange(of: claim) { _ in results = [] }
     .onChange(of: phase) {
-      if $0 == .background { ticket = billing; claim = refund; results = [] }
+      if $0 == .background { claim = refund; results = [] }
     }
   }
 }

@@ -328,19 +328,46 @@ class PlaygroundTest {
         run("Add speech features", "Attach sample WAV", "[1, 32640]", "audio_signal · [1, 80,")
     }
 
-    @Test fun storyInputs() {
+    private fun openEmptyCatalog(download: String) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()
         ui.waitUntil(10000) {
             ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
-                ui.onAllNodesWithText("Download TinyStories").fetchSemanticsNodes().isNotEmpty()
+                ui.onAllNodesWithText(download).fetchSemanticsNodes().isNotEmpty()
         }
         assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
-        fun tap(text: String) {
-            val action = hasText(text) and isEnabled() and hasClickAction()
-            ui.waitUntil(90000) { ui.onAllNodes(action).fetchSemanticsNodes().size == 1 }
-            ui.onNode(action).performScrollTo().performClick()
+    }
+
+    private fun tap(text: String) {
+        val action = hasText(text) and isEnabled() and hasClickAction()
+        ui.waitUntil(90000) { ui.onAllNodes(action).fetchSemanticsNodes().size == 1 }
+        ui.onNode(action).performScrollTo().performClick()
+    }
+
+    @Test fun spokenTicket() {
+        openEmptyCatalog("Download MobileBERT")
+        tap("Download MobileBERT")
+        waitForText("Analyze ticket", 90000)
+        tap("Add model")
+        tap("Download NeMo")
+        waitForText("Transcribe sample", 90000)
+        ui.onNodeWithText("Use transcript as ticket").assertDoesNotExist()
+        tap("Transcribe sample")
+        tap("Use transcript as ticket")
+        waitForText("Analyze ticket")
+        ui.onNode(hasSetTextAction() and hasText("where is my brother now")).assertExists()
+        ui.onNodeWithText("Suggested team · ", substring = true).assertDoesNotExist()
+        tap("Analyze ticket")
+        ui.waitUntil(60000) {
+            ui.onAllNodesWithText("Suggested team · ", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
+        tap("Delete from Models")
+        waitForText("Transcribe sample")
+        removeExample("Download NeMo")
+    }
+
+    @Test fun storyInputs() {
+        openEmptyCatalog("Download TinyStories")
         fun generate(expected: String) {
             waitForText("Generate story")
             ui.onNode(hasSetTextAction() and hasText(expected)).assertExists()

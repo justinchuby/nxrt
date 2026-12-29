@@ -817,6 +817,30 @@ extension PlaygroundUITests {
   }
 
   @MainActor
+  func testSpokenTicket() throws {
+    try catalogExample("Download MobileBERT", ready: "Analyze ticket", deleteBelow: true) { app, tap in
+      try tap("Add model", false)
+      try tap("Download NeMo", true)
+      XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90))
+      if !app.buttons["Transcribe sample"].isHittable { app.swipeUp() }
+      XCTAssertFalse(app.buttons["Use transcript as ticket"].exists)
+      try tap("Transcribe sample", true)
+      if !app.staticTexts["transcript"].waitForExistence(timeout: 3) { app.swipeUp() }
+      XCTAssertTrue(app.staticTexts["transcript"].waitForExistence(timeout: 45))
+      try tap("Use transcript as ticket", true)
+      let ticket = app.descendants(matching: .any)["ticket"]
+      XCTAssertTrue(ticket.waitForExistence(timeout: 5))
+      XCTAssertEqual(ticket.value as? String, "where is my brother now")
+      XCTAssertFalse(app.staticTexts["decision0"].exists)
+      try tap("Analyze ticket", true)
+      if !app.staticTexts["decision0"].waitForExistence(timeout: 3) { app.swipeUp() }
+      XCTAssertTrue(app.staticTexts["decision0"].waitForExistence(timeout: 60))
+      try tap("Delete from Models", true)
+      XCTAssertTrue(app.buttons["Library (1)"].waitForExistence(timeout: 10))
+    }
+  }
+
+  @MainActor
   func testDecision() throws {
     try catalogExample("Download MobileBERT", ready: "Analyze ticket", deleteBelow: true) { app, tap in
       for team in ["Billing", "Technical"] {

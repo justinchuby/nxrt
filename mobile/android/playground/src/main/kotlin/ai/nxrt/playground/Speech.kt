@@ -139,7 +139,8 @@ internal fun decodeSpeech(logits: Tensor, tokens: List<String>): String {
 
 @Composable
 internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
-                      openStory: ((String) -> Unit)?, start: (suspend () -> Unit) -> Unit) {
+                      openStory: ((String) -> Unit)?, openTicket: ((String) -> Unit)?,
+                      start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     var transcript by remember { mutableStateOf<Transcript?>(null) }
     var credits by remember { mutableStateOf(false) }
@@ -217,6 +218,11 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     transcript?.let {
         Text(it.text.ifEmpty { "No speech detected" })
         if (it.text.isNotBlank()) {
+            if (openTicket != null) {
+                Button({ openTicket(it.text) }, enabled = idle) { Text("Use transcript as ticket") }
+            } else {
+                Text("Install MobileBERT to review this transcript as a ticket.")
+            }
             if (openStory != null) {
                 Button({ openStory(it.text) }, enabled = idle) { Text("Use transcript in story") }
             } else {
