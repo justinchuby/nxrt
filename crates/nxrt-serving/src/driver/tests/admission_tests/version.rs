@@ -180,14 +180,33 @@ async fn shared_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<()> {
         .register_session(sessions, "parent".into(), Some(primary), None)
         .await?
         .binding;
-    let reply = session_turn(driver, sessions, "parent", vec![1, 2, 3]).await?;
-    let old = driver
-        .session_version(&sessions.acquire(before.clone(), "parent")?)
-        .await?;
     let limits = SessionTransferLimits {
         storage: SessionTransferStorage::SharedSlots,
         ..Default::default()
     };
+    let start = driver
+        .session_version(&sessions.acquire(before.clone(), "parent")?)
+        .await?;
+    let initial = driver
+        .checkpoint_session_at_version(sessions.clone(), "parent".into(), start, limits)
+        .await?;
+    assert_eq!(initial.pinned_slot_bytes(), 0);
+    let fresh = driver
+        .fork_checkpoint(&initial, peer, "fresh".into())
+        .await?;
+    assert_eq!(driver.session_token_count(fresh).await?, 0);
+    let first = session_turn(driver, sessions, "fresh", vec![1, 2, 3]).await?;
+    driver
+        .close_session(sessions.take_for_close("fresh")?)
+        .await?;
+    assert!(initial.0.owner()?.is_current());
+    let reply = session_turn(driver, sessions, "parent", vec![1, 2, 3]).await?;
+    assert_eq!(first, reply);
+    assert!(!initial.0.owner()?.is_current());
+    drop(initial);
+    let old = driver
+        .session_version(&sessions.acquire(before.clone(), "parent")?)
+        .await?;
     let capture = || {
         driver.checkpoint_session_at_version(sessions.clone(), "parent".into(), old.clone(), limits)
     };

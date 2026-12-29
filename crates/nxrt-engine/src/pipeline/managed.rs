@@ -269,6 +269,19 @@ impl WorkflowRuntime {
     }
 }
 
+impl CommittedWorkflowSessionState {
+    pub(super) fn require_initial(&self, logical_tokens: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            logical_tokens == 0
+                && self.semantic_state.is_empty()
+                && self.outputs.is_empty()
+                && self.effects.iter().all(|(_, cursor)| *cursor == 0),
+            "cannot transfer committed workflow data without its slot frame, restore a complete checkpoint"
+        );
+        Ok(())
+    }
+}
+
 impl WorkflowRuntime {
     // The caller has checked both package identities and observed versions.
     pub(crate) fn handoff_managed(
@@ -276,6 +289,7 @@ impl WorkflowRuntime {
         target: &str,
         source: &Self,
         from: &str,
+        logical_tokens: usize,
         max_host_bytes: u64,
     ) -> anyhow::Result<crate::managed::ManagedSessionHandoff> {
         self.require_session_idle(target)?;
@@ -296,6 +310,9 @@ impl WorkflowRuntime {
             .context("wait for the destination workflow turn to finish")?;
         let (slots, report) = backend.stage_handoff(&from_backend, source, from, max_host_bytes)?;
         let maps = source.capture_committed_maps(from, &self.worker.session_allocation_scope)?;
+        if slots.is_none() {
+            maps.require_initial(logical_tokens)?;
+        }
         self.install_managed_cut(&mut backend, target, slots, maps)?;
         Ok(report)
     }
@@ -304,7 +321,7 @@ impl WorkflowRuntime {
         &self,
         backend: &mut crate::managed::ManagedBackend,
         target: &str,
-        slots: Arc<nxrt_session::state::StateSlots>,
+        slots: Option<Arc<nxrt_session::state::StateSlots>>,
         maps: CommittedWorkflowSessionState,
     ) -> anyhow::Result<()> {
         let publish = backend.prepare_restore(target, slots)?;

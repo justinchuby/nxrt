@@ -25,10 +25,10 @@ pub(crate) struct SlotFile<'a> {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Layout {
-    turn: u64,
-    slots: Vec<Slot>,
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Layout {
+    Initial,
+    Committed { turn: u64, slots: Vec<Slot> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,7 +121,7 @@ impl Slot {
 }
 
 impl Inventory for Layout {
-    const MARKER: &'static [u8; 8] = b"NXRTWS02";
+    const MARKER: &'static [u8; 8] = b"NXRTWS03";
 
     fn measure(
         &self,
@@ -129,14 +129,17 @@ impl Inventory for Layout {
         mut bytes: u64,
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<(usize, u64)> {
+        let Self::Committed { turn, slots } = self else {
+            return Ok((entries, bytes));
+        };
         ensure!(
-            self.turn != u64::MAX,
+            *turn != u64::MAX,
             "exhausted checkpoint turn, restore an earlier cut"
         );
         entries = entries
-            .checked_add(self.slots.len())
+            .checked_add(slots.len())
             .context("checkpoint slot count overflow")?;
-        for slot in &self.slots {
+        for slot in slots {
             entries = entries
                 .checked_add(slot.fields.len())
                 .context("checkpoint field count overflow")?;
@@ -167,7 +170,7 @@ impl Inventory for Layout {
 struct PeerLayout(Layout);
 
 impl Inventory for PeerLayout {
-    const MARKER: &'static [u8; 8] = b"NXRTWP01";
+    const MARKER: &'static [u8; 8] = b"NXRTWP02";
     fn measure(
         &self,
         entries: usize,
@@ -181,7 +184,7 @@ impl Inventory for PeerLayout {
 
 pub(crate) struct SharedSlotPin {
     domain: std::sync::Weak<()>,
-    frame: Arc<StateSlots>,
+    frame: Option<Arc<StateSlots>>,
     bytes: u64,
 }
 
@@ -298,15 +301,26 @@ impl SlotFile<'_> {
                 fields,
             });
         }
-        Ok(Layout { turn, slots })
+        Ok(Layout::Committed { turn, slots })
     }
 
-    fn validate(&self, layout: &Layout) -> anyhow::Result<()> {
+    fn validate<C>(&self, layout: &Layout, manifest: &Manifest<C>) -> anyhow::Result<()> {
+        let Layout::Committed { slots, .. } = layout else {
+            ensure!(
+                matches!(self.source, SlotFileSource::Generation)
+                    && manifest.logical_tokens == 0
+                    && manifest.cells.iter().all(|cell| cell.tensor.is_none())
+                    && manifest.outputs.iter().all(|out| out.streams.is_empty())
+                    && manifest.effects.iter().all(|(_, cursor)| *cursor == 0),
+                "initial checkpoint requires a managed session without committed data, restore a complete cut"
+            );
+            return Ok(());
+        };
         ensure!(
-            layout.slots.len() == self.slots.len(),
+            slots.len() == self.slots.len(),
             "incomplete checkpoint slot inventory, restore the entire group"
         );
-        for ((name, (_, input)), slot) in self.slots.iter().zip(&layout.slots) {
+        for ((name, (_, input)), slot) in self.slots.iter().zip(slots) {
             ensure!(
                 name == &slot.name,
                 "checkpoint expected slot {name:?}, got {:?}, restore canonical slot order",
@@ -346,9 +360,16 @@ impl SlotFile<'_> {
         Ok(())
     }
 
-    fn read(&self, layout: Layout, source: &mut dyn Read) -> anyhow::Result<(StateSlots, u64)> {
+    fn read(
+        &self,
+        layout: Layout,
+        source: &mut dyn Read,
+    ) -> anyhow::Result<Option<(StateSlots, u64)>> {
+        let Layout::Committed { turn, slots } = layout else {
+            return Ok(None);
+        };
         let mut values = Vec::with_capacity(self.slots.len());
-        for ((name, (_, input)), slot) in self.slots.iter().zip(layout.slots) {
+        for ((name, (_, input)), slot) in self.slots.iter().zip(slots) {
             let state = if let [k, v] = slot.fields.as_slice()
                 && slot.schema.is_none()
             {
@@ -371,7 +392,7 @@ impl SlotFile<'_> {
             })?;
             values.push((name.as_str(), state));
         }
-        Ok((StateSlots::new(&values)?, layout.turn))
+        Ok(Some((StateSlots::new(&values)?, turn)))
     }
 
     fn write(&self, frame: &StateSlots, sink: &mut dyn Write) -> anyhow::Result<()> {
@@ -395,7 +416,7 @@ impl WorkflowRuntime {
     pub(crate) fn write_slot_file<W: std::io::Write>(
         &self,
         session: &str,
-        frame: &StateSlots,
+        frame: Option<&StateSlots>,
         logical_tokens: usize,
         file: SlotFile<'_>,
         writer: impl FnOnce(u64) -> anyhow::Result<W>,
@@ -406,17 +427,18 @@ impl WorkflowRuntime {
             contract,
             bound,
             _metadata,
-        } = self.prepare_slot_cut(session, frame, &file)?;
+        } = self.prepare_slot_cut(session, frame, logical_tokens, &file)?;
         let manifest = self.file_manifest(&maps, logical_tokens, layout)?;
         self.encode_file(&maps, manifest, contract, bound, writer, |sink| {
-            file.write(frame, sink)
+            frame.map_or(Ok(()), |frame| file.write(frame, sink))
         })
     }
 
     fn prepare_slot_cut(
         &self,
         session: &str,
-        frame: &StateSlots,
+        frame: Option<&StateSlots>,
+        logical_tokens: usize,
         file: &SlotFile<'_>,
     ) -> anyhow::Result<SlotCut> {
         let contract = file.contract(self)?;
@@ -428,8 +450,14 @@ impl WorkflowRuntime {
                 .context("checkpoint metadata size overflows")?,
             ProcessorAllocationRole::Scratch,
         )?;
-        let layout = file.layout(frame, self.session_turn_version(session))?;
+        let layout = match frame {
+            Some(frame) => file.layout(frame, self.session_turn_version(session))?,
+            None => Layout::Initial,
+        };
         let maps = self.capture_committed_maps(session, scope)?;
+        if frame.is_none() {
+            maps.require_initial(logical_tokens)?;
+        }
         Ok(SlotCut {
             layout,
             maps,
@@ -456,14 +484,19 @@ impl WorkflowRuntime {
             .try_borrow()
             .context("wait for the managed turn before pinning slots")?;
         let domain = Arc::downgrade(backend.peer_domain()?);
-        let frame = backend.committed_slots(session)?;
+        let frame = backend.committed_slots(session);
         let SlotCut {
             layout,
             maps,
             contract,
             bound,
             _metadata,
-        } = self.prepare_slot_cut(session, frame, &backend.session_file(limits)?)?;
+        } = self.prepare_slot_cut(
+            session,
+            frame.map(Arc::as_ref),
+            logical_tokens,
+            &backend.session_file(limits)?,
+        )?;
         let (_, bytes) = layout.measure(0, 0, limits)?;
         let manifest = self.file_manifest(&maps, logical_tokens, PeerLayout(layout))?;
         let prepare = |encoded| {
@@ -481,7 +514,7 @@ impl WorkflowRuntime {
             encoded,
             SharedSlotPin {
                 domain,
-                frame: frame.clone(),
+                frame: frame.cloned(),
                 bytes,
             },
         ))
@@ -512,9 +545,17 @@ impl WorkflowRuntime {
             file.contract(self)?,
             &self.worker.session_allocation_scope,
             |manifest: &Manifest<PeerLayout>| {
-                file.validate(&manifest.components.0)?;
+                let layout = &manifest.components.0;
+                file.validate(layout, manifest)?;
+                ensure!(
+                    pin.frame.is_some() == matches!(layout, Layout::Committed { .. }),
+                    "shared slot pin disagrees with its checkpoint, restore the original cut"
+                );
+                let Some(frame) = &pin.frame else {
+                    return Ok(());
+                };
                 for (name, (_, input)) in file.slots {
-                    input.validate(pin.frame.get(name)?).with_context(|| {
+                    input.validate(frame.get(name)?).with_context(|| {
                         format!(
                             "cannot share slot {name:?}, restore on a compatible sibling worker"
                         )
@@ -532,7 +573,7 @@ impl WorkflowRuntime {
         &self,
         file: SlotFile<'_>,
         reader: &mut impl Read,
-    ) -> anyhow::Result<DecodedFile<(StateSlots, u64)>> {
+    ) -> anyhow::Result<DecodedFile<Option<(StateSlots, u64)>>> {
         let contract = file.contract(self)?;
         self.decode_file(
             reader,
@@ -545,7 +586,7 @@ impl WorkflowRuntime {
                         "unexpected generation accounting, restore an explicit workflow cut"
                     );
                 }
-                file.validate(&manifest.components)
+                file.validate(&manifest.components, manifest)
             },
             |layout, source, _| file.read(layout, source),
         )
@@ -559,8 +600,8 @@ impl WorkflowRuntime {
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<SessionStateFileSummary> {
         let decoded = self.decode_slot_file(backend.session_file(limits)?, reader)?;
-        let (slots, _) = decoded.components;
-        self.install_managed_cut(backend, target, Arc::new(slots), decoded.maps)?;
+        let slots = decoded.components.map(|(slots, _)| Arc::new(slots));
+        self.install_managed_cut(backend, target, slots, decoded.maps)?;
         Ok(decoded.summary)
     }
 
@@ -571,7 +612,9 @@ impl WorkflowRuntime {
         reader: &mut impl Read,
     ) -> anyhow::Result<StateSlots> {
         let decoded = self.decode_slot_file(file, reader)?;
-        let (slots, turn) = decoded.components;
+        let (slots, turn) = decoded
+            .components
+            .context("explicit checkpoint requires initialized slots")?;
         let mut maps = decoded.maps;
         maps.turn_version = turn;
         self.install_session_fork(

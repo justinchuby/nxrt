@@ -773,7 +773,7 @@ impl ManagedWorkflow {
             .runtime
             .write_slot_file(
                 SESSION,
-                &checkpoint.saved.slots,
+                Some(&checkpoint.saved.slots),
                 0,
                 self.slot_file(pipeline::SlotFileSource::Explicit(artifacts), limits)?,
                 |_| Ok(writer),
@@ -1040,10 +1040,10 @@ impl ManagedBackend {
         )
     }
 
-    pub(crate) fn committed_slots(&self, session: &str) -> Result<&Arc<StateSlots>> {
-        self.histories.get(session).with_context(|| {
-            format!("managed session {session:?} has no committed slots, complete a turn before exporting")
-        })
+    /// Absence is the lazy initial state, including after a reset. An
+    /// initialized frame can also have zero logical tokens or zero KV rows.
+    pub(crate) fn committed_slots(&self, session: &str) -> Option<&Arc<StateSlots>> {
+        self.histories.get(session)
     }
 
     pub(crate) fn stage_handoff(
@@ -1052,8 +1052,20 @@ impl ManagedBackend {
         runtime: &WorkflowRuntime,
         session: &str,
         max_host_bytes: u64,
-    ) -> Result<(Arc<StateSlots>, ManagedSessionHandoff)> {
-        let slots = source.committed_slots(session)?;
+    ) -> Result<(Option<Arc<StateSlots>>, ManagedSessionHandoff)> {
+        let Some(slots) = source.committed_slots(session) else {
+            // The package identity and both checkpoint policies were checked
+            // before borrowing the backends. No owner or payload exists yet.
+            return Ok((
+                None,
+                ManagedSessionHandoff {
+                    host_copy_bytes: 0,
+                    kv_staging_bytes: 0,
+                    migrated_slots: 0,
+                    shared_slots: 0,
+                },
+            ));
+        };
         let plan =
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
@@ -1064,23 +1076,7 @@ impl ManagedBackend {
             migrated_slots,
             shared_slots: self.program.graphs.slots.len() - migrated_slots,
         };
-        Ok((plan.stage(&self.program, slots)?, report))
-    }
-
-    /// Reserve storage before installing the interpreter maps. This final
-    /// swap cannot fail and never reuses the file's version authority.
-    pub(crate) fn prepare_restore<'a>(
-        &'a mut self,
-        target: &str,
-        slots: Arc<StateSlots>,
-    ) -> Result<impl FnOnce() + 'a> {
-        self.histories
-            .try_reserve(1)
-            .context("reserve restored slot history, release unused sessions and retry")?;
-        let entry = self.histories.entry(target.to_owned());
-        Ok(move || {
-            entry.insert_entry(slots);
-        })
+        Ok((Some(plan.stage(&self.program, slots)?), report))
     }
 
     /// An empty checkpoint is an exact cut before the first turn. Selecting
@@ -1099,13 +1095,23 @@ impl ManagedBackend {
             !selecting_child || fork.head.is_some() || !self.histories.contains_key(target),
             "missing committed slots for {target:?}, select a complete child"
         );
-        if fork.head.is_some() {
+        self.prepare_restore(target, fork.head)
+    }
+
+    /// Reserve before installing the interpreter maps. Clearing a prior
+    /// frame must also wait until publication and needs no extra capacity.
+    pub(crate) fn prepare_restore<'a>(
+        &'a mut self,
+        target: &str,
+        head: Option<Arc<StateSlots>>,
+    ) -> Result<impl FnOnce() + 'a> {
+        if head.is_some() {
             self.histories
                 .try_reserve(1)
                 .context("reserve restored slot history, release unused sessions and retry")?;
         }
         let entry = self.histories.entry(target.to_owned());
-        Ok(move || match fork.head {
+        Ok(move || match head {
             Some(slots) => {
                 entry.insert_entry(slots);
             }
