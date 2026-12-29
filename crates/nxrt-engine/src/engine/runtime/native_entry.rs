@@ -415,7 +415,7 @@ impl Engine {
                     .as_ref()
                     .context("native decoder session is unavailable")?;
                 native.tiered_prefix_block_chain(
-                    &self.tiered_prefix_model_hint,
+                    self.tiered_prefix_identity,
                     scope,
                     &prompt_tokens[..=limit],
                     store.block_tokens(),

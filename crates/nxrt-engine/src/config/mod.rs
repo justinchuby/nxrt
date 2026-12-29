@@ -890,6 +890,10 @@ pub struct EngineConfig {
     /// directory. When set (or via `NXRT_KV_CACHE_DIR`), Native decoders
     /// persist SHA-256 chained prefix checkpoints (active-trimmed KV +
     /// exact-boundary GDN/Conv/PLE sidecars) across requests and restarts.
+    /// A positive disk budget requires a complete decoder content identity
+    /// at load, including external weights. This does not enable session
+    /// file export. Use a private directory or set the disk budget to zero
+    /// for RAM-only reuse.
     pub kv_cache_dir: Option<PathBuf>,
     /// Maximum hot RAM bytes for the tiered prefix block cache (`None` reads
     /// `NXRT_KV_CACHE_RAM_BYTES` or defaults to 2 GiB when `kv_cache_dir`

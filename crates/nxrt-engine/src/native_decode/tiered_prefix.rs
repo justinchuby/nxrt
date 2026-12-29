@@ -16,6 +16,15 @@ use sha2::{Digest, Sha256};
 
 use super::{HostPastCheckpointState, NativeDecodeSession, NativeHostPastCheckpoint};
 
+/// Content covers the complete decoder for durable storage. An engine-local
+/// RAM cache can skip the scan. Prepared execution binds packed arithmetic
+/// and both physical cache types independently of the logical source.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TieredPrefixIdentity {
+    pub(crate) content: Option<[u8; 32]>,
+    pub(crate) execution: Option<[u8; 32]>,
+}
+
 pub(crate) struct StagedPrefixBlock {
     store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
     hash: nxrt_kv::PrefixBlockHash,
@@ -405,23 +414,20 @@ impl NativeDecodeSession {
     /// `None` for pure KV models).
     fn tiered_prefix_identity(
         &self,
-        model_hint: &[u8],
+        model: TieredPrefixIdentity,
         scope: Option<crate::PrefixCacheScope>,
     ) -> (Vec<u8>, Option<String>) {
         let mut ns = Sha256::new();
-        if let Some(scope) = scope {
-            ns.update(b"nxrt-native-tiered-prefix-scoped-v1");
-            ns.update(scope.as_bytes());
-        } else {
-            ns.update(b"nxrt-native-tiered-prefix-ns-v1");
-        }
-        if let Some(id) = self.state_identity {
-            ns.update([1u8]);
-            ns.update(id);
-        } else {
-            ns.update([0u8]);
-            ns.update((model_hint.len() as u64).to_le_bytes());
-            ns.update(model_hint);
+        ns.update(b"nxrt-native-tiered-prefix-v2");
+        for identity in [
+            scope.as_ref().map(crate::PrefixCacheScope::as_bytes),
+            model.content.as_ref(),
+            model.execution.as_ref(),
+        ] {
+            ns.update([u8::from(identity.is_some())]);
+            if let Some(bytes) = identity {
+                ns.update(bytes);
+            }
         }
         ns.update((self.fixed_attention_context.unwrap_or(0) as u64).to_le_bytes());
         let mut sorted_inputs: Vec<&str> = self.kv_inputs.iter().map(String::as_str).collect();
@@ -464,12 +470,12 @@ impl NativeDecodeSession {
     /// Compute the SHA-256 block chain for `tokens` scoped to this decoder.
     pub(crate) fn tiered_prefix_block_chain(
         &self,
-        model_hint: &[u8],
+        model: TieredPrefixIdentity,
         scope: Option<crate::PrefixCacheScope>,
         tokens: &[u32],
         block_tokens: usize,
     ) -> (Vec<(usize, nxrt_kv::PrefixBlockHash)>, Option<String>) {
-        let (ns, sig) = self.tiered_prefix_identity(model_hint, scope);
+        let (ns, sig) = self.tiered_prefix_identity(model, scope);
         (compute_prefix_block_chain(&ns, tokens, block_tokens), sig)
     }
 

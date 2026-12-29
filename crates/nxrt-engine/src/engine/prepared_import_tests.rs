@@ -5232,7 +5232,7 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
             .execution_identity()
             .unwrap();
         assert!(identities.insert(identity));
-        assert!(engine.tiered_prefix_model_hint.ends_with(&identity));
+        assert_eq!(engine.tiered_prefix_identity.execution, Some(identity));
         let model = engine.kv_model.clone().unwrap();
         let session = engine.native_decode_session_mut().unwrap();
         assert!(session.admits_connector(&model), "{model:?}");

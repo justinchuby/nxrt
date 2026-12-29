@@ -282,7 +282,7 @@ mod tests {
             native_retention: crate::engine::NativeSessionRetention::Lru(8),
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store: None,
-            tiered_prefix_model_hint: Vec::new(),
+            tiered_prefix_identity: Default::default(),
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),
