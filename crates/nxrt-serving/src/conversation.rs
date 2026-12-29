@@ -1,4 +1,7 @@
 //! Conversation ownership and lease-safe admission across worker instances.
+mod branch;
+pub use branch::{Branch, NamedVersion};
+
 use crate::{
     Runtime,
     lease::{ModelSessionPlacement, SessionLeaseGuard},
@@ -71,33 +74,34 @@ pub async fn create_session(
 
     Ok(client_id)
 }
-fn lease_owner(
-    state: &Runtime,
-    source_id: &str,
-) -> Result<(Arc<ModelHandle>, SessionLeaseGuard), Error> {
+fn acquire(state: &Runtime, source_id: &str) -> Result<SessionLeaseGuard, Error> {
     let binding = state
         .sessions
         .get(source_id)
         .map_err(Error::Session)?
         .ok_or_else(|| Error::NotFound(format!("session {source_id} not found")))?;
-    let lease = state
+    state
         .sessions
-        .acquire(binding.clone(), source_id)
-        .map_err(Error::Package)?;
-    let model = binding.model().as_str().to_string();
+        .acquire(binding, source_id)
+        .map_err(Error::Package)
+}
+
+pub(crate) fn lease_owner(
+    state: &Runtime,
+    source_id: &str,
+) -> Result<(Arc<ModelHandle>, SessionLeaseGuard), Error> {
+    let lease = acquire(state, source_id)?;
+    let model = lease.model().as_str();
     let handle = state
         .registry
-        .resolve(&model)
+        .resolve(model)
         .map_err(Error::Registry)?
         .ok_or_else(|| {
             Error::Unavailable(format!(
                 "session {source_id} belongs to unloaded model '{model}'"
             ))
         })?;
-    handle
-        .engine
-        .validate_session_binding(&binding)
-        .map_err(|error| Error::Conflict(format!("session {source_id}: {error:#}")))?;
+    ensure_session_belongs_to_model(&handle, lease.binding(), source_id)?;
     Ok((handle, lease))
 }
 

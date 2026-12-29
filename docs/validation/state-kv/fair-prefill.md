@@ -196,6 +196,26 @@ and worker-local ID collisions. One deliberately leaves a workflow response
 unread through a second HTTP turn and session deletion. Its count and
 revision must still match the first turn.
 
+## Named branch selection
+
+Run the [Rust client](../../../crates/nxrt-serving/tests/runtime.rs)
+and [managed package](../../../crates/nxrt-server/src/tests/managed_package.rs)
+checks from the repository root.
+
+```sh
+bazelisk test //:nxrt-serving-test-runtime //:nxrt-server-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=named_version_ --test_output=all --nocache_test_results
+```
+
+Expect three tests. Native CPU selects a pinned grandchild after it
+advances and closes. Compare the next output and cursor with a fresh run,
+then restore and replay the earlier input. Refuse stale, busy or incomplete
+paths without changing the parent. For a standalone `.nxrtpackage`, remove
+the source directory, publish a live child from Rust and close the child.
+Send the same input over HTTP to the parent and a fresh conversation.
+The promoted history ends after one token. The fresh history emits two.
+
 ## Sharing committed prefixes
 
 When reuse is authorized and the Native slot supports snapshots, one

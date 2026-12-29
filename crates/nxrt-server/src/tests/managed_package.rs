@@ -533,3 +533,70 @@ async fn declared_protocol_delivers_the_selected_tool_over_http() -> anyhow::Res
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn named_version_publishes_packaged_history_to_http() -> anyhow::Result<()> {
+    use nxrt_serving::conversation::{
+        Branch, NamedVersion, create_session, delete_session, fork_session, session_version,
+    };
+    let source = tempfile::tempdir()?;
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("only.nxrtpackage");
+    let mut metadata = fixture(source.path())?;
+    metadata["generation"] = json!({"defaults":{"do_sample":false}});
+    save(source.path(), &metadata)?;
+    pack(source.path(), &archive)?;
+    source.close()?;
+    let state = AppState::load_with_config(
+        &archive,
+        Some("served".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )?;
+    let runtime = &state.runtime;
+    let root = create_session(runtime, "served", None).await?;
+    let base = session_version(runtime, &root).await?;
+    assert!(matches!(base, nxrt_serving::SessionVersion::Workflow(_)));
+    let child = fork_session(runtime, &root, base.clone()).await?;
+    let fork = session_version(runtime, &child).await?;
+    let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 1, 3]));
+    request.options.temperature = 0.;
+    request.options.max_new_tokens = 3;
+    let (result, receipt) = runtime
+        .generate_at_version(NamedVersion::new(&child, &fork), request)
+        .await?;
+    assert_eq!(result.result.token_ids.as_slice(), [5]);
+    assert_eq!(receipt.committed_token_count()?, 1);
+    let selected = receipt.committed_version().unwrap();
+    let version = NamedVersion::new(&root, &base)
+        .promote(
+            runtime,
+            &[],
+            Branch::Live(NamedVersion::new(&child, &selected)),
+        )
+        .await?;
+    delete_session(runtime, &child).await?;
+    assert_eq!(session_version(runtime, &root).await?, version);
+
+    // The three-token input is a workflow port on every turn. Only the
+    // promoted KV history makes this same input terminate immediately.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let chat = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app(state)).await });
+    let turn = json!({"model":"served","messages":[{"role":"user","content":"user hello assistant"}],"max_tokens":3});
+    let continued: Value =
+        serde_json::from_str(&post_turn(&chat, turn.clone(), Some(&root)).await?)?;
+    let fresh: Value = serde_json::from_str(&post_turn(&chat, turn, Some("fresh")).await?)?;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(session_tokens(&continued), 2);
+    assert_eq!(continued["usage"]["completion_tokens"], 1);
+    assert_eq!(fresh["usage"]["completion_tokens"], 2);
+    assert_ne!(
+        continued["choices"][0]["message"]["content"],
+        fresh["choices"][0]["message"]["content"]
+    );
+    Ok(())
+}

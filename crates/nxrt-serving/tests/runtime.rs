@@ -469,3 +469,184 @@ async fn chat_revision_rejects_reused_name_on_reloaded_owner() -> anyhow::Result
     delete_session(&replacement, &id).await?;
     replacement.shutdown().await
 }
+
+#[tokio::test]
+async fn named_version_selects_closed_leaf_and_restores_without_replaying_the_branch()
+-> anyhow::Result<()> {
+    use nxrt_serving::conversation::{
+        Branch, NamedVersion, create_session, delete_session, fork_session, session_version,
+    };
+    let runtime = runtime().await?;
+    let root = create_session(&runtime, "", None).await?;
+    let empty = session_version(&runtime, &root).await?;
+    let mut ids = vec![1, 2, 3];
+    let (initial, receipt) = runtime
+        .generate_at_version(NamedVersion::new(&root, &empty), request(&ids))
+        .await?;
+    ids.extend(initial.result.token_ids);
+    let base = receipt.committed_version().unwrap();
+    let parent = NamedVersion::new(&root, &base);
+    let undo = parent.pin(&runtime).await?;
+
+    let mid = fork_session(&runtime, &root, base.clone()).await?;
+    let fork = session_version(&runtime, &mid).await?;
+    let old = NamedVersion::new(&mid, &fork);
+    let (second, next) = runtime.generate_at_version(old, request(&[4])).await?;
+    ids.push(4);
+    ids.extend(&second.result.token_ids);
+    assert_eq!(next.committed_token_count()?, ids.len());
+    let step = next.committed_version().unwrap();
+    let intermediate = NamedVersion::new(&mid, &step);
+    let leaf = fork_session(&runtime, &mid, step.clone()).await?;
+    let origin = session_version(&runtime, &leaf).await?;
+    let start = NamedVersion::new(&leaf, &origin);
+    let (third, tip) = runtime.generate_at_version(start, request(&[5])).await?;
+    ids.push(5);
+    ids.extend(third.result.token_ids);
+    let accepted = tip.committed_version().unwrap();
+    let live = NamedVersion::new(&leaf, &accepted);
+    let saved = live.pin(&runtime).await?;
+
+    // Missing or stale edges must leave every participant available.
+    assert!(
+        parent
+            .promote(&runtime, &[], Branch::Live(live))
+            .await
+            .is_err()
+    );
+    assert!(
+        parent
+            .promote(&runtime, &[old], Branch::Live(live))
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    assert!(
+        parent
+            .promote(&runtime, &[intermediate], Branch::Live(start))
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    assert_eq!(session_version(&runtime, &root).await?, base);
+    assert_eq!(session_version(&runtime, &leaf).await?, accepted);
+    runtime.generate_at_version(live, request(&[7])).await?;
+    delete_session(&runtime, &leaf).await?;
+    let chosen = parent
+        .promote(&runtime, &[intermediate], Branch::Pinned(&saved))
+        .await?;
+    assert_eq!(session_version(&runtime, &mid).await?, step);
+    assert_eq!(session_version(&runtime, &root).await?, chosen);
+    assert!(
+        parent
+            .restore(&runtime, &undo)
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    let winner = NamedVersion::new(&root, &chosen);
+    let (continued, after) = runtime.generate_at_version(winner, request(&[6])).await?;
+    ids.push(6);
+    let fresh = runtime.generate(request(&ids)).await?;
+    assert_eq!(continued.result.token_ids, fresh.result.token_ids);
+    assert_eq!(
+        after.committed_token_count()?,
+        ids.len() + fresh.result.token_ids.len()
+    );
+    let current = after.committed_version().unwrap();
+    let restored = NamedVersion::new(&root, &current)
+        .restore(&runtime, &undo)
+        .await?;
+    assert_ne!(restored, base);
+    let retry = NamedVersion::new(&root, &restored);
+    let (replayed, retried) = runtime.generate_at_version(retry, request(&[4])).await?;
+    assert_eq!(replayed.result.token_ids, second.result.token_ids);
+    assert_eq!(
+        retried.committed_token_count()?,
+        next.committed_token_count()?
+    );
+    delete_session(&runtime, &mid).await?;
+    delete_session(&runtime, &root).await?;
+    runtime.shutdown().await
+}
+
+#[tokio::test]
+async fn named_version_releases_partial_paths_and_rejects_ambiguous_deltas() -> anyhow::Result<()> {
+    use nxrt_serving::conversation::{
+        Branch, NamedVersion, create_session, delete_session, fork_session, session_version,
+    };
+    let runtime = runtime().await?;
+    let id = create_session(&runtime, "", None).await?;
+    let empty = session_version(&runtime, &id).await?;
+    let start = NamedVersion::new(&id, &empty);
+    let mut text = request(&[1]);
+    text.prompt = GeneratePrompt::Text("tok1 tok2".into());
+    let refusal = runtime
+        .generate_at_version(start, text.clone())
+        .await
+        .err()
+        .unwrap();
+    assert!(refusal.to_string().contains("SessionPromptMode::Full"));
+    text.options.session_prompt_mode = nxrt_serving::SessionPromptMode::Full;
+    text.options.max_new_tokens = 17;
+    assert!(
+        runtime
+            .generate_at_version(start, text.clone())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("16")
+    );
+    text.options.max_new_tokens = 2;
+    let (_, first) = runtime.generate_at_version(start, text).await?;
+    let base = first.committed_version().unwrap();
+    let parent = NamedVersion::new(&id, &base);
+    assert_stale_turn(
+        runtime
+            .generate_at_version(start, request(&[3]))
+            .await
+            .err()
+            .unwrap(),
+    );
+    assert!(
+        start
+            .pin(&runtime)
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    let child = fork_session(&runtime, &id, base.clone()).await?;
+    let fork = session_version(&runtime, &child).await?;
+    let (_, next) = runtime
+        .generate_at_version(NamedVersion::new(&child, &fork), request(&[3]))
+        .await?;
+    let selected = next.committed_version().unwrap();
+    let candidate = NamedVersion::new(&child, &selected);
+    let busy = runtime
+        .sessions
+        .acquire(runtime.sessions.get(&child)?.unwrap(), &child)?;
+    assert!(
+        parent
+            .promote(&runtime, &[], Branch::Live(candidate))
+            .await
+            .is_err()
+    );
+    assert_eq!(session_version(&runtime, &id).await?, base);
+    drop(busy);
+    let promoted = parent
+        .promote(&runtime, &[], Branch::Live(candidate))
+        .await?;
+    assert_eq!(session_version(&runtime, &id).await?, promoted);
+    assert_eq!(session_version(&runtime, &child).await?, selected);
+    assert!(
+        parent
+            .promote(&runtime, &[], Branch::Live(candidate))
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    delete_session(&runtime, &id).await?;
+    delete_session(&runtime, &child).await?;
+    runtime.shutdown().await
+}
