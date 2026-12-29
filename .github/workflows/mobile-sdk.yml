@@ -6,6 +6,8 @@ on:
     paths:
       - mobile/**
       - crates/nxrt-capi/**
+      - crates/nxrt-genai-capi/**
+      - crates/nxrt-engine/src/platform_capacity.rs
       - .github/workflows/mobile-sdk.yml
 
 permissions:
@@ -34,6 +36,8 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           rustc -Vv
           xcodebuild -version
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo check --locked -p nxrt-genai-capi \
+            --target aarch64-apple-ios --target aarch64-apple-ios-sim
           mobile/apple/stage-swift.sh
           mobile/apple/check-swift.sh
           cd mobile/apple
@@ -60,5 +64,10 @@ jobs:
           rustc -Vv
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" \
             "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
+          tools="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_aarch64_linux_android="$tools/aarch64-linux-android26-clang" \
+          CXX_aarch64_linux_android="$tools/aarch64-linux-android26-clang++" \
+          AR_aarch64_linux_android="$tools/llvm-ar" \
+          cargo check --locked -p nxrt-genai-capi --target aarch64-linux-android
           mobile/android/stage-maven.sh
           mobile/android/check-maven.sh

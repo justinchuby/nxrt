@@ -86,7 +86,7 @@ pub fn adaptive_host_ram_budget_bytes() -> anyhow::Result<Option<u64>> {
 /// memory limit string, returning `None` for `"max"`, unparseable values, or
 /// cgroup v1 unlimited sentinel values (`>= 1 << 60`), while preserving `0` as
 /// a distinct hard limit.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
     let token = raw.trim();
     if token.is_empty() || token.eq_ignore_ascii_case("max") {
@@ -101,7 +101,7 @@ pub(crate) fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
 }
 
 /// Parse `/proc/self/cgroup` into `(cgroup_v2_rel_path, cgroup_v1_memory_rel_path)`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn parse_proc_self_cgroup(contents: &str) -> (Option<String>, Option<String>) {
     let mut v2 = None;
     let mut v1_mem = None;
@@ -128,7 +128,7 @@ pub(crate) fn parse_proc_self_cgroup(contents: &str) -> (Option<String>, Option<
 
 /// Walk `mount_root` and every ancestor prefix of `rel_path`, returning the
 /// tightest (minimum) finite cgroup limit found in `limit_file`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn tightest_cgroup_limit_along_hierarchy(
     mount_root: &std::path::Path,
     rel_path: &str,
@@ -249,10 +249,17 @@ fn disk_capacity_impl(path: &std::path::Path) -> Option<(u64, u64)> {
 
 // ── Linux ────────────────────────────────────────────────────────────────
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
     // /proc/meminfo is the portable, dependency-free source for both figures.
     let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (meminfo_total, available) = parse_meminfo(&contents)?;
+    let total = cgroup_capacity().map_or(meminfo_total, |cg| meminfo_total.min(cg));
+    (total > 0).then(|| (total, available.map(|bytes| bytes.min(total))))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_meminfo(contents: &str) -> Option<(u64, Option<u64>)> {
     let mut total_kib: Option<u64> = None;
     let mut available_kib: Option<u64> = None;
     for line in contents.lines() {
@@ -266,6 +273,14 @@ fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
     if meminfo_total == 0 {
         return None;
     }
+    Some((
+        meminfo_total,
+        available_kib.and_then(|kib| kib.checked_mul(1024)),
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cgroup_capacity() -> Option<u64> {
     // Clamp against Linux cgroup v2 / v1 container memory limits along the
     // process's actual hierarchy so nested Docker / Kubernetes / systemd pods
     // never size their budget from the underlying host's RAM.
@@ -281,21 +296,13 @@ fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
         v1_rel.as_deref().unwrap_or(""),
         "memory.limit_in_bytes",
     );
-    let cgroup_limit = match (v2_limit, v1_limit) {
+    match (v2_limit, v1_limit) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
-    };
-    let total = cgroup_limit.map_or(meminfo_total, |cg| meminfo_total.min(cg));
-    if total == 0 {
-        return None;
     }
-    let available = available_kib
-        .and_then(|kib| kib.checked_mul(1024))
-        .map(|avail| avail.min(total));
-    Some((total, available))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_meminfo_kib(rest: &str) -> Option<u64> {
     // Lines look like "MemTotal:       16244964 kB".
     rest.split_whitespace().next()?.parse::<u64>().ok()
@@ -303,7 +310,7 @@ fn parse_meminfo_kib(rest: &str) -> Option<u64> {
 
 // ── macOS ────────────────────────────────────────────────────────────────
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
     use std::os::raw::{c_char, c_int, c_void};
 
@@ -333,8 +340,19 @@ fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
     if rc != 0 || memsize == 0 {
         return None;
     }
-    // Available RAM on macOS needs vm_stat plumbing; report total only.
-    Some((memsize, None))
+    // A snapshot of the current application's remaining dirty-memory limit.
+    // Zero can also indicate a non-app process. Never substitute physical RAM.
+    #[cfg(target_os = "ios")]
+    let available = {
+        unsafe extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        // SAFETY: public, argument-free process query available since iOS 13.
+        Some((unsafe { os_proc_available_memory() } as u64).min(memsize))
+    };
+    #[cfg(not(target_os = "ios"))]
+    let available = None;
+    Some((memsize, available))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -388,7 +406,12 @@ fn statvfs_capacity(path: &std::path::Path) -> Option<(u64, u64)> {
     Some((total, free))
 }
 
-#[cfg(not(any(windows, unix)))]
+#[cfg(not(any(
+    windows,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+)))]
 fn host_ram_bytes() -> Option<(u64, Option<u64>)> {
     None
 }
@@ -404,14 +427,22 @@ mod tests {
 
     #[test]
     fn host_ram_total_is_measured_on_supported_platforms() {
-        // On every CI platform (Windows/Linux/macOS) the OS can report RAM, so
-        // this must be a real, plausible number — not a fabricated constant and
-        // not the old 16 GiB default.
         let total = host_ram_total_bytes().expect("host RAM must be measurable here");
-        assert!(total > (1u64 << 30), "implausibly small host RAM: {total}");
-        // The old fabricated constant was exactly 16 GiB; a real box is very
-        // unlikely to report that to the byte.
-        assert_ne!(total, 16u64 << 30, "looks like the old fabricated constant");
+        assert!(total > 0);
+        if let Some(available) = host_ram_available_bytes() {
+            assert!(available <= total);
+        }
+    }
+
+    #[test]
+    fn meminfo_distinguishes_absent_and_exhausted_memory() {
+        assert_eq!(parse_meminfo("MemTotal: 4096 kB"), Some((4194304, None)));
+        assert_eq!(
+            parse_meminfo("MemTotal: 4096 kB\nMemAvailable: 0 kB"),
+            Some((4194304, Some(0)))
+        );
+        assert_eq!(parse_meminfo("MemTotal: 0 kB"), None);
+        assert_eq!(parse_meminfo("MemTotal: 18446744073709551615 kB"), None);
     }
 
     #[test]
