@@ -61,6 +61,30 @@ pub struct HostTransferFootprint {
     pub scratch_bytes: u64,
 }
 
+impl HostTransferFootprint {
+    /// Combine serial imports whose destinations remain live together.
+    pub fn include_serial(&mut self, next: Self) -> Result<()> {
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_add(next.retained_bytes)
+            .ok_or_else(|| {
+                rejected("destination storage exceeds u64, reduce slot capacities".into())
+            })?;
+        self.scratch_bytes = self.scratch_bytes.max(next.scratch_bytes);
+        Ok(())
+    }
+
+    pub(super) fn with_staging(mut self, staging: usize) -> Result<Self> {
+        self.scratch_bytes = self
+            .scratch_bytes
+            .checked_add(staging as u64)
+            .ok_or_else(|| {
+                rejected("KV import scratch exceeds u64, reduce the transfer size".into())
+            })?;
+        Ok(self)
+    }
+}
+
 pub trait KvRowStore: Send + Sync {
     /// Bound the Host cost of an exact import without allocating the destination.
     /// Include store-private scratch only. Session adds any transfer tensors.

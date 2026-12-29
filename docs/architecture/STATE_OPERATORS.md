@@ -2265,6 +2265,16 @@ addition to destination storage. No page tables, device handles, writer
 authority or replay lineage survive restart. Only return a fresh worker
 after validating the complete payload, checksum and EOF.
 
+With `WorkflowStateFileLimits::max_restore_slot_host_bytes` set, check
+the complete file inventory against destination capacity and peak slot
+scratch before consuming the payload. Enforce the per-KV bounds again
+when reading. Bare graph callers can pair `kv_row_import_footprint` with
+`read_kv_rows_with_limit`. A pair-only receiver rechecks its cost after
+the last read before importing the pair. A live pin uses the negotiated
+migration cost after envelope verification and can avoid block staging.
+Custom stores need an `import_footprint` offer for bounded restores.
+The limit does not change the wire format or charge other workflow maps.
+
 `save_checkpoint` syncs a staged file and atomically replaces the target
 in the same directory. The host handles directory durability and writer
 coordination. For a custom store, use `write_checkpoint` and publish only

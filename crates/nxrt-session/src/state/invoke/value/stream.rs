@@ -40,7 +40,46 @@ impl Source<'_> {
     }
 }
 
+impl KvOwner {
+    fn row_import_cost(&self, h: KvHistory, offer: KvImport) -> Result<HostTransferFootprint> {
+        let cost = self.import_footprint(h)?;
+        // Dense receivers retain the decoded pair. A store copies it.
+        let rows = match offer {
+            KvImport::Pair if self.0.store.is_some() => h.length,
+            KvImport::Blocks(n) => h.length.min(n.get()),
+            _ => 0,
+        };
+        cost.with_staging(kv_export_bytes(KvHistory { length: rows, ..h })?)
+    }
+
+    fn check_row_cost(
+        &self,
+        h: KvHistory,
+        offer: KvImport,
+        bound: Option<HostTransferFootprint>,
+    ) -> Result<()> {
+        if let Some(limit) = bound {
+            let cost = self.row_import_cost(h, offer)?;
+            if cost.retained_bytes > limit.retained_bytes
+                || cost.scratch_bytes > limit.scratch_bytes
+            {
+                return Err(rejected(format!(
+                    "KV row import needs {cost:?}, exceeding {limit:?}, replan the restore"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SharedStateInput {
+    /// Forecast a row stream, including staging at the destination block
+    /// size. A live pin can have a cheaper route than the same rows on disk.
+    pub fn kv_row_import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint> {
+        let (owner, offer) = self.exact_receiver(h)?;
+        owner.row_import_cost(h, offer)
+    }
+
     /// Restore exactly one logical FP32 history written by
     /// [StateValue::write_kv_rows]. Read-ahead stops at the last row.
     /// The store receives a private bank or its negotiated block size.
@@ -51,7 +90,20 @@ impl SharedStateInput {
         allocator: &HostTensorAllocator,
         reader: &mut dyn Read,
     ) -> Result<StateValue> {
+        self.read_kv_rows_with_limit(h, allocator, reader, None)
+    }
+
+    /// Enforce a previous [Self::kv_row_import_footprint] forecast before
+    /// reading. None leaves admission to the allocator and receiving store.
+    pub fn read_kv_rows_with_limit(
+        &self,
+        h: KvHistory,
+        allocator: &HostTensorAllocator,
+        reader: &mut dyn Read,
+        bound: Option<HostTransferFootprint>,
+    ) -> Result<StateValue> {
         let (owner, offer) = self.exact_receiver(h)?;
+        owner.check_row_cost(h, offer, bound)?;
         let bytes = kv_export_bytes(h)? as u64;
         // Do not prefetch any following fields or the enclosing checksum.
         let mut rows = std::io::BufReader::new(reader.take(bytes));
@@ -73,6 +125,9 @@ impl SharedStateInput {
                 // Unlike the streaming receivers, ordinary pair import can
                 // also be lossy. Recheck after the caller's last read.
                 owner.check_exact_import(h)?;
+                // The complete pair is already live. A new direct or block
+                // offer cannot discount its scratch while importing it.
+                owner.check_row_cost(h, KvImport::Pair, bound)?;
                 return owner.create(h, pair);
             }
         };

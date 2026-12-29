@@ -20,13 +20,17 @@ pub(super) fn require_supported_platform() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Explicit format bounds, independent of the actual Host/process quota.
+/// File and restore bounds, independent of the actual Host/process quota.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkflowStateFileLimits {
     pub max_bytes: u64,
     pub max_manifest_bytes: u64,
     pub max_entries: usize,
     pub max_logical_tokens: usize,
+    /// Additional Host payload for restoring opaque slots, including capacity
+    /// and peak transfer scratch. None relies on normal allocation grants.
+    /// Excludes workflow tensors, metadata, buffers and already pinned slots.
+    pub max_restore_slot_host_bytes: Option<u64>,
 }
 impl Default for WorkflowStateFileLimits {
     fn default() -> Self {
@@ -35,10 +39,27 @@ impl Default for WorkflowStateFileLimits {
             max_manifest_bytes: 16 * 1024 * 1024,
             max_entries: 1024 * 1024,
             max_logical_tokens: 1024 * 1024,
+            max_restore_slot_host_bytes: None,
         }
     }
 }
 impl WorkflowStateFileLimits {
+    pub(crate) fn check_slot_restore(
+        self,
+        cost: nxrt_session::state::HostTransferFootprint,
+    ) -> anyhow::Result<()> {
+        if let Some(limit) = self.max_restore_slot_host_bytes {
+            let peak = u128::from(cost.retained_bytes) + u128::from(cost.scratch_bytes);
+            anyhow::ensure!(
+                peak <= u128::from(limit),
+                "slot restore requires {peak} Host bytes ({} retained and {} scratch), max_restore_slot_host_bytes is {limit}, choose a smaller store or increase restore headroom",
+                cost.retained_bytes,
+                cost.scratch_bytes
+            );
+        }
+        Ok(())
+    }
+
     fn validate(self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.max_bytes > HEADER + CHECKSUM
@@ -722,7 +743,7 @@ impl WorkflowRuntime {
                     .validate_portable_layout(&manifest.components)
                     .map(|_| ())
             },
-            |layout, mut payload, metadata| {
+            |layout, (), mut payload, metadata| {
                 let mut components = set
                     .borrow_mut()
                     .read_portable_snapshot(layout, &mut payload)?;
@@ -732,14 +753,15 @@ impl WorkflowRuntime {
         )
     }
 
-    fn decode_file<C: Inventory + serde::de::DeserializeOwned, P>(
+    fn decode_file<C: Inventory + serde::de::DeserializeOwned, A, P>(
         &self,
         reader: &mut impl Read,
         contract: FileContract,
         scope: &ProcessorAllocationScope,
-        validate: impl FnOnce(&Manifest<C>) -> anyhow::Result<()>,
+        validate: impl FnOnce(&Manifest<C>) -> anyhow::Result<A>,
         read: impl FnOnce(
             C,
+            A,
             &mut dyn Read,
             &Arc<crate::ProcessorExternalAdmission>,
         ) -> anyhow::Result<P>,
@@ -790,7 +812,7 @@ impl WorkflowRuntime {
             "workflow payload length differs from complete manifest inventory; restore an intact file"
         );
         self.validate_file_manifest(&manifest)?;
-        validate(&manifest)?;
+        let admission = validate(&manifest)?;
         let cell_slots = manifest
             .cells
             .iter()
@@ -874,7 +896,7 @@ impl WorkflowRuntime {
                 ));
             }
         }
-        let components = read(manifest.components, &mut payload, &metadata)?;
+        let components = read(manifest.components, admission, &mut payload, &metadata)?;
         anyhow::ensure!(
             payload.remaining == 0,
             "workflow codec did not consume the complete declared payload; restore the original format"

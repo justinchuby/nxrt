@@ -476,6 +476,8 @@ fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow:
         );
         assert!(stamp.is_current());
         limits.workflow.max_bytes = total;
+        // A sibling retains the original slot grants in either pinned mode.
+        limits.workflow.max_restore_slot_host_bytes = Some(0);
         let (cut, _) = first.capture_session_transfer(from, limits)?;
         let mut foreign = build()?.build_worker()?;
         let other = foreign.create_session()?;
@@ -786,6 +788,39 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     };
     let expected = history(&source, from.to_string())?;
     assert_eq!(expected[0].len(), 10);
+
+    // One wire format, three receiving costs. The stored five rows are
+    // 80 B. A paged receiver needs three pages plus two staging rows.
+    let payload = u64::from_le_bytes(file[48..56].try_into()?);
+    for (storage, needed) in [
+        (ManagedKvStorage::Dense, 80),
+        (ManagedKvStorage::Paged, 96 + 32),
+        (ManagedKvStorage::Contiguous, 32 * 16),
+    ] {
+        let mut dest = required(&root, storage, 32)?;
+        let id = dest.create_session()?;
+        dest.generate_in_session(id, input("y").request)?;
+        let revision = dest.session_version(id)?;
+        let prior = history(&dest, id.to_string())?;
+        let mut limits = nxrt_engine::WorkflowStateFileLimits {
+            max_restore_slot_host_bytes: Some(needed - 1),
+            ..Default::default()
+        };
+        let mut reader = file.as_slice();
+        let err = dest
+            .restore_workflow_session_state(id, &mut reader, limits)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("requires {needed} Host bytes")),
+            "{err:#}"
+        );
+        assert_eq!(reader.len() as u64, payload + 32, "no payload reads");
+        dest.require_session_version(id, &revision)?;
+        assert_eq!(history(&dest, id.to_string())?, prior);
+        limits.max_restore_slot_host_bytes = Some(needed);
+        dest.restore_workflow_session_state(id, &mut file.as_slice(), limits)?;
+        assert_eq!(history(&dest, id.to_string())?, expected);
+    }
 
     // Claim an initial session but retain the turn's tensor maps. Reject
     // the inconsistency at the manifest, before reading any payload.

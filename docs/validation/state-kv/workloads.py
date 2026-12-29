@@ -291,6 +291,7 @@ CASES = {
         "invoke::slots::workflow::package::mixed::kv_stream_failure_preserves_the_mixed_cut_and_never_retries_io",
         "invoke::slots::workflow::package::mixed::mixed_checkpoint_survives_projection_pressure_and_returns_to_rows",
         "invoke::slots::workflow::package::mixed::cold_restart_rebinds_mixed_slots_after_package_relocation",
+        "invoke::slots::workflow::package::mixed::restore_budget_covers_bundle_fields_and_kv_scratch_before_reading",
         "invoke::slots::workflow::attempt::resumed_attempt_publishes_only_the_selected_owner_and_rng_cut",
         "invoke::slots::workflow::attempt::checkpoint_restores_tensor_carries_rng_and_both_kv_slots",
         "native::old_version_read_and_read_only_export_preserve_source",

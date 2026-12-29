@@ -35,6 +35,8 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=--nocapture --test_output=all --nocache_test_results
 ```
 
+Both tests use the [optional 64 MiB restore budget](#limit-host-memory-for-restoring-slots).
+The walkthrough below starts with the defaults and shows where to apply it.
 The first test builds a tiny package in a temporary directory. It runs one
 turn with paged KV, saves the state, drops the engine and restores into a
 new engine with contiguous KV. It also runs both turns uninterrupted with
@@ -218,6 +220,58 @@ on its first turn. Its three prompt rows plus two feedback rows occupy
 five KV rows. Use `logical_tokens` for session accounting. Size KV capacity
 from the graph's history requirements.
 
+## Limit Host memory for restoring slots
+
+A small checkpoint can fill a much larger destination bank. To put a
+separate ceiling on **new opaque slot storage and transfer scratch**,
+pass these limits to `resume_turn` or `ManagedWorkflow::read_checkpoint`.
+This example allows 64 MiB. Choose a value that leaves room for the old
+session until publication.
+
+```rust
+let limits = WorkflowStateFileLimits {
+    max_restore_slot_host_bytes: Some(64 * 1024 * 1024),
+    ..Default::default()
+};
+```
+
+For a serving recovery point, set `SessionTransferLimits.workflow` to
+these limits **at capture**. The point keeps that policy across retries
+and reloads. A sibling sharing the original slots can use `Some(0)`.
+Allow room for new owners before parking a migratable point. See the
+[worker recovery example](../NATIVE_SESSION_STATE.md#serving-worker-recovery).
+
+The [generation fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+has five 16-byte KV rows. Here is the minimum slot budget by destination.
+
+| Restore path | New storage | Transfer scratch | Minimum |
+| --- | ---: | ---: | ---: |
+| File to dense tensors | 80 B | 0 B | 80 B |
+| File to two-row pages | 96 B | 32 B | 128 B |
+| File to a 32-row bank | 512 B | 0 B | 512 B |
+| Migratable pin to new two-row pages | 96 B | 0 B | 96 B |
+| Sibling sharing the same pin | 0 B | 0 B | 0 B |
+
+The independent pools can lend rows. A file reader needs a temporary
+block for the same pages. Add every restored TensorBundle field and use
+the largest simultaneous scratch requirement across serial slot imports.
+The limit excludes the original pin, ordinary workflow tensors, metadata,
+I/O buffers and allocator overhead. Keep the process memory limits in
+place. `max_bytes` still limits the checkpoint size. The new limit defaults
+to `None` and leaves allocation decisions to the existing memory governor.
+
+Run the file, [mixed state](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+and [worker reload](../../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
+tests. They check refusal one byte below the limit and success at the limit.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=managed_session_file_rebinds --test_arg=restore_budget_covers \
+  --test_arg=shared_slot_transfer_binds --test_arg=pinned_history_survives \
+  --test_output=all --nocache_test_results
+```
+
 ## Which API should I use?
 
 | Goal | Entry point |
@@ -350,6 +404,18 @@ let restored = input.read_kv_rows(shape, &allocator, &mut file)?;
 let result = destination.invoke(&feeds, &[("a", &restored)])?;
 ```
 
+To cap a file import, replace the `read_kv_rows` line with this check.
+It leaves the reader untouched if the destination needs more than 64 MiB.
+Use the row forecast even if a live migration of the same history costs
+less. A file cannot lend its rows to the destination.
+
+```rust
+let cost = input.kv_row_import_footprint(shape)?;
+let peak = u128::from(cost.retained_bytes) + u128::from(cost.scratch_bytes);
+anyhow::ensure!(peak <= 64 * 1024 * 1024, "KV restore needs {peak} Host bytes");
+let restored = input.read_kv_rows_with_limit(shape, &allocator, &mut file, Some(cost))?;
+```
+
 The stream contains just the live FP32 rows. Keep the shape, model identity
 and integrity checks with the payload if it leaves your process. For
 a local transfer, prefer `input.plan_migration(&history)?`. A result of
@@ -406,5 +472,6 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
 | --- | --- |
 | Private group or files disabled | Check every group and the load policy on both engines. Choosing `--managed-kv` alone only changes storage. |
 | Unsupported format or identity mismatch | Reopen the same workflow with matching graph, weights and input assets. Regenerate older pre-release slot files such as `NXRTWS03` by replaying trusted inputs. The current slot file uses `NXRTWS04`. The package adapter stays at version `"1"`. |
+| Slot restore exceeds the limit | Check the [destination cost](#limit-host-memory-for-restoring-slots). Choose a smaller bank or a different store. For a file, rewind and retry with sufficient headroom. |
 | Capacity or allocation refused | Check KV row capacity, `context_limit`, file limits and Host headroom. A contiguous store can need a full capacity-sized bank. [Staging bounds](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots) depend on the store. |
 | Truncated data, checksum mismatch or trailing bytes | Supply one intact file from its first byte. Discard partial output. Retry from the last successful checkpoint. |

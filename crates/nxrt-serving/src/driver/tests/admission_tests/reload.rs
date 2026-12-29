@@ -290,18 +290,34 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     assert!(registered.evicted.is_none());
     let prompt = || vec![1, 2, 3];
     let one = session_turn(driver, sessions, "agent", prompt()).await?;
-    let capture = |storage| {
+    let capture = |name: &str, storage, bytes| {
         driver.checkpoint_session(
             sessions.clone(),
-            "agent".into(),
+            name.to_owned(),
             SessionTransferLimits {
                 storage,
+                workflow: nxrt_engine::WorkflowStateFileLimits {
+                    max_restore_slot_host_bytes: Some(bytes),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
     };
-    let point = capture(SessionTransferStorage::MigratableSlots).await?;
-    let strict = capture(SessionTransferStorage::SharedSlots).await?;
+    // Five 16 B rows occupy three 2-row pages after reload. Independent
+    // pools lend rows, so no additional block staging is required.
+    let point = capture("agent", SessionTransferStorage::MigratableSlots, 96).await?;
+    let strict = capture("agent", SessionTransferStorage::SharedSlots, 0).await?;
+    let limited = driver
+        .register_session(sessions, "limited".into(), Some(worker), None)
+        .await?;
+    assert!(limited.evicted.is_none());
+    assert_eq!(
+        session_turn(driver, sessions, "limited", prompt()).await?,
+        one
+    );
+    let short = capture("limited", SessionTransferStorage::MigratableSlots, 95).await?;
+    driver.park_checkpoint(&short).await?;
     assert_eq!(point.storage(), SessionTransferStorage::MigratableSlots);
     assert_eq!(point.pinned_slot_bytes(), 80);
     assert_eq!(point.retained_bytes(), strict.retained_bytes());
@@ -341,6 +357,19 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     fs::rename(&archive, &changed)?;
     fs::rename(&original, &archive)?;
     let second = models.load("workflow").await?;
+    let error = second
+        .engine
+        .resume_checkpoint(&short, worker)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("requires 96 Host bytes"),
+        "{error:#}"
+    );
+    assert!(short.is_parked()?);
+    assert!(sessions.inspect_placement("limited")?.is_none());
+    assert_eq!(second.engine.worker_statuses()[0].worker.live_sessions, 0);
+    drop(short);
     let moved = second.engine.resume_checkpoint(&point, worker).await?;
     assert_eq!(second.engine.session_token_count(moved).await?, one.len());
     assert!(!point.is_parked()?);

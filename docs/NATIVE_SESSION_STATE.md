@@ -725,13 +725,30 @@ owner and release obsolete handles to end that overlap. Use Host or Disk
 if you need to release the original pages while parked. Neither pinned
 mode provides durability across process exit.
 
+Use `limits.workflow.max_restore_slot_host_bytes` at capture to cap the
+additional opaque slot payload on restore. A sibling reuses the frame for
+zero additional slot bytes. A new factory must fit all new owners and
+peak transfer scratch within the cap. A denied resume preserves the
+parked point and publishes no session. The original limits travel with
+the point. See [sizing examples](genai/WORKFLOW_CHECKPOINTS.md#limit-host-memory-for-restoring-slots).
+
 The lower-level `Engine::write_native_session_checkpoint` and
 `Engine::write_workflow_session_checkpoint` APIs take a writer factory.
 Use its size argument to admit the backing. Finalize the returned writer
 before publishing the bytes and revision together. The ordinary
 `write_*_session_state` methods still borrow a writer.
 
+For a managed workflow that can move to a new factory, allow up to
+64 MiB for the new slots and transfer scratch in this example.
+
 ```rust,ignore
+use nxrt_serving::driver::{SessionTransferLimits, SessionTransferStorage};
+
+let mut limits = SessionTransferLimits {
+    storage: SessionTransferStorage::MigratableSlots,
+    ..Default::default()
+};
+limits.workflow.max_restore_slot_host_bytes = Some(64 * 1024 * 1024);
 let point = driver.checkpoint_session(registry.clone(), id.clone(), limits).await?;
 let retained = (point.storage(), point.retained_bytes(), point.pinned_slot_bytes());
 // Move an idle session off a busy worker using the existing checkpoint.
