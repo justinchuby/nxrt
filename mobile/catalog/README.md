@@ -13,6 +13,35 @@ Both apps bundle the following unmodified files for the MobileNetV2 example.
 - [chelsea.png](https://github.com/scikit-image/scikit-image/blob/v0.24.0/skimage/data/chelsea.png)
   by Stefan van der Walt, [CC0](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea).
 
+### Two-stage image inference
+
+Both apps crop and composite onto black in sRGB using platform APIs, then
+run the [same input graph](mobilenet_input.onnx.textproto) and pinned classifier
+with the public CPU SDK. This recipe is specific to the catalog entry.
+
+```text
+rgb    UINT8 [1,224,224,3]   interleaved RGB, no alpha or row padding
+  → Cast → divide by 255 → subtract RGB means → divide by RGB std → Transpose
+input  FLOAT [1,3,224,224]   owned output of the first session
+  → MobileNetV2
+output FLOAT                 1,000 class scores in synset order
+```
+
+For an independent app, start with the [Swift](../apple/consumer/Sources/Check/main.swift)
+or [Kotlin](../android/consumer/src/sdkChecks/kotlin/Check.kt) standalone
+consumer. Both use a synthetic stripe and the tiny [pooling graph](../native/image_mean.onnx.textproto)
+offline to check channel order, row boundaries and normalized channel means.
+The first session closes before the second opens. Its output map owns the
+bytes and goes directly into the second call because the port names match.
+This handoff copies through host memory. The pixel readback in the tests is
+only for validation.
+
+To classify a photo, substitute the verified MobileNetV2 file for the pooling
+graph and request `output` instead of `means`. See the [SwiftUI](../apple/Playground/Vision.swift)
+and [Compose](../android/playground/src/main/kotlin/ai/nxrt/playground/Vision.kt)
+examples for orientation, bounds, cancellation between stages and label lookup.
+Reuse sessions on their owner threads for repeated frames if memory permits.
+
 ## English speech
 
 The [quantized NeMo Conformer CTC Small export](https://huggingface.co/branchkit/nemo-ctc-en-conformer-small-onnx/tree/4b77ce39fd7da7f1c6ea3418f97c20a4306b2145)

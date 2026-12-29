@@ -78,6 +78,31 @@ precondition(ids == [1] && text == "hi")
 print("NXRT \(Session.runtimeVersion) Text check passed")
 #endif
 
+// Use an asymmetric red stripe to distinguish HWC, CHW and swapped axes.
+let native = file.deletingLastPathComponent()
+let recipe = native.deletingLastPathComponent().appendingPathComponent("catalog/mobilenet_input.onnx.textproto")
+let area = 224 * 224
+var rgb = Data(count: 3 * area)
+for pixel in 0..<area {
+  rgb[3 * pixel] = pixel % 224 < 112 ? 255 : 0
+  rgb[3 * pixel + 1] = 128
+}
+let prepare = try await Session.load(recipe, admission: host)
+let prepared = try await prepare.run(["rgb": Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: rgb)],
+                                     outputs: ["input"])
+await prepare.close()
+guard let image = prepared["input"], image.shape == [1, 3, 224, 224] else {
+  fatalError("Expected NCHW MobileNet input")
+}
+let pixels = try image.floats()
+precondition(pixels[111] > 2 && pixels[112] < -2 && pixels[224] > 2)
+let pool = try await Session.load(native.appendingPathComponent("image_mean.onnx.textproto"), admission: host)
+let means = try await pool.run(prepared, outputs: ["means"])["means"]?.floats()
+await pool.close()
+let expected: [Float] = [(0.5 - 0.485) / 0.229, (128 / 255.0 - 0.456) / 0.224, -0.406 / 0.225]
+precondition(means?.count == 3 && zip(means ?? [], expected).allSatisfy { abs($0 - $1) < 0.002 })
+print("NXRT image handoff passed")
+
 let integers = try await Session.load(file.deletingLastPathComponent().appendingPathComponent("integers.onnx.textproto"))
 let index = try Tensor(int32: [Int32.min], shape: [])
 for ids: [Int64] in [[Int64.min, -1, 0, Int64.max], []] {

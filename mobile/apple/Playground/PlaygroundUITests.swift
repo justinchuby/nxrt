@@ -176,9 +176,11 @@ extension PlaygroundUITests {
     }
     if !download.isHittable { app.swipeUp() }
     download.tap()
+    // The form creates the photo controls lazily below the library section.
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 75), app.debugDescription)
     let sample = app.buttons["Try sample photo"]
-    XCTAssertTrue(sample.waitForExistence(timeout: 75), app.debugDescription)
-    if !sample.isHittable { app.swipeUp() }
+    if !sample.exists || !sample.isHittable { app.swipeUp() }
+    XCTAssertTrue(sample.waitForExistence(timeout: 8), app.debugDescription)
     sample.tap()
     let labels = app.staticTexts["photoLabels"]
     if !labels.waitForExistence(timeout: 5) { app.swipeUp() }

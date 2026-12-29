@@ -1,0 +1,12 @@
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "mean_normalized_channels"
+  input { name: "input" type { tensor_type { elem_type: 1 shape {
+    dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 224 } dim { dim_value: 224 }
+  } } } }
+  node { input: "input" output: "means" op_type: "GlobalAveragePool" }
+  output { name: "means" type { tensor_type { elem_type: 1 shape {
+    dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 1 } dim { dim_value: 1 }
+  } } } }
+}

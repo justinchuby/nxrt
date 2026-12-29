@@ -17,7 +17,7 @@ private enum PhotoError: LocalizedError {
 
 private struct Photo: Transferable {
   let preview: CGImage
-  let input: Tensor
+  let rgb: Tensor
 
   static var transferRepresentation: some TransferRepresentation {
     FileRepresentation(importedContentType: .image) { file in try Photo(file.file) }
@@ -51,14 +51,13 @@ private struct Photo: Transferable {
     guard let crop = ctx.makeImage() else { throw PhotoError.image }
     preview = crop
     let bytes = data.assumingMemoryBound(to: UInt8.self)
-    let mean: [Float] = [0.485, 0.456, 0.406], std: [Float] = [0.229, 0.224, 0.225]
-    var values = [Float](repeating: 0, count: count * 3)
-    for c in 0..<3 {
+    var pixels = Data(count: count * 3)
+    pixels.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
       for i in 0..<count {
-        values[c * count + i] = (Float(bytes[i * 4 + c]) / 255 - mean[c]) / std[c]
+        for c in 0..<3 { out[i * 3 + c] = bytes[i * 4 + c] }
       }
     }
-    input = Tensor(values, shape: [1, 3, 224, 224])
+    rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: pixels)
   }
 
   static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (CGImage, String) {
@@ -71,10 +70,23 @@ private struct Photo: Transferable {
       photo = try Photo(url)
     }
     try Task.checkCancellation()
+    guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx", withExtension: "textproto") else {
+      throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
+    }
+    let prepare = try await Session.load(graph, admission: admission)
+    let inputs: [String: Tensor]
+    do {
+      inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
+    } catch {
+      await prepare.close()
+      throw error
+    }
+    await prepare.close()
+    try Task.checkCancellation()
     let session = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
     let output: [String: Tensor]
     do {
-      output = try await session.run(["input": photo.input], outputs: ["output"])
+      output = try await session.run(inputs, outputs: ["output"])
     } catch {
       await session.close()
       throw error

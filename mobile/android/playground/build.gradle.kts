@@ -62,7 +62,7 @@ val copyFixture by tasks.registering(Sync::class) {
         include("tiny.json", "tiny_tokenizer.json")
         include("nemo.json", "nemo_features.onnx.textproto", "nemo_tokens.txt", "brother.wav", "Speech-Credits.txt")
     }
-    from("../../catalog/mobilenet.json", "../../catalog/synset.txt",
+    from("../../catalog/mobilenet.json", "../../catalog/mobilenet_input.onnx.textproto", "../../catalog/synset.txt",
          "../../catalog/chelsea.png", "../../catalog/ONNX-Models-LICENSE.txt")
     into(layout.buildDirectory.dir("fixture"))
 }

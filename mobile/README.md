@@ -93,8 +93,9 @@ tensor editor still handles ordinary tensor graphs only.
 5. In **Models**, select **Add model** if needed, then **Download MobileNetV2**
    (14 MB). Tap **Try sample photo** or **Choose photo** for local CPU inference.
    The app reads a single image up to 32 MiB and 50 megapixels, applies orientation
-   and displays the 224 × 224 center crop. It feeds normalized RGB Float32
-   in NCHW order and shows the top three ImageNet labels after softmax.
+   and displays the 224 × 224 center crop. A [shared ONNX input graph](catalog/mobilenet_input.onnx.textproto)
+   converts the crop into normalized NCHW Float32. The classifier consumes
+   that tensor and the app shows the top three ImageNet labels after softmax.
    This recipe verifies the [bundled pin](catalog/README.md) on each run.
    Other files have no inferred photo recipe. The app does not upload photos.
 6. In **Models**, tap **Download NeMo** (27 MB). Choose **Transcribe sample**
