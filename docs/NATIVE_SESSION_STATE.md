@@ -793,6 +793,78 @@ failure. Drop stale handles promptly to free space for the next cut.
 Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
+#### Estimate restore costs on serving workers
+
+Use `EngineDriver::estimate_checkpoint_restore` for a managed workflow
+when you hold a `SessionRecoveryPoint`. It works with Host and Disk
+points as well as both pin modes. The target worker reads the inventory
+and asks its own stores what they would allocate. You can compare
+workers before reserving a session or giving up a live placement.
+
+For example, this Rust helper selects a worker for a **parked** point.
+Supply healthy candidates in preference order. It minimizes additional
+Host storage plus peak scratch and keeps the first candidate on ties.
+
+```rust
+use nxrt_serving::{
+    driver::{EngineDriver, SessionRecoveryPoint},
+    worker::WorkerId,
+};
+
+pub async fn choose_resume_worker(
+    driver: &EngineDriver,
+    point: &SessionRecoveryPoint,
+    candidates: &[WorkerId],
+) -> anyhow::Result<Option<WorkerId>> {
+    anyhow::ensure!(point.is_parked()?, "expected a parked checkpoint");
+    let mut best: Option<(u128, WorkerId)> = None;
+    for &target in candidates {
+        let cost = driver.estimate_checkpoint_restore(point, target).await?;
+        let peak = cost.host.peak_bytes();
+        if cost.fits_limit() && best.is_none_or(|(bytes, _)| peak < bytes) {
+            best = Some((peak, target));
+        }
+    }
+    Ok(best.map(|(_, target)| target))
+}
+```
+
+Pass the selected ID to `driver.resume_checkpoint(&point, target).await?`.
+`None` leaves the point parked. This example stops on a query error so the
+host can inspect worker health, ownership and package compatibility.
+A real scheduler can also consider queue delay and current Host headroom.
+`fits_limit()` checks only the slot cap captured with the point.
+
+For a live migration, query a peer and use `migrate_checkpoint`.
+After a failed worker exits, query a survivor and use `recover_session`.
+A different model instance must also match the model key, memory
+authority and workflow identity. A live source must park first to cross
+an instance boundary. A normal shutdown never proves worker failure.
+
+- Query one candidate at a time. The destination takes a short exclusive
+  lease during inspection. A concurrent turn or another query can make
+  the point busy. Capture a new point if the live revision has advanced.
+- Queuing holds no lease or destination capacity. Cancelling a queued
+  query releases the caller's interest without extending the lifetime of
+  the checkpoint. An inspection already running can finish.
+- The [per-group figures](genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
+  cover opaque slot storage. The estimate does not validate the payload,
+  reserve a name or grant fork rights. Restore checks the complete cut
+  and current placement before publishing.
+
+Run the [queue test](../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+and [reload tests](../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
+from the repository root. Expect seven passes with Native execution.
+
+```sh
+bazelisk test //:nxrt-serving-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_env=RUST_MIN_STACK=16777216 \
+  --test_arg=queued_restore_estimate --test_arg=slots_fork_move_and_survive \
+  --test_arg=driver::tests::admission_tests::reload:: \
+  --test_output=all --nocache_test_results --test_timeout=120
+```
+
 #### Release capacity between calls
 
 When the next input depends on external work, finish the current call and

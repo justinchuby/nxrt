@@ -53,7 +53,9 @@ pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
-pub use nxrt_engine::{SessionTransferLimits, SessionTransferStorage};
+pub use nxrt_engine::{
+    SessionTransferLimits, SessionTransferStorage, managed::SlotRestoreEstimate,
+};
 
 enum LiveMigration {
     Export {
@@ -181,6 +183,36 @@ impl RecoveryOwner {
     }
 }
 
+impl RestoreProbe {
+    fn run(self, engine: &Engine) -> anyhow::Result<SlotRestoreEstimate> {
+        let point = self
+            .point
+            .upgrade()
+            .context("checkpoint released before estimation")?;
+        // The binding may have moved while queued. Serialize with transfer
+        // and turn publication, including the single Disk cursor. Never
+        // keep the point lock across I/O or a provider call.
+        let source = {
+            let owner = point.owner()?;
+            if owner.revision.is_some() {
+                let lease = owner.lease_current(&point)?;
+                if lease.placement().instance() != self.instance {
+                    owner.require_failed_exit()?;
+                }
+                lease
+            } else {
+                point
+                    .registry
+                    .acquire_unpublished(owner.binding.clone(), &point.client_id)?
+            }
+        };
+        if source.placement().instance() != self.instance {
+            point.check_reload(engine)?;
+        }
+        point.transfer.estimate_slot_restore(engine)
+    }
+}
+
 impl SavedSession {
     fn owner(&self) -> anyhow::Result<std::sync::MutexGuard<'_, RecoveryOwner>> {
         self.owner.lock().map_err(|_| anyhow::anyhow!(
@@ -216,6 +248,11 @@ impl SavedSession {
             "shared slots cannot follow model eviction or reload, capture MigratableSlots, Host or Disk before parking or recovering across instances"
         );
         Ok(())
+    }
+
+    fn check_reload(&self, engine: &Engine) -> anyhow::Result<()> {
+        self.require_portable()?;
+        self.transfer.check_funding(engine)
     }
 
     fn park(&self, source: &SessionLeaseGuard) -> anyhow::Result<()> {
@@ -1434,6 +1471,37 @@ impl EngineDriver {
                 source_placement,
                 error,
             })
+    }
+
+    /// Estimate opaque slot storage on one managed worker before a move,
+    /// fork, resume or recovery. The point must be current or parked.
+    /// A different model instance requires a parked point or failed owner
+    /// exit, the same model key and funding, and compatible workflow identity.
+    ///
+    /// No target session, placement or name is reserved. The target briefly
+    /// leases the source while reading the inventory. A busy or stale point
+    /// is refused. A fitting estimate grants no publication or fork rights.
+    pub async fn estimate_checkpoint_restore(
+        &self,
+        point: &SessionRecoveryPoint,
+        target: WorkerId,
+    ) -> anyhow::Result<SlotRestoreEstimate> {
+        self.validate_model_key(&point.0.owner()?.binding)?;
+        let (response, result) = oneshot::channel();
+        self.workers
+            .sender_for(target)?
+            .send(DriverCommand::EstimateCheckpointRestore {
+                probe: RestoreProbe {
+                    point: Arc::downgrade(&point.0),
+                    instance: self.model_instance(),
+                },
+                response,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("destination worker stopped before restore estimation"))?;
+        result
+            .await
+            .context("destination worker stopped during restore estimation")?
     }
 
     /// Restore a parked cut under its original model key and session registry.
