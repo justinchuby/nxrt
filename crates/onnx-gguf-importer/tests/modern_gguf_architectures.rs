@@ -4111,7 +4111,7 @@ fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
     const E: usize = 4;
 
     // 1. Gemma 4 Dense (31B/12B style: SWA + Global with proportional rope_freqs + weightless V norm + out_scale + softcap)
-    {
+    for (local, global) in [(HD_SWA, HD_FULL), (256, 512)] {
         let mut g = GgufBuilder::new("gemma4", "gemma4-dense-test", 0);
         g.u32("gemma4.block_count", 2);
         g.u32("gemma4.embedding_length", D as u32);
@@ -4121,43 +4121,33 @@ fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
         g.u32("gemma4.embedding_length_per_layer", 0);
         g.u32("gemma4.attention.head_count", H as u32);
         g.u32("gemma4.attention.head_count_kv", 1);
-        g.u32("gemma4.attention.key_length", HD_FULL as u32);
-        g.u32("gemma4.attention.value_length", HD_FULL as u32);
-        g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
-        g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.key_length", global as u32);
+        g.u32("gemma4.attention.value_length", global as u32);
+        g.u32("gemma4.attention.key_length_swa", local as u32);
+        g.u32("gemma4.attention.value_length_swa", local as u32);
         g.u32("gemma4.attention.sliding_window", 4);
         g.bool_array("gemma4.attention.sliding_window_pattern", &[true, false]);
         g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
         g.f32("gemma4.final_logit_softcapping", 30.0);
         g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
         g.add_ones("output_norm.weight", &[D]);
-        g.add_ones("rope_freqs.weight", &[HD_FULL / 2]);
-        for i in 0..2 {
+        g.add_ones("rope_freqs.weight", &[global / 2]);
+        for (i, width) in [local, global].into_iter().enumerate() {
             g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
             g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
-            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD_FULL]);
-            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD_FULL]);
+            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[width]);
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[width]);
             g.add_f32(
                 &format!("blk.{i}.attn_q.weight"),
-                &[H * HD_FULL, D],
+                &[H * width, D],
                 2 + i,
                 0.04,
             );
-            g.add_f32(
-                &format!("blk.{i}.attn_k.weight"),
-                &[HD_FULL, D],
-                4 + i,
-                0.04,
-            );
-            g.add_f32(
-                &format!("blk.{i}.attn_v.weight"),
-                &[HD_FULL, D],
-                6 + i,
-                0.04,
-            );
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[width, D], 4 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[width, D], 6 + i, 0.04);
             g.add_f32(
                 &format!("blk.{i}.attn_output.weight"),
-                &[D, H * HD_FULL],
+                &[D, H * width],
                 8 + i,
                 0.04,
             );
