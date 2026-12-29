@@ -232,6 +232,9 @@ For tensor workflows that must deliver every accepted output, see
 You can keep all four outputs while allowing rewind only after turns 2 and 4.
 To reuse a committed turn after the original session closes, see
 [forking a saved turn](genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker).
+When several candidates share an intermediate result, you can
+[publish a nested choice](genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
+in one step and keep the intermediate available for other trials.
 If the parent advanced while you were scoring a candidate,
 [recover the candidate](genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
 and continue independently.

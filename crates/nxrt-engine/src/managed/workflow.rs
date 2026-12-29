@@ -1373,7 +1373,7 @@ impl ManagedWorkflow {
         parent: &mut ManagedWorkflowState,
         child: &ManagedWorkflowState,
     ) -> Result<()> {
-        self.check_promotion(parent, child)?;
+        self.check_promotion_path(parent, &[], child)?;
         let next = self.fork(child)?;
         parent.replace_committed(next);
         Ok(())
@@ -1390,27 +1390,51 @@ impl ManagedWorkflow {
         parent: &mut ManagedWorkflowState,
         selected: WorkflowCheckpoint,
     ) -> Result<(), WorkflowMoveError<WorkflowCheckpoint>> {
-        if let Err(cause) = self.check_promotion(parent, &selected.saved) {
+        self.promote_checkpoint_path(parent, &[], selected)
+    }
+
+    /// Select a nested candidate in one publication. Supply every live
+    /// intermediate from the destination's child to the saved turn's parent.
+    /// An empty slice selects a direct child as in [Self::promote_checkpoint].
+    /// Each direct parent must still match its child's fork point.
+    ///
+    /// Only the destination changes. Intermediates remain runnable and no
+    /// worker is staged. A refusal returns the checkpoint with its original
+    /// rights. Deliver outputs only after this call succeeds.
+    pub fn promote_checkpoint_path(
+        &self,
+        destination: &mut ManagedWorkflowState,
+        intermediates: &[&ManagedWorkflowState],
+        selected: WorkflowCheckpoint,
+    ) -> Result<(), WorkflowMoveError<WorkflowCheckpoint>> {
+        if let Err(cause) = self.check_promotion_path(destination, intermediates, &selected.saved) {
             return Err(WorkflowMoveError::new(selected, cause));
         }
-        parent.replace_committed(selected.saved);
+        destination.replace_committed(selected.saved);
         Ok(())
     }
 
-    fn check_promotion(
+    fn check_promotion_path(
         &self,
-        parent: &ManagedWorkflowState,
-        child: &ManagedWorkflowState,
+        destination: &ManagedWorkflowState,
+        intermediates: &[&ManagedWorkflowState],
+        selected: &ManagedWorkflowState,
     ) -> Result<()> {
+        let mut parent = destination;
         self.check(parent)?;
-        self.check(child)?;
-        let point = child.parent.as_ref().context(
-            "workflow state has no parent, use fork_for_promotion on the intended destination",
-        )?;
-        ensure!(
-            parent.runtime.session_version_matches(SESSION, point),
-            "stale or unrelated workflow parent, fork a fresh candidate from the destination or promote nested choices one level at a time"
-        );
+        for (index, child) in intermediates.iter().copied().chain([selected]).enumerate() {
+            self.check(child)?;
+            let point = child.parent.as_ref().with_context(|| format!(
+                "workflow state has no parent at edge {}, use fork_for_promotion on the intended parent",
+                index + 1
+            ))?;
+            ensure!(
+                parent.runtime.session_version_matches(SESSION, point),
+                "stale or unrelated workflow parent at edge {}, supply every direct parent in order or fork a fresh candidate",
+                index + 1
+            );
+            parent = child;
+        }
         Ok(())
     }
 

@@ -2229,8 +2229,18 @@ Host values. Pinning a turn does not reserve a bank.
 
 Replacement preserves the destination's replay history and its own right
 to compete one level up. Siblings and children of the moved worker lose
-publication rights even at turn zero. Promote nested choices from the leaves
-up. Ordinary forks, handoffs and restored files start independent lineages.
+publication rights even at turn zero. To update each intermediate, promote
+from the leaves up. Each call commits separately.
+
+To update only one destination, [pass the path](../genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
+to `ManagedWorkflow::promote_checkpoint_path`. Borrow every intermediate
+in order. Validate each direct parent stamp before a single replacement
+under exclusive access to the destination. The saved worker carries its
+own final edge. This costs one check per edge and constant extra space.
+No ancestor list lives on a worker. Missing or changed intermediates
+invalidate the path. A refusal returns the original checkpoint.
+
+Ordinary forks, handoffs and restored files start independent lineages.
 Withhold speculative outputs and external effects until selection succeeds.
 
 For later edits, retain `let saved = program.checkpoint(&state)?;` before
