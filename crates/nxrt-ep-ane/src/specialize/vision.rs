@@ -229,7 +229,46 @@ pub(super) fn resize(
     }
 }
 
-pub(super) fn instance_norm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+// A half-precision mean can round to one endpoint of a low-variance
+// row. Translate by the point in [min, max] nearest zero. This preserves
+// mixed-sign inputs and cannot overflow, even when max - min exceeds FP16.
+// Only pay for the extra reductions on short trailing axes.
+pub(super) fn stabilize_norm(b: &Builder, n: &Node, x: &Tensor, axes: &[i64]) -> Result<Tensor> {
+    let start = x
+        .shape()
+        .len()
+        .checked_sub(axes.len())
+        .ok_or("expected trailing normalization axes")?;
+    if nxrt_ir::checked_numel(&x.shape()[start..]).is_none_or(|width| width > 32) {
+        return Ok(*x);
+    }
+    let epsilon = n.attr("epsilon").and_then(|a| a.as_float()).unwrap_or(1e-5);
+    let low = b.reduction_minimum(x, axes)?;
+    let high = b.reduction_maximum(x, axes)?;
+    let zero = b.constant(&[0.], [1])?;
+    let shift = b.minimum(&high, &b.maximum(&low, &zero)?)?;
+    let centered = b.subtraction(x, &shift)?;
+    // Reserve a bit for internal centering only for very wide spans.
+    // For n <= 32, variance >= span²/(2n) > 16 million here. Keeping
+    // epsilon <= 1 unchanged after halving introduces < 1e-7 relative
+    // error and avoids underflow of epsilon/4 on low-variance rows.
+    if epsilon <= 1. {
+        let limit = b.constant(&[half::f16::MAX.to_f32() / 2.], [1])?;
+        let wide = b.greater_than(&b.subtraction(&high, &low)?, &limit)?;
+        let factor = b.select(&wide, &b.constant(&[0.5], [1])?, &b.constant(&[1.], [1])?)?;
+        Ok(b.multiplication(&centered, &factor)?)
+    } else {
+        Ok(centered)
+    }
+}
+
+pub(super) fn instance_norm(
+    g: &Source,
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    stabilize: bool,
+) -> Result<Tensor> {
     if n.inputs().len() != 3 || n.attributes.keys().any(|k| k != "epsilon") {
         return Err("InstanceNormalization expects data, scale, bias and optional epsilon".into());
     }
@@ -244,13 +283,13 @@ pub(super) fn instance_norm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Re
     if spatial.is_empty() {
         return Err("expected spatial axes".into());
     }
-    let normalized = b.layer_norm(
-        x,
-        if spatial.len() == 1 { &[-1] } else { &[-2, -1] },
-        None,
-        None,
-        eps,
-    )?;
+    let axes: &[i64] = if spatial.len() == 1 { &[-1] } else { &[-2, -1] };
+    let stable = if stabilize {
+        stabilize_norm(b, n, x, axes)?
+    } else {
+        *x
+    };
+    let normalized = b.layer_norm(&stable, axes, None, None, eps)?;
     let mut affine = vec![1; x.shape().len()];
     affine[1] = *channels;
     let parameter = |i| -> Result<Tensor> {

@@ -170,7 +170,7 @@ struct Entry {
 }
 
 pub(super) struct Dynamic {
-    group_norm: specialize::GroupNorm,
+    normalization: specialize::Normalization,
     source: Graph,
     weights: Vec<usize>,
     constants: Vec<bool>,
@@ -181,10 +181,10 @@ impl Dynamic {
     pub(super) fn new(
         graph: &Graph,
         weights: &PartitionWeights<'_>,
-        group_norm: specialize::GroupNorm,
+        normalization: specialize::Normalization,
     ) -> Self {
         Self {
-            group_norm,
+            normalization,
             source: graph.clone(),
             weights: graph
                 .inputs()
@@ -295,7 +295,7 @@ impl Kernel for Dynamic {
                         .zip(&bytes)
                         .map(|(&slot, data)| (e.graph.inputs()[slot], data.as_ref()))
                         .collect();
-                    let plan = self.group_norm.borrowed_plan(&e.graph, &weights)?;
+                    let plan = self.normalization.borrowed_plan(&e.graph, &weights)?;
                     validate_targets(&plan)?;
                     let mut p = compile(&e.graph, &plan, DataType::Float32, false)?;
                     p.set_constant_inputs(&self.constants);
@@ -314,6 +314,54 @@ impl Kernel for Dynamic {
 mod tests {
     use super::*;
     use nxrt_ir::NodeId;
+
+    #[test]
+    fn short_norm_policy_follows_each_bound_width() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let width = Dim::Symbolic(g.intern_symbol("width"));
+        let row = vec![Dim::Static(1), Dim::Static(2), width];
+        let x = g.create_value(DataType::Float32, row.clone());
+        let scale = g.create_value(DataType::Float32, vec![width]);
+        let y = g.create_value(DataType::Float32, row);
+        g.set_inputs(vec![x, scale]);
+        g.set_outputs(vec![y]);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "LayerNormalization",
+            vec![Some(x), Some(scale)],
+            vec![y],
+        ));
+        for stabilize_short in [false, true] {
+            let policy = specialize::Normalization {
+                stabilize_short,
+                ..Default::default()
+            };
+            let kernel = Dynamic::new(&g, &Default::default(), policy);
+            for n in [16, 64, 16] {
+                let dims = [1, 2, n];
+                let inputs = [
+                    TensorMetadata::new(DataType::Float32, &dims, true),
+                    TensorMetadata::new(DataType::Float32, &dims[2..], true),
+                ];
+                kernel.select(inputs.into_iter(), |entry| {
+                    let p = kernel
+                        .normalization
+                        .borrowed_plan(&entry.graph, &Default::default())?;
+                    let program = p
+                        .graph
+                        .program(&p.outputs, &[ane::DataType::Float32])
+                        .map_err(error)?;
+                    assert_eq!(
+                        program.operations().iter().any(|op| op == "reduce_min"),
+                        stabilize_short && n == 16
+                    );
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn probe_covers_one_unpadded_strided_window_without_freezing_the_input() -> Result<()> {
