@@ -1036,14 +1036,21 @@ std::optional<ImportedInput> ImportFlatInput(
     }
   }
 
-  // Hint only the actual requested tensor pages rather than the full 4 GiB
-  // shard slab so multi-component shards do not fault unused tensors into RSS.
-  const auto *tensor_pages =
-      static_cast<const uint8_t *>(mapping.base) + page_start;
-  if (page_end > page_start) {
-    (void)madvise(const_cast<uint8_t *>(tensor_pages), page_end - page_start,
-                  MADV_WILLNEED);
-  }
+  // Hint pages only when creating a Metal buffer. A cached NoCopy slab
+  // already has a residency owner. Repeating MADV_WILLNEED for every
+  // tensor in it walks gigabytes of pages during first binding.
+  auto borrow = [&](const uint8_t *start, size_t length) -> id<MTLBuffer> {
+    // Limit the hint to this tensor even when importing a multi-GiB slab.
+    if (page_end > page_start) {
+      auto *pages = static_cast<const uint8_t *>(mapping.base) + page_start;
+      (void)madvise(const_cast<uint8_t *>(pages), page_end - page_start,
+                    MADV_WILLNEED);
+    }
+    return [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
+                                     length:length
+                                    options:MTLResourceStorageModeShared
+                                deallocator:nil];
+  };
 
   auto try_import_window = [&](size_t win_start, size_t win_len) -> std::optional<ImportedInput> {
     if (win_len == 0) return std::nullopt;
@@ -1070,11 +1077,7 @@ std::optional<ImportedInput> ImportFlatInput(
           }
         }
       }
-      id<MTLBuffer> borrowed =
-          [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
-                                   length:win_len
-                                  options:MTLResourceStorageModeShared
-                              deallocator:nil];
+      id<MTLBuffer> borrowed = borrow(start, win_len);
       if (!borrowed) return std::nullopt;
       std::shared_ptr<CachedSlab> slab;
       {
@@ -1090,11 +1093,7 @@ std::optional<ImportedInput> ImportFlatInput(
       (*mapping.cache)->ranges.emplace(key, slab);
       return ImportedInput{slab->buffer, offset - win_start, false};
     }
-    id<MTLBuffer> borrowed =
-        [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
-                                 length:win_len
-                                options:MTLResourceStorageModeShared
-                            deallocator:nil];
+    id<MTLBuffer> borrowed = borrow(start, win_len);
     if (!borrowed) return std::nullopt;
     return ImportedInput{borrowed, offset - win_start, false};
   };
