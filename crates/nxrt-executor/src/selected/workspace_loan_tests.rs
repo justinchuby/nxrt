@@ -111,7 +111,7 @@ fn nested_workspace_loans_grow_one_root_owner_and_warm_calls_skip_the_issuer() {
 }
 
 #[test]
-fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
+fn nested_workspace_growth_obeys_the_root_recording() {
     let (base, ep, books, _) = completed_dynamic_workspace_fixture(true);
     let mut executor = crate::session_build::build(
         nested_workspace_graph(),
@@ -137,7 +137,7 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
         .buffer
         .as_ptr();
     let callbacks = books.callbacks();
-    executor.slot_capture[1].device_graph = Some(DeviceGraphRegistration::new(
+    executor.capture.device_graph = Some(DeviceGraphRegistration::new(
         &executor.ep,
         DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
     ));
@@ -157,7 +157,7 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
     );
     assert_eq!(books.callbacks(), callbacks);
     assert_children_returned_owners(&executor);
-    executor.slot_capture[1].device_graph = None;
+    executor.capture.device_graph = None;
     executor.run(&inputs).unwrap();
     assert_eq!(books.used(Tier::Host), 128);
     drop(executor);

@@ -699,7 +699,7 @@ impl Executor {
 
     pub(super) fn clear_scoped_run_addresses(&mut self) {
         self.decode_view_plan = None;
-        self.cap_mut().capture_warm_signature = None;
+        self.capture.capture_warm_signature = None;
         for input in &mut self.scratch_input_infos {
             input.base_ptr = 0;
             input.root_len = 0;

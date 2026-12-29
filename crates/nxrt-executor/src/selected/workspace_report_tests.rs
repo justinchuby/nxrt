@@ -80,7 +80,7 @@ fn deferred_report_reserves_known_peak_without_publishing_complete_memo() {
     assert_eq!(books.used(Tier::Host), 24);
     assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
     let callbacks = books.callbacks();
-    executor.slot_capture[1].device_graph = Some(DeviceGraphRegistration::new(
+    executor.capture.device_graph = Some(DeviceGraphRegistration::new(
         &executor.ep,
         DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
     ));
@@ -95,10 +95,10 @@ fn deferred_report_reserves_known_peak_without_publishing_complete_memo() {
         "fitting known bounds must not negotiate quota"
     );
     assert!(
-        executor.slot_capture[1].device_graph.is_some(),
+        executor.capture.device_graph.is_some(),
         "a metadata deferral must not destroy an existing capture"
     );
-    executor.slot_capture[1].device_graph = None;
+    executor.capture.device_graph = None;
     let outputs = executor.run(&[]).unwrap();
     assert_eq!(outputs[0].as_bytes(), &[0x5a; 12]);
     assert_eq!(outputs[1].as_bytes(), &[0x5a; 32]);

@@ -65,7 +65,6 @@ pub mod diagnostics {
     };
 }
 pub use nxrt_ep_api::DeviceBuffer;
-pub use nxrt_ep_api::DeviceGraphSlot;
 pub use nxrt_ep_api::WorkspaceRequirement;
 pub use nxrt_executor::{
     DeviceBindingOutputs, KernelCreationFailure, SessionBufferAllocation, SessionBufferStorage,
@@ -3523,17 +3522,9 @@ impl InferenceSession {
         exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)
     }
 
-    /// Inc-1b PR-3: capture-record one decode step of the **decode-inline
-    /// sibling** into a device graph (`cohaagen-inc1b-pr3-scope.md`, bucket-A).
-    /// Mirrors [`Self::try_capture_with_device_bindings`] but drives the sibling
-    /// executor instead of the main one, so the inlined-body ops fold into the
-    /// CUDA graph exactly like any other kernel — the same segmenter/warm-seeded
-    /// machinery, no #443/#543 shared-capture-code change. The sibling shares the
-    /// main executor's `Arc<dyn ExecutionProvider>` (one EP graph slot + one
-    /// capture-error latch), so callers MUST keep the main decode capture machine
-    /// dormant while routing single-token decode here (no double-capture).
-    ///
-    /// Errors if [`Self::enable_decode_inline`] has not built a sibling.
+    /// Record the decode-inline program on its own executor after
+    /// [Self::enable_decode_inline]. Sharing a provider with the main
+    /// program does not share an installed recording.
     pub fn try_capture_decode_inline_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3565,13 +3556,8 @@ impl InferenceSession {
         exec.replay_device_graph(bindings)
     }
 
-    /// Invalidate the decode-inline sibling's installed device graph (before
-    /// reset, KV-bucket growth, shape change, or binding destruction). A no-op
-    /// returning `false` when no sibling has been built. Because the sibling
-    /// shares the main executor's EP, the underlying EP graph + capture-error
-    /// latch are also cleared by [`Self::reset_device_graph`]; this additionally
-    /// clears the sibling executor's host-side capture schedule so it re-warms
-    /// rather than replaying a stale graph.
+    /// Retire only the decode-inline recording. Returns false when the
+    /// sibling has not been built or has no installation.
     pub fn reset_decode_inline_device_graph(&mut self) -> Result<bool> {
         match self.decode_inline_exec.as_deref_mut() {
             Some(exec) => exec.reset_device_graph(),
@@ -3606,7 +3592,7 @@ impl InferenceSession {
 
     /// Prepare private execution resources for speculative verification.
     /// Both the primary and rebuilt plans must prove that all mutable
-    /// state is explicit. Direct executors use the Verify graph slot.
+    /// state is explicit. Direct executors own a separate Verify recording.
     /// Routed plans share the selected region schedule and stateless Device
     /// calls. Use distinct input and output bindings for updates, since
     /// in-place approvals belong to the original writer.
@@ -3662,7 +3648,7 @@ impl InferenceSession {
         exec.try_capture_with_device_bindings(inputs, bindings)
     }
 
-    /// Replay the verify-dedicated sibling's installed `Verify`-slot device graph.
+    /// Replay the verification executor's installed graph.
     /// Only [`DeviceGraphReplayResult::NotExecuted`] permits an eager retry.
     /// Errors if
     /// [`Self::enable_verify_sibling`] has not built a sibling.
@@ -3882,33 +3868,6 @@ impl InferenceSession {
     /// and return `false` because no session-owned graph was installed.
     pub fn reset_device_graph(&mut self) -> Result<bool> {
         self.exec.reset_device_graph()
-    }
-
-    /// Which captured-graph slot the main executor currently drives.
-    pub fn main_exec_graph_slot(&self) -> DeviceGraphSlot {
-        self.exec
-            .single()
-            .map_or(DeviceGraphSlot::Primary, |exec| exec.graph_slot())
-    }
-
-    /// Route the **main** executor's CUDA-graph capture/replay/reset to the given
-    /// slot. The main executor defaults to [`DeviceGraphSlot::Primary`]; native
-    /// MTP self-speculative decode retargets it to [`DeviceGraphSlot::Verify`]
-    /// around each fixed M=k+1 verify forward so that forward captures/replays
-    /// into an independent slot, then switches back to `Primary` for the M=1
-    /// decode. Because the executor now holds **per-slot** host capture state,
-    /// the switch is a pure retarget — it does NOT reset the other slot's
-    /// installed graph — so `Primary` (M=1) and `Verify` (M=k+1) graphs coexist
-    /// and each replays across steps.
-    ///
-    /// Safe to leave at Primary (the default) for every non-MTP path, which keeps
-    /// greedy byte-identical: all main-exec graph calls then route to the same
-    /// single slot they always did.
-    pub fn set_main_exec_graph_slot(&mut self, slot: DeviceGraphSlot) -> Result<()> {
-        Ok(self
-            .exec
-            .require_persistent_mut("device-graph slot selection")?
-            .set_graph_slot(slot)?)
     }
 
     /// Whether all Native regions of this session retain their workspace
@@ -4344,16 +4303,10 @@ mod device_binding_tests {
         assert!(session.reset_device_graph().unwrap());
     }
 
-    /// The main executor can drive the **Verify** captured-graph slot (the second
-    /// independent slot added for option-c) end-to-end through the session +
-    /// executor layers, not just at the raw EP: retargeting the slot, capturing,
-    /// replaying with persistent I/O, and resetting all succeed on the Verify
-    /// slot exactly as they do on Primary. This is the executor-level lift of the
-    /// EP-level `primary_and_verify_graph_slots_are_independent` proof — the
-    /// plumbing native MTP verify capture will drive.
+    /// Exercise the same independent recordings used for speculative decode.
     #[cfg(feature = "cuda")]
     #[test]
-    fn main_exec_drives_verify_graph_slot_end_to_end() {
+    fn verify_retirement_keeps_primary_replay_live() {
         let Ok(mut ep) = nxrt_ep_cuda::CudaExecutionProvider::new(0) else {
             eprintln!("skipping session Verify-slot test: CUDA runtime unavailable");
             return;
@@ -4392,67 +4345,75 @@ mod device_binding_tests {
         )
         .unwrap();
 
-        // Default routing is Primary; retarget the main executor to Verify.
-        assert_eq!(session.main_exec_graph_slot(), DeviceGraphSlot::Primary);
+        session.enable_verify_sibling().unwrap();
+        let allocate = |session: &InferenceSession| {
+            vec![
+                session
+                    .allocate_device_binding(
+                        "input",
+                        None::<String>,
+                        DataType::Int64,
+                        vec![1],
+                        vec![1],
+                    )
+                    .unwrap(),
+                session
+                    .allocate_device_output_binding("output", DataType::Float32, vec![1], vec![1])
+                    .unwrap(),
+            ]
+        };
+        let mut primary = allocate(&session);
+        let mut verify = allocate(&session);
+        input_write(&mut primary[0], 3);
+        session.run_with_device_bindings(&[], &mut primary).unwrap();
+        assert_eq!(read_bound_f32(&mut primary[1]), 3.0);
+        input_write(&mut verify[0], 7);
         session
-            .set_main_exec_graph_slot(DeviceGraphSlot::Verify)
+            .run_verify_sibling_with_device_bindings(&[], &mut verify)
             .unwrap();
-        assert_eq!(session.main_exec_graph_slot(), DeviceGraphSlot::Verify);
+        assert_eq!(read_bound_f32(&mut verify[1]), 7.0);
 
-        let mut input = session
-            .allocate_device_binding("input", None::<String>, DataType::Int64, vec![1], vec![1])
-            .unwrap();
-        let output = session
-            .allocate_device_output_binding("output", DataType::Float32, vec![1], vec![1])
-            .unwrap();
-        input.write_bytes(0, &7i64.to_le_bytes()).unwrap();
-        let mut bindings = vec![input, output];
-        session
-            .run_with_device_bindings(&[], &mut bindings)
-            .unwrap();
-        assert_eq!(read_bound_f32(&mut bindings[1]), 7.0);
-
-        // Capture into the Verify slot and replay with persistent I/O (no new
-        // device allocations across the replay) — the same guarantees Primary has.
-        input_write(&mut bindings[0], 11);
+        input_write(&mut primary[0], 11);
         assert!(matches!(
             session
-                .try_capture_with_device_bindings(&[], &mut bindings)
+                .try_capture_with_device_bindings(&[], &mut primary)
                 .unwrap(),
             DeviceGraphCaptureResult::Captured(_)
         ));
-        assert_eq!(read_bound_f32(&mut bindings[1]), 11.0);
+        assert_eq!(read_bound_f32(&mut primary[1]), 11.0);
+        input_write(&mut verify[0], 13);
+        assert!(matches!(
+            session
+                .try_capture_verify_sibling_with_device_bindings(&[], &mut verify)
+                .unwrap(),
+            DeviceGraphCaptureResult::Captured(_)
+        ));
+        assert_eq!(read_bound_f32(&mut verify[1]), 13.0);
 
         let before = session.device_allocation_counts().unwrap();
-        input_write(&mut bindings[0], 23);
+        input_write(&mut primary[0], 19);
         assert_eq!(
-            session.replay_device_graph(&mut bindings).unwrap(),
+            session.replay_device_graph(&mut primary).unwrap(),
             DeviceGraphReplayResult::Replayed
         );
-        assert_eq!(read_bound_f32(&mut bindings[1]), 23.0);
-        assert_eq!(session.device_allocation_counts().unwrap(), before);
-        assert!(session.reset_device_graph().unwrap());
-
-        // Switching back to Primary keeps the API working (resets the Verify slot
-        // on the way out) — proving the retarget is reversible and inert.
-        session
-            .set_main_exec_graph_slot(DeviceGraphSlot::Primary)
-            .unwrap();
-        assert_eq!(session.main_exec_graph_slot(), DeviceGraphSlot::Primary);
-        input_write(&mut bindings[0], 31);
-        assert!(matches!(
+        assert_eq!(read_bound_f32(&mut primary[1]), 19.0);
+        input_write(&mut verify[0], 23);
+        assert_eq!(
             session
-                .try_capture_with_device_bindings(&[], &mut bindings)
+                .replay_verify_sibling_device_graph(&mut verify)
                 .unwrap(),
-            DeviceGraphCaptureResult::Captured(_)
-        ));
-        assert_eq!(read_bound_f32(&mut bindings[1]), 31.0);
-        input_write(&mut bindings[0], 47);
-        assert_eq!(
-            session.replay_device_graph(&mut bindings).unwrap(),
             DeviceGraphReplayResult::Replayed
         );
-        assert_eq!(read_bound_f32(&mut bindings[1]), 47.0);
+        assert_eq!(read_bound_f32(&mut verify[1]), 23.0);
+        assert_eq!(session.device_allocation_counts().unwrap(), before);
+        assert!(session.reset_verify_sibling_device_graph().unwrap());
+
+        input_write(&mut primary[0], 47);
+        assert_eq!(
+            session.replay_device_graph(&mut primary).unwrap(),
+            DeviceGraphReplayResult::Replayed
+        );
+        assert_eq!(read_bound_f32(&mut primary[1]), 47.0);
         assert!(session.reset_device_graph().unwrap());
     }
 

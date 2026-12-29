@@ -1376,7 +1376,7 @@ pub(crate) fn build_decode_inline_sibling(
 }
 
 /// Prepare a separate context for verify. Only a direct executor owns
-/// a session capture slot. Routed plans bind their original program to
+/// a session recording. Routed plans bind their original program to
 /// fresh Native executors and keep Device replay scoped to a lane.
 pub(crate) fn build_verify_sibling(
     plan: &mut SessionPlan,
@@ -1389,7 +1389,6 @@ pub(crate) fn build_verify_sibling(
     if plan.single().is_some() {
         let mut sibling = build_funded_sibling(plan, None, runtime_policy, storage)?;
         let exec = sibling.require_persistent_mut("verify sibling")?;
-        exec.set_graph_slot(DeviceGraphSlot::Verify)?;
         exec.set_pin_workspace_lane(true);
         return Ok(sibling);
     }
@@ -1431,11 +1430,17 @@ fn build_funded_sibling(
     } else {
         // Inlining changes the program. Uncertified providers also need
         // private preparation, including remapped interior value shapes.
+        let role = if inline_graph.is_some() {
+            DeviceGraphSlot::Primary
+        } else {
+            DeviceGraphSlot::Verify
+        };
         let mut graph = inline_graph.unwrap_or_else(|| selected.graph().clone());
         let registry = InferenceRegistry::native_runtime_registry();
         let opset_imports = graph.opset_imports().clone();
         registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
         SessionPlan::direct(selected.rebuild_sibling(
+            role,
             graph,
             crate::PreparationOptions::Fixed.pass_context(selected.weights()),
             runtime_policy.log_growing_symbols,

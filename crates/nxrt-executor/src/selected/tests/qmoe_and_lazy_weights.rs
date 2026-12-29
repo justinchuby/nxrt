@@ -2266,9 +2266,9 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    let first_token = first.cap().device_graph_token().unwrap();
+    let first_token = first.capture.device_graph_token().unwrap();
     let first_executable = first
-        .cap()
+        .capture
         .installed_graph().unwrap().sealed()
         .expect("Native CUDA capture must publish a direct replay executable");
     assert!(matches!(
@@ -2277,9 +2277,9 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    let second_token = second.cap().device_graph_token().unwrap();
+    let second_token = second.capture.device_graph_token().unwrap();
     let second_executable = second
-        .cap()
+        .capture
         .installed_graph().unwrap().sealed()
         .expect("independent capture must publish a direct replay executable");
     assert_ne!(first_token.owner(), second_token.owner());
@@ -2314,7 +2314,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
             .unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    let recaptured = first.cap().device_graph_token().unwrap();
+    let recaptured = first.capture.device_graph_token().unwrap();
     assert!(!first_executable.is_live());
     assert!(second_executable.is_live());
     assert_eq!(recaptured.owner(), first_token.owner());
@@ -2334,7 +2334,7 @@ fn shared_provider_graphs_are_owner_scoped_repeatable_and_logical_shape_safe() {
         error.to_string().contains("logical/physical shape"),
         "same-allocation logical shape change must invalidate replay: {error}"
     );
-    assert_eq!(first.cap().device_graph_token(), None);
+    assert_eq!(first.capture.device_graph_token(), None);
 
     first_bindings[2].set_logical_shape(vec![1, 32]).unwrap();
     assert!(matches!(
@@ -2357,7 +2357,7 @@ fn cuda_dropping_one_shared_port_retires_only_the_graphs_that_recorded_it() {
     let (mut primary, mut shared) = sealed_bqmoe_cuda_executor(cuda.clone());
     let (mut verify, _) = sealed_bqmoe_cuda_executor(cuda.clone());
     let (mut independent, mut own) = sealed_bqmoe_cuda_executor(cuda);
-    verify.set_graph_slot(DeviceGraphSlot::Verify).unwrap();
+    verify.graph_role = DeviceGraphSlot::Verify;
     let capture = |executor: &mut Executor, bindings: &mut [DeviceIoBinding]| {
         assert!(matches!(
             executor
@@ -2367,7 +2367,7 @@ fn cuda_dropping_one_shared_port_retires_only_the_graphs_that_recorded_it() {
         ));
         bindings[2].read_bytes_range(0, 4).unwrap();
         executor
-            .cap()
+            .capture
             .installed_graph().unwrap().sealed()
             .expect("sealed CUDA graph")
     };
@@ -7278,10 +7278,10 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
     let scoped = inputs.map(|(name, value)| {
         (name, crate::HostTensorRef::new(DataType::Int64, &[], value.as_bytes()).unwrap())
     });
-    assert!(exec.cap().capture_warm_signature.is_some());
+    assert!(exec.capture.capture_warm_signature.is_some());
     exec.run_scoped_host_inputs(&scoped).unwrap();
-    assert!(exec.cap().capture_warm_signature.is_none());
+    assert!(exec.capture.capture_warm_signature.is_none());
     exec.run(&inputs).unwrap();
-    assert!(exec.cap().capture_warm_signature.is_some());
+    assert!(exec.capture.capture_warm_signature.is_some());
 }
 

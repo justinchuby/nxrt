@@ -1273,20 +1273,7 @@ impl Executor {
             let opset = effective_opset(&self.graph, node);
             // Must match what dispatch computes for this node, or prepare-only
             // planning would key a different kernel than execution uses.
-            let graph_tokens = std::array::from_fn(|index| {
-                let capture = &self.slot_capture[index];
-                capture
-                    .capture_schedule
-                    .as_ref()
-                    .is_some_and(|schedule| {
-                        schedule.segments.iter().any(|segment| {
-                            segment.captured && (segment.start..segment.end).contains(&pi)
-                        })
-                    })
-                    .then_some(capture.device_graph_token())
-                    .flatten()
-            });
-
+            let recording = self.capture.registration_for(pi);
             let (_, key) = self.cache.get_or_create(
                 node_id,
                 node,
@@ -1298,7 +1285,7 @@ impl Executor {
                 shape_facts,
                 &mut self.provider_artifacts,
                 self.ep.as_ref(),
-                graph_tokens,
+                recording,
                 self.plan[pi]
                     .graph_kernel
                     .then_some(crate::SelectedGraphRequest {
@@ -1999,7 +1986,7 @@ impl Executor {
             ));
         }
         self.validate_capture_owners(bindings)?;
-        if self.cap().device_graph.is_some() {
+        if self.capture.device_graph.is_some() {
             self.reset_device_graph()?;
         }
         let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
@@ -2014,7 +2001,7 @@ impl Executor {
         );
         drop(scope);
         let captured = self.finish_capture_with_bindings(result, outputs, bindings);
-        if let Some(graph) = &self.cap().device_graph {
+        if let Some(graph) = &self.capture.device_graph {
             for binding in bindings {
                 // SAFETY: this exact recording started against these bindings.
                 // Their drop must retire it, even after unsuccessful capture.
@@ -2047,7 +2034,7 @@ impl Executor {
                         };
                     }
                 };
-                self.cap_mut().installed = Some(installed);
+                self.capture.installed = Some(installed);
                 Ok(DeviceGraphCaptureResult::Captured(outputs.into_vec()))
             }
             ScopedRunResult::NotCapturable(reason) => {
@@ -2073,7 +2060,7 @@ impl Executor {
         self.provider_artifacts
             .finalize_if_needed(&self.graph, &self.finalized_expert_banks)?;
         let route_residency = self.provider_artifacts.route_residency()?;
-        let installed = self.cap().installed_graph()?;
+        let installed = self.capture.installed_graph()?;
         if !self.bindings_match_graph_signature(&installed.signature, bindings) {
             self.reset_device_graph()?;
             return Err(RuntimeError::Internal(
@@ -2084,7 +2071,7 @@ impl Executor {
         }
         // Provider eviction and a lost schedule both retire before submission.
         let live = installed.is_live(self.ep.as_ref())?;
-        let Some(schedule) = self.cap().capture_schedule.as_ref().filter(|_| live) else {
+        let Some(schedule) = self.capture.capture_schedule.as_ref().filter(|_| live) else {
             self.reset_device_graph()?;
             return Ok(DeviceGraphReplayResult::NotExecuted);
         };
@@ -2121,7 +2108,7 @@ impl Executor {
         match result? {
             // `run_scoped_mode` clears `capture_schedule` when a branch flip
             // retired the graph this step; report that so the caller re-arms.
-            ScopedRunResult::Executed => Ok(if self.cap().capture_schedule.is_some() {
+            ScopedRunResult::Executed => Ok(if self.capture.capture_schedule.is_some() {
                 DeviceGraphReplayResult::Replayed
             } else {
                 DeviceGraphReplayResult::ExecutedAndRetired
@@ -2162,9 +2149,9 @@ impl Executor {
     /// The caller has already fenced the exact graph and consumed validation.
     pub(super) fn retire_synchronized_graph(&mut self) -> Result<bool> {
         let mut reset = false;
-        if let Some(graph) = &self.cap().device_graph {
+        if let Some(graph) = &self.capture.device_graph {
             reset = graph.retire()?;
-            let cap = self.cap_mut();
+            let cap = &mut self.capture;
             cap.device_graph = None;
             cap.installed = None;
             cap.capture_schedule = None;
@@ -2193,77 +2180,17 @@ impl Executor {
         }
     }
 
-    /// Retire every graph slot that currently holds an installed device graph.
-    /// Called before a streaming-transient eager run can reclaim or recycle
-    /// internal executor buffers whose device addresses may be baked into an
-    /// installed graph.
-    pub(super) fn reset_all_device_graphs(&mut self) -> Result<()> {
-        let original_slot = self.graph_slot;
-        let mut first_error = None;
-        for slot in [DeviceGraphSlot::Primary, DeviceGraphSlot::Verify] {
-            if self.slot_capture[slot.index()].device_graph.is_some() {
-                self.graph_slot = slot;
-                if let Err(error) = self.reset_device_graph()
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
-            }
-        }
-        self.graph_slot = original_slot;
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// Which of the EP's captured-graph slots this executor drives.
-    pub fn graph_slot(&self) -> DeviceGraphSlot {
-        self.graph_slot
-    }
-
-    /// Host-side captured-graph bookkeeping for the slot this executor is
-    /// currently driving ([`Self::graph_slot`]). All capture/replay/seeding
-    /// state reads and writes go through here so the `Primary` (M=1) and
-    /// `Verify` (M=k+1) graphs never share a signature/schedule.
-    #[inline]
-    pub(super) fn cap(&self) -> &SlotCaptureState {
-        &self.slot_capture[self.graph_slot.index()]
-    }
-
-    /// Mutable accessor mirroring [`Self::cap`].
-    #[inline]
-    pub(super) fn cap_mut(&mut self) -> &mut SlotCaptureState {
-        let slot = self.graph_slot.index();
-        &mut self.slot_capture[slot]
-    }
-
-    /// Retarget this executor's captured-graph slot. With per-slot host capture
-    /// state ([`Self::slot_capture`]) each slot owns an independent
-    /// signature/schedule/warm-shape set, so switching slots must NOT reset the
-    /// other slot's installed graph — that is precisely what let the M=1 decode
-    /// clobber the M=k+1 verify graph and pinned verify replays at 0. The switch
-    /// is now a pure retarget: the EP keeps one [`CudaGraphLifecycle`] per slot,
-    /// and this executor simply points its capture/replay calls at `slot`.
-    /// Idempotent when `slot` already matches. Used to route the main executor's
-    /// verify forward to [`DeviceGraphSlot::Verify`] while M=1 decode keeps
-    /// [`DeviceGraphSlot::Primary`].
-    pub fn set_graph_slot(&mut self, slot: DeviceGraphSlot) -> Result<()> {
-        self.graph_slot = slot;
-        Ok(())
-    }
-
     /// Structured segment-boundary reasons from the most recent capture: one
     /// entry per non-capturable seam node the CUDA EP ran eagerly between
     /// captured segments. Empty for a whole-subgraph (single-graph) capture.
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        &self.cap().capture_segmentation
+        &self.capture.capture_segmentation
     }
 
     /// Number of captured device-graph segments installed by the most recent
     /// capture (1 for a whole-subgraph capture, >=2 when seams split it).
     pub fn captured_segment_count(&self) -> usize {
-        self.cap()
+        self.capture
             .capture_schedule
             .as_ref()
             .map(CaptureSchedule::captured_segments)
@@ -2357,25 +2284,6 @@ impl Executor {
             .collect()
     }
 
-    pub(super) fn captured_graph_tokens_for_plan_index(
-        &self,
-        plan_index: usize,
-    ) -> [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT] {
-        std::array::from_fn(|index| {
-            let capture = &self.slot_capture[index];
-            capture
-                .capture_schedule
-                .as_ref()
-                .is_some_and(|schedule| {
-                    schedule.segments.iter().any(|segment| {
-                        segment.captured && (segment.start..segment.end).contains(&plan_index)
-                    })
-                })
-                .then_some(capture.device_graph_token())
-                .flatten()
-        })
-    }
-
     fn bindings_match_graph_signature(
         &self,
         signature: &[DeviceBindingSignature],
@@ -2405,7 +2313,7 @@ impl Executor {
         if !binding.has_dynamic_logical_input_shape() || !binding.binds_input() {
             return false;
         }
-        let Some(schedule) = self.cap().capture_schedule.as_ref() else {
+        let Some(schedule) = self.capture.capture_schedule.as_ref() else {
             return false;
         };
         if schedule.is_single_graph() {

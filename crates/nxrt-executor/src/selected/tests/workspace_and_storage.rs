@@ -2420,7 +2420,7 @@ fn completed_workspace_installed_capture_is_never_pressure_idle() {
         .run(&[("input", &completed_workspace_input(2))])
         .unwrap();
     executor.restore_completed_workspaces();
-    executor.slot_capture[0].device_graph = Some(DeviceGraphRegistration::new(
+    executor.capture.device_graph = Some(DeviceGraphRegistration::new(
         &executor.ep,
         DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 1),
     ));
@@ -2431,7 +2431,7 @@ fn completed_workspace_installed_capture_is_never_pressure_idle() {
         0
     );
     assert_eq!(books.used(Tier::Host), 64);
-    executor.slot_capture[0].device_graph = None;
+    executor.capture.device_graph = None;
     executor.release_workspaces().unwrap();
     assert_eq!(
         ep.workspace_registry.as_ref().unwrap().reclaim(1).unwrap(),
@@ -2538,7 +2538,7 @@ fn completed_workspace_preparation_without_execution_stays_active_until_drop() {
 }
 
 #[test]
-fn completed_workspace_capture_refuses_prepare_growth_until_all_slots_retire() {
+fn completed_workspace_capture_refuses_prepare_growth_until_retirement() {
     let (mut executor, ep, books, _) = completed_workspace_fixture(true);
     executor
         .run(&[("input", &completed_workspace_input(2))])
@@ -2552,7 +2552,7 @@ fn completed_workspace_capture_refuses_prepare_growth_until_all_slots_retire() {
         .unwrap()
         .buffer
         .as_ptr();
-    executor.slot_capture[1].device_graph = Some(DeviceGraphRegistration::new(
+    executor.capture.device_graph = Some(DeviceGraphRegistration::new(
         &executor.ep,
         DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Verify, 1),
     ));
@@ -2574,7 +2574,7 @@ fn completed_workspace_capture_refuses_prepare_growth_until_all_slots_retire() {
     );
     assert_eq!(ep.workspace_releases.load(Ordering::Relaxed), 0);
     assert_eq!(books.used(Tier::Host), 64);
-    executor.slot_capture[1].device_graph = None;
+    executor.capture.device_graph = None;
     assert_eq!(
         executor
             .prepare_with_device_bindings(&[("input", &bigger)], &mut [])
@@ -2605,7 +2605,7 @@ fn completed_workspace_capture_refuses_eager_growth_and_alignment_changes() {
         .unwrap()
         .buffer
         .as_ptr();
-    executor.slot_capture[0].device_graph = Some(DeviceGraphRegistration::new(
+    executor.capture.device_graph = Some(DeviceGraphRegistration::new(
         &executor.ep,
         DeviceGraphToken::new(executor.graph_owner, DeviceGraphSlot::Primary, 1),
     ));
@@ -2635,7 +2635,7 @@ fn completed_workspace_capture_refuses_eager_growth_and_alignment_changes() {
         .unwrap()
         .alignment
         * 2;
-    let error = WorkspaceReplacement::for_captures(&executor.slot_capture)
+    let error = WorkspaceReplacement::for_capture(&executor.capture)
         .check(
             executor.workspaces.active_mut().step.as_ref(),
             WorkspaceRequirement {
@@ -2648,7 +2648,7 @@ fn completed_workspace_capture_refuses_eager_growth_and_alignment_changes() {
     assert!(error.to_string().contains("aligned to"), "{error}");
     assert_eq!(ep.workspace_releases.load(Ordering::Relaxed), 0);
     assert_eq!(books.used(Tier::Host), 64);
-    executor.slot_capture[0].device_graph = None;
+    executor.capture.device_graph = None;
     executor
         .run(&[("input", &completed_workspace_input(4))])
         .unwrap();
@@ -3892,7 +3892,7 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
                 facts,
                 artifacts,
                 ep.as_ref(),
-                [None; DeviceGraphSlot::COUNT],
+                None,
                 None,
             None,
 )
@@ -4575,7 +4575,7 @@ fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_an
                 .all(|value| value.base_ptr == 0 && !value.present)
         );
         assert!(executor.decode_view_plan.is_none());
-        assert!(executor.cap().capture_warm_signature.is_none());
+        assert!(executor.capture.capture_warm_signature.is_none());
         assert!(executor.parked_input_buffers.is_empty());
         drop(tensor);
         failure.store(0, Ordering::SeqCst);

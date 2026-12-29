@@ -42,18 +42,10 @@ impl<T> ParkedViewVec<T> {
     }
 }
 
-/// Host-side captured-graph bookkeeping for ONE [`DeviceGraphSlot`]. The
-/// executor holds one of these per slot (see [`Executor::slot_capture`]) so the
-/// M=1 `Primary` decode graph and the M=k+1 `Verify` speculative-verify graph
-/// can be captured, seeded, and replayed independently on the same EP/stream
-/// without either step overwriting the other's signature/schedule/warm-shape
-/// state — the fix for the `replays=0` MTP verify blocker (a single shared set
-/// of these fields let the M=1 decode clobber the Verify slot between its
-/// capture and replay). `Primary` maps to index 0, so a greedy decode (which
-/// only ever drives `Primary`) sees byte-identical bookkeeping to the historical
-/// single-field layout.
+/// One recording belongs to one executor. Decode and verification have
+/// independent owners, bindings, warm geometry and workspace lifetimes.
 #[derive(Default)]
-pub(crate) struct SlotCaptureState {
+pub(crate) struct CaptureState {
     /// Shared retirement of one provider installation and its bound addresses.
     pub(super) device_graph: Option<Arc<DeviceGraphRegistration>>,
     /// Published only after recording, specialization and sealing succeed.
@@ -97,10 +89,20 @@ pub(crate) struct SlotCaptureState {
     pub(super) capture_quarantine_ops: HashSet<(String, String)>,
 }
 
-impl SlotCaptureState {
+impl CaptureState {
+    pub(super) fn registration_for(&self, index: usize) -> Option<&DeviceGraphRegistration> {
+        let graph = self.device_graph.as_deref()?;
+        self.capture_schedule
+            .as_ref()?
+            .segments
+            .iter()
+            .any(|segment| segment.captured && (segment.start..segment.end).contains(&index))
+            .then_some(graph)
+    }
+
     pub(super) fn installed_graph(&self) -> Result<&InstalledGraph> {
         self.installed.as_ref().ok_or_else(|| RuntimeError::Internal(
-            "device graph replay requires a successful capture in the selected slot; warm and recapture the graph".into(),
+            "device graph replay requires a successful capture on this executor; warm and recapture the graph".into(),
         ))
     }
 
@@ -142,16 +144,8 @@ pub struct Executor {
     pub(super) ep: Arc<dyn ExecutionProvider>,
     pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     pub(super) child_context: Option<Arc<ChildBuildContext>>,
-    /// Which of the EP's captured-graph slots this executor drives. Every
-    /// executor gets its own independent CUDA-graph slot on the shared EP: the
-    /// main/inline decode executors default to [`DeviceGraphSlot::Primary`]
-    /// (byte-identical to the historical single-slot behaviour), while a
-    /// verify-dedicated sibling drives [`DeviceGraphSlot::Verify`] so a fixed
-    /// M=k+1 speculative verify graph can be captured and replayed without
-    /// invalidating the M=1 decode graph every step (option-c). All EP graph
-    /// calls this executor makes route through this slot; defaulting to Primary
-    /// keeps the field inert unless a caller explicitly retargets it.
-    pub(super) graph_slot: DeviceGraphSlot,
+    /// Scheduling role sent to the provider when recording this executor.
+    pub(super) graph_role: DeviceGraphSlot,
     /// Immutable namespace identity for every captured graph owned by this
     /// executor. Sibling sessions sharing one provider receive distinct owners.
     pub(super) graph_owner: DeviceGraphOwner,
@@ -268,14 +262,7 @@ pub struct Executor {
     /// skipped. A predicate flip re-runs the branch (and, on an output-shape
     /// change, retires the captured graph via the existing seam invalidation).
     pub(super) if_last_predicate: HashMap<NodeId, bool>,
-    /// Per-slot host-side captured-graph bookkeeping, indexed by
-    /// [`Self::graph_slot`]'s [`DeviceGraphSlot::index`]. Splitting these fields
-    /// off per slot lets the M=1 `Primary` decode graph and the M=k+1 `Verify`
-    /// speculative-verify graph coexist on one executor without clobbering each
-    /// other's captured signature/schedule/warm state every step (the `replays=0`
-    /// MTP blocker). Greedy only ever drives `Primary` (index 0), so its
-    /// bookkeeping stays byte-identical to the historical single-field layout.
-    pub(super) slot_capture: [SlotCaptureState; DeviceGraphSlot::COUNT],
+    pub(super) capture: CaptureState,
     /// Output value ids of every control-flow (`If`/`Loop`/`Scan`) node. ONNX
     /// shape inference cannot statically resolve a control-flow output whose
     /// branches declare different shapes (e.g. LongRoPE's `If` selecting a short

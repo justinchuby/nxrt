@@ -37,11 +37,11 @@ impl<'a> ChildWorkspaceLoan<'a> {
             ));
         }
         if matches!(
-            WorkspaceReplacement::for_captures(&executor.slot_capture),
+            WorkspaceReplacement::for_capture(&executor.capture),
             WorkspaceReplacement::CapturePinned
         ) {
             return Err(RuntimeError::Internal(
-                "cannot lend parent workspace while the child has installed device graphs; reset every child graph slot before borrowing".into()
+                "cannot lend parent workspace while the child has an installed device graph; reset the child recording before borrowing".into()
             ));
         }
         *parent.completion = WorkspaceCompletion::Pending;

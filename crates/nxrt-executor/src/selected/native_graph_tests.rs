@@ -154,9 +154,13 @@ fn rebuilt_host_sibling_keeps_private_children_without_reentering_placement() {
         .expect("complete Host offer");
     let mut parent = compiler.compile_host_root(&graph, offer, &context).unwrap();
     let mut sibling = parent
-        .rebuild_sibling(parent.graph().clone(), context, false, &|| {
-            panic!("private children must never reopen session placement")
-        })
+        .rebuild_sibling(
+            DeviceGraphSlot::Verify,
+            parent.graph().clone(),
+            context,
+            false,
+            &|| panic!("private children must never reopen session placement"),
+        )
         .unwrap();
     assert_ne!(parent.instance_id(), sibling.instance_id());
     assert!(!std::ptr::eq(parent.graph(), sibling.graph()));
@@ -1346,7 +1350,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
         let executor = native.inspect_execution().unwrap();
         fn cleared(executor: &Executor) {
             assert!(executor.decode_view_plan.is_none());
-            assert!(executor.cap().capture_warm_signature.is_none());
+            assert!(executor.capture.capture_warm_signature.is_none());
             assert!(
                 executor
                     .port_storage

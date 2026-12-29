@@ -65,7 +65,7 @@ fn quarantined_op_type_is_forced_to_a_capture_recording_failed_seam() {
     // Quarantine the Cast op-type (as the capture retry loop does after a
     // kernel aborts recording) and re-check: it is now a forced eager seam
     // regardless of its resolved shapes or kernel capability.
-    exec.cap_mut()
+    exec.capture
         .capture_quarantine_ops
         .insert(("ai.onnx".to_string(), "Cast".to_string()));
     let post = exec.node_capture_reason(cast_pi, &resolved);
@@ -76,14 +76,8 @@ fn quarantined_op_type_is_forced_to_a_capture_recording_failed_seam() {
     );
 }
 
-/// Per-slot host capture state isolates `Primary` (M=1 decode / greedy) from
-/// `Verify` (M=k+1 speculative verify). Retargeting the graph slot is a pure
-/// pointer move that must NOT reset the other slot — that is the invariant that
-/// lets the two captured graphs coexist and, crucially, keeps greedy (which only
-/// ever drives `Primary`) byte-identical when MTP flips the executor to `Verify`
-/// and back around each verify forward.
 #[test]
-fn set_graph_slot_is_non_resetting_and_per_slot_isolated() {
+fn verify_and_primary_keep_independent_recording_state_on_one_provider() {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Int64, static_shape([4]));
@@ -105,41 +99,22 @@ fn set_graph_slot_is_non_resetting_and_per_slot_isolated() {
     )
     .unwrap();
 
-    // The main executor defaults to Primary (greedy's only slot).
-    assert_eq!(exec.graph_slot(), DeviceGraphSlot::Primary);
-    assert_eq!(DeviceGraphSlot::Primary.index(), 0);
-    assert_eq!(DeviceGraphSlot::Verify.index(), 1);
-
-    // Seed a distinctive marker into Primary's host capture state.
-    let primary_key = ("ai.onnx".to_string(), "PrimaryMark".to_string());
-    exec.cap_mut()
-        .capture_quarantine_ops
-        .insert(primary_key.clone());
-
-    // Flip to Verify: a pure retarget. Verify starts empty (no bleed from
-    // Primary), and Primary's marker survives untouched.
-    exec.set_graph_slot(DeviceGraphSlot::Verify).unwrap();
-    assert_eq!(exec.graph_slot(), DeviceGraphSlot::Verify);
-    assert!(
-        exec.cap().capture_quarantine_ops.is_empty(),
-        "Verify slot must not observe Primary's capture state"
-    );
-    let verify_key = ("ai.onnx".to_string(), "VerifyMark".to_string());
-    exec.cap_mut()
-        .capture_quarantine_ops
-        .insert(verify_key.clone());
-
-    // Flip back to Primary: its marker is still present (the switch did NOT
-    // reset it), and Verify's marker did not leak in.
-    exec.set_graph_slot(DeviceGraphSlot::Primary).unwrap();
-    assert!(
-        exec.cap().capture_quarantine_ops.contains(&primary_key),
-        "switching slots must not reset Primary's host capture state"
-    );
-    assert!(
-        !exec.cap().capture_quarantine_ops.contains(&verify_key),
-        "Verify's capture state must not leak into Primary"
-    );
+    let mut verify = exec.rebuild_sibling(
+        DeviceGraphSlot::Verify,
+        exec.graph().clone(),
+        nxrt_ir::graph_rewrite::PassContext::new(),
+        false,
+        &|| panic!("flat program has no children"),
+    ).unwrap();
+    assert!(Arc::ptr_eq(&exec.ep, &verify.ep));
+    assert_ne!(exec.graph_owner, verify.graph_owner);
+    assert_eq!(exec.graph_role, DeviceGraphSlot::Primary);
+    assert_eq!(verify.graph_role, DeviceGraphSlot::Verify);
+    let mark = ("ai.onnx".to_owned(), "Cast".to_owned());
+    exec.capture.capture_quarantine_ops.insert(mark.clone());
+    assert!(verify.capture.capture_quarantine_ops.is_empty());
+    verify.capture.capture_quarantine_ops.insert(("ai.onnx".to_owned(), "Neg".to_owned()));
+    assert_eq!(exec.capture.capture_quarantine_ops, HashSet::from([mark]));
 }
 
 // ===================================================================
@@ -398,9 +373,9 @@ fn decode_plan_memo_is_token_exact_over_128_steps() {
         let seq = 3 + step; // strictly growing sequence length
         let ref_out = decode_memo_run(&mut off, 1, seq);
         let memo_out = decode_memo_run(&mut on, 1, seq);
-        assert!(off.cap().capture_warm_signature.is_none());
-        assert!(off.cap().capture_warm_shapes.is_empty());
-        assert!(on.cap().capture_warm_signature.is_none());
+        assert!(off.capture.capture_warm_signature.is_none());
+        assert!(off.capture.capture_warm_shapes.is_empty());
+        assert!(on.capture.capture_warm_signature.is_none());
         assert_eq!(
             ref_out, memo_out,
             "decode-plan memo diverged from the reference at step {step} (seq={seq})"
@@ -1861,7 +1836,7 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
                 exec.kernel_shape_facts[pi],
                 &mut exec.provider_artifacts,
                 exec.ep.as_ref(),
-                [None; DeviceGraphSlot::COUNT],
+                None,
                 None,
             None,
 )
@@ -4242,7 +4217,7 @@ fn replay_fixture(probe: ReplayProbe) {
             DeviceGraphCaptureResult::Captured(_)
         ));
         assert_eq!(
-            exec.cap()
+            exec.capture
                 .capture_schedule
                 .as_ref()
                 .unwrap()
@@ -4263,7 +4238,7 @@ fn replay_fixture(probe: ReplayProbe) {
             assert_eq!(state.additions.load(Ordering::Relaxed) - before, 3);
             assert_eq!(read_f32(&mut bindings[1]), vec![12., 22.]);
             assert!(exec.pending_device_validation.is_none());
-            assert!(exec.cap().installed.is_none());
+            assert!(exec.capture.installed.is_none());
             assert!(sealed.segments.lock().unwrap().is_none());
             return;
         }
@@ -4292,7 +4267,7 @@ fn replay_fixture(probe: ReplayProbe) {
                     "{error}"
                 );
             }
-            assert!(exec.cap().capture_schedule.is_none());
+            assert!(exec.capture.capture_schedule.is_none());
             if lose_fence {
                 assert_eq!(
                     matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }),
@@ -4303,10 +4278,10 @@ fn replay_fixture(probe: ReplayProbe) {
                     "{error}"
                 );
                 assert!(exec.pending_device_validation.is_some());
-                assert!(exec.cap().installed.is_some());
+                assert!(exec.capture.installed.is_some());
                 assert!(sealed.segments.lock().unwrap().is_some());
             } else {
-                assert!(exec.cap().installed.is_none());
+                assert!(exec.capture.installed.is_none());
                 assert!(sealed.segments.lock().unwrap().is_none());
             }
         }
@@ -4335,8 +4310,8 @@ fn replay_fixture(probe: ReplayProbe) {
         return;
     }
     // This provider uses CPU buffers but records device graphs.
-    assert!(exec.cap().capture_warm_signature.is_some());
-    assert!(!exec.cap().capture_warm_shapes.is_empty());
+    assert!(exec.capture.capture_warm_signature.is_some());
+    assert!(!exec.capture.capture_warm_shapes.is_empty());
     assert_eq!(exec.decode_memo_counts(), (0, 0, 0, 1));
     assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
 
@@ -4353,7 +4328,7 @@ fn replay_fixture(probe: ReplayProbe) {
             .contains("injected graph install failure")
     );
     assert!(!*state.capturing.lock().unwrap());
-    assert!(exec.cap().device_graph.is_none());
+    assert!(exec.capture.device_graph.is_none());
 
     *state.report_extra_segment.lock().unwrap() = true;
     let Err(error) = exec.try_capture_with_device_bindings(&[], &mut bindings) else {
@@ -4361,8 +4336,8 @@ fn replay_fixture(probe: ReplayProbe) {
     };
     assert!(error.to_string().contains("retained graph has 2 live segments"));
     assert!(state.sealed.lock().unwrap().is_none());
-    assert!(exec.cap().device_graph.is_none());
-    assert!(exec.cap().installed.is_none());
+    assert!(exec.capture.device_graph.is_none());
+    assert!(exec.capture.installed.is_none());
 
     // Step 2: segmented capture (segment 0: AddOne + UnsqueezeView; seam: EagerDouble).
     write_f32(&mut bindings[1], &[f32::NAN, f32::NAN]);
@@ -4371,8 +4346,13 @@ fn replay_fixture(probe: ReplayProbe) {
         .unwrap();
     assert!(matches!(cap, DeviceGraphCaptureResult::Captured(_)));
     assert_eq!(exec.captured_segment_count(), 1);
+    let registration = exec.capture.device_graph.as_deref().unwrap();
+    for index in 0..2 {
+        assert!(std::ptr::eq(exec.capture.registration_for(index).unwrap(), registration));
+    }
+    assert!(exec.capture.registration_for(2).is_none(), "an eager seam owns no captured addresses");
     let executable = exec
-        .cap()
+        .capture
         .installed_graph().unwrap().sealed()
         .expect("sealed capture");
     assert_eq!(exec.capture_segmentation().len(), 1);
@@ -4405,7 +4385,7 @@ fn replay_fixture(probe: ReplayProbe) {
     for lost_schedule in [true, false] {
         let sealed = state.sealed.lock().unwrap().clone().unwrap();
         if lost_schedule {
-            exec.cap_mut().capture_schedule = None;
+            exec.capture.capture_schedule = None;
         } else {
             sealed.segments.lock().unwrap().take();
         }
@@ -4416,8 +4396,8 @@ fn replay_fixture(probe: ReplayProbe) {
             DeviceGraphReplayResult::NotExecuted,
         );
         assert_eq!(read_f32(&mut bindings[1]), vec![-1.0, -2.0]);
-        assert!(exec.cap().device_graph.is_none());
-        assert!(exec.cap().installed.is_none());
+        assert!(exec.capture.device_graph.is_none());
+        assert!(exec.capture.installed.is_none());
         assert!(!executable.is_live());
         exec.run_with_device_bindings(&[], &mut bindings).unwrap();
         assert_eq!(read_f32(&mut bindings[1]), vec![62.0, 82.0]);
@@ -4432,7 +4412,7 @@ fn replay_fixture(probe: ReplayProbe) {
     *sealed.fail_after_launch.lock().unwrap() = true;
     let error = exec.replay_device_graph(&mut bindings).unwrap_err();
     assert!(error.to_string().contains("injected post-launch failure"));
-    assert!(exec.cap().installed.is_none());
+    assert!(exec.capture.installed.is_none());
     assert!(sealed.segments.lock().unwrap().is_none());
 
     assert!(matches!(
@@ -4446,11 +4426,11 @@ fn replay_fixture(probe: ReplayProbe) {
     assert!(matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }));
     assert!(error.to_string().contains("injected post-launch failure"));
     assert!(error.to_string().contains("injected graph reset failure"));
-    assert!(exec.cap().device_graph.is_some());
-    assert!(exec.cap().capture_schedule.is_none());
+    assert!(exec.capture.device_graph.is_some());
+    assert!(exec.capture.capture_schedule.is_none());
     assert!(sealed.segments.lock().unwrap().is_some());
     assert!(exec.reset_device_graph().unwrap());
-    assert!(exec.cap().installed.is_none());
+    assert!(exec.capture.installed.is_none());
     assert!(sealed.segments.lock().unwrap().is_none());
 
     // A token-only plugin must run the same schedule, including the eager
@@ -4460,7 +4440,7 @@ fn replay_fixture(probe: ReplayProbe) {
         exec.try_capture_with_device_bindings(&[], &mut bindings).unwrap(),
         DeviceGraphCaptureResult::Captured(_)
     ));
-    assert!(exec.cap().installed_graph().unwrap().sealed().is_none());
+    assert!(exec.capture.installed_graph().unwrap().sealed().is_none());
     let before = *state.replay_calls.lock().unwrap();
     write_f32(&mut bindings[0], &[5.0, 7.0]);
     write_f32(&mut bindings[1], &[-1.0, -2.0]);
@@ -4474,8 +4454,8 @@ fn replay_fixture(probe: ReplayProbe) {
     assert_eq!(*state.replay_calls.lock().unwrap(), before + 1);
     state.segments.lock().unwrap().clear();
     assert_eq!(exec.replay_device_graph(&mut bindings).unwrap(), DeviceGraphReplayResult::NotExecuted);
-    assert!(exec.cap().installed.is_none());
-    assert!(exec.cap().device_graph.is_none());
+    assert!(exec.capture.installed.is_none());
+    assert!(exec.capture.device_graph.is_none());
     assert_eq!(*state.replay_calls.lock().unwrap(), before + 1);
     *state.token_only.lock().unwrap() = false;
 
@@ -4494,8 +4474,8 @@ fn replay_fixture(probe: ReplayProbe) {
         !*state.capturing.lock().unwrap(),
         "the guard retries abort on drop"
     );
-    let token = exec.cap().device_graph_token().unwrap();
-    assert!(exec.cap().installed.is_none());
+    let token = exec.capture.device_graph_token().unwrap();
+    assert!(exec.capture.installed.is_none());
     let error = exec.replay_device_graph(&mut bindings).unwrap_err();
     assert!(error.to_string().contains("requires a successful capture"));
     assert_eq!(state.installation.lock().unwrap().1, Some(token));

@@ -533,7 +533,7 @@ enum ReplayTarget {
 
 impl InstalledGraph {
     pub(super) fn install(exec: &Executor, bindings: &[DeviceIoBinding]) -> Result<Self> {
-        let capture = exec.cap();
+        let capture = &exec.capture;
         let token = capture.device_graph_token().ok_or_else(|| RuntimeError::Internal(
             "device graph capture completed without an installation token; retire and recapture the graph".into(),
         ))?;
@@ -606,7 +606,7 @@ impl Executor {
     /// The schedule decides when to launch. The installation determines
     /// which provider operation can launch the captured work.
     pub(super) fn launch_installed_segment(&self, index: usize) -> Result<()> {
-        match &self.cap().installed_graph()?.target {
+        match &self.capture.installed_graph()?.target {
             ReplayTarget::Sealed(executable) => executable.replay_segment(index)?,
             ReplayTarget::Whole(token) if index == 0 => {
                 self.ep.replay_owned_device_graph(*token)?
@@ -837,17 +837,17 @@ impl Executor {
         resolved: &mut FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
     ) {
-        self.cap_mut().capture_warm_seeded.clear();
+        self.capture.capture_warm_seeded.clear();
         if !self
-            .cap()
+            .capture
             .capture_warm_signature
             .as_ref()
             .is_some_and(|sig| external.matches_capture_signature(sig))
         {
             return;
         }
-        let mut seeded = std::mem::take(&mut self.cap_mut().capture_warm_seeded);
-        for (&vid, shape) in &self.cap().capture_warm_shapes {
+        let mut seeded = std::mem::take(&mut self.capture.capture_warm_seeded);
+        for (&vid, shape) in &self.capture.capture_warm_shapes {
             if resolved.contains_key(&vid)
                 || external.inputs.contains_key(&vid)
                 || external.outputs.contains_key(&vid)
@@ -859,7 +859,7 @@ impl Executor {
             seeded.push(vid);
             resolved.insert(vid, shape.clone());
         }
-        self.cap_mut().capture_warm_seeded = seeded;
+        self.capture.capture_warm_seeded = seeded;
     }
 
     /// Whether the control-flow seam node at plan index `pi` produced a different
@@ -877,7 +877,7 @@ impl Executor {
             return false;
         }
         self.plan[pi].outputs.iter().any(|out| {
-            match (self.cap().capture_cf_shapes.get(out), resolved.get(out)) {
+            match (self.capture.capture_cf_shapes.get(out), resolved.get(out)) {
                 (Some(captured), Some(current)) => captured != current,
                 (Some(_), None) => true,
                 _ => false,
@@ -905,7 +905,7 @@ impl Executor {
         // to an eager seam so warm-decode shape seeding can still fold the rest of
         // the graph instead of one mislabeled kernel aborting the whole capture.
         if self
-            .cap()
+            .capture
             .capture_quarantine_ops
             .contains(&(canonical_domain(node), node.op_type.clone()))
         {

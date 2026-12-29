@@ -132,7 +132,7 @@ preparation boundary. Before reserving storage they check the original Host
 arena, settle outstanding transfers and validation, and reject quarantined
 Device calls. Only then do they check the primary plan for implicit node
 state, including nested graphs.
-The session checks rebuilt executors again before installing a graph slot or
+The session checks rebuilt executors again before recording a graph or
 warming boundaries. Direct and routed plans both require a complete, empty
 inventory because a rejected step cannot roll back an implicit cursor.
 The same inventory checks apply to single-trip Scan specialization so a
