@@ -82,6 +82,12 @@ noise. Explicit noise supplies the batch size unless specified, in which
 case both must agree. Seeded requests default to the exported batch size.
 The batch times the package T5 capacity must fit 1,048,576 tokens.
 
+SD3, SD3.5, AuraFlow and PixArt Alpha and Sigma raw prompt packages accept
+`--batch` with the same seed and noise rules as FLUX. They encode the prompt
+once and repeat the conditioning for each image. The joint token capacity
+times the exported prompt group count times the batch must fit 1,048,576
+tokens. The pixel budget covers all images together.
+
 AnimateDiff uses the same batch control for ordered frames. In dynamic
 packages the UNet denoises the entire clip together. A second workflow
 loop runs the spatial VAE and optional checker one frame at a time to
@@ -592,7 +598,8 @@ nxrt generate ./still "A waterfall" --width 512 --height 768 --seed 42 --output 
 
 The DDIM profiles below also accept raw prompts through `import_diffusers`
 when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
-Import fixes the batch, guidance layout and token capacity. Set
+Import fixes the guidance layout and token capacity. PixArt accepts a
+request batch and Latte generates one clip. Set
 `--latent-height` and `--latent-width` in latent units at import. Each axis
 defaults to the configured sample size and must divide into whole patches.
 For example, a VAE with 8x expansion and a 64-by-96 latent grid produces
@@ -838,7 +845,7 @@ requests reuses the same package.
 
 ```sh
 nxrt import ./sd3 --package-dir sd3-export --steps 28 --guidance-scale 5
-nxrt generate ./sd3-export "A red sailboat" --width 1024 --height 768 --negative-prompt "fog" --steps 20 --seed 42 --output boat.png
+nxrt generate ./sd3-export "A red sailboat" --width 1024 --height 768 --negative-prompt "fog" --steps 20 --seed 42 --batch 2 --output boats
 ```
 
 For supported `StableDiffusion3Pipeline` snapshots the package tokenizes

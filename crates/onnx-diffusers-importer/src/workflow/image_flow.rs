@@ -197,11 +197,27 @@ pub(super) fn assemble(
                 .context("position bank extent overflow")?,
         )
     };
+    let mut stages = Vec::new();
+    let mut wf = WorkflowBuilder::new();
+    // Size admission from the joint caption length before drawing noise.
+    // Run the encoders only after the schedule validates the actual batch.
+    let (text_tokens, assets, caption_steps, image_batch) = if let Some(tokens) = text_tokens {
+        (tokens, None, Vec::new(), ImageBatch::Fixed)
+    } else {
+        let text = text::encode(root, &index, &model, &o, admission.clone(), wf, &mut stages)?;
+        wf = text.workflow;
+        (
+            text.tokens,
+            Some(text.assets),
+            text.steps,
+            ImageBatch::SharedPrompt(text.max_batch),
+        )
+    };
     let spatial = ImageGeometry {
         batch: if video {
             ImageBatch::Clips(std::num::NonZeroUsize::new(frames).context("invalid clip length")?)
         } else {
-            ImageBatch::Fixed
+            image_batch
         },
         channels,
         patch: std::num::NonZeroUsize::new(patch).context("zero patch")?,
@@ -210,15 +226,7 @@ pub(super) fn assemble(
         max_side,
         time_id_rows: None,
     };
-    let mut stages = Vec::new();
-    let mut wf = noise::spatial(
-        WorkflowBuilder::new(),
-        limits,
-        request_shape,
-        spatial,
-        None,
-        &mut stages,
-    )?;
+    wf = noise::spatial(wf, limits, request_shape, spatial, None, &mut stages)?;
     let draw = Stage::policy("draw_noise", spatial.draw(limits)?);
     stages.extend([
         draw,
@@ -235,13 +243,9 @@ pub(super) fn assemble(
         "sampling_grid",
         grid.build_with_geometry(limits, None, Some(spatial))?,
     ));
-    let (text_tokens, assets) = if let Some(tokens) = text_tokens {
-        (tokens, None)
-    } else {
-        let text = text::encode(root, &index, &model, &o, admission.clone(), wf, &mut stages)?;
-        wf = text.workflow;
-        (text.tokens, Some(text.assets))
-    };
+    for step in caption_steps {
+        wf = wf.step(step);
+    }
     let geometry = FlowGeometry {
         batch: batch
             .checked_mul(if guided { 2 } else { 1 })
@@ -373,7 +377,7 @@ pub(super) fn assemble(
     let (wf, model) = register_stages(wf, primary, stages)?;
     let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
     let state = noise::latent_contract(&request_shape, spatial.batch)?;
-    let pixels = spatial_contract(&image, "image", false)?;
+    let pixels = spatial_contract(&image, "image", spatial.batch.dynamic())?;
     let wf = wf
         .state("state", state_cell(state, "initial_noise"))
         .output_raw("image", rgb_output(pixels, video))

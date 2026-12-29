@@ -340,14 +340,14 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
         };
         let dir = tempdir()?;
         let mut engine = package(dir.path(), build(Some(4.))?)?;
-        let req = || -> Result<_> {
+        let req = |batch: usize| -> Result<_> {
             Ok(
                 PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
                     "ab".into(),
                 )))
                 .with_input(
                     "noise",
-                    Tensor::from_slice_f32(&data(48).repeat(2), &[2, 2, 4, 6])?,
+                    Tensor::from_slice_f32(&data(48).repeat(batch), &[batch as i64, 2, 4, 6])?,
                 ),
             )
         };
@@ -365,7 +365,7 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             }
             Ok(v)
         };
-        let guided = rgb(&mut engine, req()?.with_negative_prompt("b"))?;
+        let guided = rgb(&mut engine, req(2)?.with_negative_prompt("b"))?;
         let calls = engine.component_invocations();
         for name in ["join_text", "vae", if sd3 { "clip" } else { "padding" }] {
             assert_eq!(calls[name], 1);
@@ -375,10 +375,10 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
         assert_eq!(calls.get("t5").copied().unwrap_or(0), u64::from(with_t5));
         let dir2 = tempdir()?;
         let mut single = package(dir2.path(), build(None)?)?;
-        let positive = rgb(&mut single, req()?)?;
+        let positive = rgb(&mut single, req(2)?)?;
         assert_ne!(positive, guided);
         for scale in [0., 1.] {
-            let request = req()?
+            let request = req(2)?
                 .with_negative_prompt("b")
                 .with_input("guidance_scale", Tensor::from_slice_f32(&[scale], &[])?);
             let actual = rgb(&mut engine, request)?;
@@ -389,7 +389,21 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
                 assert!((a - b).abs() < 2e-5);
             }
         }
-        let replay = rgb(&mut engine, req()?.with_negative_prompt("b"))?;
+        let one = || -> Result<_> { Ok(req(1)?.with_negative_prompt("b")) };
+        let output = engine.run_pipeline_outputs(one()?)?;
+        let pixels = output.aggregate("image").unwrap();
+        assert_eq!(pixels.shape(), [1, 3, 8, 12]);
+        for (a, b) in pixels.to_vec_f32()?.iter().zip(&guided[..288]) {
+            assert!((a - b).abs() < 3e-5);
+        }
+        assert!(
+            engine
+                .run_pipeline_outputs(
+                    one()?.with_input("batch", Tensor::from_slice_i64(&[2], &[])?)
+                )
+                .is_err()
+        );
+        let replay = rgb(&mut engine, req(2)?.with_negative_prompt("b"))?;
         assert_eq!(replay, guided);
         assert_eq!(engine.component_invocations()["guidance"], 2);
         if with_t5 {
@@ -672,6 +686,18 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                 .with_input("height", Tensor::from_slice_i64(&[h], &[])?)
                 .with_input("width", Tensor::from_slice_i64(&[w], &[])?))
         };
+        if frames == 1 {
+            let pair = |w| -> Result<_> {
+                Ok(size(8, w)?.with_input("batch", Tensor::from_slice_i64(&[2], &[])?))
+            };
+            assert!(engine.run_pipeline_outputs(pair(8)?).is_err());
+            let two = engine.run_pipeline_outputs(pair(4)?)?;
+            let images = two.aggregate("image").unwrap();
+            assert_eq!(images.shape(), [2, 3, 8, 4]);
+            let rgb = images.to_vec_f32()?;
+            assert_ne!(rgb[..96], rgb[96..]);
+            assert_eq!(engine.component_invocations()["t5"], 1);
+        }
         let tall = engine.run_pipeline_outputs(size(12, 8)?)?;
         assert_eq!(
             tall.aggregate("image").unwrap().shape(),
