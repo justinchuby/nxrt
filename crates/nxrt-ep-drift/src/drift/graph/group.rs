@@ -119,7 +119,10 @@ fn emit(
 ) -> Result<Value> {
     let [batch, channels, height, width] = shape;
     let slices = width / 4;
-    let groups = rows.shape()[2] / batch;
+
+    // Reuse the affine pipeline across spatial extents and group counts.
+    // NCHW maps to the output's B,H,W,C axes. The grouped input has
+    // one W coordinate per (batch, group) and complete float4 slices.
     // Keep each FP32 rounding point through the channel affine. Even
     // a single contraction here can change later low-precision inputs.
     let activation = swish.map(float_swish).unwrap_or_default();
@@ -129,11 +132,16 @@ MAIN_FUNCTION($0) {{
   int s = ucl::GetGlobalId<0>();
   int y = ucl::GetGlobalId<1>();
   int plane = ucl::GetGlobalId<2>();
-  if (s >= {slices} || y >= {height} || plane >= {planes}) return;
-  int b = plane / {channels};
-  int c = plane % {channels};
-  int row = plane / {per_group};
-  int idx = ((plane % {per_group}) * {height} + y) * {slices} + s;
+  int slices = args.output.Slices();
+  int height = args.output.Width();
+  int channels = args.output.Height();
+  int planes = args.output.Batch() * channels;
+  if (s >= slices || y >= height || plane >= planes) return;
+  int b = plane / channels;
+  int c = plane % channels;
+  int per_group = planes / args.src.Width();
+  int row = plane / per_group;
+  int idx = ((plane % per_group) * height + y) * slices + s;
   float v = args.inverse.Read(row, 0, 0, 0).x;
   float gain = args.gain.Read(0,0,c/4,0)[c%4];
   float bias = args.bias.Read(0,0,c/4,0)[c%4];
@@ -148,9 +156,7 @@ MAIN_FUNCTION($0) {{
   {activation}
   args.output.Write(result, y, c, s, b);
 }}
-"#,
-        planes = batch * channels,
-        per_group = channels / groups
+"#
     );
     // SAFETY: one vector per input coordinate. The checked ONNX group
     // geometry partitions each batch evenly and both affine ports span C.
@@ -215,8 +221,15 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
     // The same logical rows in rank three take the unfused path.
     let gain = [1.3003, -0.701, 2.5011, 0.103];
     let bias = [-0.20013, 0.5007, 1.5001, 0.803];
-    for (h, w) in [(16, 32), (43, 12), (32, 64), (80, 128)] {
-        let data: Vec<_> = (0..8 * h * w)
+    for (batch, h, w, groups) in [
+        (2, 16, 32, 2),
+        (2, 43, 12, 2),
+        (2, 32, 64, 2),
+        (2, 80, 128, 2),
+        (1, 43, 12, 1),
+        (2, 32, 64, 4),
+    ] {
+        let data: Vec<_> = (0..batch * 4 * h * w)
             .map(|i| {
                 let offset = [8192., -8192., 1.25, -0.75][i / (2 * h * w)];
                 offset + ((i * 37 % 251) as f32 - 125.) * 0.0071
@@ -224,20 +237,23 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
             .collect();
         for alpha in [None, Some(1.), Some(-0.75)] {
             let run = |shape: &[usize]| {
-                let g = match alpha {
+                let mut g = match alpha {
                     Some(alpha) => activated(shape, alpha).0,
                     None => group_graph(DataType::Float32, shape, 1e-5),
                 };
+                g.node_mut(NodeId(0))
+                    .attributes_mut()
+                    .insert("num_groups".into(), nxrt_ir::Attribute::Int(groups));
                 run_static_metal(&g, &[&data, &gain, &bias])
             };
-            let reference = run(&[2, 4, h * w])?;
-            let y = run(&[2, 4, h, w])?;
+            let reference = run(&[batch, 4, h * w])?;
+            let y = run(&[batch, 4, h, w])?;
             for (i, (actual, expected)) in y.iter().zip(reference).enumerate() {
                 assert!(actual.is_finite());
                 assert_eq!(
                     actual.to_bits(),
                     expected.to_bits(),
-                    "{h}x{w} {alpha:?} at {i}"
+                    "{batch}x4x{h}x{w} groups={groups} {alpha:?} at {i}"
                 );
             }
         }
