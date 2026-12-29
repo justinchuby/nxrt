@@ -4,6 +4,7 @@ use PackedImageModel::{QwenImage, QwenImage21};
 // followed by two target slots, each expanding to four packed tokens.
 #[test]
 fn native_centered_image_streams() -> Result<()> {
+    let mut comparisons = References::default();
     for (model, rows, expected) in [
         (
             QwenImage,
@@ -109,7 +110,7 @@ fn native_centered_image_streams() -> Result<()> {
         let text = values(30);
         let y = run(0.43, &x, &text)?;
         assert_eq!(y.len(), expected.len());
-        assert_reference(
+        comparisons.compare(
             &y,
             expected,
             2e-5,
@@ -139,5 +140,5 @@ fn native_centered_image_streams() -> Result<()> {
             assert!(build(8 / rows).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

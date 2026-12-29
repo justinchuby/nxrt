@@ -3,6 +3,7 @@ use super::*;
 // Diffusers 0fe91f0 CPU. Two independent timesteps and two blocks of each kind.
 #[test]
 fn native_chroma_distilled_modulation() -> Result<()> {
+    let mut comparisons = References::default();
     let reference = [
         -0.0858196, 1.2384124, -0.9330021, -0.1666718, -0.1459655, 1.2320806, -0.9075557,
         -0.0832475, -0.234466, 1.2100104, -0.8534923, 0.0593967, -0.3529336, 1.1711226, -0.7820731,
@@ -102,7 +103,7 @@ fn native_chroma_distilled_modulation() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), batch * 24);
-        assert_reference(&y, &reference[..y.len()], 3e-5, format_args!("{dtype}"));
+        comparisons.compare(&y, &reference[..y.len()], 3e-5, format_args!("{dtype}"));
         for (k, v) in [
             ("axes_dims_rope", json!([2, 3, 3])),
             ("approximator_hidden_dim", json!(13)),
@@ -116,5 +117,5 @@ fn native_chroma_distilled_modulation() -> Result<()> {
             assert!(build().is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

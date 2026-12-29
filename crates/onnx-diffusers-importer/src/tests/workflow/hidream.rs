@@ -88,6 +88,7 @@ fn weights(dir: &Path, singles: usize, routed: bool) {
 // rectangular grid that carries the text stream through two single blocks.
 #[test]
 fn layered_captions_and_sparse_routing() -> Result<()> {
+    let mut comparisons = References::default();
     let cases: [&[f32]; 4] = [
         &[
             -0.894929, 0.187313, -0.4243, 0.832282, -0.605963, 0.318393, -1.094472, 0.243602,
@@ -184,7 +185,7 @@ fn layered_captions_and_sparse_routing() -> Result<()> {
         assert_eq!(y.shape(), &[1, 3, 2 * rows as i64, 4]);
         let actual = y.to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        assert_reference(&actual, expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&actual, expected, 5e-5, format_args!("{case}"));
         for (key, v) in [
             ("llama_layers", json!([3, 0])),
             ("num_routed_experts", json!(1)),
@@ -197,5 +198,5 @@ fn layered_captions_and_sparse_routing() -> Result<()> {
             cfg[key] = old;
         }
     }
-    Ok(())
+    comparisons.finish()
 }

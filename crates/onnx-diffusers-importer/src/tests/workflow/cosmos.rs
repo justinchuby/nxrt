@@ -41,6 +41,7 @@ fn weights(t: &mut TensorWriter<'_>, per_frame: bool, padding: bool) {
 // padding channel directly to the patch projection input.
 #[test]
 fn temporal_patch_order_frame_modulation_and_padding() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 96]; 3] = [
         [
             -0.137405, 1.264149, -0.34885, 0.995231, -1.092087, 0.880462, 0.8215, 0.234166,
@@ -170,7 +171,7 @@ fn temporal_patch_order_frame_modulation_and_padding() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 2, 4, 6]);
-        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(0).is_err());
         for (key, v) in [
             ("max_size", json!([1, 4, 6])),
@@ -184,5 +185,5 @@ fn temporal_patch_order_frame_modulation_and_padding() -> Result<()> {
             assert!(build(12).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

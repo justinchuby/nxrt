@@ -1,28 +1,63 @@
 //! Strict fixture comparisons. Diagnose the FP16 output grid only on failure.
 use std::fmt::Arguments;
 
-#[track_caller]
-pub(super) fn assert_reference(actual: &[f32], reference: &[f32], atol: f32, case: Arguments<'_>) {
-    check_reference(actual, reference, |a, r| (a - r).abs() < atol, case);
+/// Keep numerical mismatches across all cases of one workflow. Shape,
+/// execution and structural failures still stop the test immediately.
+#[derive(Default)]
+pub(super) struct References {
+    vectors: usize,
+    failures: Vec<String>,
 }
 
-#[track_caller]
-pub(super) fn check_reference(
-    actual: &[f32],
-    reference: &[f32],
-    passes: impl Fn(f32, f32) -> bool,
-    case: Arguments<'_>,
-) {
-    assert_eq!(actual.len(), reference.len(), "{case}: output length");
-    assert!(!actual.is_empty(), "{case}: empty reference");
-    if let Some(i) = actual
-        .iter()
-        .zip(reference)
-        .position(|(&a, &r)| !passes(a, r))
-    {
-        let report = diagnose(actual, reference, passes);
-        eprintln!("inventory precision: {report}");
-        panic!("{case} index {i}: {} vs {}", actual[i], reference[i]);
+impl References {
+    #[track_caller]
+    pub(super) fn compare(
+        &mut self,
+        actual: &[f32],
+        reference: &[f32],
+        atol: f32,
+        case: Arguments<'_>,
+    ) {
+        self.check(actual, reference, |a, r| (a - r).abs() < atol, case);
+    }
+
+    #[track_caller]
+    pub(super) fn check(
+        &mut self,
+        actual: &[f32],
+        reference: &[f32],
+        passes: impl Fn(f32, f32) -> bool,
+        case: Arguments<'_>,
+    ) {
+        assert_eq!(actual.len(), reference.len(), "{case}: output length");
+        assert!(!actual.is_empty(), "{case}: empty reference");
+        self.vectors += 1;
+        if let Some(i) = actual
+            .iter()
+            .zip(reference)
+            .position(|(&a, &r)| !passes(a, r))
+        {
+            let mut report = diagnose(actual, reference, passes);
+            report["case"] = case.to_string().into();
+            report["vector"] = self.vectors.into();
+            eprintln!("inventory precision: {report}");
+            self.failures.push(format!(
+                "{case} index {i}: {} vs {}",
+                actual[i], reference[i]
+            ));
+        }
+    }
+
+    pub(super) fn finish(self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.vectors > 0, "no reference vectors compared");
+        anyhow::ensure!(
+            self.failures.is_empty(),
+            "{} of {} reference vectors failed\n{}",
+            self.failures.len(),
+            self.vectors,
+            self.failures.join("\n")
+        );
+        Ok(())
     }
 }
 
@@ -111,13 +146,20 @@ fn distinguish_rounding_ties_and_excess_error() {
 }
 
 #[test]
-#[should_panic(expected = "index 0")]
-fn nearest_half_still_fails_strict_reference() {
-    assert_reference(&[2048.], &[2049.], 1., format_args!("tie"));
+fn later_cases_cannot_hide_a_strict_failure() {
+    let mut comparisons = References::default();
+    comparisons.compare(&[2048.], &[2049.], 1., format_args!("tie"));
+    comparisons.compare(&[1.], &[1.], 1e-5, format_args!("pass"));
+    comparisons.compare(&[0.], &[1.], 1e-5, format_args!("last"));
+    let message = comparisons.finish().unwrap_err().to_string();
+    assert!(message.contains("2 of 3"));
+    assert!(message.contains("tie index 0"));
+    assert!(message.contains("last index 0"));
+    assert!(References::default().finish().is_err());
 }
 
 #[test]
 #[should_panic(expected = "output length")]
 fn missing_tail_is_not_silently_zipped() {
-    assert_reference(&[1.], &[1., 2.], 1e-5, format_args!("tail"));
+    References::default().compare(&[1.], &[1., 2.], 1e-5, format_args!("tail"));
 }

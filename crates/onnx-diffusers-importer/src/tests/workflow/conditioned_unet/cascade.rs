@@ -56,6 +56,7 @@ fn weights(t: &mut TensorWriter<'_>, dec: bool) {
 }
 #[test]
 fn prior_and_decoder_with_shared_repeats() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 32]; 3] = [
         [
             -0.180984, -0.180058, -0.179873, -0.175361, -0.177087, -0.175566, -0.175755, -0.172963,
@@ -233,7 +234,7 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 4]);
-        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(if case == 2 { 0 } else { 3 }).is_err());
         for (k, v) in [
             ("num_attention_heads", json!([3, 2])),
@@ -247,5 +248,5 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
             assert!(build(4).is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -48,6 +48,7 @@ fn weights(dir: &Path, bottleneck: bool, resolution: bool) {
 // vary independently. A rectangular two-channel raster exposes patch order.
 #[test]
 fn prx_prefix_visibility_and_resolution() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 48]; 4] = [
         [
             0.227525, -0.123946, 0.452062, 0.078876, 0.705043, 0.354383, -1.172277, -1.534498,
@@ -130,7 +131,7 @@ fn prx_prefix_visibility_and_resolution() -> Result<()> {
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), &[1, 2, 4, 6]);
-            assert_reference(
+            comparisons.compare(
                 &y.to_vec_f32()?,
                 &expected,
                 5e-5,
@@ -145,5 +146,5 @@ fn prx_prefix_visibility_and_resolution() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(2).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

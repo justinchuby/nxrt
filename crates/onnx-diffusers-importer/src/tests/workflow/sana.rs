@@ -61,6 +61,7 @@ fn weights(t: &mut TensorWriter<'_>, guided: bool, video: bool) {
 
 #[test]
 fn sana_matches_guided_and_plain_predictions() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 SanaTransformer2DModel.eval(), FP32, distinct_weights.
     for (batch, reference) in [
         (
@@ -82,15 +83,17 @@ fn sana_matches_guided_and_plain_predictions() -> Result<()> {
             ][..],
         ),
     ] {
-        check(batch, false, reference)?;
+        check(&mut comparisons, batch, false, reference)?;
     }
-    Ok(())
+    comparisons.finish()
 }
 
 #[test]
 fn sana_video_matches_rotated_predictions() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 SanaVideoTransformer3DModel.eval(), FP32.
     check(
+        &mut comparisons,
         1,
         true,
         &[
@@ -102,6 +105,7 @@ fn sana_video_matches_rotated_predictions() -> Result<()> {
         ],
     )?;
     check(
+        &mut comparisons,
         2,
         true,
         &[
@@ -125,10 +129,11 @@ fn sana_video_matches_rotated_predictions() -> Result<()> {
             -0.990931, -1.2112988, -1.3721964, -1.4915652, -0.1532423, -0.0999222, -0.4239743,
             0.3455161,
         ],
-    )
+    )?;
+    comparisons.finish()
 }
 
-fn check(batch: usize, video: bool, reference: &[f32]) -> Result<()> {
+fn check(comparisons: &mut References, batch: usize, video: bool, reference: &[f32]) -> Result<()> {
     let guided = batch == 2;
     let root = tempdir()?;
     let dir = root.path().join("transformer");
@@ -233,7 +238,7 @@ fn check(batch: usize, video: bool, reference: &[f32]) -> Result<()> {
         .unwrap()
         .to_vec_f32()?;
     assert_eq!(y.len(), reference.len());
-    assert_reference(&y, reference, 4e-5, format_args!("batch {batch}"));
+    comparisons.compare(&y, reference, 4e-5, format_args!("batch {batch}"));
     for (key, value) in [
         ("qk_norm", json!("rms_norm")),
         ("mlp_ratio", json!(3)),

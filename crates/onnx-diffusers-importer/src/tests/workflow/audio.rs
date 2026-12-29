@@ -63,6 +63,7 @@ fn with_global(global: usize) -> TempDir {
 // rotation covers four of eight channels and includes the duration row.
 #[test]
 fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
+    let mut comparisons = References::default();
     let root = snapshot();
     let dir = root.path().join("transformer");
     let build = || {
@@ -116,7 +117,7 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        assert_reference(&actual, expected, 2e-5, format_args!("length {frames}"));
+        comparisons.compare(&actual, expected, 2e-5, format_args!("length {frames}"));
     }
     let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
     for (key, bad) in [
@@ -129,7 +130,7 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
         write(&dir, "config.json", changed);
         assert!(build().is_err(), "{key}");
     }
-    Ok(())
+    comparisons.finish()
 }
 
 fn adaptive_snapshot(diff: bool) -> TempDir {
@@ -210,6 +211,7 @@ fn adaptive_snapshot(diff: bool) -> TempDir {
 // rotary frequency buffer filled using the same rule as the parameters.
 #[test]
 fn stable_audio_three_modes_share_original_weights() -> Result<()> {
+    let mut comparisons = References::default();
     let expected: [[[f32; 40]; 2]; 2] = [
         [
             [
@@ -309,7 +311,7 @@ fn stable_audio_three_modes_share_original_weights() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(actual.len(), reference.len());
-            assert_reference(
+            comparisons.compare(
                 &actual,
                 &reference,
                 2e-5,
@@ -321,7 +323,7 @@ fn stable_audio_three_modes_share_original_weights() -> Result<()> {
             }
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 #[test]

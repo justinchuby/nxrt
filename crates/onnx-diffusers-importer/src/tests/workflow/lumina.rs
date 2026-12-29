@@ -36,6 +36,7 @@ fn snapshot(t: &mut TensorWriter<'_>, kv: usize) {
 // KV head and caption lengths three and one in the same rectangular batch.
 #[test]
 fn native_lumina2_grouped_caption_offsets() -> Result<()> {
+    let mut comparisons = References::default();
     for (batch, kv, dtype, reference) in [
         (
             1usize,
@@ -96,6 +97,7 @@ fn native_lumina2_grouped_caption_offsets() -> Result<()> {
         };
         let model = build()?;
         check(
+            &mut comparisons,
             root.path(),
             model,
             batch,
@@ -117,7 +119,7 @@ fn native_lumina2_grouped_caption_offsets() -> Result<()> {
             assert!(build().is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 fn residual_weights(t: &mut TensorWriter<'_>, n: &str) {
     for (k, shape) in [(1, [64, 24]), (2, [24, 64]), (3, [64, 24])] {
@@ -135,6 +137,7 @@ fn residual_weights(t: &mut TensorWriter<'_>, n: &str) {
 }
 
 fn check(
+    comparisons: &mut References,
     root: &Path,
     model: ComponentGraph,
     batch: usize,
@@ -191,7 +194,7 @@ fn check(
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(&y, reference, 4e-5, format_args!("batch {batch}"));
+        comparisons.compare(&y, reference, 4e-5, format_args!("batch {batch}"));
     }
     Ok(())
 }
@@ -235,6 +238,7 @@ fn next_snapshot(t: &mut TensorWriter<'_>, kv: usize, normalized: bool) {
 // Use linear interpolation with sigma output and NTK scaling without sigma.
 #[test]
 fn native_lumina_next_mixed_heads_and_rotary_schedules() -> Result<()> {
+    let mut comparisons = References::default();
     for (batch, kv, qk, dtype, reference) in [
         (
             1usize,
@@ -342,6 +346,7 @@ fn native_lumina_next_mixed_heads_and_rotary_schedules() -> Result<()> {
             ));
         }
         check(
+            &mut comparisons,
             root.path(),
             build()?,
             batch,
@@ -362,5 +367,5 @@ fn native_lumina_next_mixed_heads_and_rotary_schedules() -> Result<()> {
             assert!(build().is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

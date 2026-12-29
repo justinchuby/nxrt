@@ -91,6 +91,7 @@ fn checkpoint(global: bool) -> TempDir {
 // profile uses affine cross norms and the global profile fuses latent context.
 #[test]
 fn native_longcat_audio_masks_both_streams() -> Result<()> {
+    let mut comparisons = References::default();
     for (global, expected) in [
         (
             true,
@@ -164,7 +165,7 @@ fn native_longcat_audio_masks_both_streams() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(actual.len(), expected.len());
-            assert_reference(&actual, &expected, 2e-5, format_args!("global {global}"));
+            comparisons.compare(&actual, &expected, 2e-5, format_args!("global {global}"));
             assert_eq!(&actual[16..20], &[0.; 4]);
             assert_eq!(&actual[32..], &[0.; 8]);
         }
@@ -181,5 +182,5 @@ fn native_longcat_audio_masks_both_streams() -> Result<()> {
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

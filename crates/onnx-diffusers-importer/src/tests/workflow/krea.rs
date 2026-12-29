@@ -60,6 +60,7 @@ fn weights(dir: &Path, kv: usize) {
 // one token refiner and two image/text blocks on a 2x3 grid.
 #[test]
 fn layered_fusion_gqa_and_masked_keys() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 48]; 2] = [
         [
             -0.183483, 0.04536, -1.000695, -1.378835, -0.395486, -0.02772, -0.892063, -1.355994,
@@ -143,7 +144,7 @@ fn layered_fusion_gqa_and_masked_keys() -> Result<()> {
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), &[2, 6, 4]);
-            assert_reference(
+            comparisons.compare(
                 &y.to_vec_f32()?,
                 &expected,
                 5e-5,
@@ -158,5 +159,5 @@ fn layered_fusion_gqa_and_masked_keys() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build().is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

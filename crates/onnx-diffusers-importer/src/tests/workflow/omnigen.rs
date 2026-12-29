@@ -48,6 +48,7 @@ fn weights(dir: &Path) {
 // short factors, while either insertion switches to long factors.
 #[test]
 fn interleaved_omnigen_reference_spans() -> Result<()> {
+    let mut comparisons = References::default();
     let expected: [[f32; 48]; 3] = [
         [
             -0.659596, 0.153871, -0.910042, 0.331408, -1.122864, -0.178622, 0.435697, -0.392875,
@@ -171,10 +172,10 @@ fn interleaved_omnigen_reference_spans() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 6]);
-        assert_reference(&y.to_vec_f32()?, &reference, 5e-5, format_args!("{count}"));
+        comparisons.compare(&y.to_vec_f32()?, &reference, 5e-5, format_args!("{count}"));
         cfg["rope_scaling"]["long_factor"] = json!([1., 2.]);
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(&refs[..count]).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -46,6 +46,7 @@ pub(super) fn weights(t: &mut refiners::TensorWriter<'_>) {
 // Clear the face, then the pose to catch disconnected conditioning paths.
 #[test]
 fn pose_and_face_video() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 48]; 3] = [
         [
             -0.524452, 1.523773, -0.396649, 1.421674, 0.06811, 0.027655, -0.150472, -0.111353,
@@ -140,7 +141,7 @@ fn pose_and_face_video() -> Result<()> {
             let out = engine.run_pipeline_outputs(req)?;
             let y = out.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), &[1, 1, 3, 4, 4]);
-            assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
+            comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
             if case == 0 {
                 face.fill(0.);
             } else {
@@ -162,5 +163,5 @@ fn pose_and_face_video() -> Result<()> {
             assert!(build(5).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

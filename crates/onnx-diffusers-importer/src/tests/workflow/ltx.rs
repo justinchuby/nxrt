@@ -42,6 +42,7 @@ fn weights(t: &mut TensorWriter<'_>, refiner: bool) {
 
 #[test]
 fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03, eval FP32. For the refiner feed the patch centers
     // to its interleaved RoPE helper and pass the resulting phases to forward.
     for (kind, batch, reference) in [
@@ -154,7 +155,7 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(&y, reference, 3e-5, format_args!("batch {batch},"));
+        comparisons.compare(&y, reference, 3e-5, format_args!("batch {batch},"));
         drop(engine);
         for (key, val) in [
             ("rope_type", json!("split")),
@@ -172,7 +173,7 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
         save(true);
         assert!(build().is_err());
     }
-    Ok(())
+    comparisons.finish()
 }
 
 fn config() -> serde_json::Value {
@@ -240,6 +241,7 @@ fn joint_weights(t: &mut TensorWriter<'_>) {
 
 #[test]
 fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
+    let mut comparisons = References::default();
     let root = tempdir()?;
     let dir = root.path().join("transformer");
     let mut cfg = config();
@@ -379,7 +381,7 @@ fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
         for (key, reference) in [("noise_pred", &video[..]), ("audio_noise_pred", &audio[..])] {
             let y = result.aggregate(key).unwrap().to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            assert_reference(&y, reference, 3e-5, format_args!("{key}"));
+            comparisons.compare(&y, reference, 3e-5, format_args!("{key}"));
         }
     }
     for (key, value) in [
@@ -393,5 +395,5 @@ fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
         write(&dir, "config.json", bad);
         assert!(build().is_err(), "{key}");
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -64,6 +64,7 @@ pub(super) fn snapshot_width(dtype: &str, out: usize, width: usize) -> TempDir {
 // distinguish side/2 - count/2 from the SD3 crop (side - count)/2.
 #[test]
 fn native_auraflow_registers_and_patch_orientation() -> Result<()> {
+    let mut comparisons = References::default();
     for (h, reference) in [
         (
             4,
@@ -146,7 +147,7 @@ fn native_auraflow_registers_and_patch_orientation() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(y.len(), 24 * batch);
-            assert_reference(
+            comparisons.compare(
                 &y,
                 &reference[..y.len()],
                 2e-5,
@@ -168,5 +169,5 @@ fn native_auraflow_registers_and_patch_orientation() -> Result<()> {
             }
         }
     }
-    Ok(())
+    comparisons.finish()
 }

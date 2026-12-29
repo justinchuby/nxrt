@@ -46,6 +46,7 @@ fn weights(dir: &Path, p: usize, text: usize) {
 // both attention visibility and the first image rotary coordinate.
 #[test]
 fn ernie_length_dependent_positions_and_masked_padding() -> Result<()> {
+    let mut comparisons = References::default();
     type Case = (usize, usize, usize, [i64; 2], &'static [f32]);
     let cases: [Case; 2] = [
         (
@@ -124,7 +125,7 @@ fn ernie_length_dependent_positions_and_masked_padding() -> Result<()> {
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), &[2, 3, 2, width as i64]);
-            assert_reference(
+            comparisons.compare(
                 &y.to_vec_f32()?,
                 expected,
                 5e-5,
@@ -139,5 +140,5 @@ fn ernie_length_dependent_positions_and_masked_padding() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(3).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -65,6 +65,7 @@ fn weights(dir: &Path, styled: bool) {
 // Diffusers 0fe91f03 CPU, centered crop ((6,0),(27,32)) on a 2x3 grid.
 #[test]
 fn dual_caption_long_skip_and_optional_style() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [&[f32]; 2] = [
         &[
             0.695786, -0.367788, 0.698245, -0.373792, 0.700026, -0.379535, -0.719202, 0.096575,
@@ -145,10 +146,10 @@ fn dual_caption_long_skip_and_optional_style() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, if styled { 4 } else { 2 }, 4, 6]);
-        assert_reference(&y.to_vec_f32()?, reference, 5e-5, format_args!("{styled}"));
+        comparisons.compare(&y.to_vec_f32()?, reference, 5e-5, format_args!("{styled}"));
         cfg["learn_sigma"] = json!(!styled);
         write(root.path(), "transformer/config.json", cfg);
         assert!(build([1, 4, 6]).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

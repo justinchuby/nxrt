@@ -98,6 +98,7 @@ fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool) {
 
 #[test]
 fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 FP32 eval. CogVideoX 1.5 uses a sliced rotary grid.
     for (model, temporal, reference) in [
         (
@@ -269,7 +270,7 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 );
                 continue;
             }
-            assert_reference(
+            comparisons.compare(
                 &y,
                 &reference,
                 4e-5,
@@ -297,5 +298,5 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

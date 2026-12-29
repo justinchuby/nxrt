@@ -18,6 +18,7 @@ fn weights(t: &mut TensorWriter<'_>) {
 }
 #[test]
 fn nabla_selects_distinct_tiles_per_head_and_combines_the_window() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03, PyTorch 2.8 CPU. Eager FlexAttention ignored
     // the block mask. For sparse references, expand the upstream BlockMask
     // by 64 on both axes and use PyTorch SDPA for the attention call only.
@@ -202,7 +203,7 @@ fn nabla_selects_distinct_tiles_per_head_and_combines_the_window() -> Result<()>
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 1, 8, 24, 1]);
-        assert_reference(
+        comparisons.compare(
             &y.to_vec_f32()?,
             &reference,
             4e-5,
@@ -219,5 +220,5 @@ fn nabla_selects_distinct_tiles_per_head_and_combines_the_window() -> Result<()>
             assert!(build([1, 8, 24]).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -133,6 +133,7 @@ pub(super) fn snapshot_width(kind: PatchImageModel, width: usize) -> TempDir {
 // non-scalar input independently with flow::weights in source order. Multiply all second-block parameters by -0.75.
 #[test]
 fn native_patch_transformers_match_diffusers() -> Result<()> {
+    let mut comparisons = References::default();
     let golden: [[f32; 64]; 2] = [
         [
             0.6427646, -0.8401552, 0.5072048, -0.9946828, -0.5371724, 0.7994052, -0.5170452,
@@ -203,7 +204,7 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        assert_reference(&actual, &expected, 2e-5, format_args!("caption={caption}"));
+        comparisons.compare(&actual, &expected, 2e-5, format_args!("caption={caption}"));
         let mut cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
         if caption {
             cfg["use_additional_conditions"] = json!(true);
@@ -213,13 +214,14 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
         write(&dir, "config.json", cfg);
         assert!(build(1).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f0 LatteTransformer3DModel with temporal attention enabled.
 // Two independent clips, three frames each and four spatial tokens per frame.
 #[test]
 fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
+    let mut comparisons = References::default();
     let kind = PatchImageModel::Latte { text_tokens: 3 };
     let root = snapshot(kind);
     let dir = root.path().join("transformer");
@@ -304,7 +306,7 @@ fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
         -0.024296, -0.40522,
     ];
     assert_eq!(baseline.len(), expected.len());
-    assert_reference(&baseline, &expected, 2e-5, format_args!("prediction"));
+    comparisons.compare(&baseline, &expected, 2e-5, format_args!("prediction"));
     for channel in x[..96].chunks_exact_mut(48) {
         for pixel in &mut channel[32..] {
             *pixel += 0.25;
@@ -321,13 +323,14 @@ fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
     cfg["video_length"] = json!(0);
     write(&dir, "config.json", cfg);
     assert!(build().is_err());
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f0, get_3d_rotary_pos_embed_allegro with full-grid
 // coordinates and unequal scales. Same parameter fill as the image tests.
 #[test]
 fn native_allegro_rotates_rectangular_clips_and_masks_padding() -> Result<()> {
+    let mut comparisons = References::default();
     let kind = PatchImageModel::Allegro { text_tokens: 3 };
     let root = snapshot(kind);
     let dir = root.path().join("transformer");
@@ -394,7 +397,7 @@ fn native_allegro_rotates_rectangular_clips_and_masks_padding() -> Result<()> {
         -0.62877, 0.227776, 0.931937, 1.529424, 1.067382, 1.562056, 0.947566, 1.5045,
     ];
     assert_eq!(actual.len(), expected.len());
-    assert_reference(&actual, &expected, 2e-5, format_args!("prediction"));
+    comparisons.compare(&actual, &expected, 2e-5, format_args!("prediction"));
     text[24..].fill(1.);
     assert_eq!(run(&text)?, actual);
     text[..12].fill(1.);
@@ -416,5 +419,5 @@ fn native_allegro_rotates_rectangular_clips_and_masks_padding() -> Result<()> {
         write(&dir, "config.json", bad);
         assert!(build().is_err(), "{name}");
     }
-    Ok(())
+    comparisons.finish()
 }
