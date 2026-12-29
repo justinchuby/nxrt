@@ -246,7 +246,11 @@ classification, ordered execution and cost-based assignment apply the same
 ownership checks to a standalone split. An exclusive provider cannot share
 that split. An extracted region cannot contain a graph-backed kernel claimed
 by its selected provider. Claims for nodes assigned elsewhere do not block
-it. An incompatible cost-based split fails without reassigning the node.
+it. The same check admits standalone copies between Host-accessible
+endpoints or with a CPU endpoint. A matching device ID across providers
+does not authorize a private peer copy. Closed Device regions prove their
+own transfers through compiled Host ports.
+An incompatible cost-based split fails without reassigning the node.
 An assignment to just one provider still runs the whole graph on that provider.
 A fixed Host assignment (including pins or exclusions) may select one
 exact, whole-graph offer for a graph with private control-flow bodies and

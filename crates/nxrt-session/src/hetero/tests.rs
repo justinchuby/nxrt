@@ -16788,6 +16788,57 @@ fn mixed_multiple_partition_boundaries() {
 }
 
 #[test]
+fn standalone_transfer_admission_agrees_across_placement_modes() {
+    let graph = build_chain(&["Neg", "Relu", "Neg"]);
+    let order = graph.topological_order().unwrap();
+    let limits = OnnxLoadLimits::default();
+    let slot = |id, op, device| {
+        let mut provider = AcceleratorEp::new(vec![op]);
+        provider.device = device;
+        ProviderPlacement {
+            ep: EpId(id),
+            provider: Arc::new(provider),
+        }
+    };
+    let private = DeviceId::new(DeviceType::Custom(24), 0);
+    let shared = DeviceId::new(DeviceType::Mlx, 0);
+    for (from, to, supported) in [
+        (private, DeviceId::new(DeviceType::Custom(25), 0), false),
+        (private, private, false),
+        (private, shared, false),
+        (shared, private, false),
+        (private, DeviceId::cpu(), true),
+        (shared, DeviceId::new(DeviceType::Mlx, 1), true),
+    ] {
+        let slots = [slot(0, "Neg", from), slot(1, "Relu", to)];
+        let assigned = plan_assigned(Cow::Borrowed(&graph), false, &slots, |node| {
+            Some(EpId(u32::from(node == order[1])))
+        });
+        let classified = classify_placement(&graph, &slots, &limits).map(|decision| {
+            let PlacementDecision::Heterogeneous(plan) = decision else {
+                panic!("a split must retain both providers");
+            };
+            *plan
+        });
+        for result in [plan(&graph, &slots, &limits), classified, assigned] {
+            if supported {
+                assert_eq!(result.unwrap().transfers.len(), 2);
+            } else {
+                assert!(
+                    matches!(result,
+                        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                            if placement_summary.contains("unsupported standalone transfer")
+                                && placement_summary.contains("EpId(0)")
+                                && placement_summary.contains("EpId(1)")
+                    ),
+                    "{from:?} to {to:?} requires an explicit copy contract"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fan_out_boundary_transfer_is_deduplicated() {
     // Relu(accel) produces `y`; `y` fans out to Abs(cpu) and Neg(cpu), which are
     // two separate CPU partitions on the same device. The Mlx->CPU transfer of
@@ -38185,8 +38236,7 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
         let regions = select_priority_regions(&graph, &cache, &slots, Vec::new(), None, None)
             .unwrap()
             .into_cover(&graph, &cache);
-        let legacy =
-            select_placement_regions(Cow::Borrowed(&graph), false, regions, &slots).unwrap();
+        let legacy = select_placement_regions(&graph, regions, &slots).unwrap();
         assert_eq!(legacy.transfers.len(), 2);
         assert_eq!(
             legacy

@@ -10,9 +10,9 @@
 //!    can execute, using a compatibility adapter for leaf-only providers,
 //! 2. **selects** the offers whole in provider priority order, without
 //!    re-probing covered nodes or regrouping selected offers, and
-//! 3. **plans the cross-provider transfers** (H2D / D2H / D2D) that must be
+//! 3. **plans the cross-provider transfers** that must be
 //!    inserted at partition boundaries, deduplicated so a value that fans out to
-//!    several consumers on the same destination device is transferred once.
+//!    several consumers on the same destination provider is transferred once.
 //!
 //! ## Correctness invariant
 //!
@@ -24,9 +24,9 @@
 //! standalone subgraph and running it on its assigned provider through the
 //! existing [`Executor`]. Cross-provider values retain one authoritative
 //! provider-owned allocation and gain governed destination realizations only
-//! for transfer edges in the immutable plan. H2D/D2D copies use
+//! for transfer edges in the immutable plan. Uploads and Host copies use
 //! `copy_async` + `wait_fence`; D2H uses the source provider's synchronous
-//! `copy_to_host` directly into a CPU-owned `DeviceBuffer`, never an ad-hoc host
+//! `copy_to_host_uninit` directly into a CPU-owned `DeviceBuffer`, never an ad-hoc host
 //! vector.
 //!
 //! ## Deferred scope
@@ -1179,8 +1179,7 @@ pub(crate) fn plan_ordered_host_cover(
             return Ok(None);
         }
         validate_execution_subset(graph)?;
-        return select_placement_regions(Cow::Borrowed(graph.as_ref()), false, regions, providers)
-            .map(Some);
+        return select_placement_regions(graph, regions, providers).map(Some);
     }
     bind_discovered_host_cover(
         graph,
@@ -6150,28 +6149,28 @@ fn plan_placement_regions(
     partitions: Vec<Partition>,
     providers: &[ProviderPlacement],
 ) -> Result<HeterogeneousPlan> {
+    let mut plan = select_placement_regions(&source, partitions, providers)?;
     // A homogeneous assignment keeps the full graph. Only a split
     // extracts a subset for execution by a standalone kernel.
-    if spans_providers(&partitions)
-        && let Some(placement_summary) = standalone_claim_conflict(&source, &partitions, providers)?
+    if spans_providers(&plan.partitions)
+        && let Some(placement_summary) = plan.standalone_conflict(&source, providers)?
     {
         return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
     }
-    select_placement_regions(source, expanded, partitions, providers)
+    if expanded {
+        plan.legalized_graph = Some(Arc::new(source.into_owned()));
+    }
+    Ok(plan)
 }
 
 /// Ordered discovery can retain a tentative split to try a closed cover
 /// on conflict. It must pass the same checks before becoming executable.
 fn select_placement_regions(
-    source: Cow<'_, Graph>,
-    expanded: bool,
+    source: &Graph,
     partitions: Vec<Partition>,
     providers: &[ProviderPlacement],
 ) -> Result<HeterogeneousPlan> {
-    let mut plan = plan_selected_regions(source.as_ref(), partitions)?;
-    if expanded {
-        plan.legalized_graph = Some(Arc::new(source.into_owned()));
-    }
+    let plan = plan_selected_regions(source, partitions)?;
     Ok(resolve_host_boundaries(plan, |ep| {
         host_provider(providers, ep)
     }))
@@ -6629,25 +6628,57 @@ pub(super) fn place_regions(
     }
     validate_execution_subset(&graph)?;
     let regions = selection.into_cover(&graph, &cache);
-    if let Some(reason) = standalone_claim_conflict(&graph, &regions, providers)? {
-        return Ok(ControlFlow::Break(reason));
-    }
-    let plan = select_placement_regions(graph, legalized, regions, providers)?;
-    Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(
-        Box::new(plan),
-    )))
+    let plan = select_placement_regions(&graph, regions, providers)?;
+    Box::new(plan).admit_ordered_split(graph, legalized, providers)
 }
 
-pub(super) fn standalone_claim_conflict(
-    graph: &Graph,
-    regions: &[Partition],
-    providers: &[ProviderPlacement],
-) -> Result<Option<String>> {
-    let provider = |ep| host_provider(providers, ep);
-    if let Some(reason) = host_exclusive_conflict(regions, provider) {
-        return Ok(Some(reason));
+impl HeterogeneousPlan {
+    pub(super) fn admit_ordered_split(
+        mut self: Box<Self>,
+        graph: Cow<'_, Graph>,
+        legalized: bool,
+        providers: &[ProviderPlacement],
+    ) -> Result<ControlFlow<String, PlacementDecision>> {
+        let source = self.legalized_graph.as_deref().unwrap_or(&graph);
+        if let Some(reason) = self.standalone_conflict(source, providers)? {
+            return Ok(ControlFlow::Break(reason));
+        }
+        if legalized {
+            self.legalized_graph = Some(Arc::new(graph.into_owned()));
+        }
+        Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(
+            self,
+        )))
     }
-    extracted_graph_claim_conflict(graph, regions, provider)
+
+    /// Check the physical copies left after allocation sharing. Opaque
+    /// compiled ports have a separate contract checked by plan_transfers.
+    fn standalone_conflict(
+        &self,
+        graph: &Graph,
+        providers: &[ProviderPlacement],
+    ) -> Result<Option<String>> {
+        let provider = |ep| host_provider(providers, ep);
+        if let Some(reason) = host_exclusive_conflict(&self.partitions, provider) {
+            return Ok(Some(reason));
+        }
+        if let Some(reason) = extracted_graph_claim_conflict(graph, &self.partitions, provider)? {
+            return Ok(Some(reason));
+        }
+        for edge in &self.transfers {
+            if (edge.from.is_host_accessible() && edge.to.is_host_accessible())
+                || edge.from.device_type == DeviceType::Cpu
+                || edge.to.device_type == DeviceType::Cpu
+            {
+                continue;
+            }
+            return Ok(Some(format!(
+                "unsupported standalone transfer of value #{} from EpId({}) on {:?} to EpId({}) on {:?}. Use a CPU region or a compiled cover with explicit transfer ports",
+                edge.value.0, edge.from_ep.0, edge.from, edge.to_ep.0, edge.to,
+            )));
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
