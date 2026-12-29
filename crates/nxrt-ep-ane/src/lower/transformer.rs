@@ -54,7 +54,7 @@ pub(super) fn swish(
 
 pub(crate) enum Mask<'a> {
     None,
-    Window(nxrt_ep_api::attention_window::AttentionWindow),
+    Window(nxrt_ep_api::attention_window::AttentionWindow, usize),
     // Numeric visibility, one for an allowed key. The caller checks that
     // every query has a visible key before dispatching this specialization.
     Visible(&'a Tensor),
@@ -169,7 +169,7 @@ pub(crate) fn attention(
     }
     // A full window can use the unmasked query tiler.
     let mask = match mask {
-        Mask::Window(w)
+        Mask::Window(w, 0)
             if s == t
                 && [w.left, w.right]
                     .into_iter()
@@ -203,7 +203,7 @@ pub(crate) fn attention(
         let scores = match mask {
             Mask::None => scores,
             Mask::Additive(bias) => b.addition(&scores, bias)?,
-            Mask::Window(window) => {
+            Mask::Window(window, offset) => {
                 // Broadcast linear-size bounds across heads instead of embedding a
                 // dense visibility matrix. Every row includes its own key.
                 let positions: Vec<_> = (0..t).map(|i| i as f32).collect();
@@ -212,12 +212,12 @@ pub(crate) fn attention(
                 let mut masked = scores;
                 for left in [true, false] {
                     let bound = if left { window.left } else { window.right };
-                    if bound.is_none_or(|d| d >= (s - 1) as i64) {
+                    if bound.is_none_or(|d| d >= (t - 1) as i64) {
                         continue;
                     }
                     let limits: Vec<_> = (0..s)
                         .map(|i| {
-                            let (lo, hi) = window.key_range(i as i64, t, false);
+                            let (lo, hi) = window.key_range((offset + i) as i64, t, false);
                             (if left { lo } else { hi - 1 }) as f32
                         })
                         .collect();
@@ -263,11 +263,13 @@ pub(crate) fn attention(
         let out = b.matrix_multiplication(&weights, v, false, false)?;
         b.reshape(&out, [batch, h, s, vd])
     };
-    // Square, cache-free windowed attention has the same diagonal on all
-    // supported revisions. Integer positions must remain distinct in half.
-    if matches!(mask, Mask::Window(_)) && (s != t || s > 2049) {
+    // Keep integer positions distinct in FP16. An offset is supplied
+    // only after proving every lane uses the complete key prefix.
+    if let Mask::Window(_, offset) = mask
+        && (s.checked_add(offset) != Some(t) || t > 2049)
+    {
         return Err(error(
-            "windowed ANE Attention requires equal query and key lengths up to 2049. Use host attention for offset masks or longer sequences",
+            "windowed ANE Attention requires queries ending at the last key and at most 2049 keys. Use host attention for padded or longer sequences",
         ));
     }
     build().map_err(error)

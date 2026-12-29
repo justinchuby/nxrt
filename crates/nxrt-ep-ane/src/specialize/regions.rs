@@ -5,6 +5,7 @@ use super::*;
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
     MaskedSoftmax([ValueId; 2]),
+    PrefixAttention([ValueId; 3], usize),
     BiasedProjection {
         source: ValueId,
         product: ValueId,
@@ -85,7 +86,7 @@ pub(super) struct Band {
 impl Region {
     pub(super) fn sources(&self) -> &[ValueId] {
         std::slice::from_ref(match self {
-            Self::QueryTiles { inputs, .. } => return inputs,
+            Self::QueryTiles { inputs, .. } | Self::PrefixAttention(inputs, _) => return inputs,
             Self::Stack(values) => return values,
             Self::MaskedSoftmax(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
@@ -860,6 +861,25 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::PrefixAttention(inputs, offset) => {
+                for (id, tensor) in inputs.into_iter().zip(std::iter::once(&x).chain(&others)) {
+                    if tensor.shape() != dims(g, id)? {
+                        return Err("expected untiled prefix attention inputs".into());
+                    }
+                }
+                let window = nxrt_ep_api::attention_window::AttentionWindow {
+                    left: None,
+                    right: Some(0),
+                };
+                Ok(lower::attention(
+                    b,
+                    &x,
+                    &others[0],
+                    &others[1],
+                    None,
+                    lower::Mask::Window(window, offset),
+                )?)
+            }
             Region::MaskedSoftmax([scores, mask]) => {
                 let m = &others[0];
                 if x.shape() != dims(g, scores)? || m.shape() != dims(g, mask)? {
