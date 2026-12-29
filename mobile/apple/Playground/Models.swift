@@ -164,6 +164,7 @@ struct Models: View {
   @State private var source = ""
   @State private var job: Task<Void, Never>?
   @State private var message: String?
+  @State private var declaration: ModelDeclaration?
   @State private var signature: ModelSignature?
   @State private var edits: [String: String] = [:]
   @State private var result: String?
@@ -239,9 +240,21 @@ struct Models: View {
         start {
           try FileManager.default.removeItem(at: Slot.root)
           installed = false
+          declaration = nil
           signature = nil
           edits = [:]
           plan = nil
+        }
+      }
+    }
+    if let declaration {
+      Section("Source declarations") {
+        let opset = declaration.defaultOpset > 0 ? String(declaration.defaultOpset) : "unknown"
+        Text("IR \(declaration.irVersion) · opset \(opset)")
+        if declaration.externalInitializerTensors > 0 {
+          Text("Missing external weights (\(declaration.externalInitializerTensors) tensors). Choose a self-contained ONNX file.")
+        } else if result == nil {
+          Text("Operator support and runtime memory remain unknown.")
         }
       }
     }
@@ -249,16 +262,20 @@ struct Models: View {
       Section("Inputs · leave blank for zeros") {
         ForEach(signature.inputs.indices, id: \.self) { i in
           let port = signature.inputs[i]
-          Text(label(port))
-          TextField("Comma-separated floats", text: Binding(
-            get: { edits[port.name, default: ""] },
-            set: { edits[port.name] = $0; result = nil; report = nil }))
+          Text(label(port) + (port.hasInitializer == true ? " · initializer" : ""))
+          if port.hasInitializer != true {
+            TextField("Comma-separated floats", text: Binding(
+              get: { edits[port.name, default: ""] },
+              set: { edits[port.name] = $0; result = nil; report = nil }))
+          }
         }
       }
       Section("Outputs") {
         ForEach(signature.outputs.indices, id: \.self) { i in Text(label(signature.outputs[i])) }
         Button("Run locally") { start { try await inspect(run: true) } }
+          .disabled((declaration?.externalInitializerTensors ?? 0) > 0)
         Button("Measure 5 runs") { start { try await inspect(run: true, measure: true) } }
+          .disabled((declaration?.externalInitializerTensors ?? 0) > 0)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
       if let report {
@@ -275,42 +292,48 @@ struct Models: View {
   }
 
   private func inspect(run: Bool, measure: Bool = false) async throws {
-    let session = try await Session.load(Slot.open(), diagnostics: measure, maxLoadBytes: Int(Slot.limit))
+    let path = try await Slot.open()
+    if !run {
+      let source = try await Session.inspect(path, maxLoadBytes: Int(Slot.limit))
+      declaration = source
+      signature = source.signature
+      return
+    }
+    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Slot.limit))
     do {
-      let ports = try await session.signature()
+      guard let declaration else { throw LabError("Inspect the model before running it.") }
+      let ports = try await declaration.usingDefaults(session.signature())
       signature = ports
-      if run {
-        let inputs = try feeds(ports, edits)
-        let names = ports.outputs.map(\.name)
-        var outputs: [String: Tensor] = [:]
-        var samples: [Int64] = []
-        var last: SessionDiagnostics?
-        for _ in 0..<(measure ? 5 : 1) {
-          outputs.removeAll()
-          outputs = try await session.run(inputs, outputs: names)
-          if measure {
-            let snapshot = try await session.diagnostics()
-            guard let ns = snapshot.lastRunNanoseconds else { throw LabError("No native timing available.") }
-            samples.append(ns)
-            last = snapshot
-          }
+      let inputs = try feeds(ports, edits)
+      let names = ports.outputs.map(\.name)
+      var outputs: [String: Tensor] = [:]
+      var samples: [Int64] = []
+      var last: SessionDiagnostics?
+      for _ in 0..<(measure ? 5 : 1) {
+        outputs.removeAll()
+        outputs = try await session.run(inputs, outputs: names)
+        if measure {
+          let snapshot = try await session.diagnostics()
+          guard let ns = snapshot.lastRunNanoseconds else { throw LabError("No native timing available.") }
+          samples.append(ns)
+          last = snapshot
         }
-        try Task.checkCancellation()
-        let previewText = try ports.outputs.map { port in
-          guard let tensor = outputs[port.name] else { throw LabError("Missing output \(port.name).") }
-          var text = "\(port.name) · \(tensor.shape) · \(tensor.bytes.count) bytes"
-          if tensor.dataType == 1 {
-            let head = Data(tensor.bytes.prefix(32))
-            let preview = Tensor(dataType: 1, shape: [Int64(head.count / 4)], bytes: head)
-            text += "\n" + (try preview.floats().map { String($0) }.joined(separator: ", "))
-          }
-          return text
-        }.joined(separator: "\n")
-        if let last {
-          report = Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion, samplesNanoseconds: samples, session: last)
-        }
-        result = previewText
       }
+      try Task.checkCancellation()
+      let previewText = try ports.outputs.map { port in
+        guard let tensor = outputs[port.name] else { throw LabError("Missing output \(port.name).") }
+        var text = "\(port.name) · \(tensor.shape) · \(tensor.bytes.count) bytes"
+        if tensor.dataType == 1 {
+          let head = Data(tensor.bytes.prefix(32))
+          let preview = Tensor(dataType: 1, shape: [Int64(head.count / 4)], bytes: head)
+          text += "\n" + (try preview.floats().map { String($0) }.joined(separator: ", "))
+        }
+        return text
+      }.joined(separator: "\n")
+      if let last {
+        report = Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion, samplesNanoseconds: samples, session: last)
+      }
+      result = previewText
     } catch {
       await session.close()
       throw error

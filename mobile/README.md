@@ -26,7 +26,7 @@ SDK has no network dependency.
    **Check Hub file** fetches metadata only. Review the resolved commit URL
    and size, check the license with the publisher and tap **Install model**.
    A transfer never runs the graph. Relaunch and tap **Inspect model** to
-   load it and see its ports.
+   read its declarations without creating a session.
 4. Enter comma-separated finite values for each fixed Float32 input or leave
    it blank for zeros. **Run locally** returns actual output shapes, byte
    counts and up to eight Float32 values per output. The editor admits up to
@@ -183,3 +183,27 @@ This check says nothing about model memory, external assets or kernel coverage.
 Only the Playground host reads available space. On Apple platforms see the
 [required reason for checking space before a write](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype).
 The host keeps this value local and excludes it from shared measurements.
+
+## Inspect a local ONNX model
+
+In Swift use `let source = try await Session.inspect(url, maxLoadBytes: 67108864)`.
+On a Kotlin worker thread use `val source = Session.inspect(path, 67108864L)`.
+The C equivalents are `nxrt_inspect_model`, `nxrt_declared_port` and
+`nxrt_release_declarations`. Keep the source immutable during inspection.
+
+Read `source.irVersion`, `source.defaultOpset` and `source.signature.inputs`.
+The source signature includes inputs with initializers. A missing shape means
+unknown rank or a non-dense port. An empty shape denotes a scalar. Repeated
+negative extents refer to the same symbolic size within this inspection.
+IDs can change across inspections and session creation.
+
+Inspection admits the full source against loader limits and skips binary tensor
+payloads when decoding declarations. It never opens external weights.
+`source.externalInitializerTensors` counts root dense and sparse initializer
+tensors stored externally. Models cannot install their sidecars. Zero leaves
+other dependencies unresolved, including tensors in nested graphs and attributes.
+Only an actual session can report the prepared signature. Always bind against
+that signature before execution. For automatic inputs, use
+`source.usingDefaults(preparedSignature)` on the same immutable file to omit
+inputs that already have initializers. Inspection alone does not establish operator
+support, memory fit or output correctness.

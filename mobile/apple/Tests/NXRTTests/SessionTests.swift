@@ -68,6 +68,10 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
     defer { try? FileManager.default.removeItem(at: url) }
     try text.replacingOccurrences(of: dims, with: replacement)
       .write(to: url, atomically: true, encoding: .utf8)
+    let source = try await Session.inspect(url)
+    let declared = try #require(source.signature.inputs.first?.shape)
+    #expect(source.signature.outputs.first?.shape == declared)
+    #expect(declared == (replacement.isEmpty ? [] : [-1, 4]))
     let session = try await Session.load(url)
     let signature = try await session.signature()
     await session.close()
@@ -106,4 +110,52 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   #expect(!snapshot.fallback && !snapshot.mixedPlacement)
   let encoded = try JSONEncoder().encode(snapshot)
   #expect(!String(decoding: encoded, as: UTF8.self).contains(fixture.lastPathComponent))
+}
+
+@Test func inspectWithoutWeights() async throws {
+  await #expect(throws: NXRTError.self) { try await Session.inspect(fixture, maxLoadBytes: 1) }
+  let url = FileManager.default.temporaryDirectory
+    .appendingPathComponent("\(UUID().uuidString).onnx.textproto")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try """
+    ir_version: 8 opset_import { version: 17 }
+    graph {
+      name: "external"
+      input { name: "w" type { tensor_type { elem_type: 1 } } }
+      initializer { name: "w" data_type: 1 dims: 1 data_location: EXTERNAL
+        external_data { key: "location" value: "absent.bin" } }
+      output { name: "w" }
+    }
+    """.write(to: url, atomically: true, encoding: .utf8)
+  let source = try await Session.inspect(url)
+  #expect(source.irVersion == 8)
+  #expect(source.defaultOpset == 17)
+  #expect(source.externalInitializerTensors == 1)
+  #expect(source.signature.inputs.first?.hasInitializer == true)
+  #expect(source.signature.inputs.first?.shape == nil)
+  #expect(source.signature.outputs.first?.dataType == 0)
+  await #expect(throws: NXRTError.self) { try await Session.load(url) }
+}
+
+@Test func defaultFeedPreservesInitializer() async throws {
+  let url = FileManager.default.temporaryDirectory
+    .appendingPathComponent("\(UUID().uuidString).onnx.textproto")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try """
+    ir_version: 11 opset_import { version: 29 }
+    graph {
+      name: "default"
+      input { name: "w" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+      initializer { name: "w" data_type: 1 dims: 1 float_data: 7 }
+      node { input: "w" output: "Y" op_type: "Neg" }
+      output { name: "Y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+    }
+    """.write(to: url, atomically: true, encoding: .utf8)
+  let source = try await Session.inspect(url)
+  let session = try await Session.load(url)
+  let feeds = try await source.usingDefaults(session.signature())
+  #expect(feeds.inputs.isEmpty)
+  let result = try await session.run([:], outputs: ["Y"])
+  await session.close()
+  #expect(try result["Y"]?.floats() == [-7])
 }

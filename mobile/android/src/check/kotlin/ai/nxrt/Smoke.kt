@@ -15,6 +15,33 @@ private inline fun <reified T : Throwable> failure(message: String, block: () ->
 fun smoke(path: String) {
     failure<IllegalArgumentException>("NUL") { Session.open("$path\u0000") }
     failure<NxrtException>("missing") { Session.open("$path.missing") }
+    failure<NxrtException>("text_bytes") { Session.inspect(path, 1) }
+    val source = Session.inspect(path, 65536)
+    check(source.irVersion == 11L && source.defaultOpset == 29L && source.externalInitializerTensors == 0L)
+    check(source.signature.inputs.single().hasInitializer == false)
+    check(source.signature.inputs.single().shape == listOf(1L, 4L))
+    check(source.signature.outputs.single().name == "Y")
+    val defaultModel = File.createTempFile("default-input", ".onnx.textproto")
+    try {
+        defaultModel.writeText("""
+            ir_version: 11 opset_import { version: 29 }
+            graph {
+              name: "default"
+              input { name: "w" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+              initializer { name: "w" data_type: 1 dims: 1 float_data: 7 }
+              node { input: "w" output: "Y" op_type: "Neg" }
+              output { name: "Y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+            }
+        """.trimIndent())
+        val defaults = Session.inspect(defaultModel.absolutePath)
+        check(defaults.signature.inputs.single().hasInitializer == true)
+        Session.open(defaultModel.absolutePath).use { initialized ->
+            check(defaults.usingDefaults(initialized.signature()).inputs.isEmpty())
+            check(initialized.run(emptyMap(), listOf("Y")).getValue("Y").toFloatArray().single() == -7f)
+        }
+    } finally {
+        defaultModel.delete()
+    }
     Session.open(path).use { plain ->
         failure<NxrtException>("disabled") { plain.diagnostics() }
     }

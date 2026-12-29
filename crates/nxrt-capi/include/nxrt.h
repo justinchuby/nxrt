@@ -30,6 +30,8 @@ typedef enum NxrtErrorCode {
   NXRT_EP_FAIL = 11,
 } NxrtErrorCode;
 
+typedef struct NxrtDeclarations NxrtDeclarations;
+
 /*
  Opaque session handle wrapping an [`InferenceSession`].
  */
@@ -58,6 +60,54 @@ typedef struct NxrtStatus NxrtStatus;
  Opaque tensor value handle wrapping an owned [`Tensor`].
  */
 typedef struct NxrtValue NxrtValue;
+
+/*
+ Facts from the source file. No operator or execution validation is implied.
+ */
+typedef struct NxrtSourceInfo {
+  int64_t ir_version;
+  /*
+   Zero for an absent or ambiguous standard-domain import.
+   */
+  int64_t default_opset;
+  /*
+   Root dense initializers and sparse values/indices only. Zero does not prove self-containment.
+   */
+  size_t external_initializer_tensors;
+  size_t inputs;
+  size_t outputs;
+} NxrtSourceInfo;
+
+/*
+ Prepared graph facts, not an execution guarantee. Copy before the next session call.
+ */
+typedef struct NxrtPort {
+  /*
+   Borrowed UTF-8 bytes, not NUL-terminated.
+   */
+  const uint8_t *name;
+  size_t name_len;
+  /*
+   ONNX tensor element type. Zero when unknown.
+   */
+  int32_t data_type;
+  /*
+   -1 for an unknown rank or non-tensor, 0 for a scalar.
+   */
+  int64_t rank;
+} NxrtPort;
+
+/*
+ A borrowed view valid until nxrt_release_declarations.
+ */
+typedef struct NxrtDeclaredPort {
+  struct NxrtPort port;
+  /*
+   rank elements for known rank. Equal negative values share a symbol within this inspection.
+   */
+  const int64_t *dimensions;
+  uint8_t has_initializer;
+} NxrtDeclaredPort;
 
 /*
  Local counters for this session. Timings use monotonic nanoseconds and
@@ -97,25 +147,6 @@ typedef struct NxrtSessionDiagnostics {
    */
   int32_t fallback;
 } NxrtSessionDiagnostics;
-
-/*
- Prepared graph facts, not an execution guarantee. Copy before the next session call.
- */
-typedef struct NxrtPort {
-  /*
-   Borrowed UTF-8 bytes, not NUL-terminated.
-   */
-  const uint8_t *name;
-  size_t name_len;
-  /*
-   ONNX tensor element type. Zero when unknown.
-   */
-  int32_t data_type;
-  /*
-   -1 for an unknown rank or non-tensor, 0 for a scalar.
-   */
-  int64_t rank;
-} NxrtPort;
 
 /*
  Return the runtime version as a C string (`ORT`'s `GetVersionString`).
@@ -354,6 +385,39 @@ struct NxrtStatus *nxrt_run(struct NxrtSession *session,
                             const char *const *output_names,
                             size_t n_outputs,
                             struct NxrtValue **out_values);
+
+/*
+ Inspect the immutable local ONNX source without opening external tensor data.
+ A positive max_bytes tightens source and inline payload limits. Use zero for defaults.
+ Release the owned result with nxrt_release_declarations.
+
+ # Safety
+ Provide a live UTF-8 C path and separate writable info and out slots.
+ Keep the file immutable during this call.
+ */
+struct NxrtStatus *nxrt_inspect_model(const char *path,
+                                      size_t max_bytes,
+                                      struct NxrtSourceInfo *info,
+                                      struct NxrtDeclarations **out);
+
+/*
+ Select one input (0) or output (1). Non-dense and untyped ports have type 0 and rank -1.
+
+ # Safety
+ Pass a live declaration handle and disjoint writable port.
+ */
+struct NxrtStatus *nxrt_declared_port(const struct NxrtDeclarations *source,
+                                      int32_t output,
+                                      size_t index,
+                                      struct NxrtDeclaredPort *out);
+
+/*
+ Release all borrowed views and the declaration handle. Null is allowed.
+
+ # Safety
+ Supply a live, uniquely owned inspection result or null.
+ */
+void nxrt_release_declarations(struct NxrtDeclarations *source);
 
 /*
  Enable local timing for sessions created with these options. Off by default.

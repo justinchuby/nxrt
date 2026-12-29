@@ -65,7 +65,9 @@ extension PlaygroundUITests {
     app.launch()
     app.tabBars.buttons["Models"].tap()
     inspect.tap()
+    XCTAssertTrue(app.staticTexts["IR 7 · opset 12"].waitForExistence(timeout: 10), app.debugDescription)
     let run = app.buttons["Run locally"]
+    if !run.exists { app.swipeUp() }
     XCTAssertTrue(run.waitForExistence(timeout: 10), app.debugDescription)
     if !run.isHittable { app.swipeUp() }
     run.tap()

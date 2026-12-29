@@ -58,6 +58,7 @@ class PlaygroundTest {
         ui.activityRule.scenario.recreate()
         ui.onNodeWithText("Models").performClick()
         click("Inspect model")
+        waitForText("Source IR 7 · opset 12")
         click("Run locally")
         ui.waitUntil(15000) {
             ui.onAllNodesWithText("Plus214_Output_0 · [1, 10] · 40 bytes", substring = true)

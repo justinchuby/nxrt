@@ -9,6 +9,13 @@ use crate::{LoaderError, OnnxLoadLimits, proto::onnx};
 /// Initializer inputs remain present; callers decide which inputs they expose.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeclaredGraphPorts {
+    /// Source revision, before conversion. Zero indicates no declared version.
+    pub ir_version: i64,
+    /// All imports, including nonstandard domains and duplicate declarations.
+    pub opset_imports: Vec<onnx::OperatorSetIdProto>,
+    /// Dense initializers and sparse values/indices with external data at graph root.
+    /// Does not cover nested graphs or tensor attributes.
+    pub external_initializer_tensors: usize,
     pub inputs: Vec<DeclaredPort>,
     pub outputs: Vec<DeclaredPort>,
 }
@@ -80,6 +87,17 @@ pub fn declared_graph_ports(
             "cannot inspect ONNX port declarations: model has no graph; supply an ONNX model with a graph".into(),
         )
     })?;
+    let external_initializer_tensors = graph
+        .initializer
+        .iter()
+        .chain(
+            graph
+                .sparse_initializer
+                .iter()
+                .flat_map(|entry| entry.values.iter().chain(&entry.indices)),
+        )
+        .filter(|tensor| tensor.data_location == onnx::tensor_proto::DataLocation::External as i32)
+        .count();
     let initializers: HashSet<_> = graph
         .initializer
         .into_iter()
@@ -97,6 +115,9 @@ pub fn declared_graph_ports(
         declared_type: port.declared_type,
     };
     Ok(DeclaredGraphPorts {
+        ir_version: model.ir_version,
+        opset_imports: model.opset_import,
+        external_initializer_tensors,
         inputs: graph.input.into_iter().map(project).collect(),
         outputs: graph.output.into_iter().map(project).collect(),
     })
@@ -107,6 +128,10 @@ pub fn declared_graph_ports(
 // or a dense-tensor-only conversion. Unlisted protobuf fields are skipped.
 #[derive(Clone, PartialEq, Message)]
 struct PortModel {
+    #[prost(int64, tag = "1")]
+    ir_version: i64,
+    #[prost(message, repeated, tag = "8")]
+    opset_import: Vec<onnx::OperatorSetIdProto>,
     #[prost(message, optional, tag = "7")]
     graph: Option<PortGraph>,
 }
@@ -130,11 +155,15 @@ struct PortValue {
 }
 #[derive(Clone, PartialEq, Message)]
 struct InitializerName {
+    #[prost(int32, tag = "14")]
+    data_location: i32,
     #[prost(string, tag = "8")]
     name: String,
 }
 #[derive(Clone, PartialEq, Message)]
 struct SparseInitializerName {
+    #[prost(message, optional, tag = "2")]
+    indices: Option<InitializerName>,
     #[prost(message, optional, tag = "1")]
     values: Option<InitializerName>,
 }

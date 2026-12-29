@@ -34,6 +34,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+pub mod declarations;
 pub mod diagnostics;
 #[cfg(feature = "hub")]
 pub mod hub;

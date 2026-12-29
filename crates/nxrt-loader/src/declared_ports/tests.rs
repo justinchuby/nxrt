@@ -413,3 +413,40 @@ mod opaque {
         }
     }
 }
+
+#[test]
+fn inspect_external_dense_and_sparse_without_opening_payloads() {
+    let external = |name: &str| onnx::TensorProto {
+        name: name.into(),
+        data_location: onnx::tensor_proto::DataLocation::External as i32,
+        external_data: vec![onnx::StringStringEntryProto {
+            key: "location".into(),
+            value: "absent.bin".into(),
+        }],
+        ..Default::default()
+    };
+    let data = onnx::ModelProto {
+        ir_version: 8,
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        graph: Some(onnx::GraphProto {
+            initializer: vec![external("w")],
+            sparse_initializer: vec![onnx::SparseTensorProto {
+                values: Some(external("v")),
+                indices: Some(external("i")),
+                ..Default::default()
+            }],
+            input: vec![port("v", None)],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let source = declared_graph_ports(&data, &Default::default()).unwrap();
+    assert_eq!(source.ir_version, 8);
+    assert_eq!(source.opset_imports[0].version, 17);
+    assert_eq!(source.external_initializer_tensors, 3);
+    assert!(source.inputs[0].has_initializer);
+}

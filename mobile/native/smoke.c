@@ -35,6 +35,24 @@ int main(int argc, char **argv) {
     int64_t dims[2] = {0};
     const void *bytes = NULL;
 
+    NxrtDeclarations *source = NULL;
+    NxrtSourceInfo info;
+    NxrtDeclaredPort declared;
+    status = nxrt_inspect_model(argv[1], 1, &info, &source);
+    if (!status || source) goto cleanup;
+    nxrt_release_status(status);
+    TRY(nxrt_inspect_model(argv[1], 65536, &info, &source));
+    if (info.ir_version != 11 || info.default_opset != 29 || info.external_initializer_tensors ||
+        info.inputs != 1 || info.outputs != 1) goto cleanup;
+    TRY(nxrt_declared_port(source, 0, 0, &declared));
+    if (declared.has_initializer || declared.port.rank != 2 || declared.port.data_type != onnx_float ||
+        memcmp(declared.dimensions, shape, sizeof(shape))) goto cleanup;
+    status = nxrt_declared_port(source, 0, 1, &declared);
+    if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;
+    nxrt_release_status(status);
+    nxrt_release_declarations(source);
+    source = NULL;
+
     TRY(nxrt_create_session_options(&options));
     TRY(nxrt_add_session_config_entry(options, "ep.context_enabel", "1"));
     status = nxrt_create_session_with_options(argv[1], options, &session);
@@ -109,6 +127,7 @@ int main(int argc, char **argv) {
     result = 0;
 
 cleanup:
+    nxrt_release_declarations(source);
     nxrt_release_status(status);
     nxrt_release_value(output);
     nxrt_release_value(input);
