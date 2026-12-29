@@ -42,11 +42,19 @@ tensor editor still handles ordinary tensor graphs only.
    read its declarations without creating a session. For a Hub graph that needs
    [external weights](#install-an-onnx-graph-with-external-weights), check
    and approve those separately.
-4. Enter comma-separated finite values for each Float32 input or leave
-   it blank for zeros. **Run locally** returns actual output shapes, byte
-   counts and up to eight Float32 values per output. The editor admits up to
-   one million input elements in total. Dynamic first axes share one editable size
-   (default 1). Use the SDK for other dynamic shapes or non-Float32 inputs.
+4. Set **Size s1**, **Size s2** and other dynamic dimensions (default 1).
+   Equal symbols use the same size across all input axes. For example, for
+   token IDs and a mask both shaped `s1 × s2`, use 1 and 3 for one sequence
+   of three tokens. Enter `101, 42, 102` and `true, true, true` if the model
+   expects Int64 IDs and a Bool mask. Supply the model's actual token IDs.
+   The editor does no tokenization or preprocessing.
+   Enter comma-separated values for Float32 (finite), Int32, Int64, UInt8,
+   Int8 or Bool (`true`, `false`, `1`, `0`). Leave a field blank for zeros.
+   Initializers keep their defaults. Unknown ranks and other types require
+   the SDK. **Run locally** checks prepared shapes, returns output shapes
+   and byte counts, and previews up to eight values of each supported type.
+   The editor permits nonnegative sizes up to one million per axis and up
+   to one million total input elements.
    All requested outputs are materialized before preview. The file
    limit does not bound model memory. Use small trusted graphs only.
    **Add model** keeps earlier installations. Open **Library** to switch
