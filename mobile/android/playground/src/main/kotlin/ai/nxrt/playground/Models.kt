@@ -9,6 +9,7 @@ import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubStorageCandidate
+import ai.nxrt.HubStorageEstimate
 import ai.nxrt.HubSelection
 import ai.nxrt.LocalFileSource
 import ai.nxrt.ModelSource
@@ -133,9 +134,6 @@ private class Library(private val context: Context) {
 
     fun availableBytes() = try { android.os.StatFs(directory.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
-
-    fun inspect(plan: HubArtifact) = if (plan.bytes > Downloads.ceiling) "Package size: ${plan.bytes} bytes"
-        else plan.inspectInstall(availableBytes()).explanation
 
     /** Completed blobs survive interruption. Publish the library marker last,
      * after the private assembly is complete and the selected graph is verified. */
@@ -386,11 +384,16 @@ internal fun Models(lifecycle: Lifecycle) {
     var policy by remember { mutableStateOf(devicePolicies.first()) }
     var budget by remember { mutableStateOf<ModelStore.Budget?>(null) }
     var diskBytes by remember { mutableStateOf<Long?>(null) }
+    var budgetRequest by remember { mutableLongStateOf(0L) }
     suspend fun updateBudget() {
-        diskBytes = withContext(Dispatchers.IO) { library.availableBytes() }
-        budget = withContext(Dispatchers.IO) { runCatching { ModelStore.budget(context.noBackupFilesDir) }.getOrNull() }
+        val request = ++budgetRequest
+        val (current, available) = withContext(Dispatchers.IO) {
+            runCatching { ModelStore.budget(context.noBackupFilesDir) }.getOrNull() to library.availableBytes()
+        }
+        if (budgetRequest != request) return
+        budget = current
+        diskBytes = available
     }
-    var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
     var pending by remember { mutableStateOf<List<Downloads.Item>>(emptyList()) }
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
@@ -407,6 +410,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var report by remember { mutableStateOf<Measurement?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START && entries != null) scope.launch { updateBudget() }
             if (event == Lifecycle.Event.ON_STOP) {
                 job?.cancel()
                 storyPrompt = ""
@@ -441,13 +445,14 @@ internal fun Models(lifecycle: Lifecycle) {
         val items = withContext(Dispatchers.IO) { library.entries() }
         pending = withContext(Dispatchers.IO) { library.downloads.list() }
         entries = items
-        updateBudget()
         select(items.find { it.root == preferred } ?: items.firstOrNull())
     }
 
     LaunchedEffect(library) {
-        try { refresh() }
-        catch (e: CancellationException) { throw e }
+        try {
+            refresh()
+            updateBudget()
+        } catch (e: CancellationException) { throw e }
         catch (e: Exception) { message = e.message }
     }
 
@@ -629,7 +634,7 @@ internal fun Models(lifecycle: Lifecycle) {
         var quotaMenu by remember { mutableStateOf(false) }
         Box {
             val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
-            val cap = budget?.limit?.let { "${it / 1048576} MiB" } ?: "No limit"
+            val cap = budget?.let { current -> current.limit?.let { "${it / 1048576} MiB" } ?: "No limit" } ?: "unknown"
             TextButton({ quotaMenu = true }, enabled = idle && entries != null) {
                 Text("Library quota · $used / $cap")
             }
@@ -653,9 +658,11 @@ internal fun Models(lifecycle: Lifecycle) {
         if (pending.isNotEmpty()) Text("Unfinished downloads", style = MaterialTheme.typography.titleMedium)
         for (item in pending) {
             val pin = item.files.firstOrNull()
-            if (pin != null) {
+            if (pin != null && item.selection != null) {
                 Text(pin.url.toString(), style = MaterialTheme.typography.bodySmall)
-                Text("${item.files.size} files · ${item.files.sumOf { it.bytes }} bytes total")
+                val estimate = HubStorageEstimate(item.selection, modelLimit, diskBytes, budget)
+                Text("${item.files.size} files · ${estimate.explanation}")
+                Text("Resume rechecks cached bytes before transferring each file.", style = MaterialTheme.typography.bodySmall)
                 Button({
                     start { refresh(library.install(pin, null, companions = item.files.drop(1), budget = modelLimit)) }
                 }, enabled = idle) { Text("Resume download") }
@@ -842,7 +849,6 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
                 if (source == Source.Search) {
                     HubSearch(idle, modelLimit, diskBytes, budget, ::start) { pin ->
-                        storage = withContext(Dispatchers.IO) { library.inspect(pin) }
                         plan = pin
                     }
                 } else if (source == Source.Link) {
@@ -857,18 +863,15 @@ internal fun Models(lifecycle: Lifecycle) {
                     start {
                         val file = if (source == Source.Link) HubFileLink.parse(link) else HubFileLink(repo, revision, filename)
                         require(supported(file.filename)) { "Select a .nxrtpackage or binary .onnx file." }
-                        val checked = withContext(Dispatchers.IO) {
+                        plan = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
-                            val pin = HubArtifact.resolve(file.repository, file.filename, selectionLimit(file.filename), file.revision) { task.ensureActive() }
-                            pin to library.inspect(pin)
+                            HubArtifact.resolve(file.repository, file.filename, selectionLimit(file.filename), file.revision) { task.ensureActive() }
                         }
-                        storage = checked.second
-                        plan = checked.first
                     }
                 }, enabled = idle) { Text("Check Hub file") }
             } else {
                 Text(selected.url.toString())
-                Text(storage)
+                Text(HubStorageEstimate(selected, modelLimit, diskBytes, budget).explanation)
                 selected.notice?.let { PublisherNotice(it) }
                 Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
                 if (selected.notice?.restricted != true && selected.url.path.endsWith(".nxrtpackage", ignoreCase = true)) {

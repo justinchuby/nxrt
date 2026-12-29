@@ -53,14 +53,16 @@ internal class Downloads(private val directory: File, private val source: (HubAr
         private val jobs = mutableMapOf<File, Install>()
     }
 
-    data class Item(val root: File, val files: List<HubArtifact>)
+    data class Item(val root: File, val selection: HubSelection?) {
+        val files get() = selection?.files.orEmpty()
+    }
 
     private fun stage(pin: HubArtifact): File {
         val hash = MessageDigest.getInstance("SHA-256").digest(pin.url.toString().encodeToByteArray())
         return File(directory, "HubDownload-" + hash.joinToString("") { "%02x".format(it) })
     }
 
-    private fun read(root: File): List<HubArtifact> {
+    private fun read(root: File): HubSelection {
         val file = File(root, record)
         check(!Files.isSymbolicLink(file.toPath()) && file.isFile && file.length() in 1..131072L)
         val json = JSONArray(file.readText())
@@ -68,13 +70,13 @@ internal class Downloads(private val directory: File, private val source: (HubAr
         val files = List(json.length()) { HubArtifact(json.getString(it), ceiling) }
         checkBudget(files, ceiling)
         check(stage(files.first()) == root)
-        return HubSelection(files.first(), files.drop(1), ceiling).files
+        return HubSelection(files.first(), files.drop(1), ceiling)
     }
 
     fun list() = checkNotNull(directory.listFiles()) { "Cannot list unfinished downloads." }
         .filter { names.matches(it.name) && it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
         .sortedBy { it.name }
-        .map { Item(it, runCatching { read(it) }.getOrDefault(emptyList())) }
+        .map { Item(it, runCatching { read(it) }.getOrNull()) }
 
     fun discard(item: Item) = synchronized(jobs) {
         check(item.root.canonicalFile !in jobs) { "This download is active." }
@@ -142,7 +144,7 @@ internal class Downloads(private val directory: File, private val source: (HubAr
         val descriptors = files.map { it.descriptor }
         if (root.exists()) {
             check(!Files.isSymbolicLink(root.toPath()) &&
-                runCatching { read(root).map { it.descriptor } }.getOrNull() == descriptors) {
+                runCatching { read(root).files.map { it.descriptor } }.getOrNull() == descriptors) {
                 "Different or unreadable download plan. Resume or discard the saved download first."
             }
         } else {

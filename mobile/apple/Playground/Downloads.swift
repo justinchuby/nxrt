@@ -51,7 +51,8 @@ actor Downloads {
 
   struct Item: Identifiable, Sendable {
     let id: URL
-    let files: [HubArtifact]
+    let selection: HubSelection?
+    var files: [HubArtifact] { selection?.files ?? [] }
   }
 
   private func stage(_ pin: HubArtifact) -> URL {
@@ -59,7 +60,7 @@ actor Downloads {
     return directory.appendingPathComponent(prefix + digest.map { String(format: "%02x", $0) }.joined(), isDirectory: true)
   }
 
-  private func read(_ root: URL) throws -> [HubArtifact] {
+  private func read(_ root: URL) throws -> HubSelection {
     let url = root.appendingPathComponent(record)
     let size = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
     guard size.isRegularFile == true, size.isSymbolicLink != true, (size.fileSize ?? Int.max) <= 96 * 1024
@@ -68,9 +69,8 @@ actor Downloads {
     guard (1...2).contains(data.count) else { throw CocoaError(.fileReadCorruptFile) }
     let files = try data.map { try HubArtifact(descriptor: $0, maxBytes: Self.ceiling) }
     try Self.check(files, budget: Self.ceiling)
-    _ = try HubSelection(files[0], companions: Array(files.dropFirst()), maxBytes: Self.ceiling)
     guard stage(files[0]).lastPathComponent == root.lastPathComponent else { throw CocoaError(.fileReadCorruptFile) }
-    return files
+    return try HubSelection(files[0], companions: Array(files.dropFirst()), maxBytes: Self.ceiling)
   }
 
   func list() throws -> [Item] {
@@ -81,7 +81,7 @@ actor Downloads {
             name.dropFirst(prefix.count).allSatisfy(\.isHexDigit),
             let flags = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
             flags.isDirectory == true, flags.isSymbolicLink != true else { return nil }
-      return Item(id: url, files: (try? read(url)) ?? [])
+      return Item(id: url, selection: try? read(url))
     }.sorted { $0.id.path < $1.id.path }
   }
 
@@ -173,7 +173,7 @@ actor Downloads {
     if fm.fileExists(atPath: root.path) {
       let flags = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
       guard flags.isDirectory == true, flags.isSymbolicLink != true,
-            let saved = try? read(root), saved.map(\.descriptor) == files.map(\.descriptor) else {
+            let saved = try? read(root), saved.files.map(\.descriptor) == files.map(\.descriptor) else {
         throw LabError("Different or unreadable download plan. Resume or discard the saved download first.")
       }
     } else {

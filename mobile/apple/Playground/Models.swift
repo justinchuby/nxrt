@@ -151,11 +151,6 @@ private enum Library {
     name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : Downloads.graphCeiling
   }
 
-  static func inspect(_ plan: HubArtifact) async throws -> String {
-    guard plan.bytes <= Downloads.ceiling else { return "Package size: \(plan.bytes) bytes" }
-    return try plan.inspectInstall(availableBytes: availableBytes()).explanation
-  }
-
   static func install(hub: HubArtifact, companions: [HubArtifact], progress: Progress, budget: UInt64) async throws -> URL {
     if try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
@@ -353,9 +348,9 @@ struct Models: View {
   @State private var repo = "onnxmodelzoo/mnist-12"
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
-  @State private var storage = ""
   @State private var preview: (descriptor: Data, text: String)?
   @State private var budget: ModelStore.Budget?
+  @State private var budgetRequest = UUID()
   @State private var diskBytes: UInt64?
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
@@ -407,7 +402,9 @@ struct Models: View {
             }
           } label: {
             let used = budget.map { String(format: "%.2f MiB", Double($0.charged) / 1_048_576) } ?? "unknown"
-            let cap = budget?.limit.map { "\($0 / 1_048_576) MiB" } ?? "No limit"
+            let cap = budget.map { current in
+              current.limit.map { "\($0 / 1_048_576) MiB" } ?? "No limit"
+            } ?? "unknown"
             Text("Library quota · \(used) / \(cap)")
           }.disabled(job != nil || entries == nil)
           Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
@@ -418,9 +415,11 @@ struct Models: View {
           if !pending.isEmpty {
             Section("Unfinished downloads") {
               ForEach(pending) { item in
-                if let pin = item.files.first {
+                if let selection = item.selection, let pin = selection.files.first {
                   Text(pin.url.absoluteString).font(.caption).textSelection(.enabled)
-                  Text("\(item.files.count) files · \(item.files.reduce(UInt64(0)) { $0 + $1.bytes }) bytes total")
+                  let estimate = HubStorageEstimate(selection, modelLimit: modelLimit, availableBytes: diskBytes, library: budget)
+                  Text("\(selection.files.count) files · " + estimate.explanation)
+                  Text("Resume rechecks cached bytes before transferring each file.").font(.caption)
                   Button("Resume download") {
                     start { try await download(pin, companions: Array(item.files.dropFirst())) }
                   }
@@ -509,9 +508,15 @@ struct Models: View {
           if media != nil { media = nil; result = nil; report = nil }
         }
       }
+      .task(id: phase) {
+        if phase == .active && entries != nil { await updateBudget() }
+      }
       .task {
         guard entries == nil else { return }
-        do { try await refresh() } catch { message = error.localizedDescription }
+        do {
+          try await refresh()
+          await updateBudget()
+        } catch { message = error.localizedDescription }
       }
     }
   }
@@ -578,9 +583,7 @@ struct Models: View {
             let pin = try await Task.detached {
               try snapshot.select(filename: file.name, maxBytes: Library.selectionLimit(file.name))
             }.value
-            let report = try await Library.inspect(pin)
             try Task.checkCancellation()
-            storage = report
             plan = pin
           }
         } label: {
@@ -623,7 +626,8 @@ struct Models: View {
     Section("Hugging Face") {
       if let plan {
         Text(plan.url.absoluteString).font(.caption).textSelection(.enabled)
-        Text(storage)
+        Text(HubStorageEstimate(plan, modelLimit: modelLimit, availableBytes: diskBytes, library: budget).explanation)
+          .accessibilityIdentifier("installEstimate")
         if let notice = plan.notice { publisherNotice(notice) }
         Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
         if plan.notice?.restricted != true && plan.url.pathExtension.lowercased() == "nxrtpackage" {
@@ -681,7 +685,6 @@ struct Models: View {
               guard Library.supported(file.filename) else { throw LabError("Select a .nxrtpackage or binary .onnx file.") }
               let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
                                                       filename: file.filename, maxBytes: Library.selectionLimit(file.filename))
-              storage = try await Library.inspect(pin)
               plan = pin
             }
           }
@@ -770,6 +773,15 @@ struct Models: View {
     plan = nil
   }
 
+  private func updateBudget() async {
+    let request = UUID()
+    budgetRequest = request
+    let current = try? await ModelStore.shared.budget(Library.directory)
+    guard budgetRequest == request else { return }
+    budget = current
+    diskBytes = Library.availableBytes()
+  }
+
   private func changeQuota(_ limit: UInt64?) {
     start { try await ModelStore.shared.setLimit(limit, in: Library.directory) }
   }
@@ -778,7 +790,6 @@ struct Models: View {
     let items = try await Library.entries()
     pending = try await Downloads.shared.list()
     entries = items
-    budget = try? await ModelStore.shared.budget(Library.directory)
     select(items.first { $0.id == preferred } ?? items.first)
   }
 
@@ -1091,8 +1102,7 @@ struct Models: View {
       catch is CancellationError {}
       catch { message = error.localizedDescription }
       if let items = try? await Downloads.shared.list() { pending = items }
-      budget = try? await ModelStore.shared.budget(Library.directory)
-      diskBytes = Library.availableBytes()
+      await updateBudget()
     }
   }
 }

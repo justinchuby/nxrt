@@ -599,6 +599,10 @@ extension PlaygroundUITests {
       }
       button.tap()
     }
+    let estimate = app.staticTexts["installEstimate"]
+    if !estimate.waitForExistence(timeout: 3) { app.swipeUp(velocity: .slow) }
+    guard estimate.waitForExistence(timeout: 8) else { return XCTFail(app.debugDescription) }
+    XCTAssertTrue(estimate.label.contains("Fresh install peak · 52286 B"), estimate.label)
     _ = try reviewHubFile(app)
     XCTAssertFalse(app.buttons["Inspect model"].exists)
   }

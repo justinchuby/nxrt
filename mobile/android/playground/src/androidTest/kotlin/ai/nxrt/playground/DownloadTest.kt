@@ -5,6 +5,7 @@ import ai.nxrt.Tensor
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubFile
 import ai.nxrt.HubStorageCandidate
+import ai.nxrt.HubStorageEstimate
 import ai.nxrt.HubSelection
 import ai.nxrt.ModelSource
 import ai.nxrt.ModelStore
@@ -161,6 +162,7 @@ class DownloadTest {
     }
 
     @Test fun storageCandidates() {
+        check(runCatching { HubStorageCandidate.rank(emptyList(), -1, null, null) }.isFailure)
         val digest = "b".repeat(64)
         val files = listOf(HubFile("large", 9, digest), HubFile("missing", 1, null),
             HubFile("small", 3, digest), HubFile("other", 3, digest), HubFile("huge", Long.MAX_VALUE, digest))
@@ -175,6 +177,22 @@ class DownloadTest {
             """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"large","bytes":9,"sha256":"$digest"}""",
             9)
         val report = pin.inspectInstall(6)
+        val small = HubArtifact(
+            """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"small",
+                "bytes":3,"sha256":"${"c".repeat(64)}"}""", 3)
+        val ordered = HubSelection(pin, listOf(small), 12)
+        val reversed = HubSelection(small, listOf(pin), 12)
+        val grouped = HubStorageEstimate(ordered, 10, 17, ModelStore.Budget(5, 8))
+        check(grouped.bytes == 12L && grouped.peakPayloadBytes == 18L)
+        check(grouped.diskShortfall == 1L && grouped.modelShortfall == 2L && grouped.quotaShortfall == 9L)
+        check(grouped.explanation.contains("Needs 9 B more quota"))
+        check(grouped.status == HubStorageCandidate.Status.OverBudget)
+        val missing = HubStorageEstimate(reversed, 12, null, null)
+        check(missing.peakPayloadBytes == 21L && missing.status == HubStorageCandidate.Status.Unknown)
+        check(missing.diskShortfall == null && missing.quotaShortfall == null)
+        val unlimited = ModelStore.Budget(0, null)
+        check(HubStorageEstimate(ordered, 12, 18, unlimited).status == HubStorageCandidate.Status.EstimatedFit)
+        check(HubStorageEstimate(pin, 10, 6, unlimited).diskShortfall == report.shortfallBytes)
         check(ranked[2].diskShortfall == report.shortfallBytes && ranked[2].peakPayloadBytes == report.peakPayloadBytes)
         val unknown = HubStorageCandidate.rank(files, 10, null, null)
         check(unknown.first().status == HubStorageCandidate.Status.Unknown && unknown.first().quotaShortfall == null)
