@@ -361,6 +361,36 @@ missing files, relaunch and leaving the screen during execution. Record OS,
 hardware, configuration, artifact size and observed result. A host pass or
 unsigned device build alone does not verify device execution.
 
+### Standalone SDK startup
+
+After staging the [Apple](apple/README.md) or [Android](android/README.md)
+SDK, run `mobile/apple/check-ios.sh --simulator` or
+`ANDROID_SERIAL=<serial> mobile/android/check-maven.sh` from the repository
+root. Each consumer process emits an `nxrtStartup=` JSON record in nanoseconds.
+[The shared check](check-startup.py) requires a complete series and verifies
+that the total covers all measured phases. It prints milliseconds per variant.
+
+- `initNs` starts before the first SDK version check and includes creating a
+  one-slot host grant. `loadNs` measures opening the local ReLU graph with
+  diagnostics enabled. Both SDKs check the CPU route.
+- `firstResultNs` spans both phases, input setup and the first call through
+  float conversion. `runsNs` keeps that call and eleven subsequent calls in
+  order. The warm median excludes the first. Each result must match exactly.
+- After closing the session, `reloadNs` and `rerunNs` measure opening a new
+  session and running it once in the same process with the same grant.
+
+One local sample per core consumer, SDK 0.1.0-dev.9, all times in ms.
+
+| Target | Init | Load | First call | First result | Warm median | Reload | Rerun |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| iOS 27.2 arm64 simulator | 0.089 | 11.076 | 0.421 | 11.652 | 0.031 | 2.967 | 0.059 |
+| Android 35 arm64 emulator, 16 KiB | 0.681 | 6.301 | 0.259 | 7.296 | 0.006 | 2.092 | 0.018 |
+
+The clocks exclude process launch, asset staging and UI work. SDK calls
+include bridge overhead. The OS file cache may already be warm. Use these
+samples to check the instrumentation only. Platform comparisons, app launch
+latency and device performance require separate controlled measurements.
+
 ### Device UI checks
 
 Use clean simulators or dedicated test devices. The live tests download the
