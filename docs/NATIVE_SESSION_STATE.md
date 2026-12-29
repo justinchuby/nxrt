@@ -271,14 +271,64 @@ when the backend supports the required rewind. A recurrent decoder can keep
 its live cursor for an exact continuation. A shorter token match alone cannot
 reconstruct its earlier state.
 
-Set `GenerateOptions.semantic_prefix_len` on the initial prompt and subsequent
-edits to identify a useful boundary, such as the end of stable instructions.
+Set `GenerateOptions.semantic_prefix_len` to request a checkpoint at a
+useful boundary, such as the end of stable instructions. Later requests
+can [reuse a committed checkpoint](#reuse-a-checkpoint-without-repeating-the-hint)
+without repeating the hint.
 The boundary must leave at least one input row for logits. On eligible Native
 Host graphs an edit can restore all state at this exact cut, even when the
 session already owns the active decoder. The package must permit reuse.
 The snapshot must match the prefix tokens, length, model, physical origin
 and conditioning. This cache skips graphs with hidden kernel progression or
 private proposer state requiring owner retention.
+
+#### Reuse a checkpoint without repeating the hint
+
+Suppose two sessions on the same Native engine share five tokens of
+instructions followed by different questions. The first session requests
+a checkpoint at five. The second sends its full prompt and lets the engine
+find the longest usable prefix. No disk cache is required.
+
+Given two full requests, a loaded engine and a [host-assigned scope](#partitioning-prefix-reuse),
+run the following inside a function returning `anyhow::Result<()>`.
+
+```rust
+use nxrt_engine::SessionPromptMode;
+
+let source = engine.create_native_session_in_scope(scope)?;
+first.options.session_prompt_mode = SessionPromptMode::Full;
+first.options.semantic_prefix_len = Some(5);
+first.options.cold_start = false;
+engine.generate_in_session(source, first)?;
+engine.close_session(source)?;
+
+let peer = engine.create_native_session_in_scope(scope)?;
+second.options.session_prompt_mode = SessionPromptMode::Full;
+second.options.semantic_prefix_len = None;
+second.options.cold_start = false;
+let result = engine.generate_in_session(peer, second)?;
+println!("reused {} prompt tokens", result.prefix_cache_hit_len);
+engine.close_session(peer)?;
+```
+
+With a retained five-token checkpoint, matching inputs and no longer
+candidate, a seven-token request reuses five tokens and evaluates two.
+Use the same options for committed streaming. Setting the hint to
+`None` allows reuse without requesting another recurrent checkpoint.
+Configured RAM/SSD block caching remains independent. To bypass cached
+and live prefixes, set `cold_start = true`.
+
+The lookup leaves at least one prompt token to compute logits. If the
+only stored cuts are three and five and the new prompt has exactly five
+tokens, the engine can start at three. Editing token five also rules out
+the five-token cut. A fork that can still be promoted keeps its inherited
+state even if a longer unrelated checkpoint matches.
+
+Check `engine.recurrent_prefix_cache_stats()` for successful installs and
+publications. Eviction, a different scope, conditioning or insufficient
+rollback space can reduce reuse. A cancelled restore can increment the
+counters while leaving the session version unchanged.
+[Run the CPU tests](validation/state-kv/README.md#check-automatic-recurrent-reuse).
 
 #### Reuse a checkpoint after a prompt edit
 

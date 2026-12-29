@@ -50,7 +50,7 @@ impl PrefixCache {
 
     /// Find the longest cached page list without acquiring references.
     pub fn lookup(&self, tokens: &[TokenId]) -> (usize, Vec<PageId>) {
-        self.longest(tokens, |node| !node.page_ids.is_empty())
+        self.longest(&[], tokens, |node| !node.page_ids.is_empty())
             .map(|(depth, id)| (depth, self.nodes[id].page_ids.clone()))
             .unwrap_or_default()
     }
@@ -131,7 +131,19 @@ impl PrefixCache {
         &mut self,
         tokens: &[TokenId],
     ) -> Option<(usize, Arc<T>)> {
-        let (depth, id) = self.longest(tokens, |node| {
+        self.lookup_snapshot_parts(&[], tokens)
+    }
+
+    /// Search the concatenation of two borrowed slices without copying the
+    /// prompt. The matched length counts both slices. The split is not a
+    /// namespace boundary, so callers framing a scope must check that the
+    /// match covers the entire header and the expected payload.
+    pub fn lookup_snapshot_parts<T: Any + Send + Sync>(
+        &mut self,
+        first: &[TokenId],
+        second: &[TokenId],
+    ) -> Option<(usize, Arc<T>)> {
+        let (depth, id) = self.longest(first, second, |node| {
             node.snapshot.as_ref().is_some_and(|s| s.is::<T>())
         })?;
         self.touch(id);
@@ -141,7 +153,7 @@ impl PrefixCache {
 
     /// Acquire a sequence reference per page. Pair with [Self::release_shared].
     pub fn lookup_shared(&mut self, tokens: &[TokenId], page_table: &mut PageTable) -> PrefixMatch {
-        let Some((depth, id)) = self.longest(tokens, |node| !node.page_ids.is_empty()) else {
+        let Some((depth, id)) = self.longest(&[], tokens, |node| !node.page_ids.is_empty()) else {
             return PrefixMatch::default();
         };
         self.touch(id);
@@ -294,31 +306,47 @@ impl PrefixCache {
     }
 
     fn exact(&self, tokens: &[TokenId]) -> Option<NodeId> {
-        self.longest(tokens, |_| true)
+        self.longest(&[], tokens, |_| true)
             .filter(|(depth, _)| *depth == tokens.len())
             .map(|(_, id)| id)
     }
 
     fn longest(
         &self,
-        tokens: &[TokenId],
+        mut first: &[TokenId],
+        mut second: &[TokenId],
         accepts: impl Fn(&TrieNode) -> bool,
     ) -> Option<(usize, NodeId)> {
         let mut id = ROOT;
-        let mut rest = tokens;
+        let mut depth = 0;
         let mut best = None;
         loop {
             let node = &self.nodes[id];
             if accepts(node) {
-                best = Some((tokens.len() - rest.len(), id));
+                best = Some((depth, id));
             }
-            let Some(&child) = rest.first().and_then(|first| node.children.get(first)) else {
+            let next = first.first().or_else(|| second.first());
+            let Some(&child) = next.and_then(|token| node.children.get(token)) else {
                 break;
             };
-            let Some(tail) = rest.strip_prefix(self.nodes[child].label.as_ref()) else {
+            // A compressed edge can straddle the join. Advance only after
+            // both fragments match, never accepting an incomplete edge.
+            let label = self.nodes[child].label.as_ref();
+            let suffix = if first.is_empty() {
+                label
+            } else {
+                let (left, right) = label.split_at(first.len().min(label.len()));
+                let Some(rest) = first.strip_prefix(left) else {
+                    break;
+                };
+                first = rest;
+                right
+            };
+            let Some(rest) = second.strip_prefix(suffix) else {
                 break;
             };
-            rest = tail;
+            second = rest;
+            depth += label.len();
             id = child;
         }
         best
@@ -407,6 +435,31 @@ mod tests {
 
     fn page_table() -> PageTable {
         PageTable::new(2, 8)
+    }
+
+    #[test]
+    fn radix_split_key_matches_contiguous_lookup_across_compressed_edges() {
+        let mut cache = PrefixCache::new();
+        let key = [1, 2, 3, 4, 5, 6, 7, 8];
+        cache.insert_snapshot(&key[..3], Arc::new(3u32));
+        cache.insert_snapshot(&key[..5], Arc::new(5u64));
+        cache.insert_snapshot(&key, Arc::new(8u32));
+        cache.insert_snapshot(&[1, 2, 3, 4, 9], Arc::new(9u32));
+        for (query, expected) in [
+            (&key[..], Some(8)),
+            (&key[..7], Some(3)),
+            (&key[..2], None),
+            (&[1, 2, 3, 4, 9, 0], Some(5)),
+            (&[1, 2, 3, 4, 5, 6, 0], Some(3)),
+            (&[1, 0, 3, 4, 5], None),
+        ] {
+            let hit = cache.lookup_snapshot::<u32>(query);
+            assert_eq!(hit.as_ref().map(|(depth, _)| *depth), expected);
+            for split in 0..=query.len() {
+                let (a, b) = query.split_at(split);
+                assert_eq!(cache.lookup_snapshot_parts::<u32>(a, b), hit);
+            }
+        }
     }
 
     #[test]

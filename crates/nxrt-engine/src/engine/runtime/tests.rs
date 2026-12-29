@@ -6,6 +6,19 @@ mod amd_dense_coverage;
 #[path = "tests/native_delta.rs"]
 mod native_delta;
 
+fn native_semantic_prefix_key(
+    native: &crate::native_decode::NativeDecodeSession,
+    scope: Option<crate::PrefixCacheScope>,
+    prefix: &[TokenId],
+) -> Vec<TokenId> {
+    let mut words = Default::default();
+    [
+        NativePrefixSnapshot::key_header(native, scope, &mut words),
+        prefix,
+    ]
+    .concat()
+}
+
 #[test]
 fn native_zero_count_rewind_does_not_touch_materialized_state() {
     let mut tokens = (0..10).collect::<Vec<_>>();

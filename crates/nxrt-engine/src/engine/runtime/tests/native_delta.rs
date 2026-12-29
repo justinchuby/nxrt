@@ -1633,6 +1633,24 @@ fn verify_fork_prefix_origin(tiered: bool) -> anyhow::Result<()> {
     if tiered {
         engine.flush_tiered_prefix_cache();
         engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
+    } else {
+        // An unhinted request must also extend the inherited version even
+        // when an unrelated session has published a longer complete cut.
+        let plan = engine.prepare_session_fork(parent, position)?;
+        let automatic = engine.fork_session(plan)?;
+        let mut req = full(pending);
+        req.options.semantic_prefix_len = None;
+        let before = engine.native_recurrent_prefix_stats.lookups;
+        let result = engine.generate_in_session(automatic, req)?;
+        assert_eq!(result.prefix_cache_hit_len, 3);
+        assert_eq!(engine.native_recurrent_prefix_stats.lookups, before);
+        assert!(
+            engine
+                .checkpoint_native_session(automatic)?
+                .fork_point
+                .is_some()
+        );
+        engine.close_session(automatic)?;
     }
     // The fork can export its own longer boundary for unrelated readers.
     let extended = || {
@@ -1869,6 +1887,115 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
 }
 
 #[test]
+fn recurrent_auto_reuse_is_scoped_and_leaves_a_logits_row() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let scope = crate::PrefixCacheScope::new([7; 32]);
+    let full = |ids: &[TokenId]| request(ids.to_vec(), SessionPromptMode::Full);
+    let prompt = [1, 2, 3, 4, 5, 6, 7];
+    // No checkpoint has ever been published. An ordinary request should
+    // not touch the index or split prefill.
+    let fresh = engine.create_native_session_in_scope(scope)?;
+    let expected = engine.generate_in_session(fresh, full(&prompt))?;
+    assert_eq!(engine.native_recurrent_prefix_stats.lookups, 0);
+    engine.close_session(fresh)?;
+    for cut in [3, 5] {
+        let source = engine.create_native_session_in_scope(scope)?;
+        let mut seed = full(&prompt);
+        seed.options.semantic_prefix_len = Some(cut);
+        engine.generate_in_session(source, seed)?;
+        engine.close_session(source)?;
+    }
+    let peer = engine.create_native_session_in_scope(scope)?;
+    let stream = engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(peer),
+        full(&prompt),
+        ToolCallPolicy::Disabled,
+        crate::pipeline::StreamingGenerationControl::new(),
+        None,
+        None,
+    )?;
+    assert_eq!(stream.prefix_cache_hit_len, 5);
+    assert_eq!(stream.timings.unwrap().prompt_tokens, 2);
+    assert_eq!(stream.token_ids, expected.token_ids);
+    let before = engine.native_recurrent_prefix_stats.lookups;
+    let appended = engine.generate_in_session(peer, request(vec![8], SessionPromptMode::Append))?;
+    assert_eq!(appended.prefix_cache_hit_len, 7);
+    assert_eq!(engine.native_recurrent_prefix_stats.lookups, before);
+
+    // The five-token checkpoint lacks logits. A five-token prompt must
+    // use the complete three-token cut and evaluate both remaining rows.
+    let short = engine.generate_in_session(peer, full(&prompt[..5]))?;
+    assert_eq!(short.prefix_cache_hit_len, 3);
+    assert_eq!(short.timings.unwrap().prompt_tokens, 2);
+    let mut cold = full(&prompt[..5]);
+    cold.options.cold_start = true;
+    let id = engine.create_native_session_in_scope(scope)?;
+    let oracle = engine.generate_in_session(id, cold)?;
+    assert_eq!(oracle.prefix_cache_hit_len, 0);
+    assert_eq!(oracle.token_ids, short.token_ids);
+    let other = engine.create_native_session_in_scope(crate::PrefixCacheScope::new([8; 32]))?;
+    let default = engine.create_session()?;
+    for id in [other, default] {
+        let result = engine.generate_in_session(id, full(&prompt))?;
+        assert_eq!(result.prefix_cache_hit_len, 0);
+        assert_eq!(result.token_ids, expected.token_ids);
+    }
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
+    Ok(())
+}
+
+#[test]
+fn recurrent_auto_reuse_restores_the_original_turn_on_cancel() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let prompt = [1, 2, 3, 4, 5, 6, 7];
+    let full = || request(prompt.to_vec(), SessionPromptMode::Full);
+    let mut seed = full();
+    seed.options.semantic_prefix_len = Some(5);
+    let source = engine.create_session()?;
+    let expected = engine.generate_in_session(source, seed)?;
+    engine.close_session(source)?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(vec![1, 2, 8], SessionPromptMode::Full))?;
+    let version = engine.native_session_version(id)?;
+    let original = engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .snapshot_past()?
+        .host_contents();
+    let cancel = crate::GenerationControl::new();
+    let stop = cancel.clone();
+    let control = cancel.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_native_at_version(version, full(), Some(control))
+        .unwrap_err();
+    assert!(error.is::<crate::GenerationCancelled>(), "{error:#}");
+    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 5);
+    assert_eq!(engine.native_session_version(id)?, version);
+    assert!(
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .snapshot_past()?
+            .host_contents()
+            == original
+    );
+    let retry = engine.generate_native_at_version(version, full(), None)?;
+    assert_eq!(retry.prefix_cache_hit_len, 5);
+    assert_eq!(retry.token_ids, expected.token_ids);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
+    Ok(())
+}
+
+#[test]
 fn recurrent_joint_prefix_retries_blocks_when_radix_undo_is_refused() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::MemoryGovernor;
@@ -1973,14 +2100,19 @@ fn recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit() -> anyh
     let fresh = engine.generate_in_session(first, full(Some(4)))?;
     engine.close_session(first)?;
     engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
-    for len in [7, 10] {
+    for (len, hit) in [(7, 4), (10, 6)] {
         let peer = engine.create_session()?;
-        engine.generate_in_session(
+        let result = engine.generate_in_session(
             peer,
             request(prompt[..len].to_vec(), SessionPromptMode::Full),
         )?;
+        assert_eq!(result.prefix_cache_hit_len, hit);
         engine.close_session(peer)?;
     }
+    // The first block producer started at the existing four-row cut.
+    assert_eq!(engine.native_recurrent_prefix_stats.hits, 1);
+    let baseline = engine.native_recurrent_prefix_stats.restored_tokens;
+    assert_eq!(baseline, 4);
     engine.flush_tiered_prefix_cache();
     let id = engine.create_session()?;
     engine.generate_in_session(id, request(prompt[..3].to_vec(), SessionPromptMode::Full))?;
@@ -2009,7 +2141,10 @@ fn recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit() -> anyh
     assert!(err.is::<crate::GenerationCancelled>(), "{err:#}");
     assert_eq!(store.stats().restored_tokens, 6);
     assert_eq!(store.stats().ssd_hits, 1);
-    assert_eq!(engine.native_recurrent_prefix_stats.hits, 0);
+    assert_eq!(
+        engine.native_recurrent_prefix_stats.restored_tokens,
+        baseline
+    );
     assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
     assert_eq!(engine.native_session_version(id)?, base);
     let native = engine.native_session.as_mut().unwrap();
@@ -2037,7 +2172,10 @@ fn recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit() -> anyh
     assert_eq!(result.prefix_cache_hit_len, 7);
     assert_eq!(result.token_ids, fresh.token_ids);
     assert_eq!(store.stats().lookups, lookups);
-    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 7);
+    assert_eq!(
+        engine.native_recurrent_prefix_stats.restored_tokens - baseline,
+        7
+    );
     Ok(())
 }
 
@@ -2056,7 +2194,10 @@ fn recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix() -> 
     let store = tiered_store(&engine, &dir.path().join("cache"))?;
     engine.tiered_prefix_store = Some(store.clone());
     let source = engine.create_session()?;
-    engine.generate_in_session(source, full(5, None))?;
+    let seeded = engine.generate_in_session(source, full(5, None))?;
+    assert_eq!(seeded.prefix_cache_hit_len, 4);
+    let baseline = engine.native_recurrent_prefix_stats.restored_tokens;
+    assert_eq!(baseline, 4);
     engine.close_session(source)?;
 
     let stream = engine.create_session()?;
@@ -2084,7 +2225,10 @@ fn recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix() -> 
     let replay = engine.generate_in_session(peer, full(5, Some(6)))?;
     assert_eq!(replay.prefix_cache_hit_len, 6);
     assert_eq!(store.stats().lookups, lookups);
-    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 6);
+    assert_eq!(
+        engine.native_recurrent_prefix_stats.restored_tokens - baseline,
+        6
+    );
 
     // The edit invalidates both copies of six. Restore the complete
     // four-row cut and recompute every dependent row, including 6 and 7.
@@ -2092,7 +2236,10 @@ fn recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix() -> 
     assert_eq!(edit.prefix_cache_hit_len, 4);
     assert_eq!(store.stats().lookups, lookups + 1);
     assert_eq!(store.stats().restored_tokens, 6);
-    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 10);
+    assert_eq!(
+        engine.native_recurrent_prefix_stats.restored_tokens - baseline,
+        10
+    );
     let mut cold = full(8, Some(6));
     cold.options.cold_start = true;
     let reference = engine.create_session()?;
@@ -2565,12 +2712,14 @@ fn recurrent_live_prefix_stream_uses_the_longer_cut_in_both_directions() -> anyh
 
     // The first stream extends its live five rows past a shorter shared
     // checkpoint. Only after commit can the second stream reuse all six.
-    for (live, reused, hits) in [(5, 5, 0), (3, 6, 1)] {
+    for (live, initial, reused, hits) in [(5, 3, 5, 0), (3, 0, 6, 1)] {
         let id = engine.create_session()?;
-        engine.generate_in_session(
+        let seeded = engine.generate_in_session(
             id,
             request(prompt[..live].to_vec(), SessionPromptMode::Full),
         )?;
+        assert_eq!(seeded.prefix_cache_hit_len, initial);
+        let before = engine.native_recurrent_prefix_stats.hits;
         let result = engine.generate_committed_stream_with_tool_policy_callbacks(
             Some(id),
             full.clone(),
@@ -2586,7 +2735,7 @@ fn recurrent_live_prefix_stream_uses_the_longer_cut_in_both_directions() -> anyh
             (timings.cached_prompt_tokens, timings.prompt_tokens),
             (reused, prompt.len() - reused)
         );
-        assert_eq!(engine.native_recurrent_prefix_stats.hits, hits);
+        assert_eq!(engine.native_recurrent_prefix_stats.hits - before, hits);
         assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
     }
     Ok(())

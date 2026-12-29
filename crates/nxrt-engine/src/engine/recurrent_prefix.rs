@@ -14,6 +14,33 @@ pub(super) struct NativePrefixSnapshot {
 }
 
 impl NativePrefixSnapshot {
+    /// Frame the scope, loaded artifact and conditioning before the borrowed
+    /// tokens. Each optional 32-byte identity has a separate presence word.
+    /// The physical origin still guards reuse when file identity is disabled.
+    pub(super) fn key_header<'a>(
+        native: &crate::native_decode::NativeDecodeSession,
+        scope: Option<crate::PrefixCacheScope>,
+        words: &'a mut [TokenId; 3 * (1 + 8)],
+    ) -> &'a [TokenId] {
+        let conditioning = native.conditioning_identity();
+        let mut len = 0;
+        for identity in [
+            scope.as_ref().map(crate::PrefixCacheScope::as_bytes),
+            native.state_identity.as_ref(),
+            conditioning.as_ref().map(|identity| identity.bytes()),
+        ] {
+            words[len] = u32::from(identity.is_some());
+            len += 1;
+            if let Some(bytes) = identity {
+                for &word in bytes.as_chunks::<4>().0 {
+                    words[len] = u32::from_le_bytes(word);
+                    len += 1;
+                }
+            }
+        }
+        &words[..len]
+    }
+
     pub(super) fn capture(
         native: &mut crate::native_decode::NativeDecodeSession,
         memory: &dyn MemoryGovernor,
@@ -67,13 +94,31 @@ impl PressureResponder for IdlePrefixes {
 /// Allocate the radix tree and enroll it only on first publication. The
 /// registry retains a weak reference and never keeps the engine alive.
 #[derive(Default)]
-pub(crate) struct RecurrentPrefixes(Option<(Arc<IdlePrefixes>, PressureRegistration)>);
+pub(crate) struct RecurrentPrefixes {
+    index: Option<(Arc<IdlePrefixes>, PressureRegistration)>,
+    // Eviction can only lower the actual maximum. A stale upper bound
+    // costs a lookup but never authorizes reuse.
+    max_published: usize,
+}
 
 impl RecurrentPrefixes {
+    pub(super) fn may_improve(&self, live: usize) -> bool {
+        self.max_published > live
+    }
+
+    #[cfg(test)]
     pub(super) fn lookup(&self, key: &[TokenId]) -> Option<(usize, Arc<NativePrefixSnapshot>)> {
-        let (idle, _) = self.0.as_ref()?;
+        self.lookup_parts(&[], key)
+    }
+
+    pub(super) fn lookup_parts(
+        &self,
+        header: &[TokenId],
+        tokens: &[TokenId],
+    ) -> Option<(usize, Arc<NativePrefixSnapshot>)> {
+        let (idle, _) = self.index.as_ref()?;
         // Return a pin and drop the guard before restoring or claiming memory.
-        idle.0.lock().ok()?.lookup_snapshot(key)
+        idle.0.lock().ok()?.lookup_snapshot_parts(header, tokens)
     }
 
     pub(super) fn insert(
@@ -82,7 +127,7 @@ impl RecurrentPrefixes {
         key: &[TokenId],
         snapshot: Arc<NativePrefixSnapshot>,
     ) -> anyhow::Result<()> {
-        let (idle, _) = match &self.0 {
+        let (idle, _) = match &self.index {
             Some(pair) => pair,
             None => {
                 let registry = memory.pressure_registry(Tier::Host)
@@ -91,9 +136,10 @@ impl RecurrentPrefixes {
                 let idle = Arc::new(IdlePrefixes::default());
                 let responder: Arc<dyn PressureResponder> = idle.clone();
                 let registration = registry.register(&responder)?;
-                self.0.insert((idle, registration))
+                self.index.insert((idle, registration))
             }
         };
+        let rows = snapshot.snapshot.len();
         idle.0
             .lock()
             .map_err(|_| {
@@ -102,6 +148,7 @@ impl RecurrentPrefixes {
                 )
             })?
             .insert_snapshot(key, snapshot);
+        self.max_published = self.max_published.max(rows);
         Ok(())
     }
 }

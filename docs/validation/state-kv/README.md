@@ -50,6 +50,25 @@ and can roll back to three. The test also checks equal-length candidates
 with and without enough rollback space. A usable in-memory checkpoint wins
 the tie without a block read.
 
+## Check automatic recurrent reuse
+
+Run the [two-session example](../../NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint)
+against the bundled hybrid decoder and check the underlying radix lookup.
+
+```sh
+bazelisk test //:nxrt-engine-test //:nxrt-kv-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=recurrent_auto_reuse_ --test_arg=radix_split_key_ \
+  --test_output=all --nocache_test_results
+```
+
+Expect two Engine passes and one KV pass. A stream can reuse five of
+seven rows after the source session closes. A five-token prompt can
+reuse three. Other scopes and cold starts miss. Cancelling before commit
+restores the original version and tensor contents. The index test checks
+every possible split between an identity header and borrowed tokens,
+including splits inside compressed edges.
+
 ## Check recurrent checkpoint ownership
 
 Run [the two-session example](../../NATIVE_SESSION_STATE.md#reuse-a-recurrent-checkpoint-under-memory-pressure)
