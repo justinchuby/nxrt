@@ -1,5 +1,7 @@
 package ai.nxrt.playground
 
+import ai.nxrt.Session
+import ai.nxrt.Tensor
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubFile
 import ai.nxrt.HubStorageCandidate
@@ -179,6 +181,66 @@ class DownloadTest {
         val changed = HubStorageCandidate.rank(files, 10, 18, ModelStore.Budget(0, null)) { 10 }
         check(changed[2].status == HubStorageCandidate.Status.EstimatedFit)
         check(changed.last().restriction == HubStorageCandidate.Restriction.FormatLimit)
+    }
+
+    @Test fun failedUpdatePreservesInstalledRevision() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "revision").toFile()
+        try {
+            val bytes = context.assets.open("external.nxrtpackage").use { it.readBytes() }
+            val sidecar = "{}".encodeToByteArray()
+            fun pin(revision: String, name: String, payload: ByteArray): HubArtifact {
+                val hash = java.security.MessageDigest.getInstance("SHA-256").digest(payload)
+                    .joinToString("") { "%02x".format(it) }
+                return HubArtifact(
+                    """{"repository":"test/model","revision":"${revision.repeat(40)}","filename":"$name","bytes":${payload.size},"sha256":"$hash"}""",
+                    limit)
+            }
+            val old = pin("a", "model.nxrtpackage", bytes)
+            val next = pin("b", "model.nxrtpackage", bytes)
+            val config = pin("b", "config.json", sidecar)
+            fun store(interrupt: Boolean = false, corrupt: Boolean = false) = Downloads(directory) { artifact ->
+                object : ModelSource by artifact {
+                    override fun stage(directory: File, policy: StagingPolicy, progress: (Long, Long?) -> Unit,
+                                       checkCancelled: () -> Unit): File {
+                        val companion = artifact.filename == config.filename
+                        if (companion && interrupt) throw java.io.IOException("Transfer interrupted")
+                        artifact.file(directory).writeBytes(if (companion) sidecar else bytes)
+                        if (companion && corrupt) next.file(directory).writeBytes(ByteArray(bytes.size))
+                        return artifact.open(directory)
+                    }
+                }
+            }
+            val root = store().install(old, emptyList()) { _, _ -> }
+            fun verifyOld() {
+                check(ModelStore.roots(directory).single() == root)
+                check(ModelStore.budget(directory).charged == old.bytes)
+                val saved = HubSelection.restore(File(root, "hub.json").readText(), limit)
+                check(saved.files.single().descriptor == old.descriptor)
+                Session.open(saved.open(root).single().absolutePath).use { session ->
+                    val input = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
+                    check(session.run(mapOf("X" to input), listOf("Y")).getValue("Y").toFloatArray().single() == 5f)
+                }
+            }
+            suspend fun update(source: Downloads) = source.install(next, listOf(config)) { _, _ -> }
+            ModelStore.setLimit(directory, old.bytes)
+            check(runCatching { update(store()) }.exceptionOrNull()?.message?.contains("quota") == true)
+            verifyOld()
+            ModelStore.setLimit(directory, old.bytes + next.bytes + config.bytes)
+            check(runCatching { update(store(interrupt = true)) }.exceptionOrNull() is java.io.IOException)
+            verifyOld()
+            check(runCatching { update(store(corrupt = true)) }.isFailure)
+            verifyOld()
+            val retry = store()
+            val saved = retry.list().single().files
+            val replacement = retry.install(saved.first(), saved.drop(1)) { _, _ -> }
+            check(ModelStore.roots(directory).toSet() == setOf(root, replacement))
+            val restored = HubSelection.restore(File(replacement, "hub.json").readText(), limit)
+            check(restored.files.first().descriptor == next.descriptor && restored.open(replacement).size == 2)
+            check(retry.list().isEmpty())
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun resumeOffline() = runBlocking {

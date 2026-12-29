@@ -169,6 +169,10 @@ internal class Downloads(private val directory: File, private val source: (HubAr
             bytes.value = completed
         }
         task.ensureActive()
+        // A later source can change an earlier payload in the shared stage.
+        // Validate the complete snapshot before publishing any of it.
+        selection.open(root)
+        task.ensureActive()
         // A verified file can bypass a stale partial from a previous attempt.
         // Keep the journal through cancellation, never in the published model.
         val journal = File(root, ".transfers").toPath()
