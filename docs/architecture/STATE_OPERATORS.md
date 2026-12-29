@@ -2109,6 +2109,17 @@ the 3-row result remains selectable. Dropping both returns the snapshot
 credit. `slot_retention()` measures actual pinned backing beyond the base
 and tip, excluding output tensors and recovery records.
 
+To [preview a budget](../STATEFUL_INFERENCE.md#preview-which-steps-fit),
+`earliest_retained_within` considers saved versions in reverse order of
+their last use. Each surviving pin serves the last available step at or
+before its displacement, either directly or as the anchor of a prefix.
+Only earlier choices can also need it. Start with the union of the base
+and tip, then count each additional storage unit once. The first pin
+over budget rules out that step and every earlier start of the suffix.
+This keeps the decision atomic across slots without reconstructing any
+state. The caller still chooses which steps to release. A store that
+cannot report backing can decline the query without invalidating the writer.
+
 The FP32 page store checks the full interval under the same cache loan as
 the fork. A missing row, failed fork or cancelled writer discards all
 private work. Each slot must reach the same selected invocation before

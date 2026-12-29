@@ -10,6 +10,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
 | A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
+| A fixed memory budget for rewind points | [Preview which steps fit](#preview-which-steps-fit) before releasing anything |
 | A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
@@ -625,6 +626,58 @@ A snapshot can share all its pages, and an earlier prefix may still need
 a later snapshot. Check the [recovery rules](architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
 before reducing `limit_snapshots`. For an ordered stream that must deliver
 every accepted output, use [workflow turns](genai/AUTHORING_GUIDE.md#release-workers-after-scoring).
+
+### Preview which steps fit
+
+Suppose you want to keep as many recent choices as possible. Given an
+extra byte budget, `earliest_retained_within` finds the earliest choice
+you can keep **together with every later retained choice**. It leaves the
+attempt untouched. If you still need an older step, you can change the
+budget or keep a different subset before releasing anything.
+
+```rust
+use nxrt_session::state::SlotTrajectory;
+
+pub fn keep_recent(
+    attempt: SlotTrajectory,
+    extra_bytes: u64,
+) -> anyhow::Result<SlotTrajectory> {
+    let first = attempt.earliest_retained_within(extra_bytes)?;
+    Ok(attempt.retain_steps(|step| step >= first)?)
+}
+```
+
+In the [two-slot CPU example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs),
+each slot uses 16 bytes per row. At step 3 the slots have four and five
+rows. Keeping step 3 costs 144 bytes. You must be able to restore both.
+
+| Extra bytes | Steps that fit when 1, 2, 3 and 4 are available |
+| ---: | --- |
+| 0–143 | 4 |
+| 144–255 | 3, 4 |
+| 256–335 | 2, 3, 4 |
+| 336 or more | 1, 2, 3, 4 |
+
+If you dropped step 2, then 224 bytes buys steps 1, 3 and 4. A shared
+page already held by the base or latest state costs zero extra bytes.
+An otherwise discarded snapshot may still be needed to recover a prefix.
+The budget excludes outputs, workspace and any new allocations needed
+to publish a choice. Other branches may still hold the released pages.
+Repeat the query after advancing. It reserves no memory and does not
+change the snapshot count limit.
+
+Use the same methods on `ManagedTrajectory`. For a package that must
+deliver outputs in order, [budget workflow workers](genai/AUTHORING_GUIDE.md#release-workers-after-scoring)
+instead. Run both CPU examples and the prefix case with
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=retention_budget_ \
+  --test_arg=tensor_projection_ends_the_chain \
+  --test_arg=mixed_trajectory_retains_fixed_versions \
+  --test_output=all
+```
 
 ## Run a workflow
 

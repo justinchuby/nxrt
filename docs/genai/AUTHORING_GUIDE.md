@@ -398,6 +398,30 @@ and 0 → 0 with shared pages. Both runs recover Host headroom for a new
 grant because the workers also hold recurrent state. The slot counters
 exclude tensor carries and outputs. Use the allocator to admit new work.
 
+To choose by budget, preview the most recent workers that fit before
+calling `retain_turns`. The query returns `None` before the first turn.
+With workers at turns 1, 3 and 4, the same dense example can keep 3
+and 4 for 96 extra bytes. Publishing turn 3 still delivers outputs 1–3.
+
+```rust
+use nxrt_engine::managed::{SlotScope, WorkflowAttempt};
+
+pub fn keep_recent_workers(
+    attempt: WorkflowAttempt<'_>,
+    extra_bytes: u64,
+) -> anyhow::Result<WorkflowAttempt<'_>> {
+    let Some(first) = attempt.earliest_retained_within(SlotScope::All, extra_bytes)? else {
+        return Ok(attempt);
+    };
+    Ok(attempt.retain_turns(|turn| turn >= first)?)
+}
+```
+
+Use `SlotScope::Group("history")` or `SlotScope::Slot("right")` to price
+only that group's or slot's opaque storage. Releasing a worker always
+releases the whole turn's rewind point. Use `All` to budget every opaque
+slot together. See [what the byte budget covers](../STATEFUL_INFERENCE.md#preview-which-steps-fit).
+
 Run the [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 on CPU with no model download.
 

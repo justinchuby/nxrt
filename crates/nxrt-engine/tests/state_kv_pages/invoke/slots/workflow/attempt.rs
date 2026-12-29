@@ -1090,6 +1090,62 @@ fn sparse_workflow_keeps_all_outputs_and_only_selected_workers() -> anyhow::Resu
 }
 
 #[test]
+fn retention_budget_preserves_ordered_outputs_at_sparse_turns() -> anyhow::Result<()> {
+    use nxrt_engine::managed::SlotScope;
+    let store = pool(32)?;
+    for paged in [false, true] {
+        let owner = if paged {
+            KvOwner::with_store(12.try_into()?, Arc::new(store.clone()))
+        } else {
+            KvOwner::dense(12.try_into()?)
+        };
+        let mut p = program(&owner)?;
+        let mut state = p.start(&[])?;
+        let mut attempt = p.attempt(&mut state, 4.try_into()?, GenerationControl::new())?;
+        assert_eq!(attempt.earliest_retained_within(SlotScope::All, 0)?, None);
+        let inputs = [1., 2., 4., 8.];
+        for delta in inputs {
+            attempt = attempt.advance(&mut p, step_inputs(Some(delta), 1)?)?;
+        }
+        let attempt = attempt.retain_turns(|t| t.get() != 2)?;
+        let earliest = |scope, bytes| -> anyhow::Result<_> {
+            Ok(attempt
+                .earliest_retained_within(scope, bytes)?
+                .unwrap()
+                .get())
+        };
+        assert!(earliest(SlotScope::Slot("absent"), 0).is_err());
+        assert_eq!(earliest(SlotScope::All, 95)?, if paged { 1 } else { 4 });
+        assert_eq!(earliest(SlotScope::All, 128)?, 1);
+        assert_eq!(
+            earliest(SlotScope::Group("history"), 96)?,
+            if paged { 1 } else { 3 }
+        );
+        assert_eq!(
+            earliest(SlotScope::Slot("right"), 48)?,
+            if paged { 1 } else { 3 }
+        );
+        let budget = if paged { 0 } else { 96 };
+        let first = attempt
+            .earliest_retained_within(SlotScope::All, budget)?
+            .unwrap();
+        let attempt = attempt.retain_turns(|t| t >= first)?;
+        assert_eq!(
+            attempt.slot_retention(SlotScope::All)?.additional_bytes(),
+            budget
+        );
+        let outputs = attempt.publish(3.try_into()?)?;
+        assert_eq!(outputs.len(), 3);
+        for (i, output) in outputs.iter().enumerate() {
+            check_output(output, &inputs[..=i], i + 1)?;
+        }
+        history(&state, &[1., 3., 7.])?;
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn pruning_workflow_workers_refunds_headroom_and_preserves_outputs() -> anyhow::Result<()> {
     use nxrt_engine::{ProcessorAllocationRole, managed::SlotScope};
 
@@ -1214,6 +1270,11 @@ fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyho
     let attempt = staged(&mut p, &mut state, control.clone())?;
     assert!(control.cancel());
     assert!(attempt.latest_retained_at_or_before(2).is_err());
+    assert!(
+        attempt
+            .earliest_retained_within(nxrt_engine::managed::SlotScope::All, 0)
+            .is_err()
+    );
     assert!(
         attempt
             .slot_retention(nxrt_engine::managed::SlotScope::All)

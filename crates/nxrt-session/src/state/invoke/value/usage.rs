@@ -149,6 +149,28 @@ impl StateStorageUsage {
         })
     }
 
+    /// Walk saved pins in caller priority order. Return the first label
+    /// whose inclusion would exceed the additional backing budget relative
+    /// to `live`. To keep groups whole, give consecutive pins in a group
+    /// the same label and exclude the entire first over-budget group.
+    /// Stops at that pin. This neither reserves storage nor drops any pin.
+    pub fn first_over_budget<'a, K>(
+        live: impl IntoIterator<Item = &'a StateValue>,
+        saved: impl IntoIterator<Item = (K, &'a StateValue)>,
+        max_additional_bytes: u64,
+    ) -> Result<Option<K>> {
+        let mut units = StateStorageUnits::default();
+        let live = units.include(live)?;
+        for (label, pin) in saved {
+            let combined = units.include([pin])?;
+            let retention = StateStorageRetention { live, combined };
+            if retention.additional_bytes() > max_additional_bytes {
+                return Ok(Some(label));
+            }
+        }
+        Ok(None)
+    }
+
     /// Additional backing an independent copy of every reference would
     /// require at the same capacity. This is not a cumulative traffic count.
     pub fn saved_bytes(&self) -> u64 {

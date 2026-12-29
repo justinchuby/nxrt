@@ -287,10 +287,15 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
         [8.]
     );
     // The fixed snapshot at step 1 is still needed by step 2.
+    let bytes = attempt.slot_retention()?.additional_bytes();
+    assert!(bytes > 0);
+    assert_eq!(attempt.earliest_retained_within(bytes)?.get(), 1);
+    assert_eq!(attempt.earliest_retained_within(bytes - 1)?.get(), 3);
     let attempt = attempt.retain_steps(|step| step.get() == 2)?;
     assert!(attempt.inspect(1.try_into()?).is_err());
     assert_eq!(attempt.retained_snapshots(), 1);
-    assert!(attempt.slot_retention()?.additional_bytes() > 0);
+    assert_eq!(attempt.slot_retention()?.additional_bytes(), bytes);
+    assert_eq!(attempt.earliest_retained_within(bytes)?.get(), 2);
     let cut = attempt.publish(2.try_into()?)?;
     let state = cut.state.get();
     verify(state.get("carry")?.export_fields()?, 5., 3., 1);
