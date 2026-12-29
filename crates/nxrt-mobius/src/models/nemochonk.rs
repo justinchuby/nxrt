@@ -252,10 +252,19 @@ impl NemoChonk {
         }
     }
 
+    // Reads and writes of the same stream version share the lane-major view.
+    fn flat_streams(&self, op: &mut OpBuilder<'_>, streams: &Value) -> Result<Value> {
+        let mut key = b"nemochonk/lanes".to_vec();
+        key.extend_from_slice(&self.def.lanes.to_le_bytes());
+        op.memo_value(streams, key, |op| {
+            op.reshape_to(streams, &[-1, self.def.lanes as i64])
+        })
+    }
+
     fn read(&self, op: &mut OpBuilder<'_>, streams: &Value, weight: &str) -> Result<Value> {
         let raw = nn::read_parameter(op, &self.param(weight)?, DataType::Float32)?;
         let w = op.reshape_to(&raw, &[self.def.lanes as i64, 1])?;
-        let flat = op.reshape_to(streams, &[-1, self.def.lanes as i64])?;
+        let flat = self.flat_streams(op, streams)?;
         let dot = op.gemm(&flat, &w)?;
         op.reshape_to(&dot, &[1, -1, self.def.hidden as i64])
     }
@@ -269,7 +278,7 @@ impl NemoChonk {
     ) -> Result<Value> {
         let mix = nn::read_parameter(op, &self.param(&spec.mix)?, DataType::Float32)?;
         let mix = op.reshape_to(&mix, &[self.def.lanes as i64, self.def.lanes as i64])?;
-        let flat = op.reshape_to(streams, &[-1, self.def.lanes as i64])?;
+        let flat = self.flat_streams(op, streams)?;
         let mixed = op.matmul_transposed_rhs(&flat, &mix)?;
         let w = nn::read_parameter(op, &self.param(&spec.write)?, DataType::Float32)?;
         let w = op.reshape_to(&w, &[1, self.def.lanes as i64])?;

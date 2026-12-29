@@ -7,6 +7,9 @@
 //!   `muse-spark`, `laguna`, `grovemoe`, `minimax-01`, `minimax-m3`,
 //!   `k2-horizon`, `beam`, `ergo`, `inkling2`, `plamo2`, `zaya1`,
 //!   `clover_moe`, `clef`.
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
@@ -179,7 +182,10 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
         assert!(resolved.is_wavtokenizer());
         let built = resolved.build_wavtokenizer(default_limits()).unwrap();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+            .model_graph_with_keyed_weights(
+                quality::checked(built.graph),
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
             .external_weight_mapping_admission(policy)
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
@@ -234,7 +240,10 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
         let resolved = gguf::resolve(&group, default_opts(), None).unwrap();
         let built = resolved.build_encoder(default_limits()).unwrap();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+            .model_graph_with_keyed_weights(
+                quality::checked(built.graph),
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
             .external_weight_mapping_admission(policy)
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
@@ -290,7 +299,10 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
         let resolved = gguf::resolve(&group, default_opts(), None).unwrap();
         let built = resolved.build_encoder(default_limits()).unwrap();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+            .model_graph_with_keyed_weights(
+                quality::checked(built.graph),
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
             .external_weight_mapping_admission(policy.clone())
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
@@ -310,7 +322,7 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
             .unwrap();
         let mut emb_session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                built_emb.graph,
+                quality::checked(built_emb.graph),
                 vec![KeyedWeightFile::gguf_source(source2)],
             )
             .external_weight_mapping_admission(policy)
@@ -388,7 +400,10 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
         assert!(resolved.has_t5_decoder());
         let dec = resolved.build_t5_decoder(default_limits()).unwrap();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(dec.graph, vec![KeyedWeightFile::gguf_source(source)])
+            .model_graph_with_keyed_weights(
+                quality::checked(dec.graph),
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
             .external_weight_mapping_admission(policy)
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
@@ -465,7 +480,10 @@ fn run_causal_prefill_and_decode(
         .position(|n| n == "present.0.value")
         .unwrap_or_else(|| panic!("{arch} missing present.0.value in {out_names:?}"));
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
@@ -1069,7 +1087,10 @@ fn muse_glimmer_matches_reference_graph_on_native_cpu() {
             .position(|&v| graph.value(v).name.as_deref() == Some("logits"))
             .expect("logits output");
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
+            .model_graph_with_keyed_weights(
+                quality::checked(graph),
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
             .external_weight_mapping_admission(policy.clone())
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()

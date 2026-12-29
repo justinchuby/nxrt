@@ -5,6 +5,9 @@
 //! 2. Exact scalar f64 numerical parity on BERT and T5 relative-position bias
 //! 3. T5 encoder + cross-attention causal decoder with KV cache updates
 //! 4. Masked diffusion full-sequence logits (`dream`, `llada`, `llada-moe`, `rnd1`)
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
@@ -148,7 +151,10 @@ fn run_encoder_and_verify_bidirectional(
     assert_eq!(built.output_dim, expected_out_dim, "{label} output_dim");
 
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            quality::checked(built.graph),
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
@@ -623,7 +629,7 @@ fn all_13_non_causal_encoders_execute_bidirectionally() {
             assert_eq!(dec.decoder_start_token_id, Some(0));
             let mut session = InferenceSession::builder()
                 .model_graph_with_keyed_weights(
-                    dec.graph,
+                    quality::checked(dec.graph),
                     vec![KeyedWeightFile::gguf_source(source)],
                 )
                 .external_weight_mapping_admission(policy)

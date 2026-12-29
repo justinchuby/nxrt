@@ -13,6 +13,7 @@ pub mod raster_mlp_projector;
 pub mod raster_patch_stem;
 pub mod scaled_patch_encoder;
 
+use super::dense::{Rotary, RotaryLayout};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -1266,7 +1267,13 @@ fn expand_tokens(
 fn make_shape(op: &mut OpBuilder<'_>, scalars: &[Input<'_>]) -> Result<Value> {
     let vectors = scalars
         .iter()
-        .map(|&x| op.onnx("Unsqueeze", &[x, Input::Ints(&[0])], &[]))
+        .map(|&x| match x {
+            Input::I64(n) => op.literal_value(Input::Ints(&[n])),
+            Input::Value(v) => op.memo_value(v, b"clip.grid.vector".to_vec(), |op| {
+                op.onnx("Unsqueeze", &[x, Input::Ints(&[0])], &[])
+            }),
+            _ => op.onnx("Unsqueeze", &[x, Input::Ints(&[0])], &[]),
+        })
         .collect::<Result<Vec<_>>>()?;
     let inputs: Vec<_> = vectors.iter().map(Input::Value).collect();
     op.onnx("Concat", &inputs, &[("axis", Attribute::Int(0))])
@@ -1377,16 +1384,6 @@ fn build_2d_rope_tables(
             )?;
         }
     }
-    let cos = op.onnx(
-        "Unsqueeze",
-        &[Input::Value(&cos), Input::Ints(&[0, 1])],
-        &[],
-    )?;
-    let sin = op.onnx(
-        "Unsqueeze",
-        &[Input::Value(&sin), Input::Ints(&[0, 1])],
-        &[],
-    )?;
     Ok((cos, sin))
 }
 
@@ -1400,199 +1397,106 @@ enum RopeMode {
     Interleaved,
 }
 
-fn apply_vision_rope(
-    op: &mut OpBuilder<'_>,
-    x: &Value,
-    cos: &Value,
-    sin: &Value,
-    head_dim: i64,
-    mode: RopeMode,
-) -> Result<Value> {
-    // x: [B, H, S, D], cos/sin: [1, 1, S, D/2]
-    let half = head_dim / 2;
-    let quarter = head_dim / 4;
-    match mode {
-        RopeMode::GgmlVision => {
-            // Pairs `(i, i + D/2)` across full head width D, matching GGML_ROPE_TYPE_VISION.
-            let x1 = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(x),
-                    Input::Ints(&[0]),
-                    Input::Ints(&[half]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let x2 = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(x),
-                    Input::Ints(&[half]),
-                    Input::Ints(&[head_dim]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let a = op.mul(&x1, cos)?;
-            let b = op.mul(&x2, sin)?;
-            let r1 = op.sub(&a, &b)?;
-            let c = op.mul(&x2, cos)?;
-            let d = op.mul(&x1, sin)?;
-            let r2 = op.add(&c, &d)?;
-            op.onnx(
-                "Concat",
-                &[Input::Value(&r1), Input::Value(&r2)],
-                &[("axis", Attribute::Int(-1))],
-            )
+struct VisionRope {
+    phases: Vec<(Value, Value)>,
+    layout: RotaryLayout,
+}
+
+impl VisionRope {
+    fn new(
+        op: &mut OpBuilder<'_>,
+        input: &Value,
+        cos: Value,
+        sin: Value,
+        mode: RopeMode,
+        width: usize,
+    ) -> Result<Self> {
+        // Pre-indexed ONNX caches require the actual batch, even though all
+        // images in the batch use the same grid. Expand only the batch axis.
+        let target = if op
+            .type_info(input)?
+            .and_then(|t| t.shape.first()?.as_const())
+            == Some(1)
+        {
+            None
+        } else {
+            let batch = batch_shape(op, input)?;
+            Some(op.concatenate_dims(&[(&batch).into(), Input::Ints(&[1, 1])])?)
+        };
+        let mut cache = |table: &Value, start: i64, end: i64| {
+            let table = if matches!(mode, RopeMode::SplitNeoX) {
+                op.onnx(
+                    "Slice",
+                    &[
+                        table.into(),
+                        Input::Ints(&[start]),
+                        Input::Ints(&[end]),
+                        Input::Ints(&[1]),
+                    ],
+                    &[],
+                )?
+            } else {
+                table.clone()
+            };
+            match &target {
+                Some(shape) => op.onnx("Expand", &[(&table).into(), shape.into()], &[]),
+                None => op.onnx("Unsqueeze", &[(&table).into(), Input::Ints(&[0])], &[]),
+            }
+        };
+        let count = if matches!(mode, RopeMode::SplitNeoX) {
+            2
+        } else {
+            1
+        };
+        let step = width as i64 / (2 * count);
+        let mut phases = Vec::new();
+        for i in 0..count {
+            phases.push((
+                cache(&cos, i * step, (i + 1) * step)?,
+                cache(&sin, i * step, (i + 1) * step)?,
+            ));
         }
-        RopeMode::SplitNeoX => {
-            // Two independent NeoX halves: [0..half] (axis A) and [half..D] (axis B).
-            let x_a = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(x),
-                    Input::Ints(&[0]),
-                    Input::Ints(&[half]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let x_b = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(x),
-                    Input::Ints(&[half]),
-                    Input::Ints(&[head_dim]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let cos_a = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(cos),
-                    Input::Ints(&[0]),
-                    Input::Ints(&[quarter]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let sin_a = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(sin),
-                    Input::Ints(&[0]),
-                    Input::Ints(&[quarter]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let cos_b = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(cos),
-                    Input::Ints(&[quarter]),
-                    Input::Ints(&[half]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let sin_b = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(sin),
-                    Input::Ints(&[quarter]),
-                    Input::Ints(&[half]),
-                    Input::Ints(&[3]),
-                ],
-                &[],
-            )?;
-            let rot_half =
-                |op: &mut OpBuilder<'_>, seg: &Value, c: &Value, s: &Value| -> Result<Value> {
-                    let s1 = op.onnx(
-                        "Slice",
-                        &[
-                            Input::Value(seg),
-                            Input::Ints(&[0]),
-                            Input::Ints(&[quarter]),
-                            Input::Ints(&[3]),
-                        ],
-                        &[],
-                    )?;
-                    let s2 = op.onnx(
-                        "Slice",
-                        &[
-                            Input::Value(seg),
-                            Input::Ints(&[quarter]),
-                            Input::Ints(&[half]),
-                            Input::Ints(&[3]),
-                        ],
-                        &[],
-                    )?;
-                    let a = op.mul(&s1, c)?;
-                    let b = op.mul(&s2, s)?;
-                    let r1 = op.sub(&a, &b)?;
-                    let c2 = op.mul(&s2, c)?;
-                    let d2 = op.mul(&s1, s)?;
-                    let r2 = op.add(&c2, &d2)?;
-                    op.onnx(
-                        "Concat",
-                        &[Input::Value(&r1), Input::Value(&r2)],
-                        &[("axis", Attribute::Int(-1))],
-                    )
-                };
-            let ra = rot_half(op, &x_a, &cos_a, &sin_a)?;
-            let rb = rot_half(op, &x_b, &cos_b, &sin_b)?;
-            op.onnx(
-                "Concat",
-                &[Input::Value(&ra), Input::Value(&rb)],
-                &[("axis", Attribute::Int(-1))],
-            )
+        let layout = if matches!(mode, RopeMode::Interleaved) {
+            RotaryLayout::AdjacentPairs
+        } else {
+            RotaryLayout::SplitHalves
+        };
+        Ok(Self { phases, layout })
+    }
+
+    fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value, heads: i64, width: i64) -> Result<Value> {
+        if let [(cos, sin)] = self.phases.as_slice() {
+            return Rotary::apply_phases(op, x, cos, sin, heads as usize, width, self.layout);
         }
-        RopeMode::Interleaved => {
-            // Interleaved pairs across full D: (x[2i], x[2i+1]).
-            let x_even = op.onnx(
+        let half = width / 2;
+        let mut axes = Vec::new();
+        for (i, (cos, sin)) in self.phases.iter().enumerate() {
+            let start = i as i64 * half;
+            let axis = op.onnx(
                 "Slice",
                 &[
-                    Input::Value(x),
-                    Input::Ints(&[0]),
-                    Input::Ints(&[head_dim]),
+                    x.into(),
+                    Input::Ints(&[start]),
+                    Input::Ints(&[start + half]),
                     Input::Ints(&[3]),
-                    Input::Ints(&[2]),
                 ],
                 &[],
             )?;
-            let x_odd = op.onnx(
-                "Slice",
-                &[
-                    Input::Value(x),
-                    Input::Ints(&[1]),
-                    Input::Ints(&[head_dim]),
-                    Input::Ints(&[3]),
-                    Input::Ints(&[2]),
-                ],
-                &[],
-            )?;
-            let ec = op.mul(&x_even, cos)?;
-            let os = op.mul(&x_odd, sin)?;
-            let r_even = op.sub(&ec, &os)?;
-            let es = op.mul(&x_even, sin)?;
-            let oc = op.mul(&x_odd, cos)?;
-            let r_odd = op.add(&es, &oc)?;
-            let r_even_u = op.onnx(
-                "Unsqueeze",
-                &[Input::Value(&r_even), Input::Ints(&[4])],
-                &[],
-            )?;
-            let r_odd_u = op.onnx("Unsqueeze", &[Input::Value(&r_odd), Input::Ints(&[4])], &[])?;
-            let stacked = op.onnx(
-                "Concat",
-                &[Input::Value(&r_even_u), Input::Value(&r_odd_u)],
-                &[("axis", Attribute::Int(4))],
-            )?;
-            op.reshape_to(&stacked, &[0, 0, -1, head_dim])
+            axes.push(Rotary::apply_phases(
+                op,
+                &axis,
+                cos,
+                sin,
+                heads as usize,
+                half,
+                self.layout,
+            )?);
         }
+        op.onnx(
+            "Concat",
+            &axes.iter().map(Input::Value).collect::<Vec<_>>(),
+            &[("axis", Attribute::Int(-1))],
+        )
     }
 }
 
@@ -1625,7 +1529,7 @@ impl ClipAttention {
         &self,
         op: &mut OpBuilder<'_>,
         input: Value,
-        rope: Option<(&Value, &Value, RopeMode)>,
+        rope: Option<&VisionRope>,
         visibility: Option<&Value>,
     ) -> Result<Value> {
         op.type_info(&input)?;
@@ -1696,9 +1600,9 @@ impl ClipAttention {
         }
         let mut q = op.transpose(&q, &[0, 2, 1, 3])?;
         let mut k = op.transpose(&k, &[0, 2, 1, 3])?;
-        if let Some((cos, sin, neox)) = rope {
-            q = apply_vision_rope(op, &q, cos, sin, self.width, neox)?;
-            k = apply_vision_rope(op, &k, cos, sin, self.width, neox)?;
+        if let Some(rope) = rope {
+            q = rope.rotate(op, &q, self.heads, self.width)?;
+            k = rope.rotate(op, &k, self.heads, self.width)?;
         }
         let mut v = op.reshape_to(&v, &[0, -1, self.heads, self.width])?;
         if let Some(eps) = self.value_epsilon {
@@ -1767,7 +1671,7 @@ impl ClipBlock {
         &self,
         op: &mut OpBuilder<'_>,
         input: Value,
-        rope: Option<(&Value, &Value, RopeMode)>,
+        rope: Option<&VisionRope>,
         visibility: Option<&Value>,
     ) -> Result<Value> {
         op.type_info(&input)?;
@@ -2207,6 +2111,11 @@ impl ClipEncoder {
             }
         };
 
+        let rope_tensors = rope_tensors
+            .map(|(cos, sin, mode)| {
+                VisionRope::new(op, &encoder_input, cos, sin, mode, self.head_dim)
+            })
+            .transpose()?;
         let mut hidden = encoder_input.clone();
         let mut tapped = Vec::new();
         let window_visibility = self
@@ -2218,7 +2127,7 @@ impl ClipEncoder {
             if self.feature_layers.contains(&idx) {
                 tapped.push(hidden.clone());
             }
-            let rope_ref = rope_tensors.as_ref().map(|(c, s, n)| (c, s, *n));
+            let rope_ref = rope_tensors.as_ref();
             let last = idx + 1 == self.blocks.len();
             let visibility = window_visibility
                 .as_ref()
