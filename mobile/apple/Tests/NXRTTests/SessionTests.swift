@@ -162,6 +162,20 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   #expect(try result["Y"]?.floats() == [-7])
 }
 
+@Test func activationPlanning() async throws {
+  let plain = try await Session.load(fixture)
+  await #expect(throws: NXRTError.self) { try await plain.enableActivationMemoryPlan() }
+  await plain.close()
+  let model = try await Session.load(fixture, diagnostics: true)
+  try await model.enableActivationMemoryPlan()
+  #expect(try await model.diagnostics().plannedActivationBytes == nil)
+  _ = try await model.run(["X": input], outputs: ["Y"])
+  let stats = try await model.diagnostics()
+  await model.close()
+  #expect(stats.plannedActivationBytes != nil)
+  await #expect(throws: NXRTError.self) { try await model.enableActivationMemoryPlan() }
+}
+
 @Test func explicitPlacement() async throws {
   let missing = fixture.appendingPathExtension("missing")
   do {

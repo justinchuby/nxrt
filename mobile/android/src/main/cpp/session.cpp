@@ -476,6 +476,13 @@ Java_ai_nxrt_Native_ports(JNIEnv *env, jobject, jlong ptr, jboolean output) {
     });
 }
 
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_Native_enableActivationMemoryPlan(JNIEnv *env, jobject, jlong ptr) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_enable_activation_memory_plan(reinterpret_cast<NxrtSession *>(ptr)));
+        return 0;
+    });
+}
+
 extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_diagnostics(JNIEnv *env, jobject, jlong ptr) {
     return guarded<jobject>(env, [&] {
         NxrtSessionDiagnostics d;

@@ -111,6 +111,38 @@ pub unsafe extern "C" fn nxrt_limit_model_load_bytes(
     })
 }
 
+/// Enable activation planning on this diagnostic session only. Use a separate
+/// session for timing because planning adds work to eligible eager runs.
+/// Read planned_activation_bytes after running. A negative value means unknown.
+/// Replay can retain an earlier estimate. Mixed plans have no joint estimate.
+///
+/// # Safety
+/// Supply a live, exclusively borrowed owner-thread session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_enable_activation_memory_plan(
+    session: *mut OrtSession,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: caller exclusively owns the live session. Null is rejected.
+        let session = unsafe { session.as_mut() }.ok_or_else(|| {
+            (
+                OrtErrorCode::InvalidArgument,
+                "open a session before enabling activation planning".into(),
+            )
+        })?;
+        if session.timing.is_none() {
+            return Err((OrtErrorCode::InvalidArgument, "enable session diagnostics before opening the session to read activation estimates".into()));
+        }
+        if !session.inner.enable_activation_memory_plan() {
+            return Err((
+                OrtErrorCode::NotImplemented,
+                "activation planning requires a single direct executor".into(),
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// Read session-local statistics without resetting them. Requires opt-in
 /// before session creation. No paths, model data or graph names are returned.
 ///

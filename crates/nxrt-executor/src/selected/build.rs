@@ -1446,6 +1446,7 @@ impl Executor {
             optional_values,
             optionals: HashMap::new(),
             activation_memory_plan: None,
+            measure_activation_plan: false,
             shared_buffers: FastMap::default(),
             parked_input_buffers: Vec::new(),
             capture_deferred_frees: Vec::new(),
