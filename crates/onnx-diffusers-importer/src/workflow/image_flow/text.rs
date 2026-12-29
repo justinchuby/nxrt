@@ -47,7 +47,6 @@ fn caption_tower(
     index: &Index,
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
-    rows: usize,
     joint: usize,
 ) -> Result<CaptionTower> {
     let profile = index.profile;
@@ -120,7 +119,7 @@ fn caption_tower(
             graph_limits: limits,
             context_limit: NonZeroUsize::new(len),
         },
-        (rows == 1).then_some(NonZeroUsize::MIN),
+        None,
     )?;
     ensure!(
         t5.encoder.max_sequence_length == len,
@@ -154,7 +153,7 @@ pub(super) fn encode(
 ) -> Result<Text> {
     let limits = o.graph_limits;
     let cfg = o.config_limits;
-    let rows = if o.guidance_scale.is_some() { 2 } else { 1 };
+    let rows = 2;
     let mut assets = Vec::new();
     let mut g = GraphBuilder::new(limits);
     let f = DataType::Float32;
@@ -162,18 +161,8 @@ pub(super) fn encode(
     let mut towers = Vec::new();
     let mut padding = None;
     let mut paired = Vec::new();
-    let active = |name: &str| {
-        if rows == 2 {
-            format!("active_{name}")
-        } else {
-            name.to_owned()
-        }
-    };
-    let groups = if rows == 2 {
-        g.symbol("groups")?
-    } else {
-        1usize.into()
-    };
+    let active = |name: &str| format!("active_{name}");
+    let groups = g.symbol("groups")?;
 
     let mut attention = None;
     let profile = index.profile;
@@ -331,7 +320,7 @@ pub(super) fn encode(
             default,
             stage,
             output,
-        } = caption_tower(root, index, o, admission, rows, joint)?;
+        } = caption_tower(root, index, o, admission, joint)?;
         assets.push(tokenizer::PromptTokenizer {
             file: asset,
             input,
@@ -381,7 +370,7 @@ pub(super) fn encode(
             if profile.discrete() {
                 // Latte truncates both captions to the positive prompt's
                 // visible length. Mask those same keys on the requested grid.
-                attention = Some(if profile == Profile::Latte && rows == 2 {
+                attention = Some(if profile == Profile::Latte {
                     let shape = g.ops().shape(&mask)?;
                     let last =
                         g.ops()
@@ -403,19 +392,17 @@ pub(super) fn encode(
     };
     let max_batch = MAX_TEXT_TOKENS / rows / tokens;
     ensure!(o.batch <= max_batch, "caption batch exceeds token budget");
-    if rows == 2 {
-        let graph = nxrt_mobius::models::diffusion::policy::caption_groups(limits, &paired)?;
-        stages.push(Stage::policy("caption_groups", graph));
-        let mut inputs = vec![("scale", "guidance_scale")];
-        inputs.extend(paired.iter().map(|&(name, _)| (name, name)));
-        let names = paired
-            .iter()
-            .map(|&(name, _)| active(name))
-            .collect::<Vec<_>>();
-        let mut outputs = vec![("enabled", "cfg_enabled")];
-        outputs.extend(names.iter().map(|name| (name.as_str(), name.as_str())));
-        wf = wf.step(invoke("caption_groups", inputs, outputs));
-    }
+    let graph = nxrt_mobius::models::diffusion::policy::caption_groups(limits, &paired)?;
+    stages.push(Stage::policy("caption_groups", graph));
+    let mut inputs = vec![("scale", "guidance_scale")];
+    inputs.extend(paired.iter().map(|&(name, _)| (name, name)));
+    let names = paired
+        .iter()
+        .map(|&(name, _)| active(name))
+        .collect::<Vec<_>>();
+    let mut outputs = vec![("enabled", "cfg_enabled")];
+    outputs.extend(names.iter().map(|name| (name.as_str(), name.as_str())));
+    wf = wf.step(invoke("caption_groups", inputs, outputs));
     if let Some(step) = padding {
         wf = wf.step(step);
     }
@@ -460,7 +447,7 @@ pub(super) fn encode(
         assets: PromptAssets {
             files: assets,
             copies: 1,
-            guided: rows == 2,
+            guided: true,
         },
     })
 }
