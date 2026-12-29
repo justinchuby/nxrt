@@ -83,11 +83,22 @@ pub(in crate::workflow) fn import_text_audio(
         config,
     )?;
     let vocab = encoder.dimension("vocab_size")?;
-    let length = usize::try_from(tokenizer.dimension("model_max_length")?)?;
-    let length = o.t5_tokens.map_or(length, |n| n.get());
+    let source = usize::try_from(tokenizer.dimension("model_max_length")?)?;
+    // A tokenizer may advertise an effectively unlimited range. In that
+    // case retain the explicit export bound instead of padding to the budget.
+    let capacity = if source > MAX_TEXT_TOKENS / 2 {
+        o.t5_tokens
+            .context("oversized Stable Audio tokenizer requires --t5-tokens")?
+            .get()
+            .min(MAX_TEXT_TOKENS / 2)
+    } else {
+        source
+    };
+    let length = t5_capacity(&encoder.config, Some(&tokenizer.config), capacity)?.get();
+    let default = o.t5_tokens.map_or(length, |n| n.get());
     ensure!(
-        (2..=MAX_TEXT_TOKENS / 2).contains(&length),
-        "unsupported Stable Audio text length {length}"
+        (2..=length).contains(&default),
+        "requested Stable Audio text length {default} outside 2..={length}"
     );
     let bytes = crate::tokenizer::tokenizer_bytes(
         &root.join("tokenizer"),
@@ -117,6 +128,7 @@ pub(in crate::workflow) fn import_text_audio(
         },
         output: t5.encoder.output_name.to_string(),
         length,
+        default,
         projection,
         width: encoder.dimension("d_model")?.try_into()?,
         assets: Assets {
@@ -182,6 +194,7 @@ pub(super) struct TextTower {
     stage: Stage,
     output: String,
     length: usize,
+    default: usize,
     projection: Component,
     width: usize,
     assets: Assets,
@@ -217,7 +230,6 @@ impl TextTower {
             other => anyhow::bail!("unsupported T5 output {other}"),
         };
         let profile = crate::audio::ProjectionInput {
-            tokens: self.length,
             rate: decoder.sample_rate,
             dtype,
             width: self.width,
@@ -226,7 +238,13 @@ impl TextTower {
         let stages = vec![
             Stage::policy(
                 "window",
-                audio_window(limits, self.length, samples, decoded)?,
+                audio_window(
+                    limits,
+                    self.length,
+                    crate::tokenizer::T5_EOS,
+                    samples,
+                    decoded,
+                )?,
             ),
             self.stage,
             Stage::learned("projection_model", projection)?,
@@ -247,7 +265,7 @@ impl TextTower {
                 nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
                 contract("bool", &[])?,
             );
-        wf = wf
+        wf = t5_control(wf, self.default)?
             .application_input_with_default(
                 "start_sample",
                 "start_sample",
@@ -272,6 +290,7 @@ impl TextTower {
                 "window",
                 [
                     ("input_ids", "input_ids"),
+                    ("length", "t5_tokens"),
                     ("start_sample", "start_sample"),
                     ("audio_samples", "requested_audio_samples"),
                     ("samples_present", "samples_present"),

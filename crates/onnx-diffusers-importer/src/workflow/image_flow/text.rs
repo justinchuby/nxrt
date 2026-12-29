@@ -94,7 +94,7 @@ fn caption_tower(
     let tok = root.join(token_dir);
     let class = declared(tokenizer, token_dir, &["T5Tokenizer", "T5TokenizerFast"])?;
     let tokenizer = Component::read(tok.clone(), Role::Tokenizer, class, cfg)?;
-    let len = t5_capacity(&encoder.config, Some(&tokenizer.config))?.get();
+    let len = t5_capacity(&encoder.config, Some(&tokenizer.config), 512)?.get();
     let default = o.t5_tokens.map_or(default.min(len), NonZeroUsize::get);
     ensure!(
         (2..=len).contains(&default),
