@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import android.os.Build
 import ai.nxrt.HubArtifact
 import java.io.File
 import kotlinx.coroutines.cancel
@@ -620,6 +621,14 @@ class PlaygroundTest {
         }
         val replay = ui.onNodeWithText("Replay · external-zero-v1", substring = true)
         if (BuildConfig.BUNDLED_DRIFT_GLES) replay.assertDoesNotExist() else replay.assertExists()
+        if (!BuildConfig.BUNDLED_DRIFT_GLES && Build.VERSION.SDK_INT >= 29 &&
+            Build.HARDWARE.startsWith("ranchu")) {
+            ui.onNodeWithText("Compare 5 runs with CPU").performScrollTo().performClick()
+            ui.waitUntil(15000) {
+                ui.onAllNodesWithText("Previous comparison · final outputs agreed", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+        }
         ui.onNodeWithText("CPU before · ", substring = true).assertExists()
         ui.onNodeWithText("CPU after · ", substring = true).assertExists()
         ui.onNodeWithText("CPU warm median", substring = true).assertExists()

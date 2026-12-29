@@ -255,6 +255,57 @@ private struct Replay: Encodable {
   }
 }
 
+// Keep local history outside the export schema. Hash only after an eligible comparison.
+private actor ValidationHistory {
+  static let shared = ValidationHistory()
+  private var build: String?
+
+  private func buildID() throws -> String? {
+    if let build { return build }
+    guard let executable = Bundle.main.executableURL else { return nil }
+    let debug = executable.appendingPathExtension("debug.dylib")
+    var hashes = [String]()
+    for file in [executable, debug] where file == executable || FileManager.default.fileExists(atPath: file.path) {
+      let handle = try FileHandle(forReadingFrom: file)
+      defer { try? handle.close() }
+      var hash = SHA256()
+      while let data = try handle.read(upToCount: 1 << 20), !data.isEmpty {
+        try Task.checkCancellation()
+        hash.update(data: data)
+      }
+      hashes.append(Data(hash.finalize()).base64EncodedString())
+    }
+    build = hashes.joined(separator: ".")
+    return build
+  }
+
+  func compare(_ recipe: Replay, report: PreparationReport, stats: SessionDiagnostics,
+               before: HostConditions, agrees: Bool) throws -> String {
+    var system = utsname()
+    guard stats.device == "cpu", uname(&system) == 0, let build = try buildID() else { return "" }
+    let process = ProcessInfo.processInfo
+    var hardware = withUnsafeBytes(of: system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    #if targetEnvironment(simulator)
+    guard let simulated = process.environment["SIMULATOR_MODEL_IDENTIFIER"] else { return "" }
+    hardware += "/" + simulated
+    #endif
+    guard let scope = ValidationScope(report, artifact: recipe.recipe, adapter: "none", workflow: "graph",
+      workload: recipe.recipe, precision: "as-authored/f32-input", runtimeBuild: build,
+      hardware: hardware, osBuild: process.operatingSystemVersionString, driver: "cpu/built-in",
+      providerOptions: "default", budget: "\(recipe.maxLoadBytes)/\(before.summary)", check: "cpu-final-5/v1"),
+      let record = scope.record(agrees ? .agreed : .differed, diagnostics: stats) else { return "" }
+    let file = URL.cachesDirectory.appendingPathComponent("nxrt-last-comparison")
+    let previous = (try? Data(contentsOf: file)).flatMap(scope.previous)
+    try Task.checkCancellation()
+    try record.write(to: file, options: .atomic)
+    switch previous {
+    case .agreed: return "\nPrevious comparison · final outputs agreed"
+    case .differed: return "\nPrevious comparison · final outputs differed"
+    case nil: return "\nNo matching previous comparison"
+    }
+  }
+}
+
 private struct Measurement: Encodable {
   let schema = "nxrt.mobile.run.v7"
   let conditionCheck: String
@@ -1050,6 +1101,7 @@ struct Models: View {
         }
         return text
       }.joined(separator: "\n")
+      var history = ""
       if let last, let before, let baseline, let loaded {
         let after = try HostConditions(admission)
         let reference: CPUReference?
@@ -1060,16 +1112,21 @@ struct Models: View {
         } else { reference = nil }
         try Task.checkCancellation()
         let check = before.assessment(against: [after] + (reference.map { [$0.before, $0.after] } ?? []))
+        let replay = check != "grantChanged" && reference != nil && defaults && (choice == .automatic || choice == .cpu)
+          ? Replay(path, limit: graphLimit, inputs: inputs, names: names) : nil
+        if let replay, let reference, check == "matched" {
+          history = (try? await ValidationHistory.shared.compare(replay, report: evidence, stats: last,
+                                                               before: before, agrees: reference.agrees)) ?? ""
+        }
+        try Task.checkCancellation()
         report = Measurement(
-          conditionCheck: check, requestedPlacement: choice.rawValue, cpuReference: reference,
-          replay: check != "grantChanged" && reference != nil && defaults && (choice == .automatic || choice == .cpu)
-            ? Replay(path, limit: graphLimit, inputs: inputs, names: names) : nil,
+          conditionCheck: check, requestedPlacement: choice.rawValue, cpuReference: reference, replay: replay,
           osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
           samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,
           before: before, after: after,
           memory: RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples))
       }
-      var summary = evidence.routeSummary
+      var summary = evidence.routeSummary + history
       if mode == .activations, let baseline, let loaded {
         let stats = try await session.diagnostics()
         let memory = RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples)

@@ -790,6 +790,13 @@ extension PlaygroundUITests {
     XCTAssertTrue(timings.label.contains("Environment deviceBuild"), timings.label)
     #endif
     XCTAssertTrue(timings.label.contains(" B pages"), timings.label)
+    #if targetEnvironment(simulator) && !TEST_DRIFT_METAL
+    if !compare.isHittable { app.swipeDown() }
+    compare.tap()
+    let history = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label CONTAINS %@", "Previous comparison · final outputs agreed"), object: result)
+    XCTAssertEqual(XCTWaiter.wait(for: [history], timeout: 10), .completed, result.label)
+    #endif
     app.swipeDown()
     if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()

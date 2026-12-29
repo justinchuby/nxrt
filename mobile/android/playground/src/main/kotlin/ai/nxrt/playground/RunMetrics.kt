@@ -153,7 +153,7 @@ internal data class HostConditions(val callLimit: Int, val lowPower: Boolean, va
 /** Compare the final invocation. Never persist names, error text or tensor contents. */
 internal class CpuReference private constructor(
     val before: HostConditions, val after: HostConditions,
-    private val samples: List<Long>, private val load: Long, private val comparedBytes: Long, private val agrees: Boolean
+    private val samples: List<Long>, private val load: Long, private val comparedBytes: Long, val agrees: Boolean
 ) {
     private val warm = WarmLatency(samples)
 
