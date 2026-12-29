@@ -44,7 +44,7 @@
         100000000000000000000054 = { isa = PBXBuildFile; fileRef = 100000000000000000000053; };
         100000000000000000000055 = { isa = PBXFileReference; lastKnownFileType = text; path = ../../native/history.onnx.textproto; sourceTree = "<group>"; };
         100000000000000000000057 = { isa = PBXFileReference; lastKnownFileType = file; path = ../../native/external.nxrtpackage; sourceTree = "<group>"; };
-        100000000000000000000103 = { isa = PBXFileReference; lastKnownFileType = file; path = ../../native/generation.nxrtpackage; sourceTree = "<group>"; };
+        100000000000000000000103 = { isa = PBXFileReference; lastKnownFileType = file; path = ../../native/chat.nxrtpackage; sourceTree = "<group>"; };
         100000000000000000000056 = { isa = PBXBuildFile; fileRef = 100000000000000000000055; };
         100000000000000000000058 = { isa = PBXBuildFile; fileRef = 100000000000000000000057; };
         100000000000000000000104 = { isa = PBXBuildFile; fileRef = 100000000000000000000103; };

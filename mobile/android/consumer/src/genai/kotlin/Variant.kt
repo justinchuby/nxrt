@@ -20,7 +20,7 @@ fun checkVariant(context: Context) {
     checkHub(context)
     checkText(context)
     val dir = File(context.cacheDir, "generation")
-    val files = listOf("generation.nxrtpackage", "tiny-llm/inference_metadata.yaml",
+    val files = listOf("chat.nxrtpackage", "generation.nxrtpackage", "tiny-llm/inference_metadata.yaml",
         "tiny-llm/model.onnx.textproto", "tiny-llm/tokenizer.json")
     try {
         files.forEach { name ->
@@ -31,6 +31,18 @@ fun checkVariant(context: Context) {
         runBlocking {
             withTimeout(30000L) {
                 check(runCatching { GenerationModel.load(File(dir, "missing")) }.exceptionOrNull() is NxrtException)
+                GenerationModel.withModel(File(dir, "chat.nxrtpackage")) { model ->
+                    val first = ChatMessage(ChatMessage.Role.USER, "hello")
+                    val next = ChatMessage(ChatMessage.Role.USER, "hello hello")
+                    val reply = GenerationEvent.Token(4u, "reply")
+                    val eos = listOf(GenerationEvent.Token(5u, ""),
+                        GenerationEvent.Finished(GenerationEvent.FinishReason.EOS))
+                    check(model.chat(listOf(first), 4).toList() == listOf(reply) + eos)
+                    val turns = listOf(first, ChatMessage(ChatMessage.Role.ASSISTANT, "reply"), next)
+                    check(model.chat(turns, 4).toList() == listOf(reply) + eos)
+                    check(model.chat(listOf(next), 4).toList() ==
+                        listOf(reply, GenerationEvent.Token(4u, " reply")) + eos)
+                }
                 for (managed in listOf(false, true)) {
                     val input = if (managed) "user hello assistant" else "a"
                     val file = File(dir, if (managed) "generation.nxrtpackage" else "tiny-llm")

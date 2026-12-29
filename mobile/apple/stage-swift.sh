@@ -20,7 +20,7 @@ cp ../../LICENSE "$work/sdk/"
 cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage "$work/sdk/native/"
 if [[ $suffix == -genai ]]; then
-    cp ../native/generation.nxrtpackage "$work/sdk/native/"
+    cp ../native/{generation,chat}.nxrtpackage "$work/sdk/native/"
     mkdir "$work/sdk/native/tiny-llm"
     cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/sdk/native/tiny-llm/"
 fi

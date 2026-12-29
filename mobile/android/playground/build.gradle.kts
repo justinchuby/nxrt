@@ -53,7 +53,7 @@ if (driftDir.isPresent) {
 
 val copyFixture by tasks.registering(Sync::class) {
     from("../../native/relu.onnx.textproto")
-    from("../../native/generation.nxrtpackage")
+    from("../../native/chat.nxrtpackage")
     from("../../native/external.nxrtpackage")
     from("../../native/accumulator.onnx.textproto")
     from("../../native/history.onnx.textproto")

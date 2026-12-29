@@ -388,8 +388,14 @@ extension PlaygroundUITests {
       }
       if !generate.isHittable { app.swipeUp() }
       generate.tap()
-      XCTAssertTrue(app.staticTexts["Finished · EOS"].waitForExistence(timeout: 10), app.debugDescription)
-      XCTAssertTrue(app.staticTexts["reply"].exists)
+      let output = app.staticTexts[run == 0 ? "turn-1" : "reply"]
+      if !output.waitForExistence(timeout: 2) { app.swipeUp() }
+      XCTAssertTrue(output.waitForExistence(timeout: 5))
+      XCTAssertEqual(output.label, "reply")
+      if run == 1 { XCTAssertFalse(app.buttons["Clear conversation"].exists) }
+      let finished = app.staticTexts["Finished · EOS"]
+      if !finished.waitForExistence(timeout: 2) { app.swipeUp() }
+      XCTAssertTrue(finished.waitForExistence(timeout: 5))
       let stats = app.staticTexts["packageTiming"]
       if !stats.waitForExistence(timeout: 2) { app.swipeUp() }
       XCTAssertTrue(stats.waitForExistence(timeout: 5))

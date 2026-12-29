@@ -200,3 +200,14 @@ on an empty directory, with the destination archive outside the directory.
 It contains five synthetic components, opaque KV state and a word-level
 tokenizer. The formatted prompt `user hello assistant` emits token 4
 (`reply`) then token 5 (EOS). Both come from the packaged workflow.
+
+The Playgrounds use [chat.nxrtpackage](chat.nxrtpackage). Rebuild it with
+`uv run --with onnx==1.24.0 mobile/native/chat_fixture.py` from the repository
+root. It uses a symbolic history length in the workflow and ONNX graphs.
+The zero-query attention reads the mean of the token embeddings. The user
+role contributes −5, `hello` contributes 8 and `reply` contributes −8.
+A positive sum selects another reply and a negative sum selects EOS.
+After `hello` and its reply, the previous turn contributes −5. The next
+`hello hello` therefore starts at 6 with history and 11 in isolation.
+The resulting one versus two replies test full-history rendering and reset
+without relying on a network, device speed or a particular sampling seed.
