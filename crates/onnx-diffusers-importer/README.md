@@ -612,7 +612,7 @@ Each must be a multiple of the VAE expansion times the patch size. With a
 seed, omitted axes use the import defaults. Explicit noise determines both
 axes and any supplied dimensions must agree. The workflow computes positions
 once per request and reuses them across steps. For Latte, the pixel budget covers
-the entire clip at the configured frame count.
+the entire clip at the requested frame count.
 
 Default padded lengths are 120 for Latte and PixArt Alpha and 300 for PixArt Sigma.
 Defaults are capped by the source. Use `--t5-tokens` at import or generation
@@ -625,7 +625,12 @@ row independently. For one Latte clip both rows use the positive prompt
 length in cross-attention after independent T5 encoding. On paired
 exports a guidance scale at or below one skips negative text encoding,
 negative denoising and the guidance combination.
-Latte keeps the configured frame count. Use a directory as `--output`
+Latte accepts `--frames` from 1 through the checkpoint's `video_length`.
+Seeded requests default to that limit. Supplied NCTHW noise determines the
+frame count and must agree with any explicit override. Each request uses
+the corresponding prefix of the sinusoidal time positions, skipping the
+offset for one frame. The transformer and decoder process only those frames.
+Use a directory as `--output`
 to save individual PNG frames.
 
 ### Caption states to images or video with DDIM
@@ -641,7 +646,7 @@ prompts or interpret a padding mask.
 
 Supply a UINT64 `seed` or explicit FP32 `noise`. Both profiles accept
 the same request dimensions as their text workflows. PixArt uses NCHW. Latte uses
-[1, channels, video_length, height, width] for one clip. Override `steps`
+[1, channels, frames, height, width] for one clip. Override `steps`
 and, on paired exports, `guidance_scale` per request. The DDIM graph drops
 the variance half of doubled predictions before restoring spatial patches.
 Latte requires a doubled projection. The sampler keeps frames together

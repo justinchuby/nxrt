@@ -220,7 +220,9 @@ pub(super) fn assemble(
     };
     let spatial = ImageGeometry {
         batch: if video {
-            ImageBatch::Clips(std::num::NonZeroUsize::new(frames).context("invalid clip length")?)
+            ImageBatch::ClipFrames(
+                std::num::NonZeroUsize::new(frames).context("invalid clip length")?,
+            )
         } else {
             image_batch
         },
@@ -286,27 +288,28 @@ pub(super) fn assemble(
             true,
         )?
     };
+    let mut feeds = vec![("sample", "sample"), ("timestep", "time")];
     if let Some(graph) = positions {
         stages.push(if discrete {
             Stage::policy("patch_positions", graph)
         } else {
             Stage::bind("patch_positions", graph, &component.weights)?
         });
+        let mut outputs = vec![("positions", "positions")];
+        if video {
+            outputs.push(("temporal_positions", "temporal_positions"));
+        }
+        feeds.extend_from_slice(&outputs);
         wf = wf.step(invoke(
             "patch_positions",
             [("latent", "initial_noise")],
-            [("positions", "positions")],
+            outputs,
         ));
     }
     let primary = Stage::learned("transformer", component)?;
-    let mut feeds = vec![("sample", "sample"), ("timestep", "time")];
     for (name, port) in primary.ports()?.inputs {
         let input = match name.as_str() {
-            "sample" | "timestep" => continue,
-            "positions" => {
-                feeds.push(("positions", "positions"));
-                continue;
-            }
+            "sample" | "timestep" | "positions" | "temporal_positions" => continue,
             "encoder_hidden_states" => "encoder_hidden_states",
             "encoder_attention_mask" if assets.is_some() => "encoder_attention_mask",
             "pooled_projections" => "pooled_projections",
@@ -339,7 +342,7 @@ pub(super) fn assemble(
         let dims = vec![
             batch.into(),
             channels.into(),
-            frames.into(),
+            g.symbol("frames")?,
             g.symbol("height")?,
             g.symbol("width")?,
         ];

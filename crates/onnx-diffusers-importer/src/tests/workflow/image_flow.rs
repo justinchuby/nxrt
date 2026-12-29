@@ -746,6 +746,26 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                 .is_err()
         );
         if frames > 1 {
+            let clip = |t| -> Result<_> {
+                Ok(size(12, 12)?.with_input("batch", Tensor::from_slice_i64(&[t], &[])?))
+            };
+            // Two larger frames fit the same budget as three default frames.
+            for t in [2, 1, 2] {
+                let out = engine.run_pipeline_outputs(clip(t)?)?;
+                assert_eq!(out.aggregate("image").unwrap().shape(), [t, 3, 12, 12]);
+            }
+            for t in [0, 3, i64::MAX] {
+                assert!(engine.run_pipeline_outputs(clip(t)?).is_err());
+            }
+            let mut short = supplied()?;
+            short.inputs.insert(
+                "noise".into(),
+                Tensor::from_slice_f32(&data(64), &[1, 2, 2, 4, 4])?,
+            );
+            let out = engine.run_pipeline_outputs(short)?;
+            assert_eq!(out.aggregate("image").unwrap().shape(), [2, 3, 8, 8]);
+            let wrong = supplied()?.with_input("batch", Tensor::from_slice_i64(&[2], &[])?);
+            assert!(engine.run_pipeline_outputs(wrong).is_err());
             // All frames count toward the pixel budget even with explicit noise.
             for (t, side) in [(frames, 6usize), (frames + 1, 4)] {
                 let mut req = supplied()?;

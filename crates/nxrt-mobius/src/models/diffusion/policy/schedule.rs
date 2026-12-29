@@ -364,11 +364,12 @@ impl Grid {
                 .into_iter()
                 .map(|s| g.symbol(s))
                 .collect::<Result<Vec<_>>>()?;
-            if let Some(frames) = image.and_then(|i| i.batch.frames()) {
+            if image.and_then(|i| i.batch.frame_limit()).is_some() {
                 if self.uses_latent_shape() {
                     return Err(invalid("2D schedule shift requires image latents"));
                 }
-                dims.insert(2, frames.into());
+                dims[0] = 1usize.into();
+                dims.insert(2, g.symbol("frames")?);
             }
             Some(g.input("latent", F, dims)?)
         } else {

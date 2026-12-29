@@ -91,6 +91,19 @@ pub struct PatchGrid {
     pub bias: Parameter,
 }
 
+fn temporal_bank(op: &mut OpBuilder<'_>, frames: usize, width: usize) -> Result<Value> {
+    let bytes = frames
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| invalid("temporal position size overflow"))?;
+    op.check_inline_budget(bytes)?;
+    op.constant(&TensorData::from_raw(
+        F,
+        vec![1, 1, frames, width],
+        position_bank(frames, width, 1.),
+    ))
+}
+
 fn position_bank(count: usize, width: usize, scale: f32) -> Vec<u8> {
     position_bank_at(count, width, |i| i as f32 / scale)
 }
@@ -252,8 +265,8 @@ impl PatchGrid {
             g.symbol("height")?,
             g.symbol("width")?,
         ];
-        if let Some(n) = frames {
-            dims.insert(2, n.into());
+        if frames.is_some() {
+            dims.insert(2, g.symbol("frames")?);
         }
         let x = g.input("latent", F, dims)?;
         let mut op = g.ops();
@@ -301,6 +314,29 @@ impl PatchGrid {
             &[("axis", Attribute::Int(2))],
         )?;
         let pos = op.reshape_to(&xy, &[1, -1, self.width as i64])?;
+        if let Some(capacity) = frames {
+            // The sinusoidal bank uses absolute frame indices. A single frame
+            // bypasses the temporal offset in the reference transformer.
+            let bank = temporal_bank(&mut op, capacity, self.width)?;
+            let count = op.onnx("Gather", &[(&shape).into(), Input::Ints(&[2])], &[])?;
+            let prefix = op.onnx(
+                "Slice",
+                &[
+                    (&bank).into(),
+                    Input::Ints(&[0]),
+                    (&count).into(),
+                    Input::Ints(&[2]),
+                ],
+                &[],
+            )?;
+            let multiple = op.onnx("Greater", &[(&count).into(), Input::I64(1)], &[])?;
+            let positions = op.onnx(
+                "Where",
+                &[(&multiple).into(), (&prefix).into(), Input::F32(0.)],
+                &[],
+            )?;
+            g.output("temporal_positions", &positions)?;
+        }
         g.output("positions", &pos)?;
         g.finish()
     }
@@ -628,9 +664,20 @@ impl PatchTransformer {
         } else {
             None
         };
-        if video {
-            shape.insert(2, frames.into());
-        }
+        let temporal_positions = if video && spatial {
+            let t = g.symbol("frames")?;
+            shape.insert(2, t);
+            Some(g.input(
+                "temporal_positions",
+                F,
+                vec![1usize.into(), 1usize.into(), t, d.into()],
+            )?)
+        } else {
+            if video {
+                shape.insert(2, frames.into());
+            }
+            None
+        };
         let x = g.input("sample", F, shape)?;
         let t = g.input("timestep", F, vec![batch])?;
         let caption_tokens = if spatial {
@@ -691,6 +738,11 @@ impl PatchTransformer {
                 )
             })
             .transpose()?;
+        let temporal_positions = if !spatial && temporal.is_some() && frames > 1 {
+            Some(temporal_bank(op, frames, d)?)
+        } else {
+            temporal_positions
+        };
         let frame_batch = (b * frames) as i64;
         let mut clip_shape = None;
         let x = if video {
@@ -713,11 +765,23 @@ impl PatchTransformer {
         // Restore [batch, frames, patches, width] from the actual projection.
         // The same row shape folds the two leading axes for spatial attention.
         let mut spatial_rows = None;
+        let mut temporal_rows = None;
         if temporal.is_some() {
             if spatial {
                 spatial_rows = Some(op.shape(&x)?);
-                let expanded = unsqueeze(op, &x, &[1])?;
-                x = op.reshape_to(&expanded, &[-1, frames as i64, 0, 0])?;
+                let clip = clip_shape.as_ref().ok_or_else(bad)?;
+                let extent = op.onnx(
+                    "Slice",
+                    &[clip.into(), Input::Ints(&[0]), Input::Ints(&[2])],
+                    &[],
+                )?;
+                let dims = concatenate_dims(op, &[(&extent).into(), Input::Ints(&[-1, d as i64])])?;
+                x = op.reshape(&x, &dims)?;
+                let time = op.onnx("Gather", &[clip.into(), Input::Ints(&[1])], &[])?;
+                temporal_rows = Some(concatenate_dims(
+                    op,
+                    &[Input::Ints(&[-1]), (&time).into(), Input::Ints(&[d as i64])],
+                )?);
             } else {
                 x = op.reshape_to(&x, &[b as i64, frames as i64, patches, d as i64])?;
             }
@@ -778,7 +842,7 @@ impl PatchTransformer {
             let spatial = BlockLayout {
                 heads,
                 width: d as i64,
-                spatial_rows: spatial_rows.as_ref(),
+                dynamic_rows: spatial_rows.as_ref(),
                 attention_rows: [frame_batch, patches],
                 video: temporal.is_some(),
                 rotation: rotation.as_ref(),
@@ -790,17 +854,13 @@ impl PatchTransformer {
                 let (block, table_weight) = &video.layers[index];
                 let params = table(op, table_weight, rows, d, true)?;
                 x = op.transpose(&x, &[0, 2, 1, 3])?;
-                if index == 0 && frames > 1 {
-                    op.check_inline_budget(frames * d * 4)?;
-                    let positions = op.constant(&TensorData::from_raw(
-                        F,
-                        vec![1, 1, frames, d],
-                        position_bank(frames, d, 1.),
-                    ))?;
-                    x = op.add(&x, &positions)?;
+                if index == 0
+                    && let Some(positions) = &temporal_positions
+                {
+                    x = op.add(&x, positions)?;
                 }
                 let axis = BlockLayout {
-                    spatial_rows: None,
+                    dynamic_rows: temporal_rows.as_ref(),
                     attention_rows: [-1, frames as i64],
                     ..spatial
                 };
@@ -886,7 +946,7 @@ struct BlockLayout<'a> {
     mask: Option<&'a Value>,
     heads: i64,
     width: i64,
-    spatial_rows: Option<&'a Value>,
+    dynamic_rows: Option<&'a Value>,
     attention_rows: [i64; 2],
     video: bool,
     epsilon: f32,
@@ -908,7 +968,7 @@ impl BlockLayout<'_> {
         };
         let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = params;
         let norm = affine(op, &x, &shift, &scale, attention_eps)?;
-        let norm = if let Some(rows) = self.spatial_rows {
+        let norm = if let Some(rows) = self.dynamic_rows {
             op.reshape(&norm, rows)?
         } else if self.video {
             op.reshape_to(

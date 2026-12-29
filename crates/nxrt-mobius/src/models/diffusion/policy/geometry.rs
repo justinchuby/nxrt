@@ -20,8 +20,8 @@ impl PromptLayout {
 #[derive(Clone, Copy)]
 pub enum ImageBatch {
     Fixed,
-    /// Fixed batch of NCTHW samples with a known temporal extent.
-    Clips(std::num::NonZeroUsize),
+    /// One NCTHW clip. The request count selects frames up to this limit.
+    ClipFrames(std::num::NonZeroUsize),
     /// Dynamic batch bounded by the pixel budget alone.
     Unconditional,
     SharedPrompt(usize),
@@ -34,19 +34,20 @@ pub enum ImageBatch {
 
 impl ImageBatch {
     pub fn dynamic(self) -> bool {
-        !matches!(self, Self::Fixed | Self::Clips(_))
+        !matches!(self, Self::Fixed)
     }
 
-    pub fn frames(self) -> Option<usize> {
+    pub fn frame_limit(self) -> Option<usize> {
         match self {
-            Self::Clips(n) => Some(n.get()),
+            Self::ClipFrames(n) => Some(n.get()),
             _ => None,
         }
     }
 
     pub fn limit(self) -> Option<usize> {
         match self {
-            Self::Fixed | Self::Clips(_) | Self::Unconditional => None,
+            Self::Fixed | Self::Unconditional => None,
+            Self::ClipFrames(n) => Some(n.get()),
             Self::SharedPrompt(n) | Self::PromptRows { limit: n, .. } => Some(n),
         }
     }
@@ -128,8 +129,7 @@ impl ImageGeometry {
             .filter(|&n| n > 0 && self.channels > 0)
             .ok_or_else(|| invalid("invalid image expansion or channel count"))?;
         let limit = (self.max_pixels.min(isize::MAX as usize / 12) / area)
-            .min(isize::MAX as usize / 4 / self.channels)
-            / self.batch.frames().unwrap_or(1);
+            .min(isize::MAX as usize / 4 / self.channels);
         if limit == 0 {
             return Err(invalid("pixel budget cannot fit a latent cell"));
         }
@@ -211,23 +211,21 @@ impl ImageGeometry {
         let (b, h, w) = self.checked(&mut op, &batch, &h, &w)?;
         let area = op.mul(&h, &w)?;
         let cells = op.mul(&b, &area)?;
-        let mut inner = vec![c];
-        let mut elements = c;
-        if let Some(frames) = self.batch.frames() {
-            let frames = i64::try_from(frames).map_err(|_| invalid("invalid frame count"))?;
-            inner.push(frames);
-            elements = c
-                .checked_mul(frames)
-                .ok_or_else(|| invalid("clip extent overflow"))?;
-        }
-        let size = op.onnx("Mul", &[(&cells).into(), Input::I64(elements)], &[])?;
+        let size = op.onnx("Mul", &[(&cells).into(), Input::I64(c)], &[])?;
         let b = op.reshape_to(&b, &[1])?;
         let h = op.reshape_to(&h, &[1])?;
         let w = op.reshape_to(&w, &[1])?;
-        let shape = concatenate_dims(
-            &mut op,
-            &[(&b).into(), Input::Ints(&inner), (&h).into(), (&w).into()],
-        )?;
+        let shape = if self.batch.frame_limit().is_some() {
+            concatenate_dims(
+                &mut op,
+                &[Input::Ints(&[1, c]), (&b).into(), (&h).into(), (&w).into()],
+            )?
+        } else {
+            concatenate_dims(
+                &mut op,
+                &[(&b).into(), Input::Ints(&[c]), (&h).into(), (&w).into()],
+            )?
+        };
         let root = op.philox_root(&seed)?;
         let (noise, _) = op.philox_draw_sized(&root, &shape, &size, RngDistribution::Normal)?;
         g.output("samples", &noise)?;
@@ -242,7 +240,12 @@ impl ImageGeometry {
     ) -> Result<(Value, Option<Value>)> {
         let f = self.expansion as i64;
         let shape = g.ops().shape(latent)?;
-        let b = column(&mut g.ops(), &shape, 0)?;
+        let count_axis = if self.batch.frame_limit().is_some() {
+            2
+        } else {
+            0
+        };
+        let b = column(&mut g.ops(), &shape, count_axis)?;
         let h = column(&mut g.ops(), &shape, -2)?;
         let w = column(&mut g.ops(), &shape, -1)?;
         let (b, h, w) = self.checked(&mut g.ops(), &b, &h, &w)?;
