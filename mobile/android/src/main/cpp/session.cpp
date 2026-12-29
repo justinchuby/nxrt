@@ -796,13 +796,14 @@ Java_ai_nxrt_GenerationNative_request(JNIEnv *env, jobject, jlong engine) {
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
-Java_ai_nxrt_GenerationNative_stream(JNIEnv *env, jobject, jlong engine, jlong handle,
-                                    jbyteArray input, jint limit, jobject sink) {
+Java_ai_nxrt_GenerationNative_streamPrompt(JNIEnv *env, jobject, jlong engine, jlong handle,
+                                          jbyteArray input, jint limit, jboolean chat, jobject sink) {
     return guarded<jbyteArray>(env, [&]() -> jbyteArray {
         const auto prompt = utf8(env, input);
         auto type = required(env->GetObjectClass(required(sink)));
         TokenSink receiver{env, sink, required(env->GetMethodID(type, "receive", "(I[B)Z"))};
-        const auto result = oge_engine_stream(
+        const auto stream = chat ? oge_engine_stream_chat : oge_engine_stream;
+        const auto result = stream(
             reinterpret_cast<OgeEngine *>(engine), reinterpret_cast<OgeGeneration *>(handle),
             reinterpret_cast<const uint8_t *>(prompt.c_str()), prompt.size(),
             static_cast<size_t>(limit), deliverToken, &receiver);

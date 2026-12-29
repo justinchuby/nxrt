@@ -378,7 +378,15 @@ extension PlaygroundUITests {
     let generate = app.buttons["Generate up to 128 tokens"]
     if !generate.waitForExistence(timeout: 2) { app.swipeUp() }
     XCTAssertTrue(generate.waitForExistence(timeout: 5))
-    for _ in 0..<2 {
+    let chat = app.switches["Use chat template"]
+    XCTAssertEqual(chat.value as? String, "1")
+    for run in 0..<2 {
+      if run == 1 {
+        if !chat.isHittable { app.swipeDown() }
+        chat.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        XCTAssertEqual(chat.value as? String, "0")
+      }
+      if !generate.isHittable { app.swipeUp() }
       generate.tap()
       XCTAssertTrue(app.staticTexts["Finished · EOS"].waitForExistence(timeout: 10), app.debugDescription)
       XCTAssertTrue(app.staticTexts["reply"].exists)

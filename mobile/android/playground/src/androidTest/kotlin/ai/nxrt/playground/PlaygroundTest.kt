@@ -230,7 +230,14 @@ class PlaygroundTest {
         ui.onNodeWithText("Generate up to 128 tokens").assertDoesNotExist()
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
         waitForText("Text workflow declared · execution untested")
-        repeat(2) {
+        val chat = ui.onNodeWithText("Use chat template")
+        chat.assertIsOn()
+        repeat(2) { run ->
+            if (run == 1) {
+                chat.performScrollTo().performClick()
+                chat.assertIsOff()
+                ui.onNodeWithText("user hello assistant").assertExists()
+            }
             waitForText("Generate up to 128 tokens")
             ui.onNodeWithText("Generate up to 128 tokens").performScrollTo().performClick()
             waitForText("Finished · EOS")

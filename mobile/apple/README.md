@@ -228,8 +228,15 @@ func run(_ url: URL, prompt: String) async throws {
 ```
 
 Pass a local decoder directory or a managed `.nxrtpackage` with a default
-generation workflow, declared tokenizer and context capacity. Pass a fully
+generation workflow, declared tokenizer and context capacity. Use `generate` for a fully
 formatted prompt. For tensor-only packages use `Session`.
+
+For a workflow with `package.prompt_template`, replace the generate call with
+`model.chat([.init(.user, "hello")], maxNewTokens: 64)`.
+Pass the full history of system, user and assistant text on every call.
+The engine applies the package template and tokenizes once. Each request
+accepts 1–4096 messages within 1 MiB of encoded JSON. A missing template
+fails when the stream starts. There is no implicit raw prompt fallback.
 
 Keep the file available for the whole `withModel` call. Run one or more
 turns inside the closure. It runs in the caller's isolation context. The

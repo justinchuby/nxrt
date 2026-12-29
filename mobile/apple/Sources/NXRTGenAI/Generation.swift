@@ -2,6 +2,23 @@ import CNXRT
 import Foundation
 import NXRT
 
+/// A text turn in a complete conversation supplied to a package template.
+public struct ChatMessage: Encodable, Sendable, Equatable {
+  public enum Role: String, Encodable, Sendable { case system, user, assistant }
+  public let role: Role
+  public let content: String
+
+  public init(_ role: Role, _ content: String) {
+    self.role = role
+    self.content = content
+  }
+}
+
+fileprivate enum Prompt: Sendable {
+  case raw(String)
+  case chat([ChatMessage])
+}
+
 /// The final successful event reports why the engine stopped. Failures and
 /// cancellation throw instead. Empty UTF-8 deltas still carry a token ID.
 public enum GenerationEvent: Sendable, Equatable {
@@ -102,7 +119,13 @@ public final class GenerationModel: Sendable {
   /// Cold sequence. Each iterator starts an independent turn at its first next().
   /// Finish or cancel the current iterator before starting another on this model.
   public func generate(_ prompt: String, maxNewTokens: Int = 128) -> Generation {
-    Generation(model: self, prompt: prompt, limit: maxNewTokens)
+    Generation(model: self, prompt: .raw(prompt), limit: maxNewTokens)
+  }
+
+  /// Stream a reply using package.prompt_template. Supply the complete history
+  /// on every call. Missing templates fail on first demand.
+  public func chat(_ messages: [ChatMessage], maxNewTokens: Int = 128) -> Generation {
+    Generation(model: self, prompt: .chat(messages), limit: maxNewTokens)
   }
 
   /// Cancel outstanding demand and wait asynchronously for owner-thread teardown.
@@ -116,7 +139,7 @@ public final class GenerationModel: Sendable {
     worker.stop(nil)
   }
 
-  fileprivate func start(_ turn: Turn, prompt: String, limit: Int) throws {
+  fileprivate func start(_ turn: Turn, prompt: Prompt, limit: Int) throws {
     guard limit > 0 else { throw NXRTError("Use a positive maxNewTokens for text generation.") }
     try gate.admit(turn)
     do {
@@ -164,7 +187,7 @@ private final class Gate: @unchecked Sendable {
 public struct Generation: AsyncSequence, Sendable {
   public typealias Element = GenerationEvent
   fileprivate let model: GenerationModel
-  fileprivate let prompt: String
+  fileprivate let prompt: Prompt
   fileprivate let limit: Int
 
   public func makeAsyncIterator() -> Iterator { Iterator(self) }
@@ -265,7 +288,7 @@ private final class Turn: @unchecked Sendable {
     return stopped ? 0 : 1
   }
 
-  func run(_ handle: OpaquePointer, prompt: String, limit: Int) throws -> GenerationEvent {
+  func run(_ handle: OpaquePointer, prompt: Prompt, limit: Int) throws -> GenerationEvent {
     guard let control = oge_generation_new(handle) else { throw failure("Creating request") }
     defer {
       condition.withLock { request = nil }
@@ -276,15 +299,24 @@ private final class Turn: @unchecked Sendable {
       request = control
     }
     let context = Unmanaged.passUnretained(self).toOpaque()
-    let result = prompt.utf8CString.withUnsafeBytes { bytes in
-      oge_engine_stream(
-        handle, control, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count - 1, limit,
-        { context, id, data, count in
-          guard let context else { return 0 }
-          let turn = Unmanaged<Turn>.fromOpaque(context).takeUnretainedValue()
-          let text = String(decoding: UnsafeBufferPointer(start: data, count: count), as: UTF8.self)
-          return turn.deliver(.token(id: id, text: text))
-        }, context)
+    let receive: OgeTokenFn = { context, id, data, count in
+      guard let context else { return 0 }
+      let turn = Unmanaged<Turn>.fromOpaque(context).takeUnretainedValue()
+      let text = String(decoding: UnsafeBufferPointer(start: data, count: count), as: UTF8.self)
+      return turn.deliver(.token(id: id, text: text))
+    }
+    let result: OgeFinish
+    switch prompt {
+    case .raw(let text):
+      result = text.utf8CString.withUnsafeBytes { bytes in
+        oge_engine_stream(handle, control, bytes.bindMemory(to: UInt8.self).baseAddress,
+                          bytes.count - 1, limit, receive, context)
+      }
+    case .chat(let messages):
+      result = try JSONEncoder().encode(messages).withUnsafeBytes { bytes in
+        oge_engine_stream_chat(handle, control, bytes.bindMemory(to: UInt8.self).baseAddress,
+                               bytes.count, limit, receive, context)
+      }
     }
     switch result {
     case OGE_FINISH_ERROR: throw failure("Generating text")
