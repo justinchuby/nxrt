@@ -834,18 +834,29 @@ impl Compiler<'_> {
             "Sigmoid" if n.attributes.is_empty() && n.inputs().len() == 1 => logistic(b, &x),
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
-            "ReduceL2" | "ReduceSumSquare"
-                if matches!(n.inputs().len(), 1 | 2)
-                    && g.effective_opset(n).is_some_and(|v| v >= 18)
-                    && n.attributes.iter().all(|(k, v)| {
+            "ReduceL2" | "ReduceSumSquare" | "ReduceMin" | "ReduceMax" | "ReduceMean"
+            | "ReduceSum" => {
+                if !matches!(n.inputs().len(), 1 | 2)
+                    || !n.attributes.iter().all(|(k, v)| {
                         matches!(k.as_str(), "keepdims" | "noop_with_empty_axes")
                             && matches!(v.as_int(), Some(0 | 1))
                     })
-                    && x.shape() == dims(g, id)? =>
-            {
-                let axes = if n.inputs().len() == 1 {
+                {
+                    return Err(format!(
+                        "{op} requires data, optional axes and boolean reduction attributes"
+                    )
+                    .into());
+                }
+                let mut axes = if n.inputs().len() == 1 {
                     if n.attr("noop_with_empty_axes").and_then(|a| a.as_int()) == Some(1) {
-                        return Err("unsupported empty reduction".into());
+                        // Composite reductions still apply their elementwise operations.
+                        if matches!(op, "ReduceL2" | "ReduceSumSquare") {
+                            return Err(format!(
+                                "{op} without reduction axes requires elementwise lowering"
+                            )
+                            .into());
+                        }
+                        return Ok(x);
                     }
                     (0..x.shape().len() as i64).collect()
                 } else {
@@ -855,37 +866,27 @@ impl Compiler<'_> {
                     }
                     axes
                 };
-                // MIL keeps reduced dimensions and validates duplicate and
-                // out-of-range axes. Only remove the explicitly reduced axes.
-                let y = if op == "ReduceL2" {
-                    b.reduction_l2_norm(&x, &axes)?
-                } else {
-                    b.reduction_sum_square(&x, &axes)?
-                };
-                if n.attr("keepdims").and_then(|a| a.as_int()) == Some(0) {
-                    squeeze(b, &y, &axes, &target)
-                } else {
-                    Ok(y)
-                }
-            }
-            "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" => {
-                let mut axes = param(1)?;
-                if x.shape() != dims(g, id)?
-                    && axes == [1]
-                    && matches!(op, "ReduceMin" | "ReduceMax")
-                {
+                let tiled = x.shape() != dims(g, id)?;
+                if tiled && n.inputs().len() == 2 {
+                    if axes != [1] || !matches!(op, "ReduceMin" | "ReduceMax") {
+                        return Err(format!("{op} cannot map axes {axes:?} to tiled input").into());
+                    }
                     axes = vec![2, 3];
                 }
                 let t = match op {
+                    "ReduceL2" => b.reduction_l2_norm(&x, &axes)?,
+                    "ReduceSumSquare" => b.reduction_sum_square(&x, &axes)?,
                     "ReduceMin" => b.reduction_minimum(&x, &axes)?,
                     "ReduceMax" => b.reduction_maximum(&x, &axes)?,
                     "ReduceMean" => b.reduction_mean(&x, &axes)?,
                     _ => b.reduction_sum(&x, &axes)?,
                 };
-                if t.shape() == target {
-                    Ok(t)
-                } else {
+                if tiled {
                     reshape(b, &t, &target)
+                } else if n.attr("keepdims").and_then(|a| a.as_int()) == Some(0) {
+                    squeeze(b, &t, &axes, &target)
+                } else {
+                    Ok(t)
                 }
             }
             _ => {
