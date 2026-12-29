@@ -2618,19 +2618,15 @@ fn mlx_native_device_add_readback_and_quarantine() {
             DeviceId::cpu(),
         )];
         if inject_failure {
-            crate::abi::device::execute(
-                &kernel.shared,
-                kernel
-                    .shared
-                    .ports
-                    .device()
-                    .unwrap()
-                    .static_partition()
-                    .unwrap(),
-                &inputs,
-                &mut outputs,
-                |staging| {
-                    let staging = ptr::from_mut(&mut staging[0]).cast();
+            kernel
+                .shared
+                .runtime
+                .device
+                .as_ref()
+                .unwrap()
+                .readback_probe
+                .set(|staging| {
+                    let staging = ptr::from_mut(staging).cast();
                     let mut data = ptr::null();
                     let mut writable = ptr::null_mut();
                     // Match the pinned MLX transfer's destination access.
@@ -2643,11 +2639,10 @@ fn mlx_native_device_add_readback_and_quarantine() {
                     Err(EpError::KernelFailed(
                         "injected post-submit readback failure".into(),
                     ))
-                },
-            )
-        } else {
-            kernel.execute(&inputs, &mut outputs)
+                })
+                .unwrap();
         }
+        kernel.execute(&inputs, &mut outputs)
     };
     let mut output = [f32::NAN; 6];
     let runtime_owners = Arc::strong_count(&kernel.shared.runtime);

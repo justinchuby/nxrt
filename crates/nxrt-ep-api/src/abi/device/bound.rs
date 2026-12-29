@@ -135,7 +135,7 @@ impl PluginDevicePorts {
                 })
                 .collect::<Result<_>>()
         };
-        let values = run_inline(shared, contract, inputs, prepare, self, |_| Ok(()))?;
+        let values = run_inline(shared, contract, inputs, prepare, self)?;
         Ok(values
             .into_iter()
             .map(PluginHostReadback::completed)
@@ -1802,7 +1802,6 @@ pub(super) fn run_inline(
     inputs: Vec<PluginDeviceInput<'_>>,
     prepare: impl FnOnce(&mut PluginDevicePorts) -> Result<Vec<HostOrtValue>>,
     ports: &mut PluginDevicePorts,
-    before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("Device boundary");
@@ -1881,13 +1880,8 @@ pub(super) fn run_inline(
         Ok(written) => written,
         Err(error) => return Err(reservation.quarantine(call, error)),
     };
-    if let Err(error) = before_readback(&mut readbacks) {
+    if let Err(error) = transfer.readback(shared.index, written.iter().zip(&mut readbacks)) {
         return Err(reservation.quarantine((call, transfer, readbacks), error));
-    }
-    for (src, dst) in written.iter().zip(&mut readbacks) {
-        if let Err(error) = transfer.copy(shared.index, action, src, dst) {
-            return Err(reservation.quarantine((call, transfer, readbacks), error));
-        }
     }
     resources.transfers.readback.set(Some(transfer));
     call.record_completion();

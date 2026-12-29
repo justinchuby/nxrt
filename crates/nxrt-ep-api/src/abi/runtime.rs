@@ -1592,7 +1592,7 @@ impl Kernel for PluginCompiledKernel {
                     "this profile does not accept governed execution resources or borrowed scratch; use the Host profile for a governed session",
                 ));
             }
-            return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
+            return super::device::execute(&self.shared, contract, inputs, outputs);
         }
         let scratch = self
             .shared
