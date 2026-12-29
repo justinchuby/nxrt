@@ -554,6 +554,16 @@ fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
         assert_eq!(first.workgroup.unwrap().0, [128 * 9, 1, 1]);
         assert_eq!(next.workgroup.unwrap().0, [128 * 16, 2, 4]);
         assert_eq!(first.code, next.code);
+        // FP32 activation staging can hold 128 result rows regardless
+        // of filter precision. Keep small grids on 64-channel tiles.
+        for (batch, h, tile) in [(3, 21, 64), (4, 16, 128), (3, 22, 128)] {
+            let wide = program(batch, 32, 256, h, 64, dtype);
+            assert_eq!(wide.workgroup.unwrap().0, [128 * h * 2, batch, 256 / tile]);
+            assert!(
+                wide.code
+                    .contains(&format!("matmul2d_descriptor({tile}, 32, 144,"))
+            );
+        }
         assert!(first.code.contains("frag_id % image_h : image_h + 1"));
         assert!(first.code.contains("(frag_id / image_h) * 2"));
         // A 32-channel output needs a different matrix descriptor.
@@ -1505,7 +1515,7 @@ MAIN_FUNCTION($0) {{
         // Keep at least eight independent pixel groups per wide channel tile.
         // FP32 staging holds 144 rows per pixel. Reuse that space
         // for 128 output rows only when the grid stays large.
-        let blocks = if float_bank && oc % 128 == 0 && pixel_groups >= 128 {
+        let blocks = if runtime_extent && oc % 128 == 0 && pixel_groups >= 128 {
             4
         } else if oc % 64 == 0 && pixel_groups >= 8 {
             2
@@ -1526,9 +1536,9 @@ MAIN_FUNCTION($0) {{
         };
         // With FP32 ports the physical BHWC dimensions carry the logical
         // NCHW extents. Use them as uniforms across shapes and batches.
-        // Dispatch one batch per grid row to avoid dividing by the plane size.
-        // Height is the contiguous physical axis. Walk it first so neighboring
-        // lanes read adjacent rows of the same pair of four-pixel slices.
+        // Physical vectors are contiguous in batch, then height. Distribute
+        // the four fragments of each spatial tile across all grid rows in
+        // that order. Each (fragment, batch) pair has exactly one owner.
         // For a partial group, image_h + 1 makes even the top halo invalid
         // while keeping every lane active through the shared barriers.
         let (grid, coords) = if runtime_extent {
@@ -1536,9 +1546,10 @@ MAIN_FUNCTION($0) {{
                 [128 * plane_tiles, batch, oc / channels],
                 r#"int image_h = args.src.Width(), image_w = args.src.Channels();
   int in_ch = args.src.Height(), out_ch = args.output.Height();
-  int frag_id = ucl::GetGroupId<0>() * 4 + sub;
+  int lane = ucl::GetGroupId<1>() * 4 + sub;
+  int frag_id = ucl::GetGroupId<0>() * 4 + lane / args.src.Batch();
   int frags = image_w / 8;
-  int batch_id[1] = {int(ucl::GetGroupId<1>())};
+  int batch_id[1] = {lane % args.src.Batch()};
   int row[1] = {frag_id < image_h * frags ? frag_id % image_h : image_h + 1};
   int slice[1] = {(frag_id / image_h) * 2};
 "#
