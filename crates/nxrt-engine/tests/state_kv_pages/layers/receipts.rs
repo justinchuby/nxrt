@@ -64,13 +64,17 @@ fn lost_reply_survives_another_commit_and_teardown_without_reexecuting() -> anyh
         Some(OperationError::Recorded(1))
     );
     assert_eq!(executions, 4);
+    let OperationOutcome::Committed { receipt: newer, .. } = window.recover(&second)? else {
+        panic!("missing second result")
+    };
     assert_eq!(
-        window.retire(&first, &WriteOutcome::Published(next.version().clone())),
-        Err(OperationError::WrongOutcome(1))
+        window.retire(&first, &newer),
+        Err(OperationError::WrongAttempt(1))
     );
     drop((head, next, layers));
     assert_eq!(pool.live_page_counts()?, (0, 0));
     let OperationOutcome::Committed {
+        receipt,
         version: found,
         result: Some(row),
     } = window.recover(&first)?
@@ -79,12 +83,47 @@ fn lost_reply_survives_another_commit_and_teardown_without_reexecuting() -> anyh
     };
     assert_eq!(found, version);
     assert_eq!(*row, expected);
-    window.retire(&first, &WriteOutcome::Published(found))?;
+    window.retire(&first, &receipt)?;
     assert_eq!(
         window.recover(&first).err(),
         Some(OperationError::Unknown(1))
     );
     assert_eq!(Arc::strong_count(&row), 1);
+    Ok(())
+}
+
+#[test]
+fn delayed_retirement_cannot_erase_a_second_abort() -> anyhow::Result<()> {
+    let head = StateHandle::new(0);
+    let request = key(&head, 7);
+    let mut window = OperationWindow::<u32>::new(NonZeroUsize::MIN);
+    let (first, _) = window.reserve(&head, &request)?;
+    drop(first);
+    let OperationOutcome::Aborted(delayed) = window.recover(&request)? else {
+        panic!("missing original abort")
+    };
+    let (second, _) = window.reserve(&head, &request)?;
+    assert!(matches!(
+        window.recover(&request)?,
+        OperationOutcome::Pending
+    ));
+    assert_eq!(
+        window.retire(&request, &delayed),
+        Err(OperationError::WrongAttempt(7))
+    );
+    drop(second);
+    assert_eq!(
+        window.retire(&request, &delayed),
+        Err(OperationError::WrongAttempt(7))
+    );
+    let OperationOutcome::Aborted(current) = window.recover(&request)? else {
+        panic!("stale acknowledgement erased the retry")
+    };
+    window.retire(&request, &current)?;
+    assert_eq!(
+        window.recover(&request).err(),
+        Some(OperationError::Unknown(7))
+    );
     Ok(())
 }
 
@@ -95,10 +134,10 @@ fn retries_are_attempt_scoped_and_never_infer_success_from_stale() -> anyhow::Re
     let mut window = OperationWindow::<u32>::new(NonZeroUsize::MIN);
     let (first, old) = window.reserve(&head, &request)?;
     let cancelled = first.cancellation();
-    assert_eq!(
-        window.retire(&request, &WriteOutcome::Aborted),
-        Err(OperationError::Pending(7))
-    );
+    assert!(matches!(
+        window.recover(&request)?,
+        OperationOutcome::Pending
+    ));
     assert_eq!(
         window.reserve(&head, &request).err(),
         Some(OperationError::Recorded(7))
@@ -119,32 +158,37 @@ fn retries_are_attempt_scoped_and_never_infer_success_from_stale() -> anyhow::Re
     assert_eq!(cancelled.cancel(), WriteOutcome::Aborted);
     assert!(matches!(
         window.recover(&request)?,
-        OperationOutcome::Aborted
+        OperationOutcome::Aborted(_)
     ));
     let (retry, staged) = window.reserve(&head, &request)?;
     assert_eq!(old.stage(11), Err(OperationError::Resolved));
     assert_eq!(first.publish(11), Err(StateConflict::Cancelled));
     staged.stage(22)?;
     drop(retry);
-    assert!(matches!(
-        window.recover(&request)?,
-        OperationOutcome::Aborted
-    ));
+    let OperationOutcome::Aborted(previous) = window.recover(&request)? else {
+        panic!("missing abort before the final retry")
+    };
     let (winner, late) = window.reserve(&head, &request)?;
     let committed = winner.publish(33)?;
     assert_eq!(late.stage(33), Err(OperationError::Resolved));
-    assert!(
-        matches!(window.recover(&request)?, OperationOutcome::Committed { version, result: None } if version == committed)
-    );
+    let OperationOutcome::Committed {
+        version,
+        result: None,
+        receipt,
+    } = window.recover(&request)?
+    else {
+        panic!("expected a commit without a result")
+    };
+    assert_eq!(version, committed);
     assert_eq!(
         window.reserve(&head, &key(&head, 8)).err(),
         Some(OperationError::Full)
     );
     assert_eq!(
-        window.retire(&request, &WriteOutcome::Aborted),
-        Err(OperationError::WrongOutcome(7))
+        window.retire(&request, &previous),
+        Err(OperationError::WrongAttempt(7))
     );
-    window.retire(&request, &WriteOutcome::Published(committed))?;
+    window.retire(&request, &receipt)?;
     assert_eq!(
         window.reserve(&head, &key(&head, 7)).err(),
         Some(OperationError::Unknown(7))
@@ -164,7 +208,10 @@ fn retries_are_attempt_scoped_and_never_infer_success_from_stale() -> anyhow::Re
     let fresh = key(&head, 8);
     let (ticket, _unused) = window.reserve(&head, &fresh)?;
     drop(ticket);
-    window.retire(&fresh, &WriteOutcome::Aborted)?;
+    let OperationOutcome::Aborted(receipt) = window.recover(&fresh)? else {
+        panic!("expected an abort")
+    };
+    window.retire(&fresh, &receipt)?;
     Ok(())
 }
 
@@ -195,14 +242,20 @@ fn publication_cannot_gain_a_late_result_after_recovery() -> anyhow::Result<()> 
             Err(OperationError::Resolved) => None,
             other => panic!("unexpected stage outcome {other:?}"),
         };
-        for observation in [first, window.recover(&request)?] {
-            let OperationOutcome::Committed { version, result } = observation else {
+        let OperationOutcome::Committed { receipt, .. } = &first else {
+            panic!("missing first observation")
+        };
+        for observation in [&first, &window.recover(&request)?] {
+            let OperationOutcome::Committed {
+                version, result, ..
+            } = observation
+            else {
                 panic!("missing terminal outcome")
             };
-            assert_eq!(version, committed);
+            assert_eq!(version, &committed);
             assert_eq!(result.as_deref().copied(), expected);
         }
-        window.retire(&request, &WriteOutcome::Published(committed))?;
+        window.retire(&request, receipt)?;
     }
     Ok(())
 }
@@ -220,6 +273,9 @@ fn append(
         })?
         .publish_prefix(tokens.len().try_into()?)
 }
+
+#[path = "receipts/restart.rs"]
+mod restart;
 
 #[test]
 fn memory_waiter_revalidates_its_original_version_after_another_call_commits() -> anyhow::Result<()>
@@ -248,7 +304,7 @@ fn memory_waiter_revalidates_its_original_version_after_another_call_commits() -
     );
     assert!(matches!(
         window.recover(&waiting)?,
-        OperationOutcome::Aborted
+        OperationOutcome::Aborted(_)
     ));
 
     // Release pressure. Another writer wins before the queued retry wakes.
@@ -271,7 +327,7 @@ fn memory_waiter_revalidates_its_original_version_after_another_call_commits() -
     assert_eq!(response.stage(3), Err(OperationError::Resolved));
     assert!(matches!(
         window.recover(&waiting)?,
-        OperationOutcome::Aborted
+        OperationOutcome::Aborted(_)
     ));
     assert_eq!(*committed.get().carry(), 25);
     assert_eq!(committed.get().rows(), 21);

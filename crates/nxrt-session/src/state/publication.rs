@@ -211,6 +211,12 @@ type Attempt = Arc<OnceLock<WriteOutcome>>;
 pub struct WriteReceipt(Attempt);
 
 impl WriteReceipt {
+    /// Clones of one reservation match even before completion. Two aborted
+    /// attempts can have the same base and outcome but distinct identities.
+    pub fn same_attempt(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// None while unresolved. A successful outcome identifies the original
     /// commit even if another writer has already replaced the current head.
     pub fn outcome(&self) -> Option<&WriteOutcome> {

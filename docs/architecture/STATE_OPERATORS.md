@@ -2818,17 +2818,34 @@ let pin = proposal.publish_prefix_with(accepted, |_, rows| {
 |Different digest or base|Reject the conflicting use of the operation number.|
 
 The window counts records. Store compact immutable replies or references
-with their own memory grants. Call `retire` with the key and observed write
-outcome after acknowledgement or explicit abandonment. A full window
-refuses more work. Retired and skipped numbers cannot be reused. There is
-no automatic expiry or silent eviction of unacknowledged results.
+with their own memory grants. After acknowledgement or explicit
+abandonment, call `window.retire(&key, &receipt)` with the `OperationReceipt`
+returned by `Aborted` or `Committed`. A delayed acknowledgement for an
+earlier abort cannot retire its replacement, even when both aborted at
+the same version. A full window refuses more work. Retired and skipped
+numbers stay closed. There is no automatic expiry.
 
 The [paged regression](../../crates/nxrt-engine/tests/state_kv_pages/layers/receipts.rs)
 loses a partial-acceptance response, commits another step and releases all
-KV pages before recovering the first result. This is an opt-in API for one
-process. Process restart needs an atomic durable checkpoint and result
-journal or an explicit uncertain outcome. An external tool or transport
-still owns its side effects.
+KV pages before recovering the first result.
+
+#### Reopen a scope after losing the process
+
+The caller must fence old workers and durably record the highest operation
+number **before** dispatch, including outstanding intents. Reopen with
+`OperationWindow::resume_after(limit, issued_through)`. This restores only
+an admission bound. Every number through that bound returns `Unknown`, even
+with a matching digest and a fresh state handle. Reconcile the checkpoint
+and journal before issuing new work. If the bound is unavailable or
+exhausted, close the old scope. Use `new` only for a fresh scope.
+
+External effects belong to the workflow. The [restart fixture](../../crates/nxrt-engine/tests/state_kv_pages/layers/receipts/restart.rs)
+drops the paged model and window between completed writes. It records a
+committed tool request under a stable call ID before dispatch. If the
+result is missing, it checks the service before retrying. An unavailable
+service leaves the result uncertain. Acknowledged replies stay closed.
+This tests the protocol with a mock service. Atomic journal storage,
+delivery deduplication and crash durability remain caller responsibilities.
 
 ### Waiting for memory or an external result
 

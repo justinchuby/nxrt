@@ -679,6 +679,7 @@ fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
     let ticket = head.reserve(&base).unwrap();
     let receipt = ticket.receipt();
     let check = receipt.clone();
+    assert!(check.same_attempt(&ticket.receipt()));
     std::thread::spawn(move || assert_eq!(check.outcome(), None))
         .join()
         .unwrap();
@@ -694,6 +695,8 @@ fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
     assert_eq!(receipt.outcome(), Some(&WriteOutcome::Published(committed)));
     assert_eq!(lost.outcome(), Some(&WriteOutcome::Aborted));
     assert_eq!(revoked.outcome(), Some(&WriteOutcome::Aborted));
+    assert!(!lost.same_attempt(&revoked));
+    assert!(!lost.same_attempt(&receipt));
 }
 
 #[test]
