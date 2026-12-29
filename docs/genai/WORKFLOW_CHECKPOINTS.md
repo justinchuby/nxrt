@@ -1,0 +1,269 @@
+# Save a workflow session and resume it on another KV store
+
+Use a **workflow checkpoint** to stop a Native CPU generation engine after
+a committed turn and continue later without replaying that turn. Keep two
+files. The `.nxrtpackage` supplies the model. The checkpoint supplies one
+session's committed state. You can change KV storage when you reopen the
+same package. NXRT streams the rows automatically.
+
+```text
+Engine A (paged)                      Engine B (contiguous)
+  create_session                        create_session
+  generate_in_session                        │
+  write_workflow_session_state               │
+       └────── turn.state ───────────►  restore_workflow_session_state
+                                        generate_in_session
+```
+
+## Try it without a model download
+
+From the repository root with the [Bazel toolchain](../../bazel/README.md)
+installed, run the [Rust example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/checkpoint_example.rs).
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::workflow::package::checkpoint_example:: \
+  --test_arg=--test-threads=1 \
+  --test_arg=--nocapture --test_output=all --nocache_test_results
+```
+
+The first test builds a tiny package in a temporary directory. It runs one
+turn with paged KV, saves the state, drops the engine and restores into a
+new engine with contiguous KV. It also runs both turns uninterrupted with
+dense KV. Look for these lines and **two passing tests**.
+
+```text
+first [4, 5], saved 2 logical tokens
+restored 2 logical tokens, next [0, 0, 0]
+uninterrupted next [0, 0, 0]
+```
+
+Both turns deliberately use the same input. Starting over would give
+`[4, 5]` again. The restored run instead matches the second turn of the
+uninterrupted run. The numbers are token IDs specific to this fixture.
+The second test transfers one KV value between two bare graph sessions.
+Both tests clean up their temporary files on exit.
+
+## 1. Allow the package to export state
+
+Before packing, add `recovery` and `checkpoint` to **each** opaque slot
+group in the workflow. Keep the group's actual slot and graph port names.
+Here is the group from the [example model](../../crates/nxrt-engine/src/test_support/workflow_package.rs)
+with checkpointing enabled.
+
+```yaml
+pipeline:
+  workflow:
+    slot_groups:
+      history:
+        recovery: {branch_access: allowed}
+        checkpoint: {adapter: pkg.nxrt.state.slots, version: "1"}
+        binding:
+          slots:
+            left:
+              value_type: {domain: pkg.nxrt.state, name: KVCache}
+              initializer: empty
+              bindings:
+                prefill: {input: a, successor: a_out}
+                decode: {input: a, successor: a_out}
+```
+
+Here `history` is the group, `left` is the shared slot and `a` and
+`a_out` are graph ports. Prefill and decode advance the same history.
+Keep tensor carries workflow-owned. Only enable branching and export for
+state your deployment permits the caller to retain.
+
+## 2. Open the package
+
+These functions use `nxrt-engine`, `anyhow` and `tempfile`. They come from
+the runnable example. Combine the Rust blocks in steps 2–4 in one file.
+Reopen the same package and entrypoint on both engines. The package
+can move to a different path. Here `None` selects the default entrypoint.
+
+```rust
+use anyhow::{Context, Result};
+use nxrt_engine::{
+    Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, NativeStateFilePolicy,
+    WorkflowStateFileLimits, managed::ManagedKvStorage,
+};
+use std::{fs::File, path::Path};
+
+fn open(package: &Path, storage: ManagedKvStorage) -> Result<Engine> {
+    let config = EngineConfig {
+        native_state_files: NativeStateFilePolicy::Required,
+        managed_kv: storage,
+        page_size: 2,
+        ..Default::default()
+    };
+    Engine::from_workflow_package(package, None, &config, 32.try_into()?, None)
+}
+```
+
+`Required` catches incompatible packages at load. The default is
+`Disabled`. `WhenSupported` lets unsupported packages load without file
+support. The example uses a capacity of **32 KV rows** and **2 rows per
+page** to exercise several pages quickly. Size both for your workload.
+The target needs room for the saved history and future appends. The
+page size can differ between engines. Paged and contiguous Host stores
+require a single batch lane and exact FP32 rows. See
+[storage choices and overrides](MODEL_PACKAGE.md#binding-a-managed-engine-in-rust).
+
+## 3. Save after a successful turn
+
+Use a checkpoint path in a private writable directory, for example
+`./sessions/turn.state`. Create the directory first. Stage beside the
+destination so a failed write leaves the last good file in place.
+
+```rust
+fn save_turn(
+    package: &Path,
+    path: &Path,
+    limits: WorkflowStateFileLimits,
+    turn: GenerateRequest,
+) -> Result<()> {
+    let mut engine = open(package, ManagedKvStorage::Paged)?;
+    let id = engine.create_session()?;
+    let first = engine.generate_in_session(id, turn)?;
+
+    // A failed write must leave the previous file available.
+    let dir = path
+        .parent()
+        .context("choose a checkpoint path in a writable directory")?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    let saved = engine.write_workflow_session_state(id, &mut staged, limits)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    println!(
+        "first {:?}, saved {} logical tokens",
+        first.token_ids.as_slice(),
+        saved.logical_tokens
+    );
+    Ok(())
+}
+```
+
+For a running service, use the engine and session ID you already own.
+Coordinate writers to the same path. The host owns directory durability
+and access control. Keep the files private and authenticate their source.
+The checksum detects accidental corruption.
+
+## 4. Restore before sending the next input
+
+Create a destination session, load the complete file and then supply the
+next request. The file restores the history. Replaying the previous turn
+would append it again.
+
+```rust
+fn resume_turn(
+    package: &Path,
+    path: &Path,
+    limits: WorkflowStateFileLimits,
+    turn: GenerateRequest,
+) -> Result<Vec<u32>> {
+    let mut engine = open(package, ManagedKvStorage::Contiguous)?;
+    let id = engine.create_session()?;
+    let mut file = File::open(path)?;
+    let restored = engine.restore_workflow_session_state(id, &mut file, limits)?;
+    let second = engine.generate_in_session(id, turn)?;
+    println!(
+        "restored {} logical tokens, next {:?}",
+        restored.logical_tokens,
+        second.token_ids.as_slice()
+    );
+    Ok(second.token_ids.as_slice().to_vec())
+}
+```
+
+To run both functions, supply requests that match your workflow. The
+tiny package accepts three token IDs per call. It repeats the same request
+to make the effect of restoring history visible.
+
+```rust
+fn request() -> GenerateRequest {
+    GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(vec![1, 2, 3]),
+        options: GenerateOptions {
+            temperature: 0.0,
+            max_new_tokens: 3,
+            ..Default::default()
+        },
+    }
+}
+
+fn main() -> Result<()> {
+    let package = Path::new("./model.nxrtpackage");
+    let path = Path::new("./sessions/turn.state");
+    let limits = WorkflowStateFileLimits::default();
+    save_turn(package, path, limits, request())?;
+    resume_turn(package, path, limits, request())?;
+    Ok(())
+}
+```
+
+The example drops the second engine after one more turn. Keep that engine
+and its new session ID to continue. Restoring into an existing session
+replaces the whole committed state on success and invalidates old version
+handles. A failed restore leaves that session unchanged.
+
+**Logical tokens and KV rows can differ.** This workflow emits two tokens
+on its first turn. Its three prompt rows plus two feedback rows occupy
+five KV rows. Use `logical_tokens` for session accounting. Size KV capacity
+from the graph's history requirements.
+
+## Which API should I use?
+
+| Goal | Entry point |
+| --- | --- |
+| Save a managed generation session across restarts | `Engine::write_workflow_session_state` and `restore_workflow_session_state` as above |
+| Move directly between two live engines | [Version-checked handoff](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines) |
+| Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
+| Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
+| Save a Native decode-core session | [Native decoder files](../NATIVE_SESSION_STATE.md) |
+
+### Stream a single KV value from a bare graph
+
+With a bare graph, `StateValue::write_kv_rows` and
+`SharedStateInput::read_kv_rows` stream **one** logical KV value. The
+caller must supply its geometry and coordinate other state. Use the
+workflow APIs above to retain the complete session, including non-KV
+slots, tensor carries and output cursors.
+
+The second test takes `history` from the first graph's `a_out`. Given a
+destination `InvocationSession`, its ordinary input pairs `feeds` and a
+`HostTensorAllocator`, pass the restored value to the graph input `a`.
+The destination receives the previous row and appends a new one. The
+source still has one row.
+
+```rust
+use std::io::{BufWriter, Seek, Write};
+
+let input = destination.shared_state_input("a")?;
+let shape = history.history()?;
+input.check_exact_kv_import(shape)?;
+let mut file = tempfile::tempfile()?;
+{
+    let mut writer = BufWriter::new(&mut file);
+    history.write_kv_rows(&allocator, &mut writer)?;
+    writer.flush()?;
+}
+file.rewind()?;
+let restored = input.read_kv_rows(shape, &allocator, &mut file)?;
+let result = destination.invoke(&feeds, &[("a", &restored)])?;
+```
+
+The stream contains just the live FP32 rows. Keep the shape, model identity
+and integrity checks with the payload if it leaves your process. For
+a local transfer, prefer `input.plan_migration(&history)?`. A result of
+`None` means the destination can use the original value. Otherwise call
+`plan.stage(&allocator)?` to create the destination value. See the
+[bounded staging tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs).
+
+## If it fails
+
+| Symptom | What to check |
+| --- | --- |
+| Private group or files disabled | Check every group and the load policy on both engines. Choosing `--managed-kv` alone only changes storage. |
+| Unsupported format or identity mismatch | Reopen the same workflow with matching graph, weights and input assets. Regenerate older pre-release slot files such as `NXRTWS03` by replaying trusted inputs. The current slot file uses `NXRTWS04`. The package adapter stays at version `"1"`. |
+| Capacity or allocation refused | Check KV row capacity, `context_limit`, file limits and Host headroom. A contiguous store can need a full capacity-sized bank. [Staging bounds](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots) depend on the store. |
+| Truncated data, checksum mismatch or trailing bytes | Supply one intact file from its first byte. Discard partial output. Retry from the last successful checkpoint. |

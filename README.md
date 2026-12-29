@@ -193,6 +193,7 @@ metadata. Metadata describes the workflow and port roles; a model name alone
 does not establish compatibility.
 
 - [Model packages](docs/genai/MODEL_PACKAGE.md): package layout and loading.
+- [Save and resume a workflow session](docs/genai/WORKFLOW_CHECKPOINTS.md) with a runnable Rust example.
 - [Inference metadata](docs/genai/INFERENCE_METADATA_DECISIONS.md): the execution contract.
 - [Examples](examples/README.md): package and workflow examples.
 - [Bare GGUF import](docs/BARE_GGUF_IMPORT.md): supported direct-import behavior
