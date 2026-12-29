@@ -1,0 +1,55 @@
+"""Regression checks for the standalone Native C ABI gate."""
+
+import contextlib
+import io
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import generate_capi as abi
+
+
+class NativeHeaders(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cbindgen"), "run the Native ABI gate with cbindgen installed")
+    def test_rust_and_header_edits_are_detected_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory) / "nxrt-capi"
+            shutil.copytree(abi.CRATE, crate)
+            shutil.copyfile(abi.ROOT / "Cargo.lock", crate.parent / "Cargo.lock")
+            with (
+                patch.object(abi, "CRATE", crate),
+                patch.object(abi, "ROOT", Path(directory)),
+                patch.object(abi, "INCLUDE", crate / "include"),
+                patch.object(abi.sys, "argv", ["generate_capi.py", "--check"]),
+            ):
+                for path, old, new in [
+                    ("src/hub.rs", b"max_bytes: u64", b"max_bytes: u32"),
+                    ("src/ports.rs", b"pub rank: i64", b"pub rank: i32"),
+                    ("include/nxrt.h", b"NXRT_OK = 0", b"NXRT_OK = 9"),
+                    ("include/nxrt_hub.h", b"nxrt_hub_open(", b"nxrt_hub_wrong("),
+                ]:
+                    with self.subTest(path=path):
+                        file = crate / path
+                        before = file.read_bytes()
+                        self.assertIn(old, before)
+                        file.write_bytes(before.replace(old, new, 1))
+                        expected = {f: f.read_bytes() for f in abi.INCLUDE.glob("*.h")}
+                        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(
+                            SystemExit, "Stale NXRT headers"
+                        ):
+                            abi.main()
+                        self.assertEqual(expected, {f: f.read_bytes() for f in expected})
+                        file.write_bytes(before)
+
+    def test_export_check_reports_both_directions(self):
+        headers = {
+            "nxrt.h": "void nxrt_run(void); /* nxrt_ignored() */",
+            "nxrt_hub.h": "void nxrt_hub_open(void);",
+        }
+        with (
+            patch.object(abi, "exports", side_effect=[{"nxrt_run"}, {"nxrt_run", "nxrt_extra"}]),
+            self.assertRaisesRegex(SystemExit, "hub ABI mismatch.*nxrt_hub_open.*nxrt_extra"),
+        ):
+            abi.check_exports(headers)

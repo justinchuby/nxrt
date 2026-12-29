@@ -701,6 +701,7 @@ pub unsafe extern "C" fn nxrt_get_tensor_shape(
 
 /// Expose a read-only pointer to a value's raw little-endian element bytes and
 /// its byte length. The pointer is valid until the value is released.
+/// Use memcpy for typed access. String tensors have no raw byte buffer.
 ///
 /// # Safety
 /// * `value` must be a non-null, unreleased [`OrtValue`] handle.
@@ -753,6 +754,7 @@ pub unsafe extern "C" fn nxrt_get_tensor_data(
 /// the model's declared outputs. On any error nothing is written to the
 /// caller's slots (they are pre-nulled) and all partially-produced handles are
 /// freed, so the caller never owns a leaked or half-initialized value.
+/// Release each successful result with nxrt_release_value. Results outlive the session.
 ///
 /// # Safety
 /// * `session` must be a non-null, unreleased [`OrtSession`] handle.

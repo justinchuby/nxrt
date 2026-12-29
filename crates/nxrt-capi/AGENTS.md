@@ -11,3 +11,6 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Runtime surface; production dependencies flow downward to `nxrt-session`, `nxrt-loader`, `nxrt-ir`, and optional `nxrt-hub`. Must not depend on `onnx-genai-*`.
+
+## Generated C ABI
+- Edit the Rust exports and their safety docs. Run `python3 scripts/generate_capi.py` and commit both generated headers. Never maintain signatures by hand. See [Native SDK](../../mobile/native/README.md) for setup and binary verification.

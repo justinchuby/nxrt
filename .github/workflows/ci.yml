@@ -315,6 +315,28 @@ jobs:
         run: python -m unittest discover -s scripts -p test_export_precision.py
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Resolve the locked Native header generator
+        id: capi-tool
+        run: echo "version=$(python3 scripts/generate_capi.py --tool-version)" >> "$GITHUB_OUTPUT"
+      - name: Cache the pinned header generator
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cbindgen
+          key: cbindgen-${{ runner.os }}-${{ runner.arch }}-${{ steps.capi-tool.outputs.version }}
+      - name: Check generated Native ABI headers and C/C++ consumers
+        env:
+          CBINDGEN_VERSION: ${{ steps.capi-tool.outputs.version }}
+        run: |
+          if [[ "$(cbindgen --version 2>/dev/null || true)" != "cbindgen $CBINDGEN_VERSION" ]]; then
+            RUSTFLAGS="" cargo install --locked --force --version "=$CBINDGEN_VERSION" cbindgen
+          fi
+          python3 scripts/generate_capi.py --check
+          python3 -m unittest discover -s scripts -p test_generate_capi.py
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Icrates/nxrt-capi/include mobile/native/smoke.c
+          for header in nxrt.h nxrt_hub.h; do
+            cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "crates/nxrt-capi/include/$header"
+            c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ "crates/nxrt-capi/include/$header"
+          done
       - name: Check standalone NXRT extension headers without an ORT SDK
         run: |
           for header in nxrt_native_arena.h nxrt_input_backing.h; do
@@ -385,6 +407,8 @@ jobs:
           -p nxrt-dlpack
           -p nxrt-comm
           -p onnx-std-python
+      - name: Match the core and Hub shared library exports to the generated headers
+        run: python3 scripts/generate_capi.py --check --verify-exports
       # `profile_native` is the tool every decode benchmark in docs/benchmarks
       # is produced with, and nothing else in CI compiles it: the `-p` list
       # above does not reach a bin that needs `--features bench-native`, and
