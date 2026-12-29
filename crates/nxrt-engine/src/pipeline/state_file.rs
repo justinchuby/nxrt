@@ -785,7 +785,7 @@ impl WorkflowRuntime {
         )?;
         anyhow::ensure!(
             header[8..40] == identity,
-            "workflow state package identity differs from the expected deployment or workflow, restore the original package before reading payloads"
+            "workflow state package identity differs from the expected deployment or workflow. Check the graphs, weights, metadata, tokenizers and input assets. Load a matching package or replay the inputs to create a new checkpoint"
         );
         reader.read_exact(&mut header[40..]).context(
             "read workflow state inventory lengths; restore an intact file for this adapter",

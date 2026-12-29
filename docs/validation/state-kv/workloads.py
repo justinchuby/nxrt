@@ -552,6 +552,7 @@ CASES = {
         "engine::runtime::tests::native_delta::prefix_scope_partitions_ram_and_reopened_ssd_blocks",
         "packaged_context::tests::captured_device_stage_reloads_from_one_archive_in_a_fresh_process",
         "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
+        "pipeline::state_file::tests::workflow_file_binds_loaded_tensor_inputs_before_restore",
         "pipeline::state_file::tests::expanded_output_names_are_admitted_before_any_payload_read",
         "native_decode::snapshot_descriptors::tests::retained_host_cut_discounts_only_matching_tensor_owners",
         "processor_memory::tests::host_funding_matches_both_books_and_process_across_scopes",

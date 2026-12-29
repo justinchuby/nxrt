@@ -14,7 +14,7 @@ impl NativeComponentSet {
         keyed: &crate::keyed_weights::GraphWeightFiles,
     ) -> anyhow::Result<[u8; 32]> {
         let mut hash = Sha256::new();
-        crate::state_identity::part(&mut hash, b"nxrt.workflow-state.package.v1");
+        crate::state_identity::part(&mut hash, b"nxrt.workflow-state.package.v2");
         // The typed metadata intentionally has no serialization API. Bind the
         // same immutable source the loader parsed, using its semantic identity
         // policy rather than Debug output or a second metadata serializer.
@@ -50,7 +50,7 @@ impl NativeComponentSet {
                 &models.onnx_load_limits,
             )?;
         }
-        crate::state_identity::hash_workflow_tokenizers(&mut hash, models)?;
+        crate::state_identity::hash_workflow_assets(&mut hash, models)?;
         // This component loader currently uses Model precision. A future
         // configurable precision must bind its resolved value here too.
         crate::state_identity::part(&mut hash, b"native-cpu/model-precision");

@@ -192,6 +192,71 @@ fn future(engine: &Engine, owner: SessionId) -> anyhow::Result<Vec<WorkflowOutpu
     })
 }
 #[test]
+fn workflow_file_binds_loaded_tensor_inputs_before_restore() -> anyhow::Result<()> {
+    let package = package(false)?;
+    let path = package.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    let name = "package.max_context";
+    let input = &mut metadata["pipeline"]["workflow"]["inputs"][name];
+    input["source"] = serde_yaml::from_str("{kind: artifact, path: context.i64}")?;
+    input["required"] = true.into();
+    input.as_mapping_mut().unwrap().remove("default");
+    std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+    let member = package.path().join("context.i64");
+    std::fs::write(&member, 8192_i64.to_le_bytes())?;
+    let mut source = engine(package.path())?;
+    let owner = source.create_session()?;
+    boundary(&source, owner, |_| Ok(()))?;
+    let saved = file(&source, owner)?;
+
+    // Same contract, member name and byte length. Only the value changes.
+    std::fs::write(&member, 4096_i64.to_le_bytes())?;
+    let mut changed = engine(package.path())?;
+    assert_eq!(source.models()?.artifact_input(name)?.to_vec_i64()?, [8192]);
+    assert_eq!(
+        changed.models()?.artifact_input(name)?.to_vec_i64()?,
+        [4096]
+    );
+    assert_eq!(file(&source, owner)?, saved);
+    let target = changed.create_session()?;
+    let before = file(&changed, target)?;
+    let version = changed.session_version(target)?;
+    let mut reader = std::io::Cursor::new(&saved);
+    let err = changed
+        .restore_workflow_session_state(target, &mut reader, Default::default())
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("package identity differs"), "{message}");
+    assert!(message.contains("input assets"), "{message}");
+    assert!(message.contains("replay"), "{message}");
+    assert_eq!(reader.position(), 40);
+    assert_eq!(changed.session_version(target)?, version);
+    assert_eq!(file(&changed, target)?, before);
+
+    let original = source.session_version(owner)?;
+    let err = source
+        .migrate_session_at_version(&original, &mut changed, &version, Default::default())
+        .expect_err("migration must not retire a source on an incompatible worker");
+    assert!(
+        format!("{err:#}").contains("package identity differs"),
+        "{err:#}"
+    );
+    assert_eq!(source.session_version(owner)?, original);
+    assert_eq!(file(&source, owner)?, saved);
+    assert_eq!(changed.session_version(target)?, version);
+    assert_eq!(file(&changed, target)?, before);
+
+    let copy = tempfile::tempdir()?;
+    copy_tree(package.path(), copy.path())?;
+    std::fs::write(copy.path().join("context.i64"), 8192_i64.to_le_bytes())?;
+    let mut matching = engine(copy.path())?;
+    let other = matching.create_session()?;
+    matching.restore_workflow_session_state(other, &mut saved.as_slice(), Default::default())?;
+    assert_eq!(file(&matching, other)?, saved);
+    Ok(())
+}
+
+#[test]
 fn workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers()
 -> anyhow::Result<()> {
     let package = package(false)?;

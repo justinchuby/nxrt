@@ -618,6 +618,24 @@ and `Engine::restore_workflow_session_state(destination, reader, limits)` APIs.
 logical conversation length does not declare a physical cache cursor. This API
 does not enable server slots or change `endpoint_slots`.
 
+Set `EngineConfig.native_state_files` to `NativeStateFilePolicy::Required`
+on both workers before loading the package. After a committed turn, copy a
+checkpoint to a new session on the second worker. The source stays live.
+
+```rust
+let limits = nxrt_engine::WorkflowStateFileLimits::default();
+let mut cut = Vec::new();
+let saved = source.write_workflow_session_state(session, &mut cut, limits)?;
+let target = destination.create_session()?;
+let restored = destination.restore_workflow_session_state(
+    target, &mut cut.as_slice(), limits,
+)?;
+assert_eq!(saved.logical_tokens, restored.logical_tokens);
+```
+
+For ordinary component workflows, see [which files to deploy together
+and how to upgrade checkpoints](#ordinary-native-component-files).
+
 ### Managed packages with opaque slots
 
 Start with [Save a workflow session and resume it on another KV store](genai/WORKFLOW_CHECKPOINTS.md)
@@ -631,17 +649,6 @@ check permission at load or `WhenSupported` to allow private programs too.
 The default `Disabled` skips computing the file identity. A newly created
 or reset managed session can move before its first turn. Capturing it
 leaves slot initialization to the first forward on the receiving worker.
-
-```rust
-let limits = nxrt_engine::WorkflowStateFileLimits::default();
-let mut cut = Vec::new();
-let saved = source.write_workflow_session_state(session, &mut cut, limits)?;
-let target = destination.create_session()?;
-let restored = destination.restore_workflow_session_state(
-    target, &mut cut.as_slice(), limits,
-)?;
-assert_eq!(saved.logical_tokens, restored.logical_tokens);
-```
 
 The `NXRTWS04` file and `NXRTWP02` sibling envelope distinguish an
 initial session from a committed frame. An initial session has no slot
@@ -1199,12 +1206,41 @@ are rebuilt locally rather than serialized as version or ownership authority.
 `NXRTWF01` files are not accepted: start a new session and replay its inputs to
 create a file with the current output cursor contract.
 
-Identity is fixed at package load from every declared component's actual graph
-artifacts and referenced weights/context payloads, semantic metadata, actual
-loaded shared and component tokenizers and EOS facts, and the current Native CPU
-Model precision profile. Changing files after loading cannot relabel that loaded
-worker. A newly loaded incompatible package refuses the file immediately after
-the header, before manifest/payload admission.
+Deploy the same package on both workers. You can move the package directory.
+Keep the semantic metadata, graphs, weights, context payloads, shared and
+component tokenizers, EOS settings, Native CPU precision and **artifact-backed
+input tensors** together. At load time the worker binds each such input by
+its workflow name and loaded bytes. Its declaration supplies the type and shape.
+
+For example, to supply a fixed context limit, put this entry under
+`pipeline.workflow.inputs` in place of the default for `package.max_context`.
+
+```yaml
+package.max_context:
+  contract: {dtype: int64, shape: [1]}
+  role: {kind: opaque}
+  source: {kind: artifact, path: context.i64}
+  required: true
+```
+
+Create the eight-byte input in the package root before loading either worker.
+
+```sh
+python3 -c 'import pathlib, struct; pathlib.Path("context.i64").write_bytes(struct.pack("<q", 8192))'
+```
+
+If the receiving package contains `4096` instead, restore fails with
+`package identity differs` before reading the inventory or payloads. The
+destination stays unchanged. A refused migration also leaves the source live.
+Load a fresh worker with the original assets and retry from the start of the
+file. Replacing the input on disk cannot change an already loaded worker.
+See the [runnable identity check](validation/state-kv/README.md#check-workflow-input-identity).
+
+**Upgrading ordinary workflows** — The package identity now includes the
+input count even when it is zero. Earlier ordinary `NXRTWF02` checkpoints
+from before this change fail the identity check despite the same file marker.
+Replay the original inputs in a fresh session and save a new checkpoint.
+Managed slot and Native decoder checkpoints are unaffected by this change.
 
 `WorkflowStateFileLimits` separately bounds total bytes (default 4 GiB), manifest
 bytes (16 MiB), inventory entries (1,048,576), and logical tokens (1,048,576).

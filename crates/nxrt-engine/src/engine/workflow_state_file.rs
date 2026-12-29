@@ -27,6 +27,8 @@ impl Engine {
     /// Write one finite checksummed workflow file. A caller must stage the
     /// writer and atomically publish it; an I/O failure can leave partial bytes.
     /// Logical tokens are observed Engine accounting, never a guessed KV cursor.
+    /// Keep the matching package for restore. Its identity includes the contents
+    /// of artifact-backed workflow inputs as loaded by this worker.
     pub fn write_workflow_session_state(
         &self,
         session: SessionId,

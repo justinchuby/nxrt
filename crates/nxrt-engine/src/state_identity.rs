@@ -52,7 +52,9 @@ pub(crate) fn decoder_identity(
     Ok(hash.finalize().into())
 }
 
-pub(crate) fn hash_workflow_tokenizers(
+/// Both portable workflow paths bind the loaded assets at admission.
+/// Metadata covers input contracts and paths, but not the tensor bytes.
+pub(crate) fn hash_workflow_assets(
     hash: &mut Sha256,
     models: &nxrt_model_io::PipelineAssets,
 ) -> anyhow::Result<()> {
@@ -67,6 +69,12 @@ pub(crate) fn hash_workflow_tokenizers(
     for (name, loaded) in &models.tokenizers {
         part(hash, name.as_bytes());
         hash_loaded_tokenizer(hash, loaded)?;
+    }
+    let inputs = models.artifact_inputs();
+    hash.update((inputs.len() as u64).to_le_bytes());
+    for (name, bytes) in inputs {
+        part(hash, name.as_bytes());
+        part(hash, bytes);
     }
     Ok(())
 }
