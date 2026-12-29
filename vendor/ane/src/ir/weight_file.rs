@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::ir::WeightBlob;
 
 const ALIGNMENT: usize = 64;
@@ -7,7 +9,7 @@ const VERSION: u32 = 2;
 pub struct WeightFile {
     bytes: Vec<u8>,
     count: u32,
-    records: Vec<(WeightBlob, u64)>,
+    records: HashMap<WeightBlob, u64>,
 }
 
 impl Default for WeightFile {
@@ -17,14 +19,14 @@ impl Default for WeightFile {
         Self {
             bytes,
             count: 0,
-            records: Vec::new(),
+            records: HashMap::new(),
         }
     }
 }
 
 impl WeightFile {
     pub fn add(&mut self, blob: &WeightBlob) -> u64 {
-        if let Some((_, record)) = self.records.iter().find(|(stored, _)| stored == blob) {
+        if let Some(record) = self.records.get(blob) {
             return *record;
         }
         let record = self.bytes.len();
@@ -40,7 +42,7 @@ impl WeightFile {
             .resize(self.bytes.len().next_multiple_of(ALIGNMENT), 0);
         self.count += 1;
         self.bytes[0..4].copy_from_slice(&self.count.to_le_bytes());
-        self.records.push((blob.clone(), record as u64));
+        self.records.insert(blob.clone(), record as u64);
         record as u64
     }
 
@@ -50,5 +52,33 @@ impl WeightFile {
         } else {
             self.bytes
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WeightDataType;
+    use std::hash::{BuildHasher, RandomState};
+
+    #[test]
+    fn matching_samples_do_not_alias_distinct_payloads() {
+        let blob =
+            |bytes: Vec<u8>| WeightBlob::from_bytes(bytes, 4096, WeightDataType::UInt8).unwrap();
+        let mut bytes = vec![0; 4096];
+        let first = blob(bytes.clone());
+        bytes[128] = 1;
+        let second = blob(bytes.clone());
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(&first), state.hash_one(&second));
+        let mut file = WeightFile::default();
+        assert_eq!(file.add(&first), 64);
+        assert_eq!(file.add(&second), 4224);
+        assert_eq!(file.add(&blob(bytes)), 4224);
+        assert_eq!(file.add(&first), 64);
+        let data = file.into_bytes();
+        assert_eq!(&data[..4], &2u32.to_le_bytes());
+        assert_eq!(data[64 + 64 + 128], 0);
+        assert_eq!(data[4224 + 64 + 128], 1);
     }
 }

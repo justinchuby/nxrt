@@ -49,3 +49,7 @@ zero to every feature on ANE. Keep payload deduplication in WeightFile.
 
 Allow stateful UInt16 converters in dense logical order. The provider
 computes per-row Gather offsets as it fills a strided index surface.
+
+Use sampled hashes for large weight blobs during graph lowering and MIL
+weight file indexing. Preserve exact equality checks, first-use offsets
+and record alignment even when different payloads have identical samples.

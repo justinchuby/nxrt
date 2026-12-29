@@ -1,13 +1,36 @@
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::WeightDataType;
 use crate::ir::IrError;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WeightBlob {
     data: Arc<[u8]>,
     dtype: WeightDataType,
     elements: usize,
+}
+
+// Bucket candidates without streaming every large constant before MIL emission.
+// Both graph deduplication and file offsets still require exact blob equality.
+impl Hash for WeightBlob {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.dtype as u32).hash(state);
+        self.elements.hash(state);
+        let bytes = self.bytes();
+        const WINDOW: usize = 64;
+        const SAMPLES: usize = 8;
+        if bytes.len() <= WINDOW * SAMPLES {
+            bytes.hash(state);
+        } else {
+            let stride = (bytes.len() - WINDOW) / (SAMPLES - 1);
+            for i in 0..SAMPLES - 1 {
+                let start = i * stride;
+                state.write(&bytes[start..start + WINDOW]);
+            }
+            state.write(&bytes[bytes.len() - WINDOW..]);
+        }
+    }
 }
 
 impl WeightBlob {

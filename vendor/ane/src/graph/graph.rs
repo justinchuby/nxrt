@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
 
 use crate::graph::{GraphError, ensure};
-use crate::ir::{ConstantOp, Op, Operator, Parameter, Program, Value};
+use crate::ir::{ConstantOp, Op, Operator, Parameter, Program, Value, WeightBlob};
 use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -187,16 +187,14 @@ impl Graph {
         for op in ops {
             let fingerprint = match &op {
                 Op::Constant(constant) if !outputs.contains(&constant.top) => {
-                    Some(fingerprint([constant.data.bytes()]))
+                    Some(fingerprint([&constant.data]))
                 }
                 Op::Builtin(builtin)
                     if builtin.inputs.is_empty()
                         && builtin.outputs.len() == 1
                         && !outputs.contains(&builtin.outputs[0]) =>
                 {
-                    Some(fingerprint(
-                        builtin.blobs.iter().map(|blob| blob.data.bytes()),
-                    ))
+                    Some(fingerprint(builtin.blobs.iter().map(|blob| &blob.data)))
                 }
                 _ => None,
             };
@@ -362,10 +360,28 @@ impl Graph {
     }
 }
 
-fn fingerprint<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+fn fingerprint<'a>(parts: impl IntoIterator<Item = &'a WeightBlob>) -> u64 {
     let mut hasher = DefaultHasher::new();
     for part in parts {
         part.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+#[test]
+fn lowering_keeps_constants_that_differ_between_sample_windows() {
+    let graph = Graph::new();
+    let constant = |value| {
+        let mut bytes = vec![0; 4096];
+        bytes[129] = value;
+        graph
+            .constant_with_shared_bytes(bytes, [2048], DataType::Float16)
+            .unwrap()
+    };
+    let first = constant(0);
+    let second = constant(60);
+    let sum = graph.addition(&first, &second).unwrap();
+    let out = graph.addition(&sum, &constant(0)).unwrap();
+    let program = graph.program(&[out], &[DataType::Float16]).unwrap();
+    assert_eq!(program.constant_bytes(), 8192);
 }
