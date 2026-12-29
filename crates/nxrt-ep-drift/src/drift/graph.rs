@@ -19045,9 +19045,15 @@ fn flat_filter_requires_private_complete_word_vectors() {
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_flat_float_filter_preserves_padded_edges_and_channel_tiles() -> anyhow::Result<()> {
     use nxrt_ir::static_shape;
-    // The short plane has an incomplete final tile. The larger one
-    // assigns 128 output channels to each workgroup on tensor hardware.
-    for (batch, height, width, outputs) in [(2, 5, 40, 64), (1, 64, 64, 128)] {
+    // Cover every partial tile length, including groups that span several
+    // horizontal fragments and a full 128-channel output tile.
+    for (batch, height, width, outputs) in [
+        (2, 1, 8, 32),
+        (2, 2, 24, 64),
+        (1, 3, 40, 32),
+        (2, 5, 40, 64),
+        (1, 64, 64, 128),
+    ] {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let [x, w, y] = [
