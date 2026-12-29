@@ -270,6 +270,8 @@ CASES = {
         "invoke::slots::workflow::package::bundle::fixed_package_maps_reversed_successors_and_retries_a_failed_readback",
         "invoke::slots::workflow::package::checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage",
         "invoke::impossible_projection_never_exports_the_history",
+        "invoke::slots::workflow::package::transfer::only_an_accepted_handoff_switches_the_writer",
+        "invoke::slots::workflow::package::transfer::migration_prices_the_cut_before_staging_the_first_consumer_turn",
         "invoke::slots::workflow::package::mixed::resume_waits_for_a_successful_turn_before_transferring_authority",
         "invoke::slots::workflow::package::mixed::resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut",
         "invoke::slots::workflow::package::mixed::live_resume_shares_a_cut_and_retries_owner_migration",

@@ -2349,6 +2349,45 @@ Across scopes it copies them into the consumer's budget. The plan reports
 payload bytes only. Installation also needs space for descriptors and tables.
 Dropping the plan or failing any allocation leaves the producer in charge.
 
+#### Commit a program switch with the first consumer turn
+
+Use this when a producer such as prefill should remain runnable until a
+different program such as decode has actually succeeded. Both programs
+must permit branching because the caller can inspect and discard the
+private result. A destination that denies branching can still receive an
+immediate handoff under the rules above.
+
+```rust,ignore
+let one = std::num::NonZeroUsize::MIN;
+let pending = producer.attempt(&mut state, one, control)?
+    .advance_handoff(&mut consumer, inputs)?;
+let outputs = pending.publish(one)?;
+```
+
+|Private step|Committed payloads|Destination turn after one step|
+|---|---|---|
+|`advance_handoff`|Shared slot owners and no Host payload copies|1|
+|`advance_migrated`|Explicit Host budget across carries and exact slot migrations|1|
+|`advance_resumed`|Same checkpoint-enabled package program, budget includes retained outputs|Source turn + 1|
+
+The first two modes require the caller to verify that matching slots
+and tensor cells mean the same thing across programs. The consumer starts
+fresh output cursors. Sharing on transfer still requires headroom for the
+private forward and any pages it changes.
+
+```text
+producer turn n ── local turn n+1 ── switch + consumer turn 1
+        ▲                  ▲                        ▲
+   drop or fail       publish(1)               publish(2)
+  producer keeps     producer keeps          consumer owns
+  original state     replay rights           a fresh lineage
+```
+
+A rejected suffix cannot transfer ownership. Failure or cancellation
+discards the entire attempt, including any earlier private turns. Only a
+published prefix returns outputs. For another loading of the same program
+that must keep its cursors, use `advance_resumed` below.
+
 #### Changing owners explicitly
 
 For independently opened programs, use the same admission rules and opt
