@@ -2761,10 +2761,7 @@ if (i < n) y[i] = x[i] + 1.0f;
             .unwrap();
         launch(src, dst);
         ep.end_owned_device_graph_capture(token).unwrap();
-        let executable = ep
-            .retain_owned_device_graph_executable(token)
-            .unwrap()
-            .unwrap();
+        let executable = ep.retain_owned_device_graph_executable(token).unwrap();
         assert!(ep.has_owned_device_graph(token).unwrap());
         assert!(executable.is_live());
         (token, executable)

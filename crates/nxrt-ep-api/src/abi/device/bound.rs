@@ -1,4 +1,5 @@
 use super::*;
+use crate::DeviceGraphExecutable;
 mod feedback;
 mod queue;
 pub use feedback::{FixedDeviceFeedback, FixedFeedbackRun};
@@ -383,7 +384,33 @@ impl AsRef<[BoundCall]> for CapturedCalls {
 struct FixedGraphExecutable {
     raw: std::ptr::NonNull<c_void>,
     api: super::super::extensions::NxrtBoundDeviceGraphApiV1,
-    _runtime: Arc<PluginRuntime>,
+    runtime: Arc<PluginRuntime>,
+}
+
+// The V1 handle is exclusive. Only its owner can revoke it, by dropping
+// it. Keep launch on the receipt, which also owns every recorded address.
+impl DeviceGraphExecutable for CapturedCalls {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn segment_count(&self) -> usize {
+        1
+    }
+
+    fn replay_segment(&self, index: usize) -> Result<()> {
+        if index != 0 {
+            return Err(kernel_error(format!(
+                "fixed Device graph has no segment {index}. Replay its single segment at index 0"
+            )));
+        }
+        let graph = &self.executable;
+        let replay = graph.api.replay.expect("validated bound Device graph API");
+        // SAFETY: the receipt keeps the executable and its fixed bindings
+        // on the recording thread until the original stream is fenced.
+        let status = unsafe { replay(graph.raw.as_ptr()) };
+        check_compute_status(&graph.runtime.path, index, status)
+    }
 }
 
 impl Drop for FixedGraphExecutable {
@@ -1428,7 +1455,7 @@ impl FixedDeviceSequence {
         let executable = std::ptr::NonNull::new(raw).map(|raw| FixedGraphExecutable {
             raw,
             api,
-            _runtime: runtime.clone(),
+            runtime: runtime.clone(),
         });
         let result = check_compute_status(&runtime.path, 0, status);
         match (result, capture.invoked, capture.error, executable) {
@@ -1692,15 +1719,7 @@ impl FixedDeviceSequence {
         if let Some(executable) = self.executable.take() {
             let retained = CapturedCalls { executable, calls };
             let completed = PendingCalls::launch(retained, reservation, Vec::new(), |graph, _| {
-                let replay = graph
-                    .executable
-                    .api
-                    .replay
-                    .expect("validated bound Device graph API");
-                // SAFETY: the receipt owns the executable and all of its
-                // bound calls on the original stream until completion.
-                let status = unsafe { replay(graph.executable.raw.as_ptr()) };
-                check_compute_status(&self.stream.stream.runtime.path, 0, status)
+                graph.replay_segment(0)
             })
             .during(independent)
             .finish(std::convert::identity)?;

@@ -2258,7 +2258,7 @@ mod cuda_ext_hooks {
     }
 
     struct FactoryGraphExecutable {
-        executable: std::sync::Arc<dyn nxrt_ep_api::DeviceGraphExecutable>,
+        executable: nxrt_ep_api::SharedDeviceGraphExecutable,
         ep: SharedEpHandle,
         host_api: usize,
     }
@@ -2284,11 +2284,7 @@ mod cuda_ext_hooks {
                 .map_err(|_| "CUDA plugin EP mutex poisoned".to_owned())?;
             let executable = guard
                 .retain_owned_device_graph_executable(token)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| {
-                    "CUDA provider did not retain the sealed executable; capture it again"
-                        .to_owned()
-                })?;
+                .map_err(|error| error.to_string())?;
             let handle = Box::new(FactoryGraphExecutable {
                 executable,
                 ep: reg.ep.clone(),

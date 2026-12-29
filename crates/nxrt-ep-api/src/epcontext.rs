@@ -406,8 +406,7 @@ mod tests {
         assert!(
             provider
                 .retain_owned_device_graph_executable(token)
-                .unwrap()
-                .is_none()
+                .is_err()
         );
     }
 

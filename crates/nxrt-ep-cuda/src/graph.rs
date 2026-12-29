@@ -1093,10 +1093,7 @@ extern "C" __global__ void report_flag(unsigned* flags, unsigned value) {
             // SAFETY: the exact runtime owns the live four-byte validation latch.
             unsafe { launch.launch(LaunchConfig::for_num_elems(1)) }.unwrap();
             ep.end_owned_device_graph_capture(token).unwrap();
-            let executable = ep
-                .retain_owned_device_graph_executable(token)
-                .unwrap()
-                .expect("plugin-profile CUDA must retain an owning executable");
+            let executable = ep.retain_owned_device_graph_executable(token).unwrap();
             (token, executable)
         };
         let (token, executable) = record(1);
@@ -1174,10 +1171,7 @@ extern "C" __global__ void report_flag(unsigned* flags, unsigned value) {
         );
         launch_add_one(runtime, &function, first, tail, 1);
         runtime.end_owned_graph_capture(a).unwrap();
-        let handle = provider
-            .retain_owned_device_graph_executable(a)
-            .unwrap()
-            .expect("Native CUDA supports direct executable replay");
+        let handle = provider.retain_owned_device_graph_executable(a).unwrap();
         assert_eq!(handle.segment_count(), 2);
         assert!(
             runtime
@@ -1276,7 +1270,6 @@ extern "C" __global__ void report_flag(unsigned* flags, unsigned value) {
         );
         let replacement_handle = provider
             .retain_owned_device_graph_executable(replacement)
-            .unwrap()
             .unwrap();
         replacement_handle.replay_segment(0).unwrap();
         assert_eq!(read_f32(runtime, first, 1), [8.]);

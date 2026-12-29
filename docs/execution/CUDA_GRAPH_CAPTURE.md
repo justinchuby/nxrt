@@ -201,7 +201,11 @@ cannot switch roles. Kernel replacement, binding release and executor
 cleanup retire the same registration, so only the first successful
 retirement revokes that generation. Models sharing a device
 or provider can keep independent graphs for their own sessions and stages.
-Replay, liveness checks, reset, and invalidation require the exact token.
+During recording the executor can launch a newly captured segment by token
+to supply inputs to eager work. After recording, only the retained executable
+provides liveness and indexed replay, including index zero for a whole graph.
+Failure to retain it retires the recording without repeating the step.
+Reset and invalidation still require the exact token.
 Changes to captured bindings, including physical capacity, address, or a logical
 shape that the captured kernels observe, invalidate replay. Advancing a valid
 prefix inside an unchanged capacity binding does not by itself invalidate it.

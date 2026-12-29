@@ -588,7 +588,8 @@ pub enum DeviceValidationCompletion {
 
 /// Exact identity of one installed device-graph generation.
 ///
-/// All replay, liveness, reset, and invalidation operations require this token.
+/// Recording, sealing and retirement use this identity. After sealing,
+/// Native replay and liveness checks use the retained executable.
 /// Re-capture mints a new generation even for the same executor and slot.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DeviceGraphToken {
@@ -601,11 +602,17 @@ pub struct DeviceGraphToken {
 /// provider context. The caller must validate bindings and open any required
 /// validation submission before replay. Retirement revokes this executable;
 /// it must never replay a replacement installation.
-pub trait DeviceGraphExecutable: Send + Sync {
+/// A fixed sequence keeps its executable on the recording thread. Only
+/// [SharedDeviceGraphExecutable] can travel with a session across threads.
+pub trait DeviceGraphExecutable {
     fn is_live(&self) -> bool;
     fn segment_count(&self) -> usize;
     fn replay_segment(&self, index: usize) -> Result<()>;
 }
+
+/// A provider that shares a recording across threads must prove both
+/// thread-safety bounds. A thread-local stream never needs this conversion.
+pub type SharedDeviceGraphExecutable = Arc<dyn DeviceGraphExecutable + Send + Sync>;
 
 impl DeviceGraphToken {
     /// Construct a provider-issued installation token.
@@ -3044,15 +3051,14 @@ pub trait ExecutionProvider: Send + Sync {
         Err(unsupported_owned_graph(self.name()))
     }
 
-    /// Seal a completed installation and retain direct access for the host
-    /// scheduler. A sealed installation can no longer accept segments.
-    /// `None` keeps legacy token replay. Resetting the token still revokes a
-    /// retained executable and lets the provider release its pinned resources.
+    /// Seal a completed recording and retain the executable for the scheduler.
+    /// Providers accepting capture must implement this operation. Errors
+    /// after recording require retirement and cannot authorize an eager retry.
     fn retain_owned_device_graph_executable(
         &self,
         _token: DeviceGraphToken,
-    ) -> Result<Option<Arc<dyn DeviceGraphExecutable>>> {
-        Ok(None)
+    ) -> Result<SharedDeviceGraphExecutable> {
+        Err(unsupported_owned_graph(self.name()))
     }
 
     /// Reset only the exact installed generation identified by `token`.

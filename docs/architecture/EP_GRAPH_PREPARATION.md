@@ -198,8 +198,12 @@ another capture defers their retirement, including the pins and runtime,
 until capture settles. An explicit reset declines before synchronization
 if a registered capture is active or pending. A failed segment cannot
 publish a partial set.
-The Native segmented executor retains a sealed replay executable when the
-provider supports it. CUDA's in-process handle owns one exact generation,
+Native providers accepting capture must return a sealed executable.
+Session installations require a thread-safe `SharedDeviceGraphExecutable`.
+A fixed Device sequence uses the same `DeviceGraphExecutable` interface
+on its recording thread. Its completion receipt owns the executable and
+bindings until the stream is fenced.
+CUDA's in-process handle owns one exact generation,
 so replay does not resolve a mutable slot. The existing token still orders
 binding retirement and revokes that generation, even if a stale handle
 remains live as a Rust object. CUDA's external plugin ABI negotiates an
