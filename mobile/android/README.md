@@ -135,7 +135,7 @@ From this directory, maintainers with the build prerequisites above and Python
 3.11+ can run `./stage-maven.sh` followed by `./check-maven.sh`. The first
 command publishes to `build/maven` only. Keep `build/symbols` separately for
 native crash analysis. The second copies the [consumer](consumer) to a clean
-directory and builds four R8-minified APKs with a debug signing key. It checks
+directory and builds five R8-minified APKs with a debug signing key. It checks
 the AAR and APK library inventory, ELF segments and ZIP alignment.
 For each variant it generates temporary JNI declarations from the compiled
 Kotlin classes with JDK 17, type-checks the C++ bridge with the build NDK,
@@ -166,12 +166,50 @@ implementation("ai.nxrt:nxrt-core:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-hub:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-text:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-hub-text:0.1.0-dev.9")
+// implementation("ai.nxrt:nxrt-genai:0.1.0-dev.9")
 ```
 
 All variants include the same core classes and JNI library name. Upgrade the whole
 coordinate together and refresh Gradle dependencies if restaging a dev version.
 No Rust or native build is required in the app. If Android reports
 `INSTALL_FAILED_NO_MATCHING_ABIS`, use an arm64-v8a device or emulator.
+
+## Optional streaming text generation
+
+Use the `nxrt-genai` coordinate for Session, Hub, Text and generation in one
+AAR. Only this variant adds Kotlin coroutines and the generation engine.
+The AAR owns the native thread. Load a local decoder directory or a managed
+`.nxrtpackage` with a default text generation workflow, tokenizer artifacts
+and a declared context capacity. Use `Session` for tensor-only archives.
+
+```kotlin
+import ai.nxrt.GenerationEvent
+import ai.nxrt.GenerationModel
+import java.io.File
+
+suspend fun run(file: File, prompt: String) {
+    GenerationModel.load(file).use { model ->
+        model.generate(prompt, maxNewTokens = 64).collect { event ->
+            when (event) {
+                is GenerationEvent.Token -> print(event.text)
+                is GenerationEvent.Finished -> println(event.reason)
+            }
+        }
+    }
+}
+```
+
+Pass a formatted prompt. Each collection is a fresh request. A model accepts
+one active collection. The native callback waits for downstream demand.
+UTF-8 deltas can be empty. The flow emits one successful finish reason or
+throws. A managed workflow may commit its entire turn before delivering its
+first token. Ending collection early, cancelling its coroutine or throwing
+from the collector stops native delivery. Committed work stays committed.
+
+`close()` cancels the active request and schedules resource destruction on
+the owner thread. It is safe to repeat and returns without waiting. To wait
+for native teardown call `awaitClosed()` after close. The app still owns any
+work it started inside the collector.
 
 ## Test the standalone Drift provider
 

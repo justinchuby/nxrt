@@ -38,7 +38,14 @@ android {
             dimension = "capabilities"
             externalNativeBuild { cmake { arguments += listOf("-DNXRT_TEXT=ON", "-DNXRT_HUB=ON") } }
         }
+        create("genai") {
+            dimension = "capabilities"
+            externalNativeBuild {
+                cmake { arguments += listOf("-DNXRT_TEXT=ON", "-DNXRT_HUB=ON", "-DNXRT_GENAI=ON") }
+            }
+        }
     }
+    sourceSets["genai"].java.srcDirs("src/hub/kotlin", "src/text/kotlin")
     sourceSets["hubText"].java.srcDirs("src/hub/kotlin", "src/text/kotlin")
     externalNativeBuild {
         cmake {
@@ -47,6 +54,7 @@ android {
         }
     }
     publishing {
+        singleVariant("genaiRelease") { withSourcesJar() }
         singleVariant("coreRelease") { withSourcesJar() }
         singleVariant("hubRelease") { withSourcesJar() }
         singleVariant("textRelease") { withSourcesJar() }
@@ -59,6 +67,7 @@ android {
 }
 
 dependencies {
+    add("genaiApi", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }
@@ -75,7 +84,7 @@ if (sdkVersion.isPresent) {
         }
     }
     afterEvaluate {
-        listOf("core", "hub", "text", "hubText").forEach { variant ->
+        listOf("core", "hub", "text", "hubText", "genai").forEach { variant ->
             publishing.publications.create<MavenPublication>(variant) {
                 groupId = "ai.nxrt"
                 artifactId = "nxrt-" + variant.replace("hubText", "hub-text")

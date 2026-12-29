@@ -83,9 +83,11 @@ def check_jni(variant, classes, data):
         header = Path(tmp) / "bindings.h"
         header.write_text("#include <jni.h>\n" + "\n".join(methods.values()) + "\n")
         flags = []
-        if variant in ("hub", "hubText"):
+        if variant == "genai":
+            flags.extend(["-DNXRT_GENAI=1", "-I", root / "../../crates/nxrt-genai-capi/include"])
+        if variant in ("hub", "hubText", "genai"):
             flags.append("-DNXRT_HUB=1")
-        if variant in ("text", "hubText"):
+        if variant in ("text", "hubText", "genai"):
             flags.append("-DNXRT_TEXT=1")
         subprocess.run(
             [
