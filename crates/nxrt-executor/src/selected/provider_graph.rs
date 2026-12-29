@@ -237,19 +237,13 @@ fn place_graph(
         });
     }
 
-    // Preserve source structure and function ownership before the provider
-    // specializes its private graph. Ordinary kernels are checked afterwards.
-    validate_control_flow_signatures(graph)?;
+    // A provider may lower a call or execute its expanded body without
+    // implementing the original call as a standalone kernel.
+    validate_source_structure(graph, ep.name())?;
     let order = graph.topological_order()?;
     let mut sequences = Executor::classify_special_values(graph, &order)?.sequences;
     optional_ops::classify_optional_values(graph, &order, &mut sequences)?;
     let exclusive = ep.requires_exclusive_graph_claim();
-    if !exclusive
-        && !matches!(admission, RegionAdmission::ProbeFactories(_))
-        && needs_source_diagnostics(graph)
-    {
-        Coverage::SourceDeclarations.validate(graph, ep.as_ref(), ordered_probe)?;
-    }
     let ep_pass_nodes_before = graph.num_nodes();
     crate::run_ep_scoped_passes(
         graph,
