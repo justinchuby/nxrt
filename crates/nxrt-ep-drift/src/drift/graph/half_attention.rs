@@ -137,6 +137,34 @@ fn tile_threads(width: i32, cooperative: bool) -> Option<u32> {
     }
 }
 
+const LONG_TILE_BYTES: u32 = 32 * (128 + 1) * 4;
+
+// The direct FP32 store writes a full 32-row tile. Unlike the narrowing
+// path it cannot slide the last group back over previously written rows.
+pub(crate) fn dense_float_source(
+    [heads, kv_heads, queries, keys, width]: [i32; 5],
+    bytes: u32,
+) -> Option<(String, u32)> {
+    if queries % 32 != 0
+        || queries < 1024
+        || keys < 1024
+        || width != 512
+        || bytes < LONG_TILE_BYTES
+        || heads <= 0
+        || kv_heads <= 0
+        || heads % kv_heads != 0
+    {
+        return None;
+    }
+    for (count, len) in [(heads, queries), (kv_heads, keys)] {
+        count.checked_mul(len)?.checked_mul(width)?;
+    }
+    let geometry = [
+        1, heads, kv_heads, queries, keys, 0, width, width, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    Some(tiled_source(geometry, 1., "float", true, bytes))
+}
+
 // A SIMD group owns eight queries for one head. Reuse each K/V block
 // across the queries, keeping the online softmax and both sums in FP32.
 fn tiled_source(
@@ -157,7 +185,7 @@ fn tiled_source(
     // after the final PV barrier. Short banks keep the smaller kernel.
     // The independent kernel must reduce the same key windows so
     // changing the query batch cannot change half rounding.
-    let long = width >= 40 && keys >= 512 && bytes >= 32 * (128 + 1) * 4;
+    let long = width >= 40 && keys >= 512 && bytes >= LONG_TILE_BYTES;
     let groups = if cooperative { 4 } else { 1 };
     let stride = if long { 128 } else { 32 };
     let lane_keys = stride / 4;
@@ -187,7 +215,8 @@ fn tiled_source(
         score
     };
     let tile = groups * 8;
-    let reuse = cooperative && (reuse_scores(width) || long);
+    let direct = elem == "float";
+    let reuse = !direct && cooperative && (reuse_scores(width) || long);
     let columns = if reuse { width.max(stride) } else { stride };
     let tiles = 1 + (queries - 1) / tile;
     let q_base = if seq {
@@ -201,6 +230,25 @@ fn tiled_source(
         format!("(bh / {ratio}) * {keys}")
     };
     let (init, update, finish) = if cooperative {
+        // A single 32x512 cooperative accumulator produced non-finite values
+        // on M5. Share one score tile across two 32x256 value products.
+        let (product_width, init_tail, update_tail) = if direct {
+            (
+                width / 2,
+                "\n  auto upper = acc;",
+                format!(
+                    r#"
+    for (int i=0; i<upper.get_capacity(); ++i) {{
+      if (upper.is_valid_element(i)) upper[i] *= factor[upper.get_multidimensional_index(i)[1]];
+    }}
+    auto high = bank.slice({offset}, start);
+    pv.run(probs, high, upper);"#,
+                    offset = width / 2
+                ),
+            )
+        } else {
+            (width, "", String::new())
+        };
         // Each SIMD group keeps its eight query rows. Only the probability
         // times value product spans the workgroup. Read V in its original
         // precision with FP32 probabilities and accumulators. In sequence-first
@@ -224,25 +272,47 @@ fn tiled_source(
       v - column, dextents<int32_t,2>({kv_stride} * {width}, {keys}));
   auto probs = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(slab, dextents<int32_t,2>({stride},32));
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(32,{width},{stride},false,false,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor(32,{product_width},{stride},false,false,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> pv;
   auto acc = pv.get_destination_cooperative_tensor<decltype(probs),decltype(bank),float>();
   for (int i=0; i<acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
-  }}"#
+  }}{init_tail}"#
             ),
-            r#"
+            format!(
+                r#"
     if (col == 0) factor[tid/4] = decay;
     ucl::SyncThreads<WorkGroup, Local>();
-    for (int i=0; i<acc.get_capacity(); ++i) {
+    for (int i=0; i<acc.get_capacity(); ++i) {{
       if (acc.is_valid_element(i)) acc[i] *= factor[acc.get_multidimensional_index(i)[1]];
-    }
+    }}{update_tail}
     auto values = bank.slice(column, start);
     pv.run(probs, values, acc);
     ucl::SyncThreads<WorkGroup, Local>();"#
-                .to_owned(),
-            format!(
-                r#"
+            ),
+            if direct {
+                // Every row belongs to this group. Normalize directly in the
+                // accumulator so the 32 x width output never needs shared memory.
+                format!(
+                    r#"
+  if (col == 0) factor[tid/4] = norm;
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int i=0; i<acc.get_capacity(); ++i) {{
+    if (acc.is_valid_element(i)) acc[i] /= factor[acc.get_multidimensional_index(i)[1]];
+  }}
+  auto result = tensor<device float, dextents<int32_t,2>, tensor_inline>(
+      out - sg*8*{width}, dextents<int32_t,2>({width},32));
+  for (int i=0; i<upper.get_capacity(); ++i) {{
+    if (upper.is_valid_element(i)) upper[i] /= factor[upper.get_multidimensional_index(i)[1]];
+  }}
+  auto piece2 = result.slice({product_width}, 0);
+  upper.store(piece2);
+  auto piece = result.slice(column, 0);
+  acc.store(piece);"#
+                )
+            } else {
+                format!(
+                    r#"
   // Normalize the FP32 output rows before narrowing.
   {rows}
   auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
@@ -253,7 +323,8 @@ fn tiled_source(
     float2 a = *reinterpret_cast<threadgroup float2*>(rows+tid*({width}/4)+i);
     *reinterpret_cast<device {elem}2*>(out+row*{q_stride}*{width}+(lane%4)*({width}/4)+i) = {elem}2(a/norm);
   }}"#
-            ),
+                )
+            },
         )
     } else {
         (
@@ -922,6 +993,26 @@ mod tests {
         g.set_outputs(vec![out]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn float_tiles_require_complete_rows_and_bounded_offsets() {
+        let shape = [4, 2, 1024, 1025, 512];
+        assert!(dense_float_source(shape, LONG_TILE_BYTES).is_some());
+        assert!(dense_float_source(shape, LONG_TILE_BYTES - 1).is_none());
+        for (axis, value) in [
+            (0, 3),
+            (1, 0),
+            (2, 992),
+            (2, 1026),
+            (3, 1023),
+            (3, i32::MAX),
+            (4, 256),
+        ] {
+            let mut invalid = shape;
+            invalid[axis] = value;
+            assert!(dense_float_source(invalid, LONG_TILE_BYTES).is_none());
+        }
     }
 
     #[test]

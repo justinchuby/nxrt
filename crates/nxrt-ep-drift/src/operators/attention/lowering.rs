@@ -2071,6 +2071,61 @@ pub(crate) fn score_softmax_value_prefill(
         1
     };
     let layout = dense_prefill_layout(rows, kv_heads, keys, depth, vd);
+    if let Some([k, v]) = layout
+        && depth == vd
+        && builder.supports_tensor_ops()?
+        && let Some((source, tiles)) = crate::drift::graph::dense_float_source(
+            [heads, kv_heads, queries, keys, depth],
+            builder.max_workgroup_bytes()?,
+        )
+    {
+        // Scale during the conversion to contiguous rows to retain the
+        // overflow protection of the SIMD dot product.
+        let pack = |builder: &mut crate::drift::builder::Builder,
+                    port: &crate::drift::builder::Value,
+                    shape: [i32; 4]| {
+            let code = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int t = ucl::GetGlobalId<1>();
+  if (s >= {slices} || t >= {tokens}) return;
+  float4 x = args.src.Read(t % {len}, t / {len}, s, 0);
+  args.dst.Write(x * {half_scale_lit}, s, t, 0, 0);
+}}"#,
+                slices = shape[2],
+                tokens = shape[1],
+                len = port.shape()[2]
+            );
+            // SAFETY: one thread per contiguous vector, preserving head and token order.
+            let mut out = unsafe {
+                builder.shader(
+                    &code,
+                    &[(c"src", port)],
+                    &[(c"dst", Tensor::new(shape, Scalar::F32)?)],
+                    Some([shape[2] as u32, shape[1] as u32, 1]),
+                    None,
+                )
+            }?;
+            Ok::<_, EpError>(out.remove(0))
+        };
+        let q = [1, heads * queries, depth / 4, 4];
+        let query = pack(builder, &query, q)?;
+        let key = pack(builder, &key, k)?;
+        let value = builder.reshape(&value, v)?;
+        // SAFETY: grouped heads are validated by AttentionSpec. Each group owns
+        // 32 complete output rows, with the final key tile slid in bounds.
+        let mut out = unsafe {
+            builder.shader(
+                &source,
+                &[(c"query", &query), (c"key", &key), (c"value", &value)],
+                &[(c"output", Tensor::new(q, Scalar::F32)?)],
+                Some([128, tiles * heads as u32, 1]),
+                Some([128, 1, 1]),
+            )
+        }?;
+        return builder.reshape(&out.remove(0), [1, heads, queries, vd]);
+    }
     let (key, value) = if let Some([k, v]) = layout {
         (builder.reshape(&key, k)?, builder.reshape(&value, v)?)
     } else {
