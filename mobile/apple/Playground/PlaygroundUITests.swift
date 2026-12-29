@@ -464,6 +464,12 @@ extension PlaygroundUITests {
     XCTAssertTrue(timings.waitForExistence(timeout: 10))
     XCTAssertTrue(timings.label.contains("CPU warm median"), timings.label)
     XCTAssertTrue(timings.label.contains("Final outputs agree · 4 B"), timings.label)
+    #if targetEnvironment(simulator)
+    XCTAssertTrue(timings.label.contains("Environment simulator"), timings.label)
+    #else
+    XCTAssertTrue(timings.label.contains("Environment deviceBuild"), timings.label)
+    #endif
+    XCTAssertTrue(timings.label.contains(" B pages"), timings.label)
     app.swipeDown()
     if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()

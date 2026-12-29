@@ -265,16 +265,26 @@ private class HostConditions(context: Context, host: ai.nxrt.HostAdmission) {
     fun summary() = "$thermal · low power ${if (lowPower) "on" else "off"} · call limit $callLimit"
 }
 
+// A real device cannot be established from Build properties.
+internal fun environmentHint(hardware: String, product: String): String =
+    if (hardware in setOf("goldfish", "ranchu", "cutf_cvm") ||
+        product.startsWith("sdk_gphone") || product.startsWith("aosp_cf_")) "emulator" else "unknown"
+
 private class Measurement(val requestedPlacement: String, val cpuReference: CpuReference?,
                           val session: SessionDiagnostics, val samples: List<Long>,
                           val before: HostConditions, val after: HostConditions, val memory: RunMemory) {
     private val warm = WarmLatency(samples)
+    private val environment = environmentHint(Build.HARDWARE, Build.PRODUCT)
+    private val pageSizeBytes = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
+        .takeIf { it > 0 }
 
     fun json() = JSONObject().apply {
-        put("schema", "nxrt.mobile.run.v5")
+        put("schema", "nxrt.mobile.run.v6")
         put("requestedPlacement", requestedPlacement)
         put("cpuReference", cpuReference?.json())
         put("platform", "Android")
+        put("environment", environment)
+        put("pageSizeBytes", pageSizeBytes)
         put("memory", memory.json())
         put("before", before.json())
         put("after", after.json())
@@ -305,6 +315,7 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
         val activation = session.plannedActivationBytes?.let { "$it bytes" } ?: "unavailable"
         return """
             $route · ${session.successfulRuns} runs
+            Environment $environment${pageSizeBytes?.let { " · $it B pages" }.orEmpty()}
             Load ${ms(session.loadNanoseconds)} ms
             First ${ms(samples.first())} ms
             Warm ${warm.count} (ms) · median ${ms(warm.medianNanoseconds)} · SD ${ms(warm.populationStdDevNanoseconds)}$tail
