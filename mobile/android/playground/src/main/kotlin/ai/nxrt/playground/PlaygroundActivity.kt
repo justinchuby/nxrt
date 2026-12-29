@@ -27,17 +27,22 @@ class PlaygroundActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                var digits by remember { mutableStateOf(true) }
+                var tab by remember { mutableIntStateOf(0) }
                 Scaffold(
                     bottomBar = {
                         NavigationBar {
-                            NavigationBarItem(digits, { digits = true }, { Text("✎") }, label = { Text("Digits") })
-                            NavigationBarItem(!digits, { digits = false }, { Text("∑") }, label = { Text("Tensor Lab") })
+                            NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎") }, label = { Text("Digits") })
+                            NavigationBarItem(tab == 1, { tab = 1 }, { Text("□") }, label = { Text("Models") })
+                            NavigationBarItem(tab == 2, { tab = 2 }, { Text("∑") }, label = { Text("Tensor Lab") })
                         }
                     }
                 ) { insets ->
                     Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-                        if (digits) Handwriting() else TensorLab()
+                        when (tab) {
+                            0 -> Handwriting()
+                            1 -> Models()
+                            else -> TensorLab()
+                        }
                     }
                 }
             }

@@ -1,0 +1,259 @@
+import Foundation
+import NXRT
+import NXRTHub
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct LabError: LocalizedError {
+  let message: String
+  var errorDescription: String? { message }
+  init(_ message: String) { self.message = message }
+}
+
+// A single user-managed slot. Publish the payload and its origin together.
+private enum Slot {
+  static let root = URL.applicationSupportDirectory.appendingPathComponent("ModelLab")
+  static let limit: UInt64 = 64 * 1024 * 1024
+  static let pin = "hub.json"
+  static let local = "local.onnx"
+  static var exists: Bool { FileManager.default.fileExists(atPath: root.path) }
+
+  static func install(hub: HubArtifact?, localFile: URL?) async throws {
+    let fm = FileManager.default
+    let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: stage) }
+    var staging = stage
+    var flags = URLResourceValues()
+    flags.isExcludedFromBackup = true
+    try staging.setResourceValues(flags)
+    if let hub {
+      try await hub.download(to: stage)
+      try hub.descriptor.write(to: stage.appendingPathComponent(pin))
+    } else if let source = localFile {
+      let scoped = source.startAccessingSecurityScopedResource()
+      defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+      guard source.pathExtension.lowercased() == "onnx" else {
+        throw LabError("Choose a self-contained binary .onnx file.")
+      }
+      let input = try FileHandle(forReadingFrom: source)
+      defer { try? input.close() }
+      let path = stage.appendingPathComponent(local)
+      try Data().write(to: path)
+      let output = try FileHandle(forWritingTo: path)
+      do {
+        var total: UInt64 = 0
+        while let data = try input.read(upToCount: 65536), !data.isEmpty {
+          try Task.checkCancellation()
+          total += UInt64(data.count)
+          guard total <= limit else { throw LabError("Choose a file up to 64 MiB.") }
+          try output.write(contentsOf: data)
+        }
+        guard total > 0 else { throw LabError("Empty file. Choose a binary ONNX model.") }
+        try output.close()
+      } catch {
+        try? output.close()
+        throw error
+      }
+    } else { throw LabError("Select a local file or resolve a Hub file first.") }
+    try Task.checkCancellation()
+    try fm.moveItem(at: stage, to: root)
+  }
+
+  static func storedPlan() async throws -> HubArtifact? {
+    let descriptor = root.appendingPathComponent(pin)
+    if FileManager.default.fileExists(atPath: descriptor.path) {
+      return try HubArtifact(descriptor: Data(contentsOf: descriptor), maxBytes: limit)
+    }
+    return nil
+  }
+
+  static func open() async throws -> URL {
+    if let plan = try await storedPlan() { return try plan.open(in: root) }
+    return root.appendingPathComponent(local)
+  }
+}
+
+private func label(_ port: ModelPort) -> String {
+  let type = port.dataType == 1 ? "Float32" : "ONNX type \(port.dataType)"
+  let shape = port.shape.map { dims in
+    dims.isEmpty ? "scalar" : dims.map { $0 < 0 ? "s\(-$0)" : String($0) }.joined(separator: " × ")
+  } ?? "unknown rank"
+  return "\(port.name) · \(type) · \(shape)"
+}
+
+private func feeds(_ signature: ModelSignature, _ edits: [String: String]) throws -> [String: Tensor] {
+  var remaining: Int64 = 1_000_000
+  var tensors: [String: Tensor] = [:]
+  for port in signature.inputs {
+    guard port.dataType == 1, let shape = port.shape, shape.allSatisfy({ $0 >= 0 }) else {
+      throw LabError("The editor needs fixed Float32 inputs. Use the SDK for \(port.name).")
+    }
+    var count: Int64 = 1
+    for n in shape {
+      guard n == 0 || count <= remaining / n else {
+        throw LabError("Choose smaller inputs. The editor accepts one million elements total.")
+      }
+      count *= n
+    }
+    guard count <= remaining else { throw LabError("Too many input values. Choose a smaller graph.") }
+    remaining -= count
+    let text = edits[port.name, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
+    let values: [Float]
+    if text.isEmpty {
+      values = Array(repeating: 0, count: Int(count))
+    } else {
+      values = try text.split(separator: ",", omittingEmptySubsequences: false).map {
+        guard let f = Float($0.trimmingCharacters(in: .whitespacesAndNewlines)), f.isFinite else {
+          throw LabError("Enter finite numbers separated by commas for \(port.name).")
+        }
+        return f
+      }
+      guard values.count == count else { throw LabError("Enter \(count) numbers for \(port.name).") }
+    }
+    tensors[port.name] = Tensor(values, shape: shape)
+  }
+  return tensors
+}
+
+struct Models: View {
+  @State private var repo = "onnxmodelzoo/mnist-12"
+  @State private var revision = "main"
+  @State private var filename = "mnist-12.onnx"
+  @State private var plan: HubArtifact?
+  @State private var installed = Slot.exists
+  @State private var picker = false
+  @State private var source = ""
+  @State private var job: Task<Void, Never>?
+  @State private var message: String?
+  @State private var signature: ModelSignature?
+  @State private var edits: [String: String] = [:]
+  @State private var result: String?
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          Text("One offline model · 64 MiB file limit")
+          Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
+          if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
+          if job != nil { Button("Cancel") { job?.cancel() } }
+        }
+        Group {
+          if installed { library } else { sources }
+        }.disabled(job != nil)
+      }
+      .navigationTitle("Models")
+      .fileImporter(isPresented: $picker, allowedContentTypes: [.data]) { choice in
+        start {
+          try await Slot.install(hub: nil, localFile: choice.get())
+          installed = true
+        }
+      }
+      .onDisappear { job?.cancel() }
+      .onAppear { installed = Slot.exists }
+    }
+  }
+
+  @ViewBuilder private var sources: some View {
+    Section("Hugging Face") {
+      if let plan {
+        Text(plan.url.absoluteString).font(.caption).textSelection(.enabled)
+        Text("\(plan.bytes) bytes · allow twice that space during installation")
+        Button("Install model") {
+          start {
+            try await Slot.install(hub: plan, localFile: nil)
+            installed = true
+            self.plan = nil
+          }
+        }
+        Button("Change file") { self.plan = nil }
+      } else {
+        Group {
+          TextField("Repository", text: $repo)
+          TextField("Revision", text: $revision)
+          TextField("File path", text: $filename)
+        }.textInputAutocapitalization(.never).autocorrectionDisabled()
+        Button("Check Hub file") {
+          start {
+            guard filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
+            plan = try await HubArtifact.resolve(repository: repo, revision: revision, filename: filename, maxBytes: Slot.limit)
+          }
+        }
+      }
+    }
+    Section { Button("Choose local ONNX") { picker = true } }
+  }
+
+  @ViewBuilder private var library: some View {
+    Section("On this device") {
+      Text(source).font(.caption).textSelection(.enabled)
+        .task {
+          do { source = try await Slot.storedPlan()?.url.absoluteString ?? "Local ONNX file" }
+          catch { source = "Cannot read the saved source. Inspect for details." }
+        }
+      Button("Inspect model") { start { try await inspect(run: false) } }
+      Button("Delete from Models", role: .destructive) {
+        start {
+          try FileManager.default.removeItem(at: Slot.root)
+          installed = false
+          signature = nil
+          edits = [:]
+          plan = nil
+        }
+      }
+    }
+    if let signature {
+      Section("Inputs · leave blank for zeros") {
+        ForEach(signature.inputs.indices, id: \.self) { i in
+          let port = signature.inputs[i]
+          Text(label(port))
+          TextField("Comma-separated floats", text: Binding(
+            get: { edits[port.name, default: ""] },
+            set: { edits[port.name] = $0; result = nil }))
+        }
+      }
+      Section("Outputs") {
+        ForEach(signature.outputs.indices, id: \.self) { i in Text(label(signature.outputs[i])) }
+        Button("Run locally") { start { try await inspect(run: true) } }
+        if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
+      }
+    }
+  }
+
+  private func inspect(run: Bool) async throws {
+    let session = try await Session.load(Slot.open())
+    do {
+      let ports = try await session.signature()
+      signature = ports
+      if run {
+        let outputs = try await session.run(feeds(ports, edits), outputs: ports.outputs.map(\.name))
+        result = try ports.outputs.map { port in
+          guard let tensor = outputs[port.name] else { throw LabError("Missing output \(port.name).") }
+          var text = "\(port.name) · \(tensor.shape) · \(tensor.bytes.count) bytes"
+          if tensor.dataType == 1 {
+            let head = Data(tensor.bytes.prefix(32))
+            let preview = Tensor(dataType: 1, shape: [Int64(head.count / 4)], bytes: head)
+            text += "\n" + (try preview.floats().map { String($0) }.joined(separator: ", "))
+          }
+          return text
+        }.joined(separator: "\n")
+      }
+    } catch {
+      await session.close()
+      throw error
+    }
+    await session.close()
+  }
+
+  private func start(_ operation: @escaping @MainActor () async throws -> Void) {
+    message = nil
+    result = nil
+    job = Task {
+      defer { job = nil }
+      do { try await operation() }
+      catch is CancellationError { return }
+      catch { message = error.localizedDescription }
+    }
+  }
+}

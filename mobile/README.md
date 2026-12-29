@@ -20,11 +20,25 @@ SDK has no network dependency.
 2. Tap **Recognize**. A three-pixel-wide vertical stroke centered in the
    28 × 28 grid should give 1. Restart in airplane mode and try another digit.
    Delete the model to return to the download screen.
-3. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
+3. **Models** has a separate offline slot for one trusted, self-contained
+   binary ONNX model up to 64 MiB. Use **Choose local ONNX** with the system
+   file picker or enter a public HF repository, revision and exact file path.
+   **Check Hub file** fetches metadata only. Review the resolved commit URL
+   and size, check the license with the publisher and tap **Install model**.
+   A transfer never runs the graph. Relaunch and tap **Inspect model** to
+   load it and see its ports.
+4. Enter comma-separated finite values for each fixed Float32 input or leave
+   it blank for zeros. **Run locally** returns actual output shapes, byte
+   counts and up to eight Float32 values per output. The editor admits up to
+   one million input elements in total. Use the SDK for dynamic or non-Float32
+   inputs. All requested outputs are materialized before preview. The file
+   limit does not bound model memory. Use small trusted graphs only. Delete
+   the installed copy to switch models. The original local file is untouched.
+5. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
    without a download. Verify X = [-1, 0, 2, 3] produces Y = [0, 0, 2, 3].
    Change a slider and run again.
 
-The curated example loads one tiny, self-contained ONNX file. The descriptor
+The curated Digits example loads one tiny, self-contained ONNX file. The descriptor
 is trusted application data. It supplies the revision, hash and typed example's
 port names. The optional Hub SDK can resolve an exact public repository file
 with LFS SHA-256 metadata, or use an app-supplied pin. Transport streams to
@@ -53,7 +67,7 @@ unsigned device build alone does not verify device execution.
 Use clean simulators or dedicated test devices. The live tests download the
 pinned public model, draw a vertical stroke, assert the predicted digit before
 and after relaunch (iOS) or activity recreation (Android), then remove the
-download. Use English device settings for these UI assertions. Verify both
+download. Use English device settings for these UI assertions. Verify all three
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 

@@ -23,7 +23,11 @@ class PlaygroundTest {
     @Test fun downloadAndRecognize() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         val download = "Download from Hugging Face"
-        waitForText(download)
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText(download).fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Delete model").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue("Preserve an existing installation", ui.onAllNodesWithText("Delete model").fetchSemanticsNodes().isEmpty())
         ui.onNodeWithText(download).performScrollTo().performClick()
         waitForText("Recognize", 45000)
         repeat(2) { pass ->
@@ -37,5 +41,29 @@ class PlaygroundTest {
         }
         ui.onNodeWithText("Delete model").performScrollTo().performClick()
         waitForText(download)
+    }
+
+    @Test fun publicModel() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        fun click(text: String) {
+            waitForText(text, 45000)
+            ui.onNodeWithText(text).performScrollTo().performClick()
+        }
+        ui.onNodeWithText("Models").performClick()
+        ui.waitForIdle()
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        click("Check Hub file")
+        click("Install model")
+        waitForText("Inspect model", 45000)
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("Models").performClick()
+        click("Inspect model")
+        click("Run locally")
+        ui.waitUntil(15000) {
+            ui.onAllNodesWithText("Plus214_Output_0 · [1, 10] · 40 bytes", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        click("Delete from Models")
+        waitForText("Check Hub file")
     }
 }
