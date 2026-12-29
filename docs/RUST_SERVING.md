@@ -163,8 +163,8 @@ Choose the input according to the model's session contract.
 evicted name returns `conversation::ConversationError::NotFound` before a
 stream opens. Restore a checkpoint or create a new session under the same
 policy and rebuild the history. Keep session names private and unique.
-Names resolve to the current binding. Use the driver's version-checked
-turns when an edit must apply to a specific committed version.
+Names resolve to the current binding. Use [a version check](#resume-after-a-tool-wait)
+when an edit must apply to a specific committed version.
 
 **Concurrent first turns.** The HTTP server allows a new `X-Session-Id`
 to start an unscoped session. If another request binds that name while
@@ -173,12 +173,61 @@ Check what committed before retrying. Custom transports can select
 `ChatTarget::Existing(id)` for strict lookup or
 `ChatTarget::OpenOrResume(id)` for the HTTP behavior.
 
+## Resume after a tool wait
+
+Suppose a tool is reading a file while the user edits the conversation.
+Keep the version from the response that started the tool. When its result
+arrives, ask the worker to apply it only if that version is still current.
+You can release the worker during the wait.
+
+Run the [complete example](../crates/nxrt-serving/examples/versioned_chat.rs)
+from the repository root. It uses the bundled CPU fixture and simulates a
+late result without running an external tool.
+
+```sh
+cargo run -p nxrt-serving --example versioned_chat
+```
+
+```text
+stale edit refused before streaming
+committed positions after close were 11 and 12
+```
+
+1. For a buffered named chat, read `response.receipt.as_ref()`. For a
+   stream, drain `next()` to completion, then read `stream.receipt()`.
+   A standalone chat has no session receipt.
+2. Save `receipt.committed_version()` alongside the job. To guard the
+   very first turn, read `conversation::session_version(runtime, id).await?`
+   before preparing it. A later lookup may already describe another turn.
+3. Submit the input with `runtime.chat(messages).session(id).if_version(&base)`
+   and call `.generate().await` or `.stream().await`. Custom transports use
+   `ChatTarget::AtVersion(id, &base)`. Follow the same input rules as above.
+4. On `DriverFailureKind::SessionConflict`, discard the stale input or
+   reconcile it with the current history. Replacing the stamp and retrying
+   blindly could apply old work to a different conversation.
+
+The worker captures the logical token count and version before releasing
+the lease. `receipt.committed_token_count()?` stays tied to that result even
+after the next turn or close. The buffered HTTP `session_token_count` field
+uses the same observation. The version check is an in-process Rust API.
+Versions do not pin state or survive migration as write authority.
+
+If a receipt lacks a version, a stream fails or the reply is lost, check
+what committed before sending more input. A stream may have published a
+prefix. A version check cannot tell you whether an external tool ran.
+See the [reproduction commands](validation/state-kv/fair-prefill.md#versioned-chat).
+
 ## Fork a committed session
 
 Use `nxrt_serving::conversation::fork_session(runtime, source_id, position)`
 for a registered conversation. The source worker holds its exclusive lease
 while validating the position and copying the committed state. A fork
 requires an available session slot and never evicts an existing binding.
+
+After an external wait, pass the saved `SessionVersion` in place of
+`position` to fork only if the source still matches. Two revisions can
+have identical token counts. A stale version returns
+`ConversationError::Conflict` without publishing a child.
 
 The worker checks cancellation under the registry lock immediately before
 publishing. If cancellation or refusal wins, the worker closes the private

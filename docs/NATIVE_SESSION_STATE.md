@@ -141,6 +141,9 @@ The next forward allocates a replacement only if it needs the evicted slot.
 
 ### Versioned turns on a serving worker
 
+For rendered chat, [save the turn receipt and use `Chat::if_version`](RUST_SERVING.md#resume-after-a-tool-wait).
+Use the lower-level APIs below for explicit token deltas.
+
 A named Native decoder and a stateful workflow share
 `EngineDriver::session_version` and `EngineDriver::generate_at_version`.
 Direct engine owners use `Engine::session_version` and `Engine::serve_at_version`.

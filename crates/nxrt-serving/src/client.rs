@@ -3,7 +3,7 @@ use crate::{
     ParallelWorkerCount, Runtime, RuntimeConfig,
     completion_control::{Registration, new_id},
     conversation::{ChatTarget, SubmittedChat, submit_chat},
-    driver::{DriverEvent, DriverEventReceiver, DriverGeneration, GenerationDelivery},
+    driver::{DriverEvent, DriverEventReceiver, DriverGeneration, GenerationDelivery, TurnReceipt},
     prompt::{ChannelDelta, ChannelGate},
     registry::ModelRequestLease,
     types::{ChatCompletionRequest, ChatMessage},
@@ -62,6 +62,7 @@ impl Runtime {
             runtime: self,
             request,
             session: None,
+            expected: None,
             prefix_scope: None,
         }
     }
@@ -167,9 +168,10 @@ pub struct Chat<'a> {
     runtime: &'a Runtime,
     request: ChatCompletionRequest,
     session: Option<String>,
+    expected: Option<&'a nxrt_engine::SessionVersion>,
     prefix_scope: Option<nxrt_engine::PrefixCacheScope>,
 }
-impl Chat<'_> {
+impl<'a> Chat<'a> {
     pub fn model(mut self, id: impl Into<String>) -> Self {
         self.request.model = id.into();
         self
@@ -179,6 +181,13 @@ impl Chat<'_> {
         self.session = Some(id.into());
         self
     }
+    /// Require the named session to still be at this exact committed version.
+    /// Use the receipt from the previous response after waiting for a tool.
+    pub fn if_version(mut self, expected: &'a nxrt_engine::SessionVersion) -> Self {
+        self.expected = Some(expected);
+        self
+    }
+
     /// Authorize prefix sharing for standalone Native text chat. A named
     /// session already owns its partition and cannot be relabeled here.
     pub fn prefix_scope(mut self, scope: nxrt_engine::PrefixCacheScope) -> Self {
@@ -193,10 +202,14 @@ impl Chat<'_> {
         mut self,
         delivery: GenerationDelivery,
     ) -> Result<(String, ModelRequestLease, SubmittedChat)> {
-        let target = match (self.session.as_deref(), self.prefix_scope) {
-            (Some(id), None) => ChatTarget::Existing(id),
-            (None, scope) => ChatTarget::Standalone(scope),
-            (Some(_), Some(_)) => anyhow::bail!(
+        let target = match (self.session.as_deref(), self.prefix_scope, self.expected) {
+            (Some(id), None, Some(base)) => ChatTarget::AtVersion(id, base),
+            (Some(id), None, None) => ChatTarget::Existing(id),
+            (None, scope, None) => ChatTarget::Standalone(scope),
+            (None, _, Some(_)) => anyhow::bail!(
+                "if_version requires a named session. Supply the session ID that issued this version"
+            ),
+            (Some(_), Some(_), _) => anyhow::bail!(
                 "a named session owns its prefix scope. Remove prefix_scope or submit a standalone chat"
             ),
         };
@@ -230,6 +243,7 @@ impl Chat<'_> {
         Ok(ChatResponse {
             output,
             generation,
+            receipt: turn.receipt,
             prompt_tokens,
         })
     }
@@ -251,6 +265,7 @@ impl Chat<'_> {
                 _registration: turn.registration,
                 _lease: lease,
             }),
+            receipt: turn.receipt,
             finished: None,
             publications: Vec::new(),
         })
@@ -259,6 +274,8 @@ impl Chat<'_> {
 pub struct ChatResponse {
     pub output: ChannelDelta,
     pub generation: Generation,
+    /// Captured by the worker before it released the named session.
+    pub receipt: Option<TurnReceipt>,
     pub prompt_tokens: usize,
 }
 
@@ -273,6 +290,7 @@ pub struct ChatStream {
     pub id: String,
     pub prompt_tokens: usize,
     active: Option<Active>,
+    receipt: Option<TurnReceipt>,
     finished: Option<GenerateResult>,
     publications: Vec<serde_json::Value>,
 }
@@ -316,6 +334,11 @@ impl ChatStream {
     /// Available after the terminal event, including token IDs, timings and tool calls.
     pub fn result(&self) -> Option<&GenerateResult> {
         self.finished.as_ref()
+    }
+    /// Present only for a named chat with a successfully delivered final result.
+    pub fn receipt(&self) -> Option<&TurnReceipt> {
+        self.finished.as_ref()?;
+        self.receipt.as_ref()
     }
     pub fn publications(&self) -> &[serde_json::Value] {
         &self.publications

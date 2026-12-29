@@ -178,6 +178,24 @@ Four tests check that an earlier message edit matches full rendering, a
 missing ID cannot evict a replacement, a late first turn cannot overwrite
 a committed version, and concurrent HTTP turns preserve every admitted turn.
 
+## Versioned chat
+
+Run the [delayed edit example](../../RUST_SERVING.md#resume-after-a-tool-wait),
+then check the Native decoder, interpreted workflow and HTTP route.
+
+```sh
+bazelisk test //:nxrt-serving-test-runtime //:nxrt-server-test //:nxrt-serving-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=chat_revision_ \
+  --test_arg=workflow_versions_reject_colliding_owners_and_delayed_turns \
+  --test_arg=concurrent_turns_on_one_session_do_not_lose_a_conversation \
+  --test_output=all --nocache_test_results
+```
+
+Five tests exercise edits, forks, stale tool returns, concurrent requests
+and worker-local ID collisions. One deliberately leaves a workflow response
+unread through a second HTTP turn and session deletion. Its count and
+revision must still match the first turn.
+
 ## Sharing committed prefixes
 
 When reuse is authorized and the Native slot supports snapshots, one

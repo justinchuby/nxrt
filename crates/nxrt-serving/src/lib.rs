@@ -60,7 +60,7 @@ pub mod timings;
 pub use client::{Chat, ChatResponse, ChatStream, Generation, RuntimeBuilder};
 pub use nxrt_engine::{
     EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, GenerateResult,
-    NativeDecodeDevice, PrefixCacheScope,
+    NativeDecodeDevice, PrefixCacheScope, SessionVersion,
 };
 pub use types::{ChatCompletionRequest, ChatMessage, ChatMessageContent};
 pub mod infill;

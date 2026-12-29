@@ -194,6 +194,7 @@ CASES = {
         "sessions_are_lru_evicted_at_configured_cap",
     ],
     "nxrt-server-test": [
+        "tests::chat_revision_delayed_response_keeps_its_workflow_count_after_close",
         "tests::concurrent_turns_on_one_session_do_not_lose_a_conversation",
         "tests::a_prompt_continuation_turn_is_charged_for_what_is_prepended",
         "tests::a_native_decode_core_session_is_charged_for_what_it_attends",
@@ -207,6 +208,8 @@ CASES = {
         "tests::managed_package::parked_package_rejects_replacement_then_resumes_after_reload",
     ],
     "nxrt-serving-test-runtime": [
+        "chat_revision_fences_edits_streams_and_forks",
+        "chat_revision_rejects_reused_name_on_reloaded_owner",
         "session_admission_scoped_chat_requires_a_live_name_after_eviction",
         "session_admission_native_chat_reconciles_full_history_after_an_edit",
         "scoped_serving_runtime_keeps_anonymous_and_trusted_prefixes_apart",

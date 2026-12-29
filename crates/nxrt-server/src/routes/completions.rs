@@ -634,7 +634,7 @@ async fn run_chat_completion(
         projection,
         registration,
         usage,
-        placement: session_for_count,
+        receipt,
         ..
     } = nxrt_serving::conversation::submit_chat(
         &state.runtime,
@@ -653,19 +653,12 @@ async fn run_chat_completion(
         crate::metrics::add_prompt_tokens(prefilled);
     }
 
-    let session_token_count = if let Some(session) = session_for_count {
-        Some(
-            handle
-                .engine
-                .session_token_count(session)
-                .await
-                .map_err(|err| ApiError::internal(format!("session token count failed: {err}")))?,
-        )
-    } else {
-        None
-    };
-
     let collected = result?;
+    // Another request may already have advanced or closed the name.
+    let session_token_count = receipt
+        .map(|turn| turn.committed_token_count())
+        .transpose()
+        .map_err(|err| ApiError::internal(format!("{err:#}")))?;
     let workflow_outputs = collected.publications;
     let result = collected.result;
     let (prompt_tokens, prefilled_tokens) = usage

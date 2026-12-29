@@ -1916,6 +1916,28 @@ impl EngineDriver {
         input: Option<GenerationMedia>,
         delivery_mode: GenerationDelivery,
     ) -> Result<(DriverGeneration, TurnReceipt), GenerateSubmitError> {
+        self.observe_generation(
+            lease,
+            Some(expected),
+            request,
+            tool_call_policy,
+            input,
+            delivery_mode,
+        )
+        .await
+    }
+
+    /// Retain the exact committed boundary for the caller. The lease already
+    /// identifies the worker. A checked request also verifies its base there.
+    pub(crate) async fn observe_generation(
+        &self,
+        lease: SessionLeaseGuard,
+        expected: Option<nxrt_engine::SessionVersion>,
+        request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        input: Option<GenerationMedia>,
+        delivery_mode: GenerationDelivery,
+    ) -> Result<(DriverGeneration, TurnReceipt), GenerateSubmitError> {
         let receipt = TurnReceipt::new(expected);
         let generation = self
             .enqueue_generation(
