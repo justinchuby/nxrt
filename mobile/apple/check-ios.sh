@@ -122,6 +122,7 @@ if [[ "${2:-}" == --playground ]]; then
     xcodebuild -project mobile/apple/Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
         -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$work/playground" \
         -parallel-testing-enabled NO -only-testing:DriftTests/RunMetricsTests \
+        -only-testing:DriftTests/DriftTests/testInFlightPressure \
         -only-testing:DriftTests/DownloadTests \
         -only-testing:DriftTests/TensorEditorTests \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMemoryWarning \
@@ -130,7 +131,7 @@ if [[ "${2:-}" == --playground ]]; then
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
     required=(
-        testSpeechWindows testSpeechResampling testSpeechSlowConsumerKeepsFinalWindow
+        testInFlightPressure testSpeechWindows testSpeechResampling testSpeechSlowConsumerKeepsFinalWindow
         testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
         testPackageDirectoryHints testMixedFeeds testImageInput

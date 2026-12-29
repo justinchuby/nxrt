@@ -477,8 +477,21 @@ subtracting 1 returns 2.
 The Android `retiredSessionCannotUseReplacementGrant` test retains an SDK
 output and its session across a warning. The old output remains readable,
 the old session rejects new work and the replacement produces the same
-answer. This covers completed outputs. Exercise pressure during an active
-native call, OS termination, throttling and battery saver separately.
+answer.
+
+The iOS `DriftTests/testInFlightPressure` and Android
+`PressureTest#inFlightPressure` tests exercise the native part of the
+warning during an actual CPU Attention call with 262,144 past rows per head.
+Both require the host snapshot to show a zero limit **and one active call**
+after revocation. They fail if the call already finished. One pass drains
+normally, rejects a subsequent run and verifies every returned key and value
+after session closure. A second pass also cancels the caller. The native run
+still completes once, admission drains to zero and no result is published.
+Swift observes cancellation in the SDK. Android checks coroutine cancellation
+after the synchronous call and closes on the same worker before join returns.
+
+These checks inject the grant change directly. They do not simulate physical
+RAM exhaustion, process death, GPU fences or a generative decode loop.
 
 ## Validation
 
@@ -650,6 +663,7 @@ For offline checks, add
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph`,
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs`,
 `-only-testing:DriftTests/TensorEditorTests`,
+`-only-testing:DriftTests/DriftTests/testInFlightPressure`,
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testMemoryWarning` and
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab`.
 Each live test skips an existing installation to preserve the user's copy.
