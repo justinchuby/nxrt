@@ -1426,12 +1426,17 @@ impl State {
             .map_err(|error| SubmissionFailure::rejected(error, stream.flush(self.shared.index)))
     }
 
-    fn compute_and_flush(
+    // Immediate invocations validate every output after the required fence,
+    // even when all outputs stay on Device. A certified replay may discard
+    // an incomplete successor without quarantining its committed bank.
+    fn compute_fenced<'a>(
         &self,
-        context: &mut HostKernelContext<'_>,
-    ) -> std::result::Result<(), SubmissionFailure> {
+        context: &'a mut HostKernelContext<'_>,
+        incomplete: impl FnOnce(EpError) -> SubmissionFailure,
+    ) -> std::result::Result<&'a [HostOrtValue], SubmissionFailure> {
         let submitted = self.compute(context);
-        finish_compute(context, self.shared.index, submitted)
+        finish_compute(context, self.shared.index, submitted)?;
+        context.acquired_device_outputs().map_err(incomplete)
     }
 
     fn context(
@@ -1673,7 +1678,7 @@ fn finish_compute(
         reason = "OrtErrorCode is platform-dependent"
     )]
     const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
-    if let Some(stream) = &context.stream
+    let refused: fn(EpError) -> SubmissionFailure = if let Some(stream) = &context.stream
         && (submitted.is_ok()
             || context.device_replay.is_some()
             || matches!(
@@ -1682,16 +1687,15 @@ fn finish_compute(
                     code: INVALID_ARGUMENT,
                     ..
                 })
-            ))
-    {
+            )) {
         after_fence(submitted, stream.flush(index))?;
+        SubmissionFailure::Retire
     } else {
         submitted?;
-    }
-    context
-        .device_scratch()
-        .require_complete()
-        .map_err(SubmissionFailure::Retire)
+        // An ignored scratch refusal without a fence cannot release the call.
+        SubmissionFailure::Quarantine
+    };
+    context.device_scratch().require_complete().map_err(refused)
 }
 
 fn invoke_device_compute(
@@ -1888,16 +1892,17 @@ impl ReadbackPlan<'_> {
     }
 
     // Keep every destination private until the entire batch succeeds.
-    fn readback(
+    fn complete(
         self,
-        transfer: &Transfer,
-        index: usize,
+        state: &State,
+        transfer: Option<&Transfer>,
         written: &[HostOrtValue],
         destinations: &mut [HostOrtValue],
     ) -> Result<()> {
         let slots = self.slots(written.len());
         debug_assert_eq!(slots.len(), destinations.len());
         for (slot, dst) in slots.zip(destinations) {
+            let transfer = transfer.expect("each planned Host output has a transfer");
             #[cfg(test)]
             if let Some(probe) = transfer
                 .runtime
@@ -1909,8 +1914,14 @@ impl ReadbackPlan<'_> {
             {
                 probe(dst)?;
             }
-            transfer.copy(index, "device-to-Host readback", &written[slot], dst)?;
+            transfer.copy(
+                state.shared.index,
+                "device-to-Host readback",
+                &written[slot],
+                dst,
+            )?;
         }
+        state.record_completion();
         Ok(())
     }
 }
@@ -2131,12 +2142,8 @@ fn submit_streamed<T: ReadbackTarget>(
                     (!blocking).then_some(stream.as_ref()),
                 )?;
         }
-        state.compute_and_flush(&mut context)?;
-        let written = context.acquired_device_outputs()?;
-        if readback {
-            let transfer = transfer.as_ref().expect("readback transfer");
-            plan.readback(transfer, shared.index, written, &mut readbacks)?;
-        }
+        let written = state.compute_fenced(&mut context, SubmissionFailure::Quarantine)?;
+        plan.complete(&state, transfer.as_ref(), written, &mut readbacks)?;
         Ok(())
     })();
     if let Err(failure) = submitted {
@@ -2145,7 +2152,6 @@ fn submit_streamed<T: ReadbackTarget>(
             (state, context, transfer, uploads, readbacks, producer),
         ));
     }
-    state.record_completion();
     drop(state);
     drop(transfer);
     // Host slots are a unique, ordered subsequence of the compiled ports.
@@ -6082,7 +6088,15 @@ mod tests {
         }
         let mut incomplete = turns.begin().unwrap();
         assert_eq!(run(&mut incomplete, 5, 4).unwrap(), [1, 2, 3, 4, 5]);
-        let rejected = run(&mut incomplete, 98, 5).unwrap_err().to_string();
+        let completed = compiled.calls.load(std::sync::atomic::Ordering::Relaxed);
+        let (rejected, io) = PluginDeviceIo::measure(|| run(&mut incomplete, 98, 5));
+        let rejected = rejected.unwrap_err().to_string();
+        assert_eq!(io.flush.calls, 1);
+        assert_eq!(io.readback.calls, 0);
+        assert_eq!(
+            compiled.calls.load(std::sync::atomic::Ordering::Relaxed),
+            completed
+        );
         assert!(
             rejected.contains("did not acquire output 1") && !rejected.contains("quarantined"),
             "{rejected}"
@@ -6090,6 +6104,10 @@ mod tests {
         assert!(incomplete.commit().is_err());
         let mut continued = turns.begin().unwrap();
         assert_eq!(run(&mut continued, 6, 4).unwrap(), [1, 2, 3, 4, 6]);
+        assert_eq!(
+            compiled.calls.load(std::sync::atomic::Ordering::Relaxed),
+            completed + 1
+        );
         assert_eq!(run(&mut continued, 7, 5).unwrap(), [1, 2, 3, 4, 6, 7]);
         continued.commit().unwrap();
 
@@ -7081,6 +7099,18 @@ mod tests {
         let other_runtime = make_runtime();
         let mut no_stream =
             HostKernelContext::device(vec![], vec![], DeviceScratch::empty_for_test());
+        let mut out = ptr::null_mut();
+        // SAFETY: out is writable. An invalid descriptor is rejected before use.
+        unsafe {
+            no_stream
+                .device_scratch()
+                .request(ptr::null(), 1, None, &mut out)
+        }
+        .unwrap_err();
+        assert!(matches!(
+            finish_compute(&no_stream, 0, Ok(())),
+            Err(SubmissionFailure::Quarantine(error)) if error.to_string().contains("scratch request failed")
+        ));
         let submitted = invoke_device_compute(&mut no_stream, &runtime, 0, |_| unsafe {
             host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
         });

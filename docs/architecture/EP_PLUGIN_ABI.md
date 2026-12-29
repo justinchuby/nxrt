@@ -668,6 +668,12 @@ Compute and Flush, run without that mutex. Reentry on the same runtime
 returns a busy error without opening a stream or changing the active
 bindings. A retained replay keeps its original stream across invocations.
 
+Immediate calls and retained replay check scratch requests and acquisition
+of every output before the first readback. A call counts as complete only
+after all requested copies succeed, including when it has no Host outputs.
+A queued sequence validates descriptors before forwarding them and defers
+its completion count until the sequence fence.
+
 A successful fence permits retirement of a rejected call only when the
 binding contract allows discarding its writes. A failed fence preserves
 both the original rejection and the fence error and quarantines the live
