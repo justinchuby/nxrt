@@ -7,7 +7,7 @@ use super::*;
 /// A returned tensor pins its backing, including through prepared readers.
 pub struct FixedDeviceFeedback {
     directions: [FixedDeviceSequence; 2],
-    record: [bool; 2],
+    recording: [FixedRecording; 2],
     inputs: Vec<usize>,
 }
 
@@ -125,7 +125,11 @@ impl PluginDeviceStream {
                 self.fixed_sequence(vec![reverse], Vec::new()),
             ],
             inputs: pairs.iter().map(|&(i, _)| i).collect(),
-            record: [try_capture; 2],
+            recording: [if try_capture {
+                FixedRecording::Initial
+            } else {
+                FixedRecording::Unrequested
+            }; 2],
         })
     }
 }
@@ -150,11 +154,8 @@ impl FixedDeviceFeedback {
     /// Release recorded executables while preserving both bindings. Disable
     /// future capture attempts, including for a direction that has not run.
     pub fn retire_captures(&mut self) -> Result<usize> {
-        let mut retired = 0;
-        for direction in &mut self.directions {
-            retired += usize::from(direction.retire_capture()?);
-        }
-        self.record = [false; 2];
+        let retired = FixedDeviceSequence::retire_on_stream(&mut self.directions)?;
+        self.recording.fill(FixedRecording::Unrequested);
         Ok(retired)
     }
 
@@ -258,12 +259,7 @@ impl FixedDeviceFeedback {
                 return Ok(FixedFeedbackRun::Pinned { output: i });
             }
         }
-        if self.record[index] {
-            direction.run_with_capture_attempt()?;
-            self.record[index] = false;
-        } else {
-            direction.run()?;
-        }
+        direction.run_with_recording_during(&mut self.recording[index], || {})?;
         let call = &direction.calls.as_ref().expect("completed calls")[0];
         let outputs = partition(call)
             .outputs

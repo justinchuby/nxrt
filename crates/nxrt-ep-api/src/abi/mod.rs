@@ -86,8 +86,8 @@ pub use device::{
 pub use device::{
     CompletedDeviceDispatch, DeviceDispatchInput, DeviceInputSeed, DeviceInputWorkspace,
     ExternalDeviceInvocation, FixedDeviceFeedback, FixedDeviceSequence, FixedFeedbackRun,
-    PendingDeviceDispatch, PluginCalls, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceIo,
-    PluginDeviceOutput, PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor,
+    FixedRecording, PendingDeviceDispatch, PluginCalls, PluginDeviceAllocation, PluginDeviceInput,
+    PluginDeviceIo, PluginDeviceOutput, PluginDevicePorts, PluginDeviceStream, PluginDeviceTensor,
     PluginHardwareDevice, PluginHostReadback, PluginOutputDisposition, PreparedBudgetedDispatch,
     PreparedDeviceDispatch, ReadbackPrefix, StagedDeviceInput, StagedDeviceRefill,
 };

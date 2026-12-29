@@ -1512,6 +1512,13 @@ fn retirement_preserves_snapshots_and_does_not_recapture() {
             cycle.run(reserve(&head)).unwrap().publish().unwrap();
         }
         let pin = head.pin().unwrap();
+        let pending = plan
+            .enqueue(reserve(&head), &[], &mut loans(&plan), &mut Vec::new())
+            .unwrap();
+        let error = cycle.retire_captures().unwrap_err();
+        assert!(error.to_string().contains("PendingDispatch"), "{error}");
+        assert_eq!(cycle.captured_count(), steps);
+        drop(pending.finish().unwrap());
         assert_eq!(cycle.retire_captures().unwrap(), steps);
         assert_eq!(cycle.retire_captures().unwrap(), 0);
         cycle.run(reserve(&head)).unwrap().publish().unwrap();
@@ -1610,10 +1617,15 @@ fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
         assert_eq!(head.version().unwrap(), previous);
         assert!(cycle.run(reserve(&head)).is_err());
         let blocked = other.try_run(reserve(&sibling));
+        // Even a sibling without a graph must not acknowledge retirement
+        // after the runtime has lost proof of completion.
+        let retired = other.retire_captures();
         if control == -2. {
+            assert!(retired.unwrap_err().to_string().contains("Quarantined"));
             assert!(blocked.err().unwrap().to_string().contains("Quarantined"));
             assert!(plan.stream().allocate(4).is_err());
         } else {
+            assert_eq!(retired.unwrap(), 0);
             assert!(matches!(
                 blocked,
                 Ok(ResidentCycleRun::Pinned { output: 1, .. })
