@@ -419,7 +419,7 @@ impl ManagedSnapshot {
 
 /// One provisional chunk of synchronized appends. Its outputs belong to the full invocation.
 /// Publishing an interior cut returns only a pin on the selected state.
-#[must_use = "publish a nonempty row prefix or drop to reject the entire chunk"]
+#[must_use = "select or publish a nonempty row prefix, or drop to reject the chunk"]
 pub struct ManagedAppendChunk {
     policy: Arc<BundlePolicy>,
     staged: PendingAppendChunk,
@@ -442,6 +442,20 @@ impl ManagedAppendChunk {
         Ok(ManagedSnapshot {
             policy: self.policy,
             pin: self.staged.publish(accepted)?,
+        })
+    }
+
+    /// Keep the accepted state as step one under the original writer.
+    /// `limit` includes this step. All chunk outputs are discarded. Use
+    /// [ManagedComponents::advance] to compute a correction before publishing.
+    pub fn select_prefix(
+        self,
+        accepted: NonZeroUsize,
+        limit: NonZeroUsize,
+    ) -> Result<ManagedTrajectory> {
+        Ok(ManagedTrajectory {
+            policy: self.policy,
+            staged: self.staged.select_prefix(accepted)?.retain(limit),
         })
     }
 }

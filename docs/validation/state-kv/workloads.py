@@ -294,6 +294,8 @@ CASES = {
         "semantic_session_fork_clones_token_and_convolution_histories_for_both_geometries",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::chunk::every_interior_cut_resumes_without_rejected_rows",
+        "invoke::slots::chunk::managed_cut_uses_per_slot_starts_and_one_ticket",
         "invoke::slots::coordinates::interior_cuts_keep_kv_and_positions_at_one_decision",
         "versions::exact_store_rejects_mixed_precision_before_sharing",
         "invoke::slots::workflow::attempt::promote_earlier_mixed_checkpoint_and_move_winner_under_pressure",

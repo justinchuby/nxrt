@@ -2217,6 +2217,14 @@ The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/ch
 show why publication returns **state only**. An unmasked query for the first
 row can read all four values. Slicing its output would expose rejected data.
 Use a proven causal reader or compute the required read from the chosen state.
+To [correct a suffix privately](../STATEFUL_INFERENCE.md#select-a-row-prefix),
+`select_prefix` returns the same state under the existing writer and
+discards every tensor output. A direct caller can chain another session
+with `then` or retain the state as step one. Managed selection starts
+the trajectory at step one. Subsequent calls still need independent
+recovery proofs. Selection consumes the chunk, so a failed cut aborts
+the attempt. Only final publication changes the visible epoch.
+
 For coupled tensor carries, sampler decisions or other effects use
 [complete workflow turns](../genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
 

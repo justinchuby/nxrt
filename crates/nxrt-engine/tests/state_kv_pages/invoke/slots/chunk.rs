@@ -45,6 +45,7 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
         };
         let [k, v, q] = feeds(4, 10.)?;
         let [k1, v1, q1] = feeds(1, -10.)?;
+        let mut correction = writer(graph.clone(), owner)?;
         for accepted in 0usize..=4 {
             let branch = original.fork();
             let base = branch.version()?;
@@ -95,6 +96,27 @@ fn every_interior_cut_resumes_without_rejected_rows() -> anyhow::Result<()> {
             let next = [("k", &k1), ("v", &v1), ("q", &q1)];
             let actual = bound.run(branch.reserve(cut.version())?, &next)?;
             let expected = reference.run(serial.reserve(exact.state.version())?, &next)?;
+            // Apply the same correction across sessions without publishing
+            // the verifier's prefix or carrying any of its ordinary outputs.
+            let private = original.fork();
+            let initial = private.version()?;
+            let prefix = bound
+                .stage_append_chunk(
+                    private.reserve(&initial)?,
+                    &[("k", &k), ("q", &q), ("v", &v)],
+                )?
+                .select_prefix(accepted.try_into()?)?;
+            assert!(prefix.inspect()?.is_empty());
+            assert!(private.reserve(&initial).is_err());
+            let corrected = prefix.then(&mut correction, &[], &next)?;
+            assert_eq!(private.version()?, initial);
+            let committed = corrected.publish()?;
+            assert_eq!(committed.state.version().epoch(), initial.epoch() + 1);
+            check(committed.state.get(), expected.state.get())?;
+            assert_eq!(
+                committed.outputs["y"].as_tensor().unwrap().as_bytes(),
+                actual.outputs["y"].as_tensor().unwrap().as_bytes()
+            );
             check(actual.state.get(), expected.state.get())?;
             check(cut.get(), exact.state.get())?;
             for (x, y) in actual.outputs["y"]
@@ -296,6 +318,36 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     assert!(cancelled.publish(2.try_into()?).is_err());
     assert_eq!(state.version()?, base);
     assert_eq!(store.live_page_counts()?, live);
+    // Both slots keep their own start. A failed correction or cancellation
+    // must release the accepted prefix along with the rejected suffix.
+    let two = std::num::NonZeroUsize::new(2).unwrap();
+    for cancel in [false, true] {
+        let chunk = p.stage_append_chunk("populate", &state, &base, &feeds)?;
+        let token = chunk.cancellation();
+        let trial = chunk.select_prefix(two, two)?;
+        if cancel {
+            assert_eq!(token.cancel(), WriteOutcome::Aborted);
+            assert!(trial.publish(1.try_into()?).is_err());
+        } else {
+            assert!(p.advance("populate", trial, &[("x", &x)]).is_err());
+        }
+        assert_eq!(state.version()?, base);
+        assert_eq!(store.live_page_counts()?, live);
+    }
+    let branch = state.fork()?;
+    let initial = branch.version()?;
+    let trial = p
+        .stage_append_chunk("populate", &branch, &initial, &feeds)?
+        .select_prefix(two, two)?;
+    let replacement = batch(&[8.])?;
+    let trial = p.advance(
+        "populate",
+        trial,
+        &[("x", &replacement), ("y", &replacement)],
+    )?;
+    assert_eq!(branch.version()?, initial);
+    let (committed, _) = trial.publish(two)?;
+    assert_eq!(committed.version().epoch(), initial.epoch() + 1);
     let proposal = p.stage_append_chunk(
         "populate",
         &state,
@@ -311,16 +363,18 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
             .is_err()
     );
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
-    for (component, mean) in [("inspect", 2.), ("other", 6.)] {
-        assert_eq!(
-            p.run(component, &state, &[("query", &q)])?["result"]
-                .as_tensor()
-                .unwrap()
-                .to_vec_f32(),
-            [mean; 4]
-        );
+    for (head, first, second) in [(&state, 2., 6.), (&branch, 4., 6.5)] {
+        for (component, mean) in [("inspect", first), ("other", second)] {
+            assert_eq!(
+                p.run(component, head, &[("query", &q)])?["result"]
+                    .as_tensor()
+                    .unwrap()
+                    .to_vec_f32(),
+                [mean; 4]
+            );
+        }
     }
-    drop((saved, state));
+    drop((saved, state, committed, branch));
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
