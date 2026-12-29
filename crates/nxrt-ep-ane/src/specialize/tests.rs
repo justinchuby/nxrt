@@ -5905,6 +5905,72 @@ fn native_spatial_norm_preserves_batch_and_feature_axes() {
     }
 }
 
+fn skip_resize(target: [usize; 2]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 3, 5]));
+    g.add_input(x);
+    let sizes = weight(
+        &mut g,
+        DataType::Int64,
+        &[2],
+        &[target[1] as i64, target[0] as i64],
+    );
+    let y = g.create_value(
+        DataType::Float32,
+        static_shape([1, 2, target[0], target[1]]),
+    );
+    let mut n = Node::new(
+        NodeId(0),
+        "Resize",
+        vec![Some(x), None, None, Some(sizes)],
+        vec![y],
+    );
+    n.attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1, -2]));
+    n.attributes.insert(
+        "coordinate_transformation_mode".into(),
+        Attribute::String(b"asymmetric".to_vec()),
+    );
+    n.attributes
+        .insert("nearest_mode".into(), Attribute::String(b"floor".to_vec()));
+    g.insert_node(n);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn asymmetric_resize_crops_only_an_exact_trailing_sample() {
+    for size in [[5, 9], [6, 9], [8, 5], [3, 14], [8, 14], [11, 19]] {
+        let plan = plan(&skip_resize(size)).unwrap();
+        assert_eq!(&plan.outputs[0].shape()[2..], &size);
+    }
+    for size in [[4, 9], [5, 8], [2, 10], [14, 5]] {
+        assert!(plan(&skip_resize(size)).is_err());
+    }
+    let mut g = skip_resize([5, 9]);
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    g.node_mut(id).attributes_mut().insert(
+        "coordinate_transformation_mode".into(),
+        Attribute::String(b"half_pixel".to_vec()),
+    );
+    g.node_mut(id).attributes_mut().remove("nearest_mode");
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_resize_odd_skip_matches_asymmetric_floor() {
+    let data: Vec<_> = (0..30).map(|x| x as f32).collect();
+    for [h, w] in [[5, 9], [6, 9], [8, 5], [3, 14], [8, 14], [11, 19]] {
+        let out = run_native(skip_resize([h, w]), &[&data]);
+        for (i, &actual) in out[0].iter().enumerate() {
+            let (c, y, x) = (i / (h * w), i / w % h, i % w);
+            assert_eq!(actual, data[c * 15 + (y * 3 / h) * 5 + x * 5 / w]);
+        }
+    }
+}
+
 fn spatial_resize(axes: &[i64], scales: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -8714,6 +8780,62 @@ fn projected_scores(batch: usize, bias: bool, heads: bool) -> Graph {
     let scores = op(&mut g, "MatMul", &[q, k], &[batch, 2, 5, 5], &[]);
     g.add_output(scores);
     g
+}
+
+fn packed_scores(batch: usize, slot: usize) -> Graph {
+    let mut g = projected_scores(batch, true, false);
+    let projected = g.outputs()[0];
+    g.remove_output(0);
+    let shape = [batch, 5, 8];
+    let other = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(other);
+    let mut args = [other; 3];
+    args[slot] = projected;
+    let y = op(
+        &mut g,
+        "Attention",
+        &args,
+        &shape,
+        &[
+            ("q_num_heads", Attribute::Int(2)),
+            ("kv_num_heads", Attribute::Int(2)),
+        ],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn packed_attention_keeps_batched_projections_explicit() {
+    for batch in [1, 2] {
+        for slot in 0..3 {
+            let p = plan(&packed_scores(batch, slot)).unwrap();
+            let mil = p
+                .graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .mil()
+                .unwrap();
+            assert_eq!(
+                mil.text.contains("conv("),
+                batch > 1,
+                "batch {batch} slot {slot}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_packed_attention_preserves_projected_values_per_batch() {
+    let x = (0..80)
+        .map(|i| (i % 8 + i / 40 * 8) as f32)
+        .collect::<Vec<_>>();
+    let out = run_native(packed_scores(2, 2), &[&x, &[0.; 80]]);
+    for (i, &y) in out[0].iter().enumerate() {
+        let expected = x[i / 8 * 8 + 7 - i % 8] + 0.5;
+        assert!((y - expected).abs() < 0.02, "{i}: {y} vs {expected}");
+    }
 }
 
 #[test]
