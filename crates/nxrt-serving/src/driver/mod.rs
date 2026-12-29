@@ -46,7 +46,7 @@ pub use types::{
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 #[cfg(feature = "test-support")]
-pub use types::{DriverCommand, ForkSource, SessionImport};
+pub use types::{DriverCommand, ForkSource, GenerationTarget, PendingGeneration, SessionImport};
 pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
@@ -1863,13 +1863,38 @@ impl EngineDriver {
         // including when a named session or slot supplies reusable decoder state.
         request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Full;
         self.enqueue_generation(
-            session.map(|lease| GenerationSession {
-                lease,
-                receipt: None,
+            session.map_or(GenerationTarget::Request(None), |lease| {
+                GenerationTarget::Session(GenerationSession {
+                    lease,
+                    receipt: None,
+                })
             }),
             request,
             tool_call_policy,
             input,
+            delivery_mode,
+            selected_worker,
+        )
+        .await
+    }
+
+    /// Submit a full Native prompt in a trusted reuse partition. The host
+    /// assigns the scope after authorization, independently of any wire fields.
+    /// The same scope applies to a lone request and a continuous batch row.
+    pub async fn submit_in_scope(
+        &self,
+        scope: nxrt_engine::PrefixCacheScope,
+        mut request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        delivery_mode: GenerationDelivery,
+        selected_worker: Option<WorkerId>,
+    ) -> Result<DriverGeneration, GenerateSubmitError> {
+        request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Full;
+        self.enqueue_generation(
+            GenerationTarget::Request(Some(scope)),
+            request,
+            tool_call_policy,
+            None,
             delivery_mode,
             selected_worker,
         )
@@ -1894,7 +1919,7 @@ impl EngineDriver {
         let receipt = TurnReceipt::new(expected);
         let generation = self
             .enqueue_generation(
-                Some(GenerationSession {
+                GenerationTarget::Session(GenerationSession {
                     lease,
                     receipt: Some(receipt.clone()),
                 }),
@@ -1910,14 +1935,15 @@ impl EngineDriver {
 
     async fn enqueue_generation(
         &self,
-        session: Option<GenerationSession>,
+        target: GenerationTarget,
         mut request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
         input: Option<GenerationMedia>,
         delivery_mode: GenerationDelivery,
         selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
-        if let Some(bound) = session.as_ref() {
+        let session = target.session();
+        if let Some(bound) = session {
             self.validate_session_binding(bound.lease.binding())
                 .map_err(|error| {
                     GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error))
@@ -1929,12 +1955,10 @@ impl EngineDriver {
         // A session-bound generation goes to the worker holding its KV state;
         // a stateless one goes to the worker that serves unbound work.
         debug_assert!(
-            session
-                .as_ref()
-                .is_none_or(|bound| bound.lease.model() == &self.model),
+            session.is_none_or(|bound| bound.lease.model() == &self.model),
             "a turn's lease names the engine it runs on",
         );
-        let placement = session.as_ref().map(|bound| bound.lease.placement());
+        let placement = session.map(|bound| bound.lease.placement());
         if let (Some(slot), Some(placement)) = (selected_worker, placement)
             && slot != placement.worker
         {
@@ -1956,16 +1980,16 @@ impl EngineDriver {
         // and the session is immediately leasable again — no release call to
         // forget on the one exit path that never reaches the worker.
         if commands
-            .send(DriverCommand::Generate {
+            .send(DriverCommand::Generate(Box::new(PendingGeneration {
                 delivery_mode,
-                session,
-                request: Box::new(request),
+                target,
+                request,
                 tool_call_policy,
                 input,
                 admission,
                 events,
                 permit,
-            })
+            })))
             .await
             .is_err()
         {
@@ -2004,16 +2028,16 @@ impl EngineDriver {
         let permit = WorkerPermit::new(admission_permit, turn, &self.execution_metrics);
         let (events, mut receiver) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
         let (admission, _admission_rx) = oneshot::channel();
-        let command = DriverCommand::Generate {
+        let command = DriverCommand::Generate(Box::new(PendingGeneration {
             delivery_mode: GenerationDelivery::Buffered,
-            session: None,
-            request: Box::new(request),
+            target: GenerationTarget::Request(None),
+            request,
             tool_call_policy: ToolCallPolicy::Disabled,
             input: None,
             admission,
             events,
             permit,
-        };
+        }));
         self.workers
             .sender_for(worker)
             .map_err(anyhow::Error::new)?

@@ -4641,16 +4641,18 @@ async fn stalled_output_route_does_not_block_another_completion() {
         .test_workers()
         .primary_sender()
         .expect("driver worker is running")
-        .send(DriverCommand::Generate {
-            delivery_mode: crate::driver::GenerationDelivery::Buffered,
-            input: None,
-            session: None,
-            request: Box::new(build_generate_request(&slow_request, &fixture_tokenizer()).unwrap()),
-            tool_call_policy: nxrt_engine::ToolCallPolicy::Disabled,
-            admission: slow_admission,
-            events: slow_tx,
-            permit: crate::driver::WorkerPermit::untracked(slow_permit),
-        })
+        .send(DriverCommand::Generate(Box::new(
+            crate::driver::PendingGeneration {
+                delivery_mode: crate::driver::GenerationDelivery::Buffered,
+                input: None,
+                target: crate::driver::GenerationTarget::Request(None),
+                request: build_generate_request(&slow_request, &fixture_tokenizer()).unwrap(),
+                tool_call_policy: nxrt_engine::ToolCallPolicy::Disabled,
+                admission: slow_admission,
+                events: slow_tx,
+                permit: crate::driver::WorkerPermit::untracked(slow_permit),
+            },
+        )))
         .await
         .unwrap();
     let fast_rx = driver

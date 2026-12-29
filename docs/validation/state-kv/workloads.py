@@ -202,7 +202,12 @@ CASES = {
         "tests::managed_package::loopback_uses_the_same_generation_after_relocation_and_restart",
         "tests::managed_package::parked_package_rejects_replacement_then_resumes_after_reload",
     ],
+    "nxrt-serving-test-runtime": [
+        "scoped_serving_runtime_keeps_anonymous_and_trusted_prefixes_apart",
+        "scoped_serving_chat_uses_host_scope_for_buffered_and_streamed_turns",
+    ],
     "nxrt-serving-test": [
+        "driver::tests::admission_tests::scoped_serving_preserves_partition_through_batch_and_backfill",
         "driver::tests::admission_tests::native_promotion_refuses_distinct_workers_with_colliding_ids",
         "driver::tests::native_fork_publication_tests::driver_selects_exact_live_versions_and_holds_both_leases_until_publication",
         "driver::tests::admission_tests::disconnected_versioned_turn_releases_queued_lease_without_advancing",
@@ -623,6 +628,7 @@ CASES = {
         "engine::runtime::tests::native_delta::tiered_import_cancel_restores_live_prefix_then_retries_from_ram",
         "engine::runtime::tests::native_delta::recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit",
         "engine::runtime::tests::native_delta::recurrent_joint_prefix_retries_blocks_when_radix_undo_is_refused",
+        "engine::runtime::tests::native_delta::scoped_serving_discards_temporary_owners_and_preserves_live_sessions",
         "engine::runtime::tests::native_delta::recurrent_batch_shares_exact_cuts_in_both_directions",
         "engine::runtime::tests::native_delta::recurrent_batch_discards_provisional_cuts_and_respects_reuse_policy",
         "engine::runtime::tests::native_delta::recurrent_batch_prefers_longer_blocks_and_caps_hinted_recovery",

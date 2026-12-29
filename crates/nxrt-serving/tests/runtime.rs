@@ -6,13 +6,17 @@ use nxrt_serving::{
 use std::path::Path;
 
 async fn runtime() -> anyhow::Result<Runtime> {
+    build_runtime(EngineConfig::default()).await
+}
+
+async fn build_runtime(config: EngineConfig) -> anyhow::Result<Runtime> {
     Runtime::builder()
         .model(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"))
         .config(RuntimeConfig {
             engine_config: EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
                 native_device: Some(NativeDecodeDevice::Cpu),
-                ..Default::default()
+                ..config
             },
             max_output_tokens: 16,
             ..Default::default()
@@ -29,6 +33,105 @@ fn request(ids: &[u32]) -> GenerateRequest {
     r.options.stop_on_eos = false;
     r.options.max_new_tokens = 4;
     r
+}
+
+#[tokio::test]
+async fn scoped_serving_runtime_keeps_anonymous_and_trusted_prefixes_apart() -> anyhow::Result<()> {
+    let runtime = build_runtime(EngineConfig {
+        kv_cache_ram_bytes: Some(1 << 20),
+        kv_cache_disk_bytes: Some(0),
+        kv_cache_block_tokens: Some(3),
+        ..Default::default()
+    })
+    .await?;
+    let a = nxrt_serving::PrefixCacheScope::new([0; 32]);
+    let b = nxrt_serving::PrefixCacheScope::new([1; 32]);
+    let prompt = request(&[1, 2, 3, 4, 5, 6, 7]);
+    let expected = runtime.generate(prompt.clone()).await?.result;
+    for (scope, cold, hit) in [
+        (a, false, 0),
+        (a, false, 6),
+        (b, false, 0),
+        (a, true, 0),
+        (a, false, 6),
+    ] {
+        let mut req = prompt.clone();
+        req.options.cold_start = cold;
+        let actual = runtime.generate_in_scope("", scope, req).await?.result;
+        assert_eq!(actual.prefix_cache_hit_len, hit);
+        assert_eq!(actual.token_ids, expected.token_ids);
+    }
+    let mut over = prompt;
+    over.options.max_new_tokens = 17;
+    assert!(runtime.generate_in_scope("", a, over).await.is_err());
+    assert_eq!(
+        runtime
+            .registry
+            .resolve("")?
+            .unwrap()
+            .active_request_count(),
+        0
+    );
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_serving_chat_uses_host_scope_for_buffered_and_streamed_turns() -> anyhow::Result<()>
+{
+    let runtime = build_runtime(EngineConfig {
+        kv_cache_ram_bytes: Some(1 << 20),
+        kv_cache_disk_bytes: Some(0),
+        kv_cache_block_tokens: Some(2),
+        ..Default::default()
+    })
+    .await?;
+    let a = nxrt_serving::PrefixCacheScope::new([1; 32]);
+    let b = nxrt_serving::PrefixCacheScope::new([2; 32]);
+    let chat = || {
+        runtime
+            .chat(vec![ChatMessage::user("tok1 tok2 tok3 tok4 tok5")])
+            .max_tokens(2)
+    };
+    let first = chat().prefix_scope(a).generate().await?;
+    assert_eq!(first.generation.result.prefix_cache_hit_len, 0);
+    let mut stream = chat().prefix_scope(a).stream().await?;
+    while let Some(delta) = stream.next().await {
+        delta?;
+    }
+    let hit = stream.result().unwrap().prefix_cache_hit_len;
+    assert!(hit > 0 && hit < first.prompt_tokens);
+    for other in [chat().prefix_scope(b), chat()] {
+        assert_eq!(
+            other
+                .generate()
+                .await?
+                .generation
+                .result
+                .prefix_cache_hit_len,
+            0
+        );
+    }
+    let session = nxrt_serving::conversation::create_session(&runtime).await?;
+    for bad in [
+        chat().session(&session).prefix_scope(a),
+        chat().prefix_scope(a).session(&session),
+    ] {
+        let error = bad
+            .generate()
+            .await
+            .err()
+            .expect("scope override must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("named session owns its prefix scope"),
+            "{error:#}"
+        );
+    }
+    nxrt_serving::conversation::delete_session(&runtime, &session).await?;
+    runtime.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]

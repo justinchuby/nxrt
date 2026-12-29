@@ -1887,6 +1887,69 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
 }
 
 #[test]
+fn scoped_serving_discards_temporary_owners_and_preserves_live_sessions() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    engine.native_retention = NativeSessionRetention::Lru(1);
+    let scope = crate::PrefixCacheScope::new([9; 32]);
+    let live = engine.create_native_session_in_scope(scope)?;
+    let full = || request((1..=7).collect(), SessionPromptMode::Full);
+    let original = engine.generate_in_session(live, full())?;
+    let version = engine.native_session_version(live)?;
+    let error = engine
+        .serve_in_scope(scope, full().into(), Default::default())
+        .unwrap_err();
+    assert!(error.is::<crate::NativeSessionLimit>(), "{error:#}");
+    assert_eq!(version, engine.native_session_version(live)?);
+
+    engine.require_explicit_session_close();
+    let mut wrong = crate::ServingRequest::from(full());
+    wrong.session_id = Some(live);
+    let error = engine
+        .serve_in_scope(scope, wrong, Default::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("standalone prompt"));
+    let mut seed = full();
+    seed.options.semantic_prefix_len = Some(5);
+    let mut aborted = crate::ServingRequest::from(seed.clone());
+    let stop = aborted.control.clone();
+    aborted.control = aborted.control.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let error = engine
+        .serve_in_scope(scope, aborted, Default::default())
+        .unwrap_err();
+    assert!(error.is::<crate::GenerationCancelled>(), "{error:#}");
+    assert_eq!(engine.native_sessions.len(), 1);
+    assert_eq!(engine.recurrent_prefix_cache_stats().stores, 0);
+    assert_eq!(version, engine.native_session_version(live)?);
+
+    let committed = engine.serve_in_scope(scope, seed.into(), Default::default())?;
+    assert_eq!(committed.token_ids, original.token_ids);
+    assert_eq!(committed.prefix_cache_hit_len, 0);
+    assert_eq!(committed.retained_cache_tokens, 0);
+    assert_eq!(engine.native_sessions.len(), 1);
+    assert!(engine.native_active_session.is_none());
+    assert!(engine.native_default_session.is_none());
+    assert_eq!(engine.native_slot_state().unwrap().materialized_tokens, 0);
+    let peer = engine.serve_in_scope(scope, full().into(), Default::default())?;
+    assert_eq!(peer.prefix_cache_hit_len, 5);
+    assert_eq!(peer.token_ids, original.token_ids);
+    assert_eq!(engine.native_sessions.len(), 1);
+    assert_eq!(version, engine.native_session_version(live)?);
+    let resumed = engine.generate_native_at_version(
+        version,
+        request(vec![8], SessionPromptMode::Append),
+        None,
+    )?;
+    assert_eq!(resumed.prefix_cache_hit_len, 7);
+    Ok(())
+}
+
+#[test]
 fn recurrent_batch_shares_exact_cuts_in_both_directions() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine_with_batch(dir.path(), true, Some(2))?;

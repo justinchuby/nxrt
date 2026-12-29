@@ -422,14 +422,20 @@ impl ChatPromptUsage {
 /// Apply the model's prompt and media contracts, admit the context and
 /// enqueue one chat turn. The id must be unique among live completions.
 /// A rejected prompt never creates a conversation or evicts a live one.
+/// Only the trusted host can provide a standalone prefix scope. Leave
+/// it unset for named sessions and untrusted wire requests.
 pub async fn submit_chat(
     runtime: &Runtime,
     handle: &ModelHandle,
     request: &ChatCompletionRequest,
     client_session_id: Option<&str>,
+    prefix_scope: Option<nxrt_engine::PrefixCacheScope>,
     id: &str,
     delivery: GenerationDelivery,
 ) -> Result<SubmittedChat, ConversationError> {
+    if client_session_id.is_some() && prefix_scope.is_some() {
+        return Err(Error::Invalid("a named session owns its prefix scope. Remove prefix_scope or submit a standalone chat".into()));
+    }
     let config = &runtime.config;
     prompt::validate_request(request, config)?;
     prompt::validate_extensions(request)?;
@@ -507,6 +513,12 @@ pub async fn submit_chat(
         )
         .await?
     };
+    if pipeline_input.is_some() && prefix_scope.is_some() {
+        return Err(Error::Invalid(
+            "standalone prefix scopes require text chat. Remove prefix_scope to submit media"
+                .into(),
+        ));
+    }
     // The lease covers the carry read and the subsequent submission. Opening a
     // fresh session is delayed until every fallible input check has succeeded.
     let lease = lease_bound_session(handle, &runtime.sessions, client_session_id)?;
@@ -546,18 +558,28 @@ pub async fn submit_chat(
     let session =
         open_session_after_admission(runtime, handle, client_session_id, lease, worker).await?;
     let placement = session.as_ref().map(SessionLeaseGuard::placement);
-    let generation = handle
-        .engine
-        .submit_generation(
-            session,
-            generation_request,
-            policy,
-            pipeline_input,
-            delivery,
-            worker,
-        )
-        .await
-        .map_err(Error::Submission)?;
+    let generation = match prefix_scope {
+        Some(scope) => {
+            handle
+                .engine
+                .submit_in_scope(scope, generation_request, policy, delivery, worker)
+                .await
+        }
+        None => {
+            handle
+                .engine
+                .submit_generation(
+                    session,
+                    generation_request,
+                    policy,
+                    pipeline_input,
+                    delivery,
+                    worker,
+                )
+                .await
+        }
+    }
+    .map_err(Error::Submission)?;
     Ok(SubmittedChat {
         generation,
         projection,
