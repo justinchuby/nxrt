@@ -43,7 +43,8 @@ For FLUX text packages, `--t5-tokens` sets the default padded length at
 import and overrides it for one generation. Omit it for the source limit
 capped at 512 tokens. This setting leaves the CLIP length unchanged.
 `--steps` sets the default for the request's scalar `steps` input (20 if omitted).
-For dynamic SD and SDXL text packages, `--guidance-scale` defaults to 1.
+For dynamic SD, SDXL, SD3, SD3.5, AuraFlow, PixArt and Latte text packages,
+`--guidance-scale` defaults to 1.
 Each request can enable CFG with a value above 1 or disable it with a
 finite value at or below 1. See the [pipeline contract](../onnx-diffusers-importer/README.md).
 Use `--exclude-weights` with Transformers, Diffusers or GGUF to keep only external

@@ -378,6 +378,13 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
         let mut single = package(dir2.path(), build(None)?)?;
         let positive = rgb(&mut single, req(2)?)?;
         assert_ne!(positive, guided);
+        assert_eq!(single.component_invocations()["prepare_positive"], 2);
+        let override_cfg = req(2)?
+            .with_negative_prompt("b")
+            .with_input("guidance_scale", Tensor::from_slice_f32(&[4.], &[])?);
+        assert_eq!(rgb(&mut single, override_cfg)?, guided);
+        assert_eq!(single.component_invocations()["guidance"], 2);
+        assert_eq!(rgb(&mut single, req(2)?)?, positive);
         for scale in [0., 1.] {
             let request = req(2)?
                 .with_negative_prompt("b")
@@ -760,6 +767,21 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         );
 
         let first = out.aggregate("image").unwrap().to_vec_f32()?;
+        assert_eq!(engine.component_invocations()["prepare_positive"], 2);
+        let guided = request()?
+            .with_negative_prompt("b")
+            .with_input("guidance_scale", Tensor::from_slice_f32(&[3.], &[])?);
+        let result = engine.run_pipeline_outputs(guided)?;
+        assert_eq!(engine.component_invocations()["guidance"], 2);
+        assert_ne!(result.aggregate("image").unwrap().to_vec_f32()?, first);
+        assert_eq!(
+            engine
+                .run_pipeline_outputs(request()?)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?,
+            first
+        );
         let size = |h, w| -> Result<_> {
             Ok(request()?
                 .with_input("height", Tensor::from_slice_i64(&[h], &[])?)

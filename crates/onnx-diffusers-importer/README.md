@@ -21,8 +21,8 @@ latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis
 Fixed grids always require both axes.
 The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. For FLUX, SD3 and SD3.5 with T5, AuraFlow, PixArt, Latte and Stable Audio, `--t5-tokens`
 sets a default at import or overrides the padded length for one request.
-For SD and SDXL, omit `--guidance-scale` for
-positive rows only or use a value above one for negative-first guidance.
+For dynamic SD, SDXL, SD3, SD3.5, AuraFlow, PixArt and Latte prompt packages,
+`--guidance-scale` sets a default that each request may override.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
 The export step count is the default for the optional INT64 scalar
@@ -53,11 +53,12 @@ let request = request.with_input(
 let outputs = engine.run_pipeline_outputs(request)?;
 ```
 
-Supply a finite value. Dynamic SD and SDXL still-image text packages
-default to 1 unless overridden at export. Values above 1 enable classifier-free
+Supply a finite value. These dynamic prompt packages default to 1 unless
+overridden at export. Values above 1 enable classifier-free
 guidance (CFG). At or below 1, only the positive rows reach the text encoders
-and UNet. Explicit token matrices for these packages always contain both
-groups, negative first. The workflow selects rows before running CLIP.
+and denoiser. Explicit token matrices for these packages always contain both
+groups, negative first. The workflow selects rows before text encoding.
+Batch admission reserves the token budget for both groups.
 Fixed profiles retain their exported layout and expose the input only
 when guidance is enabled. Dynamic FLUX shares the distilled guidance value across images.
 
@@ -590,8 +591,8 @@ time conditions are outside these single-target profiles.
 ### Text to images and video with PixArt and Latte
 
 ```sh
-nxrt import ./latte --package-dir latte-video --guidance-scale 4 --steps 30
-nxrt generate ./latte-video "A boat sailing past a lighthouse" --negative-prompt "fog" --width 512 --height 320 --steps 20 --seed 42 --output clip.mp4 --fps 8
+nxrt import ./latte --package-dir latte-video --steps 30
+nxrt generate ./latte-video "A boat sailing past a lighthouse" --negative-prompt "fog" --guidance-scale 4 --width 512 --height 320 --steps 20 --seed 42 --output clip.mp4 --fps 8
 nxrt import ./pixart --package-dir still --guidance-scale 4
 nxrt generate ./still "An island at dawn" --width 768 --height 512 --seed 42 --output wide.png
 nxrt generate ./still "A waterfall" --t5-tokens 64 --width 512 --height 768 --seed 42 --output tall.png
@@ -599,7 +600,7 @@ nxrt generate ./still "A waterfall" --t5-tokens 64 --width 512 --height 768 --se
 
 The DDIM profiles below also accept raw prompts through `import_diffusers`
 when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
-Import fixes the guidance layout and token capacity. PixArt accepts a
+Import fixes the token capacity. PixArt accepts a
 request batch and Latte generates one clip. Set
 `--latent-height` and `--latent-width` in latent units at import. Each axis
 defaults to the configured sample size and must divide into whole patches.
@@ -622,8 +623,7 @@ truncated prompt retains its terminal token. The packaged tokenizer lowercases a
 
 The workflow encodes each prompt once. PixArt masks the padding of each
 row independently. For one Latte clip both rows use the positive prompt
-length in cross-attention after independent T5 encoding. On paired
-exports a guidance scale at or below one skips negative text encoding,
+length in cross-attention after independent T5 encoding. A guidance scale at or below one skips negative text encoding,
 negative denoising and the guidance combination.
 Latte accepts `--frames` from 1 through the checkpoint's `video_length`.
 Seeded requests default to that limit. Supplied NCTHW noise determines the
@@ -900,10 +900,9 @@ dimensions must agree. Both axes must fit the learned position bank and
 divide into whole patches after VAE downsampling. The workflow crops
 positions once per request, before denoising.
 
-Import with `--guidance-scale` to enable a
-paired batch and per-request guidance. Values at or below 1 encode
-and denoise only the positive prompt. Omit the flag at
-import to encode and denoise only the positive row. This workflow accepts
+Each request can enable guidance with `--guidance-scale` above 1, even if
+the flag was omitted at import. Values at or below 1 encode and denoise
+only the positive prompt. This workflow accepts
 a seed or explicit noise and supports runtime `steps`. It has no image
 editing input.
 
@@ -958,8 +957,8 @@ nxrt generate ./aura-export "A sunlit harbor" --negative-prompt "fog" --steps 20
 The workflow masks zero padding in the encoder and clears padded caption
 states before projecting them. It encodes the requested prompt rows once
 and shares the result across images and steps. As with SD3, each request
-can set pixel dimensions within the position bank. Import fixes the
-guidance layout. UMT5 accepts the same length control and bounds as SD3. A paired export accepts runtime `--guidance-scale`.
+can set pixel dimensions within the position bank. UMT5 accepts the same
+length control and bounds as SD3. Each request accepts `--guidance-scale`.
 At or below 1 only the positive prompt is encoded and denoised.
 The workflow expects an unshifted VAE and accepts a seed or latent noise.
 

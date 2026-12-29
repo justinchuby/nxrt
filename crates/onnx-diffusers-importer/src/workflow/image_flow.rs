@@ -101,7 +101,6 @@ pub(super) fn assemble(
             o.t5_tokens.is_none() && matches!(captions, Captions::Pipeline),
             "DiT requires class labels, omit text conditioning"
         );
-        o.guidance_scale.get_or_insert(4.);
     }
     let discrete = profile.discrete();
     let text_tokens = match captions {
@@ -110,6 +109,11 @@ pub(super) fn assemble(
         Captions::Flow(n) if !discrete => Some(n),
         _ => bail!("unexpected scheduler family"),
     };
+    // Raw prompts and class IDs can select the active rows at request time.
+    // Precomputed states still carry their caller-defined batch layout.
+    if text_tokens.is_none() {
+        o.guidance_scale.get_or_insert(if dit { 4. } else { 1. });
+    }
     ensure!(
         matches!(o.noise, NoiseInput::Supplied) && (text_tokens.is_none() || o.t5_tokens.is_none()),
         "supply a seed or latent noise and explicit text states"
