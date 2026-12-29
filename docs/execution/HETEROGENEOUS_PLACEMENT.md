@@ -211,8 +211,12 @@ not veto required CPU graph preparation. A viable mixed placement still
 cannot silently run whole CPU.
 After all ordered providers decline, an unsupported raw-source operator also
 does not veto an explicitly configured whole fallback. Legacy boundary
-incompatibility can decline a mixed plan, but a missing kernel handler or
-an operational failure in a selected mixed plan remains terminal.
+incompatibility can decline a provisional split only when the executor
+explicitly rejects the caller-provided boundary of an extracted region.
+Automatic and ordered candidates check those ports before compiling any Host
+offers. Selected plans and verification contexts propagate the same refusal
+as an error. Failed rollback, missing handlers after admission and other
+build failures always stop the build.
 Automatic and ordered Host covers retain the same source graph and
 initializer store from discovery through compilation. A declined cover
 returns the untouched source to ordinary placement.

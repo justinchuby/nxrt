@@ -1077,11 +1077,10 @@ fn build_ordered_with_policy(
                     limits,
                     shared_weights: selected.shared_weights.clone(),
                 })
-                .build(*plan, &graph)
+                .try_candidate(*plan, &graph, None)?
                 {
-                    Ok(session) => return Ok(session),
-                    Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => false,
-                    Err(error) => return Err(error),
+                    Some(session) => return Ok(session),
+                    None => false,
                 }
             }
             // Closed regions can prove their own cuts for symbolic interiors,
@@ -1329,7 +1328,7 @@ pub(super) fn build_region(
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
     environment: BuildEnvironment,
-) -> Result<Executor> {
+) -> nxrt_executor::RuntimeResult<Executor> {
     if let Some(fallback) = &environment.fallback_ep {
         validate_cpu_fallback(fallback.as_ref())?;
     }
@@ -1341,14 +1340,14 @@ pub(super) fn build_region(
         &weights,
         &environment,
     );
-    Ok(Executor::build_selected(
+    Executor::build_selected(
         graph,
         weights,
         ep,
         environment,
         options,
         RegionBoundary::CallerProvided,
-    )?)
+    )
 }
 
 fn selected_options(

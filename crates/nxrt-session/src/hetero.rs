@@ -8363,7 +8363,7 @@ impl NativeRegionBuild {
         provider: &Arc<dyn ExecutionProvider>,
         offer: Option<&SourceRegionClaim>,
         host_preparation: &mut Option<nxrt_ir::graph_rewrite::PassContext>,
-    ) -> Result<BuiltRegion> {
+    ) -> Result<ControlFlow<SessionError, BuiltRegion>> {
         let extraction = match offer {
             None => extract_subgraph(graph, partition),
             Some(offer) => extract_compiled_host_region(
@@ -8394,7 +8394,7 @@ impl NativeRegionBuild {
             .or_else(|| self.fallback.clone());
         let native_body = extraction.leaf.is_some();
         let leaf = extraction.leaf.unwrap_or_else(|| provider.clone());
-        let executor = crate::session_build::build_region(
+        let executor = match crate::session_build::build_region(
             extraction.graph,
             Arc::clone(weights),
             leaf,
@@ -8408,8 +8408,21 @@ impl NativeRegionBuild {
                 shared_weights: self.shared_weights.clone(),
                 model_path: self.model_path.clone(),
             },
-        )
-        .map_err(|error| partition.build_error(graph, provider.name(), error))?;
+        ) {
+            Ok(executor) => executor,
+            // Only an extracted caller-bound port can decline. Do not infer
+            // retryability from the public session error after conversion.
+            Err(error @ nxrt_executor::RuntimeError::UnsupportedRegionBoundary { .. })
+                if partition.is_extracted() =>
+            {
+                return Ok(ControlFlow::Break(partition.build_error(
+                    graph,
+                    provider.name(),
+                    error.into(),
+                )));
+            }
+            Err(error) => return Err(partition.build_error(graph, provider.name(), error.into())),
+        };
         let compiled = executor.graph();
         if native_body {
             if !offer.is_some_and(|claim| preserves_host_ports(graph, claim, compiled))
@@ -8438,11 +8451,11 @@ impl NativeRegionBuild {
                 provider.name()
             )));
         }
-        Ok(BuiltRegion {
+        Ok(ControlFlow::Continue(BuiltRegion {
             executor,
             inputs: extraction.input_feeds,
             outputs: extraction.output_values,
-        })
+        }))
     }
 }
 
@@ -8587,11 +8600,12 @@ pub(super) struct RegionPlanBuilder<'a> {
     pub shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
-/// Only a provisional Host selection may decline its extracted boundaries.
+/// Only a provisional selection may decline its extracted boundaries.
 /// Compiled Device calls have already bound their initializer grants.
 enum RegionBindings<'a> {
-    Native {
-        provisional_fallback: Option<&'a Arc<dyn ExecutionProvider>>,
+    Assigned,
+    Candidate {
+        extracted_fallback: Option<&'a Arc<dyn ExecutionProvider>>,
     },
     CompiledDevice {
         kernels: Vec<nxrt_ep_api::abi::PluginCompiledKernel>,
@@ -8605,16 +8619,30 @@ impl RegionPlanBuilder<'_> {
         plan: HeterogeneousPlan,
         source: impl Into<RegionSource<'g>>,
     ) -> Result<SessionPlan> {
-        self.try_candidate(plan, source, None)?.ok_or_else(|| {
-            SessionError::Internal("a selected region plan declined during binding".into())
-        })
+        self.bind_native(plan, source, RegionBindings::Assigned)?
+            .ok_or_else(|| {
+                SessionError::Internal("a selected region plan declined during binding".into())
+            })
     }
 
     pub(super) fn try_candidate<'g>(
+        self,
+        plan: HeterogeneousPlan,
+        source: impl Into<RegionSource<'g>>,
+        extracted_fallback: Option<&Arc<dyn ExecutionProvider>>,
+    ) -> Result<Option<SessionPlan>> {
+        self.bind_native(
+            plan,
+            source,
+            RegionBindings::Candidate { extracted_fallback },
+        )
+    }
+
+    fn bind_native<'g>(
         mut self,
         plan: HeterogeneousPlan,
         source: impl Into<RegionSource<'g>>,
-        fallback: Option<&Arc<dyn ExecutionProvider>>,
+        bindings: RegionBindings<'_>,
     ) -> Result<Option<SessionPlan>> {
         self.preparation = plan.host_preparation.unwrap_or(self.preparation);
         self.execution_resources = self
@@ -8628,13 +8656,7 @@ impl RegionPlanBuilder<'_> {
             .legalized_graph
             .clone()
             .unwrap_or_else(|| source.into().retain());
-        self.assemble(
-            plan,
-            graph,
-            RegionBindings::Native {
-                provisional_fallback: fallback,
-            },
-        )
+        self.assemble(plan, graph, bindings)
     }
 
     fn assemble(
@@ -8653,14 +8675,14 @@ impl RegionPlanBuilder<'_> {
             limits,
             shared_weights,
         } = self;
+        let provisional = matches!(bindings, RegionBindings::Candidate { .. });
         let (extracted_fallback, device_kernels, device_scratch_bytes) = match bindings {
             RegionBindings::CompiledDevice {
                 kernels,
                 scratch_bytes,
             } => (None, kernels, scratch_bytes),
-            RegionBindings::Native {
-                provisional_fallback,
-            } => (provisional_fallback, Vec::new(), 0),
+            RegionBindings::Assigned => (None, Vec::new(), 0),
+            RegionBindings::Candidate { extracted_fallback } => (extracted_fallback, Vec::new(), 0),
         };
         if plan
             .host_offer_weights
@@ -8790,37 +8812,37 @@ impl RegionPlanBuilder<'_> {
         let mut build_native = |partition: &Partition,
                                 provider: &Arc<dyn ExecutionProvider>,
                                 offer: Option<&SourceRegionClaim>| {
-            build.compile(
+            match build.compile(
                 &graph,
                 weights,
                 partition,
                 provider,
                 offer,
                 &mut host_preparation,
-            )
+            )? {
+                ControlFlow::Continue(region) => Ok(Some(region)),
+                ControlFlow::Break(error) if provisional => {
+                    tracing::trace!(%error, "declining provisional extracted boundary");
+                    Ok(None)
+                }
+                ControlFlow::Break(error) => Err(error),
+            }
         };
-        // Check the extracted boundaries before compiling any accepted Host offer.
-        // Input materialization below still follows the original execution order.
-        let mut extracted = HashMap::new();
-        if build.extracted_fallback.is_some() {
-            for (index, (partition, (provider, offer, _))) in
-                plan.partitions.iter().zip(&bound_partitions).enumerate()
-            {
+        // Check every tentative boundary before the first Host Compile.
+        // An all-extracted plan can bind in a single pass without staging.
+        let preflight = provisional && has_compiled_regions;
+        let mut extracted = Vec::new();
+        if preflight {
+            for (partition, (provider, offer, _)) in plan.partitions.iter().zip(&bound_partitions) {
                 if partition.is_extracted() {
-                    let region = match build_native(partition, provider, *offer) {
-                        Ok(region) => region,
-                        Err(SessionError::HeterogeneousExecutionUnsupported {
-                            placement_summary,
-                        }) => {
-                            tracing::trace!(%placement_summary, "declining Host cover before compiling accepted offers");
-                            return Ok(None);
-                        }
-                        Err(error) => return Err(error),
+                    let Some(region) = build_native(partition, provider, *offer)? else {
+                        return Ok(None);
                     };
-                    extracted.insert(index, region);
+                    extracted.push(region);
                 }
             }
         }
+        let mut extracted = extracted.into_iter();
 
         let mut slots = RegionSlots::default();
         let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(
@@ -8897,9 +8919,15 @@ impl RegionPlanBuilder<'_> {
                 executor,
                 inputs: input_feeds,
                 outputs: output_values,
-            } = match extracted.remove(&index) {
-                Some(region) => region,
-                None => build_native(partition, provider, offer)?,
+            } = if preflight && partition.is_extracted() {
+                extracted
+                    .next()
+                    .expect("extracted regions follow plan order")
+            } else {
+                let Some(region) = build_native(partition, provider, offer)? else {
+                    return Ok(None);
+                };
+                region
             };
             steps.push(RegionStep {
                 ep: partition.ep,
@@ -9021,14 +9049,17 @@ impl RegionRouting {
                 native.push(verify);
                 continue;
             }
-            let built = program.build.compile(
+            let built = match program.build.compile(
                 &program.graph,
                 &program.weights,
                 partition,
                 provider,
                 offer,
                 &mut host_preparation,
-            )?;
+            )? {
+                ControlFlow::Continue(region) => region,
+                ControlFlow::Break(error) => return Err(error),
+            };
             if built.outputs != part.output_values
                 || !built
                     .inputs

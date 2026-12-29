@@ -687,7 +687,7 @@ pub(super) fn build_host_candidate(
             _ => cpu,
         }
     };
-    RegionPlanBuilder {
+    let builder = RegionPlanBuilder {
         weights,
         providers: winner.map_or(providers, std::slice::from_ref),
         memory_owner: owner,
@@ -696,8 +696,11 @@ pub(super) fn build_host_candidate(
         preparation,
         limits: &selected.load_limits,
         shared_weights: selected.shared_weights.clone(),
+    };
+    match fallback {
+        Some(cpu) => builder.try_candidate(plan, graph, Some(cpu)),
+        None => builder.build(plan, graph).map(Some),
     }
-    .try_candidate(plan, graph, fallback)
 }
 
 pub(super) fn authorize_whole_fallback(
@@ -1711,7 +1714,7 @@ fn try_build(
         }
         Err(error) => return Err(error),
     };
-    match (RegionPlanBuilder {
+    let builder = RegionPlanBuilder {
         weights,
         providers: &providers,
         memory_owner: &cpu,
@@ -1720,14 +1723,13 @@ fn try_build(
         preparation: environment.placement_mode.preparation,
         limits,
         shared_weights: environment.selected.shared_weights.clone(),
-    })
-    .build(plan, graph)
-    {
-        Ok(session) => Ok(Some(session)),
-        Err(SessionError::HeterogeneousExecutionUnsupported { .. }) if !managed_strings => {
-            environment.placement_mode.hetero_enabled = false;
-            Ok(None)
-        }
-        Err(error) => Err(error),
+    };
+    if managed_strings {
+        return builder.build(plan, graph).map(Some);
     }
+    let session = builder.try_candidate(plan, graph, None)?;
+    if session.is_none() {
+        environment.placement_mode.hetero_enabled = false;
+    }
+    Ok(session)
 }
