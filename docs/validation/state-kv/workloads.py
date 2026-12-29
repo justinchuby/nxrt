@@ -171,6 +171,9 @@ CASES = {
     "nxrt-mobius-test": [
         "state::tests::versions::signed_axes_preserve_sibling_versions_and_the_published_pair",
         "state::tests::conformance::frontier::signed_axes_keep_bounded_reads_and_both_full_banks",
+        "state::tests::conformance::frontier::masked_bias_uses_one_shared_active_vector_at_32k",
+        "state::tests::conformance::frontier::masked_bias_keeps_visible_outputs_and_unaligned_readers",
+        "state::tests::conformance::frontier::masked_bias_distinguishes_bias_sources_and_rejects_short_keys",
         "state::tests::conformance::iteration::chain_commits_solver_and_draws_together",
         "state::tests::conformance::native_if::only_selected_arm_runs_and_its_draw_commits_with_the_latent",
         "state::tests::conformance::native_loop::loop_cancellation_rolls_back_both_fields_and_the_next_draw",

@@ -77,6 +77,10 @@ pins the same version. Drop unused pins to let the store reclaim space.
 - For standard ONNX past and present tensors, [bind the K/V ports](architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph)
   with `InvocationSession::from_tensor_kv`. Verify layer, position and
   head conventions before sharing a history.
+- If your tensor graph writes consecutive positions into a fixed K/V bank,
+  [bound attention reads to the written prefix](architecture/STATE_OPERATORS.md#bound-attention-reads-to-the-written-prefix)
+  before creating the session. You can supply padding and score bias as
+  key vectors without building a full causal grid for each query.
 - For a recurrent model, keep hidden and cell fields in one [TensorBundle](architecture/STATE_OPERATORS.md#fixed-tensor-bundles).
   For [random draws](architecture/STATE_OPERATORS.md#stochastic-workloads),
   retaining the same stream state permits replay. Split the stream to

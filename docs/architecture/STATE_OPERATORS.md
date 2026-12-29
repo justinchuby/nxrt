@@ -5953,7 +5953,36 @@ length 7 instead would shift both causal boundaries back by two. Only the
 real prefix advances recurrent state and the caller resumes at 7, replacing
 tentative rows. Keep this commit cursor separate from the attention length.
 
-For a single sequence, `lower_fixed_attention_prefix` verifies the
+#### Bound attention reads to the written prefix
+
+Use this optional Rust IR pass once after building a fixed-capacity tensor
+graph and before creating a session. Pass the bank capacity in slots,
+even when the current prompt is shorter. The graph still returns full
+K/V banks for feedback. No new state port or inference metadata is needed.
+
+```rust
+use nxrt_ir::{Graph, state::lower_fixed_attention_prefix};
+
+pub fn prepare(mut graph: Graph, capacity: usize) -> Result<Graph, String> {
+    lower_fixed_attention_prefix(&mut graph, capacity)?;
+    Ok(graph)
+}
+```
+
+Use one sequence with K/V shaped [1, heads, C, width]. Supply the same
+INT64 [1,U] position tensor for all linear writes and causal controls.
+The caller must guarantee consecutive, increasing positions in [0,C)
+at every invocation. Keep full reads for arbitrary writes or a ring.
+If the pass rejects a graph, it returns an error before changing it.
+
+For example, at C = 32,768, writing positions [2,3] sets L = 4. Mark
+keys 0 and 1 as padding by passing `keep` of shape [1,1,1,C] starting
+with [false, false, true, true]. Give key 2 a bonus with FP32 `bias`
+of shape [C] starting with [0,0,1,0]. The first query sees only key 2.
+The second sees keys 2 and 3 with biases 1 and 0. Using L = 2 because
+only two keys are visible would discard both written keys.
+
+`lower_fixed_attention_prefix` verifies the
 length comes from the same positions as the linear writes, then reuses it
 as the slice end for K/V before any storage casts. Full scatter outputs
 stay available to the next call. A reader can supply a Boolean mask or
@@ -5962,8 +5991,23 @@ the final capacity axis, preserving broadcast axes and the reader's window.
 Readers of the same value share its slice. A key mask stays [1,1,1,L] for
 written length L even when several queries read the bank.
 
-The same opt-in pass accepts a canonical slot comparison in place of
-lengths. Different readers can compute separate comparisons or mix them
+If the graph already has an explicit causal mask, build it from the same
+positions as the writes. For the padding and bias example above, the pass
+recognizes this standard ONNX pattern and rewrites the reader as shown.
+
+```text
+Before
+  causal = LessOrEqual(Range(0,C,1), Unsqueeze(positions, [1,3]))
+  scores = Where(And(causal, keep), bias, -∞)       [1,1,U,C]
+  y      = Attention(Q, K, V, scores)
+
+After
+  scores = Where(keep[..., :L], bias[:L], -∞)     [1,1,1,L]
+  y      = Attention(Q, K[:, :, :L, :], V[:, :, :L, :], scores,
+                     nonpad_kv_seqlen=[L], is_causal=1)
+```
+
+Different readers can compute separate comparisons or mix them
 with lengths. Verify each control against the same position value used by
 the writes. Equal shapes alone cannot establish that two timelines agree.
 Reuse an existing proven length for the shared slices when available.
@@ -5984,6 +6028,14 @@ with length L. Slice the final key axis once per distinct operand.
 |`And(causal, keep)` in either order|Boolean keep|
 |`Where(And(causal, keep), 0, -∞)`|Boolean keep|
 |`Where(causal, bias, -∞)`|FP32 bias, or no operand for constant scalar +0|
+|`Where(And(causal, keep), bias, -∞)`|`Where(keep[..., :L], bias[..., :L], -∞)` for key vectors, either order of And|
+
+Readers with the same keep, bias and fill inputs share one selection.
+Different biases can still share the padding slice. For the vector shapes
+above with U = 128 and C = 32,768, a private FP32 selection shrinks from
+16 MiB to at most 128 KiB. The 4 MiB Boolean intersection disappears.
+These are graph operand sizes. They exclude input slices, K/V storage
+and provider scratch. Per-query inputs can still require U rows.
 
 For example, a [1,1,1,C] padding vector stays [1,1,1,L] across all U
 rows. The graph need not build a [1,1,U,C] Boolean or FP32 intermediate.
@@ -5995,6 +6047,7 @@ immutable scalar negative infinity proves exclusion in a selection.
 A finite fill can still contribute when a row has no visible keys.
 The [Native CPU tests](../../crates/nxrt-mobius/src/state/tests/conformance/frontier.rs)
 compare full and bounded executions at the start and end of a 32K bank.
+[Run the comparison locally](../validation/state-kv/README.md#check-fixed-attention-masks).
 
 A single position broadcast to several queries has different semantics.
 Such readers, older schemas and independently anchored windows keep

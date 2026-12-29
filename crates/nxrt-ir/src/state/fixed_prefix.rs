@@ -194,9 +194,45 @@ fn check_operand(graph: &Graph, id: NodeId, mask: ValueId, capacity: usize) -> R
     Ok(())
 }
 
-// Peel Where(keep, 0, -inf) as Boolean visibility. A nonzero bias
-// instead occupies the one remaining score input. Only remove bypassed
-// nodes after all readers have been checked and rewired.
+// What still has to be applied after Attention takes over causality.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Residual {
+    Input(ValueId),
+    MaskedBias {
+        keep: ValueId,
+        bias: ValueId,
+        hidden: ValueId,
+    },
+}
+
+impl Residual {
+    fn operands(self) -> impl Iterator<Item = ValueId> {
+        let (first, second) = match self {
+            Self::Input(value) => (value, None),
+            Self::MaskedBias { keep, bias, .. } => (keep, Some(bias)),
+        };
+        std::iter::once(first).chain(second)
+    }
+}
+
+// Infer the residual Where independently of the causal grid. In particular
+// its query axis can be one even when the original mask has U rows.
+fn broadcast_shape(a: &[Dim], b: &[Dim]) -> Option<Vec<Dim>> {
+    let mut shape = super::kv_mask_axes(a, Dim::Static(1))?;
+    for (out, dim) in shape
+        .iter_mut()
+        .zip(super::kv_mask_axes(b, Dim::Static(1))?)
+    {
+        if *out == Dim::Static(1) {
+            *out = dim;
+        } else if dim != Dim::Static(1) && dim != *out {
+            return None;
+        }
+    }
+    Some(shape[4 - a.len().max(b.len())..].to_vec())
+}
+
+// Only remove bypassed nodes after all readers have been checked and rewired.
 #[derive(Default)]
 struct Compositions {
     selections: std::collections::BTreeSet<ValueId>,
@@ -208,8 +244,9 @@ impl Compositions {
         &mut self,
         graph: &Graph,
         mask: ValueId,
-    ) -> Result<(ValueId, Option<ValueId>), String> {
+    ) -> Result<(ValueId, Option<Residual>), String> {
         let mut keep = mask;
+        let mut additive = None;
         if graph.value(mask).tensor_dtype() == Some(DataType::Float32) {
             let Some((visible, bias)) = super::projection::restricted(graph, mask)
                 .filter(|&(_, b)| graph.value(b).tensor_dtype() == Some(DataType::Float32))
@@ -220,15 +257,23 @@ impl Compositions {
             };
             self.selections.insert(mask);
             if !super::projection::is_zero(graph, bias) {
-                return Ok((visible, Some(bias)));
+                additive = Some(bias);
             }
             keep = visible;
         }
         if let Some((comparison, operand)) = intersection(graph, keep) {
             self.intersections.insert(keep);
-            return Ok((comparison, Some(operand)));
+            let residual = match additive {
+                Some(bias) => Residual::MaskedBias {
+                    keep: operand,
+                    bias,
+                    hidden: input(producer(graph, mask, "Where")?, 2)?,
+                },
+                None => Residual::Input(operand),
+            };
+            return Ok((comparison, Some(residual)));
         }
-        Ok((keep, None))
+        Ok((keep, additive.map(Residual::Input)))
     }
 }
 
@@ -263,8 +308,13 @@ fn can_use_lengths(
     graph: &Graph,
     node: &Node,
     positions: ValueId,
-    residual: Option<ValueId>,
+    residual: Option<Residual>,
 ) -> bool {
+    if let Some(Residual::MaskedBias { keep, bias, .. }) = residual
+        && broadcast_shape(graph.value(keep).shape(), graph.value(bias).shape()).is_none()
+    {
+        return false;
+    }
     graph.effective_opset(node).is_some_and(|v| v >= 24)
         && node.attr("left_window_size").is_none()
         && node.attr("right_window_size").is_none()
@@ -272,7 +322,7 @@ fn can_use_lengths(
             (node.inputs()[0].and_then(|q| graph.value(q).tensor_shape()).map(Vec::as_slice),
              graph.value(positions).tensor_shape().map(Vec::as_slice)),
             (Some([Dim::Static(1), _, queries, _]), Some([Dim::Static(1), tokens]))
-                if queries == tokens && residual.is_none_or(|operand| {
+                if queries == tokens && residual.into_iter().flat_map(Residual::operands).all(|operand| {
                     // Do not erase a runtime broadcast check between an
                     // independent row dimension and the causal comparison.
                     !matches!(graph.value(operand).shape(), [.., rows, _]
@@ -341,7 +391,7 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     };
     enum Scores {
         Operand,
-        Implicit(Option<ValueId>),
+        Implicit(Option<Residual>),
         Comparison,
     }
     let mut verified = Vec::new();
@@ -363,7 +413,7 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             }
             ([Some(_), Some(_), Some(_), Some(mask)], None | Some(Attribute::Int(0))) => {
                 let (comparison, operand) = compositions.factors(graph, *mask)?;
-                if let Some(value) = operand {
+                for value in operand.into_iter().flat_map(Residual::operands) {
                     check_operand(graph, id, value, capacity)?;
                 }
                 (Prefix::Mask(comparison), operand)
@@ -450,12 +500,62 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     {
         return Err("logical prefix requires INT64 positions shaped [1, tokens]".into());
     }
+    let zero = i64_vector(graph, &[0]);
+    let kv_axis = i64_vector(graph, &[2]);
+    let end = length.unwrap_or_else(|| mask_end(graph, positions, zero));
+    let active = Dim::Symbolic(graph.create_symbol(None));
+    // Multiple readers of one version share the same projections, even
+    // when their windows and score operands differ.
+    let mut slices = std::collections::HashMap::new();
+    let mut score_axis = None;
+    enum Axis {
+        Sequence,
+        Score,
+    }
+    let mut slice = |graph: &mut Graph, value, kind| {
+        let (axis, axis_value) = match kind {
+            Axis::Sequence => (2, kv_axis),
+            Axis::Score => {
+                let Some(axis) = graph.value(value).shape().len().checked_sub(1) else {
+                    return value;
+                };
+                (
+                    axis,
+                    *score_axis.get_or_insert_with(|| i64_vector(graph, &[-1])),
+                )
+            }
+        };
+        *slices.entry((value, axis)).or_insert_with(|| {
+            let input = graph.value(value);
+            let mut shape = input.shape().to_vec();
+            shape[axis] = active;
+            let output = graph.create_value(input.dtype(), shape);
+            append(graph, "Slice", &[value, zero, end, axis_value], output);
+            output
+        })
+    };
     // Separate implicit causality first. Remove unused selections
     // before intersections, since a selection may consume an intersection.
     // Graph outputs, captures and all ordinary consumers keep their shapes.
+    let mut masked = std::collections::HashMap::new();
     for &(id, _, _, ref scores) in &verified {
         if let Scores::Implicit(operand) = scores {
-            graph.replace_input(id, 3, *operand);
+            let reduced = operand.map(|score| match score {
+                Residual::Input(value) => slice(graph, value, Axis::Score),
+                Residual::MaskedBias { keep, bias, hidden } => {
+                    *masked.entry(score).or_insert_with(|| {
+                        let keep = slice(graph, keep, Axis::Score);
+                        let bias = slice(graph, bias, Axis::Score);
+                        let shape =
+                            broadcast_shape(graph.value(keep).shape(), graph.value(bias).shape())
+                                .expect("verified residual broadcast");
+                        let output = graph.create_value(DataType::Float32, shape);
+                        append(graph, "Where", &[keep, bias, hidden], output);
+                        output
+                    })
+                }
+            });
+            graph.replace_input(id, 3, reduced);
         }
     }
     for output in compositions
@@ -480,43 +580,21 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             _ => None,
         })
         .collect();
-    let zero = i64_vector(graph, &[0]);
-    let kv_axis = i64_vector(graph, &[2]);
-    let end = length.unwrap_or_else(|| mask_end(graph, positions, zero));
-    let active = Dim::Symbolic(graph.create_symbol(None));
-    // Multiple readers of one version share the same projections, even
-    // when their windows and score operands differ.
-    let mut slices = std::collections::HashMap::new();
-    let mut slice = |graph: &mut Graph, value, axis_value, axis: usize| {
-        *slices.entry((value, axis)).or_insert_with(|| {
-            let input = graph.value(value);
-            let mut shape = input.shape().to_vec();
-            shape[axis] = active;
-            let output = graph.create_value(input.dtype(), shape);
-            append(graph, "Slice", &[value, zero, end, axis_value], output);
-            output
-        })
-    };
-    let mut score_axis = None;
     for (id, key, value, scores) in verified {
         let mut node = graph.node(id).clone();
         if matches!(scores, Scores::Implicit(_)) {
             node.attributes
                 .insert("is_causal".into(), Attribute::Int(1));
             node.extend_inputs([None, None, Some(end)]);
-        }
-        if matches!(scores, Scores::Comparison)
+        } else if matches!(scores, Scores::Comparison)
             && let Some(&mask) = private.first()
         {
             node.set_input(3, Some(mask));
-        } else if let Some(operand) = node.inputs()[3]
-            && let Some(key_axis) = graph.value(operand).shape().len().checked_sub(1)
-        {
-            let axis = *score_axis.get_or_insert_with(|| i64_vector(graph, &[-1]));
-            node.set_input(3, Some(slice(graph, operand, axis, key_axis)));
+        } else if let Some(operand) = node.inputs()[3] {
+            node.set_input(3, Some(slice(graph, operand, Axis::Score)));
         }
         for (slot, (cast, present, output)) in [(1, key), (2, value)] {
-            let sliced = slice(graph, present, kv_axis, 2);
+            let sliced = slice(graph, present, Axis::Sequence);
             let Some(cast) = cast else {
                 node.set_input(slot, Some(sliced));
                 continue;
