@@ -33,10 +33,7 @@ pub struct RecognizedKvGraph {
 
 impl RecognizedKvGraph {
     pub fn new(graph: Graph, bindings: &[KvBinding]) -> Result<Self, String> {
-        let kv = recognize_kv(&graph, bindings).ok_or_else(||error(
-            "cannot prove all K/V bindings, check input and successor order, capacity and operators or use the tensor interface"
-        ))?;
-        let plan = NativeStatePlan::recognized(&graph, kv)?;
+        let plan = NativeStatePlan::recognized(&graph, bindings)?;
         let mut names = HashSet::new();
         for &id in graph.outputs() {
             let name = graph.value(id).name.as_deref().unwrap_or_default();

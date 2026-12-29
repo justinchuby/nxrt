@@ -20,9 +20,9 @@ mod lower;
 pub use lower::{KvTensorGraph, NativeStateGraph, StateTensorGraph, lower_kv};
 mod native;
 pub use native::{
-    KvEmptyError, KvHistory, KvRequirements, NativeKvInput, NativeSchema, NativeStatePlan,
-    NativeStateVersion, inspect_kv, inspect_native, native_schema, uses_state_domain,
-    validate_native_schema,
+    KvEmptyError, KvHistory, KvInputRows, KvRequirements, NativeKvInput, NativeSchema,
+    NativeStatePlan, NativeStateVersion, inspect_kv, inspect_native, native_schema,
+    uses_state_domain, validate_native_schema,
 };
 mod paired;
 mod plan;

@@ -236,11 +236,11 @@ impl SharedStateInput {
 
     pub(super) fn exact_receiver(&self, history: KvHistory) -> Result<(&KvOwner, KvImport)> {
         let (owner, requirements) = self.kv()?;
-        if !requirements.accepts(history) {
-            return Err(rejected(format!(
-                "cannot restore KV history {history:?}, select a graph accepting {requirements:?}"
-            )));
-        }
+        requirements.validate_history(history).map_err(|why| {
+            rejected(format!(
+                "cannot restore KV history, {why}. Select a compatible checkpoint"
+            ))
+        })?;
         Ok((owner, owner.check_exact_import(history)?))
     }
 
@@ -356,9 +356,11 @@ impl SharedStateInput {
         match &self.0 {
             Input::Kv(owner, r) => {
                 let history = value.history()?;
-                if !r.accepts(history) {
-                    return Err(rejected(format!("KVCache requires {r:?}, got {history:?}")));
-                }
+                r.validate_history(history).map_err(|why| {
+                    rejected(format!(
+                        "incompatible KVCache, {why}. Select a compatible state version"
+                    ))
+                })?;
                 Ok(owner.owns(value))
             }
             Input::Bundle(binding, _) => {
@@ -427,7 +429,12 @@ impl SharedStateInput {
             key_width: *key_width,
             value_width: *value_width,
         };
-        if !r.accepts(history) || history.length > owner.capacity().get() {
+        r.validate_history(history).map_err(|why| {
+            rejected(format!(
+                "cannot initialize KVCache {name:?}, {why}. Supply a compatible K/V pair"
+            ))
+        })?;
+        if history.length > owner.capacity().get() {
             return Err(rejected(format!(
                 "KVCache {name:?} got {history:?}, supply {r:?} within capacity {}",
                 owner.capacity()
@@ -462,6 +469,7 @@ impl SharedStateInput {
         let history = match supplied {
             None => r.empty_history().map_err(|why| {
                 let remedy = match why {
+                    KvEmptyError::NeedsFullBank(_) => "import the complete K/V pair via initial()",
                     KvEmptyError::NeedsRows => "import a nonempty pair via initial()",
                     KvEmptyError::NeedsDimensions => {
                         "supply missing dimensions via empty_with() or import history via initial()"
@@ -471,7 +479,7 @@ impl SharedStateInput {
                     "cannot initialize empty KVCache {name:?} with {r:?}, {why}, {remedy}"
                 ))
             })?,
-            Some(h) if h.length == 0 && r.accepts(h) => h,
+            Some(h) if h.length == 0 && r.validate_history(h).is_ok() => h,
             Some(h) => {
                 return Err(rejected(format!(
                     "cannot initialize {name:?} with {h:?}, supply compatible empty dimensions for {r:?} or existing rows via initial()"
