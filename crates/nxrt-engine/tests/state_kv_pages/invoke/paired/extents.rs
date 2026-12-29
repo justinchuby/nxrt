@@ -436,7 +436,7 @@ fn rank_changes_require_private_proven_axes_and_vector_targets() {
     assert!(recognize_kv(&wrong_rank, &[b]).is_none());
 }
 
-fn forward(g: &mut Graph, reader: NodeId, slot: usize, name: &str) -> ValueId {
+pub(super) fn forward(g: &mut Graph, reader: NodeId, slot: usize, name: &str) -> ValueId {
     let source = g.node(reader).inputs()[slot].unwrap();
     let shape = g.value(source).tensor_shape().unwrap().clone();
     let alias = g.create_named_value(name, DataType::Float32, shape);

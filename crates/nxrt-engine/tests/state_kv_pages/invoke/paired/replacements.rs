@@ -1290,3 +1290,25 @@ fn prefix_windows_intersect_physical_holes_without_export_or_truncation() -> any
     assert_eq!(pool.live_page_counts()?, (4, 0));
     Ok(())
 }
+
+#[test]
+fn public_history_keeps_indexed_writes_on_pages() -> anyhow::Result<()> {
+    let (pool, owner) = pages(5)?;
+    let (mut g, mut b) = writer(None, owner, false)?;
+    expose(&mut g, &mut b, 1, "public_value");
+    let mut session = open(g, b)?;
+    let old = session.initial("bank", data(8, 0)?)?;
+    let [k, v] = data(1, 100)?;
+    let slots = Tensor::from_i64(&[1, 1], &[3])?;
+    let out = session.invoke(
+        &[("k", &k), ("v", &v), ("slots", &slots)],
+        &[("bank", &old)],
+    )?;
+    assert!(!session.has_tensor_projection());
+    assert_eq!(pool.live_page_counts()?, (5, 3));
+    let [keys, values] = out.state("next")?.export()?;
+    assert_eq!(keys.to_vec_f32()[3], 100.);
+    assert_eq!(&values.to_vec_f32()[6..8], &[100., 101.]);
+    assert_eq!(old.export()?[0].to_vec_f32()[3], 3.);
+    Ok(())
+}

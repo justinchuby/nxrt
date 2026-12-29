@@ -137,11 +137,11 @@ impl RowGroup {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let mut nodes = super::reader_helpers(g, &contexts);
+        let (mut nodes, writer) = super::row_helpers(g, &contexts, self.successor);
         // Only a proven score rule can own a KVRead. The graph-wide
         // coverage check rejects unused reads. A second stage or public
         // output needing any intermediate would claim the same nodes twice.
-        let observed = self.successor.unwrap_or(self.history);
+        let observed = writer.unwrap_or(self.history);
         let rule_nodes = g.nodes_until(&self.rules, |id| {
             observed.ports().contains(&id) || self.inputs.contains(&id)
         });
@@ -159,7 +159,7 @@ impl RowGroup {
         }
         let rule_count = nodes.len() - helper_count;
         let exports = self.successor.as_ref().map_or(&[][..], KvSource::ports);
-        for &id in exports.iter().chain(&self.outputs) {
+        for &id in writer.iter().flat_map(KvSource::ports).chain(&self.outputs) {
             let node = g.value(id).producer()?;
             if claimed.insert(node) {
                 nodes.push(node);
