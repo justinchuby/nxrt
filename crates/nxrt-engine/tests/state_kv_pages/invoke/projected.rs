@@ -9,6 +9,7 @@ use nxrt_mobius::functional::{WeightOrientation, linear};
 #[derive(Clone, Copy)]
 enum Readout {
     Contexts,
+    Embedded,
     IndependentQuery,
     Logits,
     ImplicitRandom,
@@ -22,7 +23,11 @@ fn graph(readout: Readout) -> anyhow::Result<Graph> {
     let history = g.kv_state_input("history")?;
     let t = g.symbol("tokens")?;
     let l = g.symbol("length")?;
-    let x = g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?;
+    let x = if matches!(readout, Readout::Embedded) {
+        g.input("ids", DataType::Int64, vec![1.into(), t])?
+    } else {
+        g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?
+    };
     let mask = g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?;
     let reader = if matches!(readout, Readout::IndependentQuery) {
         let u = g.symbol("queries")?;
@@ -45,6 +50,14 @@ fn graph(readout: Readout) -> anyhow::Result<Graph> {
     let wk = weight(&[3, 2], &[1., 0., 0., 1., 0., -1.])?;
     let wv = weight(&[2, 3], &[0., 1., 0., -1., 0., 2.])?;
     let bias = weight(&[2], &[0.5, -1.])?;
+    let x = if matches!(readout, Readout::Embedded) {
+        let scale = weight(&[3], &[1., 0.5, 2.])?;
+        let rows = nxrt_mobius::functional::embedding(&mut op, &wq, &x)?;
+        let norm = nxrt_mobius::functional::rms_norm(&mut op, &rows, &scale, -1, 1e-5)?;
+        op.add(&rows, &norm)?
+    } else {
+        x
+    };
     let mut project = |input, w, b, orientation, heads| {
         let z = linear(&mut op, input, w, b, orientation)?;
         let split = op.reshape_to(&z, &[0, 0, heads, 2])?;
@@ -63,7 +76,9 @@ fn graph(readout: Readout) -> anyhow::Result<Graph> {
     // Neither public ordering nor the presence of a second reader can
     // change which producer or history feeds a query.
     match readout {
-        Readout::Contexts | Readout::IndependentQuery => g.output("masked", &visible)?,
+        Readout::Contexts | Readout::IndependentQuery | Readout::Embedded => {
+            g.output("masked", &visible)?
+        }
         Readout::Logits => {
             // Combine two readers, a projected row and the residual input.
             // Tie the query, output and logits projections to one weight.
@@ -236,46 +251,89 @@ fn independently_projected_readers_share_one_append_and_no_exports() -> anyhow::
 
 #[test]
 fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> anyhow::Result<()> {
-    use nxrt_session::state::{SlotBinding, StateSlots};
-    let (g, weights) = reload(Readout::Contexts)?;
+    compare_prefixes(Readout::Contexts, false)
+}
+
+#[test]
+fn embedded_prefixes_match_across_opaque_and_paired_tensor_graphs() -> anyhow::Result<()> {
+    compare_prefixes(Readout::Embedded, false)?;
+    compare_prefixes(Readout::Embedded, true)
+}
+
+fn compare_prefixes(readout: Readout, paired: bool) -> anyhow::Result<()> {
+    use nxrt_session::state::{SlotBinding, StateSlots, TensorKvBinding};
+    let (g, weights) = reload(readout)?;
     let store = pool(16)?;
     for owner in [
         KvOwner::dense(8.try_into()?),
         KvOwner::with_store(8.try_into()?, Arc::new(store.clone())),
         contiguous(8, 256).0.owner(),
     ] {
-        let open = || -> anyhow::Result<_> {
-            Ok(InvocationSession::new(
-                g.clone(),
-                weights.clone(),
-                cpu()?,
-                &[("history", owner.clone())],
-            )?
-            .bind_slots(&[SlotBinding {
+        let open = |paired: bool| -> anyhow::Result<_> {
+            let session = if paired {
+                let input = g.inputs()[0];
+                let next = g.outputs()[1];
+                let flat = NativeStateGraph::new(
+                    g.clone(),
+                    &[NativeKvInput {
+                        input,
+                        capacity: owner.capacity(),
+                    }],
+                )
+                .and_then(|native| native.lower())
+                .map_err(anyhow::Error::msg)?;
+                InvocationSession::from_tensor_kv(
+                    flat.graph,
+                    weights.clone(),
+                    cpu()?,
+                    &[TensorKvBinding {
+                        input: "history",
+                        past: flat.kv_ports[&input],
+                        present: Some(("extended", flat.kv_ports[&next])),
+                        owner: owner.clone(),
+                    }],
+                )?
+            } else {
+                InvocationSession::new(
+                    g.clone(),
+                    weights.clone(),
+                    cpu()?,
+                    &[("history", owner.clone())],
+                )?
+            };
+            Ok(session.bind_slots(&[SlotBinding {
                 slot: "kv",
                 input: "history",
                 successor: Some("extended"),
             }])?)
         };
-        let mut producer = open()?;
-        let mut consumer = open()?;
+        let mut producer = open(paired)?;
+        let mut consumer = open(false)?;
         let root = StateSlots::start(&[("kv", producer.session().empty("history")?)])?.pin()?;
         let data = [1., 2., 3., 0., -1., 1., 3., 4., 0., -4., 2., -1.];
-        let input = |n| Tensor::from_f32(&[1, n, 3], &data[..3 * n]);
+        let embedded = matches!(readout, Readout::Embedded);
+        let name = if embedded { "ids" } else { "hidden" };
+        let input = |n| {
+            if embedded {
+                Tensor::from_i64(&[1, n], &[3, 0, 2, 1][..n])
+            } else {
+                Tensor::from_f32(&[1, n, 3], &data[..3 * n])
+            }
+        };
         for accepted in 1..=4usize {
             let branch = root.fork();
             let oracle = root.fork();
             let chunk = producer.stage_append_chunk(
                 branch.reserve(&branch.version()?)?,
-                &[("hidden", &input(4)?), ("visible", &visible(4, 0)?)],
+                &[(name, &input(4)?), ("visible", &visible(4, 0)?)],
             )?;
-            // The public feed is [B,T,I]. Its feature width is not the row count.
+            // Both [B,T,I] features and [B,T] indices supply the count on axis 1.
             assert_eq!(chunk.rows().get(), 4);
             let cut = chunk.publish(accepted.try_into()?)?;
-            let short = producer.run(
+            let short = consumer.run(
                 oracle.reserve(&oracle.version()?)?,
                 &[
-                    ("hidden", &input(accepted)?),
+                    (name, &input(accepted)?),
                     ("visible", &visible(accepted, 0)?),
                 ],
             )?;
@@ -291,7 +349,7 @@ fn projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session() -> a
             }
             let x = input(1)?;
             let mask = visible(1, accepted)?;
-            let feeds = [("hidden", &x), ("visible", &mask)];
+            let feeds = [(name, &x), ("visible", &mask)];
             let actual = consumer.run(branch.reserve(cut.version())?, &feeds)?;
             let expected = producer.run(oracle.reserve(short.state.version())?, &feeds)?;
             assert_eq!(

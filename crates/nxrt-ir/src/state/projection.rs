@@ -25,6 +25,7 @@ pub(super) enum Projection {
     },
     Indices {
         input: String,
+        row_local: bool,
         dtype: DataType,
         shape: [Dim; 2],
     },
@@ -55,6 +56,11 @@ impl Projection {
                 input,
                 row_local: true,
                 ..
+            }
+            | Self::Indices {
+                input,
+                row_local: true,
+                ..
             } => Some((input, 1)),
             _ => None,
         }
@@ -69,6 +75,7 @@ impl Projection {
                 input,
                 dtype,
                 shape,
+                ..
             }
             | Self::Padding {
                 input,
@@ -321,7 +328,7 @@ fn linear(
         let width = h.as_static()?.checked_mul(d.as_static()?)?;
         let packed = hidden::grouped_features(g, slice, [b, t], width)?;
         let root = origins.resolve(g, packed)?;
-        return origin_binding(g, origins, id, root, false);
+        return origin_binding(g, origins, id, root, row == id);
     }
     let (z, dims) = reshape(g, split, 4)?;
     let [0, 0, h, d] = dims[..] else {
@@ -369,39 +376,41 @@ fn linear(
         z
     };
     // Fused projections can slice and clip the feature axis before the
-    // head split. Reuse the hidden-axis proof, which grants geometry only.
+    // head split. Check all data paths to the original feed.
     let [b, heads, t, width] = shape;
     if [heads, width] != [Dim::Static(h), Dim::Static(d)] {
         return None;
     }
-    let (root, row_local) = if let Some((input, [batch, time, _])) = gemm_input(g, linear, n) {
+    let root = if let Some((input, [batch, time, _])) = gemm_input(g, linear, n) {
         if [batch, time] != [b, t] {
             return None;
         }
-        let root = origins.resolve(g, input)?;
-        (root, row == id && z == packed && input == root)
+        origins.resolve(g, input)?
     } else {
         if g.value(linear).tensor_shape()?.as_slice() != [b, t, Dim::Static(n)] {
             return None;
         }
-        (origins.resolve(g, linear)?, false)
+        origins.resolve(g, linear)?
     };
-    origin_binding(g, origins, id, root, row_local)
+    origin_binding(g, origins, id, root, row == id && z == packed)
 }
 
 fn origin_binding(
     g: &Graph,
     origins: &mut Origins,
     id: ValueId,
-    root: ValueId,
-    row_local: bool,
+    origin: hidden::Origin,
+    unrotated: bool,
 ) -> Option<Projection> {
+    let root = origin.feed;
+    let row_local = origin.row_local && unrotated;
     let x = g.value(root);
     origins.projected.insert(id, root);
     let input = x.name.clone()?;
     match x.tensor_shape()?[..] {
         [batch, time] => Some(Projection::Indices {
             input,
+            row_local,
             dtype: x.tensor_dtype()?,
             shape: [batch, time],
         }),
