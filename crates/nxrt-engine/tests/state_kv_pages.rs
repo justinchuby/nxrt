@@ -133,6 +133,14 @@ mod invoke;
 #[path = "state_kv_pages/native.rs"]
 mod native;
 
+#[path = "../examples/streaming_sum.rs"]
+mod streaming_sum;
+
+#[test]
+fn streaming_sum_quickstart() -> anyhow::Result<()> {
+    streaming_sum::main()
+}
+
 #[test]
 fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::Result<()> {
     let (g, binding) = native::reload()?;
