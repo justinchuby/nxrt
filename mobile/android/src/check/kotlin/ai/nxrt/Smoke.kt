@@ -69,6 +69,19 @@ fun smoke(path: String) {
     val input = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
     val feeds = mapOf("X" to input)
     val fetches = listOf("Y")
+    HostAdmission(0).use { host ->
+        failure<NxrtException>("admission denied") { Session.open(path, admission = host) }
+        host.setLimit(1)
+        Session.open(path, admission = host).use { bound ->
+            Thread { host.setLimit(0) }.apply { start(); join() }
+            failure<NxrtException>("admission denied") { bound.run(feeds, fetches) }
+            check(host.snapshot() == HostAdmission.Snapshot(0, 0))
+            host.setLimit(1)
+            host.close()
+            failure<IllegalStateException>("closed") { host.snapshot() }
+            check(bound.run(feeds, fetches).getValue("Y").toFloatArray().last() == 3f)
+        }
+    }
     val result = session.use {
         val task = FutureTask {
             failure<IllegalStateException>("worker thread") { session.close() }
@@ -156,11 +169,17 @@ fun accumulatorSmoke(path: String) {
     val seed = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
     val delta = mapOf("delta" to Tensor.floats(longArrayOf(1), floatArrayOf(2f)))
     StateOwner.tensorBundle().use { owner ->
-        InvocationSession.open(path, mapOf("prior" to owner)).use { session ->
+        val host = HostAdmission(1)
+        InvocationSession.open(path, mapOf("prior" to owner), admission = host).use { session ->
             failure<NxrtException>("") { session.initial("prior", mapOf("wrong" to seed)).close() }
             session.initial("prior", mapOf("total" to seed)).use { base ->
                 fun step(value: StateValue) = session.invoke(delta, mapOf("prior" to value), listOf("sum"))
                 fun sum(result: InvocationResult) = result.tensors.getValue("sum").toFloatArray().single()
+                host.use {
+                    host.setLimit(0)
+                    failure<NxrtException>("admission denied") { step(base).close() }
+                    host.setLimit(1)
+                }
                 step(base).use { check(sum(it) == 5f); it.takeState("next") }.use { next ->
                     step(next).use { check(sum(it) == 7f) }
                 }

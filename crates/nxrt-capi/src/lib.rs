@@ -34,6 +34,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+pub mod admission;
 pub mod declarations;
 pub mod diagnostics;
 #[cfg(feature = "hub")]
@@ -268,6 +269,7 @@ pub unsafe extern "C" fn nxrt_release_status(status: *mut OrtStatus) {
 
 /// Opaque session handle wrapping an [`InferenceSession`].
 pub struct OrtSession {
+    admission: Option<nxrt_session::admission::Admission>,
     inner: InferenceSession,
     timing: Option<Box<diagnostics::Timing>>,
     placement: placement::Placement,
@@ -322,6 +324,7 @@ pub unsafe extern "C" fn nxrt_release_session(session: *mut OrtSession) {
 /// (the session layer) and the C API adds no divergent option logic.
 #[derive(Default)]
 pub struct OrtSessionOptions {
+    admission: Option<nxrt_session::admission::Admission>,
     entries: Vec<(String, String)>,
     diagnostics: bool,
     device: nxrt_session::DeviceRequest,
@@ -460,6 +463,8 @@ pub unsafe extern "C" fn nxrt_create_session_with_options(
         let mut builder = SessionBuilder::new().model(path);
         // SAFETY: optional borrowed handle is live by contract.
         let options = unsafe { options.as_ref() };
+        let admission = options.and_then(|o| o.admission.as_ref());
+        let _permit = admission::enter(admission)?;
         if let Some(options) = options {
             builder = builder.load_limits(options.load_limits);
             for (key, value) in &options.entries {
@@ -475,6 +480,7 @@ pub unsafe extern "C" fn nxrt_create_session_with_options(
         let placement = placement::Placement::new(route);
         let timing = start.map(diagnostics::Timing::loaded);
         let handle = Box::into_raw(Box::new(OrtSession {
+            admission: admission.cloned(),
             inner,
             timing,
             placement,
@@ -806,6 +812,7 @@ pub unsafe extern "C" fn nxrt_run(
             }
         }
 
+        let _permit = admission::enter(session.admission.as_ref())?;
         if n_inputs != 0 && (input_names.is_null() || input_values.is_null()) {
             return Err((
                 OrtErrorCode::InvalidArgument,

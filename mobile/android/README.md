@@ -216,3 +216,19 @@ authorize handoff. On cancellation after a synchronous call, close the
 candidate before publishing anything. For a recurrent model use
 `StateOwner.tensorBundle()` and `session.initial("prior", mapOf("total" to seed))`.
 See the [shared host and device checks](src/check/kotlin/ai/nxrt/Smoke.kt).
+
+## Share a host limit
+
+```kotlin
+HostAdmission(2).use { host ->
+    Session.open(path, admission = host).use { session ->
+        host.setLimit(0)
+        val activeCalls = host.snapshot().active
+        host.setLimit(1)
+    }
+}
+```
+
+The same grant works with `InvocationSession.open`. The host can update a
+limit from a lifecycle callback while session operations stay on their worker.
+Omit it for standalone use. See [admission and lifetime](../native/README.md#optional-host-admission).

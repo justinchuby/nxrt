@@ -210,16 +210,48 @@ struct TensorBindings {
 };
 } // namespace
 
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_AdmissionNative_create(JNIEnv *env, jobject, jint limit) {
+    return guarded<jlong>(env, [&] {
+        NxrtAdmission *host = nullptr;
+        check(env, nxrt_create_admission(limit, &host));
+        return reinterpret_cast<jlong>(host);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_AdmissionNative_update(JNIEnv *env, jobject, jlong handle, jint limit) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_set_admission_limit(reinterpret_cast<NxrtAdmission *>(handle), limit));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jintArray JNICALL Java_ai_nxrt_AdmissionNative_snapshot(JNIEnv *env, jobject, jlong handle) {
+    return guarded<jintArray>(env, [&] {
+        uint32_t limit = 0, active = 0;
+        check(env, nxrt_admission_snapshot(reinterpret_cast<NxrtAdmission *>(handle), &limit, &active));
+        const jint counts[] = {static_cast<jint>(limit), static_cast<jint>(active)};
+        auto out = required(env->NewIntArray(2));
+        env->SetIntArrayRegion(out, 0, 2, counts);
+        checked(env);
+        return out;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_AdmissionNative_release(JNIEnv *, jobject, jlong handle) {
+    nxrt_release_admission(reinterpret_cast<NxrtAdmission *>(handle));
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path, jboolean diagnostics, jlong limit,
-                                                               jbyteArray device, jboolean fallback) {
+                                                               jbyteArray device, jboolean fallback, jlong host) {
     return guarded<jlong>(env, [&] {
         NxrtSession *session = nullptr;
         auto model = utf8(env, path);
-        if (diagnostics || limit || device) {
+        if (diagnostics || limit || device || host) {
             NxrtSessionOptions *raw = nullptr;
             check(env, nxrt_create_session_options(&raw));
             std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
                 options(raw, nxrt_release_session_options);
+            if (host) check(env, nxrt_set_session_admission(raw, reinterpret_cast<NxrtAdmission *>(host)));
             if (device) check(env, nxrt_set_session_device(raw, utf8(env, device).c_str(), fallback));
             if (diagnostics) check(env, nxrt_enable_session_diagnostics(raw));
             if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
@@ -480,12 +512,13 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_owner(
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_open(
-    JNIEnv *env, jobject, jbyteArray path, jlong limit, jobjectArray names, jlongArray owners) {
+    JNIEnv *env, jobject, jbyteArray path, jlong limit, jobjectArray names, jlongArray owners, jlong host) {
     return guarded<jlong>(env, [&] {
         Names keys(env, names);
         auto bindings = namedHandles<NxrtOwnerInput, NxrtStateOwner>(env, keys, owners);
         NxrtInvocation *session = nullptr;
-        check(env, nxrt_create_invocation(utf8(env, path).c_str(), limit, bindings.data(), bindings.size(), &session));
+        check(env, nxrt_create_invocation(utf8(env, path).c_str(), limit, bindings.data(), bindings.size(),
+                                          reinterpret_cast<NxrtAdmission *>(host), &session));
         return reinterpret_cast<jlong>(session);
     });
 }

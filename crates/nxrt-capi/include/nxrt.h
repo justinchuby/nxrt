@@ -30,6 +30,11 @@ typedef enum NxrtErrorCode {
   NXRT_EP_FAIL = 11,
 } NxrtErrorCode;
 
+/*
+ Shared host grant. May be updated from any thread. Sessions retain their own references.
+ */
+typedef struct NxrtAdmission NxrtAdmission;
+
 typedef struct NxrtDeclarations NxrtDeclarations;
 
 typedef struct NxrtInvocation NxrtInvocation;
@@ -431,6 +436,45 @@ struct NxrtStatus *nxrt_run(struct NxrtSession *session,
                             struct NxrtValue **out_values);
 
 /*
+ Create a shared limit on concurrent session loads, state initialization and runs.
+ Zero pauses admission. Already admitted calls retain their permits.
+ # Safety
+ Provide an independent writable output slot. Release once with nxrt_release_admission.
+ */
+struct NxrtStatus *nxrt_create_admission(uint32_t limit, struct NxrtAdmission **out);
+
+/*
+ Update the grant without waiting for inference or revoking live inputs.
+ # Safety
+ Borrow a live handle through return.
+ */
+struct NxrtStatus *nxrt_set_admission_limit(const struct NxrtAdmission *host, uint32_t limit);
+
+/*
+ Snapshot admitted native calls. This does not measure queued work or resident memory.
+ # Safety
+ Borrow a live handle and two disjoint writable output slots through return.
+ */
+struct NxrtStatus *nxrt_admission_snapshot(const struct NxrtAdmission *host,
+                                           uint32_t *limit,
+                                           uint32_t *active);
+
+/*
+ Attach the shared grant to subsequent loads and runs using these options.
+ # Safety
+ Borrow options exclusively and a live host through return.
+ */
+struct NxrtStatus *nxrt_set_session_admission(struct NxrtSessionOptions *options,
+                                              const struct NxrtAdmission *host);
+
+/*
+ Drop the host reference without changing grants retained by sessions.
+ # Safety
+ Pass null or an exclusively owned live handle exactly once.
+ */
+void nxrt_release_admission(struct NxrtAdmission *host);
+
+/*
  Inspect the immutable local ONNX source without opening external tensor data.
  A positive max_bytes tightens source and inline payload limits. Use zero for defaults.
  Release the owned result with nxrt_release_declarations.
@@ -560,12 +604,14 @@ struct NxrtStatus *nxrt_create_state_owner(const char *domain,
  loader defaults. Keep mapped model files immutable through last use.
  # Safety
  Provide a live path, count borrowed bindings with live names and owners,
- and an independent writable output. Release with nxrt_release_invocation.
+ an optional live admission handle and an independent writable output.
+ Release with nxrt_release_invocation.
  */
 struct NxrtStatus *nxrt_create_invocation(const char *path,
                                           size_t max_bytes,
                                           const struct NxrtOwnerInput *owners,
                                           size_t count,
+                                          const struct NxrtAdmission *host,
                                           struct NxrtInvocation **out);
 
 /*

@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
     int result = 1;
     NxrtStatus *status = NULL;
     NxrtStateOwner *shared = NULL, *other = NULL;
+    NxrtAdmission *host = NULL;
     NxrtInvocation *first = NULL, *second = NULL, *foreign = NULL;
     NxrtState *empty = NULL, *prefix = NULL, *full = NULL, *missing = NULL;
     NxrtResults *outputs = NULL;
@@ -36,11 +37,12 @@ int main(int argc, char **argv) {
     TRY(nxrt_create_state_owner("pkg.nxrt.state", "KVCache", 2, &shared));
     TRY(nxrt_create_state_owner("pkg.nxrt.state", "KVCache", 2, &other));
     NxrtOwnerInput binding = {"history", shared};
-    REJECT(nxrt_create_invocation(argv[1], 1, &binding, 1, &first));
-    TRY(nxrt_create_invocation(argv[1], 65536, &binding, 1, &first));
-    TRY(nxrt_create_invocation(argv[1], 65536, &binding, 1, &second));
+    TRY(nxrt_create_admission(1, &host));
+    REJECT(nxrt_create_invocation(argv[1], 1, &binding, 1, host, &first));
+    TRY(nxrt_create_invocation(argv[1], 65536, &binding, 1, host, &first));
+    TRY(nxrt_create_invocation(argv[1], 65536, &binding, 1, host, &second));
     binding.owner = other;
-    TRY(nxrt_create_invocation(argv[1], 65536, &binding, 1, &foreign));
+    TRY(nxrt_create_invocation(argv[1], 65536, &binding, 1, host, &foreign));
     nxrt_release_state_owner(shared);
     shared = NULL;
     TRY(nxrt_empty_state(first, "history", &empty));
@@ -61,6 +63,10 @@ int main(int argc, char **argv) {
     tensor.tensor = zero;
     REJECT(nxrt_invoke(foreign, &tensor, 1, &state, 1, &outputs));
     if (outputs) goto cleanup;
+    TRY(nxrt_set_admission_limit(host, 0));
+    REJECT(nxrt_invoke(second, &tensor, 1, &state, 1, &outputs));
+    if (outputs) goto cleanup;
+    TRY(nxrt_set_admission_limit(host, 1));
     TRY(nxrt_invoke(second, &tensor, 1, &state, 1, &outputs));
     TRY(nxrt_take_state(outputs, "next", &full));
     nxrt_release_results(outputs);
@@ -84,6 +90,7 @@ int main(int argc, char **argv) {
     puts("Native CPU immutable history, authorized handoff and branch retry passed");
     result = 0;
 cleanup:
+    nxrt_release_admission(host);
     nxrt_release_status(status);
     nxrt_release_results(outputs);
     nxrt_release_value(y);

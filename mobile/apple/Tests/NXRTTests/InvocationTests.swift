@@ -20,7 +20,14 @@ import Testing
     try await foreign.invoke(["x": zero], states: ["history": prefix], outputs: ["y"], successors: [])
   }
   await foreign.close()
-  let b = try await InvocationSession.load(model, owners: ["history": owner])
+  let host = try HostAdmission(limit: 1)
+  let b = try await InvocationSession.load(model, owners: ["history": owner], admission: host)
+  try host.setLimit(0)
+  await #expect(throws: NXRTError.self) { try await b.empty("history") }
+  await #expect(throws: NXRTError.self) {
+    try await b.invoke(["x": zero], states: ["history": prefix], outputs: ["y"], successors: ["next"])
+  }
+  try host.setLimit(1)
   let branch = try await b.invoke(["x": zero], states: ["history": prefix], outputs: ["y"], successors: ["next"])
   #expect(try branch.tensors["y"]?.floats() == [1, 2])
   let full = try #require(branch.states["next"])

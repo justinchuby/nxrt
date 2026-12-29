@@ -91,19 +91,23 @@ private class Feeds(values: Map<String, Tensor>) {
 }
 
 /** CPU invocation of a native opaque graph. Open, run and release on one worker thread. */
-class InvocationSession private constructor(path: String, owners: Map<String, StateOwner>, limit: Long) : Closeable {
+class InvocationSession private constructor(path: String, owners: Map<String, StateOwner>, limit: Long,
+                                            admission: HostAdmission?) : Closeable {
     private val handle: Handle
     init {
         val bindings = owners.toList()
         val keys = Array(bindings.size) { bindings[it].first.utf8("State input") }
         val pins = LongArray(bindings.size) { bindings[it].second.borrow() }
-        handle = Handle(StateNative.open(path.utf8("Model path"), limit, keys, pins), StateNative::close)
+        handle = Handle(admission.withGrant { host ->
+            StateNative.open(path.utf8("Model path"), limit, keys, pins, host)
+        }, StateNative::close)
     }
 
     companion object {
-        fun open(path: String, owners: Map<String, StateOwner>, maxLoadBytes: Long? = null): InvocationSession {
+        fun open(path: String, owners: Map<String, StateOwner>, maxLoadBytes: Long? = null,
+                 admission: HostAdmission? = null): InvocationSession {
             require(maxLoadBytes == null || maxLoadBytes > 0) { "Use a positive optional byte limit" }
-            return InvocationSession(path, owners, maxLoadBytes ?: 0)
+            return InvocationSession(path, owners, maxLoadBytes ?: 0, admission)
         }
     }
 
@@ -132,7 +136,7 @@ private object StateNative {
     init { System.loadLibrary("nxrt_jni") }
 
     external fun owner(type: ByteArray, capacity: Int): Long
-    external fun open(path: ByteArray, limit: Long, names: Array<ByteArray>, owners: LongArray): Long
+    external fun open(path: ByteArray, limit: Long, names: Array<ByteArray>, owners: LongArray, host: Long): Long
     external fun initial(session: Long, name: ByteArray, names: Array<ByteArray>?, fields: Array<Tensor>?): Long
     external fun invoke(session: Long, names: Array<ByteArray>, inputs: Array<Tensor>,
                         stateNames: Array<ByteArray>, states: LongArray): Long

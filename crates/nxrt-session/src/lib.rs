@@ -134,6 +134,7 @@ mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
 pub use hetero::SessionExecutionLane;
+pub mod admission;
 pub mod placement;
 mod plugin_provider;
 pub mod state;

@@ -163,3 +163,18 @@ candidates to preserve the previous version. No in-flight kernel interruption
 is promised. For non-KV models use `StateOwner(.tensorBundle)` and
 `session.initial("prior", fields: ["total": seed])`. See the
 [accumulator and handoff tests](Tests/NXRTTests/InvocationTests.swift).
+
+## Share a host limit
+
+```swift
+let host = try HostAdmission(limit: 2)
+let session = try await Session.load(modelURL, admission: host)
+try host.setLimit(0)
+let activeCalls = try host.snapshot().active
+try host.setLimit(1)
+await session.close()
+```
+
+The same grant works with `InvocationSession.load`. Omit it for standalone
+use. [Admission and lifetime](../native/README.md#optional-host-admission)
+describe what can still finish after a pause.
