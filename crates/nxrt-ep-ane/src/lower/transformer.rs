@@ -1,5 +1,6 @@
 //! Keep attention scores and pointwise projection epilogues inside one MIL program.
 use super::*;
+use nxrt_ep_api::attention_window::AttentionWindow;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub(crate) enum Activation {
@@ -54,7 +55,7 @@ pub(super) fn swish(
 
 pub(crate) enum Mask<'a> {
     None,
-    Window(nxrt_ep_api::attention_window::AttentionWindow, usize),
+    Window(AttentionWindow, usize),
     // Numeric visibility, one for an allowed key. The caller checks that
     // every query has a visible key before dispatching this specialization.
     Visible(&'a Tensor),
@@ -135,6 +136,23 @@ fn query_chunks(
     b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)
 }
 
+// FP16 represents every integer in 0..=2048. Limit the span of each
+// local score matrix, not the absolute positions in the sequence.
+const MAX_WINDOW_KEYS: usize = 2049;
+
+fn window_tile(window: AttentionWindow, len: usize) -> Option<usize> {
+    let (left, right) = (
+        usize::try_from(window.left?).ok()?,
+        usize::try_from(window.right?).ok()?,
+    );
+    let halo = left.checked_add(right)?;
+    // Bound MIL expansion and require at least a twofold reduction in
+    // score elements even after including both neighboring key ranges.
+    let tile = 256.max(len.div_ceil(MAX_SCORE_TILES));
+    let span = tile.checked_add(halo)?;
+    (span <= MAX_WINDOW_KEYS && span <= len / 2).then_some(tile)
+}
+
 pub(crate) fn attention(
     b: &Builder,
     q: &Tensor,
@@ -180,11 +198,16 @@ pub(crate) fn attention(
         }
         mask => mask,
     };
-    let rows = s
-        .checked_mul(h / kh)
+    s.checked_mul(h / kh)
         .filter(|&x| x <= i32::MAX as usize)
         .ok_or_else(invalid)?;
-    let build = || -> std::result::Result<_, ane::GraphError> {
+    let build = |q: &Tensor,
+                 k: &Tensor,
+                 v: &Tensor,
+                 mask: Mask<'_>|
+     -> std::result::Result<_, ane::GraphError> {
+        let (s, t) = (q.shape()[2], k.shape()[2]);
+        let rows = s * (h / kh);
         // Fold query groups into rows. KV is never expanded or tiled across heads.
         let q = b.reshape(q, [batch, kh, rows, d])?;
         // Split the scale to limit score overflow. A power-of-two factor
@@ -263,16 +286,51 @@ pub(crate) fn attention(
         let out = b.matrix_multiplication(&weights, v, false, false)?;
         b.reshape(&out, [batch, h, s, vd])
     };
-    // Keep integer positions distinct in FP16. An offset is supplied
-    // only after proving every lane uses the complete key prefix.
-    if let Mask::Window(_, offset) = mask
-        && (s.checked_add(offset) != Some(t) || t > 2049)
-    {
-        return Err(error(
-            "windowed ANE Attention requires queries ending at the last key and at most 2049 keys. Use host attention for padded or longer sequences",
-        ));
+    if let Mask::Window(window, offset) = mask {
+        if s.checked_add(offset) != Some(t) {
+            return Err(error(
+                "windowed ANE Attention requires queries ending at the last key",
+            ));
+        }
+        if offset == 0
+            && let Some(tile) = window_tile(window, s)
+        {
+            // The endpoints bound the union of visible keys. Rebase before
+            // forming the mask so no absolute index is ever rounded to FP16.
+            let mut parts = Vec::with_capacity(s.div_ceil(tile));
+            for start in (0..s).step_by(tile) {
+                let count = tile.min(s - start);
+                let (lo, _) = window.key_range(start as i64, t, false);
+                let (_, hi) = window.key_range((start + count - 1) as i64, t, false);
+                let slice = |x: &Tensor, first, len| {
+                    b.slice(
+                        x,
+                        [0, 0, first, 0],
+                        [batch, x.shape()[1], len, x.shape()[3]],
+                    )
+                    .map_err(error)
+                };
+                parts.push(
+                    build(
+                        &slice(q, start, count)?,
+                        &slice(k, lo, hi - lo)?,
+                        &slice(v, lo, hi - lo)?,
+                        Mask::Window(window, start - lo),
+                    )
+                    .map_err(error)?,
+                );
+            }
+            return b
+                .concat(&parts.iter().collect::<Vec<_>>(), 2, false)
+                .map_err(error);
+        }
+        if t > MAX_WINDOW_KEYS {
+            return Err(error(
+                "windowed ANE Attention requires at most 2049 keys per score tile",
+            ));
+        }
     }
-    build().map_err(error)
+    build(q, k, v, mask).map_err(error)
 }
 
 // Per-token caches are shared by all heads. Keep the unrotated suffix
@@ -363,6 +421,19 @@ pub(super) fn rotary(
 mod tests {
     use super::*;
     use nxrt_ir::{Attribute, NodeId};
+
+    #[test]
+    fn local_tiles_bound_graph_size_and_key_span() {
+        let tile = |len, left, right| window_tile(AttentionWindow { left, right }, len);
+        assert_eq!(tile(1024, Some(128), Some(128)), Some(256));
+        assert_eq!(tile(1024, Some(128), Some(129)), None);
+        assert_eq!(tile(4096, None, Some(0)), None);
+        assert_eq!(tile(4096, Some(0), None), None);
+        assert_eq!(tile(32768, Some(1537), Some(0)), Some(512));
+        assert_eq!(tile(32768, Some(1538), Some(0)), None);
+        assert_eq!(tile(32768, Some(i64::MAX), Some(i64::MAX)), None);
+    }
+
     #[test]
     fn query_tiles_preserve_tail_and_value_width() {
         let b = Builder::new();
