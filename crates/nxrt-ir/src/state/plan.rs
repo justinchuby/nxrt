@@ -145,7 +145,14 @@ impl KvPlan {
         self.operations()
             .iter()
             .flat_map(|op| match op {
-                KvOp::Update { step, .. } => step.as_slice(),
+                KvOp::Update {
+                    step,
+                    write: KvWrite::Append,
+                    ..
+                } => step.as_slice(),
+                // Indexed updates are store writes. Only their readers
+                // participate in row dispatch.
+                KvOp::Update { .. } => &[],
                 KvOp::Attention { query, .. } => std::slice::from_ref(query),
                 KvOp::Import { .. } | KvOp::Read { .. } => &[],
             })
@@ -871,7 +878,9 @@ impl KvPlan {
                 } => {
                     let (capacity, mut k, mut v) = versions[past.index()];
                     let (nk, nv) = pair(step, &facts)?;
-                    observe(nk);
+                    if matches!(write, KvWrite::Append) {
+                        observe(nk);
+                    }
                     if nk[2] == Some(0)
                         || nk[2].is_some_and(|t| t > capacity)
                         || ![0, 1, 3]

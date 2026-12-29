@@ -241,14 +241,19 @@ impl InvocationSession {
         };
         // A split is all or nothing. If a reader cannot be claimed, retain
         // the original graph with all scatter and attention edges together.
+        let bound_by_source = replacements
+            .as_ref()
+            .is_some_and(|split| split.readers_bound_by_source);
         let (writes, direct) = match replacements {
             Some(state::KvReplacements {
                 writes,
                 readers: None,
+                ..
             }) => (Some(writes), None),
             Some(state::KvReplacements {
                 writes,
                 readers: Some(readers),
+                ..
             }) => {
                 let rows = select(&InvocationGraph::Paired(readers))?;
                 (rows.is_some().then_some(writes), rows)
@@ -294,6 +299,7 @@ impl InvocationSession {
                 .expect("proven fixed writes");
             let readers = direct.map(|rows| {
                 Box::new(replacement::Readers {
+                    bound_by_source,
                     rows,
                     wider: Wider::new(admitted, weights, resources),
                 })

@@ -393,14 +393,12 @@ impl InvocationSession {
                 data: t.bytes().ok(),
             })
         };
-        let reader_symbols = matches!(
-            self.execution,
+        let reader_symbols = match &self.execution {
             Execution::Replacements {
-                readers: Some(_),
-                ..
-            }
-        )
-        .then(|| symbols.clone());
+                readers: Some(r), ..
+            } if !r.bound_by_source => Some(symbols.clone()),
+            _ => None,
+        };
         let state::BoundKvTransitions {
             successors: expected,
             row_counts,
@@ -456,23 +454,26 @@ impl InvocationSession {
                     // Query count is independent of the number of slots written.
                     // A row proof may require more than ordinary tensor execution.
                     // Decline before any page is detached, never retry after staging.
-                    let count = r
-                        .rows
-                        .plan
-                        .bind_successors(
-                            tensor,
-                            |id| {
-                                expected
-                                    .get(&id)
-                                    .copied()
-                                    .or_else(|| values.get(&id)?.history().ok())
-                            },
-                            |_, _| None,
-                            reader_symbols.expect("reader symbols"),
-                        )
-                        .ok()
-                        .and_then(|b| r.rows.direct_counts(b.row_counts));
-                    let Some(count) = count else {
+                    let counts = if let Some(symbols) = reader_symbols {
+                        r.rows
+                            .plan
+                            .bind_successors(
+                                tensor,
+                                |id| {
+                                    expected
+                                        .get(&id)
+                                        .copied()
+                                        .or_else(|| values.get(&id)?.history().ok())
+                                },
+                                |_, _| None,
+                                symbols,
+                            )
+                            .ok()
+                            .and_then(|b| b.row_counts)
+                    } else {
+                        row_counts
+                    };
+                    let Some(count) = r.rows.direct_counts(counts) else {
                         return r.wider.prepare()?.invoke(
                             &self.outputs,
                             tensors,
