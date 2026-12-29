@@ -1895,7 +1895,9 @@ fn static_region_workspace_survives_alternating_prepare_and_bound_dispatch() {
                 let feeds = inputs.map(|(name, t)| (name, RegionFeed::Tensor(t)));
                 let region = lanes.activate(&mut regions, 0).unwrap();
                 // SAFETY: this test supplies no interior buffers.
-                unsafe { region.run(&feeds, &[], &mut output, &mut [], &mut []) }
+                RegionOutputs::bound(1, |outputs| unsafe {
+                    region.run(&feeds, &[], &mut output, &mut [], &mut [], outputs)
+                })
             } else {
                 regions[0].run_with_device_bindings(&inputs, &mut output)
             }

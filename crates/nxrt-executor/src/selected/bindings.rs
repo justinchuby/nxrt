@@ -1913,26 +1913,6 @@ impl Executor {
         }
     }
 
-    pub(super) fn run_region(
-        &mut self,
-        inputs: &[(&str, RegionFeed<'_>)],
-        loans: &[(&str, crate::HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-        regional: &mut [RegionBinding<'_>],
-        buffers: &mut [RegionBuffer<'_>],
-    ) -> Result<crate::DeviceBindingOutputs> {
-        RegionOutputs::bound(self.graph.outputs().len(), |outputs| {
-            self.execute_scoped_region(
-                scoped_bindings::ScopedFeeds::Region(inputs),
-                loans,
-                bindings,
-                regional,
-                buffers,
-                outputs,
-            )
-        })
-    }
-
     pub fn arm_block_quantized_moe_traffic(&mut self, request_id: u32) -> Result<usize> {
         self.reset_device_graph()?;
         self.cache.arm_block_quantized_moe_traffic(request_id)

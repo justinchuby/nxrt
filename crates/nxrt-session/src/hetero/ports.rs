@@ -152,6 +152,9 @@ pub(super) fn synchronous_device_cut_resident_input(
 /// key here. Node lists and Host offers live only in the selected plan.
 pub(super) struct RegionStep {
     pub(super) output_slots: Box<[RegionSlot]>,
+    // Source positions, in output order. Only Native Host regions can
+    // return managed values in addition to their prebound writes.
+    pub(super) string_slots: Box<[usize]>,
     pub(super) ep: EpId,
     pub(super) input_feeds: Vec<RegionInput>,
     pub(super) output_values: Vec<ValueId>,

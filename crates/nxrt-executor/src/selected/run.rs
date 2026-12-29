@@ -234,7 +234,9 @@ impl Executor {
             self.decode_view_plan = None;
             self.capture.capture_warm_signature = None;
         }
-        let all_bound = self.output_positions.fully_bound(&outputs, external);
+        let all_bound = self
+            .output_positions
+            .fully_bound(&self.graph, &outputs, external)?;
         if outputs.requires_bound_outputs() && !all_bound {
             if mode == RunMode::Capture {
                 return Ok(ScopedRunResult::NotCapturable(CaptureDeclineReport::graph(
