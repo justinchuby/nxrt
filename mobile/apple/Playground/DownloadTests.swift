@@ -188,6 +188,13 @@ final class DownloadTests: XCTestCase {
     }
     let model = try pin("model.onnx", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     let tokenizer = try pin("tokenizer.json", 2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
+    XCTAssertThrowsError(try HubSelection(model, companions: [model], maxBytes: 10))
+    XCTAssertThrowsError(try HubSelection(model, companions: [tokenizer], maxBytes: 4))
+    for (old, new) in [("test/model", "test/other"), (String(repeating: "a", count: 40), String(repeating: "b", count: 40))] {
+      let changed = String(decoding: tokenizer.descriptor, as: UTF8.self).replacingOccurrences(of: old, with: new)
+      let other = try HubArtifact(descriptor: Data(changed.utf8), maxBytes: 10)
+      XCTAssertThrowsError(try HubSelection(model, companions: [other], maxBytes: 10))
+    }
     let paused = Task {
       withUnsafeCurrentTask { $0?.cancel() }
       return try await Downloads(directory: directory).install(model, companions: [tokenizer], progress: nil)
@@ -224,6 +231,14 @@ final class DownloadTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: result.appendingPathComponent(".transfers").path))
     XCTAssertEqual(try Data(contentsOf: model.open(in: result)), Data("abc".utf8))
     XCTAssertEqual(try Data(contentsOf: tokenizer.open(in: result)), Data("{}".utf8))
+    let manifest = try Data(contentsOf: result.appendingPathComponent("hub.json"))
+    let restored = try HubSelection(descriptor: manifest, maxBytes: 5)
+    XCTAssertEqual(try restored.open(in: result), [model.file(in: result), tokenizer.file(in: result)])
+    XCTAssertThrowsError(try HubSelection(descriptor: manifest, maxBytes: 4))
+    try Data("[]".utf8).write(to: tokenizer.file(in: result))
+    XCTAssertThrowsError(try restored.open(in: result))
+    try FileManager.default.removeItem(at: tokenizer.file(in: result))
+    XCTAssertThrowsError(try restored.open(in: result))
     let remaining = try await store.list()
     XCTAssertTrue(remaining.isEmpty)
     try FileManager.default.createDirectory(at: item.id, withIntermediateDirectories: true)

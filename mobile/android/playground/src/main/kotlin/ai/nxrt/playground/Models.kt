@@ -7,6 +7,7 @@ import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubSelection
 import ai.nxrt.LocalFileSource
 import ai.nxrt.ModelSource
 import ai.nxrt.StagingPolicy
@@ -80,13 +81,19 @@ private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packaged
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
 private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
-    fun storedPlan(): HubArtifact? {
+    fun storedPlan(): HubArtifact? = selection()?.files?.first()
+
+    private fun selection(): HubSelection? {
         val pin = File(root, "hub.json")
-        return if (pin.isFile) HubArtifact(pin.readText(), Downloads.ceiling) else null
+        if (!Files.exists(pin.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null
+        check(!Files.isSymbolicLink(pin.toPath()) && pin.isFile && pin.length() in 1..HubSelection.descriptorLimit.toLong()) {
+            "Invalid Hub selection. Reinstall this model."
+        }
+        return HubSelection.restore(pin.readText(), Downloads.ceiling)
     }
 
     fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, Downloads.ceiling)
-        else storedPlan()?.open(root) ?: localFile(root)
+        else selection()?.open(root)?.first() ?: localFile(root)
 
     fun delete() {
         ModelFiles.remove(root)

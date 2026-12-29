@@ -157,6 +157,27 @@ Progress callbacks run synchronously on the worker.
 See [storage and verification limits](../README.md). `file(directory)` only
 computes the destination. Use `open` to check integrity.
 
+### Pin a model and its companions
+
+Build a `HubSelection` before transfer. It checks one repository and commit,
+distinct paths, up to 64 files and a total byte budget. The first pin is the
+entrypoint. Stage each file from `selection.files` in a private directory,
+save the descriptor alongside the files and publish the directory atomically.
+Keep the descriptor in trusted app storage. Offline open checks every file
+against its pin and returns paths in selection order.
+
+```kotlin
+val selection = HubSelection(model, listOf(tokenizer), maxBytes = budget)
+val saved = selection.descriptor
+// After installing every file and publishing the private directory
+val paths = HubSelection.restore(saved, budget).open(directory)
+```
+
+A single file keeps its original descriptor. A multi-file selection encodes
+an ordered JSON array of UTF-8 descriptor strings, up to 4 MiB. The caller
+chooses the companions. Use `HubGroup` to discover and assemble ONNX external
+weights referenced by the graph.
+
 ## Local tokenization
 
 Use the Text variant for local tokenization or Hub + Text to also download

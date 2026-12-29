@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubSelection
 import ai.nxrt.ModelSource
 import ai.nxrt.StagingPolicy
 import ai.nxrt.LocalFileSource
@@ -100,6 +101,12 @@ class DownloadTest {
             check(source.filename == "model.onnx")
             check(runCatching { source.stage(directory, StagingPolicy(2)) }.exceptionOrNull() is IllegalArgumentException)
             val tokenizer = pin("tokenizer.json", 2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
+            check(runCatching { HubSelection(model, listOf(model), 10) }.isFailure)
+            check(runCatching { HubSelection(model, listOf(tokenizer), 4) }.isFailure)
+            for ((old, new) in listOf("test/model" to "test/other", "a".repeat(40) to "b".repeat(40))) {
+                val other = HubArtifact(tokenizer.descriptor.replace(old, new), 10)
+                check(runCatching { HubSelection(model, listOf(other), 10) }.isFailure)
+            }
             launch {
                 cancel()
                 Downloads(directory).install(model, listOf(tokenizer)) { _, _ -> }
@@ -117,6 +124,15 @@ class DownloadTest {
             File(cache, tokenizer.file(cache).name + ".2.part").writeText("{}")
             val result = store.install(item.files.first(), item.files.drop(1)) { _, _ -> }
             check(model.open(result).readText() == "abc" && tokenizer.open(result).readText() == "{}")
+            val manifest = File(result, "hub.json").readText()
+            check(runCatching { HubSelection.restore(manifest + "[]", 5) }.isFailure)
+            val restored = HubSelection.restore(manifest, 5)
+            check(restored.open(result) == listOf(model.file(result), tokenizer.file(result)))
+            check(runCatching { HubSelection.restore(manifest, 4) }.isFailure)
+            tokenizer.file(result).writeText("[]")
+            check(runCatching { restored.open(result) }.isFailure)
+            check(tokenizer.file(result).delete())
+            check(runCatching { restored.open(result) }.isFailure)
             check(!File(result, ".transfers").exists())
             check(store.list().isEmpty())
             check(item.root.mkdir())

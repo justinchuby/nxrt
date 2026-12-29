@@ -51,6 +51,7 @@ actor Downloads {
     guard (1...2).contains(data.count) else { throw CocoaError(.fileReadCorruptFile) }
     let files = try data.map { try HubArtifact(descriptor: $0, maxBytes: Self.ceiling) }
     try Self.check(files, budget: Self.ceiling)
+    _ = try HubSelection(files[0], companions: Array(files.dropFirst()), maxBytes: Self.ceiling)
     guard stage(files[0]).lastPathComponent == root.lastPathComponent else { throw CocoaError(.fileReadCorruptFile) }
     return files
   }
@@ -82,15 +83,17 @@ actor Downloads {
     let files = [pin] + companions
     guard files.count <= 2 else { throw LabError("Choose a model and at most one companion.") }
     try Self.check(files, budget: budget)
+    let selection = try HubSelection(pin, companions: companions, maxBytes: budget)
     let destination = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
-    try await ModelFiles.shared.reserving(destination, adding: files.reduce(0) { $0 + $1.bytes }) {
-      try await self.transfer(files, into: root, destination: destination, progress: progress)
+    try await ModelFiles.shared.reserving(destination, adding: selection.bytes) {
+      try await self.transfer(selection, into: root, destination: destination, progress: progress)
     }
     return destination
   }
 
-  private func transfer(_ files: [HubArtifact], into stage: URL, destination: URL, progress: Progress?) async throws {
+  private func transfer(_ selection: HubSelection, into stage: URL, destination: URL, progress: Progress?) async throws {
     let fm = FileManager.default
+    let files = selection.files
     var root = stage
     if fm.fileExists(atPath: root.path) {
       let flags = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -127,7 +130,7 @@ actor Downloads {
     // Never publish leftover partials with the verified installation.
     let partials = root.appendingPathComponent(".transfers")
     if fm.fileExists(atPath: partials.path) { try fm.removeItem(at: partials) }
-    try files[0].descriptor.write(to: root.appendingPathComponent("hub.json"), options: .atomic)
+    try selection.descriptor.write(to: root.appendingPathComponent("hub.json"), options: .atomic)
     try fm.moveItem(at: root, to: destination)
     try? fm.removeItem(at: destination.appendingPathComponent(record))
   }
