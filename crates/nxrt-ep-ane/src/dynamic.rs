@@ -1,4 +1,4 @@
-//! Shape-specialized ANE programs for opt-in FP32 ports.
+//! Shape-specialized ANE programs for opt-in FP16 compute.
 use super::*;
 use nxrt_ep_api::{TensorMetadata, provider::PartitionWeights};
 use nxrt_ir::{Dim, SymbolId};
@@ -329,7 +329,9 @@ impl Kernel for Dynamic {
                 let plan = self.normalization.borrowed_plan(graph, &weights)?;
                 validate_targets(&plan)?;
                 // Only the bound shape and real weights identify the cached program.
-                let mut p = compile(graph, &plan, DataType::Float32, self.require_cached_model)?;
+                // Admission requires a nonempty, uniform output type.
+                let dtype = graph.value(graph.outputs()[0]).dtype();
+                let mut p = compile(graph, &plan, dtype, self.require_cached_model)?;
                 p.set_constant_inputs(&self.constants);
                 Ok(p)
             })?

@@ -1544,18 +1544,20 @@ impl Normalization {
         Ok(plan)
     }
 }
-// Mixed feeds use the plugin's static specialization. Dynamic programs
-// and the explicit FP32 API still require FP32 outputs.
+// During discovery a symbolic input can still determine the output
+// extents. The probe and each concrete lowering require resolved outputs.
 pub(super) fn mixed_ports(g: &Graph) -> bool {
-    !super::dynamic::needed(g)
-        && g.inputs()
-            .iter()
-            .any(|&id| g.value(id).dtype() == DataType::Float32)
+    g.inputs()
+        .iter()
+        .any(|&id| g.value(id).dtype() == DataType::Float32)
         && !g.outputs().is_empty()
-        && g.outputs().iter().all(|&id| {
-            g.value(id).dtype() == DataType::Float16
-                && nxrt_ir::is_fully_static(g.value(id).shape())
-        })
+        && g.outputs()
+            .iter()
+            .all(|&id| g.value(id).dtype() == DataType::Float16)
+        && (super::dynamic::needed(g)
+            || g.outputs()
+                .iter()
+                .all(|&id| nxrt_ir::is_fully_static(g.value(id).shape())))
 }
 
 fn private_comparison(g: &Graph, n: &Node, out: ValueId) -> bool {
