@@ -961,7 +961,7 @@ fn build_ordered_with_policy(
                                 &cpu,
                                 whole(Selection::Automatic),
                                 &selected,
-                                mixed::HostPreparation::Sole,
+                                None,
                             )? {
                                 ControlFlow::Break(plan) => return Ok(plan),
                                 ControlFlow::Continue(decline) => decline,

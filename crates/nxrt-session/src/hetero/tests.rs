@@ -19337,18 +19337,7 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
 }
 
 #[test]
-fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
-    enum Attempt {
-        ClosedOffer,
-        ClosedCompileError,
-        CoverageDecline,
-        PreparationDecline,
-        OrdinarySuccess,
-        KernelError(&'static str),
-        OfferCompileError,
-        RollbackError,
-    }
-
+fn automatic_whole_host_offer_binds_once_without_ordinary_preparation() {
     let graph = build_chain(&["Neg"]);
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -19361,57 +19350,23 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
     };
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     for hetero_enabled in [true, false] {
-        for attempt in [
-            Attempt::ClosedOffer,
-            Attempt::ClosedCompileError,
-            Attempt::CoverageDecline,
-            Attempt::PreparationDecline,
-            Attempt::OrdinarySuccess,
-            Attempt::KernelError("not initialized"),
-            Attempt::KernelError("no EP handler"),
-            Attempt::OfferCompileError,
-            Attempt::RollbackError,
-        ] {
+        for (closed, compile_ok) in [(true, true), (false, true), (true, false), (false, false)] {
             let forks = Arc::new(AtomicUsize::new(0));
             let mut fallback = AcceleratorEp::new(vec!["Neg"]);
             fallback.device = DeviceId::cpu();
             fallback.host_compiler_forks = Some(forks.clone());
 
-            let mut provider = AcceleratorEp::new(
-                if matches!(
-                    attempt,
-                    Attempt::OrdinarySuccess
-                        | Attempt::PreparationDecline
-                        | Attempt::KernelError(_)
-                ) {
-                    vec!["Neg"]
-                } else {
-                    vec![]
-                },
-            );
+            let mut provider = AcceleratorEp::new(vec!["Neg"]);
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.host_source_addresses = Some(Mutex::default());
             provider.host_offers = Some(vec![offer.clone()]);
-            let closed = matches!(attempt, Attempt::ClosedOffer | Attempt::ClosedCompileError);
             provider.compiled_regions_only = closed;
             provider.host_search_events = Some(Mutex::default());
-            provider.return_host_artifact = !matches!(
-                attempt,
-                Attempt::OfferCompileError | Attempt::ClosedCompileError
-            );
-            provider.unavailable_kernel =
-                matches!(attempt, Attempt::KernelError("not initialized"));
-            provider.missing_leaf_handler =
-                matches!(attempt, Attempt::KernelError("no EP handler"));
-            provider.legacy_optimizer_decline = matches!(
-                attempt,
-                Attempt::PreparationDecline
-                    | Attempt::RollbackError
-                    | Attempt::ClosedOffer
-                    | Attempt::ClosedCompileError
-            )
-            .then_some("provider cannot prepare the whole source");
-            provider.host_rollback_failure = matches!(attempt, Attempt::RollbackError);
+            provider.return_host_artifact = compile_ok;
+            // Re-entering ordinary preparation would trigger both a decline
+            // and a failed rollback, even though the compiler accepted Neg.
+            provider.legacy_optimizer_decline = Some("unexpected ordinary preparation");
+            provider.host_rollback_failure = true;
             provider.automatic_host_fallback = Some(Arc::new(fallback));
             let provider = Arc::new(provider);
             let result = crate::session_build::build_ordered_with_mode(
@@ -19425,25 +19380,14 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                 &limits,
             );
             assert_eq!(forks.load(Ordering::Relaxed), 0);
-            if closed {
-                let events = provider
-                    .host_search_events
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap();
-                assert!(
-                    !events.contains(&"whole decline"),
-                    "closed Host candidate re-entered ordinary source preparation: {events:?}"
-                );
-            }
-            let use_offer = closed
-                || matches!(
-                    attempt,
-                    Attempt::CoverageDecline
-                        | Attempt::PreparationDecline
-                        | Attempt::OfferCompileError
-                );
+            let events = provider
+                .host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone();
+            assert!(!events.contains(&"whole decline"), "{events:?}");
             assert_eq!(
                 provider
                     .host_model_paths
@@ -19452,71 +19396,38 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                     .lock()
                     .unwrap()
                     .len(),
-                1 + usize::from(use_offer),
+                2
             );
-            assert_eq!(
-                provider.compiled_host_claims.lock().unwrap().len(),
-                usize::from(use_offer),
-            );
-            if matches!(attempt, Attempt::RollbackError) {
-                let Err(SessionError::ExecutionProviderArtifactRollbackFailed { build, rollback }) =
-                    result
-                else {
-                    panic!("a failed rollback must not authorize the reserved Host offer");
-                };
-                assert!(matches!(
-                    *build,
-                    SessionError::Optimize(
-                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                    )
-                ));
-                assert!(
-                    rollback
-                        .to_string()
-                        .contains("injected whole Host rollback failure")
-                );
-                continue;
-            }
-            let expected_error = match attempt {
-                Attempt::KernelError(reason) => Some(reason),
-                Attempt::OfferCompileError | Attempt::ClosedCompileError => {
-                    Some("recorded model source path")
-                }
-                _ => None,
-            };
-            if let Some(reason) = expected_error {
+            assert_eq!(provider.compiled_host_claims.lock().unwrap().len(), 1);
+            if !compile_ok {
                 let error = result
                     .err()
                     .expect("a failed accepted compilation is terminal");
-                assert!(error.to_string().contains(reason), "{error}");
+                assert!(
+                    error.to_string().contains("recorded model source path"),
+                    "{error}"
+                );
                 continue;
             }
             let mut plan = result.unwrap();
             let owner: Arc<dyn ExecutionProvider> = provider.clone();
             assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
-            if !use_offer {
-                assert!(
-                    plan.single().is_some(),
-                    "keep the ordinary whole-provider executor"
-                );
-            } else {
-                let routes = plan.routing().expect("reuse the complete Host offer");
-                assert!(routes.program.build.extracted_fallback.is_none());
-                let source = routes.program.plan.legalized_graph.as_ref().unwrap();
-                let address = std::ptr::from_ref(source.as_ref()).addr();
-                assert_eq!(
-                    *provider
-                        .host_source_addresses
-                        .as_ref()
-                        .unwrap()
-                        .lock()
-                        .unwrap(),
-                    [address, address],
-                );
-                assert_eq!(routes.program.plan.partitions.len(), 1);
-                assert_eq!(routes.program.plan.partitions[0].ep, EpId(0));
-                assert!(routes.program.plan.transfers.is_empty());
-            }
+            let routes = plan.routing().expect("reuse the complete Host offer");
+            assert!(routes.program.build.extracted_fallback.is_none());
+            let source = routes.program.plan.legalized_graph.as_ref().unwrap();
+            let address = std::ptr::from_ref(source.as_ref()).addr();
+            assert_eq!(
+                *provider
+                    .host_source_addresses
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap(),
+                [address, address],
+            );
+            assert_eq!(routes.program.plan.partitions.len(), 1);
+            assert_eq!(routes.program.plan.partitions[0].ep, EpId(0));
+            assert!(routes.program.plan.transfers.is_empty());
             assert_eq!(
                 plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
                 [1., -2., 3., -4.]
