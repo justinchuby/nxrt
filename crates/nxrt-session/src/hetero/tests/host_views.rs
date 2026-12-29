@@ -552,6 +552,8 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         }
         .build(plan, &graph)
         .unwrap();
+        assert_eq!(graph.ir_version, Some(9));
+        assert_eq!(exec.graph().ir_version, Some(9));
         assert_eq!(exec.graph().opset_import(""), Some(17));
         assert_eq!(exec.routing().unwrap().program.steps.len(), 3);
         for partition in &exec.routing().unwrap().program.steps {
@@ -559,9 +561,15 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
                 panic!("expected an ordinary partition executor");
             };
             let candidate = exec.native_regions().as_slice()[index.0].graph();
-            let version = if partition.ep == EpId(1) { 29 } else { 17 };
-            assert_eq!(candidate.opset_import(""), Some(version));
-            assert_eq!(candidate.ir_version, Some(9));
+            // Only the CPU opts into current-domain normalization. The
+            // accelerator and the routing graph retain source declarations.
+            let (opset, ir) = if partition.ep == EpId(1) {
+                (29, nxrt_loader::DEFAULT_IR_VERSION)
+            } else {
+                (17, 9)
+            };
+            assert_eq!(candidate.opset_import(""), Some(opset));
+            assert_eq!(candidate.ir_version, Some(ir));
         }
         assert_byte_identical(&exec.run(&feeds).unwrap(), &expected);
         assert_eq!(exec.routing().unwrap().last_transfer_count, 2);
