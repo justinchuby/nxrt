@@ -570,8 +570,11 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         let path = dst.path().join("wide");
         fs::create_dir(&path)?;
         let mut engine = package(&path, wide(6, frames * 96)?)?;
-        let request =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+        let request = || -> Result<_> {
+            Ok(
+                PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                    "ab".into(),
+                )))
                 .with_input(
                     "seed",
                     Tensor::from_raw_bytes(
@@ -579,12 +582,44 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                         &[],
                         nxrt_model_io::DataType::Uint64,
                     )?,
-                );
-        let out = engine.run_pipeline_outputs(request)?;
+                ),
+            )
+        };
+        let out = engine.run_pipeline_outputs(request()?)?;
         assert_eq!(
             out.aggregate("image").unwrap().shape(),
             [frames as i64, 3, 8, 12]
         );
+        if frames == 1 {
+            let first = out.aggregate("image").unwrap().to_vec_f32()?;
+            let size = |h, w| -> Result<_> {
+                Ok(request()?
+                    .with_input("height", Tensor::from_slice_i64(&[h], &[])?)
+                    .with_input("width", Tensor::from_slice_i64(&[w], &[])?))
+            };
+            let tall = engine.run_pipeline_outputs(size(12, 8)?)?;
+            assert_eq!(tall.aggregate("image").unwrap().shape(), [1, 3, 12, 8]);
+            for (h, w) in [(8, 10), (12, 12), (0, 8), (i64::MAX, 8)] {
+                assert!(engine.run_pipeline_outputs(size(h, w)?).is_err());
+            }
+            let supplied = || -> Result<_> {
+                let mut req = request()?;
+                req.inputs.remove("seed");
+                Ok(req.with_input("noise", Tensor::from_slice_f32(&noise, &[1, 2, 4, 4])?))
+            };
+            assert!(
+                engine
+                    .run_pipeline_outputs(
+                        supplied()?.with_input("width", Tensor::from_slice_i64(&[12], &[])?)
+                    )
+                    .is_err()
+            );
+            let square = engine.run_pipeline_outputs(supplied()?)?;
+            assert_eq!(square.aggregate("image").unwrap().shape(), [1, 3, 8, 8]);
+            let replay = engine.run_pipeline_outputs(request()?)?;
+            assert_eq!(replay.aggregate("image").unwrap().to_vec_f32()?, first);
+            assert_eq!(engine.component_invocations()["patch_positions"], 1);
+        }
     }
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! Raster patches with class or caption conditioning.
-use super::{TimeFeatures, invalid, unsqueeze};
+use super::{TimeFeatures, invalid, policy::concatenate_dims, unsqueeze};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -156,6 +156,98 @@ fn rectangular_positions_use_training_coordinates_in_raster_order() {
 }
 
 impl PatchGrid {
+    // Build separable sine/cosine banks once per request, after the schedule
+    // validates pixel and patch bounds. Only the shape of the noise is used.
+    fn position_graph(&self, limits: Limits) -> Result<Graph> {
+        let PatchPositions::Spatial {
+            base_size,
+            interpolation,
+        } = self.positions
+        else {
+            return Err(invalid("expected spatial positions"));
+        };
+        let mut g = GraphBuilder::new(limits);
+        let dims = vec![
+            g.symbol("batch")?,
+            self.channels.into(),
+            g.symbol("height")?,
+            g.symbol("width")?,
+        ];
+        let x = g.input("latent", F, dims)?;
+        let mut op = g.ops();
+        let width = self.width / 4;
+        op.check_inline_budget(width * 4)?;
+        let data = (0..width)
+            .flat_map(|i| (10000f64.powf(-(i as f64) / width as f64) as f32).to_le_bytes())
+            .collect();
+        let freq = op.constant(&TensorData::from_raw(F, vec![width], data))?;
+        let shape = op.shape(&x)?;
+        let grid = self.patch_shape(&mut op, &shape)?;
+        let target = concatenate_dims(
+            &mut op,
+            &[(&grid).into(), Input::Ints(&[(self.width / 2) as i64])],
+        )?;
+        let mut axis = |index: i64| -> Result<Value> {
+            let length = op.onnx("Gather", &[(&grid).into(), Input::I64(index)], &[])?;
+            let coord = op.onnx(
+                "Range",
+                &[Input::I64(0), (&length).into(), Input::I64(1)],
+                &[],
+            )?;
+            let coord = op.cast(&coord, F)?;
+            let size = op.cast(&length, F)?;
+            let ratio = op.onnx("Div", &[(&size).into(), Input::F32(base_size as f32)], &[])?;
+            let pos = op.div(&coord, &ratio)?;
+            let pos = op.onnx("Div", &[(&pos).into(), Input::F32(interpolation)], &[])?;
+            let pos = unsqueeze(&mut op, &pos, &[1])?;
+            let phase = op.mul(&pos, &freq)?;
+            let sin = op.unary("Sin", &phase)?;
+            let cos = op.unary("Cos", &phase)?;
+            let bank = op.onnx(
+                "Concat",
+                &[(&sin).into(), (&cos).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            let bank = unsqueeze(&mut op, &bank, &[1 - index])?;
+            op.onnx("Expand", &[(&bank).into(), (&target).into()], &[])
+        };
+        let x = axis(1)?;
+        let y = axis(0)?;
+        let xy = op.onnx(
+            "Concat",
+            &[(&x).into(), (&y).into()],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        let pos = op.reshape_to(&xy, &[1, -1, self.width as i64])?;
+        g.output("positions", &pos)?;
+        g.finish()
+    }
+
+    fn patch_shape(&self, op: &mut OpBuilder<'_>, shape: &Value) -> Result<Value> {
+        let hw = op.onnx(
+            "Slice",
+            &[shape.into(), Input::Ints(&[2]), Input::Ints(&[4])],
+            &[],
+        )?;
+        op.onnx("Div", &[(&hw).into(), Input::I64(self.patch as i64)], &[])
+    }
+
+    fn restore_spatial(&self, op: &mut OpBuilder<'_>, rows: Value, shape: &Value) -> Result<Value> {
+        let grid = self.patch_shape(op, shape)?;
+        let p = self.patch as i64;
+        let target = concatenate_dims(
+            op,
+            &[
+                Input::Ints(&[0]),
+                (&grid).into(),
+                Input::Ints(&[p, p, self.channels as i64]),
+            ],
+        )?;
+        let y = op.reshape(&rows, &target)?;
+        let y = op.transpose(&y, &[0, 5, 1, 3, 2, 4])?;
+        op.reshape(&y, shape)
+    }
+
     pub(super) fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
         let [rows, columns] = self.extent.map(|n| n / self.patch);
         let projection = self.projection(op)?;
@@ -238,9 +330,18 @@ impl PatchGrid {
     pub(super) fn project_grid(
         &self,
         op: &mut OpBuilder<'_>,
-        [kernel, bias]: &[Value; 2],
+        projection: &[Value; 2],
         sample: Value,
         count: usize,
+    ) -> Result<Value> {
+        self.project_rows(op, projection, sample, count as i64)
+    }
+    fn project_rows(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [kernel, bias]: &[Value; 2],
+        sample: Value,
+        count: i64,
     ) -> Result<Value> {
         let d = self.width;
         let y = op.onnx(
@@ -248,7 +349,7 @@ impl PatchGrid {
             &[(&sample).into(), kernel.into(), bias.into()],
             &[("strides", Attribute::Ints(vec![self.patch as i64; 2]))],
         )?;
-        let y = op.reshape_to(&y, &[0, d as i64, count as i64])?;
+        let y = op.reshape_to(&y, &[0, d as i64, count])?;
         let y = op.transpose(&y, &[0, 2, 1])?;
         Ok(y)
     }
@@ -345,16 +446,22 @@ pub(super) fn table<const N: usize>(
 
 impl PatchTransformer {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
-        self.build_output(limits, false)
+        self.build_output(limits, false, false)
     }
 
     /// For fixed-variance samplers, expose only the prediction channels.
     /// A doubled projection interleaves prediction and variance per pixel.
     pub fn build_noise_prediction(&self, limits: Limits) -> Result<Graph> {
-        self.build_output(limits, true)
+        self.build_output(limits, true, false)
     }
 
-    fn build_output(&self, limits: Limits, noise_only: bool) -> Result<Graph> {
+    /// A variable-resolution image predictor and its once-per-request positions.
+    pub fn build_spatial_prediction(&self, limits: Limits) -> Result<(Graph, Graph)> {
+        let graph = self.build_output(limits, true, true)?;
+        Ok((graph, self.grid.position_graph(limits)?))
+    }
+
+    fn build_output(&self, limits: Limits, noise_only: bool, spatial: bool) -> Result<Graph> {
         let grid = &self.grid;
         let d = grid.width;
         let b = grid.batch;
@@ -424,6 +531,17 @@ impl PatchTransformer {
         if video {
             shape.insert(2, frames.into());
         }
+        let positions = if spatial {
+            if video {
+                return Err(bad());
+            }
+            shape[2] = g.symbol("height")?;
+            shape[3] = g.symbol("width")?;
+            let patches = g.symbol("patches")?;
+            Some(g.input("positions", F, vec![1usize.into(), patches, d.into()])?)
+        } else {
+            None
+        };
         let x = g.input("sample", F, shape)?;
         let t = g.input("timestep", F, vec![b.into()])?;
         let (input, frequency_shift) = match &self.conditioning {
@@ -482,7 +600,14 @@ impl PatchTransformer {
         } else {
             x
         };
-        let mut x = grid.embed(op, x)?;
+        let (mut x, restore) = if let Some(pos) = positions {
+            let shape = op.shape(&x)?;
+            let projection = grid.projection(op)?;
+            let y = grid.project_rows(op, &projection, x, -1)?;
+            (op.add(&y, &pos)?, Some(shape))
+        } else {
+            (grid.embed(op, x)?, None)
+        };
         if temporal.is_some() {
             x = op.reshape_to(&x, &[b as i64, frames as i64, patches as i64, d as i64])?;
         } else if video {
@@ -601,7 +726,11 @@ impl PatchTransformer {
         } else {
             (y, channels)
         };
-        let y = grid.restore(op, y, channels)?;
+        let y = if let Some(shape) = restore {
+            grid.restore_spatial(op, y, &shape)?
+        } else {
+            grid.restore(op, y, channels)?
+        };
         let y = if video {
             let y = op.reshape_to(
                 &y,
