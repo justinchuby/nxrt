@@ -4,6 +4,22 @@
 use super::*;
 use crate::{WeightRef, try_resolve_axis};
 
+/// A bound pair agrees on batch, heads and sequence length. Either
+/// field proves those axes for this version, never its sibling's width.
+pub(super) fn history_field(g: &Graph, source: ValueId, state: KvSource) -> bool {
+    match state {
+        KvSource::Tensors(pair) => pair.contains(&source),
+        // Native admission independently validates both KVRead results.
+        KvSource::Native(id) => g.value(source).producer().is_some_and(|producer| {
+            let read = g.node(producer);
+            read.domain() == DOMAIN
+                && read.op_type == "KVRead"
+                && read.inputs() == [Some(id)]
+                && read.outputs().contains(&Some(source))
+        }),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rank {
     Scalar,

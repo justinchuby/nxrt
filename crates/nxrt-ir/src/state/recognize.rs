@@ -365,30 +365,53 @@ fn attention(
     })
 }
 
-/// Only the exact full-length vector for this key provides bottom-right
-/// alignment without changing which keys exist. A caller-supplied length
-/// vector can describe padding and must never be silently dropped.
+/// Only the full-length vector for this version proves end alignment.
+/// Binding enforces B across Q/K/V and L across K/V. Query length can differ.
 pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = NodeId>> {
-    let [Some(_), Some(key), Some(_), _, None, None, Some(lengths)] = n.inputs() else {
-        return None;
-    };
-    let expand = derived_producer(g, *lengths, "Expand", DataType::Int64)?;
-    let [Some(l), Some(b)] = g.node(expand).inputs() else {
+    let [
+        Some(query),
+        Some(key),
+        Some(value),
+        _,
+        None,
+        None,
+        Some(lengths),
+    ] = n.inputs()
+    else {
         return None;
     };
     let batch = *g.value(*key).tensor_shape()?.first()?;
-    if !g.node(expand).attributes.is_empty()
-        || g.value(*lengths).tensor_shape()?.as_slice() != [batch]
-    {
+    if g.value(*lengths).tensor_shape()?.as_slice() != [batch] {
         return None;
     }
-    let axis = |e: extent::Extent, axis| {
-        (e.source == *key && e.start == axis && e.end == axis + 1).then_some(e)
-    };
+    let state = KvSource::Tensors([*key, *value]);
+    let (length, expansion) =
+        if let Some(expand) = derived_producer(g, *lengths, "Expand", DataType::Int64) {
+            let [Some(l), Some(b)] = g.node(expand).inputs() else {
+                return None;
+            };
+            let target = extent::vector(g, *b)?;
+            if !g.node(expand).attributes.is_empty()
+                || (target.start, target.end) != (0, 1)
+                || !(target.source == *query || extent::history_field(g, target.source, state))
+            {
+                return None;
+            }
+            (extent::resolve(g, *l)?, Some((target, expand)))
+        } else {
+            // A one-element vector already supplies every lane only at B=1.
+            // A scalar still needs Expand, even for a single lane.
+            (batch == Dim::Static(1)).then_some(())?;
+            (extent::vector(g, *lengths)?, None)
+        };
+    if (length.start, length.end) != (2, 3) || !extent::history_field(g, length.source, state) {
+        return None;
+    }
     Some(
-        axis(extent::resolve(g, *l)?, 2)?
-            .nodes()
-            .chain(axis(extent::vector(g, *b)?, 0)?.nodes())
-            .chain([expand]),
+        length.nodes().chain(
+            expansion
+                .into_iter()
+                .flat_map(|(target, expand)| target.nodes().chain([expand])),
+        ),
     )
 }
