@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Tiered KV Prefix Cache
@@ -57,10 +57,15 @@ updated: 2026-12-28
    `TieredPrefixStore` 本身不直接编码模型或精度信息，而是依赖调用方把模型、量化、KV dtype
    与 conditioning 身份编码进 `namespace`。在 SHA-256 抗碰撞前提下，不同 `namespace`、不同
    `block_tokens` 或在更早位置分叉的前缀都会得到不同摘要，无需单独维护盘上前缀树。
-3. **最长前缀查找（`find_longest_prefix`）**：假定输入 `chain` 按浅 → 深排序，逆序从深到浅
-   扫描，一旦遇到 `token_len <= min_tokens` 即停止（`break`）；对每个候选只调用一次 `get`，
-   返回首个命中且 `block.token_len == token_len` 的最深块（若返回的块 `token_len` 不匹配，
-   不会对同一 hash 继续回退查更冷层）。
+3. **按需查找可恢复的前缀**。调用 `store.prefix_candidates(&chain, min_tokens, sig)`，
+   传入从短到长的块链和本地可复用的行数。迭代器从最长的块开始，每个候选只调用一次
+   `get`，核对长度和要求的 sidecar 签名，只返回比本地更长的块。仅需第一个存储命中时用
+   `.next()`。实际恢复时，解码器还要核对每个状态张量的归属、类型和形状。
+
+   例如 13 个 token 的请求有 3、6、9、12 四个检查点。即使文件校验通过，12 和 9
+   也可能把递归状态放错了位置。若拒绝后原状态完好，释放当前 pin，再尝试 6。恢复成功
+   就停止，不读取 3。此时 SSD 命中 3 次，累计恢复 6 行。只有本轮成功提交，其他会话
+   才能看到本轮生成的新检查点。参见 [Rust 示例](../../docs/NATIVE_SESSION_STATE.md#when-a-stored-block-cannot-be-restored)。
 
 ## 三、两层读写路径与异步后台落盘
 
@@ -91,7 +96,7 @@ flowchart LR
 - **读取**。`get` 依次查询 RAM、待写块和 SSD。要求 sidecar 时核对签名。
   待写块和校验通过的 SSD 块可回填 RAM。SSD 恢复先读取两个帧头，再为合计载荷申请
   Host 额度。额度不足时递增 `read_admission_misses`，保留磁盘文件，允许
-  `find_longest_prefix` 继续尝试较短前缀。
+  `prefix_candidates` 继续尝试较短前缀。
 - **异步预热**。调用方用 `prefetch(hash, max_bytes)` 显式请求预热冷块的系统页缓存，
   并在仍需要预取时保留返回的句柄。主文件与 sidecar 共用一个读取上限，计入帧头，
   取调用方预算、索引大小、SSD 限额和 4 GiB 中的最小值。忙碌时直接跳过。

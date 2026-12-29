@@ -2901,11 +2901,8 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             cache.store.block_tokens(),
         );
         let mut restored = 0;
-        if let Some((matched, block, tier)) =
-            cache
-                .store
-                .find_longest_prefix(&chain, 0, sidecar.as_deref())
-        {
+        for (block, tier) in cache.store.prefix_candidates(&chain, 0, sidecar.as_deref()) {
+            let matched = block.token_len;
             match self
                 .session
                 .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, None))
@@ -2919,9 +2916,10 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                         "restored tiered continuous-batch prefix"
                     );
                     restored = matched;
+                    break;
                 }
                 Err(error) => {
-                    tracing::warn!(row, %error, "tiered prefix restore failed, falling back to chunked prefill")
+                    tracing::warn!(row, matched_tokens = matched, %error, "tiered prefix rejected, trying a shorter cut")
                 }
             }
         }
