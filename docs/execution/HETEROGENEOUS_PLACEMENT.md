@@ -1626,6 +1626,12 @@ the private Device ports can enter a recording, and a failed transfer can
 quarantine its staging without keeping a caller pointer. These uploads
 still count as transfers.
 
+Device calls acquire the runtime reservation before allocating readback
+destinations or staging Host inputs. A busy or quarantined runtime cannot
+consume a new Host allocation through these calls. The reservation does
+not hold the transaction mutex across allocator callbacks. A preparation
+failure releases the reservation without submitting work.
+
 A caller can loan a dense external allocation with
 `run_with_external_tensor_bindings`. Both single and routed Host ports
 require explicit CPU access through `ExternalDeviceAllocation::is_host_accessible`.
@@ -1681,6 +1687,12 @@ drops all projections and loans and clears the transfer-statistic order.
 Only empty vector capacity and the region-to-slot index survive. A previously
 used slot with no current binding does not block independent CPU execution
 during a Device submission. Reservation skips this table entirely.
+
+A sole Native region reserves its workspace directly, including when it
+sits between opaque Device calls. The same reservation checks and publishes
+metadata for both direct and routed ports. Multiple Native regions first
+collect demands for each physical lane and admit every serial peak before
+publishing metadata. Deferred diagnostics identify the routed executor.
 
 Workspace reservation, eager execution and replay share reusable port maps
 keyed by region-local value and role. Each invocation claims its slots again,

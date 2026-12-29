@@ -233,9 +233,7 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 4]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(if case == 2 { 0 } else { 3 }).is_err());
         for (k, v) in [
             ("num_attention_heads", json!([3, 2])),

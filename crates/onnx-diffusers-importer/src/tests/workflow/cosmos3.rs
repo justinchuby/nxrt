@@ -220,9 +220,7 @@ fn causal_text_and_joint_generation() -> Result<()> {
             let expected = references[[0, 1, 3, 6][case] + j];
             let actual = y.to_vec_f32()?;
             assert_eq!(actual.len(), expected.len());
-            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-                assert!((a - e).abs() < 5e-5, "{case} {key} {i}: {a} vs {e}");
-            }
+            assert_reference(&actual, expected, 5e-5, format_args!("{case} {key}"));
         }
         assert!(build(false, None).is_ok());
         assert!(build(sound, Some(3)).is_err());

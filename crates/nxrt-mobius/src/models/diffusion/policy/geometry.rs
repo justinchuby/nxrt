@@ -243,7 +243,7 @@ impl ImageGeometry {
             )?
         };
         let root = op.philox_root(&seed)?;
-        let (noise, _) = op.philox_draw_sized(&root, &shape, &size, RngDistribution::Normal)?;
+        let noise = op.philox_samples_sized(&root, &shape, &size, RngDistribution::Normal)?;
         g.output("samples", &noise)?;
         g.finish()
     }
@@ -356,7 +356,7 @@ impl WaveGeometry {
         let n = op.reshape_to(&n, &[1])?;
         let shape = concatenate_dims(&mut op, &[Input::Ints(&[1, c]), (&n).into()])?;
         let root = op.philox_root(&seed)?;
-        let (noise, _) = op.philox_draw_sized(&root, &shape, &size, RngDistribution::Normal)?;
+        let noise = op.philox_samples_sized(&root, &shape, &size, RngDistribution::Normal)?;
         g.output("samples", &noise)?;
         g.finish()
     }

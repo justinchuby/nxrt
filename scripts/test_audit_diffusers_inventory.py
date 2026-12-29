@@ -98,6 +98,23 @@ class Old(Base): pass
             errors = audit.check_placements(classes, audio + marker * 2 + other, routes)
             self.assertEqual(errors, ["Missing plugin placement for video::joint"])
 
+    def test_precision_summary_never_changes_a_failed_log(self):
+        row = {
+            "count": 6,
+            "failures": 4,
+            "nonfinite": 1,
+            "misses_outside_fp16_reach": 2,
+            "misses_within_fp16_reach": 1,
+        }
+        log = f"inventory precision: {json.dumps(row)}\n" * 2 + "test result: FAILED.\n"
+        self.assertEqual(audit.precision_summary("test result: ok.\n"), "")
+        summary = audit.precision_summary(log)
+        self.assertIn("8/12 values failed", summary)
+        self.assertIn("2 nonfinite pairs", summary)
+        self.assertIn("4 failures outside FP16 tolerance", summary)
+        self.assertIn("2 failures where nearest FP16 passes", summary)
+        self.assertTrue(audit.check_log({}, log))
+
     def test_pinned_inventory(self):
         baseline = json.loads(audit.BASELINE.read_text(encoding="utf-8"))
         self.assertRegex(baseline["revision"], r"^[0-9a-f]{40}$")

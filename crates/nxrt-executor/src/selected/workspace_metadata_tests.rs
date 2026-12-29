@@ -684,7 +684,7 @@ fn site_summary_preserves_evidence_minima_preferences_and_borrowed_reasons() {
         std::ptr::eq(collected.pending().next().unwrap(), &reasons[0]),
         "reports borrow the canonical reason rather than cloning it"
     );
-    let report = collected.report();
+    let report = collected.report(None);
     assert!(
         matches!(report, WorkspacePreparationReport::Deferred { known, pending } if known.step().capacity == collected.step.capacity && pending == ["node #2 requires a live scalar binding"])
     );

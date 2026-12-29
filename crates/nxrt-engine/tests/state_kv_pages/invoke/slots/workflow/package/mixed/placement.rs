@@ -36,15 +36,16 @@ fn placement_weighs_the_live_cut_and_commits_only_a_verified_switch() -> anyhow:
         min_savings_ns: 4,
         host_headroom: 280,
     };
-    let mut estimate = SwitchEstimate {
+    let estimate = SwitchEstimate {
         turn_ns: 60.try_into()?,
         setup_ns: 0,
         copy_bytes_per_second: 1_000_000_000.try_into()?,
-        extra_host_bytes: 240,
+        execution_host_bytes: 0,
     };
     let mut plan = source.placement(&mut state, budget)?;
     let short = plan.consider("bank", &mut target, estimate)?;
     assert_eq!((short.copy_bytes, short.savings_ns), (40, 0));
+    assert_eq!(short.retained_bytes, 280); // 256-byte bank, carry and retained output.
     assert!(plan.selected().is_none());
     let x = [3., 4.];
     let (selected, _) = plan.run(feeds(x)?, GenerationControl::new())?;
@@ -56,7 +57,6 @@ fn placement_weighs_the_live_cut_and_commits_only_a_verified_switch() -> anyhow:
     let live = pages.live_page_counts()?;
 
     budget.turns = 4.try_into()?;
-    estimate.extra_host_bytes = 224;
     let limited = SwitchBudget {
         host_headroom: 279,
         ..budget
@@ -81,7 +81,6 @@ fn placement_weighs_the_live_cut_and_commits_only_a_verified_switch() -> anyhow:
     let mut plan = source.placement(&mut state, budget)?;
     let slower = SwitchEstimate {
         setup_ns: 20,
-        extra_host_bytes: 0,
         ..estimate
     };
     assert!(plan.consider("dense", &mut dense, slower)?.eligible);
@@ -107,22 +106,119 @@ fn placement_weighs_the_live_cut_and_commits_only_a_verified_switch() -> anyhow:
 }
 
 #[test]
+fn placement_prices_padding_and_shared_storage() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("cost.nxrtpackage");
+    pack_resumable(tempfile::tempdir()?.path(), &archive)?;
+    let owner = KvOwner::dense(16.try_into()?);
+    let mut source = open(&archive, owner.clone())?;
+    let mut shared = open(&archive, owner)?;
+    let mut dense = open(&archive, KvOwner::dense(16.try_into()?))?;
+    let pages = pool(8)?;
+    let mut paged = open(
+        &archive,
+        KvOwner::with_store(16.try_into()?, Arc::new(pages.clone())),
+    )?;
+    let mut state = source.start(&[("carry", source.initial_fields("carry", initial()?)?)])?;
+    let (bank, ledger) = contiguous(16, 256);
+    let target = open(&archive, bank.owner())?;
+    // Empty KV moves no rows but a contiguous receiver needs the whole bank.
+    let empty = target.plan_resume(&mut state, u64::MAX)?;
+    assert_eq!(
+        empty.host_footprint()?.retained_bytes,
+        empty.host_copy_bytes() + 256
+    );
+    drop(empty);
+    assert_eq!(ledger.used(Tier::Host), 0);
+    source.run_tensors(&mut state, feeds([1., 2.])?)?;
+
+    let budget = SwitchBudget {
+        turns: 4.try_into()?,
+        current_turn_ns: 100.try_into()?,
+        min_savings_ns: 0,
+        host_headroom: 48,
+    };
+    let estimate = SwitchEstimate {
+        turn_ns: 60.try_into()?,
+        setup_ns: 0,
+        copy_bytes_per_second: 1_000_000_000.try_into()?,
+        execution_host_bytes: 8,
+    };
+    let mut plan = source.placement(&mut state, budget)?;
+    let first = plan.consider("dense", &mut dense, estimate)?;
+    let padded = plan.consider("paged", &mut paged, estimate)?;
+    assert_eq!(
+        (
+            first.copy_bytes,
+            first.retained_bytes,
+            first.peak_host_bytes
+        ),
+        (40, 40, 48)
+    );
+    assert_eq!(
+        (
+            padded.copy_bytes,
+            padded.retained_bytes,
+            padded.peak_host_bytes
+        ),
+        (40, 56, 64)
+    );
+    assert_eq!(first.conversion_ns, padded.conversion_ns);
+    assert!(first.eligible && !padded.eligible);
+    assert_eq!(plan.selected(), Some((&"dense", first)));
+    let reused = plan.consider("shared", &mut shared, estimate)?;
+    assert_eq!(
+        (
+            reused.copy_bytes,
+            reused.retained_bytes,
+            reused.peak_host_bytes
+        ),
+        (24, 24, 32)
+    );
+    assert_eq!(plan.selected(), Some((&"shared", reused)));
+    drop(plan);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    assert_eq!(state.turn(), 1);
+
+    // Execute the two-store choice from WORKFLOW_CHECKPOINTS.md.
+    let inputs = feeds([3., 4.])?;
+    let mut plan = source.placement(&mut state, budget)?;
+    let first = plan.consider("dense", &mut dense, estimate)?;
+    let padded = plan.consider("paged", &mut paged, estimate)?;
+    assert!(first.eligible && !padded.eligible);
+    let (chosen, outputs) = plan.run(inputs, GenerationControl::new())?;
+    assert_eq!(chosen, Some("dense"));
+    assert!(outputs.contains_key("result"));
+    assert_eq!(state.turn(), 2);
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     use nxrt_ir::state::KvHistory;
     use nxrt_session::{
         SessionError,
-        state::{KvBlocks, KvImport, KvRowStore, StoredKv},
+        state::{HostTransferFootprint, KvBlocks, KvImport, KvRowStore, StoredKv},
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Store {
         pool: PagedKvStore,
         blocks: AtomicBool,
+        grown: AtomicBool,
     }
 
     impl KvRowStore for Store {
         fn supports_replacements(&self) -> bool {
             true
+        }
+        fn import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint, SessionError> {
+            let mut cost = self.pool.import_footprint(h)?;
+            if self.grown.load(Ordering::Relaxed) {
+                cost.retained_bytes += 32;
+            }
+            Ok(cost)
         }
         fn check_exact_import(&self, h: KvHistory) -> Result<KvImport, SessionError> {
             self.pool.check_exact_import(h)?;
@@ -150,35 +246,44 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     let store = Arc::new(Store {
         pool: pool(8)?,
         blocks: AtomicBool::new(true),
+        grown: AtomicBool::default(),
     });
     let mut target = open(&archive, KvOwner::with_store(16.try_into()?, store.clone()))?;
     let mut state = source.start(&[("carry", source.initial_fields("carry", initial()?)?)])?;
     for row in [[1., 2.], [3., 4.]] {
         source.run_tensors(&mut state, feeds(row)?)?;
     }
-    let mut plan = source.placement(
-        &mut state,
-        SwitchBudget {
-            turns: 4.try_into()?,
-            current_turn_ns: 100.try_into()?,
-            min_savings_ns: 0,
-            host_headroom: 72,
-        },
-    )?;
-    let quote = plan.consider(
-        (),
-        &mut target,
-        SwitchEstimate {
-            turn_ns: 60.try_into()?,
-            setup_ns: 0,
-            copy_bytes_per_second: 1_000_000_000.try_into()?,
-            extra_host_bytes: 0,
-        },
-    )?;
+    let budget = SwitchBudget {
+        turns: 4.try_into()?,
+        current_turn_ns: 100.try_into()?,
+        min_savings_ns: 0,
+        host_headroom: 72,
+    };
+    let estimate = SwitchEstimate {
+        turn_ns: 60.try_into()?,
+        setup_ns: 0,
+        copy_bytes_per_second: 1_000_000_000.try_into()?,
+        execution_host_bytes: 0,
+    };
+    let mut plan = source.placement(&mut state, budget)?;
+    let quote = plan.consider((), &mut target, estimate)?;
+    assert_eq!(quote.retained_bytes, 56);
+    store.grown.store(true, Ordering::Relaxed);
+    let next = [-4., 6.];
+    let err = plan
+        .run(feeds(next)?, GenerationControl::new())
+        .err()
+        .expect("another page is required");
+    assert!(err.to_string().contains("destination storage"), "{err:#}");
+    assert_eq!(state.turn(), 2);
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+
+    store.grown.store(false, Ordering::Relaxed);
+    let mut plan = source.placement(&mut state, budget)?;
+    let quote = plan.consider((), &mut target, estimate)?;
     assert_eq!((quote.staging_bytes, quote.peak_host_bytes), (16, 72));
     assert!(quote.eligible);
     store.blocks.store(false, Ordering::Relaxed);
-    let next = [-4., 6.];
     let err = plan
         .run(feeds(next)?, GenerationControl::new())
         .err()

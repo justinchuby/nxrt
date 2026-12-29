@@ -115,3 +115,122 @@ fn graph_quality_flags_redundancy_without_conflating_equal_shapes_and_values() {
         );
     }
 }
+
+#[test]
+fn terminal_noise_matches_a_stream_draw_without_building_unused_state() {
+    use nxrt_ir::DataType;
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits},
+        state::{PhiloxSeed, RngDistribution},
+    };
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let key = 0xa731_9b12_1fe8_8455_u64;
+    let seed = Tensor::from_raw(DataType::Uint64, vec![], &key.to_le_bytes()).unwrap();
+    let words = PhiloxSeed::new(key).root().map(u32::to_le_bytes).concat();
+    let stream = Tensor::from_raw(DataType::Uint32, vec![6], &words).unwrap();
+    for shape in [[3, 5], [2, 0]] {
+        let draw = |advance: bool| {
+            let mut g = GraphBuilder::new(Limits {
+                max_nodes: 1000,
+                max_inline_bytes: 4096,
+            });
+            // Check seed expansion against the host oracle for nonempty draws.
+            let (root, input) = if advance || shape[1] == 0 {
+                (
+                    g.input("seed", DataType::Uint32, vec![6.into()]).unwrap(),
+                    &stream,
+                )
+            } else {
+                let scalar = g.input("seed", DataType::Uint64, vec![]).unwrap();
+                (g.ops().philox_root(&scalar).unwrap(), &seed)
+            };
+            let samples = if advance {
+                let (samples, next) = g
+                    .ops()
+                    .philox_draw(&root, &shape, RngDistribution::Normal)
+                    .unwrap();
+                g.output("next", &next).unwrap();
+                samples
+            } else {
+                g.ops()
+                    .philox_samples(&root, &shape, RngDistribution::Normal)
+                    .unwrap()
+            };
+            g.output("samples", &samples).unwrap();
+            let graph = g.finish().unwrap();
+            let graph = if !advance {
+                quality::checked(graph)
+            } else {
+                graph
+            };
+            let mut session = InferenceSession::builder()
+                .model_graph_with_keyed_weights(graph, vec![])
+                .build()
+                .unwrap();
+            session.run(&[("seed", input)]).unwrap().pop().unwrap()
+        };
+        let terminal = draw(false);
+        assert_eq!(terminal.shape, shape);
+        assert_eq!(terminal.as_bytes(), draw(true).as_bytes());
+    }
+}
+
+#[test]
+fn diffusion_schedules_build_only_the_requested_grid_and_gains() {
+    use nxrt_mobius::builder::Limits;
+    use nxrt_mobius::models::diffusion::policy::schedule::{
+        EditStrength, FlowShift, Grid, Prediction, Solver, Spacing,
+    };
+    let discrete = |spacing, solver| Grid::Discrete {
+        alpha: vec![0.99, 0.9, 0.8, 0.7],
+        spacing,
+        solver,
+    };
+    for (grid, edit) in [
+        (
+            Grid::Flow {
+                shift: FlowShift::Fixed(2.),
+            },
+            Some(EditStrength::Request { default: 0.5 }),
+        ),
+        (
+            discrete(
+                Spacing::Trailing,
+                Solver::Euler {
+                    prediction: Prediction::Epsilon,
+                },
+            ),
+            None,
+        ),
+        (
+            discrete(
+                Spacing::Linspace,
+                Solver::Ddim {
+                    prediction: Prediction::Velocity,
+                    terminal_one: false,
+                },
+            ),
+            None,
+        ),
+        (
+            discrete(
+                Spacing::Leading { offset: 0 },
+                Solver::Pndm { terminal_one: true },
+            ),
+            None,
+        ),
+    ] {
+        quality::checked(
+            grid.build_with_geometry(
+                Limits {
+                    max_nodes: 256,
+                    max_inline_bytes: 64 * 1024,
+                },
+                edit,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+}

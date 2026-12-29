@@ -263,6 +263,19 @@ declared types, and the output stays in FP16. This mode still enforces
 operator precision requirements, including the GroupNormalization stash.
 Mixed output types are unsupported.
 
+With `ep.ane.allow_fp16_compute=1`, set `ep.ane.stabilize_short_norm=1`
+to protect short LayerNormalization and InstanceNormalization reductions
+against rounded means. For example, adjacent FP16 inputs 2048 and 2050
+have a mean of 2049 that FP16 cannot represent. The plugin moves the
+closest endpoint of a one-sided interval to zero before normalization.
+With epsilon at most one it also halves rows spanning more than 32752 to
+reserve room for centering. This approximation is limited to normalized
+extents of 32 elements or fewer, including dynamically bound extents.
+It adds two reductions and can change rounding on ordinary rows. Leave
+it off (the default) unless a comparison with your reference warrants
+the additional work. It does not affect RMSNormalization or override
+GroupNormalization precision.
+
 For FP32 GroupNormalization inputs with no explicit `stash_type`, setting
 both `ep.ane.allow_fp16_compute=1` and `ep.ane.allow_fp16_group_norm=1`
 opts into FP16 group statistics and affine arithmetic. This reduces the

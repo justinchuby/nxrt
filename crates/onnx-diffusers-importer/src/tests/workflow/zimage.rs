@@ -135,9 +135,7 @@ fn native_z_image_visible_alignment_tokens() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 4e-5, "{dtype} index {i}: {a} vs {b}");
-        }
+        assert_reference(&y, reference, 4e-5, format_args!("{dtype}"));
         for (k, v) in [
             ("axes_lens", json!([33, 8, 8])),
             ("all_f_patch_size", json!([2])),

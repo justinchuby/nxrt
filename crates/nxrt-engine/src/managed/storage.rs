@@ -5,7 +5,7 @@ use nxrt_ir::state::KvHistory;
 use nxrt_kv::LayerTensorConfig;
 use nxrt_session::{
     SessionError,
-    state::{KvBlocks, KvImport, KvRowAccess, KvRowStore, StoredKv},
+    state::{HostTransferFootprint, KvBlocks, KvImport, KvRowAccess, KvRowStore, StoredKv},
 };
 
 /// Physical storage for unbound KV slots in a managed generation engine.
@@ -54,10 +54,13 @@ pub(super) struct HistoryPages {
 }
 
 impl HistoryPages {
+    fn initial_pages(&self, history: KvHistory) -> NonZeroUsize {
+        NonZeroUsize::new(history.length.div_ceil(self.rows.get())).unwrap_or(NonZeroUsize::MIN)
+    }
+
     fn pool(&self, history: KvHistory) -> nxrt_ep_api::Result<PagedKvStore> {
         let layer = self.geometry(history)?;
-        let initial = NonZeroUsize::new(history.length.div_ceil(self.rows.get()))
-            .unwrap_or(NonZeroUsize::MIN);
+        let initial = self.initial_pages(history);
         paged_pool(&self.memory, layer, self.rows, initial).map_err(|error| {
             nxrt_ep_api::EpError::Backend {
                 operation: "allocating managed paged KV history",
@@ -92,6 +95,15 @@ impl KvRowStore for HistoryPages {
         true
     }
 
+    fn import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint, SessionError> {
+        self.geometry(h)?;
+        Ok(PagedKvStore::page_footprint(
+            h,
+            self.rows.get(),
+            self.initial_pages(h).get(),
+        )?)
+    }
+
     fn check_exact_import(&self, history: KvHistory) -> Result<KvImport, SessionError> {
         self.geometry(history)?;
         Ok(KvImport::Blocks(self.rows))
@@ -119,5 +131,59 @@ impl KvRowStore for HistoryPages {
 
     fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>, SessionError> {
         self.pool(source.history())?.import_blocks(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+
+    #[test]
+    fn paged_import_footprint_matches_the_host_grant() -> anyhow::Result<()> {
+        let pages = HistoryPages {
+            memory: EngineMemoryGovernor::new(
+                crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Host, 0),
+                144,
+                0,
+            ),
+            rows: 3.try_into()?,
+        };
+        // Every independent root starts with at least one page. A partially
+        // occupied second page still needs the whole allocation.
+        let h = KvHistory {
+            batch: 1,
+            heads: 2,
+            key_width: 1,
+            value_width: 2,
+            length: 0,
+        };
+        for (length, bytes) in [(0, 72), (1, 72), (3, 72), (4, 144), (6, 144), (7, 216)] {
+            let h = KvHistory { length, ..h };
+            let cost = pages.import_footprint(h)?;
+            assert_eq!(pages.memory.used(Tier::Host), 0);
+            assert_eq!(cost.retained_bytes, bytes);
+            assert_eq!(cost.scratch_bytes, if length == 0 { 0 } else { 24 });
+            let root = pages.pool(h);
+            if bytes <= 144 {
+                let root = root?;
+                assert_eq!(pages.memory.used(Tier::Host), bytes);
+                drop(root);
+            } else {
+                assert!(root.is_err());
+            }
+            assert_eq!(pages.memory.used(Tier::Host), 0);
+        }
+        #[cfg(target_pointer_width = "64")]
+        assert!(
+            pages
+                .import_footprint(KvHistory {
+                    length: usize::MAX,
+                    ..h
+                })
+                .is_err()
+        );
+        Ok(())
     }
 }

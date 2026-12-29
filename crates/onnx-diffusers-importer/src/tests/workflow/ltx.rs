@@ -154,9 +154,7 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 3e-5, "batch {batch}, {i}: {a} vs {b}");
-        }
+        assert_reference(&y, reference, 3e-5, format_args!("batch {batch},"));
         drop(engine);
         for (key, val) in [
             ("rope_type", json!("split")),
@@ -381,9 +379,7 @@ fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
         for (key, reference) in [("noise_pred", &video[..]), ("audio_noise_pred", &audio[..])] {
             let y = result.aggregate(key).unwrap().to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                assert!((a - b).abs() < 3e-5, "{key} {i}: {a} vs {b}");
-            }
+            assert_reference(&y, reference, 3e-5, format_args!("{key}"));
         }
     }
     for (key, value) in [

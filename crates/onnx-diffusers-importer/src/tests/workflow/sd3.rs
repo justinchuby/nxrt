@@ -208,12 +208,12 @@ fn native_sd3_rectangular_positions_and_dual_attention() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                assert!(
-                    (a - b).abs() < 2e-5,
-                    "{dtype} dual {dual} height {h} index {i}: {a} vs {b}"
-                );
-            }
+            assert_reference(
+                &y,
+                &reference,
+                2e-5,
+                format_args!("{dtype} dual {dual} height {h}"),
+            );
             assert!(build(6).is_err());
             let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
             for (k, v) in [

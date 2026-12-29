@@ -147,9 +147,14 @@ pub(super) fn rows_and_count<const N: usize>(
     op: &mut OpBuilder<'_>,
     values: [Value; N],
 ) -> Result<(Value, Value)> {
-    let mut cols = Vec::new();
-    for v in values {
-        cols.push(op.reshape_to(&v, &[-1, 1])?);
+    // Flow schedules use the same unit vector for both gains.
+    let mut cols: Vec<Value> = Vec::with_capacity(N);
+    for (i, v) in values.iter().enumerate() {
+        let col = match values[..i].iter().position(|other| other == v) {
+            Some(j) => cols[j].clone(),
+            None => op.reshape_to(v, &[-1, 1])?,
+        };
+        cols.push(col);
     }
     let rows = op.onnx(
         "Concat",
@@ -263,31 +268,29 @@ fn euler_gains(
 // model times coincide, but the retry still uses the original gains.
 fn coordinates(
     op: &mut OpBuilder,
-    steps: &Value,
     keep: &Value,
-    retry: bool,
+    top: &Value,
+    retry_last: Option<Value>,
 ) -> Result<(Value, Value)> {
-    let top = op.onnx("Sub", &[keep.into(), Input::I64(1)], &[])?;
-    let start = if retry { keep } else { &top };
+    let start = if retry_last.is_some() { keep } else { top };
     let seq = op.onnx(
         "Range",
         &[start.into(), Input::I64(-1), Input::I64(-1)],
         &[],
     )?;
-    if !retry {
+    let Some(full) = retry_last else {
         return Ok((seq.clone(), seq));
-    }
-    let full = op.onnx("Sub", &[steps.into(), Input::I64(1)], &[])?;
+    };
     let retry_gain = op.onnx("Min", &[(&full).into(), keep.into()], &[])?;
     let retry_time = op.onnx("Sub", &[(&retry_gain).into(), Input::I64(1)], &[])?;
     let skipped_one = op.onnx("Equal", &[keep.into(), (&full).into()], &[])?;
     let first = op.onnx(
         "Where",
-        &[(&skipped_one).into(), (&top).into(), (&retry_gain).into()],
+        &[(&skipped_one).into(), top.into(), (&retry_gain).into()],
         &[],
     )?;
     let head = op.onnx("Equal", &[(&seq).into(), keep.into()], &[])?;
-    let second = op.onnx("Equal", &[(&seq).into(), (&top).into()], &[])?;
+    let second = op.onnx("Equal", &[(&seq).into(), top.into()], &[])?;
     let base = op.onnx(
         "Where",
         &[(&head).into(), (&first).into(), (&seq).into()],
@@ -339,7 +342,7 @@ impl Grid {
         steps: &Value,
         max: usize,
         default: f64,
-        request: Option<Value>,
+        request: Option<(Value, Value)>,
     ) -> Result<Value> {
         self.edit_steps(max, default)?;
         let count = if default == 1. {
@@ -354,8 +357,7 @@ impl Grid {
             let k = gather(op, &lengths, steps)?;
             op.cast(&k, DataType::Int64)?
         };
-        let count = if let Some(strength) = request {
-            let n = op.cast(steps, F)?;
+        let count = if let Some((strength, n)) = request {
             let product = op.mul(&n, &strength)?;
             let within = op.onnx("LessOrEqual", &[(&strength).into(), Input::F32(1.)], &[])?;
             let positive = op.onnx("Greater", &[(&strength).into(), Input::F32(0.)], &[])?;
@@ -474,13 +476,28 @@ impl Grid {
             vec![],
             1f32.to_le_bytes().to_vec(),
         ))?;
+        let request = overrides
+            .map(|strength| op.cast(&steps, F).map(|n| (strength, n)))
+            .transpose()?;
         let keep = match strength {
             None => steps.clone(),
             Some(EditStrength::Fixed(default) | EditStrength::Request { default }) => {
-                self.retained_steps(&mut op, &steps, max, default, overrides)?
+                self.retained_steps(&mut op, &steps, max, default, request.clone())?
             }
         };
-        let (times, seq) = coordinates(&mut op, &steps, &keep, retry)?;
+        let top = op.onnx("Sub", &[(&keep).into(), Input::I64(1)], &[])?;
+        // Edits truncate the sequence, but interpolation still spans the full grid.
+        let mut last = (keep == steps).then(|| top.clone());
+        let mut last_step = |op: &mut OpBuilder| -> Result<Value> {
+            if let Some(value) = &last {
+                return Ok(value.clone());
+            }
+            let value = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+            last = Some(value.clone());
+            Ok(value)
+        };
+        let retry_last = retry.then(|| last_step(&mut op)).transpose()?;
+        let (times, seq) = coordinates(&mut op, &keep, &top, retry_last)?;
         let shape = op.shape(&seq)?;
         let unit = op.onnx("Expand", &[(&one).into(), (&shape).into()], &[])?;
         let (time, scale, state, estimate, sigma, source, noise) = match self {
@@ -500,7 +517,7 @@ impl Grid {
                 // Diffusers first shifts the training grid, then shifts the
                 // inference linspace again. A single step starts at sigma 1.
                 let minimum = shift / (training - 1. + shift);
-                let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                let intervals = last_step(&mut op)?;
                 let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
                 let divisor = op.cast(&divisor, F)?;
                 let k = op.cast(&seq, F)?;
@@ -527,7 +544,10 @@ impl Grid {
             }
             Self::Flow { shift } => {
                 let shift = shift.build(&mut op, latent.as_ref())?;
-                let n = op.cast(&steps, F)?;
+                let n = match request {
+                    Some((_, n)) => n,
+                    None => op.cast(&steps, F)?,
+                };
                 let k = op.cast(&seq, F)?;
                 let next = op.add(&k, &unit)?;
                 let mut shifted = |i: &Value| -> Result<Value> {
@@ -553,7 +573,7 @@ impl Grid {
                 let values = table(&mut op, alpha.iter().map(|a| ((1. - a) / a).sqrt() as f32))?;
                 // A one-point linspace selects zero. Edits keep the original
                 // denominator even when only the last few rows are retained.
-                let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
+                let intervals = last_step(&mut op)?;
                 let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
                 let top = op.onnx("Min", &[(&intervals).into(), Input::I64(1)], &[])?;
                 let top = op.onnx("Mul", &[(&top).into(), Input::I64(last)], &[])?;
@@ -587,50 +607,56 @@ impl Grid {
                 if offset >= alpha.len() || alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
                     return Err(invalid("invalid training grid"));
                 }
-                let stride = op.onnx("Div", &[Input::I64(n), (&steps).into()], &[])?;
-                // Larger offsets can invalidate interior step counts as the
-                // integer stride changes. Euler always gathers the full top
-                // for sigma. A DDIM or PNDM edit may only gather the suffix.
-                let stride = if !euler && strength.is_some() && offset > 1 {
-                    let last = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
-                    let top = op.mul(&last, &stride)?;
-                    let valid =
-                        op.onnx("Less", &[(&top).into(), Input::I64(n - offset as i64)], &[])?;
-                    let guard = valid_index(&mut op, &valid)?;
-                    op.add(&stride, &guard)?
-                } else {
-                    stride
-                };
-                let (t, prior) = if spacing == Spacing::Linspace {
-                    // DDIM uses a fixed training stride for the update even
-                    // when consecutive model coordinates are farther apart.
-                    let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
-                    let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
-                    let t = rounded_ratio(&mut op, &seq, n - 1, &divisor)?;
-                    let prior = op.sub(&t, &stride)?;
-                    (t, prior)
-                } else if trailing {
+                // Trailing Euler follows adjacent points, so it needs no integer
+                // training stride. DDIM uses that stride even on uneven grids.
+                let (t, prior, model_t, sigma_top) = if trailing && euler {
                     let next = op.onnx("Add", &[(&seq).into(), Input::I64(1)], &[])?;
                     let t = trailing_time(&mut op, &next, n, &steps)?;
-                    // Euler uses adjacent grid points. DDIM takes a fixed
-                    // training stride even across unevenly spaced points.
-                    let prior = if euler {
-                        trailing_time(&mut op, &seq, n, &steps)?
+                    let prior = trailing_time(&mut op, &seq, n, &steps)?;
+                    (t.clone(), prior, t, None)
+                } else {
+                    let stride = op.onnx("Div", &[Input::I64(n), (&steps).into()], &[])?;
+                    // Larger offsets can invalidate interior step counts as the
+                    // integer stride changes. Euler always gathers the full top
+                    // for sigma. A DDIM or PNDM edit may only gather the suffix.
+                    let stride = if !euler && strength.is_some() && offset > 1 {
+                        let last = last_step(&mut op)?;
+                        let top = op.mul(&last, &stride)?;
+                        let valid =
+                            op.onnx("Less", &[(&top).into(), Input::I64(n - offset as i64)], &[])?;
+                        let guard = valid_index(&mut op, &valid)?;
+                        op.add(&stride, &guard)?
                     } else {
-                        op.sub(&t, &stride)?
+                        stride
                     };
-                    (t, prior)
-                } else {
-                    let base = op.mul(&seq, &stride)?;
-                    let t = op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?;
+                    let t = if spacing == Spacing::Linspace {
+                        // DDIM uses a fixed training stride for the update even
+                        // when consecutive model coordinates are farther apart.
+                        let intervals = last_step(&mut op)?;
+                        let divisor = op.onnx("Max", &[(&intervals).into(), Input::I64(1)], &[])?;
+                        rounded_ratio(&mut op, &seq, n - 1, &divisor)?
+                    } else if trailing {
+                        let next = op.onnx("Add", &[(&seq).into(), Input::I64(1)], &[])?;
+                        trailing_time(&mut op, &next, n, &steps)?
+                    } else {
+                        let base = op.mul(&seq, &stride)?;
+                        op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?
+                    };
                     let prior = op.sub(&t, &stride)?;
-                    (t, prior)
-                };
-                let model_t = if retry {
-                    let base = op.mul(&times, &stride)?;
-                    op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?
-                } else {
-                    t.clone()
+                    let model_t = if retry {
+                        let base = op.mul(&times, &stride)?;
+                        op.onnx("Add", &[(&base).into(), Input::I64(offset as i64)], &[])?
+                    } else {
+                        t.clone()
+                    };
+                    let sigma_top = if euler {
+                        let top = last_step(&mut op)?;
+                        let top = op.mul(&top, &stride)?;
+                        Some(op.onnx("Add", &[(&top).into(), Input::I64(offset as i64)], &[])?)
+                    } else {
+                        None
+                    };
+                    (t, prior, model_t, sigma_top)
                 };
                 let prev = op.onnx("Max", &[(&prior).into(), Input::I64(0)], &[])?;
                 let time = op.cast(&model_t, F)?;
@@ -642,14 +668,10 @@ impl Grid {
                     let end = op.onnx("Equal", &[(&seq).into(), Input::I64(0)], &[])?;
                     let p = op.onnx("Where", &[(&end).into(), Input::F32(0.), (&p).into()], &[])?;
                     let norm = table(&mut op, alpha.iter().map(|a| a.sqrt().recip() as f32))?;
-                    let sigma = if trailing {
-                        op.onnx("Gather", &[(&values).into(), Input::I64(n - 1)], &[])?
-                    } else {
-                        let top = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
-                        let top = op.mul(&top, &stride)?;
-                        let top =
-                            op.onnx("Add", &[(&top).into(), Input::I64(offset as i64)], &[])?;
+                    let sigma = if let Some(top) = sigma_top {
                         gather(&mut op, &norm, &top)?
+                    } else {
+                        op.onnx("Gather", &[(&values).into(), Input::I64(n - 1)], &[])?
                     };
                     let norm = gather(&mut op, &norm, &t)?;
                     let scale = op.div(&unit, &norm)?;
@@ -665,15 +687,18 @@ impl Grid {
                         column(&mut op, &s, 0)?,
                     )
                 } else {
-                    let last = op.onnx("Less", &[(&prior).into(), Input::I64(0)], &[])?;
+                    let last = solver
+                        .terminal_one()
+                        .then(|| op.onnx("Less", &[(&prior).into(), Input::I64(0)], &[]))
+                        .transpose()?;
                     let coefficients =
                         |op: &mut OpBuilder, values: Value, final_value: f32| -> Result<_> {
                             let a = gather(op, &values, &t)?;
                             let p = gather(op, &values, &prev)?;
-                            let p = if solver.terminal_one() {
+                            let p = if let Some(last) = &last {
                                 op.onnx(
                                     "Where",
-                                    &[(&last).into(), Input::F32(final_value), (&p).into()],
+                                    &[last.into(), Input::F32(final_value), (&p).into()],
                                     &[],
                                 )?
                             } else {

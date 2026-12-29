@@ -154,9 +154,7 @@ fn compact_ideogram_generation_and_edit() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, l, 4]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{index} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, reference, 5e-5, format_args!("{index}"));
         if v46 {
             cfg["ref_in_channels"] = json!(7);
             write(root.path(), "transformer/config.json", cfg.clone());

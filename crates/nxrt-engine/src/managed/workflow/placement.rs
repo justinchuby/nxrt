@@ -45,10 +45,12 @@ impl<'a, K> WorkflowPlacement<'a, K> {
         estimate: SwitchEstimate,
     ) -> Result<SwitchQuote> {
         let plan = destination.plan_resume(self.state, u64::MAX)?;
+        let cost = plan.host_footprint()?;
         let quote = self.budget.quote(
             estimate,
             plan.host_copy_bytes(),
-            u64::try_from(plan.kv_staging_bytes())?,
+            cost.retained_bytes,
+            cost.scratch_bytes,
         );
         drop(plan);
         if quote.eligible
@@ -68,8 +70,8 @@ impl<'a, K> WorkflowPlacement<'a, K> {
     }
 
     /// Return the selected label only after committing its first turn.
-    /// Recheck both transfer bounds before copying. A failed move leaves the
-    /// incumbent in charge without retrying on a different program.
+    /// Recheck copy, destination and scratch bounds before moving. A failed
+    /// move leaves the incumbent in charge without trying another program.
     pub fn run(
         self,
         inputs: PipelineTensors,
@@ -88,8 +90,14 @@ impl<'a, K> WorkflowPlacement<'a, K> {
                 inputs,
                 Some(Transfer::Resume(quote.copy_bytes)),
                 |plan| {
+                    let cost = plan.host_footprint()?;
                     ensure!(
-                        u64::try_from(plan.kv_staging_bytes())? <= quote.staging_bytes,
+                        cost.retained_bytes <= quote.retained_bytes,
+                        "destination storage exceeds the quoted {} bytes, replan the workflow move",
+                        quote.retained_bytes
+                    );
+                    ensure!(
+                        cost.scratch_bytes <= quote.staging_bytes,
                         "KV staging exceeds the quoted {} bytes, replan the workflow move",
                         quote.staging_bytes
                     );

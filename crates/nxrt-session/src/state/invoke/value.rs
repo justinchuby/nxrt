@@ -51,7 +51,27 @@ impl<'a> KvRowAccess<'a> {
     }
 }
 
+/// Host storage charged for one transfer while the original cut stays live.
+/// Excludes allocator metadata, graph execution and future private writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostTransferFootprint {
+    /// Destination payload, including reserved capacity and page padding.
+    pub retained_bytes: u64,
+    /// Peak transient payload, including any private gather or packing buffers.
+    pub scratch_bytes: u64,
+}
+
 pub trait KvRowStore: Send + Sync {
+    /// Bound the Host cost of an exact import without allocating the destination.
+    /// Include store-private scratch only. Session adds any transfer tensors.
+    /// Required for adaptive placement. Explicit transfers can omit this offer.
+    fn import_footprint(&self, _history: KvHistory) -> Result<HostTransferFootprint> {
+        Err(rejected(
+            "unknown KV import footprint, implement import_footprint or use explicit migration"
+                .into(),
+        ))
+    }
+
     /// Accept exact single-lane rows directly from a compatible pin.
     fn row_import_access(&self) -> Option<KvRowAccess<'_>> {
         None
@@ -587,6 +607,16 @@ impl KvOwner {
             KvTransfer::Import(KvImport::Pair),
             kv_export_bytes(staging)?,
         ))
+    }
+
+    pub(super) fn import_footprint(&self, history: KvHistory) -> Result<HostTransferFootprint> {
+        match &self.0.store {
+            Some(store) => store.import_footprint(history),
+            None => Ok(HostTransferFootprint {
+                retained_bytes: kv_export_bytes(history)? as u64,
+                scratch_bytes: 0,
+            }),
+        }
     }
 
     pub(super) fn check_exact_import(&self, history: KvHistory) -> Result<KvImport> {

@@ -70,7 +70,7 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
 #[derive(Clone, Default)]
 pub struct AneExecutionProvider {
     allow_fp16_compute: bool,
-    group_norm: specialize::GroupNorm,
+    normalization: specialize::Normalization,
     require_cached_model: bool,
     feedback_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
 }
@@ -118,6 +118,7 @@ impl ExecutionProvider for AneExecutionProvider {
         &[
             "allow_fp16_compute",
             "allow_fp16_group_norm",
+            "stabilize_short_norm",
             "require_cached_model",
         ]
     }
@@ -129,16 +130,26 @@ impl ExecutionProvider for AneExecutionProvider {
         };
         let settings = Self {
             allow_fp16_compute: flag("allow_fp16_compute")?,
-            group_norm: specialize::GroupNorm::parse(
-                config
-                    .options
-                    .get("allow_fp16_group_norm")
-                    .map(String::as_str),
-            )?,
+            normalization: specialize::Normalization {
+                stabilize_short: flag("stabilize_short_norm")?,
+                group: specialize::GroupNorm::parse(
+                    config
+                        .options
+                        .get("allow_fp16_group_norm")
+                        .map(String::as_str),
+                )?,
+            },
             require_cached_model: flag("require_cached_model")?,
             feedback_funding: self.feedback_funding.clone(),
         };
-        if settings.group_norm != specialize::GroupNorm::Strict && !settings.allow_fp16_compute {
+        if settings.normalization.stabilize_short && !settings.allow_fp16_compute {
+            return Err(error(
+                "ep.ane.stabilize_short_norm requires ep.ane.allow_fp16_compute=1",
+            ));
+        }
+        if settings.normalization.group != specialize::GroupNorm::Strict
+            && !settings.allow_fp16_compute
+        {
             return Err(error(
                 "ep.ane.allow_fp16_group_norm requires ep.ane.allow_fp16_compute=1",
             ));
@@ -200,7 +211,7 @@ impl ExecutionProvider for AneExecutionProvider {
             return Ok(Some(Box::new(dynamic::Dynamic::new(
                 g,
                 weights,
-                self.group_norm,
+                self.normalization,
             ))));
         }
         let (plan, dtype) = self.partition_plan(g, weights, true)?;
@@ -244,7 +255,7 @@ impl AneExecutionProvider {
                 g
             };
             (
-                self.group_norm.borrowed_plan(graph, weights)?,
+                self.normalization.borrowed_plan(graph, weights)?,
                 g.value(g.outputs()[0]).dtype(),
             )
         } else {
@@ -262,7 +273,7 @@ impl AneExecutionProvider {
         let g = &*current_opset(g)?;
         Ok(Box::new(compile(
             g,
-            &self.group_norm.plan(g)?,
+            &self.normalization.plan(g)?,
             DataType::Float32,
             self.require_cached_model,
         )?))

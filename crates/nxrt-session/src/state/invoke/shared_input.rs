@@ -78,6 +78,29 @@ impl StateMigration<'_> {
         }
     }
 
+    /// Price the receiving storage and all simultaneous transfer scratch.
+    /// This optional forecast never reserves resources or exports the pin.
+    pub fn host_footprint(&self) -> Result<HostTransferFootprint> {
+        match self.target {
+            MigrationTarget::Kv { owner, staging, .. } => {
+                let mut cost = owner.import_footprint(self.source.history()?)?;
+                cost.scratch_bytes =
+                    cost.scratch_bytes
+                        .checked_add(staging as u64)
+                        .ok_or_else(|| {
+                            rejected(
+                                "KV import scratch exceeds u64, reduce the transfer size".into(),
+                            )
+                        })?;
+                Ok(cost)
+            }
+            MigrationTarget::Bundle(_) => Ok(HostTransferFootprint {
+                retained_bytes: self.bytes as u64,
+                scratch_bytes: 0,
+            }),
+        }
+    }
+
     pub fn stage(self, allocator: &crate::HostTensorAllocator) -> Result<StateValue> {
         match self.target {
             MigrationTarget::Kv { owner, route, .. } => {

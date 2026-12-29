@@ -429,7 +429,7 @@ fn workspace_collector_keeps_deferred_identity_without_admitting_known_backing()
     assert!(pending.site.scope.is_empty());
     assert!(
         pending
-            .describe()
+            .to_string()
             .contains("node #1 ('::OutputWorkspaceProbe') requires live tensor bindings")
     );
     assert_eq!(
@@ -510,7 +510,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     );
     let reasons = collected
         .pending()
-        .map(PendingWorkspaceSite::describe)
+        .map(ToString::to_string)
         .collect::<Vec<_>>();
     assert!(
         reasons
@@ -699,7 +699,7 @@ fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor()
         )
         .unwrap();
     assert!(matches!(
-        collected.report(),
+        collected.report(None),
         WorkspacePreparationReport::Complete(_)
     ));
     assert_eq!(collected.step.capacity.minimum(), 24);

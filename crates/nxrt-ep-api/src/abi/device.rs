@@ -1706,6 +1706,14 @@ pub(super) trait ReadbackTarget: Copy {
     type Output;
     fn prepare_readback(self, spec: &TensorSpec, host: &HostProvider) -> Result<HostOrtValue>;
     fn finish(self, host: HostOrtValue) -> Self::Output;
+
+    fn prepare_all(self, contract: &Partition, host: &HostProvider) -> Result<Vec<HostOrtValue>> {
+        contract
+            .outputs
+            .iter()
+            .map(|spec| self.prepare_readback(spec, host))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1973,23 +1981,25 @@ fn retained_signed_index_seal_checks_owned_staging_bytes() {
     }
 }
 
-fn submit(
+// Reserve before borrowing destinations, staging inputs or calling a Host
+// allocator. No transaction mutex is held during preparation. A preflight
+// failure drops the reservation without marking any work as submitted.
+fn submit<'a>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
-    inputs: Vec<SubmissionInput<'_>>,
-    mut completion: SubmissionCompletion,
+    prepare: impl FnOnce() -> Result<(Vec<SubmissionInput<'a>>, SubmissionCompletion)>,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("device runtime");
+    let mut reservation =
+        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+    let (mut inputs, mut completion) = prepare()?;
     let (blocking, readback) = match &completion {
         SubmissionCompletion::Blocking(_) => (true, true),
         SubmissionCompletion::Streamed(slots) => (false, !slots.is_empty()),
     };
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("device runtime");
     let mut producers = Vec::new();
-    let mut inputs = inputs;
-    let mut reservation =
-        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
     let mut live = HashSet::new();
     for (spec, input) in contract.inputs.iter().zip(&inputs) {
         if let SubmissionInput::Resident(value) = input {
@@ -2655,25 +2665,14 @@ pub(super) fn execute_prepared_device<T: ReadbackTarget>(
     target: T,
     ports: &mut PluginDevicePorts,
 ) -> Result<Vec<PluginDeviceOutput<T::Output>>> {
-    let completion = if !shared
-        .runtime
-        .device
-        .as_ref()
-        .expect("Device boundary")
-        .stream_aware
-    {
-        debug_assert!(host_slots.iter().copied().eq(0..contract.output_count()));
-        SubmissionCompletion::Blocking(
-            contract
-                .outputs
-                .iter()
-                .map(|spec| target.prepare_readback(spec, &shared.host_provider))
-                .collect::<Result<_>>()?,
-        )
-    } else {
-        SubmissionCompletion::streamed(&shared.host_provider, contract, host_slots, target)?
-    };
-    let values = submit_device_inputs(shared, contract, inputs, completion, ports, |_| Ok(()))?;
+    let values = submit_device_inputs(
+        shared,
+        contract,
+        inputs,
+        ReadbackPlan::Prepared { host_slots, target },
+        ports,
+        |_| Ok(()),
+    )?;
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
@@ -2715,47 +2714,67 @@ fn validate_device_inputs(
     Ok(())
 }
 
-fn submit_device_inputs(
+// Prepared calls select readback slots. The ORT kernel adapter always
+// supplies dense Host ports and uses blocking transfers, even on a stream.
+enum ReadbackPlan<'a, T> {
+    Blocking(T),
+    Prepared { host_slots: &'a [usize], target: T },
+}
+
+fn submit_device_inputs<T: ReadbackTarget>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
-    completion: SubmissionCompletion,
+    plan: ReadbackPlan<'_, T>,
     ports: &mut PluginDevicePorts,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
-    let inline = !shared
-        .runtime
-        .device
-        .as_ref()
-        .expect("Device boundary")
-        .stream_aware;
-    if inline {
-        let SubmissionCompletion::Blocking(readbacks) = completion else {
-            return Err(requires_stream());
-        };
+    let host = &shared.host_provider;
+    if !shared.runtime.supports_device_stream() {
         return bound::run_inline(
             shared,
             contract,
             inputs,
-            |_| Ok(readbacks),
+            |_| match plan {
+                ReadbackPlan::Blocking(target) => target.prepare_all(contract, host),
+                ReadbackPlan::Prepared { host_slots, target } => {
+                    debug_assert!(host_slots.iter().copied().eq(0..contract.output_count()));
+                    target.prepare_all(contract, host)
+                }
+            },
             ports,
             before_readback,
         );
     }
-    validate_device_inputs(contract, &inputs, false)?;
-    let inputs = contract
-        .inputs
-        .iter()
-        .zip(inputs)
-        .map(|(spec, input)| match input {
-            PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
-                Ok(SubmissionInput::Resident(value))
-            }
-            PluginDeviceInput::Host([]) => Ok(SubmissionInput::Empty),
-            PluginDeviceInput::Host(bytes) => stage_input(&shared.host_provider, spec, bytes),
-        })
-        .collect::<Result<_>>()?;
-    submit(shared, contract, inputs, completion, before_readback)
+    submit(
+        shared,
+        contract,
+        || {
+            validate_device_inputs(contract, &inputs, false)?;
+            let completion = match plan {
+                ReadbackPlan::Blocking(target) => {
+                    SubmissionCompletion::Blocking(target.prepare_all(contract, host)?)
+                }
+                ReadbackPlan::Prepared { host_slots, target } => {
+                    SubmissionCompletion::streamed(host, contract, host_slots, target)?
+                }
+            };
+            let inputs = contract
+                .inputs
+                .iter()
+                .zip(inputs)
+                .map(|(spec, input)| match input {
+                    PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
+                        Ok(SubmissionInput::Resident(value))
+                    }
+                    PluginDeviceInput::Host([]) => Ok(SubmissionInput::Empty),
+                    PluginDeviceInput::Host(bytes) => stage_input(host, spec, bytes),
+                })
+                .collect::<Result<_>>()?;
+            Ok((inputs, completion))
+        },
+        before_readback,
+    )
 }
 
 pub(super) fn requires_stream() -> EpError {
@@ -2829,17 +2848,19 @@ impl ExternalDeviceInvocation {
         host_slots: &[usize],
     ) -> Result<HostOrtValue> {
         let contract = self.0.geometry().static_partition()?;
-        let completion = SubmissionCompletion::streamed(
-            &self.0.kernel().shared.host_provider,
-            contract,
-            host_slots,
-            StagedReadback,
-        )?;
+        let shared = &self.0.kernel().shared;
         let mut outputs = submit(
-            &self.0.kernel().shared,
+            shared,
             contract,
-            vec![SubmissionInput::External(producer)],
-            completion,
+            || {
+                let completion = SubmissionCompletion::streamed(
+                    &shared.host_provider,
+                    contract,
+                    host_slots,
+                    StagedReadback,
+                )?;
+                Ok((vec![SubmissionInput::External(producer)], completion))
+            },
             |_| Ok(()),
         )?;
         Ok(outputs.pop().expect("one prepared external output"))
@@ -2922,21 +2943,11 @@ pub(super) fn execute(
         let bytes = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), spec.len) };
         host_inputs.push(PluginDeviceInput::Host(bytes));
     }
-    let staging = contract
-        .outputs
-        .iter()
-        .map(|spec| {
-            spec.value(HostOrtValueStorage::Staging(HostStaging::new(
-                &shared.host_provider,
-                spec,
-            )?))
-        })
-        .collect::<Result<_>>()?;
     let staging = submit_device_inputs(
         shared,
         contract,
         host_inputs,
-        SubmissionCompletion::Blocking(staging),
+        ReadbackPlan::Blocking(StagedReadback),
         &mut PluginDevicePorts::default(),
         before_readback,
     )?;
@@ -2954,6 +2965,63 @@ pub(super) fn execute(
 mod tests {
     use super::super::host;
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    fn check_readback_admission(shared: &Arc<PluginKernelShared>) {
+        // Stop before any actual upload. Preparation must only run inside
+        // the reservation and a declined allocation must leave it reusable.
+        #[derive(Clone, Copy)]
+        struct Reject<'a>(&'a DeviceBoundary);
+
+        impl ReadbackTarget for Reject<'_> {
+            type Output = ();
+
+            fn prepare_readback(self, _: &TensorSpec, _: &HostProvider) -> Result<HostOrtValue> {
+                let phase = *self
+                    .0
+                    .transaction
+                    .try_lock()
+                    .expect("no lock during allocation");
+                assert!(matches!(
+                    phase,
+                    DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch
+                ));
+                Err(kernel_error("readback allocation refused by fixture"))
+            }
+
+            fn finish(self, _: HostOrtValue) {
+                unreachable!("failed readback was published")
+            }
+        }
+
+        let boundary = shared.runtime.device.as_ref().unwrap();
+        let contract = shared.ports.device().unwrap().static_partition().unwrap();
+        for state in [
+            DeviceTransaction::PendingDispatch,
+            DeviceTransaction::Quarantined,
+            DeviceTransaction::Idle,
+        ] {
+            *boundary.transaction.lock().unwrap() = state;
+            let error = execute_prepared_device(
+                shared,
+                contract,
+                vec![PluginDeviceInput::Host(&[0; 4])],
+                &[0],
+                Reject(boundary),
+                &mut PluginDevicePorts::default(),
+            )
+            .err()
+            .expect("readback must decline")
+            .to_string();
+            let reason = if state == DeviceTransaction::Idle {
+                "readback allocation refused by fixture".to_owned()
+            } else {
+                format!("{state:?}")
+            };
+            assert!(error.contains(&reason), "{error}");
+            assert_eq!(*boundary.transaction.lock().unwrap(), state);
+        }
+    }
 
     #[cfg(any(unix, windows))]
     #[test]
@@ -3918,6 +3986,11 @@ mod tests {
                 })),
             })
         };
+        for stream_aware in [false, true] {
+            let device = DeviceBoundary::new(memory, stream_aware, DeviceAccess::Resident);
+            let owner = Arc::new(runtime(&mut factory, &mut ep, Some(device)));
+            check_readback_admission(&shared(owner, 0));
+        }
         let boundary = || Some(DeviceBoundary::new(memory, true, DeviceAccess::Resident));
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {

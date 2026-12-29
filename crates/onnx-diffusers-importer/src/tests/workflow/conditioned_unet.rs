@@ -168,10 +168,10 @@ fn check_video_prediction(actual: &[f32], expected: &[f32], compute: VideoComput
     assert_eq!(actual.len(), expected.len());
     let mut error = 0.;
     let mut energy = 0.;
-    for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-        if matches!(compute, VideoCompute::Float32) {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+    if matches!(compute, VideoCompute::Float32) {
+        assert_reference(actual, expected, 5e-5, format_args!("{case}"));
+    }
+    for (a, e) in actual.iter().zip(expected) {
         error += (a - e).powi(2);
         energy += e.powi(2);
     }
@@ -1031,9 +1031,7 @@ fn independent_audio_contexts() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 2, 4]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
         for dims in [
             json!([[null, 6, 8], [null, 7, 8]]),
             json!([[null, 6], [null, 6]]),

@@ -2660,18 +2660,31 @@ fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
 fn run_native_inputs(g: Graph, data: &[&[f32]], typed: Option<&[u8]>) -> Vec<Vec<f32>> {
     run_native_policy(g, data, typed, GroupNorm::Strict)
 }
+impl From<GroupNorm> for Normalization {
+    fn from(group: GroupNorm) -> Self {
+        Self {
+            group,
+            ..Default::default()
+        }
+    }
+}
+impl GroupNorm {
+    fn plan(self, g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
+        Normalization::from(self).plan(g)
+    }
+}
 fn run_native_policy(
     g: Graph,
     data: &[&[f32]],
     typed: Option<&[u8]>,
-    group_norm: GroupNorm,
+    normalization: impl Into<Normalization>,
 ) -> Vec<Vec<f32>> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     assert_eq!(data.len() + usize::from(typed.is_some()), g.inputs().len());
     let k = crate::AneExecutionProvider {
         allow_fp16_compute: true,
-        group_norm,
+        normalization: normalization.into(),
         ..Default::default()
     }
     .compile_fp32_with_fp16_compute(&g)
@@ -3621,17 +3634,20 @@ fn group_norm_precision_is_opt_in_and_preserves_explicit_stash() {
 fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     use nxrt_ep_api::{EpConfig, ExecutionProvider};
     let mut provider = crate::AneExecutionProvider::default();
-    let config = EpConfig {
-        options: [("allow_fp16_group_norm".into(), "1".into())].into(),
-    };
-    assert!(
-        provider
-            .initialize(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("requires ep.ane.allow_fp16_compute")
-    );
+    for key in ["allow_fp16_group_norm", "stabilize_short_norm"] {
+        let config = EpConfig {
+            options: [(key.into(), "1".into())].into(),
+        };
+        assert!(
+            provider
+                .initialize(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("requires ep.ane.allow_fp16_compute")
+        );
+    }
     for key in [
+        "stabilize_short_norm",
         "allow_fp16_compute",
         "allow_fp16_group_norm",
         "require_cached_model",
@@ -5430,33 +5446,95 @@ fn native_widened_gemm_preserves_weight_order() {
     assert!(build(&g).is_err());
 }
 
-#[test]
-#[ignore = "requires Apple Neural Engine"]
-fn native_layer_norm_broadcasts_one_scale_across_rows() {
+fn row_norm(kind: &str, rows: usize, width: usize) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Float32, static_shape([1, 3, 16]));
+    let shape = [1, rows, width];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
     g.add_input(x);
-    let scale = weight(&mut g, DataType::Float32, &[1], &[0.5f32]);
-    let bias = weight(&mut g, DataType::Float32, &[16], &[0.125f32; 16]);
+    let (gain, offset) = if kind == "LayerNormalization" {
+        (1, width)
+    } else {
+        (rows, rows)
+    };
+    let scale = weight(&mut g, DataType::Float32, &[gain], &vec![0.5f32; gain]);
+    let bias = weight(
+        &mut g,
+        DataType::Float32,
+        &[offset],
+        &vec![0.125f32; offset],
+    );
     let y = op(
         &mut g,
-        "LayerNormalization",
+        kind,
         &[x, scale, bias],
-        &[1, 3, 16],
+        &shape,
         &[("epsilon", Attribute::Float(1e-6))],
     );
     g.set_outputs(vec![y]);
-    let data = (0..48)
-        .map(|i| ((i * 7) % 17) as f32 / 16. + (i / 16) as f32)
+    g
+}
+
+#[test]
+fn short_row_norm_limits_mean_recovery_to_small_reductions() {
+    for kind in ["LayerNormalization", "InstanceNormalization"] {
+        for width in [32, 33] {
+            let policy = Normalization {
+                stabilize_short: true,
+                ..Default::default()
+            };
+            let p = policy.plan(&row_norm(kind, 3, width)).unwrap();
+            let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+            let ops = program.operations();
+            assert_eq!(
+                ops.iter().filter(|op| *op == "reduce_min").count(),
+                usize::from(width == 32)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_row_norm_broadcasts_scale_and_recovers_small_differences() {
+    let data = (0..112)
+        .map(|i| match i / 16 {
+            3 => 2048. + (i % 2) as f32 * 2.,
+            4 => -16. - (i % 2) as f32 / 64.,
+            5 => {
+                if i % 16 == 0 {
+                    -65504.
+                } else {
+                    65504.
+                }
+            }
+            6 => 1. + (i % 2) as f32 / 1024.,
+            _ => ((i * 7) % 17) as f32 / 16. + (i / 16) as f32,
+        })
         .collect::<Vec<_>>();
-    let out = run_native(g, &[&data]);
-    for (row, result) in data.chunks_exact(16).zip(out[0].chunks_exact(16)) {
-        let mean = row.iter().sum::<f32>() / 16.;
-        let var = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 16.;
-        for (v, y) in row.iter().zip(result) {
-            let expected = 0.5 * (v - mean) / (var + 1e-6).sqrt() + 0.125;
-            assert!((expected - y).abs() < 0.003, "{expected} vs {y}");
+    for kind in ["LayerNormalization", "InstanceNormalization"] {
+        for (stabilize_short, rows) in [(false, 3), (true, 7)] {
+            let data = &data[..rows * 16];
+            let out = run_native_policy(
+                row_norm(kind, rows, 16),
+                &[data],
+                None,
+                Normalization {
+                    stabilize_short,
+                    ..Default::default()
+                },
+            );
+            for (row, result) in data.chunks_exact(16).zip(out[0].chunks_exact(16)) {
+                let mean = row.iter().sum::<f32>() / 16.;
+                let var = row.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 16.;
+                for (v, y) in row.iter().zip(result) {
+                    let expected = 0.5 * (v - mean) / (var + 1e-6).sqrt() + 0.125;
+                    assert!(
+                        (expected - y).abs() < 0.003,
+                        "{kind} {row:?}: {expected} vs {y}"
+                    );
+                }
+            }
         }
     }
 }
@@ -5932,6 +6010,26 @@ fn native_rms_scalar_matches_last_axis_reference() {
             for (&v, &actual) in x.iter().zip(y) {
                 assert!((v / rms * scale - actual).abs() < 0.003);
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_rms_handles_extreme_and_ordinary_rows_together() {
+    let data: Vec<f32> = [0., 0.001, 0.5, 256., 1024., 65504.]
+        .into_iter()
+        .flat_map(|v| [v, -v, v * 0.5, -v * 0.25, 0., 0., 0., 0.])
+        .collect();
+    let out = run_native(scaled_rms(&[8], -0.5), &[&data]);
+    for (x, y) in data.chunks_exact(8).zip(out[0].chunks_exact(8)) {
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / 8. + 1e-6).sqrt();
+        for (&v, &actual) in x.iter().zip(y) {
+            let expected = -0.5 * v / rms;
+            assert!(
+                (actual - expected).abs() < 0.005,
+                "{x:?}: {actual} vs {expected}"
+            );
         }
     }
 }
