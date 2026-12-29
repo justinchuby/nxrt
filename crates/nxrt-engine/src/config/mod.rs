@@ -894,6 +894,8 @@ pub struct EngineConfig {
     /// at load, including external weights. This does not enable session
     /// file export. Use a private directory or set the disk budget to zero
     /// for RAM-only reuse.
+    /// Explicitly scoped sessions can persist KV derived from frozen request
+    /// inputs. Only matching conditioning in the same scope can reuse it.
     pub kv_cache_dir: Option<PathBuf>,
     /// Maximum hot RAM bytes for the tiered prefix block cache (`None` reads
     /// `NXRT_KV_CACHE_RAM_BYTES` or defaults to 2 GiB when `kv_cache_dir`

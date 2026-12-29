@@ -2616,14 +2616,14 @@ pub(super) mod fixed_slot_tests {
         let governor = nxrt_memory_governor::LedgerGovernor::new(
             nxrt_memory_governor::LeaseLedger::new(0, 1 << 20, 0),
         );
-        let (block, _lease) = peer.export_tiered_prefix_block(Some("hybrid"), &governor)?;
+        let (block, _lease) = peer.export_tiered_prefix_block(None, Some("hybrid"), &governor)?;
         let before = active.past["past"].as_bytes().to_vec();
         let counter = active.past["counter"].as_bytes().to_vec();
         let address = active.past["past"].as_bytes().as_ptr();
         let mut undo = active.capture_host_past_checkpoint().unwrap();
         assert!(undo.full_past().is_none());
         let err = peer
-            .import_tiered_prefix_block(&block, Some(&mut undo))
+            .import_tiered_prefix_block(&block, None, Some(&mut undo))
             .unwrap_err();
         assert!(err.to_string().contains("original append boundary"));
 
@@ -2632,7 +2632,7 @@ pub(super) mod fixed_slot_tests {
         let pressure =
             scope.reserve_external(1 << 20, crate::ProcessorAllocationRole::SemanticState)?;
         let refused = active
-            .import_tiered_prefix_block(&block, Some(&mut undo))
+            .import_tiered_prefix_block(&block, None, Some(&mut undo))
             .unwrap_err();
         assert!(refused.is::<nxrt_memory_api::MemoryError>(), "{refused:#}");
         assert!(undo.full_past().is_none());
@@ -2641,7 +2641,7 @@ pub(super) mod fixed_slot_tests {
         assert_eq!(active.past["counter"].as_bytes(), counter);
         drop(pressure);
 
-        active.import_tiered_prefix_block(&block, Some(&mut undo))?;
+        active.import_tiered_prefix_block(&block, None, Some(&mut undo))?;
         assert!(undo.full_past().is_some());
         assert_eq!(active.current_len(), 4);
         assert_eq!(active.past["past"].as_bytes(), peer.past["past"].as_bytes());

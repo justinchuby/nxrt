@@ -2890,7 +2890,6 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             || slot.current_len() != 0
             || cache.rows[row].is_some()
             || prompt_tokens.len() <= cache.store.block_tokens()
-            || !self.session.supports_tiered_prefix_blocks()
         {
             return Ok(0);
         }
@@ -2905,7 +2904,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             let matched = block.token_len;
             match self
                 .session
-                .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, None))
+                .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, None, None))
             {
                 Ok(()) => {
                     cache.store.record_restored_tokens(matched);
@@ -3007,6 +3006,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                         cache.rows[row] = crate::native_decode::StagedPrefixBlock::capture(
                             s,
                             cache.store.clone(),
+                            None,
                             *hash,
                             sidecar.as_deref(),
                             &cache.memory,

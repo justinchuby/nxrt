@@ -39,19 +39,19 @@ impl StagedPrefixBlock {
     pub(crate) fn capture(
         native: &mut NativeDecodeSession,
         store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
+        scope: Option<crate::PrefixCacheScope>,
         hash: nxrt_kv::PrefixBlockHash,
         sidecar_sig: Option<&str>,
         memory: &dyn nxrt_memory_governor::MemoryGovernor,
     ) -> Option<Self> {
-        let staged =
-            native
-                .export_tiered_prefix_block(sidecar_sig, memory)
-                .map(|(block, lease)| Self {
-                    store,
-                    hash,
-                    block,
-                    lease,
-                });
+        let staged = native
+            .export_tiered_prefix_block(scope, sidecar_sig, memory)
+            .map(|(block, lease)| Self {
+                store,
+                hash,
+                block,
+                lease,
+            });
         match staged {
             Ok(entry) => Some(entry),
             Err(error) => {
@@ -76,6 +76,7 @@ impl StagedPrefixBlock {
 
 const KV_CODEC_MAGIC: &[u8; 4] = b"NKV1";
 const REC_CODEC_MAGIC: &[u8; 4] = b"NRC1";
+const CONDITIONED_MAGIC: &[u8; 4] = b"NXC1";
 const MAX_CODEC_TENSORS: usize = 8_192;
 const MAX_CODEC_RANK: usize = 16;
 const MAX_CODEC_NAME_BYTES: usize = 4_096;
@@ -152,22 +153,40 @@ thread_local! {
 /// allocated or copied until the combined Host reservation succeeds.
 struct FramePlan<'a> {
     magic: &'static [u8; 4],
+    binding: Option<[u8; 32]>,
     bytes: usize,
     entries: Vec<ExportEntry<'a>>,
 }
 
 struct ExportEntry<'a> {
     name: &'a str,
-    tensor: &'a nxrt_session::Tensor,
+    tensor: Source<'a>,
     active: Option<usize>,
     payload_len: usize,
 }
 
+enum Source<'a> {
+    Tensor(&'a nxrt_session::Tensor),
+    Bound(&'a mut super::DeviceIoBinding),
+}
+
+impl Source<'_> {
+    fn layout(&self) -> (DataType, &[usize]) {
+        match self {
+            Self::Tensor(tensor) => (tensor.dtype, &tensor.shape),
+            Self::Bound(binding) => (binding.dtype, binding.logical_shape()),
+        }
+    }
+}
+
 impl<'a> FramePlan<'a> {
-    fn new(magic: &'static [u8; 4]) -> Self {
+    fn new(magic: &'static [u8; 4], binding: Option<[u8; 32]>) -> Self {
         Self {
             magic,
-            bytes: magic.len() + size_of::<u32>(),
+            binding,
+            bytes: magic.len()
+                + size_of::<u32>()
+                + binding.map_or(0, |id| CONDITIONED_MAGIC.len() + id.len()),
             entries: Vec::new(),
         }
     }
@@ -175,38 +194,38 @@ impl<'a> FramePlan<'a> {
     fn push(
         &mut self,
         name: &'a str,
-        tensor: &'a nxrt_session::Tensor,
+        tensor: Source<'a>,
         active: Option<usize>,
     ) -> anyhow::Result<()> {
-        let shape = &tensor.shape;
+        let (dtype, shape) = tensor.layout();
         anyhow::ensure!(
             self.entries.len() < MAX_CODEC_TENSORS
                 && name.len() <= MAX_CODEC_NAME_BYTES
                 && shape.len() <= MAX_CODEC_RANK,
             "tiered prefix tensor '{name}' exceeds codec limits for count, name or rank. Reduce the checkpoint inventory"
         );
+        if let Source::Tensor(t) = &tensor {
+            anyhow::ensure!(
+                t.layout.is_contiguous(shape),
+                "tiered prefix tensor '{name}' must be contiguous for export"
+            );
+        }
         anyhow::ensure!(
-            tensor.layout.is_contiguous(shape),
-            "tiered prefix tensor '{name}' must be contiguous for export"
+            dtype.bit_size() > 0,
+            "tiered prefix tensor '{name}' has unsupported dtype {dtype:?}"
         );
-        anyhow::ensure!(
-            tensor.dtype.bit_size() > 0,
-            "tiered prefix tensor '{name}' has unsupported dtype {:?}",
-            tensor.dtype
-        );
-        let full = nxrt_ir::checked_expected_bytes(tensor.dtype, shape).with_context(|| {
+        let full = nxrt_ir::checked_expected_bytes(dtype, shape).with_context(|| {
             format!("tiered prefix tensor '{name}' shape overflows the host address space")
         })?;
         let payload_len = if let Some(rows) = active {
-            let &[b, h, cap, d] = shape.as_slice() else {
+            let &[b, h, cap, d] = shape else {
                 bail!("trimmed KV tensor '{name}' must be rank-4, got {shape:?}");
             };
             anyhow::ensure!(
-                rows > 0 && rows <= cap && !tensor.dtype.is_sub_byte(),
-                "tiered prefix tensor '{name}' needs byte-aligned rows within capacity {cap}, got {rows} rows at {:?}",
-                tensor.dtype
+                rows > 0 && rows <= cap && !dtype.is_sub_byte(),
+                "tiered prefix tensor '{name}' needs byte-aligned rows within capacity {cap}, got {rows} rows at {dtype:?}"
             );
-            nxrt_ir::checked_expected_bytes(tensor.dtype, &[b, h, rows, d])
+            nxrt_ir::checked_expected_bytes(dtype, &[b, h, rows, d])
                 .with_context(|| format!("trimmed KV tensor '{name}' payload size overflow"))?
         } else {
             full
@@ -232,6 +251,10 @@ impl<'a> FramePlan<'a> {
         let mut out = Vec::new();
         out.try_reserve_exact(self.bytes)
             .context("allocate admitted tiered prefix frame")?;
+        if let Some(id) = self.binding {
+            out.extend_from_slice(CONDITIONED_MAGIC);
+            out.extend_from_slice(&id);
+        }
         out.extend_from_slice(self.magic);
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for ExportEntry {
@@ -243,13 +266,33 @@ impl<'a> FramePlan<'a> {
         {
             out.extend_from_slice(&(name.len() as u32).to_le_bytes());
             out.extend_from_slice(name.as_bytes());
-            out.push(tensor.dtype as u8);
-            out.push(tensor.shape.len() as u8);
-            for &d in &tensor.shape {
+            let (dtype, shape) = tensor.layout();
+            out.push(dtype as u8);
+            out.push(shape.len() as u8);
+            for &d in shape {
                 out.extend_from_slice(&(d as u64).to_le_bytes());
             }
             out.extend_from_slice(&(active.unwrap_or(0) as u64).to_le_bytes());
             out.extend_from_slice(&(payload_len as u64).to_le_bytes());
+            let tensor = match tensor {
+                Source::Tensor(tensor) => tensor,
+                Source::Bound(binding) => {
+                    let len = binding.logical_shape()[2];
+                    let (blocks, capacity, width) = super::cpu::live_kv_geometry(binding, len)?;
+                    let span = len * width;
+                    anyhow::ensure!(
+                        span > 0 && blocks * span == payload_len,
+                        "CPU prefix shape changed for '{name}'. Recompute the prefix"
+                    );
+                    for head in 0..blocks {
+                        let start = out.len();
+                        out.resize(start + span, 0);
+                        binding
+                            .read_bytes_range_into(head * capacity * width, &mut out[start..])?;
+                    }
+                    continue;
+                }
+            };
             let raw = tensor.as_bytes();
             if let Some(rows) = active {
                 if payload_len == 0 {
@@ -292,8 +335,19 @@ struct DecodedTensorEntry<'a> {
 fn read_tensor_entries<'a>(
     bytes: &'a [u8],
     expected_magic: &[u8; 4],
+    binding: Option<[u8; 32]>,
 ) -> anyhow::Result<Vec<DecodedTensorEntry<'a>>> {
     let mut cur = Cursor::new(bytes);
+    let actual = if bytes.starts_with(CONDITIONED_MAGIC) {
+        cur.read_exact(CONDITIONED_MAGIC.len())?;
+        Some(cur.read_exact(32)?)
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        actual == binding.as_ref().map(|id| id.as_slice()),
+        "tiered prefix conditioning or scope differs from the active request. Recompute the prefix with matching inputs"
+    );
     let magic = cur.read_exact(4)?;
     anyhow::ensure!(
         magic == expected_magic,
@@ -350,15 +404,18 @@ impl NativeDecodeSession {
     }
 
     /// Whether this decoder can safely export and import tiered RAM+SSD prefix
-    /// blocks (host-accessible past map, no unencoded CPU-KV side tables, and
+    /// blocks (host-accessible past map and live CPU binding rows, and
     /// no opaque node states). Hybrid recurrent (GDN/Conv/PLE) and compressed
     /// attention (QSA pooled indexer records + carries) live in `self.past`
     /// and are stored verbatim in the exact-boundary recurrent sidecar.
-    pub(crate) fn supports_tiered_prefix_blocks(&mut self) -> bool {
+    pub(crate) fn supports_tiered_prefix_blocks(
+        &mut self,
+        scope: Option<crate::PrefixCacheScope>,
+    ) -> bool {
         let ok = self.supports_past_snapshots()
-            && self.cpu_kv.is_none()
             && self.has_semantic_node_state().is_ok_and(|has| !has)
-            && self.conditioning_identity.is_none();
+            && self.request_conditioning_matches_materialized()
+            && (self.conditioning_identity.is_none() || scope.is_some());
         if !ok {
             tracing::debug!(
                 supports_past_snapshots = self.supports_past_snapshots(),
@@ -368,6 +425,17 @@ impl NativeDecodeSession {
             );
         }
         ok
+    }
+
+    // A frozen input can be private even if two requests have equal tokens.
+    // Bind the same scoped identity to the index and both physical frames.
+    fn tiered_binding(&self, scope: Option<crate::PrefixCacheScope>) -> Option<[u8; 32]> {
+        let identity = self.conditioning_identity?;
+        let mut hash = Sha256::new();
+        hash.update(b"nxrt.native.scoped-conditioning.v1");
+        hash.update(scope?.as_bytes());
+        hash.update(identity.bytes());
+        Some(hash.finalize().into())
     }
 
     /// Whether `name` is structurally proven to be a fixed-capacity attention
@@ -418,7 +486,12 @@ impl NativeDecodeSession {
         scope: Option<crate::PrefixCacheScope>,
     ) -> (Vec<u8>, Option<String>) {
         let mut ns = Sha256::new();
-        ns.update(b"nxrt-native-tiered-prefix-v2");
+        if let Some(binding) = self.tiered_binding(scope) {
+            ns.update(b"nxrt-native-conditioned-prefix-v1");
+            ns.update(binding);
+        } else {
+            ns.update(b"nxrt-native-tiered-prefix-v2");
+        }
         for identity in [
             scope.as_ref().map(crate::PrefixCacheScope::as_bytes),
             model.content.as_ref(),
@@ -469,12 +542,15 @@ impl NativeDecodeSession {
 
     /// Compute the SHA-256 block chain for `tokens` scoped to this decoder.
     pub(crate) fn tiered_prefix_block_chain(
-        &self,
+        &mut self,
         model: TieredPrefixIdentity,
         scope: Option<crate::PrefixCacheScope>,
         tokens: &[u32],
         block_tokens: usize,
     ) -> (Vec<(usize, nxrt_kv::PrefixBlockHash)>, Option<String>) {
+        if !self.supports_tiered_prefix_blocks(scope) {
+            return (Vec::new(), None);
+        }
         let (ns, sig) = self.tiered_prefix_identity(model, scope);
         (compute_prefix_block_chain(&ns, tokens, block_tokens), sig)
     }
@@ -483,13 +559,14 @@ impl NativeDecodeSession {
     /// active-trimmed KV block + optional exact-boundary recurrent sidecar.
     pub(crate) fn export_tiered_prefix_block(
         &mut self,
+        scope: Option<crate::PrefixCacheScope>,
         sidecar_sig: Option<&str>,
         memory: &dyn nxrt_memory_governor::MemoryGovernor,
     ) -> anyhow::Result<(TieredPrefixBlock, nxrt_memory_governor::MemoryLease)> {
         use crate::engine::Holder;
         anyhow::ensure!(
-            self.supports_tiered_prefix_blocks(),
-            "decoder does not support tiered prefix block export"
+            self.supports_tiered_prefix_blocks(scope),
+            "tiered prefix export requires complete Host state and matching inputs. Use an explicit reuse scope for conditioned requests or skip caching"
         );
         anyhow::ensure!(
             self.current_len > 0,
@@ -499,17 +576,28 @@ impl NativeDecodeSession {
         let recurrent = self.sidecar_state_names();
         let mut names: Vec<_> = self.past.keys().collect();
         names.sort_unstable();
-        let mut kv = FramePlan::new(KV_CODEC_MAGIC);
-        let mut rec = FramePlan::new(REC_CODEC_MAGIC);
+        let binding = self.tiered_binding(scope);
+        let mut kv = FramePlan::new(KV_CODEC_MAGIC, binding);
+        let mut rec = FramePlan::new(REC_CODEC_MAGIC, binding);
         for name in names {
             let tensor = &self.past[name];
             if recurrent.contains(name) {
-                rec.push(name, tensor, None)?;
+                rec.push(name, Source::Tensor(tensor), None)?;
             } else {
                 let active = (self.is_trimmable_fixed_kv(name, &tensor.shape)
                     && tensor.shape[2] > self.current_len)
                     .then_some(self.current_len);
-                kv.push(name, tensor, active)?;
+                kv.push(name, Source::Tensor(tensor), active)?;
+            }
+        }
+        if let Some(cpu) = &mut self.cpu_kv {
+            for (name, binding) in cpu.prefix_bindings() {
+                anyhow::ensure!(
+                    binding.logical_shape().get(2) == Some(&self.current_len)
+                        && !self.past.contains_key(name),
+                    "CPU prefix binding '{name}' is stale or duplicated. Recompute the prefix"
+                );
+                kv.push(name, Source::Bound(binding), None)?;
             }
         }
         let rec = (!rec.entries.is_empty()).then_some(rec);
@@ -543,11 +631,12 @@ impl NativeDecodeSession {
     pub(crate) fn import_tiered_prefix_block(
         &mut self,
         block: &TieredPrefixBlock,
+        scope: Option<crate::PrefixCacheScope>,
         append_undo: Option<&mut NativeHostPastCheckpoint>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.supports_tiered_prefix_blocks(),
-            "decoder does not support tiered prefix block import"
+            self.supports_tiered_prefix_blocks(scope),
+            "tiered prefix import requires complete Host state and matching inputs. Use an explicit reuse scope for conditioned requests or recompute the prefix"
         );
         anyhow::ensure!(
             block.token_len > 0,
@@ -560,9 +649,10 @@ impl NativeDecodeSession {
                 block.token_len
             );
         }
-        let kv_entries = read_tensor_entries(&block.kv_bytes, KV_CODEC_MAGIC)?;
+        let binding = self.tiered_binding(scope);
+        let mut kv_entries = read_tensor_entries(&block.kv_bytes, KV_CODEC_MAGIC, binding)?;
         let rec_entries = match &block.recurrent_sidecar {
-            Some(bytes) => read_tensor_entries(bytes, REC_CODEC_MAGIC)?,
+            Some(bytes) => read_tensor_entries(bytes, REC_CODEC_MAGIC, binding)?,
             None => Vec::new(),
         };
 
@@ -710,19 +800,51 @@ impl NativeDecodeSession {
         // An append checkpoint may retain only the addresses of writable
         // KV rows. A block replaces those rows, so keep the original map
         // intact and transfer it to the checkpoint only on successful import.
-        let upgrade = append_undo.filter(|undo| undo.full_past().is_none());
+        let upgrade =
+            append_undo.filter(|undo| self.cpu_kv.is_some() || undo.full_past().is_none());
         if let Some(undo) = &upgrade {
             anyhow::ensure!(
                 std::sync::Arc::ptr_eq(&undo.origin, &self.physical_output_origin)
                     && undo.len == self.current_len
+                    && undo.replaced_cpu.is_none()
                     && undo.len <= block.token_len,
                 "tiered prefix replacement requires the original append boundary and a covering block; retry from the committed decoder state"
             );
         }
 
+        // CPU bindings and ordinary tensors use the same wire layout. A worker
+        // can choose either representation independently of the publisher.
+        let staged_cpu = if let Some(cpu) = &mut self.cpu_kv {
+            let ports: std::collections::HashMap<_, _> = kv_entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry))
+                .collect();
+            let next = cpu.stage_prefix(&self.session, block.token_len, |name, dtype, shape| {
+                let entry = ports.get(name).with_context(|| {
+                    format!("missing CPU prefix port '{name}'. Recompute the prefix")
+                })?;
+                anyhow::ensure!(
+                    entry.dtype == dtype
+                        && entry.full_shape == shape
+                        && entry.active_axis2.is_none(),
+                    "CPU prefix port '{name}' differs from its binding. Recompute the prefix"
+                );
+                Ok(entry.payload)
+            })?;
+            let bound: HashSet<_> = next
+                .state_layout()
+                .map(|(pair, _, _)| pair.1.as_str())
+                .collect();
+            kv_entries.retain(|entry| !bound.contains(entry.name.as_str()));
+            Some(next)
+        } else {
+            None
+        };
+
         // Preflight in-place writability across ALL existing tensors before
         // touching a single byte so a failure can never leave mixed state.
-        let mut can_overwrite_in_place = upgrade.is_none()
+        let mut can_overwrite_in_place = staged_cpu.is_none()
+            && upgrade.is_none()
             && self.past.has_exclusive_entries()
             && self.past.len() == kv_entries.len() + rec_entries.len()
             && kv_entries.iter().chain(rec_entries.iter()).all(|entry| {
@@ -811,8 +933,10 @@ impl NativeDecodeSession {
         let next_past = pending.finish()?;
         self.release_step_transient_buffers();
         let previous = std::mem::replace(&mut self.past, next_past);
+        let previous_cpu = std::mem::replace(&mut self.cpu_kv, staged_cpu);
         if let Some(undo) = upgrade {
             undo.state = HostPastCheckpointState::Full(previous);
+            undo.replaced_cpu = previous_cpu.map(Box::new);
         }
         self.current_len = block.token_len;
         self.kv_dirty_rows = usize::MAX;
@@ -830,7 +954,7 @@ mod tests {
         let mut crafted = Vec::new();
         crafted.extend_from_slice(KV_CODEC_MAGIC);
         crafted.extend_from_slice(&u32::MAX.to_le_bytes());
-        let err = read_tensor_entries(&crafted, KV_CODEC_MAGIC)
+        let err = read_tensor_entries(&crafted, KV_CODEC_MAGIC, None)
             .err()
             .expect("crafted u32::MAX count must be rejected before allocation");
         assert!(
@@ -843,7 +967,7 @@ mod tests {
         huge_name.extend_from_slice(&1u32.to_le_bytes());
         huge_name.extend_from_slice(&u32::MAX.to_le_bytes());
         huge_name.resize(64, 0u8);
-        let err = read_tensor_entries(&huge_name, KV_CODEC_MAGIC)
+        let err = read_tensor_entries(&huge_name, KV_CODEC_MAGIC, None)
             .err()
             .expect("crafted u32::MAX tensor name length must be rejected");
         assert!(

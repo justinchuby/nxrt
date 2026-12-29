@@ -133,6 +133,53 @@ fn check_lora_turn(
 }
 
 #[test]
+fn scoped_conditioned_prefix_reuses_only_matching_lora_across_loads() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let base = root.path().join("base.gguf");
+    let adapter = root.path().join("adapter.gguf");
+    std::fs::write(&base, oracle::Fixture::new(12, vec![2, 4, 6]).bare_container())?;
+    let (bytes, a, b) = gguf_q_lora_factors("blk.0.attn_q.weight", 12);
+    std::fs::write(&adapter, bytes)?;
+    let open = || {
+        let mut cfg = gguf_lora_config(&adapter, false);
+        cfg.kv_cache_dir = Some(root.path().join("prefix"));
+        cfg.kv_cache_block_tokens = Some(2);
+        cfg.kv_cache_ram_bytes = Some(1 << 20);
+        cfg.kv_cache_disk_bytes = Some(1 << 20);
+        Engine::from_dir(&base, cfg)
+    };
+    let run = |engine: &mut Engine, domain, scale, hit| -> anyhow::Result<()> {
+        let id = engine.create_native_session_in_scope(crate::PrefixCacheScope::new([domain; 32]))?;
+        let result = engine.generate_in_session(id, gguf_lora_request(Some(scale)))?;
+        assert_eq!(result.prefix_cache_hit_len, hit, "scope {domain}, scale {scale}");
+        check_lora_turn(engine, &gguf_q_lora_scalar(scale, &a, &b), vec![1, 3, 2], &result);
+        engine.close_session(id)?;
+        Ok(())
+    };
+
+    let mut engine = open()?;
+    run(&mut engine, 1, 1., 0)?;
+    assert_eq!(engine.tiered_prefix_cache_stats().unwrap().puts, 1);
+    run(&mut engine, 1, 1., 2)?;
+    run(&mut engine, 1, -1., 0)?;
+    run(&mut engine, 2, 1., 0)?;
+    run(&mut engine, 1, 0., 0)?;
+    engine.flush_tiered_prefix_cache();
+    let stats = engine.tiered_prefix_cache_stats().unwrap();
+    assert_eq!(stats.ram_hits, 1);
+    assert_eq!(stats.ssd_blocks, 4);
+    drop(engine);
+
+    let mut reloaded = open()?;
+    run(&mut reloaded, 1, -1., 2)?;
+    run(&mut reloaded, 1, 1., 2)?;
+    let stats = reloaded.tiered_prefix_cache_stats().unwrap();
+    assert_eq!(stats.ssd_hits, 2);
+    assert_eq!(stats.restored_tokens, 4);
+    Ok(())
+}
+
+#[test]
 fn dormant_lora_fork_reuses_only_matching_conditioning() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let base = root.path().join("original.gguf");

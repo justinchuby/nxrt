@@ -1317,7 +1317,7 @@ fn persistent_prefix_tracks_external_weights_without_enabling_state_files() -> a
                 .native_session
                 .as_mut()
                 .unwrap()
-                .supports_tiered_prefix_blocks()
+                .supports_tiered_prefix_blocks(None)
         );
         let id = engine.create_session()?;
         let result =
@@ -1594,7 +1594,7 @@ fn tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar() -> anyhow
             .native_session
             .as_mut()
             .unwrap()
-            .supports_tiered_prefix_blocks()
+            .supports_tiered_prefix_blocks(None)
     );
     for _ in 0..2 {
         let id = engine.create_session()?;
@@ -1622,7 +1622,7 @@ fn tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing() -> anyhow::R
     let export = |session: &mut crate::native_decode::NativeDecodeSession, bytes| {
         let ledger = LeaseLedger::new(0, bytes, 0);
         let memory = LedgerGovernor::new(ledger.clone());
-        let result = session.export_tiered_prefix_block(Some("hybrid"), &memory);
+        let result = session.export_tiered_prefix_block(None, Some("hybrid"), &memory);
         (ledger, result)
     };
     let (_, baseline) = export(native, 4 << 20);
@@ -1664,7 +1664,7 @@ fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyho
     engine.generate_in_session(id, request(vec![1, 2, 3, 4, 5], SessionPromptMode::Full))?;
     let native = engine.native_session.as_mut().unwrap();
     let (mut block, _lease) =
-        native.export_tiered_prefix_block(Some("hybrid"), engine.governor.memory())?;
+        native.export_tiered_prefix_block(None, Some("hybrid"), engine.governor.memory())?;
     let expected = native.snapshot_past()?.host_contents();
     exchange_frame_contents(&mut block);
     engine.generate_in_session(id, request(vec![1, 2, 3], SessionPromptMode::Full))?;
@@ -1672,16 +1672,22 @@ fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyho
     let before = native.snapshot_past()?.host_contents();
     let len = native.current_len();
     assert_ne!(len, block.token_len);
-    let err = native.import_tiered_prefix_block(&block, None).unwrap_err();
+    let err = native
+        .import_tiered_prefix_block(&block, None, None)
+        .unwrap_err();
     assert!(err.to_string().contains("sidecar"), "{err}");
     assert_eq!(native.current_len(), len);
     assert!(native.snapshot_past()?.host_contents() == before);
     exchange_frame_contents(&mut block);
     let valid = std::mem::take(&mut block.token_len);
-    assert!(native.import_tiered_prefix_block(&block, None).is_err());
+    assert!(
+        native
+            .import_tiered_prefix_block(&block, None, None)
+            .is_err()
+    );
     assert_eq!(native.current_len(), len);
     block.token_len = valid;
-    native.import_tiered_prefix_block(&block, None)?;
+    native.import_tiered_prefix_block(&block, None, None)?;
     assert_eq!(native.current_len(), block.token_len);
     assert!(native.snapshot_past()?.host_contents() == expected);
     Ok(())
@@ -1706,7 +1712,7 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
     let store = tiered_store(&engine, &cache)?;
     let (chain, sig) = engine
         .native_session
-        .as_ref()
+        .as_mut()
         .unwrap()
         .tiered_prefix_block_chain(
             engine.tiered_prefix_identity,
@@ -1722,7 +1728,7 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
             .native_session
             .as_mut()
             .unwrap()
-            .export_tiered_prefix_block(sig.as_deref(), engine.governor.memory())?;
+            .export_tiered_prefix_block(None, sig.as_deref(), engine.governor.memory())?;
         assert_eq!(block.token_len, len);
         if len > 6 {
             exchange_frame_contents(&mut block);
@@ -1905,7 +1911,78 @@ fn recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix() -> 
 #[test]
 fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut engine = compressed_native_engine(dir.path(), true)?;
+    verify_cancelled_tiered_import(compressed_native_engine(dir.path(), true)?, false)
+}
+
+#[test]
+fn tiered_prefix_round_trips_between_cpu_bindings_and_tensor_rows() -> anyhow::Result<()> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let dir = tempfile::tempdir()?;
+    let open = |batch| {
+        Engine::from_dir(
+            &source,
+            EngineConfig {
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                native_decode_batch: Some(batch),
+                kv_cache_dir: Some(dir.path().join("blocks")),
+                kv_cache_block_tokens: Some(3),
+                kv_cache_disk_bytes: Some(4 << 20),
+                ..Default::default()
+            },
+        )
+    };
+    let run = |batch, len: u32, expected| -> anyhow::Result<_> {
+        let mut engine = open(batch)?;
+        let id = engine.create_session()?;
+        let result = engine
+            .generate_in_session(id, request((1..=len).collect(), SessionPromptMode::Full))?;
+        assert_eq!(result.prefix_cache_hit_len, expected);
+        let snapshot = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(snapshot.cpu_kv_snapshot().is_some(), batch == 1);
+        engine.flush_tiered_prefix_cache();
+        Ok((result.token_ids, snapshot))
+    };
+    // The first six rows come from CPU bindings. The next three complete a
+    // longer cut in tensor storage. Return to a CPU bank with padded heads.
+    run(1, 7, 0)?;
+    let (ids, _) = run(2, 10, 6)?;
+    let (restored, rows) = run(1, 10, 9)?;
+    let mut reference = open(1)?;
+    let id = reference.create_session()?;
+    let mut cold = request((1..=10).collect(), SessionPromptMode::Full);
+    cold.options.cold_start = true;
+    let fresh = reference.generate_in_session(id, cold)?;
+    assert_eq!(fresh.prefix_cache_hit_len, 0);
+    assert_eq!(fresh.token_ids, ids);
+    assert_eq!(restored, ids);
+    // Compare all live bytes against a cache-free replay with identical
+    // forward widths. One wide forward can round the final row differently.
+    let native = reference.native_session.as_mut().unwrap();
+    native.reset()?;
+    native.prefill_prefix(&[1, 2, 3, 4, 5, 6])?;
+    native.prefill_prefix(&[7, 8, 9])?;
+    native.decode(&[10], 9)?;
+    let baseline = native.snapshot_past()?;
+    assert_eq!(rows.cpu_kv_snapshot(), baseline.cpu_kv_snapshot());
+    Ok(())
+}
+
+#[test]
+fn tiered_import_cancel_restores_original_cpu_bindings() -> anyhow::Result<()> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let engine = Engine::from_dir(
+        &source,
+        EngineConfig {
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(1),
+            ..Default::default()
+        },
+    )?;
+    verify_cancelled_tiered_import(engine, true)
+}
+
+fn verify_cancelled_tiered_import(mut engine: Engine, cpu: bool) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
     let cache = dir.path().join("cache");
     engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
     let full = || request(vec![1, 2, 3, 4, 5, 6, 7], SessionPromptMode::Full);
@@ -1919,12 +1996,8 @@ fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::
     let live = engine.create_session()?;
     engine.generate_in_session(live, request(vec![1, 2, 3], SessionPromptMode::Full))?;
     let version = engine.native_session_version(live)?;
-    let before = engine
-        .native_session
-        .as_mut()
-        .unwrap()
-        .snapshot_past()?
-        .host_contents();
+    let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(before.cpu_kv_snapshot().is_some(), cpu);
     let control = crate::GenerationControl::new();
     let stop = control.clone();
     let control = control.with_checkpoint(move |boundary| {
@@ -1942,7 +2015,9 @@ fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::
     assert_eq!(engine.native_session_version(live)?, version);
     let native = engine.native_session.as_mut().unwrap();
     assert_eq!(native.current_len(), 3);
-    assert!(native.snapshot_past()?.host_contents() == before);
+    let after = native.snapshot_past()?;
+    assert!(after.host_contents() == before.host_contents());
+    assert_eq!(after.cpu_kv_snapshot(), before.cpu_kv_snapshot());
     let result = engine.generate_native_at_version(version, full(), None)?;
     assert_eq!(result.prefix_cache_hit_len, 6);
     assert_eq!(result.token_ids, expected.token_ids);

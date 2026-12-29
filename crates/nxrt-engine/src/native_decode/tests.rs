@@ -6726,16 +6726,60 @@ fn cpu_hybrid_exact_checkpoint_restores_conditioning_outputs_with_identity() -> 
 }
 
 #[test]
+fn scoped_conditioned_prefix_validates_live_inputs_before_install() -> anyhow::Result<()> {
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    let memory = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+    let domain = Some(crate::PrefixCacheScope::new([1; 32]));
+    let other = Some(crate::PrefixCacheScope::new([2; 32]));
+    let mut source = request_static_decoder();
+    let first = source.bind_request_inputs(&static_scalar(10.))?;
+    let mut writer = source.enter_request_bindings(first)?;
+    writer.decode(&[2, 3], 0)?;
+    let (block, _lease) = writer.export_tiered_prefix_block(domain, None, &memory)?;
+    assert!(
+        writer
+            .export_tiered_prefix_block(None, None, &memory)
+            .is_err()
+    );
+    drop(writer);
+    assert!(!source.supports_tiered_prefix_blocks(domain));
+
+    let mut target = request_static_decoder();
+    let changed = target.bind_request_inputs(&static_scalar(20.))?;
+    let matching = target.bind_request_inputs(&static_scalar(10.))?;
+    let mut reader = target.enter_request_bindings(changed)?;
+    reader.decode(&[5], 0)?;
+    let before = reader.snapshot_past()?;
+    let err = reader
+        .import_tiered_prefix_block(&block, domain, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("conditioning or scope"), "{err:#}");
+    assert_eq!(reader.current_len(), 1);
+    assert!(reader.snapshot_past()?.host_contents() == before.host_contents());
+    drop(reader);
+    let mut reader = target.enter_request_bindings(matching)?;
+    assert!(
+        reader
+            .import_tiered_prefix_block(&block, other, None)
+            .is_err()
+    );
+    assert_eq!(reader.current_len(), 0);
+    reader.import_tiered_prefix_block(&block, domain, None)?;
+    assert_eq!(reader.decode(&[4], 2)?.last().unwrap(), &[39.0]);
+    Ok(())
+}
+
+#[test]
 fn request_static_scope_reuses_immutable_backing_and_invalidates_conditioned_kv() {
     let mut native = request_static_decoder();
-    assert!(native.supports_tiered_prefix_blocks());
+    assert!(native.supports_tiered_prefix_blocks(None));
     let first = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
     let same = native.bind_request_inputs(&static_scalar(10.0)).unwrap();
     let different = native.bind_request_inputs(&static_scalar(20.0)).unwrap();
     assert_eq!(first.identity(), same.identity());
     assert_ne!(first.identity(), different.identity());
     let mut scope = native.enter_request_bindings(first).unwrap();
-    assert!(!scope.supports_tiered_prefix_blocks());
+    assert!(!scope.supports_tiered_prefix_blocks(None));
     let address = scope.request_bindings.as_ref().unwrap().inputs[0]
         .1
         .as_bytes()

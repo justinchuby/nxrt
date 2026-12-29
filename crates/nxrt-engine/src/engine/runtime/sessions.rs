@@ -196,6 +196,9 @@ impl Engine {
     /// this host-assigned scope. Forks inherit it and reset preserves it.
     /// Existing model, state and connector reuse checks still apply.
     /// Ordinary sessions and anonymous requests cannot hit scoped entries.
+    /// With tiered caching enabled, this also permits caching prefixes derived
+    /// from matching frozen request inputs, including adapter factors. Use a
+    /// private cache directory or disable disk storage for sensitive requests.
     /// The caller must authorize access to session IDs and explicit exports.
     pub fn create_native_session_in_scope(
         &mut self,
