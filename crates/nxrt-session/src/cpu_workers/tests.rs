@@ -114,20 +114,14 @@ fn mapped_cpu_workers_share_backing_but_not_bindings_shapes_or_outputs() {
     let root = Fixture::new();
     let mut source = model(&root, false);
     let plan = source.cpu_worker_plan().unwrap();
-    assert!(Arc::ptr_eq(
-        &plan.weights,
-        &source.exec.cpu_worker_parts().unwrap().1
-    ));
+    assert!(Arc::ptr_eq(&plan.weights, source.exec.weights()));
     let source_id = source.executor_instance_id();
     let (resources, books) = resources(1024 * 1024);
     let mut first = plan.build_worker(resources.clone()).unwrap();
     let mut second = plan.build_worker(resources.clone()).unwrap();
     assert_ne!(source_id, first.executor_instance_id());
     assert_ne!(first.executor_instance_id(), second.executor_instance_id());
-    assert!(Arc::ptr_eq(
-        &plan.weights,
-        &first.exec.cpu_worker_parts().unwrap().1
-    ));
+    assert!(Arc::ptr_eq(&plan.weights, first.exec.weights()));
     let original = run(&mut first, &[1.0, 2.0], &[0.5, -1.0]);
     assert_eq!(original.shape, &[1, 1, 2]);
     assert_eq!(original.try_as_slice_f32().unwrap(), &[2.5, 5.0]);

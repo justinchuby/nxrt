@@ -12,7 +12,8 @@ use nxrt_ep_api::{ExecutionProvider, executor_artifacts::ExecutorInstanceId};
 use std::sync::Arc;
 
 /// The region order and its workspace assignments are fixed together.
-/// Consumers may borrow the executors as a slice but cannot resize the plan.
+/// Consumers can inspect the slice. Mutable access stays with the plan
+/// so a scheduler cannot reorder executors behind the workspace assignments.
 pub(crate) struct NativeRegions {
     executors: smallvec::SmallVec<Executor, 1>,
     workspaces: nxrt_executor::selected::RegionWorkspaces,
@@ -25,6 +26,13 @@ impl NativeRegions {
             executors,
             workspaces,
         }
+    }
+
+    fn finish_pending_device_validation(&mut self) -> Result<()> {
+        for region in &mut self.executors {
+            region.finish_pending_device_validation()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn activate(
@@ -47,12 +55,6 @@ impl std::ops::Deref for NativeRegions {
     }
 }
 
-impl std::ops::DerefMut for NativeRegions {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.executors
-    }
-}
-
 /// A session recording uses the identity scheduler. A lane recording
 /// cannot be detached from the thread that owns its bindings and stream.
 pub(super) enum RecordingOwner<'a> {
@@ -65,7 +67,7 @@ impl RecordingOwner<'_> {
     /// cannot reach a recording on a different thread.
     pub(super) fn reset(self, lane: Option<&mut DeviceLane>) -> Result<bool> {
         match self {
-            Self::Session(native) => Ok(native[0].reset_device_graph()?),
+            Self::Session(native) => Ok(native.executors[0].reset_device_graph()?),
             Self::Lane(_) => lane.map_or(Ok(false), DeviceLane::retire_captures),
         }
     }
@@ -105,7 +107,7 @@ impl SessionPlan {
         let allocator = crate::HostTensorAllocator::new(owner.clone())?;
         match &mut self.routes {
             Some(routes) => routes.host_output_allocator = allocator,
-            None => self.native[0].bind_host_outputs(allocator)?,
+            None => self.native.executors[0].bind_host_outputs(allocator)?,
         }
         self.memory_owner = owner;
         Ok(())
@@ -168,7 +170,7 @@ impl SessionPlan {
     }
 
     pub(crate) fn single_mut(&mut self) -> Option<&mut Executor> {
-        self.routes.is_none().then(|| &mut self.native[0])
+        self.routes.is_none().then(|| &mut self.native.executors[0])
     }
 
     #[cfg(test)]
@@ -215,7 +217,10 @@ impl SessionPlan {
     ) -> Result<()> {
         RegionRouting::visit_region_states(
             self.routes.as_deref(),
-            self.native.iter_mut().map(RegionStateAccess::Live),
+            self.native
+                .executors
+                .iter_mut()
+                .map(RegionStateAccess::Live),
             visitor,
         )
     }
@@ -299,7 +304,7 @@ impl SessionPlan {
     }
 
     pub(crate) fn native_regions_mut(&mut self) -> std::slice::IterMut<'_, Executor> {
-        self.native.iter_mut()
+        self.native.executors.iter_mut()
     }
 
     pub(crate) fn validate_temporary_host_arena(
@@ -323,7 +328,7 @@ impl SessionPlan {
         self.validate_temporary_host_arena(funding)?;
         let ticket = crate::executor::HostArenaTicket::begin(
             self.instance_id(),
-            &mut self.native,
+            &mut self.native.executors,
             funding,
             maximum_runs,
         )?;
@@ -337,7 +342,9 @@ impl SessionPlan {
         &mut self,
         ticket: crate::HostArenaTicket,
     ) -> Result<()> {
-        ticket.0.finish(self.instance_id(), &mut self.native)?;
+        ticket
+            .0
+            .finish(self.instance_id(), &mut self.native.executors)?;
         if let Some(routes) = &mut self.routes {
             routes.private_arena = false;
         }
@@ -356,7 +363,7 @@ impl SessionPlan {
     fn prepare_context(&mut self) -> Result<()> {
         self.ensure_original_host_arena()?;
         if let RecordingOwner::Session(native) = self.recording_owner()? {
-            native[0].finish_pending_device_validation()?;
+            native.finish_pending_device_validation()?;
         }
         Ok(())
     }
@@ -598,7 +605,8 @@ impl SessionPlan {
         let Some(routes) = &mut self.routes else {
             return Ok(RecordingOwner::Session(&mut self.native));
         };
-        routes.finish_graph_boundary(&mut self.native)?;
+        routes.settle_submissions()?;
+        self.native.finish_pending_device_validation()?;
         Ok(RecordingOwner::Lane(routes))
     }
 
@@ -631,21 +639,5 @@ impl SessionPlan {
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
         self.recording_owner()?.reset(None)
-    }
-}
-
-#[cfg(test)]
-impl std::ops::Deref for SessionPlan {
-    type Target = Executor;
-
-    fn deref(&self) -> &Self::Target {
-        self.single().expect("test requires direct ports")
-    }
-}
-
-#[cfg(test)]
-impl std::ops::DerefMut for SessionPlan {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.single_mut().expect("test requires direct ports")
     }
 }
