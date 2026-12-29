@@ -1636,21 +1636,15 @@ impl<'a> ContinuousBatchManager<'a> {
                     row_index,
                     row_len..context_len,
                     row.state.prefix_cache_hit_len,
+                    self.decode.prefill_boundary(row_index),
                 );
             } else {
                 decode_rows.push((row_index, row_len));
             }
         }
 
-        if let Some(mut chunk) = prefill.admit(decode_rows.len()) {
+        if let Some(chunk) = prefill.admit(decode_rows.len()) {
             let index = chunk.row;
-            if let Some(end) = self.decode.prefill_boundary(index)
-                && chunk.tokens.start < end
-                && end < chunk.tokens.end
-            {
-                chunk.tokens.end = end;
-                chunk.want_logits = false;
-            }
             if let Err(error) = self.run_prefill_chunk(chunk) {
                 if !independent {
                     return Err(error);
@@ -2938,10 +2932,19 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
     }
 
     fn prefill_boundary(&self, row: usize) -> Option<usize> {
-        match self.prefixes.as_ref()?.rows.get(row)?.as_ref()? {
-            SlotPrefix::Planned { end, .. } => Some(*end),
-            SlotPrefix::Staged(_) => None,
-        }
+        let slot = self.slots.get(row)?;
+        let checkpoint =
+            self.prefixes
+                .as_ref()
+                .and_then(|cache| match cache.rows.get(row)?.as_ref()? {
+                    SlotPrefix::Planned { end, .. } => Some(*end),
+                    SlotPrefix::Staged(_) => None,
+                });
+        self.session
+            .slot_prefill_boundary(slot)
+            .into_iter()
+            .chain(checkpoint)
+            .min()
     }
 
     fn take_row_publication(&mut self, row: usize) -> Option<Box<dyn FnOnce()>> {
@@ -5226,10 +5229,18 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut engine = tiered_batch_fixture(dir.path())?;
         let store = engine.tiered_prefix_store.clone().unwrap();
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .set_prefill_chunk_size(Some(4));
         let mut manager = engine.continuous_batch_manager(2)?;
         let handle = manager.submit(tiered_request(7))?;
-        manager.step()?;
-        assert_eq!(manager.diagnostic()?.rows[0].resident_tokens, 6);
+        // Yield at the forward limit first, then stop at the exact cache cut.
+        for position in [4, 6] {
+            manager.step()?;
+            assert_eq!(manager.diagnostic()?.rows[0].resident_tokens, position);
+        }
         assert_eq!(store.stats().puts, 0);
         assert!(manager.cancel(handle)?);
         assert!(

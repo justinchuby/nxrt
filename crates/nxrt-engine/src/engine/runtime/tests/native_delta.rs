@@ -1003,6 +1003,107 @@ fn pinned_replacement_reuses_undo_under_pressure_and_refuses_a_stale_pin() -> an
 }
 
 #[test]
+fn native_prefill_yields_to_short_rows_at_configured_boundaries() -> anyhow::Result<()> {
+    use crate::ContinuousBatchEvent;
+    use std::time::Instant;
+
+    const LOG: usize = 512;
+    const SHORT: usize = 64;
+    const CHUNK: usize = 64;
+    let fixture = long_fixture(causal_graph)?;
+    let mut engine = Engine::from_dir(
+        fixture.path(),
+        EngineConfig {
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(3),
+            ..EngineConfig::default()
+        },
+    )?;
+    // The greedy result switches at a cumulative sum of two. Put one
+    // contribution at each end to expose a lost or recycled chunk.
+    let prompts = (0..=SHORT)
+        .map(|index| {
+            let len = if index == 0 { LOG } else { 16 };
+            let mut ids = vec![0; len];
+            ids[0] = 1;
+            ids[len - 1] = (index % 2 == 0) as u32;
+            request(ids, SessionPromptMode::Full)
+        })
+        .collect::<Vec<_>>();
+    let mut reference = cpu_engine(fixture.path())?;
+    let expected = prompts
+        .iter()
+        .cloned()
+        .map(|r| reference.generate(r).map(|out| out.token_ids))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_ne!(expected[0], expected[1]);
+
+    // Warm both paths, then reverse the order for the second pair.
+    for cap in [None, Some(CHUNK), None, Some(CHUNK), Some(CHUNK), None] {
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .set_prefill_chunk_size(cap);
+        let mut batch = engine.continuous_batch_manager(3)?;
+        let mut published = [None; SHORT + 1];
+        let mut finished = [false; SHORT + 1];
+        let start = Instant::now();
+        let handles = prompts
+            .iter()
+            .cloned()
+            .map(|r| batch.submit(r))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut turn = 0;
+        while batch.has_pending_work() {
+            turn += 1;
+            assert!(turn <= SHORT + LOG / CHUNK + 1);
+            batch.step()?;
+            let elapsed = start.elapsed().as_micros();
+            for event in batch.poll() {
+                match event {
+                    ContinuousBatchEvent::Token { handle, token } => {
+                        let i = handles.iter().position(|h| *h == handle).unwrap();
+                        assert_eq!(expected[i], [token.token_id]);
+                        assert!(published[i].replace((turn, elapsed)).is_none());
+                    }
+                    ContinuousBatchEvent::Finished { handle, result } => {
+                        let i = handles.iter().position(|h| *h == handle).unwrap();
+                        assert_eq!(result.token_ids, expected[i]);
+                        assert_eq!(result.prefix_cache_hit_len, 0);
+                        assert!(published[i].is_some() && !finished[i]);
+                        finished[i] = true;
+                    }
+                    ContinuousBatchEvent::Aborted { error, .. } => panic!("{error}"),
+                }
+            }
+        }
+        batch.drain()?;
+        assert!(finished.into_iter().all(|done| done));
+        let log = published[0].unwrap();
+        let short = published[1..]
+            .iter()
+            .map(|v| v.unwrap().1)
+            .collect::<Vec<_>>();
+        eprintln!(
+            "mixed_prefill cap={cap:?} log={log:?} turns={turn} total_us={} short_us={short:?}",
+            start.elapsed().as_micros()
+        );
+        assert_eq!(
+            batch.occupancy().steps as usize,
+            SHORT + LOG.div_ceil(cap.unwrap_or(LOG))
+        );
+        if cap.is_some() {
+            assert!(published[1].unwrap().0 < log.0);
+            assert!(log.0 <= 1 + 2 * batch.max_batch() * (LOG / CHUNK));
+        } else {
+            assert_eq!(log.0, 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn middle_edit_recomputes_the_entire_dependent_suffix_at_the_expected_version() -> anyhow::Result<()>
 {
     let dir = long_fixture(causal_graph)?;

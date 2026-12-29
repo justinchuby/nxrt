@@ -4551,6 +4551,13 @@ fn decompose_prefill_ladder(mut remaining: usize, cap: usize) -> Vec<usize> {
     plan
 }
 
+fn plugin_prefill_cap(scratch: Option<usize>, interactive: Option<NonZeroUsize>) -> Option<usize> {
+    scratch
+        .into_iter()
+        .chain(interactive.map(NonZeroUsize::get))
+        .min()
+}
+
 fn plugin_prefill_scratch_cap(
     has_sparse_indexed_attention: bool,
     fixed_attention_context: Option<usize>,
@@ -4632,11 +4639,8 @@ fn prefill_chunk_plan_with_interactive_cap(
     }
     let scratch_cap =
         plugin_prefill_scratch_cap(has_sparse_indexed_attention, fixed_attention_context);
-    let effective_cap = match (scratch_cap, interactive_cap.map(NonZeroUsize::get)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
     if plugin_prefill_ladder_enabled() {
+        let effective_cap = plugin_prefill_cap(scratch_cap, interactive_cap);
         let cap = effective_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_SIZE);
         if can_pad_bucket {
             let single_cap = effective_cap.unwrap_or(DEFAULT_PLUGIN_PREFILL_CHUNK_THRESHOLD);
