@@ -9,7 +9,7 @@ use crate::decode_loop::{
     DecodeLoopState, ProbabilitySnapshot, commit_selected_token, finish_result,
     reached_context_limit,
 };
-use crate::engine::Engine;
+use crate::engine::{Engine, PendingNativePrefix, PrefixCapture, RecurrentPrefixes};
 use crate::logits::{ProcessorChain, ProcessorContext, TokenId};
 use crate::processors::{build_processor_chain, select_next_token_with_rng};
 use crate::sampling::SamplingRng;
@@ -110,6 +110,7 @@ impl ContinuousBatchRow {
                 self.prefix_scope
                     .as_ref()
                     .map(crate::PrefixCacheScope::as_bytes),
+                self.options.semantic_prefix_len,
             )
             .with_context(|| format!("restore continuous row {index} prefix"))?;
         if restored > 0 {
@@ -840,27 +841,29 @@ impl<'a> ContinuousBatchManager<'a> {
             return Err(error);
         }
         for (row_index, mut row) in finished_rows {
-            let publication = self.decode.take_row_publication(row_index);
-            if let Err(error) = self.decode.deactivate_row(row_index) {
-                self.abort_detached_row(
-                    row_index,
-                    row,
-                    crate::pipeline::TurnAbortReason::CommitFailure,
-                    format!("failed to deactivate completed continuous row: {error}"),
-                )?;
-                continue;
-            }
-            self.committed_per_row[row_index].extend(
-                row.turn.staged_tokens[row.turn.pass_staged_start..]
-                    .iter()
-                    .copied()
-                    .map(i64::from),
-            );
-            row.turn.authority.commit_runtime_participant()?;
-            if let Some(publish) = publication {
-                publish();
-            }
-            self.events.extend(row.turn.staged_events);
+            let error = match self.decode.finish_row(row_index) {
+                Ok(publication) => {
+                    row.turn.authority.commit_runtime_participant()?;
+                    self.committed_per_row[row_index].extend(
+                        row.turn.staged_tokens[row.turn.pass_staged_start..]
+                            .iter()
+                            .copied()
+                            .map(i64::from),
+                    );
+                    if let Some(publish) = publication {
+                        publish();
+                    }
+                    self.events.extend(row.turn.staged_events);
+                    continue;
+                }
+                Err(error) => error,
+            };
+            self.abort_detached_row(
+                row_index,
+                row,
+                crate::pipeline::TurnAbortReason::CommitFailure,
+                format!("failed to deactivate completed continuous row: {error}"),
+            )?;
         }
         Ok(())
     }
@@ -2020,17 +2023,13 @@ impl Engine {
                 self.batching_capability().reason()
             );
         }
-        let prefixes = if use_slot_batch {
-            self.reusable_tiered_prefix_store()?
-                .map(|store| SlotPrefixes {
-                    store,
-                    identity: self.tiered_prefix_identity,
-                    memory: self.governor.memory().clone(),
-                    rows: (0..max_batch).map(|_| None).collect(),
-                })
-        } else {
-            None
-        };
+        let recurrent = use_slot_batch
+            && self
+                .native_session
+                .as_ref()
+                .is_some_and(|s| s.has_recurrent_state());
+        let allow_prefixes = (recurrent || (use_slot_batch && self.tiered_prefix_store.is_some()))
+            && self.can_share_native_prefix()?;
         if use_slot_batch && self.native_active_session.is_some() {
             // Preserve any active conversation's materialized boundary
             // before multi-slot batching resets the shared decoder.
@@ -2045,6 +2044,15 @@ impl Engine {
                  decode session; none is loaded",
         )?;
         let decode: Box<dyn BatchedDecodeSession<'_> + '_> = if use_slot_batch {
+            let prefixes = allow_prefixes.then(|| SlotPrefixes {
+                store: self.tiered_prefix_store.clone(),
+                identity: self.tiered_prefix_identity,
+                memory: self.governor.memory().clone(),
+                recurrent,
+                radix: &mut self.prefix_cache,
+                stats: &mut self.native_recurrent_prefix_stats,
+                rows: (0..max_batch).map(|_| None).collect(),
+            });
             Box::new(NativeSlotBatchedDecodeSession::new(
                 session, max_batch, prefixes,
             )?)
@@ -2612,23 +2620,120 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
     }
 }
 
-/// Allocated only for engines that allow tiered prefix reuse. Keep at
-/// most one private checkpoint per request until its row commits.
-struct SlotPrefixes {
-    store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
+/// The manager exclusively borrows the same index used by named turns.
+/// Each row can stage at most one publication. A miss is also remembered
+/// so a prefill waiting for service at position zero never probes twice.
+struct SlotPrefixes<'a> {
+    store: Option<std::sync::Arc<nxrt_kv::TieredPrefixStore>>,
     identity: crate::native_decode::TieredPrefixIdentity,
     memory: crate::memory_authority::EngineMemoryGovernor,
+    recurrent: bool,
+    radix: &'a mut RecurrentPrefixes,
+    stats: &'a mut crate::config::RecurrentPrefixCacheStats,
     rows: Vec<Option<SlotPrefix>>,
 }
 
 enum SlotPrefix {
-    Planned {
-        end: usize,
+    Miss,
+    Planned { end: usize, target: PrefixCapture },
+    Staged(PendingNativePrefix),
+}
+
+impl SlotPrefixes<'_> {
+    fn stage_at_boundary(
+        &mut self,
+        row: usize,
+        native: &mut crate::native_decode::NativeDecodeSession,
+    ) {
+        let reached = self.rows[row].take_if(|state| {
+            matches!(state, SlotPrefix::Planned { end, .. } if *end == native.current_len())
+        });
+        if let Some(SlotPrefix::Planned { target, .. }) = reached {
+            self.rows[row] = target.stage(native, &self.memory).map(SlotPrefix::Staged);
+        }
+    }
+
+    fn restore(
+        &mut self,
+        row: usize,
+        native: &mut crate::native_decode::NativeDecodeSession,
+        tokens: &[u32],
         scope: Option<crate::PrefixCacheScope>,
-        hash: nxrt_kv::PrefixBlockHash,
-        sidecar: Option<String>,
-    },
-    Staged(crate::native_decode::StagedPrefixBlock),
+        hint: Option<usize>,
+    ) -> anyhow::Result<usize> {
+        self.rows[row] = Some(SlotPrefix::Miss);
+        let recurrent = self.recurrent
+            && (hint.is_some() || self.radix.may_improve(0))
+            && !native.has_semantic_node_state()?;
+        let hint = hint.filter(|&n| recurrent && n > 0 && n < tokens.len());
+        let limit = hint.unwrap_or(tokens.len() - 1);
+        let plan = if recurrent {
+            self.radix
+                .plan(native, scope, &tokens[..limit], hint.is_some(), self.stats)?
+        } else {
+            Default::default()
+        };
+        let best = plan.hit.as_ref().map_or(0, |entry| entry.snapshot.len());
+        let mut restored = 0;
+        // Hash and probe only blocks which could beat the radix hit. The
+        // hint caps both searches and takes priority for publication.
+        if let Some(store) = &self.store
+            && limit / store.block_tokens() > best / store.block_tokens()
+        {
+            let (chain, sidecar) = native.tiered_prefix_block_chain(
+                self.identity,
+                scope,
+                &tokens[..=limit],
+                store.block_tokens(),
+            );
+            for (block, tier) in store.prefix_candidates(&chain, best, sidecar.as_deref()) {
+                match native.import_tiered_prefix_block(&block, scope, None) {
+                    Ok(()) => {
+                        restored = block.token_len;
+                        store.record_restored_tokens(restored);
+                        tracing::info!(
+                            row,
+                            restored,
+                            ?tier,
+                            "restored tiered continuous-batch prefix"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(row, %error, "tiered prefix rejected, trying a shorter cut")
+                    }
+                }
+            }
+            if hint.is_none()
+                && let Some(&(end, hash)) = chain.last()
+                && end > restored.max(best)
+            {
+                self.rows[row] = Some(SlotPrefix::Planned {
+                    end,
+                    target: PrefixCapture::Tiered {
+                        store: store.clone(),
+                        scope,
+                        hash,
+                        sidecar,
+                    },
+                });
+            }
+        }
+        if restored == 0
+            && let Some(entry) = plan.hit
+        {
+            native.restore_affine_host_snapshot(&entry.snapshot, &entry.origin)?;
+            restored = best;
+            self.stats.hits += 1;
+            self.stats.restored_tokens += restored as u64;
+        }
+        if let Some(target) = plan.capture {
+            self.rows[row] = Some(SlotPrefix::Planned { end: limit, target });
+            // A tiered hit can land exactly on the requested capture.
+            self.stage_at_boundary(row, native);
+        }
+        Ok(restored)
+    }
 }
 
 /// Multi-slot interleaved continuous-batch adapter for non-CUDA native
@@ -2638,19 +2743,19 @@ enum SlotPrefix {
 /// holding its full KV + recurrent/compressed state map. Switching slots on
 /// the underlying [`crate::native_decode::NativeDecodeSession`] is an `O(1)`
 /// pointer swap with zero tensor copies or Metal UMA buffer re-imports.
-/// Optional tiered prefix hits and exports use the same cuts as named sessions.
+/// Exact checkpoints and tiered blocks use the same index and cuts as named sessions.
 struct NativeSlotBatchedDecodeSession<'a> {
     session: &'a mut crate::native_decode::NativeDecodeSession,
     slots: Vec<crate::native_decode::NativeSlotState>,
     max_len: usize,
-    prefixes: Option<SlotPrefixes>,
+    prefixes: Option<SlotPrefixes<'a>>,
 }
 
 impl<'a> NativeSlotBatchedDecodeSession<'a> {
     fn new(
         session: &'a mut crate::native_decode::NativeDecodeSession,
         max_batch: usize,
-        prefixes: Option<SlotPrefixes>,
+        prefixes: Option<SlotPrefixes<'a>>,
     ) -> anyhow::Result<Self> {
         let limit = session.slot_continuous_batch_limit();
         if limit < 2 {
@@ -2909,6 +3014,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         row: usize,
         prompt_tokens: &[u32],
         scope: Option<&[u8; 32]>,
+        semantic_prefix_len: Option<usize>,
     ) -> nxrt_model_io::Result<usize> {
         let Some(cache) = &mut self.prefixes else {
             return Ok(0);
@@ -2918,54 +3024,29 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                 "native slot continuous batch row {row} out of range"
             ))
         })?;
-        // A queued prefill can wait several rounds at position zero.
-        // Its planned cut already records a miss for this prompt.
         if !slot.is_active()
             || slot.current_len() != 0
             || cache.rows[row].is_some()
-            || prompt_tokens.len() <= cache.store.block_tokens()
+            || prompt_tokens.len() < 2
+        {
+            return Ok(0);
+        }
+        let wants_recurrent =
+            cache.recurrent && (cache.radix.may_improve(0) || semantic_prefix_len.is_some());
+        if !wants_recurrent
+            && cache
+                .store
+                .as_ref()
+                .is_none_or(|store| prompt_tokens.len() <= store.block_tokens())
         {
             return Ok(0);
         }
         let scope = scope.copied().map(crate::PrefixCacheScope::new);
-        let (chain, sidecar) = self.session.tiered_prefix_block_chain(
-            cache.identity,
-            scope,
-            prompt_tokens,
-            cache.store.block_tokens(),
-        );
-        let mut restored = 0;
-        for (block, tier) in cache.store.prefix_candidates(&chain, 0, sidecar.as_deref()) {
-            let matched = block.token_len;
-            match self
-                .session
-                .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, scope, None))
-            {
-                Ok(()) => {
-                    cache.store.record_restored_tokens(matched);
-                    tracing::info!(
-                        row,
-                        matched_tokens = matched,
-                        ?tier,
-                        "restored tiered continuous-batch prefix"
-                    );
-                    restored = matched;
-                    break;
-                }
-                Err(error) => {
-                    tracing::warn!(row, matched_tokens = matched, %error, "tiered prefix rejected, trying a shorter cut")
-                }
-            }
-        }
-        cache.rows[row] = chain.last().and_then(|&(end, hash)| {
-            (end > restored).then_some(SlotPrefix::Planned {
-                end,
-                scope,
-                hash,
-                sidecar,
+        self.session
+            .with_slot_state(slot, |native| {
+                cache.restore(row, native, prompt_tokens, scope, semantic_prefix_len)
             })
-        });
-        Ok(restored)
+            .map_err(|error| native_err("restore Native slot prefix", error))
     }
 
     fn prefill_boundary(&self, row: usize) -> Option<usize> {
@@ -2975,7 +3056,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                 .as_ref()
                 .and_then(|cache| match cache.rows.get(row)?.as_ref()? {
                     SlotPrefix::Planned { end, .. } => Some(*end),
-                    SlotPrefix::Staged(_) => None,
+                    SlotPrefix::Miss | SlotPrefix::Staged(_) => None,
                 });
         self.session
             .slot_prefill_boundary(slot)
@@ -2984,11 +3065,20 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             .min()
     }
 
-    fn take_row_publication(&mut self, row: usize) -> Option<Box<dyn FnOnce()>> {
-        let SlotPrefix::Staged(block) = self.prefixes.as_mut()?.rows.get_mut(row)?.take()? else {
-            return None;
+    fn finish_row(
+        &mut self,
+        row: usize,
+    ) -> nxrt_model_io::Result<Option<nxrt_decode::batch::RowPublication<'_>>> {
+        self.slot_mut(row)?.deactivate();
+        let Some(cache) = &mut self.prefixes else {
+            return Ok(None);
         };
-        Some(Box::new(move || block.publish()))
+        let Some(SlotPrefix::Staged(pending)) = cache.rows[row].take() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(move || {
+            pending.publish_to(cache.radix, cache.stats, &cache.memory)
+        })))
     }
 
     fn prefill_row_chunk(
@@ -3039,24 +3129,8 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             self.session
                 .with_slot_state(slot, |s| {
                     s.prefill_prefix(&tokens)?;
-                    if let Some(cache) = prefixes
-                        && let Some(SlotPrefix::Planned {
-                            end,
-                            scope,
-                            hash,
-                            sidecar,
-                        }) = &cache.rows[row]
-                        && *end == s.current_len()
-                    {
-                        cache.rows[row] = crate::native_decode::StagedPrefixBlock::capture(
-                            s,
-                            cache.store.clone(),
-                            *scope,
-                            *hash,
-                            sidecar.as_deref(),
-                            &cache.memory,
-                        )
-                        .map(SlotPrefix::Staged);
+                    if let Some(cache) = prefixes {
+                        cache.stage_at_boundary(row, s);
                     }
                     Ok(())
                 })
@@ -3079,16 +3153,16 @@ fn collect_batch_results(
 }
 
 #[cfg(test)]
-pub(crate) fn finish_tiered_row(
+pub(crate) fn finish_batch_request(
     manager: &mut ContinuousBatchManager<'_>,
     req: GenerateRequest,
 ) -> anyhow::Result<GenerateResult> {
     let handle = manager.submit(req)?;
-    finish_tiered_handle(manager, handle)
+    finish_batch_handle(manager, handle)
 }
 
 #[cfg(test)]
-fn finish_tiered_handle(
+pub(crate) fn finish_batch_handle(
     manager: &mut ContinuousBatchManager<'_>,
     handle: ContinuousBatchHandle,
 ) -> anyhow::Result<GenerateResult> {
@@ -4716,6 +4790,7 @@ mod tests {
             row: usize,
             prompt_tokens: &[u32],
             _scope: Option<&[u8; 32]>,
+            _semantic_prefix_len: Option<usize>,
         ) -> nxrt_model_io::Result<usize> {
             if row == 1 && self.fault == Some(RowFault::WrongCursor) {
                 self.row_len[row] = 1;
@@ -5248,14 +5323,14 @@ mod tests {
         let mut engine = tiered_batch_fixture(dir.path())?;
         let store = engine.tiered_prefix_store.clone().unwrap();
         let mut manager = engine.continuous_batch_manager(2)?;
-        let first = finish_tiered_row(&mut manager, tiered_request(7))?;
+        let first = finish_batch_request(&mut manager, tiered_request(7))?;
         assert_eq!(first.prefix_cache_hit_len, 0);
         assert_eq!(store.stats().puts, 1);
-        let cached = finish_tiered_row(&mut manager, tiered_request(7))?;
+        let cached = finish_batch_request(&mut manager, tiered_request(7))?;
         assert_eq!(cached.prefix_cache_hit_len, 6);
         assert_eq!(cached.token_ids, first.token_ids);
         assert_eq!(store.stats().puts, 1);
-        let extended = finish_tiered_row(&mut manager, tiered_request(10))?;
+        let extended = finish_batch_request(&mut manager, tiered_request(10))?;
         assert_eq!(extended.prefix_cache_hit_len, 6);
         assert_eq!(store.stats().puts, 2);
         drop(manager);
@@ -5362,13 +5437,13 @@ mod tests {
         // Reuse the slot for B, then return to A. Neither can see A's
         // cancelled checkpoint. A must also miss B's committed checkpoint.
         let other = manager.submit_in_scope(tiered_request(7), b, Default::default())?;
-        let expected = finish_tiered_handle(&mut manager, other)?;
+        let expected = finish_batch_handle(&mut manager, other)?;
         assert_eq!(expected.prefix_cache_hit_len, 0);
         for (cold, hits, puts) in [(false, 0, 2), (true, 0, 2), (false, 6, 2)] {
             let mut req = tiered_request(7);
             req.options.cold_start = cold;
             let retry = manager.submit_in_scope(req, a, Default::default())?;
-            let result = finish_tiered_handle(&mut manager, retry)?;
+            let result = finish_batch_handle(&mut manager, retry)?;
             assert_eq!(result.prefix_cache_hit_len, hits);
             assert_eq!(result.token_ids, expected.token_ids);
             assert_eq!(store.stats().puts, puts);
@@ -5400,12 +5475,12 @@ mod tests {
         );
         let mut cold = tiered_request(7);
         cold.options.cold_start = true;
-        let expected = finish_tiered_row(&mut manager, cold)?;
+        let expected = finish_batch_request(&mut manager, cold)?;
         assert_eq!(expected.prefix_cache_hit_len, 0);
         store.flush();
         assert_eq!(store.stats().puts, 0);
         assert_eq!(store.stats().ssd_blocks, 0);
-        let retry = finish_tiered_row(&mut manager, tiered_request(7))?;
+        let retry = finish_batch_request(&mut manager, tiered_request(7))?;
         assert_eq!(retry.prefix_cache_hit_len, 0);
         assert_eq!(retry.token_ids, expected.token_ids);
         assert_eq!(store.stats().puts, 1);
@@ -5446,12 +5521,12 @@ mod tests {
             })
             .context("healthy row did not finish")?;
         assert_eq!(store.stats().puts, 1);
-        let hit = finish_tiered_row(&mut manager, tiered_request(7))?;
+        let hit = finish_batch_request(&mut manager, tiered_request(7))?;
         assert_eq!(hit.prefix_cache_hit_len, 6);
         assert_eq!(&hit.token_ids, expected);
         req.prompt = GeneratePrompt::TokenIds((11..=17).collect());
         assert_eq!(
-            finish_tiered_row(&mut manager, req)?.prefix_cache_hit_len,
+            finish_batch_request(&mut manager, req)?.prefix_cache_hit_len,
             0
         );
         assert_eq!(store.stats().puts, 2);

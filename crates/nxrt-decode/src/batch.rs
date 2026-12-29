@@ -188,6 +188,10 @@ impl BatchedRowSnapshot {
     }
 }
 
+/// Publication detached from a retired row, borrowing the backend until
+/// the manager commits or discards the candidate.
+pub type RowPublication<'a> = Box<dyn FnOnce() + 'a>;
+
 /// KV-representation-agnostic operations a continuous-batch manager needs from a
 /// batched decode session.
 ///
@@ -258,12 +262,15 @@ pub trait BatchedDecodeSession<'a> {
     /// returning the number of restored prefix tokens (`0` on miss).
     /// A host-assigned scope partitions both lookup and later publication.
     /// None is a separate partition. If the backend cannot honor a scope,
-    /// skip reuse and publication for that request.
+    /// skip reuse and publication for that request. An optional prefix
+    /// length requests an exact checkpoint before the final logits row.
+    /// Without it the backend can still reuse a committed checkpoint.
     fn try_restore_prefix_for_row(
         &mut self,
         _row: usize,
         _prompt_tokens: &[u32],
         _scope: Option<&[u8; 32]>,
+        _semantic_prefix_len: Option<usize>,
     ) -> Result<usize> {
         Ok(0)
     }
@@ -273,12 +280,12 @@ pub trait BatchedDecodeSession<'a> {
     fn prefill_boundary(&self, _row: usize) -> Option<usize> {
         None
     }
-    /// Detach an optional, infallible publication from a finishing row.
-    /// The manager calls it once after deactivation and successful commit.
-    /// Drop discards the candidate. On abort the backend releases any
-    /// attached candidate when restoring or deactivating the row.
-    fn take_row_publication(&mut self, _row: usize) -> Option<Box<dyn FnOnce()>> {
-        None
+    /// Deactivate a successfully finished row and detach its optional
+    /// publication. The manager calls it once after successful commit.
+    /// Dropping it discards the candidate. Aborts use ordinary deactivation.
+    fn finish_row(&mut self, row: usize) -> Result<Option<RowPublication<'_>>> {
+        self.deactivate_row(row)?;
+        Ok(None)
     }
     /// Advance `row` by a multi-token prefill chunk `token_ids` starting at
     /// `start_pos`. When `want_logits` is true, returns the final token's

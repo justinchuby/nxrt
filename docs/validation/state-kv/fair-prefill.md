@@ -177,6 +177,26 @@ The other test cancels A at the six-token boundary, commits B on the reused
 slot, then checks that A misses, bypasses a warm cache with `cold_start`,
 and finally restores its own six tokens.
 
+For [exact recurrent checkpoints](../../NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session),
+use the compressed-state CPU fixture. The four tests run with ORT disabled.
+
+```sh
+bazelisk test //:nxrt-engine-test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=recurrent_batch_ --test_output=all --nocache_test_results
+```
+
+- Seed three rows in a named session. Extend to five in a batch while a
+  second scope misses. Check the reverse handoff and the final logits row.
+- Cancel at the cut, fail on a bad suffix and retry. Check `cold_start`
+  and a package that denies prefix reuse.
+- With a six-token block available, request an earlier cut at five. Then
+  restore six without a hint, request an exact cut at six and check that
+  the next tie uses the in-memory checkpoint. Expect 12 restored tokens
+  in `tiered_prefix_cache_stats()` and six in `recurrent_prefix_cache_stats()`.
+- Clone a restored slot for rollback, release its source and force Host
+  pressure. Check that eviction removes the index entry while the rollback
+  still owns its funding and complete tensor contents. Reassignment starts empty.
+
 ## Failure isolation
 
 Independent slots can share a scheduling step while owning separate

@@ -1,5 +1,5 @@
 //! Commit Native response prefixes before releasing their token events.
-use super::native_entry::{NativePreparedSessionPrompt, PendingNativePrefix};
+use super::native_entry::NativePreparedSessionPrompt;
 use super::*;
 use crate::native_decode::{NativeGenerationCursor, NativeQuantumContinuation};
 use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerationControl};

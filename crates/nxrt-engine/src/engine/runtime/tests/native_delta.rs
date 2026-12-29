@@ -1499,10 +1499,10 @@ fn persistent_prefix_shares_content_proof_across_file_policies_and_batch_slots()
             (bytes > 0).then_some(content)
         );
         let mut manager = reader.continuous_batch_manager(2)?;
-        let actual = crate::batched::finish_tiered_row(&mut manager, req())?;
+        let actual = crate::batched::finish_batch_request(&mut manager, req())?;
         assert_eq!(actual.prefix_cache_hit_len, expected_hit);
         assert_eq!(actual.token_ids, expected.token_ids);
-        let next = crate::batched::finish_tiered_row(&mut manager, req())?;
+        let next = crate::batched::finish_batch_request(&mut manager, req())?;
         assert_eq!(next.prefix_cache_hit_len, 6);
     }
     Ok(())
@@ -1871,7 +1871,7 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
     engine.tiered_prefix_store = Some(store.clone());
     let result = if batched {
         let mut manager = engine.continuous_batch_manager(2)?;
-        crate::batched::finish_tiered_row(&mut manager, req())?
+        crate::batched::finish_batch_request(&mut manager, req())?
     } else {
         let live = engine.create_session()?;
         engine.generate_in_session(live, request(prompt[..2].to_vec(), SessionPromptMode::Full))?;
@@ -1883,6 +1883,188 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
     assert_eq!(stats.restored_tokens, 6);
     assert_eq!(stats.ssd_hits, 3, "read 12, 9, 6 and stop before 3");
     assert_eq!(stats.corrupt_rejections, 0, "storage checks all passed");
+    Ok(())
+}
+
+#[test]
+fn recurrent_batch_shares_exact_cuts_in_both_directions() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine_with_batch(dir.path(), true, Some(2))?;
+    let a = crate::PrefixCacheScope::new([7; 32]);
+    let b = crate::PrefixCacheScope::new([8; 32]);
+    let full = || request((1..=7).collect(), SessionPromptMode::Full);
+    let source = engine.create_native_session_in_scope(a)?;
+    let mut seed = full();
+    seed.options.semantic_prefix_len = Some(3);
+    let expected = engine.generate_in_session(source, seed)?;
+    engine.close_session(source)?;
+
+    let mut batch = engine.continuous_batch_manager(2)?;
+    let mut extend = full();
+    extend.options.semantic_prefix_len = Some(5);
+    let first = batch.submit_in_scope(extend, a, Default::default())?;
+    let other = batch.submit_in_scope(full(), b, Default::default())?;
+    while batch.has_pending_work() {
+        batch.step()?;
+    }
+    batch.drain()?;
+    let mut results = std::collections::HashMap::new();
+    for event in batch.poll() {
+        match event {
+            crate::ContinuousBatchEvent::Finished { handle, result } => {
+                assert_eq!(result.token_ids, expected.token_ids);
+                results.insert(handle, result.prefix_cache_hit_len);
+            }
+            crate::ContinuousBatchEvent::Aborted { error, .. } => anyhow::bail!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(results[&first], 3);
+    assert_eq!(results[&other], 0);
+    // A hit cannot supply the logits at its own last token.
+    let short = request((1..=5).collect(), SessionPromptMode::Full);
+    let handle = batch.submit_in_scope(short, a, Default::default())?;
+    assert_eq!(
+        crate::batched::finish_batch_handle(&mut batch, handle)?.prefix_cache_hit_len,
+        3
+    );
+    drop(batch);
+    let peer = engine.create_native_session_in_scope(a)?;
+    let result = engine.generate_in_session(peer, full())?;
+    assert_eq!(result.prefix_cache_hit_len, 5);
+    assert_eq!(result.token_ids, expected.token_ids);
+    assert_eq!(engine.recurrent_prefix_cache_stats().stores, 2);
+    assert_eq!(engine.recurrent_prefix_cache_stats().restored_tokens, 11);
+    Ok(())
+}
+
+#[test]
+fn recurrent_batch_discards_provisional_cuts_and_respects_reuse_policy() -> anyhow::Result<()> {
+    for reusable in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut engine = compressed_native_engine_with_batch(dir.path(), reusable, Some(2))?;
+        let mut req = request((1..=7).collect(), SessionPromptMode::Full);
+        req.options.semantic_prefix_len = Some(4);
+        let mut batch = engine.continuous_batch_manager(2)?;
+        if reusable {
+            let cancelled = batch.submit(req.clone())?;
+            batch.step()?;
+            assert_eq!(batch.diagnostic()?.rows[0].resident_tokens, 4);
+            assert!(batch.cancel(cancelled)?);
+            assert!(
+                matches!(batch.poll().as_slice(), [crate::ContinuousBatchEvent::Aborted { handle, .. }] if *handle == cancelled)
+            );
+            let mut bad = req.clone();
+            bad.prompt = GeneratePrompt::TokenIds(vec![1, 2, 3, 4, 5, 6, u32::MAX]);
+            let failed = batch.submit(bad)?;
+            while batch.has_pending_work() {
+                batch.step()?;
+            }
+            batch.drain()?;
+            assert!(
+                matches!(batch.poll().as_slice(), [crate::ContinuousBatchEvent::Aborted { handle, .. }] if *handle == failed)
+            );
+        }
+        let mut cold = req.clone();
+        cold.options.cold_start = true;
+        let oracle = crate::batched::finish_batch_request(&mut batch, cold.clone())?;
+        let retry = crate::batched::finish_batch_request(&mut batch, req.clone())?;
+        assert_eq!(retry.prefix_cache_hit_len, 0);
+        assert_eq!(retry.token_ids, oracle.token_ids);
+        assert_eq!(
+            crate::batched::finish_batch_request(&mut batch, cold)?.prefix_cache_hit_len,
+            0
+        );
+        req.options.semantic_prefix_len = None;
+        let warm = crate::batched::finish_batch_request(&mut batch, req)?;
+        assert_eq!(warm.prefix_cache_hit_len, if reusable { 4 } else { 0 });
+        assert_eq!(warm.token_ids, oracle.token_ids);
+        drop(batch);
+        let stats = engine.recurrent_prefix_cache_stats();
+        assert_eq!(stats.stores, u64::from(reusable));
+        if !reusable {
+            assert_eq!(stats.lookups, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recurrent_batch_prefers_longer_blocks_and_caps_hinted_recovery() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine_with_batch(dir.path(), true, Some(2))?;
+    let store = tiered_store(&engine, &dir.path().join("blocks"))?;
+    engine.tiered_prefix_store = Some(store.clone());
+    let full = || request((1..=7).collect(), SessionPromptMode::Full);
+    let mut batch = engine.continuous_batch_manager(2)?;
+    let oracle = crate::batched::finish_batch_request(&mut batch, full())?;
+    assert_eq!(store.stats().puts, 1);
+    // Ignore the six-token block to capture an earlier exact cut.
+    for (hint, hit) in [(Some(5), 0), (None, 6), (Some(6), 6), (None, 6)] {
+        let mut req = full();
+        req.options.semantic_prefix_len = hint;
+        let result = crate::batched::finish_batch_request(&mut batch, req)?;
+        assert_eq!(result.prefix_cache_hit_len, hit);
+        assert_eq!(result.token_ids, oracle.token_ids);
+    }
+    drop(batch);
+    assert_eq!(store.stats().restored_tokens, 12);
+    let stats = engine.recurrent_prefix_cache_stats();
+    assert_eq!(stats.stores, 2);
+    assert_eq!(stats.restored_tokens, 6);
+    Ok(())
+}
+
+#[test]
+fn recurrent_batch_slot_keeps_funding_through_eviction_and_rollback() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine_with_batch(dir.path(), true, Some(2))?;
+    let mut seed = request((1..=7).collect(), SessionPromptMode::Full);
+    seed.options.semantic_prefix_len = Some(4);
+    let mut manager = engine.continuous_batch_manager(2)?;
+    crate::batched::finish_batch_request(&mut manager, seed)?;
+    drop(manager);
+
+    let pressure = engine
+        .governor
+        .memory()
+        .pressure_registry(Tier::Host)
+        .unwrap();
+    let native = engine.native_session.as_mut().unwrap();
+    let key = native_semantic_prefix_key(native, None, &[1, 2, 3, 4]);
+    let (_, entry) = engine.prefix_cache.lookup(&key).unwrap();
+    let contents = entry.snapshot.host_contents();
+    let mut slot = crate::native_decode::NativeSlotState::empty();
+    slot.assign();
+    native.with_slot_state(&mut slot, |s| {
+        s.restore_affine_host_snapshot(&entry.snapshot, &entry.origin)
+    })?;
+    drop(entry);
+    assert!(native.snapshot_funding().is_none());
+    let mut rollback = native.clone_slot_state(&slot)?;
+    slot.deactivate();
+    pressure.reclaim(u64::MAX)?;
+    assert!(
+        engine.prefix_cache.lookup(&key).is_none(),
+        "the index must be free to evict a restored cut"
+    );
+    native.with_slot_state(&mut rollback, |s| {
+        assert!(s.snapshot_funding().is_some());
+        assert_eq!(s.current_len(), 4);
+        assert_eq!(s.snapshot_past()?.host_contents(), contents);
+        Ok(())
+    })?;
+    assert!(native.snapshot_funding().is_none());
+    rollback.deactivate();
+    rollback.assign();
+    native.with_slot_state(&mut rollback, |s| {
+        assert!(s.snapshot_funding().is_none());
+        assert_eq!(s.current_len(), 0);
+        Ok(())
+    })?;
     Ok(())
 }
 
