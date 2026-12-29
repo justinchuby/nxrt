@@ -87,3 +87,22 @@ let verified = try HubArtifact(descriptor: saved, maxBytes: 1_000_000).open(in: 
 For your own transport use synchronous `install(transfer:in:)` on a worker.
 See [storage and verification limits](../README.md). `file(in:)` only computes
 the destination. Use `open` to check integrity.
+
+## Use a locally staged SDK
+
+Maintainers with the toolchain above and Python 3.11+ can run
+`./stage-swift.sh` followed by `./check-swift.sh` here. Staging builds optimized
+arm64 slices in place and writes two versioned archives and SHA256SUMS under
+`Artifacts/release`. The check extracts the SDK and runs an independent
+[SwiftPM client](consumer) in release mode on an Apple Silicon Mac.
+
+For app development, obtain the archives and trusted checksums from your build,
+run `shasum -a 256 -c SHA256SUMS` in their directory, then unpack the
+`nxrt-swift-<version>.zip` archive. Add `sdk/apple` as a local package in Xcode
+and link NXRT. Add NXRTHub for Hub access. No Rust toolchain is required.
+The separate CNXRT ZIP contains only the native binary target for package
+maintainers. Adding it alongside the SDK would duplicate the runtime.
+
+Replace the entire extracted SDK on upgrade so headers, Swift sources and native
+code stay in sync. For a missing slice check that Xcode targets arm64 and the
+correct platform. This process does not publish a public package.

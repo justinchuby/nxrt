@@ -21,10 +21,17 @@ MAP
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_INCREMENTAL=0
+profile=debug
+cargo_args=(--locked)
+case "${1:-}" in
+    --release) profile=release; cargo_args+=(--release) ;;
+    "") ;;
+    *) echo "Usage: $0 [--release]" >&2; exit 2 ;;
+esac
 args=()
 for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim; do
-    cargo rustc --locked -p nxrt-capi --features hub --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
-    args+=(-library "$target_dir/$target/debug/libnxrt_capi.a" -headers "$work/Headers")
+    cargo rustc "${cargo_args[@]}" -p nxrt-capi --features hub --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
+    args+=(-library "$target_dir/$target/$profile/libnxrt_capi.a" -headers "$work/Headers")
 done
 xcodebuild -create-xcframework "${args[@]}" -output "$work/CNXRT.xcframework"
 out="$root/mobile/apple/Artifacts/CNXRT.xcframework"

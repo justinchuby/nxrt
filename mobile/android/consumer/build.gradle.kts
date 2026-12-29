@@ -1,0 +1,40 @@
+plugins {
+    id("com.android.application") version "8.10.1"
+    id("org.jetbrains.kotlin.android") version "2.2.21"
+}
+
+android {
+    namespace = "ai.nxrt.consumer"
+    compileSdk = 35
+    defaultConfig {
+        minSdk = 26
+        targetSdk = 35
+        applicationId = "ai.nxrt.consumer"
+        buildConfigField("String", "SDK_VERSION", "\"${providers.gradleProperty("sdkVersion").get()}\"")
+    }
+    buildFeatures { buildConfig = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    flavorDimensions += "sdk"
+    productFlavors {
+        create("core") { dimension = "sdk" }
+        create("hub") { dimension = "sdk" }
+    }
+    // The AAR is already stripped. No app-side CMake or NDK build.
+    packaging.jniLibs.keepDebugSymbols += "**/libnxrt_jni.so"
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+}
+
+dependencies {
+    val version = providers.gradleProperty("sdkVersion").get()
+    add("coreImplementation", "ai.nxrt:nxrt-core:$version")
+    add("hubImplementation", "ai.nxrt:nxrt-hub:$version")
+}

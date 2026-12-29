@@ -100,3 +100,39 @@ val verified = HubArtifact(saved, 1_000_000).open(directory)
 
 See [storage and verification limits](../README.md). `file(directory)` only
 computes the destination. Use `open` to check integrity.
+
+## Use a locally staged SDK
+
+From this directory, maintainers with the build prerequisites above and Python
+3.11+ can run `./stage-maven.sh` followed by `./check-maven.sh`. The first
+command publishes to `build/maven` only. Keep `build/symbols` separately for
+native crash analysis. The second copies the [consumer](consumer) to a clean
+directory and builds both R8-minified APKs with a debug signing key. It checks
+the AAR and APK library inventory, ELF segments and ZIP alignment. Set
+`ANDROID_SERIAL` to an arm64 test emulator to also install and run each APK.
+Repeat with both 4 KB and 16 KB images. Without a serial it skips installation.
+
+Give app developers the complete Maven directory. In the app's
+`settings.gradle.kts`, add this inside `dependencyResolutionManagement.repositories`
+
+```kotlin
+exclusiveContent {
+    forRepository { maven { url = uri("/absolute/path/to/maven") } }
+    filter { includeGroup("ai.nxrt") }
+}
+```
+
+Keep Google and Maven Central for Android and Kotlin dependencies. In the
+app's Gradle dependencies select exactly one of the following coordinates,
+using the staged version from the workspace Cargo.toml.
+
+```kotlin
+implementation("ai.nxrt:nxrt-core:0.1.0-dev.9")
+// Or replace the line above with the Hub-enabled runtime
+// implementation("ai.nxrt:nxrt-hub:0.1.0-dev.9")
+```
+
+Both include the same core classes and JNI library name. Upgrade the whole
+coordinate together and refresh Gradle dependencies if restaging a dev version.
+No Rust or native build is required in the app. If Android reports
+`INSTALL_FAILED_NO_MATCHING_ABIS`, use an arm64-v8a device or emulator.
