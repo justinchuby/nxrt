@@ -31,7 +31,10 @@ tensor editor still handles ordinary tensor graphs only.
    ONNX models up to 64 MiB each. Start offline with **Add bundled ReLU**,
    use **Choose local ONNX** with the system
    file picker or paste a public Hugging Face file link. Select **Repository**
-   to enter the repository, revision and exact path separately.
+   to enter the repository, revision and exact path separately. Or select
+   **Search**, enter a name or owner and tap **Search Hugging Face**. Choose
+   a public repository and filter its ONNX files by path. The screen explains
+   restricted access, missing SHA-256 evidence and files over the size limit.
    **Check Hub file** fetches metadata only. Review the resolved commit URL
    and size, check the license with the publisher and tap **Install model**.
    A transfer never runs the graph. Relaunch and tap **Inspect model** to
@@ -124,7 +127,40 @@ to pin the file. Use an HTTPS link on huggingface.co with the path
 Encode a slash inside a revision as `%2F`. Only the optional
 `?download=true` suffix is accepted. Do not paste credentials or signed URLs.
 
-Repository search, multi-file installs, managed workflows from
+### Search and browse
+
+Search returns up to 12 models with a published commit. Refine the query
+to narrow the list. A restricted result can require login or license
+approval and cannot be opened through Playground search. Browsing fetches
+up to 8 MiB of metadata for the selected commit, with 10,000 files by
+default. The SDK lists all sized files. Playground shows the first 20 ONNX
+matches and a local filter. Only the selected file counts toward the
+installation byte limit. Selection reuses the same listing without network
+access. Release the snapshot when finished to drop that metadata.
+
+The Swift example checks for an exact public result
+
+```swift
+let matches = try await HubSnapshot.search("onnxmodelzoo/mnist-12")
+if let hit = matches.first(where: { !$0.restricted && $0.repository == "onnxmodelzoo/mnist-12" }) {
+  let snapshot = try await HubSnapshot.browse(repository: hit.repository, revision: hit.revision)
+  let plan = try snapshot.select(filename: "mnist-12.onnx", maxBytes: 64 * 1024 * 1024)
+  print(plan.bytes)
+}
+```
+
+In Kotlin on a worker thread
+
+```kotlin
+val matches = HubSnapshot.search("onnxmodelzoo/mnist-12")
+matches.firstOrNull { !it.restricted && it.repository == "onnxmodelzoo/mnist-12" }?.let { hit ->
+    val snapshot = HubSnapshot.browse(hit.repository, hit.revision)
+    val plan = snapshot.select("mnist-12.onnx", 64L * 1024 * 1024)
+    println(plan.bytes)
+}
+```
+
+Multi-file installs, managed workflows from
 `.nxrtpackage` archives and text streaming have separate integration work in
 [SDK](https://github.com/justinchuby/nxrt/issues/6383),
 [Hub](https://github.com/justinchuby/nxrt/issues/6384) and
@@ -173,7 +209,7 @@ top three on the bundled sample, then deletes the model. The speech test expects
 “where is my brother now” on the bundled WAV. The story test checks the first six generated tokens.
 Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
-settings. Verify all eight
+settings. Verify all nine
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -203,7 +239,7 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```
 
-Omit the liveHub property to skip the five network tests. The app and UI runner must
+Omit the liveHub property to skip the six network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 

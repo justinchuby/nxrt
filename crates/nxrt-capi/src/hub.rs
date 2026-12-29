@@ -56,6 +56,83 @@ pub unsafe extern "C" fn nxrt_hub_parse_link(
     })
 }
 
+/// Build the public model search URL. Does not perform I/O.
+///
+/// # Safety
+/// Query must be a live UTF-8 C string. Output must be a disjoint writable pointer slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_search_url(
+    query: *const c_char,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees the query and disjoint output slot.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            nxrt_hub::search_url(string(query, "query")?)
+                .map(String::into_bytes)
+                .map_err(invalid)
+        })
+    })
+}
+
+unsafe fn response<'a>(data: *const u8, length: usize, limit: usize) -> Result<&'a [u8], Failure> {
+    if data.is_null() || length > limit {
+        return Err(invalid(format!(
+            "provide a Hub response of at most {limit} bytes"
+        )));
+    }
+    // SAFETY: caller guarantees the buffer is live through use. Size checked above.
+    Ok(unsafe { std::slice::from_raw_parts(data, length) })
+}
+
+/// Parse up to 256 KiB of public search results into pinned model summaries as JSON.
+///
+/// # Safety
+/// Data must be readable for length bytes. Output must be a disjoint writable pointer slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_search_results(
+    data: *const u8,
+    length: usize,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees the input buffer and disjoint output slot.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            nxrt_hub::search_results(response(data, length, nxrt_hub::SEARCH_BYTES)?)
+                .map_err(invalid)
+        })
+    })
+}
+
+/// Validate up to 8 MiB of metadata and list the commit and sized files as JSON.
+/// A missing digest means the file cannot be automatically installed.
+///
+/// # Safety
+/// Strings and listing of length bytes must be readable through return.
+/// Output must be a disjoint writable pointer slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_browse(
+    repository: *const c_char,
+    revision: *const c_char,
+    listing: *const u8,
+    length: usize,
+    max_files: usize,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees the inputs and disjoint output slot.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            nxrt_hub::browse(
+                string(repository, "repository")?,
+                string(revision, "revision")?,
+                response(listing, length, nxrt_hub::INFO_BYTES)?,
+                max_files,
+            )
+            .map_err(invalid)
+        })
+    })
+}
+
 /// Construct a metadata URL without credentials.
 ///
 /// # Safety
@@ -98,17 +175,11 @@ pub unsafe extern "C" fn nxrt_hub_resolve(
     // SAFETY: strings, buffer length and disjoint output are guaranteed by the caller.
     guard(|| unsafe {
         output(out.as_mut(), || {
-            if listing.is_null() || length > nxrt_hub::INFO_BYTES {
-                return Err(invalid(format!(
-                    "provide a Hub listing of at most {} bytes",
-                    nxrt_hub::INFO_BYTES
-                )));
-            }
             Artifact::resolve(
                 string(repository, "repository")?,
                 string(revision, "revision")?,
                 string(filename, "filename")?,
-                std::slice::from_raw_parts(listing, length),
+                response(listing, length, nxrt_hub::INFO_BYTES)?,
                 HubLimits {
                     bytes: max_bytes,
                     files: max_files,

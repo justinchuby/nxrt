@@ -296,6 +296,30 @@ Java_ai_nxrt_HubNative_parseLink(JNIEnv *env, jobject, jbyteArray link) {
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_searchUrl(JNIEnv *env, jobject, jbyteArray query) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_search_url(utf8(env, query).c_str(), out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_searchResults(JNIEnv *env, jobject, jbyteArray data) {
+    return hubResult(env, [&](char **out) {
+        auto body = utf8(env, data);
+        return nxrt_hub_search_results(reinterpret_cast<const uint8_t *>(body.data()), body.size(), out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_browse(JNIEnv *env, jobject, jbyteArray repo, jbyteArray rev, jbyteArray listing, jint count) {
+    return hubResult(env, [&](char **out) {
+        auto body = utf8(env, listing);
+        return nxrt_hub_browse(utf8(env, repo).c_str(), utf8(env, rev).c_str(),
+                               reinterpret_cast<const uint8_t *>(body.data()), body.size(), count, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_ai_nxrt_HubNative_metadata(JNIEnv *env, jobject, jbyteArray repo, jbyteArray rev) {
     return hubResult(env, [&](char **out) {
         return nxrt_hub_metadata_url(utf8(env, repo).c_str(), utf8(env, rev).c_str(), out);

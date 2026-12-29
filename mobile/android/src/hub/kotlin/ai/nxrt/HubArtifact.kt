@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Payload storage only. Null shortfall means the host did not supply a disk budget. */
@@ -20,6 +21,59 @@ data class HubFileLink(val repository: String, val revision: String, val filenam
             return HubFileLink(file.getString("repository"), file.getString("revision"), file.getString("filename"))
         }
     }
+}
+
+/** Search metadata only. A restricted entry may require authentication or license approval. */
+data class HubModel(val repository: String, val revision: String, val restricted: Boolean)
+data class HubFile(val name: String, val bytes: Long, val sha256: String?)
+
+/** One bounded repository snapshot. Call on a worker thread. */
+class HubSnapshot private constructor(
+    val repository: String, val revision: String, val files: List<HubFile>,
+    private val listing: ByteArray, private val maxFiles: Int
+) {
+    companion object {
+        fun search(query: String, checkCancelled: () -> Unit = {}): List<HubModel> {
+            val address = URL(HubNative.searchUrl(query.encoded()).decodeToString())
+            val data = ByteArrayOutputStream()
+            read(address, 256L * 1024, checkCancelled) { bytes, count -> data.write(bytes, 0, count) }
+            val models = JSONArray(HubNative.searchResults(data.toByteArray()).decodeToString())
+            return List(models.length()) {
+                val item = models.getJSONObject(it)
+                HubModel(item.getString("repository"), item.getString("revision"), item.getBoolean("restricted"))
+            }
+        }
+
+        fun browse(repository: String, revision: String = "main", maxFiles: Int = 10000,
+                   checkCancelled: () -> Unit = {}): HubSnapshot {
+            require(maxFiles > 0)
+            val repo = repository.encoded()
+            val rev = revision.encoded()
+            val listing = metadata(repo, rev, checkCancelled)
+            val view = JSONObject(HubNative.browse(repo, rev, listing, maxFiles).decodeToString())
+            val entries = view.getJSONArray("files")
+            val files = List(entries.length()) {
+                val file = entries.getJSONObject(it)
+                HubFile(file.getString("name"), file.getLong("bytes"),
+                    if (file.isNull("sha256")) null else file.getString("sha256"))
+            }
+            return HubSnapshot(repository, view.getString("revision"), files, listing, maxFiles)
+        }
+    }
+
+    /** Offline. Revalidate the exact path against the original listing and commit. */
+    fun select(filename: String, maxBytes: Long): HubArtifact {
+        require(maxBytes > 0)
+        val data = HubNative.resolve(repository.encoded(), revision.encoded(), filename.encoded(), listing, maxBytes, maxFiles)
+        return HubArtifact(data.decodeToString(), maxBytes)
+    }
+}
+
+private fun metadata(repo: ByteArray, rev: ByteArray, checkCancelled: () -> Unit): ByteArray {
+    val address = URL(HubNative.metadata(repo, rev).decodeToString())
+    val listing = ByteArrayOutputStream()
+    read(address, 8L * 1024 * 1024, checkCancelled) { data, count -> listing.write(data, 0, count) }
+    return listing.toByteArray()
 }
 
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
@@ -42,10 +96,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             val repo = repository.encoded()
             val rev = revision.encoded()
             val name = filename.encoded()
-            val address = URL(HubNative.metadata(repo, rev).decodeToString())
-            val listing = ByteArrayOutputStream()
-            read(address, 8L * 1024 * 1024, checkCancelled) { data, count -> listing.write(data, 0, count) }
-            val data = HubNative.resolve(repo, rev, name, listing.toByteArray(), maxBytes, maxFiles)
+            val data = HubNative.resolve(repo, rev, name, metadata(repo, rev, checkCancelled), maxBytes, maxFiles)
             return HubArtifact(data.decodeToString(), maxBytes)
         }
     }
@@ -158,6 +209,9 @@ private object HubNative {
     external fun finish(handle: Long, root: ByteArray): ByteArray
     external fun release(handle: Long)
     external fun parseLink(link: ByteArray): ByteArray
+    external fun searchUrl(query: ByteArray): ByteArray
+    external fun searchResults(data: ByteArray): ByteArray
+    external fun browse(repo: ByteArray, rev: ByteArray, listing: ByteArray, count: Int): ByteArray
     external fun metadata(repo: ByteArray, revision: ByteArray): ByteArray
     external fun resolve(repo: ByteArray, revision: ByteArray, filename: ByteArray,
                          listing: ByteArray, limit: Long, count: Int): ByteArray

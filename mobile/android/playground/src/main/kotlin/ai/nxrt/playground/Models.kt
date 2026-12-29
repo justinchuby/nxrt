@@ -4,6 +4,8 @@ import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubFileLink
+import ai.nxrt.HubModel
+import ai.nxrt.HubSnapshot
 import ai.nxrt.ModelDeclaration
 import ai.nxrt.ModelPort
 import ai.nxrt.ModelSignature
@@ -25,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import java.io.File
 import java.util.UUID
@@ -288,7 +291,7 @@ internal fun Models(lifecycle: Lifecycle) {
     }
     val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
-    var useLink by remember { mutableStateOf(true) }
+    var source by remember { mutableStateOf(Source.Link) }
     var link by remember { mutableStateOf("https://huggingface.co/onnxmodelzoo/mnist-12/blob/main/mnist-12.onnx") }
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var revision by remember { mutableStateOf("main") }
@@ -510,10 +513,16 @@ internal fun Models(lifecycle: Lifecycle) {
             Text("Hugging Face", style = MaterialTheme.typography.titleMedium)
             if (selected == null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(useLink, { useLink = true }, { Text("File link") }, enabled = idle)
-                    FilterChip(!useLink, { useLink = false }, { Text("Repository") }, enabled = idle)
+                    Source.entries.forEach { item ->
+                        FilterChip(source == item, { source = item }, { Text(item.title) }, enabled = idle)
+                    }
                 }
-                if (useLink) {
+                if (source == Source.Search) {
+                    HubSearch(idle, ::start) { pin ->
+                        storage = withContext(Dispatchers.IO) { library.inspect(pin).explanation }
+                        plan = pin
+                    }
+                } else if (source == Source.Link) {
                     OutlinedTextField(link, { link = it }, label = { Text("Hugging Face file URL") },
                         enabled = idle, singleLine = true)
                 } else {
@@ -521,9 +530,9 @@ internal fun Models(lifecycle: Lifecycle) {
                     OutlinedTextField(revision, { revision = it }, label = { Text("Revision") }, enabled = idle, singleLine = true)
                     OutlinedTextField(filename, { filename = it }, label = { Text("File path") }, enabled = idle, singleLine = true)
                 }
-                Button({
+                if (source != Source.Search) Button({
                     start {
-                        val file = if (useLink) HubFileLink.parse(link) else HubFileLink(repo, revision, filename)
+                        val file = if (source == Source.Link) HubFileLink.parse(link) else HubFileLink(repo, revision, filename)
                         require(file.filename.endsWith(".onnx", true)) { "Select a binary .onnx file." }
                         val checked = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
@@ -573,5 +582,70 @@ internal fun Models(lifecycle: Lifecycle) {
             }
         }
         ModelContent()
+    }
+}
+
+private enum class Source(val title: String) { Link("File link"), Repository("Repository"), Search("Search") }
+
+@Composable
+private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose: suspend (HubArtifact) -> Unit) {
+    var query by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
+    var hits by remember { mutableStateOf<List<HubModel>?>(null) }
+    var browser by remember { mutableStateOf<HubSnapshot?>(null) }
+    var filter by remember { mutableStateOf("") }
+    val snapshot = browser
+    if (snapshot == null) {
+        OutlinedTextField(query, { query = it; hits = null }, label = { Text("Model name or owner") },
+            enabled = idle, singleLine = true)
+        Button({
+            start {
+                hits = withContext(Dispatchers.IO) {
+                    val task = currentCoroutineContext()
+                    HubSnapshot.search(query) { task.ensureActive() }
+                }
+            }
+        }, enabled = idle) { Text("Search Hugging Face") }
+        hits?.let { results ->
+            if (results.isEmpty()) Text("No repositories with a published revision found.")
+            results.forEach { hit ->
+                TextButton({
+                    start {
+                        browser = withContext(Dispatchers.IO) {
+                            val task = currentCoroutineContext()
+                            HubSnapshot.browse(hit.repository, hit.revision) { task.ensureActive() }
+                        }
+                        filter = ""
+                    }
+                }, modifier = Modifier.testTag("repo-${hit.repository}"), enabled = idle && !hit.restricted) {
+                    Text(hit.repository + if (hit.restricted) " · Access restricted" else "")
+                }
+            }
+        }
+        return
+    }
+    Text(snapshot.repository, style = MaterialTheme.typography.titleMedium)
+    Text("Revision ${snapshot.revision}", style = MaterialTheme.typography.bodySmall)
+    TextButton({ browser = null }, enabled = idle) { Text("Back to results") }
+    OutlinedTextField(filter, { filter = it }, label = { Text("Filter ONNX files") }, enabled = idle, singleLine = true)
+    val files = remember(snapshot, filter) {
+        snapshot.files.filter { it.name.endsWith(".onnx", true) && it.name.contains(filter, true) }
+    }
+    if (files.isEmpty()) Text("No matching ONNX files. Try a different filter or repository.")
+    if (files.size > 20) Text("Showing 20 of ${files.size}. Narrow the filter to see more.")
+    files.take(20).forEach { file ->
+        val reason = when {
+            file.bytes > limit -> "Over 64 MiB"
+            file.bytes <= 0 -> "Empty file"
+            file.sha256 == null -> "Missing SHA-256"
+            else -> null
+        }
+        TextButton({
+            start { choose(withContext(Dispatchers.Default) { snapshot.select(file.name, limit) }) }
+        }, modifier = Modifier.testTag("file-${file.name}"), enabled = idle && reason == null) {
+            Column {
+                Text(file.name)
+                Text(reason ?: "${file.bytes} bytes", style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }

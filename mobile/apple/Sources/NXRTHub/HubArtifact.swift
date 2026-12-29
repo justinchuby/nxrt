@@ -41,6 +41,70 @@ public struct HubFileLink: Decodable, Sendable {
   }
 }
 
+public struct HubModel: Sendable, Decodable {
+  public let repository: String
+  public let revision: String
+  public let restricted: Bool
+}
+
+public struct HubFile: Sendable, Decodable {
+  public let name: String
+  public let bytes: UInt64
+  public let sha256: String?
+}
+
+/// A bounded, immutable listing. Search and browse transfer metadata only.
+public struct HubSnapshot: Sendable {
+  public let repository: String
+  public let revision: String
+  public let files: [HubFile]
+  private let listing: Data
+  private let maxFiles: Int
+
+  public static func search(_ query: String) async throws -> [HubModel] {
+    guard !query.utf8.contains(0) else { throw HubError("Remove NUL bytes from the search query.") }
+    let address = try result { nxrt_hub_search_url(query, $0) }
+    guard let url = URL(string: address) else { throw HubError("Invalid Hub search URL.") }
+    var data = Data()
+    try await read(url, maxBytes: 256 * 1024) { data.append($0) }
+    let text = try data.withUnsafeBytes { raw in
+      try result { nxrt_hub_search_results(raw.bindMemory(to: UInt8.self).baseAddress, raw.count, $0) }
+    }
+    return try JSONDecoder().decode([HubModel].self, from: Data(text.utf8))
+  }
+
+  public static func browse(repository: String, revision: String = "main",
+                            maxFiles: Int = 10000) async throws -> Self {
+    guard maxFiles > 0, !repository.utf8.contains(0), !revision.utf8.contains(0)
+    else { throw HubError("Use a positive file limit and Hub identifiers without NUL bytes.") }
+    let listing = try await metadata(repository, revision)
+    let text = try listing.withUnsafeBytes { raw in
+      try result {
+        nxrt_hub_browse(repository, revision, raw.bindMemory(to: UInt8.self).baseAddress,
+                        raw.count, maxFiles, $0)
+      }
+    }
+    struct View: Decodable { let revision: String; let files: [HubFile] }
+    let view = try JSONDecoder().decode(View.self, from: Data(text.utf8))
+    return Self(repository: repository, revision: view.revision, files: view.files,
+                listing: listing, maxFiles: maxFiles)
+  }
+
+  /// Offline. Revalidate the exact path against the original listing and commit.
+  public func select(filename: String, maxBytes: UInt64) throws -> HubArtifact {
+    guard !filename.utf8.contains(0) else { throw HubError("Remove NUL bytes from the filename.") }
+    return try HubArtifact.resolve(repository, revision, filename, maxBytes, maxFiles, listing)
+  }
+}
+
+private func metadata(_ repository: String, _ revision: String) async throws -> Data {
+  let address = try result { nxrt_hub_metadata_url(repository, revision, $0) }
+  guard let url = URL(string: address) else { throw HubError("Invalid Hub metadata URL.") }
+  var listing = Data()
+  try await read(url, maxBytes: 8 * 1024 * 1024) { listing.append($0) }
+  return listing
+}
+
 /// An explicit file selection. Resolution does not download the payload or establish
 /// whether the installed model has all dependencies needed for execution.
 public struct HubArtifact: Sendable {
@@ -72,10 +136,12 @@ public struct HubArtifact: Sendable {
                              maxBytes: UInt64, maxFiles: Int = 10000) async throws -> HubArtifact {
     guard maxFiles > 0, ![repository, revision, filename].contains(where: { $0.utf8.contains(0) })
     else { throw HubError("Use a positive file limit and Hub identifiers without NUL bytes.") }
-    let address = try result { nxrt_hub_metadata_url(repository, revision, $0) }
-    guard let url = URL(string: address) else { throw HubError("Invalid Hub metadata URL.") }
-    var listing = Data()
-    try await read(url, maxBytes: 8 * 1024 * 1024) { listing.append($0) }
+    let listing = try await metadata(repository, revision)
+    return try resolve(repository, revision, filename, maxBytes, maxFiles, listing)
+  }
+
+  fileprivate static func resolve(_ repository: String, _ revision: String, _ filename: String,
+                                  _ maxBytes: UInt64, _ maxFiles: Int, _ listing: Data) throws -> HubArtifact {
     let text = try listing.withUnsafeBytes { raw in
       try result {
         nxrt_hub_resolve(repository, revision, filename, raw.bindMemory(to: UInt8.self).baseAddress,
