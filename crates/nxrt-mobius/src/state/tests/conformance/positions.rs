@@ -203,6 +203,32 @@ fn position_proof_rejects_partial_or_reducing_writes_and_preserves_grid_readers(
     let unsqueeze = wrong.value(view).producer().unwrap();
     let slots = wrong.node(unsqueeze).inputs()[0].unwrap();
     let axes = wrong.node(unsqueeze).inputs()[1].unwrap();
+    for (values, accepted) in [
+        ([-1i64, -3], true),
+        ([3, 1], true),
+        ([1, -1], true),
+        ([1, -3], false), // duplicate after normalization
+        ([1, 4], false),
+        ([-5, 3], false),
+        ([0, 3], false), // batch one can conceal a misplaced axis
+        ([1, 2], false),
+    ] {
+        let mut variant = graph.clone();
+        let bytes = values.into_iter().flat_map(i64::to_le_bytes).collect();
+        variant.set_initializer(
+            axes,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                bytes,
+            ))),
+        );
+        assert_eq!(
+            recognize_kv(&variant, &feedback).is_some(),
+            accepted,
+            "{values:?}"
+        );
+    }
     wrong.add_input(axes); // defaults on public inputs can be overridden
     wrong.value_mut(axes).set_name(Some("axes".into()));
     wrong.ir_version = Some(14);

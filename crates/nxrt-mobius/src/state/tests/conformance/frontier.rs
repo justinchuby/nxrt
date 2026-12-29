@@ -8,6 +8,7 @@ fn causal(tap: bool, independent: bool) -> Result<Graph> {
 
 enum Peer {
     Shared,
+    Split,
     Additive,
     Separate,
     OtherPositions,
@@ -93,7 +94,12 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
         &[Input::I64(0), Input::I64(capacity as i64), Input::I64(1)],
         &[],
     )?;
-    let positions = op.onnx("Unsqueeze", &[(&pos).into(), Input::Ints(&[1, 3])], &[])?;
+    let positions = if matches!(peer, Peer::Split) {
+        let columns = op.onnx("Unsqueeze", &[(&pos).into(), Input::Ints(&[-1])], &[])?;
+        op.onnx("Unsqueeze", &[(&columns).into(), Input::Ints(&[-3])], &[])?
+    } else {
+        op.onnx("Unsqueeze", &[(&pos).into(), Input::Ints(&[1, 3])], &[])?
+    };
     let mask = op.onnx("LessOrEqual", &[(&slots).into(), (&positions).into()], &[])?;
     let mask = match combined {
         Some((kind @ (Combine::Padding { .. } | Combine::AdditivePadding), keep)) => {
@@ -162,6 +168,7 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
             )?
         }
         Peer::Shared
+        | Peer::Split
         | Peer::Separate
         | Peer::OtherPositions
         | Peer::Combined(_)
@@ -301,6 +308,8 @@ fn aligned_queries_share_one_end_and_keep_observable_masks() -> Result<()> {
     for (tap, peer) in [
         (false, Peer::Shared),
         (true, Peer::Shared),
+        (false, Peer::Split),
+        (true, Peer::Split),
         (false, Peer::Additive),
         (true, Peer::Additive),
     ] {

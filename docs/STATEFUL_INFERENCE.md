@@ -26,6 +26,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A recurrent model moving between a batch and a named session | [Save an exact checkpoint](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session) even with the block store disabled |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |
 | A KV reader that already knows which keys are visible | [Pass logical key ranges](validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
+| An ONNX exporter that inserts broadcast axes separately | [Keep padding and positions compact](architecture/STATE_OPERATORS.md#exporting-compact-broadcasts) and check whether the session stayed on pages |
 
 ## Run a streaming sum
 

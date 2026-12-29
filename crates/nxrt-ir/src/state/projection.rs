@@ -90,32 +90,18 @@ pub(super) fn padding(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Project
     let [b, Dim::Static(1), Dim::Static(1), l] = shape else {
         return None;
     };
-    let expand = g.node(producer(g, id, "Unsqueeze").ok()?);
-    let [Some(matrix), Some(axes)] = expand.inputs() else {
-        return None;
-    };
-    let WeightRef::Inline(axes) = immutable(g, *axes)? else {
-        return None;
-    };
-    let matrix_value = g.value(*matrix);
-    if !expand.attributes.is_empty()
-        || axes.dtype != DataType::Int64
-        || axes.dims != [2]
-        || axes.data.len() != 16
-        || !matches!(
-            read_vec_le::<i64>(&axes.data).ok()?.as_slice(),
-            [1, 2] | [2, 1]
-        )
-        || matrix_value.tensor_dtype()? != DataType::Bool
+    let matrix = unsqueezed(g, id, DataType::Bool, 4, &[1, 2])?;
+    let matrix_value = g.value(matrix);
+    if matrix_value.tensor_dtype()? != DataType::Bool
         || matrix_value.tensor_shape()?.as_slice() != [b, l]
-        || g.is_initializer(*matrix)
+        || g.is_initializer(matrix)
     {
         return None;
     }
     let feed = if matrix_value.is_graph_input() {
-        *matrix
+        matrix
     } else {
-        let cast = g.node(producer(g, *matrix, "Cast").ok()?);
+        let cast = g.node(producer(g, matrix, "Cast").ok()?);
         let [Some(feed)] = cast.inputs() else {
             return None;
         };

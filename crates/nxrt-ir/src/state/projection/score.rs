@@ -131,22 +131,6 @@ fn observed_key(g: &Graph, key: ValueId, state: KvSource) -> Option<()> {
     }
 }
 
-fn unsqueezed(g: &Graph, id: ValueId, dtype: DataType, axes: &[i64]) -> Option<ValueId> {
-    let node = derived(g, id, "Unsqueeze", dtype)?;
-    let [Some(x), Some(axis)] = node.inputs() else {
-        return None;
-    };
-    let WeightRef::Inline(t) = immutable(g, *axis)? else {
-        return None;
-    };
-    (node.attributes.is_empty()
-        && t.dtype == DataType::Int64
-        && t.dims == [axes.len()]
-        && t.data.len() == std::mem::size_of_val(axes)
-        && read_vec_le::<i64>(&t.data).ok()? == axes)
-        .then_some(*x)
-}
-
 fn binary(g: &Graph, id: ValueId, op: &str, dtype: DataType) -> Option<(ValueId, ValueId)> {
     let node = derived(g, id, op, dtype)?;
     let [Some(a), Some(b)] = node.inputs() else {
@@ -172,7 +156,7 @@ pub(in crate::state) fn index_predicate(
     query: ValueId,
 ) -> Option<ScoreRule> {
     let term = |predicate| {
-        let test = unsqueezed(g, predicate, DataType::Bool, &[0, 1])?;
+        let test = unsqueezed(g, predicate, DataType::Bool, 4, &[0, 1])?;
         if let Some((a, b)) = binary(g, test, "Equal", DataType::Bool) {
             let (x, size) = binary(g, a, "Div", DataType::Int64)?;
             let (y, other) = binary(g, b, "Div", DataType::Int64)?;
@@ -224,7 +208,7 @@ fn trailing_indices(
     query: ValueId,
 ) -> Option<()> {
     let (zero, total) = interval(g, keys)?;
-    let (start, end) = interval(g, unsqueezed(g, queries, DataType::Int64, &[1])?)?;
+    let (start, end) = interval(g, unsqueezed(g, queries, DataType::Int64, 2, &[1])?)?;
     let (length, count) = binary(g, start, "Sub", DataType::Int64)?;
     if !fixed_prefix::scalar(g, zero, 0)
         || total != end
