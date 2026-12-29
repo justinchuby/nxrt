@@ -18015,8 +18015,10 @@ fn packed_add_vectorizes_only_complete_metal_half_slices() {
     for (lhs, rhs, aligned) in [
         ([3, 2, 8], [1, 2, 8], true),
         ([3, 2, 8], [3, 2, 8], true),
-        ([1, 2, 1], [3, 2, 8], false),
-        ([3, 2, 8], [1, 2, 1], false),
+        ([1, 2, 1], [3, 2, 8], true),
+        ([3, 2, 8], [1, 2, 1], true),
+        ([3, 2, 1], [1, 2, 1], false),
+        ([1, 2, 1], [3, 2, 12], false),
         ([3, 2, 12], [1, 2, 12], false),
     ] {
         let shape = crate::broadcast_shape(&[lhs, rhs]).unwrap();
@@ -18073,6 +18075,47 @@ fn metal_packed_add_broadcasts_without_widened_buffers() -> anyhow::Result<()> {
             run_typed_metal(&expand, &[&raw], dt, 0xdead)?,
             raw.repeat(15)
         );
+        // Cross a packed source boundary and reuse each scalar across
+        // multiple slices. Subtraction distinguishes the input order.
+        for reverse in [false, true] {
+            let x = static_shape([2, 3, 5, 16]);
+            let y = static_shape([2, 1, 5, 1]);
+            let shapes = if reverse {
+                [y, x.clone(), x]
+            } else {
+                [x.clone(), y, x]
+            };
+            let mut g = packed_add_graph(dt, shapes);
+            let input = (0..480)
+                .map(|i| encode((i % 17) as f32 - 8.))
+                .collect::<Vec<_>>();
+            let bias = (0..10).map(|i| encode(i as f32 - 4.5)).collect::<Vec<_>>();
+            let feeds = if reverse {
+                [&bias[..], &input[..]]
+            } else {
+                [&input[..], &bias[..]]
+            };
+            for op in ["Add", "Mul", "Sub"] {
+                g.node_mut(NodeId(0)).set_op_type(op);
+                let output = run_typed_metal(&g, &feeds, dt, 0xdead)?;
+                assert_eq!(output.len(), input.len());
+                for (i, actual) in output.into_iter().enumerate() {
+                    let a = (i % 17) as f32 - 8.;
+                    let b = (i / 240 * 5 + i / 16 % 5) as f32 - 4.5;
+                    let expected = match op {
+                        "Mul" => a * b,
+                        "Sub" if reverse => b - a,
+                        "Sub" => a - b,
+                        _ => a + b,
+                    };
+                    assert_eq!(
+                        actual,
+                        encode(expected),
+                        "{dt:?} {op} reverse={reverse} lane {i}"
+                    );
+                }
+            }
+        }
         for rows in [1, 3, 4097] {
             let x = static_shape([rows, 1, 5]);
             let y = static_shape([1, 3, 1]);
