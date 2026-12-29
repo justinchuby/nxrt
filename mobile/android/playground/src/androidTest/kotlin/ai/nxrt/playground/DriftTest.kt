@@ -14,36 +14,9 @@ class DriftTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File.createTempFile("attention", ".onnx.textproto", context.cacheDir)
         try {
-            // Same dynamic past as strict_multi_row_attention_append in nxrt-ep-drift.
-            fun port(direction: String, name: String, vararg dims: String): String {
-                val shape = dims.joinToString(" ") {
-                    if (it.toIntOrNull() != null) "dim { dim_value: $it }" else "dim { dim_param: \"$it\" }"
-                }
-                return "$direction { name: \"$name\" type { tensor_type { elem_type: 1 shape { $shape } } } }"
+            InstrumentationRegistry.getInstrumentation().context.assets.open("attention.onnx.textproto").use { input ->
+                file.outputStream().use { output -> input.copyTo(output) }
             }
-            file.writeText("""
-                ir_version: 14
-                opset_import { version: 29 }
-                graph {
-                  name: "attention"
-                  node {
-                    op_type: "Attention"
-                    input: "q" input: "k" input: "v" input: "" input: "pk" input: "pv"
-                    output: "y" output: "key" output: "value"
-                    attribute { name: "q_num_heads" type: INT i: 4 }
-                    attribute { name: "kv_num_heads" type: INT i: 2 }
-                    attribute { name: "is_causal" type: INT i: 1 }
-                  }
-                  ${port("input", "q", "1", "2", "4")}
-                  ${port("input", "k", "1", "2", "2")}
-                  ${port("input", "v", "1", "2", "2")}
-                  ${port("input", "pk", "1", "2", "past", "1")}
-                  ${port("input", "pv", "1", "2", "past", "1")}
-                  ${port("output", "y", "1", "2", "4")}
-                  ${port("output", "key", "1", "2", "total", "1")}
-                  ${port("output", "value", "1", "2", "total", "1")}
-                }
-            """.trimIndent())
             val q = Tensor.floats(longArrayOf(1, 2, 4), floatArrayOf(0f, 0.5f, 1f, -1f, 1f, 0.5f, 0.25f, -0.5f))
             val k = Tensor.floats(longArrayOf(1, 2, 2), floatArrayOf(1f, 2f, 3f, 4f))
             val v = Tensor.floats(longArrayOf(1, 2, 2), floatArrayOf(2f, 4f, 8f, 16f))

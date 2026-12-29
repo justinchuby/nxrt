@@ -12,6 +12,9 @@
       <TestableReference skipped="NO" parallelizable="NO">
         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="200000000000000000000001" BuildableName="PlaygroundUITests.xctest" BlueprintName="PlaygroundUITests" ReferencedContainer="container:Playground.xcodeproj"/>
       </TestableReference>
+      <TestableReference skipped="NO" parallelizable="NO">
+        <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="300000000000000000000001" BuildableName="DriftTests.xctest" BlueprintName="DriftTests" ReferencedContainer="container:Playground.xcodeproj"/>
+      </TestableReference>
     </Testables>
   </TestAction>
   <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB">

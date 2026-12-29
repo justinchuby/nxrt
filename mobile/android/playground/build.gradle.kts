@@ -30,6 +30,7 @@ android {
         buildConfig = true
     }
     androidResources { noCompress += "wav" }
+    sourceSets["androidTest"].assets.srcDir("../../native/tests")
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("fixture"))
 }
 
