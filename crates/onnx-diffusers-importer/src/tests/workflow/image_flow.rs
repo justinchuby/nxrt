@@ -554,6 +554,37 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             assert!((x - y).abs() < 3e-5, "{name}: {x} vs {y}");
         }
         assert_ne!(a, generate(&mut padded, "ba")?);
+
+        // A checkpoint trained on a 2x2 patch grid can render a 2x3 grid.
+        // Keep the original height and account for every decoded frame.
+        let wide = |width, pixels| {
+            let mut o = media_options(NoiseInput::Supplied, 1, 2);
+            o.latent_height = None;
+            o.latent_width = Some(width);
+            o.max_output_pixels = pixels;
+            o.t5_tokens = std::num::NonZeroUsize::new(7);
+            import_diffusers(root, Arc::new(Admission), o)
+        };
+        assert!(wide(5, frames * 96).is_err());
+        assert!(wide(6, frames * 96 - 1).is_err());
+        let path = dst.path().join("wide");
+        fs::create_dir(&path)?;
+        let mut engine = package(&path, wide(6, frames * 96)?)?;
+        let request =
+            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                );
+        let out = engine.run_pipeline_outputs(request)?;
+        assert_eq!(
+            out.aggregate("image").unwrap().shape(),
+            [frames as i64, 3, 8, 12]
+        );
     }
     Ok(())
 }

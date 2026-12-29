@@ -213,7 +213,10 @@ impl Profile {
             positions: c
                 .interpolation_scale
                 .map_or(PatchPositions::None, |interpolation| {
-                    PatchPositions::Spatial { interpolation }
+                    PatchPositions::Spatial {
+                        interpolation,
+                        base_size: c.sample_size / p,
+                    }
                 }),
             kernel: b.parameter(format!("{key}.weight"), &kernel)?,
             bias: b.parameter(format!("{key}.bias"), &[d])?,

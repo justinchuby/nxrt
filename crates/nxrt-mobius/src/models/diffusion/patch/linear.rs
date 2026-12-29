@@ -208,7 +208,7 @@ impl LinearPatchTransformer {
             || !w.is_multiple_of(p)
             || !self.output.output_width().is_multiple_of(area)
             || !matches!(grid.positions, PatchPositions::None)
-                && !matches!(grid.positions,PatchPositions::Spatial{interpolation} if h==w && d.is_multiple_of(4) && interpolation.is_finite() && interpolation>0.)
+                && !matches!(grid.positions,PatchPositions::Spatial{interpolation, base_size} if base_size>0 && d.is_multiple_of(4) && interpolation.is_finite() && interpolation>0.)
         {
             return Err(bad());
         }
