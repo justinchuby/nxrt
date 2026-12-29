@@ -110,10 +110,39 @@ mod tests {
         g.set_opset_import(String::new(), 29);
         let indices = g.create_value(DataType::Int64, static_shape([1, 2, 4]));
         g.add_input(indices);
-        let empty = i64_const(&mut g, &[0; 16], vec![1, 2, 8]);
+        // Match the static mask emitted with rank-one shape fragments. No
+        // Shape producer remains to trigger the compiler's usual folding path.
         let zero = i64_const(&mut g, &[0], vec![]);
-        let upper = i64_const(&mut g, &[7], vec![]);
-        let width = i64_const(&mut g, &[8], vec![]);
+        let one = i64_const(&mut g, &[1], vec![]);
+        let width = i64_const(&mut g, &[8], vec![1]);
+        let prefix = i64_const(&mut g, &[1, 2], vec![2]);
+        let upper = g.create_value(DataType::Int64, static_shape([1]));
+        let shape = g.create_value(DataType::Int64, static_shape([3]));
+        let empty = g.create_value(DataType::Int64, static_shape([1, 2, 8]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Sub",
+            vec![Some(width), Some(one)],
+            vec![upper],
+        ));
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(prefix), Some(width)],
+            vec![shape],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(0));
+        g.insert_node(concat);
+        let mut fill = Node::new(NodeId(0), "ConstantOfShape", vec![Some(shape)], vec![empty]);
+        fill.attributes.insert(
+            "value".into(),
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                0i64.to_le_bytes().to_vec(),
+            )),
+        );
+        g.insert_node(fill);
         let lo = g.create_value(DataType::Int64, static_shape([1, 2, 4]));
         let safe = g.create_value(DataType::Int64, static_shape([1, 2, 4]));
         let ge = g.create_value(DataType::Bool, static_shape([1, 2, 4]));
@@ -167,6 +196,7 @@ mod tests {
             .attributes
             .insert("reduction".into(), Attribute::String(b"add".to_vec()));
         g.insert_node(scatter);
+        assert!(!crate::drift::graph::needs_shape_folding(&g));
         g.insert_node(Node::new(
             NodeId(7),
             "Greater",
@@ -175,6 +205,10 @@ mod tests {
         ));
         g.add_output(out);
 
+        assert!(crate::drift::graph::needs_shape_folding(&g));
+        nxrt_optimizer::ConstantFolding
+            .run(&mut g, &PassContext::new())
+            .unwrap();
         crate::drift::visibility::Fuse
             .run(&mut g, &PassContext::new())
             .unwrap();

@@ -2919,6 +2919,32 @@ fn simplify_single_token_valid_prefix(graph: &mut Graph) {
     }
 }
 
+// A static indexed-attention mask can have no Shape or Constant nodes:
+// its width is an initializer, but Sub(width, 1) and Concat(prefix, width)
+// still need folding before IndexVisibility can prove the bounds and zero base.
+pub(super) fn needs_shape_folding(graph: &Graph) -> bool {
+    graph.nodes().values().any(|node| {
+        if !node.is_default_domain() {
+            return false;
+        }
+        match node.op_type.as_str() {
+            "Shape" | "Constant" => true,
+            "ScatterElements"
+                if matches!(node.attr("reduction"),
+                Some(nxrt_ir::Attribute::String(mode)) if mode == b"add") =>
+            {
+                node.outputs().iter().flatten().any(|&out| {
+                    graph.uses(out).iter().any(|&(id, slot)| {
+                        let user = graph.node(id);
+                        slot == 0 && user.is_default_domain() && user.op_type == "Greater"
+                    })
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
 fn compile_graph(
     device: &Device,
     graph: &Graph,
@@ -2955,9 +2981,7 @@ fn compile_graph(
             .nodes()
             .values()
             .any(|node| node.op_type == "Slice" && node.is_default_domain());
-    let fold_shapes = graph.nodes().values().any(|node| {
-        node.is_default_domain() && matches!(node.op_type.as_str(), "Shape" | "Constant")
-    });
+    let fold_shapes = needs_shape_folding(graph);
     let normalize_cast_like = graph
         .nodes()
         .values()

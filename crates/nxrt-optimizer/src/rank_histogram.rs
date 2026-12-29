@@ -105,7 +105,19 @@ fn recognize(graph: &Graph, terminal: &Node) -> Option<(ValueId, ValueId)> {
     }
 
     let [batch_value, width] = matcher.axis_inputs(matcher.fill(empty, 0)?, "Concat", 0)?;
-    if matcher
+    // A rank-one batch extent can come directly from Shape(end=1),
+    // before constant folding. Require the exact counts source and axis.
+    if let Some(shape) = matcher.node(batch_value, "Shape") {
+        if operands(shape)? != [counts]
+            || shape.attr("end")?.as_int()? != 1
+            || !shape
+                .attributes
+                .iter()
+                .all(|(key, attr)| key == "end" || (key == "start" && attr.as_int() == Some(0)))
+        {
+            return None;
+        }
+    } else if matcher
         .literal(batch_value, &[1], &[i64::try_from(*batch).ok()?])
         .is_none()
     {
