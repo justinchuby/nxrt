@@ -139,16 +139,17 @@ fn tile_threads(width: i32, cooperative: bool) -> Option<u32> {
 
 const LONG_TILE_BYTES: u32 = 32 * (128 + 1) * 4;
 
-// The direct FP32 store writes a full 32-row tile. Unlike the narrowing
-// path it cannot slide the last group back over previously written rows.
+// A split accumulator stores full tiles directly. Compact heads can
+// reuse the score slab to write only the valid part of a final tile.
 pub(crate) fn dense_float_source(
     [heads, kv_heads, queries, keys, width]: [i32; 5],
     bytes: u32,
 ) -> Option<(String, u32)> {
-    if queries % 32 != 0
-        || queries < 1024
-        || keys < 1024
-        || width != 512
+    let complete = queries % 32 == 0 && queries >= 1024 && keys >= 1024 && width == 512;
+    // One 128-key score tile has room for the output when its width
+    // fits the same slab. Require four full key tiles to amortize packing.
+    let compact = queries >= 512 && keys >= 512 && width == 32 * 4;
+    if !(complete || compact)
         || bytes < LONG_TILE_BYTES
         || heads <= 0
         || kv_heads <= 0
@@ -215,7 +216,7 @@ fn tiled_source(
         score
     };
     let tile = groups * 8;
-    let direct = elem == "float";
+    let direct = elem == "float" && width > MAX_TILED_WIDTH;
     let reuse = !direct && cooperative && (reuse_scores(width) || long);
     let columns = if reuse { width.max(stride) } else { stride };
     let tiles = 1 + (queries - 1) / tile;
@@ -313,7 +314,7 @@ fn tiled_source(
             } else {
                 format!(
                     r#"
-  // Normalize the FP32 output rows before narrowing.
+  // Normalize the FP32 output rows before storing.
   {rows}
   auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
   acc.store(result);
@@ -993,6 +994,17 @@ mod tests {
         g.set_outputs(vec![out]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn compact_float_tiles_allow_partial_queries_but_require_the_shared_slab() {
+        let width = 128;
+        let shape = [4, 2, 1025, 1027, width];
+        let (_, tiles) = dense_float_source(shape, LONG_TILE_BYTES).unwrap();
+        assert_eq!(tiles, 33);
+        assert!(dense_float_source(shape, LONG_TILE_BYTES - 1).is_none());
+        assert!(dense_float_source([4, 2, 751, 511, width], LONG_TILE_BYTES).is_none());
+        assert!(dense_float_source([4, 2, 511, 751, width], LONG_TILE_BYTES).is_none());
     }
 
     #[test]

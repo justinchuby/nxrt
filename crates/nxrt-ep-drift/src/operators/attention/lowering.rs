@@ -2149,7 +2149,7 @@ MAIN_FUNCTION($0) {{
         let key = pack(builder, &key, k)?;
         let value = builder.reshape(&value, v)?;
         // SAFETY: grouped heads are validated by AttentionSpec. Each group owns
-        // 32 complete output rows, with the final key tile slid in bounds.
+        // its output rows. Compact tiles suppress overlapping tail writes.
         let mut out = unsafe {
             builder.shader(
                 &source,

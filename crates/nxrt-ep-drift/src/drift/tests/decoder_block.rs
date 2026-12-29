@@ -14849,13 +14849,13 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
     let device = metal_device()?;
     // Complete matrix tiles, an overlapping final key tile, paired queries
     // and the odd-row fallback. Even key counts keep both signs balanced.
-    for (queries, keys, heads, kv_heads) in [
-        (1024, 1024, 1, 1),
-        (1056, 1030, 4, 2),
-        (1026, 1024, 1, 1),
-        (1027, 1024, 1, 1),
+    for (queries, keys, heads, kv_heads, dim) in [
+        (1024, 1024, 1, 1, 512),
+        (1056, 1030, 4, 2, 512),
+        (1026, 1024, 1, 1, 512),
+        (1027, 1024, 1, 1, 512),
+        (750, 754, 4, 2, 128),
     ] {
-        let dim = 512;
         let mut graph = ir();
         graph.set_opset_import(String::new(), 29);
         let [q, k, v, y] = [
