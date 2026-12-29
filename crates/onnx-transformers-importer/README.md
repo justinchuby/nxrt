@@ -1,5 +1,7 @@
 # onnx-transformers-importer
 
+Use `import_weathernext2_checkpoint` for a normalized FP32 forecast step. See the [WeatherNext 2 example](../../examples/weathernext2/) for the four inputs, historical sample and video renderer.
+
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `ApertusForCausalLM`, `ArceeForCausalLM`, `BloomForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,
 `Exaone4ForCausalLM`, `FalconForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`,

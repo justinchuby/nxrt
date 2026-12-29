@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Route Transformers checkpoint exports through the importer, including stateless forecast steps.
 - Map --exclude-weights to name-based external initializers for GGUF and Transformers.
 - Route named GGUF sources to the same decoder admission as native generation.
 - Route local decoder directories to the Transformers frontend and use shared external-data export.

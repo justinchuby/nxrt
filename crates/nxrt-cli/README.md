@@ -13,6 +13,7 @@ nxrt serve --models-dir ./models   # ... or serve every model under a directory
 nxrt generate ./model "Hello"      # one-shot generation
 nxrt import model.pt2 -o model.onnx.json
 nxrt import model.gguf -o decoder.onnx
+nxrt import ./weathernext2-mini -o ./weathernext2-mini/step.onnx
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx
 nxrt import ./checkpoint --package-dir exported --model-format textproto
@@ -20,6 +21,8 @@ nxrt show ./model                  # resolved files + metadata
 nxrt list ./models                 # list models
 nxrt version                       # version + execution providers
 ```
+
+For a [WeatherNext 2 forecast](../../examples/weathernext2/), import the local FP32 checkpoint and supply the normalized step inputs through the session API.
 
 `import` writes a graph in binary (`.onnx`), TextFormat (`.onnx.textproto`)
 or ProtoJSON (`.onnx.json`). Use a new directory with `--package-dir` for

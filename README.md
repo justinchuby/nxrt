@@ -65,12 +65,13 @@ limits still apply. For larger models use binary ONNX with external data.
 ## Importing a model
 
 Import a PyTorch Export archive, a local Transformers decoder,
-a standalone GGUF decoder or a Diffusers pipeline. A file destination selects its encoding. A new package directory defaults to binary.
+a GGUF decoder, a [WeatherNext 2 forecast step](examples/weathernext2/) or a Diffusers pipeline. A file destination selects its encoding. A new package directory defaults to binary.
 
 ```sh
 nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
 nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
 nxrt import model.gguf -o decoder.onnx
+nxrt import ./weathernext2-mini -o ./weathernext2-mini/step.onnx
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import model.gguf --package-dir graph-only --exclude-weights
 nxrt import model.gguf --package-dir gguf-package --model-format json
