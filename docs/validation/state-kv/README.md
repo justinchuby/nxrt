@@ -2932,6 +2932,55 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=partial_prefetch_ --test_output=all --nocache_test_results
 ```
 
+#### Share pages between sparse and full reads
+
+Use two read-only regions over **the same KV history**. The caller
+chooses the draft mask. The verification graph in this example reads all
+keys and has no mask input. Run them sequentially on one reader group.
+Keep different models' incompatible histories separate.
+
+```rust
+let full = ReplicaLayout { blocks: 4, batch: 1, blocks_per_sequence: 4, queries: 1 };
+let narrow = ReplicaLayout { blocks_per_sequence: 2, ..full };
+let group = store.host_replica(full, &host)?.into_reader_group();
+let mut draft = group.compile_rows(narrow, masked_region, draft_builder)?;
+let mut verify = group.compile_rows(full, full_region, verify_builder)?;
+
+let mut keep = [0; 49];
+keep[1] = 1;
+keep[48] = 1;
+let masks = [("keep", KvRowMask::padding(&keep))];
+let q = [("q", &[0.; 4][..])];
+let sparse = KvRowInputs { rows: &q, masks: &masks };
+let (_, first) = draft.read(&[(pin.get(), sparse)])?;
+let (verified, second) = verify.read(&[(pin.get(), KvRowInputs::unmasked(&q))])?;
+assert_eq!((first.kv_bytes, second.kv_bytes), (272, 512));
+```
+
+With 16-row pages, the draft projects rows 0..16 and 48..49 into
+two columns. The mask still hides 15 rows of the first page. The full
+reader fills the missing middle pages. Repeating this pair with the
+same pin writes zero KV and table bytes in the CPU fixture. These are
+replica writes. They exclude provider transfers, workspace and Q.
+The pool still reserves four physical pages.
+
+If the draft mask changes to expose three pages, run a wider reader
+with that mask or skip drafting. The narrow call fails before upload.
+The verifier always uses its own visibility. A narrower reader can
+retain unaddressed pages only within current pinned histories. Padding
+slots that a Gather may load still need safe contents.
+
+Run the [two CPU cases](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+for disjoint ranges, a partial tail, empty visibility, changing masks,
+causal rejection, verification parity and switching to another request.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=compact_padding_skips_ --test_arg=sparse_and_full_siblings \
+  --test_output=all --nocache_test_results
+```
+
 #### Sparse ranges across layers
 
 In the 33-row CPU fixture, the second layer holds two FP32 key and three

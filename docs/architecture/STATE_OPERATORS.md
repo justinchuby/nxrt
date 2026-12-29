@@ -7782,19 +7782,21 @@ without replay. Drop the candidate to accept zero. See the
 
 Two sessions that alternate can share one K/V allocation and its page
 placement. Each still compiles its own graph, schedule, staging and scratch.
-Start with a Host or plugin-shared replica sized for the widest batch.
+Start with a Host or plugin-shared replica sized for the largest batch
+and table width. Pass a `ReplicaLayout` to the group for each reader.
 
 ```rust
-let group = replica.into_reader_group();
-let mut wide = group.compile_rows(8, 8, wide_region, first_builder)?;
-let mut single = group.compile_rows(1, 1, single_region, second_builder)?;
+let group = store.host_replica(layout, &host)?.into_reader_group();
+let mut wide = group.compile_rows(layout, wide_region, first_builder)?;
+let one = ReplicaLayout { batch: 1, queries: 1, ..layout };
+let mut single = group.compile_rows(one, single_region, second_builder)?;
 drop(group); // Both sessions retain the projection.
 ```
 
-The counts are batch rows and total queries. Appending a chunk uses one
-table row per query. Smaller batches need an exact INT32 table allocated
-under the original budget. In one group the allocator and column count
-are fixed. The first reader of each smaller batch size reserves
+Keep `blocks` equal to the physical pool size. Select `batch` rows,
+`blocks_per_sequence` columns and `queries` total queries. Appending a
+chunk uses one table row per query. The group bounds rows and columns
+independently. The first reader of each smaller table shape reserves
 `batch * blocks_per_sequence * 4` bytes before compilation on shared
 storage. It allocates the table after successful compilation. A concurrent
 request for the same size during construction gets `PagedStoreBusy` and
@@ -7802,10 +7804,19 @@ can retry. A failed plan returns its reservation.
 
 Readers of that size share the exact buffer until the last one drops.
 For example, two single-row sessions can overlap in lifetime while taking
-turns with the same table. A shorter view of the widest table would violate
-allocators that require an exact port size. The widest batch keeps using
+turns with the same table. A shorter view of the original table would violate
+allocators that require an exact port size. The original shape keeps using
 the original table. Every dispatch compares the table with the current
 placement, including after another reader moved or evicted pages.
+
+For a sparse read, compile fewer columns and supply a full chronological
+Boolean padding row. When ordinary projection exceeds capacity, the reader
+can skip whole hidden pages if every query uses the same mask across all
+heads, with no causal or relative window. It keeps the original order
+and holes inside each retained page. A different mask, missing proof or
+too many visible pages can require a wider table. Keep the complete
+verifier available and use its own inputs. See the
+[sparse and full example](../validation/state-kv/README.md#share-pages-between-sparse-and-full-reads).
 
 Keep the source store and history alive separately. Feed each session the
 appropriate pin or ticket. The projection confers no publication rights.

@@ -121,6 +121,209 @@ fn build_bank(
 }
 
 #[test]
+fn compact_padding_skips_only_fully_hidden_pages_and_rechecks_every_read() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..49 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = append(&cpu, &head, 49.)?;
+    let dense = ReplicaLayout {
+        batch: 1,
+        queries: 2,
+        blocks: 4,
+        blocks_per_sequence: 4,
+    };
+    let small = ReplicaLayout {
+        blocks: 2,
+        blocks_per_sequence: 2,
+        ..dense
+    };
+    let plan = || bank(Score::Padding, Some(2), &[KvVisibility::default()]);
+    let mut reference = boundary_reader(&store, None, dense, plan()?, 4096)?;
+    let q = [("q", &[0.; 8][..])];
+    for mut reader in [
+        boundary_reader(&store, None, small, plan()?, 4096)?,
+        store
+            .host_replica(small, &HostTensorAllocator::standalone())?
+            .compile_rows(
+                plan()?,
+                InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            )?,
+    ] {
+        for keys in [&[0, 15, 48][..], &[17, 36], &[48], &[], &[0, 15, 48]] {
+            let mut keep = [0; 49];
+            for &key in keys {
+                keep[key] = 1;
+            }
+            let masks = [("keep", KvRowMask::padding(&keep))];
+            let batch = [(
+                pin.get(),
+                KvRowInputs {
+                    rows: &q,
+                    masks: &masks,
+                },
+            )];
+            let (out, writes) = reader.read(&batch)?;
+            assert_eq!(out.contexts, reference.read(&batch)?.0.contexts);
+            if keys.len() == 3 {
+                assert_eq!(writes.kv_bytes, 17 * 16);
+            }
+            let all = [("keep", KvRowMask::padding(&[1; 49]))];
+            let err = reader
+                .read(&[(
+                    pin.get(),
+                    KvRowInputs {
+                        rows: &q,
+                        masks: &all,
+                    },
+                )])
+                .unwrap_err();
+            assert!(err.to_string().contains("blocks_per_sequence"), "{err:#}");
+            assert_eq!(reader.read(&batch)?.1, ReplicaWrites::default());
+        }
+    }
+    // A causal sibling still positions the queries in the original time axis.
+    let causal = KvVisibility {
+        causal: true,
+        ..Default::default()
+    };
+    let mixed = bank(Score::Padding, Some(2), &[KvVisibility::default(), causal])?;
+    let mut reader = boundary_reader(&store, None, small, mixed, 4096)?;
+    let masks = [("keep", KvRowMask::padding(&[0; 49]))];
+    let err = reader
+        .read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &q,
+                masks: &masks,
+            },
+        )])
+        .unwrap_err();
+    assert!(err.to_string().contains("blocks_per_sequence"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn sparse_and_full_siblings_share_residency_but_not_table_width() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..49 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = append(&cpu, &head, 49.)?;
+    let full = ReplicaLayout {
+        batch: 1,
+        queries: 1,
+        blocks: 4,
+        blocks_per_sequence: 4,
+    };
+    let small = ReplicaLayout {
+        blocks_per_sequence: 2,
+        ..full
+    };
+    let group = store
+        .host_replica(full, &HostTensorAllocator::standalone())?
+        .into_reader_group();
+    let compile = |layout, score| {
+        group.compile_rows(
+            layout,
+            bank(score, Some(1), &[KvVisibility::default()])?,
+            InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        )
+    };
+    for invalid in [
+        ReplicaLayout { blocks: 2, ..small },
+        ReplicaLayout {
+            blocks_per_sequence: 5,
+            ..full
+        },
+    ] {
+        let err = compile(invalid, Score::Padding).err().unwrap();
+        assert!(err.to_string().contains("shared 4 blocks"), "{err:#}");
+    }
+    let mut draft = compile(small, Score::Padding)?;
+    let mut middle = compile(
+        ReplicaLayout {
+            blocks_per_sequence: 3,
+            ..full
+        },
+        Score::Padding,
+    )?;
+    let mut verify = compile(full, Score::Plain)?;
+    let mut cold = boundary_reader(
+        &store,
+        None,
+        full,
+        bank(Score::Plain, Some(1), &[KvVisibility::default()])?,
+        4096,
+    )?;
+    drop(group);
+    let q = [("q", &[0.; 4][..])];
+    let mut keep = [0; 49];
+    keep[1] = 1;
+    keep[48] = 1;
+    let mask = [("keep", KvRowMask::padding(&keep))];
+    let sparse = [(
+        pin.get(),
+        KvRowInputs {
+            rows: &q,
+            masks: &mask,
+        },
+    )];
+    let all = [(pin.get(), KvRowInputs::unmasked(&q))];
+    let expected = cold.read(&all)?.0.contexts;
+    for round in 0..2 {
+        let (prediction, draft_writes) = draft.read(&sparse)?;
+        let (actual, verify_writes) = verify.read(&all)?;
+        assert_eq!(prediction.contexts[0][0], [25.5, -25.5, 25.5, -25.5]);
+        assert_eq!(actual.contexts, expected);
+        if round == 0 {
+            assert_eq!(draft_writes.kv_bytes, 17 * 16);
+            assert_eq!(verify_writes.kv_bytes, 32 * 16);
+        } else {
+            assert_eq!(draft_writes, ReplicaWrites::default());
+            assert_eq!(verify_writes, ReplicaWrites::default());
+        }
+    }
+    // Same batch size as the draft, different table width. The padding
+    // index (slot zero) points at a page hidden by this mask.
+    let mut tail = [0; 49];
+    tail[48] = 1;
+    let tail_mask = [("keep", KvRowMask::padding(&tail))];
+    let (out, writes) = middle.read(&[(
+        pin.get(),
+        KvRowInputs {
+            rows: &q,
+            masks: &tail_mask,
+        },
+    )])?;
+    assert_eq!(out.contexts[0][0], [49., -49., 49., -49.]);
+    assert_eq!(writes.cleared_bytes, 16 * 16);
+    let (again, writes) = verify.read(&all)?;
+    assert_eq!(writes.kv_bytes, 16 * 16);
+    assert_eq!(again.contexts, expected);
+    // The first history is still pinned. A different request has no
+    // right to keep its unused pages in the projected tensor.
+    let other = append(&cpu, &store.start()?, 101.)?;
+    let visible = [("keep", KvRowMask::padding(&[1]))];
+    let (out, writes) = draft.read(&[(
+        other.get(),
+        KvRowInputs {
+            rows: &q,
+            masks: &visible,
+        },
+    )])?;
+    assert_eq!(out.contexts[0][0], [101., -101., 101., -101.]);
+    assert_eq!(writes.cleared_bytes, 48 * 16);
+    let (again, writes) = verify.read(&all)?;
+    assert_eq!(writes.kv_bytes, 49 * 16);
+    assert_eq!(again.contexts, expected);
+    assert_eq!(head.version()?, *pin.version());
+    Ok(())
+}
+
+#[test]
 fn padding_sharing_requires_a_static_singleton_query_axis() -> anyhow::Result<()> {
     use nxrt_ir::state::KvScoreRows;
     for fixed in [None, Some(4)] {
