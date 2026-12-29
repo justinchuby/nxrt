@@ -14741,14 +14741,24 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
-    // A partial final workgroup, with both paired and single-row dispatches.
-    for queries in [1026, 1027] {
-        let keys = 1024;
+    // Complete matrix tiles, an overlapping final key tile, paired queries
+    // and the odd-row fallback. Even key counts keep both signs balanced.
+    for (queries, keys, heads, kv_heads) in [
+        (1024, 1024, 1, 1),
+        (1056, 1030, 4, 2),
+        (1026, 1024, 1, 1),
+        (1027, 1024, 1, 1),
+    ] {
         let dim = 512;
         let mut graph = ir();
         graph.set_opset_import(String::new(), 29);
-        let [q, k, v, y] = [queries, keys, keys, queries]
-            .map(|n| graph.create_value(DataType::Float32, static_shape([1, 1, n, dim])));
+        let [q, k, v, y] = [
+            (heads, queries),
+            (kv_heads, keys),
+            (kv_heads, keys),
+            (heads, queries),
+        ]
+        .map(|(h, n)| graph.create_value(DataType::Float32, static_shape([1, h, n, dim])));
         for id in [q, k, v] {
             graph.add_input(id);
         }
@@ -14760,26 +14770,43 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
             vec![y],
         ));
         let executable = crate::drift::graph::compile(&device, &graph)?;
-        // Alternating logits +/-1, values +/-1. The weighted mean is +/-tanh(1).
+        // Alternating logits +/-1, so each channel is scaled by +/-tanh(1).
         let signs = |n: usize, scale: f32| {
             (0..n * dim)
                 .map(|i| if i / dim % 2 == 0 { scale } else { -scale })
                 .collect::<Vec<_>>()
         };
-        let query = shared(&device, &signs(queries, 1.0 / (dim as f32).sqrt()))?;
-        let key = shared(&device, &signs(keys, 1.0))?;
-        let value = shared(&device, &signs(keys, 1.0))?;
-        let mut out = device.allocate(queries * dim * 4, true)?;
+        // Distinguish both output stripes and each KV bank. Copying the
+        // lower 256 channels into the upper half must fail this comparison.
+        let weighted = |len: usize, repeats: usize, scale: f32| {
+            let mut values = signs(len * repeats * kv_heads, scale);
+            for (i, x) in values.iter_mut().enumerate() {
+                let bank = i / (len * repeats * dim);
+                *x *= (1 + i % dim) as f32 / dim as f32 * if bank == 0 { 1.0 } else { -1.0 };
+            }
+            values
+        };
+        let queries_total = heads * queries;
+        let keys_total = kv_heads * keys;
+        let query = shared(&device, &signs(queries_total, 1.0 / (dim as f32).sqrt()))?;
+        let key = shared(&device, &signs(keys_total, 1.0))?;
+        let value = shared(&device, &weighted(keys, 1, 1.0))?;
+        let mut out = device.allocate(queries_total * dim * 4, true)?;
         device.execute(&[Dispatch {
             executable: &executable,
             inputs: &[
-                query.span(0..queries * dim * 4)?,
-                key.span(0..keys * dim * 4)?,
-                value.span(0..keys * dim * 4)?,
+                query.span(0..queries_total * dim * 4)?,
+                key.span(0..keys_total * dim * 4)?,
+                value.span(0..keys_total * dim * 4)?,
             ],
-            outputs: &[out.span(0..queries * dim * 4)?],
+            outputs: &[out.span(0..queries_total * dim * 4)?],
         }])?;
-        assert!(max_abs_difference(out.host_bytes()?, &signs(queries, 1f32.tanh())) < 1e-4);
+        assert!(
+            max_abs_difference(
+                out.host_bytes()?,
+                &weighted(queries, heads / kv_heads, 1f32.tanh())
+            ) < 1e-4
+        );
     }
     Ok(())
 }

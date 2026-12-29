@@ -38,6 +38,7 @@ mod append;
 mod flat_swiglu;
 mod group;
 mod half_attention;
+pub(crate) use half_attention::dense_float_source;
 mod half_causal;
 mod half_layer;
 mod half_layout;
