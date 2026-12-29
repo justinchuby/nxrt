@@ -103,3 +103,18 @@ fn padded_surface_roundtrip_repartitions_strided_rows() -> Result<()> {
     assert_eq!(actual, [5, 6, 77, 3, 4, 77, 1, 2, 77]);
     Ok(())
 }
+
+#[test]
+fn gather_rejects_bad_values_without_reporting_a_device_failure() {
+    for index in [-4i64, 3, i64::MAX] {
+        assert!(matches!(
+            checked_indices(&index.to_ne_bytes(), 3),
+            Err(EpError::InvalidTensorData { reason }) if reason.contains("Gather index")
+        ));
+    }
+    assert!(checked_indices(&(-3i64).to_ne_bytes(), 3).is_ok());
+    assert!(matches!(
+        checked_indices(&[0; 7], 3),
+        Err(EpError::KernelFailed(_))
+    ));
+}
