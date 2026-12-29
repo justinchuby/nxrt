@@ -53,6 +53,11 @@ fn resolve<'a>(
     }
 }
 
+struct Outcome {
+    step: NonZeroUsize,
+    outputs: HashMap<String, SessionOutput>,
+}
+
 /// Exact post-invocation outcomes under one reservation. Only displaced
 /// slots need records. The outputs remain private until publication.
 #[must_use = "publish one retained boundary or drop to abort"]
@@ -62,7 +67,7 @@ pub struct SlotTrajectory {
     tip: StateSlots,
     // Resolve participants in stable slot order, independent of graph traversal.
     changes: BTreeMap<Arc<str>, Vec<Change>>,
-    outputs: Vec<HashMap<String, SessionOutput>>,
+    outcomes: Vec<Outcome>,
     pins: usize,
     max_pins: usize,
 }
@@ -78,7 +83,10 @@ impl SlotTrajectory {
             limit,
             tip: first.state,
             changes: BTreeMap::new(),
-            outputs: vec![first.outputs],
+            outcomes: vec![Outcome {
+                step: NonZeroUsize::MIN,
+                outputs: first.outputs,
+            }],
             pins: 0,
             max_pins: usize::MAX,
         }
@@ -88,13 +96,37 @@ impl SlotTrajectory {
         self.ticket.cancellation()
     }
 
+    /// Total completed invocations, including discarded boundaries.
     pub fn steps(&self) -> NonZeroUsize {
-        NonZeroUsize::new(self.outputs.len()).expect("the first outcome is always available")
+        self.outcomes
+            .last()
+            .expect("the tip is always available")
+            .step
+    }
+
+    /// Original one-based invocation numbers, in ascending order.
+    pub fn retained_steps(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = NonZeroUsize> + ExactSizeIterator + '_ {
+        self.outcomes.iter().map(|outcome| outcome.step)
+    }
+
+    /// Find a candidate shared by every slot. This never changes the
+    /// selection for `publish`. Drop the attempt to return to the base.
+    pub fn latest_retained_at_or_before(
+        &self,
+        requested: NonZeroUsize,
+    ) -> Result<Option<NonZeroUsize>> {
+        self.ticket.ensure_active()?;
+        let end = self
+            .outcomes
+            .partition_point(|outcome| outcome.step <= requested);
+        Ok(self.outcomes[..end].last().map(|outcome| outcome.step))
     }
 
     /// Limit additional immutable slot versions retained after a step.
     /// Excludes the base, latest bundle, outputs and private execution workspace.
-    /// Zero permits overwriting only the base or a recoverable prefix.
+    /// Zero forbids pinning displaced versions, including prefix anchors.
     pub fn limit_snapshots(mut self, limit: usize) -> Result<Self> {
         self.ticket.ensure_active()?;
         if self.pins > limit {
@@ -113,18 +145,19 @@ impl SlotTrajectory {
 
     fn index(&self, step: NonZeroUsize) -> Result<usize> {
         self.ticket.ensure_active()?;
-        if step > self.steps() {
-            return Err(rejected(format!(
-                "requested invocation {step}, choose a retained boundary in 1..={} or drop the attempt",
-                self.steps()
-            )));
+        if self.outcomes.len() == self.steps().get() && step <= self.steps() {
+            return Ok(step.get() - 1);
         }
-        Ok(step.get() - 1)
+        self.outcomes.binary_search_by_key(&step, |outcome| outcome.step)
+            .map_err(|_| rejected(format!(
+                "invocation {step} unavailable after {} calls, choose a boundary from retained_steps() or drop the attempt",
+                self.steps()
+            )))
     }
 
     /// Provisional outputs for the decision maker only.
     pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, SessionOutput>> {
-        Ok(&self.outputs[self.index(step)?])
+        Ok(&self.outcomes[self.index(step)?].outputs)
     }
 
     pub fn recovery(&self, step: NonZeroUsize, slot: &str) -> Result<SlotRecovery> {
@@ -136,24 +169,65 @@ impl SlotTrajectory {
         Ok(resolve(self.ticket.base().get().get(slot)?, tip, changes, step).0)
     }
 
-    /// A failed dispatch or budget check consumes the entire attempt. The
-    /// previous bundle stays pinned until the replacement has been validated.
+    /// Keep the current boundary and run the next writer. Failure of
+    /// either advance method consumes the entire attempt.
     pub fn advance<'a>(
-        mut self,
+        self,
         next: &mut BoundInvocation,
         tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<Self> {
+        self.advance_inner(next, tensors.into(), true)
+    }
+
+    /// Run the next writer on the current state but discard the current
+    /// boundary and its outputs. Earlier retained steps remain selectable.
+    pub fn advance_replacing_tip<'a>(
+        self,
+        next: &mut BoundInvocation,
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<Self> {
+        self.advance_inner(next, tensors.into(), false)
+    }
+
+    fn advance_inner(
+        mut self,
+        next: &mut BoundInvocation,
+        tensors: StateInputs<'_>,
+        keep_tip: bool,
     ) -> Result<Self> {
         let through = self.steps();
         if through >= self.limit {
             return Err(rejected(format!(
-                "retained invocation limit {} reached, reduce the proposed sequence or reserve a larger limit",
+                "invocation limit {} reached, reduce the proposed sequence or reserve a larger limit",
                 self.limit
             )));
         }
-        self.outputs
-            .try_reserve(1)
-            .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
-        let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors.into())?;
+        if keep_tip {
+            self.outcomes
+                .try_reserve(1)
+                .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
+        } else {
+            self.outcomes.pop();
+        }
+        let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors)?;
+        if let Some(last) = self.outcomes.last() {
+            self.record_changes(next, &result, through, last.step)?;
+        }
+        next.replace(&mut self.tip, &mut result);
+        self.outcomes.push(Outcome {
+            step: through.checked_add(1).expect("below invocation limit"),
+            outputs: result.outputs,
+        });
+        Ok(self)
+    }
+
+    fn record_changes(
+        &mut self,
+        next: &BoundInvocation,
+        result: &InvocationOutputs,
+        through: NonZeroUsize,
+        last_retained: NonZeroUsize,
+    ) -> Result<()> {
         for binding in &next.bindings {
             let Some(index) = binding.successor else {
                 continue;
@@ -168,11 +242,24 @@ impl SlotTrajectory {
             if successor.snapshot_key() == previous.snapshot_key() {
                 continue;
             }
+            let changes = self.changes.entry(slot.clone()).or_default();
+            // A slot can survive many skipped calls unchanged. Its version
+            // is needed if a retained call still sees it, or if it anchors
+            // an earlier prefix and the new write breaks that chain.
+            let visible = changes
+                .last()
+                .is_none_or(|change| change.through < last_retained);
+            if !visible && !matches!(changes.last().map(|c| &c.before), Some(Before::Prefix(_))) {
+                continue;
+            }
             let before = if previous.snapshot_key()
                 == self.ticket.base().get().get(slot)?.snapshot_key()
             {
                 Before::Base
             } else if let Some(rows) = successor.recoverable_parent_rows(previous)? {
+                if !visible {
+                    continue;
+                }
                 Before::Prefix(rows)
             } else {
                 if self.pins >= self.max_pins {
@@ -184,15 +271,12 @@ impl SlotTrajectory {
                 self.pins += 1;
                 Before::Pin(previous.clone())
             };
-            let changes = self.changes.entry(slot.clone()).or_default();
             changes
                 .try_reserve(1)
                 .map_err(|e| rejected(format!("cannot retain boundary for slot {slot:?}: {e}")))?;
             changes.push(Change { through, before });
         }
-        next.replace(&mut self.tip, &mut result);
-        self.outputs.push(result.outputs);
-        Ok(self)
+        Ok(())
     }
 
     /// Recover at most one prefix per affected slot. Recheck the writer
@@ -215,9 +299,9 @@ impl SlotTrajectory {
         }
         let point = Candidate {
             state: self.tip,
-            outputs: self.outputs.swap_remove(index),
+            outputs: self.outcomes.swap_remove(index).outputs,
         };
-        drop((self.changes, self.outputs));
+        drop((self.changes, self.outcomes));
         point.publish(self.ticket)
     }
 }

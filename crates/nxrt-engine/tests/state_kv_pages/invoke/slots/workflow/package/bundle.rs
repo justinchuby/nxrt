@@ -248,6 +248,27 @@ fn mixed_trajectory_retains_fixed_versions_at_whole_calls() -> anyhow::Result<()
             .is_err()
     );
     assert_eq!(head.version()?, *base.version());
+    let rolling = fixed
+        .stage(reserve()?, &feeds)?
+        .retain(3.try_into()?)
+        .limit_snapshots(0)?
+        .advance_replacing_tip(&mut fixed, &feeds)?
+        .advance_replacing_tip(&mut fixed, &feeds)?;
+    assert_eq!(rolling.retained_snapshots(), 0);
+    assert_eq!(rolling.steps().get(), 3);
+    assert_eq!(
+        rolling.retained_steps().collect::<Vec<_>>(),
+        [3.try_into()?]
+    );
+    assert_eq!(
+        rolling.inspect(rolling.steps())?["score"]
+            .as_tensor()
+            .unwrap()
+            .to_vec_f32(),
+        [11.]
+    );
+    assert!(rolling.advance_replacing_tip(&mut fixed, &feeds).is_err());
+    assert_eq!(head.version()?, *base.version());
     let attempt = fixed
         .stage(reserve()?, &feeds)?
         .retain(3.try_into()?)

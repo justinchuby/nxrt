@@ -440,8 +440,24 @@ pub struct ManagedTrajectory {
 }
 
 impl ManagedTrajectory {
+    /// Total completed invocations, including discarded boundaries.
     pub fn steps(&self) -> NonZeroUsize {
         self.staged.steps()
+    }
+
+    /// Original one-based invocation numbers, in ascending order.
+    pub fn retained_steps(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = NonZeroUsize> + ExactSizeIterator + '_ {
+        self.staged.retained_steps()
+    }
+
+    /// Find an eligible boundary without changing what publication accepts.
+    pub fn latest_retained_at_or_before(
+        &self,
+        requested: NonZeroUsize,
+    ) -> Result<Option<NonZeroUsize>> {
+        Ok(self.staged.latest_retained_at_or_before(requested)?)
     }
 
     /// Bound the number of additional immutable slot versions for this attempt.
@@ -722,6 +738,27 @@ impl ManagedComponents {
             .staged
             .advance(invocation, tensors)
             .with_context(|| format!("advancing managed component {component}"))?;
+        Ok(ManagedTrajectory {
+            policy: trajectory.policy,
+            staged,
+        })
+    }
+
+    /// Discard only the current boundary while advancing from its state.
+    /// A failure consumes the attempt, just as with advance.
+    pub fn advance_replacing_tip<'a>(
+        &mut self,
+        component: &str,
+        trajectory: ManagedTrajectory,
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<ManagedTrajectory> {
+        let invocation = self.invocation(component, &trajectory.policy)?;
+        let staged = trajectory
+            .staged
+            .advance_replacing_tip(invocation, tensors)
+            .with_context(|| {
+                format!("advancing managed component {component} while replacing the tip")
+            })?;
         Ok(ManagedTrajectory {
             policy: trajectory.policy,
             staged,
