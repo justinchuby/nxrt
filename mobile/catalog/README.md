@@ -118,3 +118,37 @@ Use `testKolam` and `testSegmentation` in PlaygroundUITests, or
 `PlaygroundTest#kolam` and `PlaygroundTest#segment` with
 `-e liveHub true` on Android. Each test downloads and then removes its own
 example. Check for explicit passes since tests may skip to preserve installs.
+
+## English decisions
+
+Choose **Download MobileBERT** in Models. Review the
+[model card](https://huggingface.co/Xenova/mobilebert-uncased-mnli/tree/8b0ea66ab7b190bba77418ba03b67d69cfc9a1ee)
+before using the example. This export has no declared license on its card.
+The app downloads the [quantized graph](mnli.json) and
+[tokenizer](mnli_tokenizer.json) on request. Both must be present at their
+pinned hashes. If you installed the graph alone, remove that installation
+and use the catalog button to include its tokenizer.
+
+Tap **Analyze ticket**. Expect Billing for the duplicate charge. Tap
+**Switch example** and run again. Expect Technical for the application
+crash. Change the claim to test a different statement about the text.
+The app makes no routing decisions outside the local example.
+
+One CPU session runs four premise/hypothesis pairs, each at most 128 tokens.
+The pinned tokenizer encodes each text without adding special tokens.
+Assemble CLS (101), ticket, SEP (102), hypothesis, SEP (102). Segment IDs
+switch from zero to one after the first SEP. All attention-mask entries
+are one. No request is silently truncated.
+
+- Routing uses the first logit (entailment) for each of three fixed
+  hypotheses. Softmax across them gives relative team weights. Even an
+  unrelated ticket gets a top team.
+- The editable claim uses a separate softmax over the three
+  [model labels](https://huggingface.co/Xenova/mobilebert-uncased-mnli/blob/8b0ea66ab7b190bba77418ba03b67d69cfc9a1ee/config.json).
+  Support is the weight of entailment minus the weight of contradiction.
+  Inspect all three weights to distinguish neutrality from conflicting
+  evidence. These scores are uncalibrated.
+
+Use the opt-in iOS `testDecision` or Android `PlaygroundTest#decision`
+with `-e liveHub true` on an empty simulator installation. The tests
+exercise both tickets in sequence and check stale results are cleared.

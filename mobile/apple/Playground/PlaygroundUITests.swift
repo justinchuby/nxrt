@@ -806,8 +806,23 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testDecision() throws {
+    try catalogExample("Download MobileBERT", ready: "Analyze ticket", deleteBelow: true) { app, tap in
+      for team in ["Billing", "Technical"] {
+        try tap("Analyze ticket", false)
+        let winner = app.staticTexts["decision0"]
+        XCTAssertTrue(winner.waitForExistence(timeout: 60), app.debugDescription)
+        XCTAssertEqual(winner.label, "Suggested team · " + team)
+        XCTAssertTrue(app.staticTexts["decision2"].exists)
+        try tap("Switch example", false)
+        XCTAssertTrue(winner.waitForNonExistence(timeout: 5))
+      }
+    }
+  }
+
+  @MainActor
   func testSegmentation() throws {
-    try visionExample("Download U²-Net") { app, tap in
+    try catalogExample("Download U²-Net") { app, tap in
       try tap("Segment sample", true)
       let coverage = app.staticTexts["foreground"]
       if !coverage.waitForExistence(timeout: 5) { app.swipeUp() }
@@ -821,7 +836,7 @@ extension PlaygroundUITests {
 
   @MainActor
   func testKolam() throws {
-    try visionExample("Download Kolam Kala") { app, tap in
+    try catalogExample("Download Kolam Kala") { app, tap in
       for (action, expected, up) in [
         ("Generate pattern", "Seed 1 · 1738 bright pixels", true),
         ("Next pattern", "Seed 2 · 1736 bright pixels", false),
@@ -837,7 +852,8 @@ extension PlaygroundUITests {
   }
 
   @MainActor
-  private func visionExample(_ download: String, check: (XCUIApplication, (String, Bool) throws -> Void) throws -> Void) throws {
+  private func catalogExample(_ download: String, ready: String = "Inspect model", deleteBelow: Bool = false,
+                              check: (XCUIApplication, (String, Bool) throws -> Void) throws -> Void) throws {
     let app = XCUIApplication()
     app.launch()
     app.tabBars.buttons["Models"].tap()
@@ -853,10 +869,10 @@ extension PlaygroundUITests {
       try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
     }
     try tap(download)
-    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90), app.debugDescription)
+    XCTAssertTrue(app.buttons[ready].waitForExistence(timeout: 90), app.debugDescription)
     try check(app, tap)
-    app.swipeDown(velocity: .slow)
-    try tap("Delete from Models", up: false)
+    if deleteBelow { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
+    try tap("Delete from Models", up: deleteBelow)
     XCTAssertTrue(app.buttons["Delete from Models"].waitForNonExistence(timeout: 10), app.debugDescription)
     app.swipeDown()
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 10), app.debugDescription)

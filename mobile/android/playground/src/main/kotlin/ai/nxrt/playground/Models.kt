@@ -418,6 +418,7 @@ internal fun Models(lifecycle: Lifecycle) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val decision = remember { Decision(context) }
     val stories = remember { Stories(context) }
     val speech = remember {
         HubArtifact(context.assets.open("nemo.json").bufferedReader().use { it.readText() }, 30_000_000)
@@ -753,6 +754,9 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
+            if (slot.source == decision.model.url.toString()) {
+                key(slot.root) { DecisionLab(decision, slot.root, lifecycle, idle) { useModel(slot, it) } }
+            }
             if (slot.source == stories.model.url.toString()) {
                 key(slot.root) {
                     declaration?.let { Text(stories.cacheEstimate(it.signature, 0, Stories.maxRows)) }
@@ -996,6 +1000,14 @@ internal fun Models(lifecycle: Lifecycle) {
             Button({
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
+            Text("Decision · English", style = MaterialTheme.typography.titleMedium)
+            Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
+            TextButton({ links.openUri("https://huggingface.co/Xenova/mobilebert-uncased-mnli") }) {
+                Text("Review MobileBERT model card")
+            }
+            Button({
+                start { refresh(library.install(decision.model, null, companions = listOf(decision.tokenizer), budget = modelLimit)) }
+            }, enabled = idle) { Text("Download MobileBERT") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
             mediaGraphs.forEach { (graph, title) ->
                 OutlinedButton({ start { refresh(library.install(null, null, bundled = graph)) } }, enabled = idle) {

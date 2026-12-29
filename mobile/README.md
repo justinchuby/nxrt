@@ -50,6 +50,7 @@ the example controls on the selected model, above its raw tensor details.
 
 | Demo | Try this |
 | --- | --- |
+| [Decision](catalog/README.md#english-decisions) | Download MobileBERT. Analyze the sample ticket, switch examples or edit the claim and rerun. |
 | [Image generation](catalog/README.md#image-generation) | Download Kolam Kala. Generate a pattern, step forward, then return to the same seed. |
 | [Foreground segmentation](catalog/README.md#foreground-segmentation) | Download U²-Net. Segment the sample or choose a photo. Switch among overlay, mask and original. |
 | [Speech recognition](catalog/README.md#english-speech) | Download NeMo. Transcribe the English sample, then try an audio file. |

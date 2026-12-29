@@ -64,7 +64,7 @@ val copyFixture by tasks.registering(Sync::class) {
     from("../../native/history.onnx.textproto")
     from("../../catalog/mnist.json")
     from("../../catalog") {
-        include("kolam.json", "u2netp.json", "tiny.json", "tiny_tokenizer.json")
+        include("mnli.json", "mnli_tokenizer.json", "kolam.json", "u2netp.json", "tiny.json", "tiny_tokenizer.json")
         include("nemo.json", "nemo_features.onnx.textproto", "nemo_tokens.txt", "brother.wav", "Speech-Credits.txt")
     }
     from("../../catalog/mobilenet.json", "../../catalog/mobilenet_input.onnx.textproto", "../../catalog/synset.txt",
