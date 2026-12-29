@@ -189,6 +189,27 @@ fn relative_key(key: usize, origin: i64, rows: usize) -> f32 {
     (key as i64 - origin).clamp(-1, rows as i64) as f32
 }
 
+const CAUSAL_ROWS: usize = 64;
+
+// Smaller causal blocks avoid work above the diagonal, at the cost of
+// reading the same KV prefix more often. Limit the two FP16 banks to
+// 2 MiB combined and keep the original grid for long or sliding windows.
+fn compact_causal(mask: &Mask<'_>, rows: usize, k: &Tensor, v: &Tensor) -> bool {
+    matches!(
+        mask,
+        Mask::Window(
+            AttentionWindow {
+                left: None,
+                right: Some(0)
+            },
+            0
+        )
+    ) && (1024..=CAUSAL_ROWS * MAX_SCORE_TILES).contains(&rows)
+        && nxrt_ir::checked_numel(k.shape())
+            .and_then(|n| n.checked_add(nxrt_ir::checked_numel(v.shape())?))
+            .is_some_and(|n| n <= 1024 * 1024)
+}
+
 fn window_tile(window: AttentionWindow, len: usize) -> Option<usize> {
     let tile = 256.max(len.div_ceil(MAX_SCORE_TILES));
     let left = window.left.unwrap_or(len as i64);
@@ -274,6 +295,11 @@ pub(crate) fn attention(
         attention_values(b, v, s, visible).map_err(error)?
     };
     let v = &values;
+    // Split the scale to limit score overflow. A power-of-two factor
+    // preserves the query mantissa and rounds only the key multiplier.
+    let q_scale = 2f32.powi((0.5 * scale.log2()).round() as i32);
+    let scale_key = |k: &Tensor| b.multiplication(k, &b.constant(&[scale / q_scale], [1])?);
+    let compact = compact_causal(&mask, s, k, v);
     let build = |q: &Tensor,
                  k: &Tensor,
                  v: &Tensor,
@@ -283,11 +309,8 @@ pub(crate) fn attention(
         let rows = s * (h / kh);
         // Fold query groups into rows. KV is never expanded or tiled across heads.
         let q = b.reshape(q, [batch, kh, rows, d])?;
-        // Split the scale to limit score overflow. A power-of-two factor
-        // preserves the query mantissa and rounds only the key multiplier.
-        let q_scale = 2f32.powi((0.5 * scale.log2()).round() as i32);
         let q = b.multiplication(&q, &b.constant(&[q_scale], [1])?)?;
-        let k = b.multiplication(k, &b.constant(&[scale / q_scale], [1])?)?;
+        let k = if compact { *k } else { scale_key(k)? };
         if let Some(tile) = dense_tile {
             let output = tiled_attention(b, &q, &k, v, true, tile, stabilize)?;
             return b.reshape(&output, [batch, h, s, vd]);
@@ -362,7 +385,18 @@ pub(crate) fn attention(
         if s > MAX_WINDOW_ROWS * MAX_SCORE_TILES {
             return Err(error("windowed ANE Attention exceeds the query tile limit"));
         }
-        if let Some(tile) = window_tile(window, s) {
+        let tile = if compact {
+            Some(CAUSAL_ROWS)
+        } else {
+            window_tile(window, s)
+        };
+        if let Some(tile) = tile {
+            // Scale the common prefix once before taking overlapping slices.
+            let k = if compact {
+                scale_key(k).map_err(error)?
+            } else {
+                *k
+            };
             // The endpoints bound the union of visible keys. Rebase before
             // forming the mask so no absolute index is ever rounded to FP16.
             let mut parts = Vec::with_capacity(s.div_ceil(tile));
@@ -381,7 +415,7 @@ pub(crate) fn attention(
                 parts.push(
                     build(
                         &slice(q, start, count)?,
-                        &slice(k, lo, hi - lo)?,
+                        &slice(&k, lo, hi - lo)?,
                         &slice(v, lo, hi - lo)?,
                         Mask::Window(window, offset + start - lo),
                     )
@@ -501,6 +535,42 @@ mod tests {
                 assert_eq!(values, v);
             }
         }
+    }
+
+    #[test]
+    fn causal_tiles_bound_kv_traffic_and_share_the_key_scale() {
+        let causal = AttentionWindow {
+            left: None,
+            right: Some(0),
+        };
+        for (rows, depth, value_depth, expected) in [
+            (1023, 64, 64, false),
+            (1024, 64, 64, true),
+            (1024, 64, 65, false),
+            (4096, 16, 16, true),
+            (4097, 8, 8, false),
+        ] {
+            let b = Builder::new();
+            let k = b.placeholder([1, 8, rows, depth], Float16).unwrap();
+            let v = b.placeholder([1, 8, rows, value_depth], Float16).unwrap();
+            assert_eq!(
+                compact_causal(&Mask::Window(causal, 0), rows, &k, &v),
+                expected
+            );
+            assert!(!compact_causal(&Mask::Window(causal, 1), rows, &k, &v));
+            let local = AttentionWindow {
+                left: Some(64),
+                ..causal
+            };
+            assert!(!compact_causal(&Mask::Window(local, 0), rows, &k, &v));
+        }
+        let b = Builder::new();
+        let [q, k, v] = std::array::from_fn(|_| b.placeholder([1, 2, 1025, 16], Float16).unwrap());
+        let y = attention(&b, &q, &k, &v, None, Mask::Window(causal, 0), false).unwrap();
+        let program = b.program(&[y], &[Float16]).unwrap();
+        let ops = program.operations();
+        assert_eq!(ops.iter().filter(|op| *op == "softmax").count(), 17);
+        assert_eq!(ops.iter().filter(|op| *op == "mul").count(), 18);
     }
 
     #[test]
