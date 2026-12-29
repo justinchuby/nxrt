@@ -4,7 +4,7 @@ import NXRTHub
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct LabError: LocalizedError {
+struct LabError: LocalizedError {
   let message: String
   var errorDescription: String? { message }
   init(_ message: String) { self.message = message }
@@ -68,7 +68,7 @@ private enum Library {
     return try plan.inspectInstall(availableBytes: budget)
   }
 
-  static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false) async throws -> URL {
+  static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false, companions: [HubArtifact] = []) async throws -> URL {
     if bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == example }) {
       throw LabError("ReLU is already installed. Select it from the library.")
     }
@@ -85,9 +85,12 @@ private enum Library {
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
     if let hub {
-      let report = try await inspect(hub)
-      guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
-      try await hub.download(to: stage)
+      for artifact in [hub] + companions {
+        try Task.checkCancellation()
+        let report = try await inspect(artifact)
+        guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
+        try await artifact.download(to: stage)
+      }
       try hub.descriptor.write(to: stage.appendingPathComponent(pin))
     } else if bundled {
       guard let file = Bundle.main.url(forResource: "relu.onnx", withExtension: "textproto") else {
@@ -356,6 +359,18 @@ struct Models: View {
         }
       }
     }
+    if let stories = Stories.pins {
+      Section("Story completion") {
+        Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
+        Link("Review model card", destination: URL(string: "https://huggingface.co/onnx-community/TinyStories-1M-ONNX")!)
+        Button("Download TinyStories") {
+          start {
+            let root = try await Library.install(hub: stories.model, localFile: nil, companions: [stories.tokenizer])
+            try await refresh(preferred: root)
+          }
+        }
+      }
+    }
     Section { Button("Choose local ONNX") { picker = true } }
   }
 
@@ -377,6 +392,9 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
+    if let stories = Stories.pins, entry.source == stories.model.url {
+      StoryLab(stories: stories, root: entry.id, start: start)
+    }
     Section("On this device") {
       Text(entry.label)
       if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }

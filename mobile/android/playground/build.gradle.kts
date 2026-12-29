@@ -14,7 +14,7 @@ android {
     }
     defaultConfig {
         applicationId = "ai.nxrt.playground"
-        missingDimensionStrategy("capabilities", "hub")
+        missingDimensionStrategy("capabilities", "hubText")
         minSdk = 26
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 35
@@ -33,6 +33,7 @@ val copyFixture by tasks.registering(Sync::class) {
     from("../../native/history.onnx.textproto")
     from("../../catalog/mnist.json")
     from("../../catalog") {
+        include("tiny.json", "tiny_tokenizer.json")
         include("nemo.json", "nemo_features.onnx.textproto", "nemo_tokens.txt", "brother.wav", "Speech-Credits.txt")
     }
     from("../../catalog/mobilenet.json", "../../catalog/synset.txt",

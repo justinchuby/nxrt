@@ -35,3 +35,19 @@ git diff --exit-code -- mobile/catalog/nemo_features.onnx.textproto
 The bundled [LibriSpeech sample](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy/tree/5be91486e11a2d616f4ec5db8d3fd248585ac07a)
 is clip 1272-135031-0012, converted losslessly to WAV. The UI tests require
 the five reference words in order. See [credits and licenses](Speech-Credits.txt).
+
+## Story completion
+
+The [pinned TinyStories revision](https://huggingface.co/onnx-community/TinyStories-1M-ONNX/tree/b873615e9ceb8f2cdb6c14a90641c99052fa4a7f)
+has no license specified in its card metadata. Review the terms before use.
+The apps bundle only the two descriptors. An explicit download stages the
+quantized ONNX graph and tokenizer together. Both files must pass size and
+SHA-256 checks before publication and are rechecked before each generation.
+
+This recipe uses the model's explicit past/present tensor ports. Start with
+empty key and value tensors, feed the full prompt once, then pass the previous
+outputs and only the newest token. Greedy decoding stops at EOS (50256) or
+32 new tokens. Prompts are limited to 1024 UTF-8 bytes and 64 tokens.
+The session and cache live for one request. The UI tests expect “Once upon a
+time” to continue with “, there was a little girl”. This small CPU example
+copies tensor state through the SDK on each step and makes no zero-copy claim.
