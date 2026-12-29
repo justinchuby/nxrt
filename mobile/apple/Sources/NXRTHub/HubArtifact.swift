@@ -168,6 +168,12 @@ public struct HubArtifact: Sendable {
   @discardableResult
   public func download(to directory: URL, cache: URL? = nil,
                        progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> URL {
+    try await download(to: directory, cache: cache, configuration: .ephemeral, progress: progress)
+  }
+
+  @discardableResult
+  func download(to directory: URL, cache: URL? = nil, configuration: URLSessionConfiguration,
+                progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> URL {
     let root = try localPath(directory)
     let partials = try localPath(cache ?? directory.appendingPathComponent(".transfers"))
     try Task.checkCancellation()
@@ -179,7 +185,7 @@ public struct HubArtifact: Sendable {
     try Task.checkCancellation()
     if offset < bytes {
       let start = offset
-      try await read(url, maxBytes: bytes, offset: start, accept: { status, range in
+      try await read(url, maxBytes: bytes, offset: start, configuration: configuration, accept: { status, range in
         try checkTransfer(nxrt_hub_transfer_accept(transfer, status, range))
         if status == 200 && start != 0 {
           offset = 0
@@ -242,18 +248,61 @@ private func checkTransfer(_ error: OpaquePointer?) throws {
   }
 }
 
+// Rebuild each GET so a CDN redirect cannot strip the byte range or change
+// the encoding. Reject a downgrade before sending anything to the next hop.
+private final class ManualRedirect: NSObject, URLSessionTaskDelegate {
+  func urlSession(_ session: URLSession, task: URLSessionTask,
+                  willPerformHTTPRedirection response: HTTPURLResponse,
+                  newRequest request: URLRequest,
+                  completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+    completionHandler(nil)
+  }
+}
+
+private func openResponse(_ url: URL, session: URLSession, offset: UInt64)
+  async throws -> (URLSession.AsyncBytes, HTTPURLResponse)
+{
+  var target = url
+  for hop in 0...8 {
+    try Task.checkCancellation()
+    guard target.scheme?.lowercased() == "https", target.host?.isEmpty == false,
+          target.user == nil, target.password == nil else {
+      throw HubError("Expected an HTTPS Hub destination without embedded credentials. Check the link.")
+    }
+    var request = URLRequest(url: target)
+    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+    if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+    let (stream, response) = try await session.bytes(for: request)
+    guard let http = response as? HTTPURLResponse, http.url?.scheme?.lowercased() == "https" else {
+      throw HubError("Expected an HTTPS response from Hugging Face.")
+    }
+    switch http.statusCode {
+    case 301, 302, 303, 307, 308:
+      stream.task.cancel()
+      guard hop < 8, let location = http.value(forHTTPHeaderField: "Location"), !location.isEmpty,
+            let next = URL(string: location, relativeTo: target)?.absoluteURL else { break }
+      target = next
+      continue
+    case 401, 403:
+      throw HubError("Hugging Face returned HTTP \(http.statusCode). Check access or choose a public model.")
+    case 429:
+      throw HubError("Hugging Face rate limit (HTTP 429). Wait before retrying the download.")
+    case 200, 206: return (stream, http)
+    default:
+      throw HubError("Hugging Face returned HTTP \(http.statusCode). Check public access and revision.")
+    }
+    break
+  }
+  throw HubError("Invalid or excessive Hub redirects. Check the link and retry.")
+}
+
 private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
+                  configuration: URLSessionConfiguration = .ephemeral,
                   accept: ((UInt32, String?) throws -> Void)? = nil,
                   consume: (Data) throws -> Void) async throws {
-  let session = URLSession(configuration: .ephemeral)
+  let session = URLSession(configuration: configuration, delegate: ManualRedirect(), delegateQueue: nil)
   defer { session.invalidateAndCancel() }
-  var request = URLRequest(url: url)
-  request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-  if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
-  let (stream, response) = try await session.bytes(for: request)
-  guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else {
-    throw HubError("Expected an HTTPS response from Hugging Face.")
-  }
+  let (stream, http) = try await openResponse(url, session: session, offset: offset)
   var remaining = http.statusCode == 206 ? maxBytes - offset : maxBytes
   if http.expectedContentLength >= 0 && UInt64(http.expectedContentLength) > remaining {
     throw HubError("Hugging Face response exceeds \(remaining) bytes. Check the selected revision.")

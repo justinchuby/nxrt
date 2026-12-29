@@ -150,6 +150,12 @@ writer fails with a retryable lock diagnostic. Pause takes effect between
 network reads, before the final synchronous verification. For multi-file installs, retain the staging directory and call `open`
 before fetching a previously completed companion.
 
+Both clients follow up to eight HTTPS redirects. They reject destinations
+with embedded credentials and reapply the original range and identity
+encoding at each hop. HTTP 401/403 indicate an access problem. For HTTP 429,
+wait before retrying the saved download. An error response body cannot
+replace a partial file, even when the error page exceeds the model size.
+
 A 206 response must match the exact remaining interval. A full 200 response
 restarts the file at zero. A complete cached file goes straight to verification.
 NXRT checks the whole digest before atomic publication and resets corrupt data.

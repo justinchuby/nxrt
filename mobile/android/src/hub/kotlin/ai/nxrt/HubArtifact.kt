@@ -178,7 +178,13 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
      * Only a successful return denotes a verified installation.
      */
     fun download(directory: File, cache: File = File(directory, ".transfers"),
-                 progress: (Long, Long) -> Unit = { _, _ -> }, checkCancelled: () -> Unit = {}): File {
+                 progress: (Long, Long) -> Unit = { _, _ -> }, checkCancelled: () -> Unit = {}): File =
+        downloadWithConnection(directory, cache, progress, checkCancelled) { it.openConnection() as HttpsURLConnection }
+
+    internal fun downloadWithConnection(directory: File, cache: File = File(directory, ".transfers"),
+                                        progress: (Long, Long) -> Unit = { _, _ -> },
+                                        checkCancelled: () -> Unit = {},
+                                        connect: (URL) -> HttpsURLConnection): File {
         checkCancelled()
         val position = LongArray(1)
         val handle = HubNative.begin(json, maxBytes, cache.absolutePath.encoded(), position)
@@ -186,7 +192,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             var offset = position[0]
             progress(offset, bytes)
             if (offset < bytes) {
-                read(url, bytes, checkCancelled, offset, accept = { status, range ->
+                read(url, bytes, checkCancelled, offset, connect, accept = { status, range ->
                     HubNative.accept(handle, status, range?.encoded())
                     if (status == 200 && offset != 0L) {
                         offset = 0
@@ -212,40 +218,72 @@ private fun String.encoded(): ByteArray {
 }
 
 private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long = 0,
+                 connect: (URL) -> HttpsURLConnection = { it.openConnection() as HttpsURLConnection },
                  accept: ((Int, String?) -> Unit)? = null, consume: (ByteArray, Int) -> Unit) {
-    checkCancelled()
-    val request = url.openConnection() as HttpsURLConnection
-    request.connectTimeout = 15000
-    request.readTimeout = 20000
-    request.useCaches = false
-    request.setRequestProperty("Accept-Encoding", "identity")
-    if (offset > 0) request.setRequestProperty("Range", "bytes=$offset-")
-    try {
-        val status = request.responseCode
-        check(request.url.protocol == "https") { "Expected an HTTPS response from Hugging Face." }
-        var left = if (status == 206) limit - offset else limit
-        check(request.contentLengthLong <= left) { "Response exceeds $left bytes. Check the selected revision." }
-        if (accept != null) {
-            check((request.contentEncoding ?: "identity").equals("identity", ignoreCase = true)) {
-                "Retry with an uncompressed Hub response."
-            }
-            accept(status, request.getHeaderField("Content-Range"))
-        } else check(status == 200) {
-            "Hugging Face returned HTTP $status. Check public access and revision."
+    var target = url
+    for (hop in 0..8) {
+        checkCancelled()
+        check(target.protocol == "https" && target.host.isNotEmpty() && target.userInfo == null) {
+            "Expected an HTTPS Hub destination without embedded credentials. Check the link."
         }
-        val buffer = ByteArray(65536)
-        request.inputStream.use { stream ->
-            while (true) {
-                checkCancelled()
-                val count = stream.read(buffer)
-                if (count < 0) break
-                check(count <= left) { "Response exceeded $limit bytes. Retry the pinned revision." }
-                consume(buffer, count)
-                left -= count
+        val request = connect(target)
+        try {
+            // Rebuild the GET at each hop so the CDN receives the original range.
+            request.instanceFollowRedirects = false
+            request.connectTimeout = 15000
+            request.readTimeout = 20000
+            request.useCaches = false
+            request.setRequestProperty("Accept-Encoding", "identity")
+            if (offset > 0) request.setRequestProperty("Range", "bytes=$offset-")
+            val status = request.responseCode
+            when (status) {
+                301, 302, 303, 307, 308 -> {
+                    val location = request.getHeaderField("Location")
+                    if (hop == 8 || location.isNullOrBlank()) break
+                    target = try {
+                        URL(target, location)
+                    } catch (_: java.net.MalformedURLException) {
+                        break
+                    }
+                    continue
+                }
+                401, 403 -> error("Hugging Face returned HTTP $status. Check access or choose a public model.")
+                429 -> error("Hugging Face rate limit (HTTP 429). Wait before retrying the download.")
+                200, 206 -> Unit
+                else -> error("Hugging Face returned HTTP $status. Check public access and revision.")
             }
+            readBody(request, status, limit, offset, checkCancelled, accept, consume)
+            return
+        } finally {
+            request.disconnect()
         }
-    } finally {
-        request.disconnect()
+    }
+    error("Invalid or excessive Hub redirects. Check the link and retry.")
+}
+
+private fun readBody(request: HttpsURLConnection, status: Int, limit: Long, offset: Long,
+                     checkCancelled: () -> Unit, accept: ((Int, String?) -> Unit)?,
+                     consume: (ByteArray, Int) -> Unit) {
+    var left = if (status == 206) limit - offset else limit
+    check(request.contentLengthLong <= left) { "Response exceeds $left bytes. Check the selected revision." }
+    if (accept != null) {
+        check((request.contentEncoding ?: "identity").equals("identity", ignoreCase = true)) {
+            "Retry with an uncompressed Hub response."
+        }
+        accept(status, request.getHeaderField("Content-Range"))
+    } else check(status == 200) {
+        "Hugging Face returned HTTP $status. Check public access and revision."
+    }
+    val buffer = ByteArray(65536)
+    request.inputStream.use { stream ->
+        while (true) {
+            checkCancelled()
+            val count = stream.read(buffer)
+            if (count < 0) break
+            check(count <= left) { "Response exceeded $limit bytes. Retry the pinned revision." }
+            consume(buffer, count)
+            left -= count
+        }
     }
 }
 
