@@ -20,6 +20,41 @@ pub enum Role {
     FeatureExtractor,
 }
 
+/// Diffusers saves image-to-image workflows under distinct pipeline names.
+/// Keep the component family separate from the default request policy.
+pub(super) struct EditDefaults {
+    pub base: &'static str,
+    pub strength: f64,
+    pub guidance: Option<f32>,
+}
+
+pub(super) fn edit_defaults(class: &str) -> Option<EditDefaults> {
+    let (base, strength, guidance) = match class {
+        "StableDiffusionImg2ImgPipeline" => ("StableDiffusionPipeline", 0.8, Some(7.5)),
+        "StableDiffusionXLImg2ImgPipeline" => ("StableDiffusionXLPipeline", 0.3, Some(5.)),
+        "StableDiffusion3Img2ImgPipeline" => ("StableDiffusion3Pipeline", 0.6, Some(7.)),
+        // FLUX guidance depends on the checkpoint's guidance embedding.
+        "FluxImg2ImgPipeline" => ("FluxPipeline", 0.6, None),
+        _ => return None,
+    };
+    Some(EditDefaults {
+        base,
+        strength,
+        guidance,
+    })
+}
+
+pub(super) fn base_class(class: &str) -> &str {
+    edit_defaults(class).map_or(class, |edit| edit.base)
+}
+
+pub(super) fn read_pipeline<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Pipeline, D::Error> {
+    let name = String::deserialize(d)?;
+    Pipeline::deserialize(serde::de::value::StrDeserializer::new(base_class(&name)))
+}
+
 impl Index {
     pub(super) fn inspect(self, root: &Path, limits: Limits) -> Result<Inventory> {
         use Pipeline::*;
@@ -38,6 +73,16 @@ impl Index {
             Ok(())
         };
         let pipeline = self.pipeline;
+        ensure!(
+            matches!(self.image_encoder, None | Some((None, None))),
+            "model_index.json: image encoder conditioning is unsupported"
+        );
+        ensure!(
+            self.requires_aesthetics_score.is_none()
+                || (pipeline == StableDiffusionXLPipeline
+                    && self.requires_aesthetics_score == Some(false)),
+            "model_index.json: only SDXL without aesthetic score conditioning is supported"
+        );
         let schedulers: &[&str] = match pipeline {
             StableDiffusionPipeline => {
                 &["PNDMScheduler", "DDIMScheduler", "EulerDiscreteScheduler"]

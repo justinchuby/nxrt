@@ -1079,6 +1079,49 @@ fn write_clip_tokenizers(path: &Path) -> Result<()> {
 }
 
 #[test]
+fn serialized_clip_preserves_processing_and_checks_assets() -> Result<()> {
+    use crate::tokenizer::{TokenizerMode, tokenizer_bytes};
+    let legacy = tempdir()?;
+    write_clip_tokenizers(legacy.path())?;
+    let root = legacy.path().join("tokenizer");
+    let limits = Limits::default();
+    let mut cfg: Value = read_json(&root.join("tokenizer_config.json"), limits)?;
+    let bytes = tokenizer_bytes(&root, &cfg, limits, 7, 3, TokenizerMode::Clip)?;
+    let mut doc: Value = serde_json::from_slice(&bytes)?;
+    doc["added_tokens"][0]["normalized"] = json!(false);
+    let saved = tempdir()?;
+    cfg["backend"] = json!("tokenizers");
+    let compile = |doc: &Value, limits, size| -> Result<Value> {
+        write(saved.path(), "tokenizer.json", doc.clone());
+        let bytes = tokenizer_bytes(saved.path(), &cfg, limits, size, 3, TokenizerMode::Clip)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    assert_eq!(compile(&doc, limits, 7)?, doc);
+    assert!(compile(&doc, limits, 6).is_err());
+    assert!(
+        compile(
+            &doc,
+            Limits {
+                max_config_bytes: 64
+            },
+            7
+        )
+        .is_err()
+    );
+    for (pointer, bad) in [
+        ("/added_tokens/0/id", json!(7)),
+        ("/post_processor/cls/1", json!(2)),
+        ("/model/merges/0", json!(["b</w>", "a"])),
+        ("/model/merges/0", json!(["a"])),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(pointer).unwrap() = bad;
+        assert!(compile(&invalid, limits, 7).is_err(), "{pointer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn omitted_negative_zeros_both_conditioning_outputs_only_when_declared() -> Result<()> {
     use nxrt_metadata::{
         TensorContract, TensorDimension, WorkflowEmitMode, WorkflowOutputRole, WorkflowStep,
@@ -1422,6 +1465,118 @@ fn media_request(batch: usize) -> Result<PipelineGenerateRequest> {
         "input_ids",
         Tensor::from_slice_i64(&[1, 7, 2].repeat(batch), &[batch as i64, 3])?,
     ))
+}
+
+fn assert_edit_defaults(
+    model: &nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+    strength: f64,
+    guidance: f64,
+) {
+    let pipeline = model.metadata().unwrap().pipeline.as_ref().unwrap();
+    assert!(pipeline.workflow.inputs.contains_key("source_image"));
+    assert!(
+        !pipeline.additional_workflows["text2image"]
+            .inputs
+            .contains_key("strength")
+    );
+    for wf in [
+        &pipeline.workflow,
+        &pipeline.additional_workflows["latent2image"],
+    ] {
+        for (name, value) in [("strength", strength), ("guidance_scale", guidance)] {
+            assert_eq!(
+                wf.inputs[name].default,
+                Some(nxrt_metadata::LiteralValue::Scalar(
+                    nxrt_metadata::ScalarValue::Float(value)
+                )),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn saved_img2img_classes_select_editing_and_allow_overrides() -> Result<()> {
+    for (class, strength, scale) in [
+        ("StableDiffusionImg2ImgPipeline", 0.8, 7.5),
+        ("StableDiffusionXLImg2ImgPipeline", 0.3, 5.),
+        ("FluxImg2ImgPipeline", 0.6, 7.),
+    ] {
+        let xl = class == "StableDiffusionXLImg2ImgPipeline";
+        let flow = class == "FluxImg2ImgPipeline";
+        let root = if flow {
+            flow_text_snapshot()?
+        } else {
+            let root = snapshot(xl);
+            write_clip_tokenizers(root.path())?;
+            root
+        };
+        let path = root.path();
+        let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+        index["_class_name"] = json!(class);
+        index["image_encoder"] = json!([null, null]);
+        if xl {
+            index["requires_aesthetics_score"] = json!(false);
+        }
+        write(path, "model_index.json", index.clone());
+        let build = |noise, guidance| {
+            let mut options = if flow {
+                flow_options()
+            } else {
+                media_options(noise, 1, 5)
+            };
+            options.noise = noise;
+            options.guidance_scale = guidance;
+            options.steps = 5;
+            import_diffusers(path, Arc::new(Admission), options)
+        };
+        let model = build(NoiseInput::Supplied, None)?;
+        assert_edit_defaults(&model, strength, scale);
+        let tmp = tempdir()?;
+        let mut engine = package(tmp.path(), model)?;
+        let request = || -> Result<_> {
+            Ok(
+                PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                    "ab".into(),
+                )))
+                .with_input(
+                    "source_image",
+                    Tensor::from_slice_f32(&[0.5; 96], &[1, 3, 4, 8])?,
+                )
+                .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?),
+            )
+        };
+        let render = |engine: &mut Engine, r| -> Result<_> {
+            Ok(engine
+                .run_pipeline_outputs(r)?
+                .aggregate("image")
+                .unwrap()
+                .to_vec_f32()?)
+        };
+        let first = render(&mut engine, request()?)?;
+        let changed = render(
+            &mut engine,
+            request()?
+                .with_input("strength", Tensor::from_slice_f32(&[1.], &[])?)
+                .with_input("steps", Tensor::from_slice_i64(&[3], &[])?),
+        )?;
+        assert_eq!(first, render(&mut engine, request()?)?);
+        assert_eq!(first.len(), 96);
+        assert!(changed.iter().all(|x| x.is_finite()));
+        assert_ne!(first, changed, "{class}");
+        assert_edit_defaults(
+            &build(NoiseInput::ImageEdit { strength: 0.5 }, Some(2.))?,
+            0.5,
+            2.,
+        );
+        assert!(build(NoiseInput::Philox, None).is_err());
+        if xl {
+            index["requires_aesthetics_score"] = json!(true);
+            write(path, "model_index.json", index);
+            assert!(build(NoiseInput::Supplied, None).is_err());
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -24,7 +24,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_config_bytes: 2 << 20,
+            // A serialized 49k-token CLIP backend with merge pairs is about 3.5 MiB.
+            max_config_bytes: 4 << 20,
         }
     }
 }
@@ -52,7 +53,7 @@ pub struct Inventory {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
-    #[serde(rename = "_class_name")]
+    #[serde(rename = "_class_name", deserialize_with = "recipe::read_pipeline")]
     pipeline: Pipeline,
     #[serde(rename = "_diffusers_version")]
     version: Option<String>,
@@ -69,6 +70,8 @@ struct Index {
     safety_checker: Option<Declaration>,
     feature_extractor: Option<Declaration>,
     requires_safety_checker: Option<bool>,
+    requires_aesthetics_score: Option<bool>,
+    image_encoder: Option<Declaration>,
     force_zeros_for_empty_prompt: Option<bool>,
     add_watermarker: Option<bool>,
 }

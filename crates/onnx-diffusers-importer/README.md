@@ -199,8 +199,9 @@ projection. Every other weight must be used. The decoder accepts either the comp
 ## Prompt preparation
 
 Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
-to include fixed-length tokenizer assets in the model artifact. CLIP needs
-`vocab.json` and `merges.txt`. T5 needs a Unigram `tokenizer.json` with
+to include fixed-length tokenizer assets in the model artifact. CLIP accepts
+a serialized BPE `tokenizer.json` or the pair `vocab.json` and `merges.txt`.
+The default per-file configuration limit is 4 MiB. T5 needs a Unigram `tokenizer.json` with
 the standard trailing EOS template. The importer binds each application input
 to its tower and packaged tokenizer in `preprocessing.text`. Pass
 `GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
@@ -330,8 +331,18 @@ when comparing implementations with different RNG algorithms.
 Export with `--edit-strength` from a supported SD, SDXL, SD3, SD3.5, FLUX,
 AuraFlow, PixArt Alpha, PixArt Sigma or DiT snapshot. For PixArt, DiT and
 AuraFlow the importer composes the image pipeline with VAE encoding and
-the scheduler's noise mixing rule. Video and precomputed caption profiles
-do not accept these image editing inputs.
+the scheduler's noise mixing rule. Precomputed caption profiles do not accept these
+inputs. For Latte and AnimateDiff video editing, pass one source image
+per frame or select `latent2video` for encoded frames.
+
+Saved Diffusers image-to-image pipelines select RGB editing automatically.
+The default strength is 0.8 for `StableDiffusionImg2ImgPipeline`, 0.3 for
+`StableDiffusionXLImg2ImgPipeline` and 0.6 for `StableDiffusion3Img2ImgPipeline`
+and `FluxImg2ImgPipeline`. The supported base model and scheduler restrictions
+still apply. SDXL aesthetic score conditioning and IP-Adapter image
+conditioning are unsupported. Use `--edit-strength` and `--steps` at import
+to set package defaults. Override them with `--strength` and `--steps` on
+each generation request without re-importing.
 
 Each request derives the batch and image dimensions from its source.
 The VAE expansion converts latent sizes to pixels. The optional `batch`,
