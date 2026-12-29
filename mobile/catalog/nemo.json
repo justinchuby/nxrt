@@ -1,0 +1,8 @@
+{
+  "repository": "branchkit/nemo-ctc-en-conformer-small-onnx",
+  "revision": "4b77ce39fd7da7f1c6ea3418f97c20a4306b2145",
+  "filename": "model.int8.onnx",
+  "bytes": 27419471,
+  "sha256": "06828c7bc831e3d1be3a9c4aedcfd82d947e70e536dd2b01eb4e06712b462b86",
+  "license": "CC-BY-4.0"
+}

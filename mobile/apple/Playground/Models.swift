@@ -345,6 +345,17 @@ struct Models: View {
         }
       }
     }
+    if let pin = SpeechLab.pin {
+      Section("English transcription") {
+        Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
+        Button("Download NeMo") {
+          start {
+            let root = try await Library.install(hub: pin, localFile: nil)
+            try await refresh(preferred: root)
+          }
+        }
+      }
+    }
     Section { Button("Choose local ONNX") { picker = true } }
   }
 
@@ -376,6 +387,9 @@ struct Models: View {
           try await refresh()
         }
       }
+    }
+    if let pin = SpeechLab.pin, entry.source == pin.url {
+      SpeechLab(pin: pin, root: entry.id, start: start)
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
       PhotoLab(pin: pin, root: entry.id, start: start)

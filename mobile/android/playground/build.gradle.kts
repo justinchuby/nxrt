@@ -23,6 +23,7 @@ android {
         versionName = "0.1"
     }
     buildFeatures { compose = true }
+    androidResources { noCompress += "wav" }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("fixture"))
 }
 
@@ -31,6 +32,9 @@ val copyFixture by tasks.registering(Sync::class) {
     from("../../native/accumulator.onnx.textproto")
     from("../../native/history.onnx.textproto")
     from("../../catalog/mnist.json")
+    from("../../catalog") {
+        include("nemo.json", "nemo_features.onnx.textproto", "nemo_tokens.txt", "brother.wav", "Speech-Credits.txt")
+    }
     from("../../catalog/mobilenet.json", "../../catalog/synset.txt",
          "../../catalog/chelsea.png", "../../catalog/ONNX-Models-LICENSE.txt")
     into(layout.buildDirectory.dir("fixture"))
