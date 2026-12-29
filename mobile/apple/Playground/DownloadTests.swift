@@ -1,4 +1,5 @@
 #if DEBUG
+import CryptoKit
 import NXRT
 import NXRTHub
 import NXRTGenAI
@@ -329,6 +330,90 @@ final class DownloadTests: XCTestCase {
     let changed = HubStorageCandidate.rank(files, modelLimit: 10, availableBytes: 18, library: unlimited) { _ in 10 }
     XCTAssertEqual(changed[2].status, .estimatedFit)
     XCTAssertEqual(changed.last?.restriction, .formatLimit)
+  }
+
+  private struct RevisionSource: ModelSource {
+    let artifact: HubArtifact
+    let model: HubArtifact
+    let payload: Data
+    let interrupt: Bool
+    let corrupt: Bool
+    var filename: String { artifact.url.lastPathComponent }
+
+    func stage(in directory: URL, policy: StagingPolicy, progress: @escaping TransferProgress) async throws -> URL {
+      let companion = filename == "config.json"
+      if companion && interrupt { throw URLError(.networkConnectionLost) }
+      try (companion ? Data("{}".utf8) : payload).write(to: artifact.file(in: directory))
+      if companion && corrupt { try Data(count: payload.count).write(to: model.file(in: directory)) }
+      return try artifact.open(in: directory)
+    }
+  }
+
+  func testFailedUpdatePreservesInstalledRevision() async throws {
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let bytes = try Data(contentsOf: XCTUnwrap(Bundle.main.url(forResource: "external", withExtension: "nxrtpackage")))
+    func pin(_ revision: String, _ name: String, _ data: Data) throws -> HubArtifact {
+      let descriptor = try JSONSerialization.data(withJSONObject: [
+        "repository": "test/model", "revision": String(repeating: revision, count: 40),
+        "filename": name, "bytes": data.count,
+        "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      ])
+      return try HubArtifact(descriptor: descriptor, maxBytes: Downloads.limit)
+    }
+    let old = try pin("a", "model.nxrtpackage", bytes)
+    let next = try pin("b", "model.nxrtpackage", bytes)
+    let config = try pin("b", "config.json", Data("{}".utf8))
+    func store(interrupt: Bool = false, corrupt: Bool = false) -> Downloads {
+      Downloads(directory: directory) {
+        RevisionSource(artifact: $0, model: next, payload: bytes, interrupt: interrupt, corrupt: corrupt)
+      }
+    }
+    let root = try await store().install(old, companions: [], progress: nil)
+    let files = ModelStore.shared
+    func restore(_ url: URL) throws -> HubSelection {
+      try HubSelection(descriptor: Data(contentsOf: url.appendingPathComponent("hub.json")), maxBytes: Downloads.limit)
+    }
+    func verifyOld() async throws {
+      let roots = try await files.roots(in: directory)
+      XCTAssertEqual(roots.map(\.lastPathComponent), [root.lastPathComponent])
+      let budget = try await files.budget(directory)
+      XCTAssertEqual(budget.charged, old.bytes)
+      let saved = try restore(root)
+      XCTAssertEqual(saved.files.map(\.descriptor), [old.descriptor])
+      let model = try await Session.load(saved.open(in: root)[0])
+      let outputs = try await model.run(["X": Tensor([3], shape: [1])], outputs: ["Y"])
+      await model.close()
+      XCTAssertEqual(try outputs["Y"]?.floats(), [5])
+    }
+    func update(_ source: Downloads) async throws {
+      _ = try await source.install(next, companions: [config], progress: nil)
+      XCTFail("Published a failed update")
+    }
+    try await files.setLimit(old.bytes, in: directory)
+    do { try await update(store()) } catch let error as ModelStoreError {
+      XCTAssertTrue(error.message.contains("quota"))
+    }
+    try await verifyOld()
+    try await files.setLimit(old.bytes + next.bytes + config.bytes, in: directory)
+    do { try await update(store(interrupt: true)) } catch let error as URLError {
+      XCTAssertEqual(error.code, .networkConnectionLost)
+    }
+    try await verifyOld()
+    do { try await update(store(corrupt: true)) } catch is HubError {}
+    try await verifyOld()
+    let retry = store()
+    let pending = try await retry.list()
+    let saved = try XCTUnwrap(pending.first?.files)
+    XCTAssertEqual(saved.count, 2)
+    let replacement = try await retry.install(saved[0], companions: [saved[1]], progress: nil)
+    let roots = try await files.roots(in: directory)
+    XCTAssertEqual(Set(roots.map(\.lastPathComponent)), [root.lastPathComponent, replacement.lastPathComponent])
+    let restored = try restore(replacement)
+    XCTAssertEqual(restored.files.first?.descriptor, next.descriptor)
+    XCTAssertEqual(try restored.open(in: replacement).count, 2)
+    let remaining = try await retry.list()
+    XCTAssertTrue(remaining.isEmpty)
   }
 
   func testResumeOffline() async throws {

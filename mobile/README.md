@@ -236,8 +236,17 @@ resuming or discarding its journal.
 The Playground keeps the selection, partial bytes and completed files in an
 app-private directory excluded from backup. Retry verifies each completed
 file (including the TinyStories model before fetching a missing tokenizer).
-Only the final directory rename makes the model available in the offline
-library. For external ONNX weights, reopen the installed graph and repeat
+Before publishing, Playground reopens the entire selection and checks every
+digest together. This adds a local read of the selected payloads. Only the
+final directory rename makes the model available in the offline library.
+
+To try an updated revision, use **Add model** and keep the working copy.
+The quota must cover both revisions. Quota refusal, an interrupted companion
+transfer or failed verification leaves the earlier installation available.
+Resume or discard the unfinished revision independently. After testing the
+new installation, remove the old one explicitly to reclaim space.
+
+For external ONNX weights, reopen the installed graph and repeat
 **Check Hub weights** and **Install weights** to reuse verified files.
 Progress counts received bytes. Wait for the offline entry before using the model.
 

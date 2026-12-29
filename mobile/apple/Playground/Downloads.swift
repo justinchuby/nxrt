@@ -206,6 +206,10 @@ actor Downloads {
       writer.yield(completed)
     }
     try Task.checkCancellation()
+    // A later source can change an earlier payload in the shared stage.
+    // Validate the complete snapshot before publishing any of it.
+    _ = try selection.open(in: root)
+    try Task.checkCancellation()
     // An official cache hit can satisfy a previously interrupted transfer.
     // Never publish leftover partials with the verified installation.
     let partials = root.appendingPathComponent(".transfers")
