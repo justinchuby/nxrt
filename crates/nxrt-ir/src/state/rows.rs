@@ -148,7 +148,7 @@ impl KvRowRegion {
         // requested reduction directly after its context, then pass the
         // same context-only list to prove as the invocation partition.
         let mut reductions = HashMap::new();
-        let mut axes = HashSet::new();
+        let mut constants = HashSet::new();
         for op in plan.operations() {
             if let KvOp::Attention {
                 output,
@@ -157,7 +157,7 @@ impl KvRowRegion {
             } = op
             {
                 let (z, axis) = mode.log_normalizer(g, *id)?;
-                axes.insert(axis);
+                constants.insert(axis);
                 reductions.insert(*output, z);
             }
         }
@@ -179,15 +179,19 @@ impl KvRowRegion {
             }
             &contexts
         };
-        if axes.len() != g.initializers().len() {
-            // Count only the immutable indices owned by proven full lengths.
+        if constants.len() != g.initializers().len() {
+            // Count only constants consumed by the proven length expression.
             for id in reader_extents(g, outputs) {
-                let n = g.node(id);
-                if n.op_type == "Gather" {
-                    axes.insert(n.inputs()[1]?);
-                }
+                constants.extend(
+                    g.node(id)
+                        .inputs()
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&v| immutable(g, v).is_some()),
+                );
             }
-            if axes.len() != g.initializers().len() {
+            if constants.len() != g.initializers().len() {
                 return None;
             }
         }

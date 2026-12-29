@@ -4,17 +4,36 @@
 use super::*;
 use crate::{WeightRef, try_resolve_axis};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rank {
+    Scalar,
+    Vector,
+}
+
+impl Rank {
+    fn singleton_shape(self) -> &'static [Dim] {
+        match self {
+            Self::Scalar => &[],
+            Self::Vector => &[Dim::Static(1)],
+        }
+    }
+}
+
 pub(super) struct Extent {
     pub source: ValueId,
     pub start: usize,
     pub end: usize,
     shape: NodeId,
     gather: Option<NodeId>,
+    view: Option<NodeId>,
+    rank: Rank,
 }
 
 impl Extent {
     pub fn nodes(self) -> impl Iterator<Item = NodeId> {
-        std::iter::once(self.shape).chain(self.gather)
+        std::iter::once(self.shape)
+            .chain(self.gather)
+            .chain(self.view)
     }
 }
 
@@ -59,12 +78,15 @@ fn slice(g: &Graph, id: ValueId) -> Option<Extent> {
         end,
         shape,
         gather: None,
+        view: None,
+        rank: Rank::Vector,
     })
 }
 
-// Scalar Gather supplies a Range limit. A single-element vector can feed
-// Expand or Concat. Interchanging them would change the operator's rank.
-fn gather(g: &Graph, id: ValueId, scalar: bool) -> Option<Extent> {
+fn base(g: &Graph, id: ValueId) -> Option<Extent> {
+    if g.node(g.value(id).producer()?).op_type == "Shape" {
+        return slice(g, id);
+    }
     let gather = derived_producer(g, id, "Gather", DataType::Int64)?;
     let n = g.node(gather);
     let [Some(data), Some(index)] = n.inputs() else {
@@ -78,14 +100,14 @@ fn gather(g: &Graph, id: ValueId, scalar: bool) -> Option<Extent> {
     let WeightRef::Inline(t) = immutable(g, *index)? else {
         return None;
     };
-    let dims: &[Dim] = match (scalar, t.dims.as_slice()) {
-        (true, []) => &[],
-        (false, [1]) => &[Dim::Static(1)],
+    let rank = match t.dims.as_slice() {
+        [] => Rank::Scalar,
+        [1] => Rank::Vector,
         _ => return None,
     };
     if g.value(*index).tensor_dtype() != Some(t.dtype)
-        || g.value(*index).tensor_shape()?.as_slice() != dims
-        || g.value(id).tensor_shape()?.as_slice() != dims
+        || g.value(*index).tensor_shape()?.as_slice() != rank.singleton_shape()
+        || g.value(id).tensor_shape()?.as_slice() != rank.singleton_shape()
     {
         return None;
     }
@@ -99,18 +121,59 @@ fn gather(g: &Graph, id: ValueId, scalar: bool) -> Option<Extent> {
     e.start += try_resolve_axis(i, e.end - e.start)?;
     e.end = e.start + 1;
     e.gather = Some(gather);
+    e.rank = rank;
     Some(e)
 }
 
-pub(super) fn vector(g: &Graph, id: ValueId) -> Option<Extent> {
-    if g.node(g.value(id).producer()?).op_type == "Shape" {
-        slice(g, id)
-    } else {
-        gather(g, id, false)
+/// Expand data can broadcast either a scalar or a vector. Prove at most
+/// one rank change on a single extent. The only axis of a singleton
+/// vector is both 0 and -1, independent of the live dimension value.
+pub(super) fn resolve(g: &Graph, id: ValueId) -> Option<Extent> {
+    let op = &g.node(g.value(id).producer()?).op_type;
+    let (from, to) = match op.as_str() {
+        "Squeeze" => (Rank::Vector, Rank::Scalar),
+        "Unsqueeze" => (Rank::Scalar, Rank::Vector),
+        _ => return base(g, id),
+    };
+    let view = derived_producer(g, id, op, DataType::Int64)?;
+    let n = g.node(view);
+    let [Some(data), Some(axes)] = n.inputs() else {
+        return None;
+    };
+    let WeightRef::Inline(t) = immutable(g, *axes)? else {
+        return None;
+    };
+    if !n.attributes.is_empty()
+        || t.dtype != DataType::Int64
+        || t.dims != [1]
+        || g.value(*axes).tensor_dtype() != Some(t.dtype)
+        || g.value(*axes).tensor_shape()?.as_slice() != [Dim::Static(1)]
+        || !matches!(
+            i64::from_le_bytes(t.data.as_slice().try_into().ok()?),
+            0 | -1
+        )
+        || g.value(id)
+            .tensor_shape()
+            .is_some_and(|shape| shape.as_slice() != to.singleton_shape())
+    {
+        return None;
     }
+    let mut e = base(g, *data)?;
+    if e.rank != from || e.end != e.start + 1 {
+        return None;
+    }
+    e.rank = to;
+    e.view = Some(view);
+    Some(e)
+}
+
+/// Expand targets and Concat operands always require vectors.
+pub(super) fn vector(g: &Graph, id: ValueId) -> Option<Extent> {
+    let e = resolve(g, id)?;
+    (e.rank == Rank::Vector).then_some(e)
 }
 
 pub(super) fn scalar_length(g: &Graph, id: ValueId) -> Option<ValueId> {
-    let e = gather(g, id, true)?;
-    (e.start == 2).then_some(e.source)
+    let e = resolve(g, id)?;
+    (e.rank == Rank::Scalar && e.start == 2).then_some(e.source)
 }

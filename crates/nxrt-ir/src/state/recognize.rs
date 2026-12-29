@@ -382,14 +382,13 @@ pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = N
     {
         return None;
     }
-    let axis = |id, axis| {
-        let e = extent::vector(g, id)?;
+    let axis = |e: extent::Extent, axis| {
         (e.source == *key && e.start == axis && e.end == axis + 1).then_some(e)
     };
     Some(
-        axis(*l, 2)?
+        axis(extent::resolve(g, *l)?, 2)?
             .nodes()
-            .chain(axis(*b, 0)?.nodes())
+            .chain(axis(extent::vector(g, *b)?, 0)?.nodes())
             .chain([expand]),
     )
 }
