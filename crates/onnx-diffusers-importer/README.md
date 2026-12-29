@@ -508,7 +508,15 @@ weights. Time features and temporal mixing coefficients are evaluated
 in FP32 before casting to the activation type. Lower precision can change
 the prediction and the sampled trajectory.
 
-Use `import_animatediff(base, motion, compute, admission, options)` to build
+For a saved `AnimateDiffPipeline`, `AnimateDiffSDXLPipeline` or
+`AnimateDiffVideoToVideoPipeline`, use `import_diffusers` with `options.batch`
+set to the default frame count. The CLI takes `--frames` at import.
+The complete `unet/UNetMotionModel` supplies both spatial and temporal
+weights. The separate adapter sometimes saved alongside it is redundant.
+Omit `--motion-dir`. Video-to-video defaults to RGB editing with strength
+0.8. Guidance defaults to 7.5 for SD and 5 for SDXL.
+
+For separate components, use `import_animatediff(base, motion, compute, admission, options)` to build
 a text-to-video workflow. The SD or SDXL base directory provides the
 tokenizers, CLIP towers, scheduler, VAE and original UNet configuration.
 SD also supports its optional checker. SDXL combines both text towers

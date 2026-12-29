@@ -616,6 +616,48 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
             .unwrap()
             .to_vec_f32()?
     );
+    if !split {
+        // Repackage the same complete motion checkpoint as save_pretrained.
+        // No separate adapter weights are needed, even when declared.
+        let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+        index["_class_name"] = json!(if xl {
+            "AnimateDiffSDXLPipeline"
+        } else {
+            "AnimateDiffPipeline"
+        });
+        index["motion_adapter"] = json!(["diffusers", "MotionAdapter"]);
+        write(path, "model_index.json", index.clone());
+        let saved = |noise| {
+            let mut options = media_options(noise, 3, 2);
+            options.latent_height = Some(2);
+            options.latent_width = Some(4);
+            options.guidance_scale = Some(1.);
+            import_diffusers(path, Arc::new(Admission), options)
+        };
+        assert!(saved(NoiseInput::Supplied).is_err());
+        for name in [file, "config.json"] {
+            fs::copy(dir.join(name), path.join("unet").join(name))?;
+        }
+        index["unet"] = json!(["diffusers", "UNetMotionModel"]);
+        write(path, "model_index.json", index.clone());
+        assert!(build(3).is_err(), "cannot add motion twice");
+        let tmp = tempdir()?;
+        let mut loaded = package(tmp.path(), saved(NoiseInput::Supplied)?)?;
+        let output = loaded.run_pipeline_outputs(seeded()?)?;
+        assert_eq!(output.aggregate("image").unwrap().to_vec_f32()?, initial);
+        let edit = if xl {
+            NoiseInput::ImageEdit { strength: 0.8 }
+        } else {
+            index["_class_name"] = json!("AnimateDiffVideoToVideoPipeline");
+            write(path, "model_index.json", index.clone());
+            assert!(saved(NoiseInput::Philox).is_err());
+            NoiseInput::Supplied
+        };
+        check_video_edit(saved(edit)?, seeded, &initial, [4, 2, 4])?;
+        index["motion_adapter"] = json!(["diffusers", "UnknownAdapter"]);
+        write(path, "model_index.json", index);
+        assert!(saved(edit).is_err());
+    }
     Ok(())
 }
 

@@ -899,7 +899,9 @@ mod tests {
         };
         assert!(parse(&["--motion-dir", "motion", "--frames", "3"]).is_ok());
         assert!(parse(&["--motion-dir", "motion"]).is_err());
-        assert!(parse(&["--frames", "3"]).is_err());
+        assert!(parse(&["--frames", "3"]).is_ok());
+        assert!(parse(&["--frames", "3", "--batch", "2"]).is_err());
+        assert!(parse(&["--frames", "1"]).is_err());
         assert!(parse(&["--motion-dir", "motion", "--frames", "1"]).is_err());
         assert!(parse(&["--motion-dir", "motion", "--frames", "3", "--batch", "2"]).is_err());
     }

@@ -65,7 +65,7 @@ struct DiffusionArgs {
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
     /// Default frames in the generated clip, within the motion checkpoint's capacity.
-    #[arg(long, requires="motion_dir", value_parser=clap::value_parser!(u16).range(2..=4096))]
+    #[arg(long, conflicts_with_all=["batch","max_audio_samples","t5_tokens"], value_parser=clap::value_parser!(u16).range(2..=4096))]
     frames: Option<u16>,
     /// Height of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.
     #[arg(long)]
@@ -368,6 +368,17 @@ impl DiffusionArgs {
                 self.max_audio_samples.map(Into::into),
             )?
         };
+        if self.frames.is_some() {
+            let pipeline = model.metadata().and_then(|meta| meta.pipeline.as_ref());
+            anyhow::ensure!(
+                pipeline.is_some_and(|p| p
+                    .workflow
+                    .outputs
+                    .values()
+                    .any(|port| port.role == nxrt_metadata::WorkflowOutputRole::Video)),
+                "--frames requires a video workflow"
+            );
+        }
         nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(dir, format, mode)
     }
 }

@@ -20,7 +20,7 @@ pub enum Role {
     FeatureExtractor,
 }
 
-/// Diffusers saves image-to-image workflows under distinct pipeline names.
+/// Diffusers saves editing workflows under distinct pipeline names.
 /// Keep the component family separate from the default request policy.
 pub(super) struct EditDefaults {
     pub base: &'static str,
@@ -30,6 +30,7 @@ pub(super) struct EditDefaults {
 
 pub(super) fn edit_defaults(class: &str) -> Option<EditDefaults> {
     let (base, strength, guidance) = match class {
+        "AnimateDiffVideoToVideoPipeline" => ("AnimateDiffPipeline", 0.8, None),
         "StableDiffusionImg2ImgPipeline" => ("StableDiffusionPipeline", 0.8, Some(7.5)),
         "StableDiffusionXLImg2ImgPipeline" => ("StableDiffusionXLPipeline", 0.3, Some(5.)),
         "StableDiffusion3Img2ImgPipeline" => ("StableDiffusion3Pipeline", 0.6, Some(7.)),
@@ -48,11 +49,12 @@ pub(super) fn base_class(class: &str) -> &str {
     edit_defaults(class).map_or(class, |edit| edit.base)
 }
 
-pub(super) fn read_pipeline<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Pipeline, D::Error> {
-    let name = String::deserialize(d)?;
-    Pipeline::deserialize(serde::de::value::StrDeserializer::new(base_class(&name)))
+pub(super) fn motion_family(class: &str) -> Option<Pipeline> {
+    match base_class(class) {
+        "AnimateDiffPipeline" => Some(Pipeline::StableDiffusionPipeline),
+        "AnimateDiffSDXLPipeline" => Some(Pipeline::StableDiffusionXLPipeline),
+        _ => None,
+    }
 }
 
 impl Index {
@@ -72,7 +74,21 @@ impl Index {
             components.insert(role, component);
             Ok(())
         };
-        let pipeline = self.pipeline;
+        let motion = motion_family(&self.class);
+        let pipeline = if let Some(family) = motion {
+            // save_pretrained may also serialize the original adapter. The
+            // UNetMotionModel already owns all spatial and temporal weights.
+            if let Some(adapter) = self.motion_adapter.filter(|pair| pair != &(None, None)) {
+                declared_class("motion_adapter", adapter, "diffusers", &["MotionAdapter"])?;
+            }
+            family
+        } else {
+            ensure!(
+                self.motion_adapter.is_none(),
+                "motion_adapter requires an AnimateDiff pipeline"
+            );
+            serde_json::from_value(Value::String(base_class(&self.class).to_owned()))?
+        };
         ensure!(
             matches!(self.image_encoder, None | Some((None, None))),
             "model_index.json: image encoder conditioning is unsupported"
@@ -121,7 +137,12 @@ impl Index {
         let flux = pipeline == FluxPipeline;
         match (self.unet, self.transformer, flux) {
             (Some(u), None, false) => {
-                add(Denoiser, "unet", u, "diffusers", &["UNet2DConditionModel"])?
+                let class = if motion.is_some() {
+                    "UNetMotionModel"
+                } else {
+                    "UNet2DConditionModel"
+                };
+                add(Denoiser, "unet", u, "diffusers", &[class])?
             }
             (None, Some(t), true) => add(
                 Denoiser,
