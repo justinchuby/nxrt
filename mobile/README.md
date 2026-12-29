@@ -39,3 +39,41 @@ Run host checks first, then build device targets. Test repeat inference,
 missing files, relaunch and leaving the screen during execution. Record OS,
 hardware, configuration, artifact size and observed result. A host pass or
 unsigned device build alone does not verify device execution.
+
+### Device UI checks
+
+Use clean simulators or dedicated test devices. The live tests download the
+pinned public model, draw a vertical stroke, assert the predicted digit before
+and after relaunch (iOS) or activity recreation (Android), then remove the
+download. Use English device settings for these UI assertions. Verify both
+tests ran without skips. A separate cold start in airplane mode checks that
+the installed model really works without a connection.
+
+After building the Apple XCFramework, run from the repository root with
+`IOS_SIMULATOR_ID` set to the desired simulator UUID.
+
+```sh
+xcodebuild -project mobile/apple/Playground/Playground.xcodeproj \
+  -scheme PlaygroundDeviceTests \
+  -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_ID" \
+  -parallel-testing-enabled NO test
+```
+
+For an offline check, add
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph`.
+The live test skips an existing installation to preserve the user's copy.
+
+With an ARM64 Android device attached, run the following from the same SDK
+and debug signing environment. Repeat on 4 KB and 16 KB devices. Run against
+one test target at a time.
+
+```sh
+adb shell getconf PAGE_SIZE
+mobile/android/build-aar.sh :connectedDebugAndroidTest \
+  :playground:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.liveHub=true
+```
+
+Omit the liveHub property to skip the network test. The app and UI runner must
+be signed with the same debug certificate. The library instrumented test checks
+JNI status, tensor ownership and thread safety separately from Compose.
