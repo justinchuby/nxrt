@@ -320,7 +320,8 @@ GlobalAveragePool, static Flatten and unit-coefficient Gemm with
 transposed immutable weights and optional channel bias. At opset 29 Gemm
 also accepts higher-rank activations and either matrix orientation.
 The explicit FP16 compute path can pack immutable FP16 or BF16 projection
-parameters directly from their original bytes. Internal BF16 projections
+parameters directly from their original bytes. Private projection chains
+can reshape and slice these tables before addition. Internal BF16 projections
 use FP16 arithmetic and range, so their rounding can differ from BF16.
 When a computed FP32 activation explicitly narrows to BF16 and widens
 back to FP32, the device rounds the FP16 compute value to the BF16

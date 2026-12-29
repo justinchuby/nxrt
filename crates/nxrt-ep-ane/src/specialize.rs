@@ -388,6 +388,14 @@ impl Compiler<'_> {
                 false,
             );
         }
+        if matches!(n.op_type.as_str(), "Reshape" | "Slice")
+            && g.value(id).dtype() == DataType::BFloat16
+            && g.value(out).dtype() == DataType::BFloat16
+            && !self.values.contains_key(&id)
+        {
+            let table = projection::projection_constant(g, &self.b, id, &dims(g, id)?, false)?;
+            self.values.insert(id, table);
+        }
         if (n.op_type == "Attention" && n.inputs().len() == 3)
             || (n.op_type == "Add"
                 && matches!(g.value(out).dtype(), DataType::Float16 | DataType::BFloat16))
@@ -951,7 +959,7 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
                 n.op_type.as_str(),
                 "CausalConvWithState" | "Attention" | "Add"
             )
-            || (n.op_type == "Transpose"
+            || (matches!(n.op_type.as_str(), "Transpose" | "Reshape" | "Slice")
                 && n.input_values()
                     .next()
                     .is_some_and(|id| g.value(id).dtype() == dtype))
@@ -969,7 +977,7 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
                 || slot == 0
                     && (matches!(
                         next.op_type.as_str(),
-                        "Gemm" | "CausalConvWithState" | "Transpose"
+                        "Gemm" | "CausalConvWithState" | "Transpose" | "Reshape" | "Slice"
                     ) || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
         })
 }
