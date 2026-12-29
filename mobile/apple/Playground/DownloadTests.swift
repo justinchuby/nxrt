@@ -103,6 +103,16 @@ final class DownloadTests: XCTestCase {
     XCTAssertNil(empty.limit)
   }
 
+  func testCompareOutputs() {
+    func value(_ x: Float) -> Tensor { Tensor([x], shape: [1]) }
+    XCTAssertTrue(CPUReference.matches(value(1.00005), value(1)))
+    XCTAssertFalse(CPUReference.matches(value(1.001), value(1)))
+    XCTAssertFalse(CPUReference.matches(value(.nan), value(.nan)))
+    XCTAssertFalse(CPUReference.matches(value(1), Tensor([1], shape: [])))
+    XCTAssertFalse(CPUReference.matches(Tensor(dataType: 2, shape: [1], bytes: Data([1])),
+                                        Tensor(dataType: 2, shape: [1], bytes: Data([0]))))
+  }
+
   func testPackageDirectoryHints() throws {
     for (name, graph) in [("external", true), ("generation", false)] {
       let url = try XCTUnwrap(Bundle.main.url(forResource: name, withExtension: "nxrtpackage"))

@@ -42,7 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-private enum class Inspection { Source, Placement, Run, Measure, Extended }
+private enum class Inspection { Source, Placement, Run, Measure, Extended, Compare }
 
 private val devicePolicies = listOf(
     "Automatic" to PlacementPolicy.Automatic,
@@ -261,12 +261,15 @@ private class HostConditions(context: Context, host: ai.nxrt.HostAdmission) {
     fun summary() = "$thermal · low power ${if (lowPower) "on" else "off"} · call limit $callLimit"
 }
 
-private class Measurement(val session: SessionDiagnostics, val samples: List<Long>,
+private class Measurement(val requestedPlacement: String, val cpuReference: CpuReference?,
+                          val session: SessionDiagnostics, val samples: List<Long>,
                           val before: HostConditions, val after: HostConditions, val memory: RunMemory) {
     private val warm = WarmLatency(samples)
 
     fun json() = JSONObject().apply {
-        put("schema", "nxrt.mobile.run.v4")
+        put("schema", "nxrt.mobile.run.v5")
+        put("requestedPlacement", requestedPlacement)
+        put("cpuReference", cpuReference?.json())
         put("platform", "Android")
         put("memory", memory.json())
         put("before", before.json())
@@ -305,7 +308,7 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
             Activation plan $activation
             Before · ${before.summary()}
             After · ${after.summary()}
-        """.trimIndent() + "\n" + memory.summary()
+        """.trimIndent() + "\n" + memory.summary() + cpuReference?.let { "\n" + it.summary() }.orEmpty()
     }
 }
 
@@ -420,7 +423,7 @@ internal fun Models(lifecycle: Lifecycle) {
 
     fun inspect(slot: Entry, mode: Inspection) = useModel(slot) {
         val count = when (mode) {
-            Inspection.Measure -> 5
+            Inspection.Measure, Inspection.Compare -> 5
             Inspection.Extended -> 51
             else -> 1
         }
@@ -452,7 +455,7 @@ internal fun Models(lifecycle: Lifecycle) {
             return@useModel
         }
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
-        val placement = policy.second
+        val (requested, placement) = policy
         val inputs = edits.toMap()
         val sizes = dimensions.toMap()
         val (text, stats) = withContext(Dispatchers.Default) {
@@ -474,6 +477,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 val samples = mutableListOf<Long>()
                 var last: SessionDiagnostics? = null
                 var text: String? = null
+                var candidate: Map<String, Tensor>? = null
                 repeat(count) { index ->
                     ensureActive()
                     val outputs = session.run(tensors, names)
@@ -484,10 +488,18 @@ internal fun Models(lifecycle: Lifecycle) {
                         samples.add(checkNotNull(snapshot.lastRunNanoseconds))
                         last = snapshot
                     }
-                    if (index == count - 1) text = "${evidence.routeSummary}\n${preview(outputs)}"
+                    if (index == count - 1) {
+                        text = "${evidence.routeSummary}\n${preview(outputs)}"
+                        if (mode == Inspection.Compare) candidate = outputs
+                    }
                 }
                 Pair(text, last?.let {
-                    Measurement(it, samples, checkNotNull(before), HostConditions(context, host),
+                    val after = HostConditions(context, host)
+                    val reference = candidate?.let { final ->
+                        session.close()
+                        CpuReference.measure(path, host, tensors, names, final, count) { ensureActive() }
+                    }
+                    Measurement(requested, reference, it, samples, checkNotNull(before), after,
                         RunMemory(checkNotNull(baseline), checkNotNull(loaded), checkNotNull(memorySamples)))
                 })
             }
@@ -660,11 +672,14 @@ internal fun Models(lifecycle: Lifecycle) {
                 Button({ inspect(slot, Inspection.Run) }, enabled = ready) { Text("Run locally") }
                 OutlinedButton({ inspect(slot, Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
                 OutlinedButton({ inspect(slot, Inspection.Extended) }, enabled = ready) { Text("Measure 51 runs") }
+                OutlinedButton({ inspect(slot, Inspection.Compare) }, enabled = ready) { Text("Compare 5 runs with CPU") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)
                     Text(stats.summary())
-                    Text("One session, same inputs. Native times exclude transfer to the app. Only the final output is shown.")
+                    Text(if (stats.cpuReference == null)
+                        "One session, same inputs. Native times exclude transfer to the app. Only the final output is shown."
+                    else "Selected session first, then CPU. Same inputs. Float32 tolerance 1e-5 + 1e-4 × |CPU|. Other outputs must match exactly. Random or stateful results may differ.")
                     TextButton({
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"

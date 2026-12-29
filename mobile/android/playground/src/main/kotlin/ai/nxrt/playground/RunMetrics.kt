@@ -1,5 +1,13 @@
 package ai.nxrt.playground
 
+import ai.nxrt.ExecutionDevice
+import ai.nxrt.HostAdmission
+import ai.nxrt.PlacementPolicy
+import ai.nxrt.Session
+import ai.nxrt.Tensor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
 import java.io.File
 import java.io.IOException
 import org.json.JSONArray
@@ -113,5 +121,70 @@ internal class StreamTiming {
             lines.add("Token gap median ${ms(median)}$tail")
         }
         return lines.joinToString("\n")
+    }
+}
+
+/** Compare the final invocation. Never persist names, error text or tensor contents. */
+internal class CpuReference private constructor(
+    private val samples: List<Long>, private val load: Long, private val comparedBytes: Long, private val agrees: Boolean
+) {
+    private val warm = WarmLatency(samples)
+
+    fun json() = JSONObject().put("samplesNanoseconds", JSONArray(samples)).put("warm", warm.json())
+        .put("loadNanoseconds", load).put("comparedBytes", comparedBytes).put("agrees", agrees)
+
+    fun summary(): String {
+        val median = "%.3f".format(warm.medianNanoseconds / 1e6)
+        val result = if (agrees) "Final outputs agree" else "Final outputs differ"
+        return "CPU warm median $median ms · $result · $comparedBytes B"
+    }
+
+    companion object {
+        fun matches(candidate: Tensor, reference: Tensor): Boolean {
+            if (candidate.dtype != reference.dtype || !candidate.shape.contentEquals(reference.shape) ||
+                candidate.data.size != reference.data.size) return false
+            if (reference.dtype != 1) return candidate.data.contentEquals(reference.data)
+            if (reference.data.size % 4 != 0) return false
+            val actual = ByteBuffer.wrap(candidate.data).order(ByteOrder.LITTLE_ENDIAN)
+            val expected = ByteBuffer.wrap(reference.data).order(ByteOrder.LITTLE_ENDIAN)
+            while (actual.hasRemaining()) {
+                val a = actual.float.toDouble()
+                val b = expected.float.toDouble()
+                if (!a.isFinite() || !b.isFinite() || abs(a - b) > 1e-5 + 1e-4 * abs(b)) return false
+            }
+            return true
+        }
+
+        fun measure(path: String, host: HostAdmission, inputs: Map<String, Tensor>, names: List<String>,
+                    candidate: Map<String, Tensor>, count: Int, checkCancelled: () -> Unit): CpuReference {
+            val bytes = candidate.values.sumOf { it.data.size.toLong() }
+            require(bytes <= 16 * 1024 * 1024) {
+                "Comparison retains up to 16 MiB of outputs. Try a smaller input or measure one session."
+            }
+            checkCancelled()
+            return Session.open(path, diagnostics = true, maxLoadBytes = limit,
+                placement = PlacementPolicy.Require(ExecutionDevice.CPU), admission = host).use { cpu ->
+                val samples = mutableListOf<Long>()
+                var load = 0L
+                var agrees = false
+                repeat(count) { index ->
+                    checkCancelled()
+                    val outputs = cpu.run(inputs, names)
+                    val stats = cpu.diagnostics()
+                    check(stats.device == "cpu" && !stats.mixedPlacement && !stats.fallback) {
+                        "Could not confirm a CPU-only reference. Check placement."
+                    }
+                    samples.add(checkNotNull(stats.lastRunNanoseconds))
+                    load = stats.loadNanoseconds
+                    if (index == count - 1) {
+                        agrees = outputs.isNotEmpty() && outputs.size == candidate.size && outputs.all { (name, tensor) ->
+                            candidate[name]?.let { matches(it, tensor) } == true
+                        }
+                    }
+                }
+                checkCancelled()
+                CpuReference(samples, load, bytes, agrees)
+            }
+        }
     }
 }

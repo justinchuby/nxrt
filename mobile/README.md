@@ -485,12 +485,31 @@ the executor, including work done before a failed call. A missing activation
 plan remains unavailable. The session device and mixed/fallback indicators
 do not establish per-operator accelerator coverage.
 
+**Compare 5 runs with CPU** measures the selected placement first, closes
+the session and runs the same input tensors through a fresh CPU-only session.
+Each session has a first call and four warm samples. Check the selected route
+for CPU fallback. With automatic placement both sessions may use CPU.
+The CPU session runs second and can benefit from warm file caches or encounter
+different thermal conditions. Repeat on the target hardware before choosing a
+provider. A comparison retains the final selected outputs (up to 16 MiB)
+while running the reference. This limit is checked after materialization.
+
+Only the fifth outputs are compared. All names, types and shapes must match.
+Finite Float32 values must satisfy
+`abs(candidate - cpu) <= 1e-5 + 1e-4 * abs(cpu)`. Other types use exact byte
+equality. Random operations, state and precision differences can affect
+agreement. Matching the CPU does not validate model quality or earlier steps.
+
 Cancel or background the Models screen to stop submitting further passes.
 Already running native work may finish before teardown. Partial comparisons
 are discarded. Normal **Run locally** performs one run without timing.
 **Share diagnostics** opens the system share sheet with a versioned
-`nxrt.mobile.run.v4` JSON report. It contains platform, OS and runtime version,
-all native durations in order (`samplesNanoseconds`) and session counters.
+`nxrt.mobile.run.v5` JSON report. It contains platform, OS and runtime version,
+requested placement, all native durations in order (`samplesNanoseconds`)
+and session counters. Comparisons include `cpuReference` with CPU load time,
+ordered durations, warm statistics, selected output byte count and `agrees`.
+The top-level measurements, memory and thermal samples cover only the selected
+session. CPU reference outputs and individual errors are never exported.
 The `warm` summary includes `count`, `medianNanoseconds` and
 `populationStdDevNanoseconds` (SD with denominator N). Only the long series
 reports `p95Nanoseconds` using nearest rank, the 48th fastest of 50.

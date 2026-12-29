@@ -309,6 +309,12 @@ class PlaygroundTest {
         }
         val owner = if (BuildConfig.BUNDLED_DRIFT_GLES) "Provider · ml_drift" else "Provider · "
         ui.onNodeWithText(owner, substring = true).assertExists()
+        ui.onNodeWithText("Compare 5 runs with CPU").performScrollTo().performClick()
+        ui.waitUntil(15000) {
+            ui.onAllNodesWithText("Final outputs agree · 4 B", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("CPU warm median", substring = true).assertExists()
+        ui.onNodeWithText(owner, substring = true).assertExists()
         ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
         waitForText("Add bundled .nxrtpackage")
     }
@@ -400,6 +406,11 @@ class PlaygroundTest {
         ui.onNodeWithText("Largest post-run RSS", substring = true).assertExists()
         ui.onNodeWithText("Largest post-run RSS · unavailable", substring = true).assertDoesNotExist()
         ui.onNodeWithText("Warm 4 (ms)", substring = true).assertExists()
+        click("Compare 5 runs with CPU")
+        ui.waitUntil(15000) {
+            ui.onAllNodesWithText("Final outputs agree · 40 B", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("cpu · fallback · 5 runs", substring = true).assertExists()
         click("Measure 51 runs")
         ui.waitUntil(20_000) {
             ui.onAllNodesWithText("Warm 50 (ms)", substring = true).fetchSemanticsNodes().isNotEmpty()
