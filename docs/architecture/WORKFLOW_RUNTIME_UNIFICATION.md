@@ -326,10 +326,14 @@ that constructs and runs a canonical workflow.
   reuses that recovery contract for anonymous dense histories. The engine
   resolves the target prompt and seed bindings from the plan, verifies the
   block against the retained prefix, and checks the actual append length of
-  every layer. The application supplies auxiliary inputs and selects the
-  target predictions. The worker seals the recovered KV and pending token
-  together in a single-use `VerifiedChainedBlock`. Resume consumes that
-  block on the same worker. Both passes validate their output journals
+  every layer. Target evaluation is batched, while selection advances a
+  private clone of the application's sampling state in token order. The
+  first mismatch consumes one correction draw and ends selection. Full
+  acceptance consumes one bonus draw. Sampling a later rejected row would
+  shift the random stream even with perfect KV recovery. The worker seals
+  KV, pending token and policy snapshot together in a single-use
+  `VerifiedChainedBlock<S>`. Resume returns the next pass and snapshot
+  without sampling. Both passes validate their output journals
   privately so rejected rows cannot reach the public queue. Named sessions
   and opaque slots retain their own transaction boundaries.
 

@@ -16,7 +16,9 @@
 use std::path::{Path, PathBuf};
 
 use nxrt_engine::Engine;
-use nxrt_engine::pipeline::speculative::{ChainedProposal, ChainedProposalOptions};
+use nxrt_engine::pipeline::speculative::{
+    ChainedPrediction, ChainedProposal, ChainedProposalOptions,
+};
 use nxrt_engine::{
     GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, PipelineTensors,
     RetainedWorkflowPass,
@@ -257,25 +259,7 @@ impl ChainedFixture {
     /// same pass already produced the token that follows a fully-accepted block.
     pub fn verify(&mut self, block: &[i64]) -> anyhow::Result<Vec<i64>> {
         let values = self.run_block(block)?;
-        let logits = values.get("logits").expect("emitted target logits");
-        let vocab = *logits.shape().last().expect("logits have a vocab axis") as usize;
-        let data = logits
-            .to_vec_f32()
-            .map_err(|e| anyhow::anyhow!("verify logits: {e}"))?;
-        let predictions = data
-            .chunks_exact(vocab)
-            .map(|row| {
-                let mut best = 0usize;
-                for (index, value) in row.iter().enumerate() {
-                    if *value > row[best] {
-                        best = index;
-                    }
-                }
-                best as i64
-            })
-            .collect::<Vec<_>>();
-        let start = PROMPT_TOKENS.len() - 1;
-        Ok(predictions[start..start + block.len() + 1].to_vec())
+        block_aligned_predictions(&values, PROMPT_TOKENS.len(), block.len())
     }
 
     /// Declared rollback state after verifying a proposal block on the prompt.
@@ -301,19 +285,20 @@ impl ChainedFixture {
         let mut committed: Vec<i64> = Vec::new();
         let mut tally = SpeculativeTally::default();
         let mut pass = self.run(PROMPT_TOKENS)?;
-        let mut seed_token = *PROMPT_TOKENS.last().unwrap();
         while committed.len() < budget {
+            let remaining = budget - committed.len();
+            if remaining == 1 {
+                committed.push(select_greedy(&mut (), ChainedPrediction::Prefix(&pass))?);
+                break;
+            }
+            let width = width.min(remaining - 1);
             let position = PROMPT_TOKENS.len() + committed.len();
-            let guaranteed_token = i64::from(pass.get("logits").unwrap().argmax_last_row()?);
             let block = self.engine.verify_chained_block(
                 pass,
-                ChainedProposalOptions {
-                    seed_token,
-                    guaranteed_token,
-                    width,
-                },
+                width,
                 suffix_request(width, position)?,
-                predictions,
+                &(),
+                select_greedy,
             )?;
             tally.proposed += block.proposal().tokens.len();
             tally.proposer_invocations += block.proposal().proposer_invocations;
@@ -334,16 +319,15 @@ impl ChainedFixture {
             if committed.len() >= budget {
                 break;
             }
-            seed_token = decision.pending_token();
             assert_eq!(
                 block.materialized_len(),
                 PROMPT_TOKENS.len() + committed.len() - 1
             );
             let request = suffix_request(1, block.materialized_len())?;
-            pass = self.engine.resume_chained_block(block, request)?;
+            (pass, ()) = self.engine.resume_chained_block(block, request)?;
             assert_eq!(pass.get("logits").unwrap().shape()[1], 1);
         }
-        committed.truncate(budget);
+        assert_eq!(committed.len(), budget);
         Ok((committed, tally))
     }
 }
@@ -365,30 +349,33 @@ pub fn block_aligned_predictions(
     context_len: usize,
     block_len: usize,
 ) -> anyhow::Result<Vec<i64>> {
-    let predictions = predictions(values)?;
+    let logits = values.get("logits").expect("emitted target logits");
     let start = context_len - 1;
-    Ok(predictions[start..start + block_len + 1].to_vec())
+    let rows = logits.as_slice_f32()?.chunks_exact(VOCAB);
+    Ok(rows.skip(start).take(block_len + 1).map(argmax).collect())
 }
 
-pub fn predictions(values: &RetainedWorkflowPass) -> anyhow::Result<Vec<i64>> {
-    let logits = values.get("logits").expect("emitted target logits");
-    let vocab = *logits.shape().last().expect("logits have a vocab axis") as usize;
-    let data = logits
-        .to_vec_f32()
-        .map_err(|e| anyhow::anyhow!("block_aligned_predictions logits: {e}"))?;
-    let predictions = data
-        .chunks_exact(vocab)
-        .map(|row| {
-            let mut best = 0usize;
-            for (index, value) in row.iter().enumerate() {
-                if *value > row[best] {
-                    best = index;
-                }
-            }
-            best as i64
-        })
-        .collect::<Vec<_>>();
-    Ok(predictions)
+fn argmax(row: &[f32]) -> i64 {
+    i64::from(nxrt_engine::sampling::sample_greedy(row))
+}
+
+/// The fixture emits one host FP32 row per input.
+pub fn logits_row(prediction: ChainedPrediction<'_>) -> anyhow::Result<&[f32]> {
+    let (pass, index) = match prediction {
+        ChainedPrediction::Prefix(pass) => (pass, None),
+        ChainedPrediction::Verified { pass, row } => (pass, Some(row)),
+    };
+    let logits = pass.get("logits").unwrap().as_slice_f32()?;
+    let mut rows = logits.chunks_exact(VOCAB);
+    let row = match index {
+        None => rows.next_back(),
+        Some(index) => rows.nth(index),
+    };
+    row.ok_or_else(|| anyhow::anyhow!("missing prediction row {index:?}"))
+}
+
+pub fn select_greedy(_: &mut (), prediction: ChainedPrediction<'_>) -> anyhow::Result<i64> {
+    Ok(argmax(logits_row(prediction)?))
 }
 
 /// Plain greedy decoding of `budget` tokens from the fixture's own target map.
