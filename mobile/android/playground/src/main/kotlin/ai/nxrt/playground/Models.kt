@@ -38,11 +38,18 @@ private class Slot(private val context: Context) {
     private val root = File(context.noBackupFilesDir, "ModelLab")
     val exists get() = root.isDirectory
 
+    fun inspect(plan: HubArtifact) = plan.inspectInstall(
+        try { android.os.StatFs(context.noBackupFilesDir.path).availableBytes }
+        catch (_: IllegalArgumentException) { null }
+    )
+
     suspend fun install(plan: HubArtifact?, uri: Uri?) = withContext(Dispatchers.IO) {
         val stage = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "selection").toFile()
         try {
             val task = currentCoroutineContext()
             if (plan != null) {
+                val report = inspect(plan)
+                check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
                 plan.download(stage) { task.ensureActive() }
                 File(stage, "hub.json").writeText(plan.descriptor)
             } else {
@@ -175,6 +182,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var revision by remember { mutableStateOf("main") }
     var filename by remember { mutableStateOf("mnist-12.onnx") }
+    var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
     var installed by remember { mutableStateOf(slot.exists) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -310,15 +318,19 @@ internal fun Models(lifecycle: Lifecycle) {
                 Button({
                     start {
                         require(filename.endsWith(".onnx", true)) { "Select a binary .onnx file." }
-                        plan = withContext(Dispatchers.IO) {
+                        val checked = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
-                            HubArtifact.resolve(repo, filename, limit, revision) { task.ensureActive() }
+                            val pin = HubArtifact.resolve(repo, filename, limit, revision) { task.ensureActive() }
+                            pin to slot.inspect(pin).explanation
                         }
+                        storage = checked.second
+                        plan = checked.first
                     }
                 }, enabled = idle) { Text("Check Hub file") }
             } else {
                 Text(selected.url.toString())
-                Text("${selected.bytes} bytes · allow twice that space during installation")
+                Text(storage)
+                Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
                 Button({ start { slot.install(selected, null); plan = null } }, enabled = idle) { Text("Install model") }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }
             }

@@ -38,6 +38,18 @@ struct NxrtStatus *nxrt_hub_resolve(const char *repository,
                                     char **out);
 
 /*
+ Inspect the disk budget for a fresh same-volume transfer and verified copy.
+ Pass a null available_bytes for an unknown budget. Returns UTF-8 JSON.
+
+ # Safety
+ Supply a live descriptor string, an optional readable u64 and a disjoint output slot.
+ */
+struct NxrtStatus *nxrt_hub_inspect_install(const char *descriptor,
+                                            uint64_t max_bytes,
+                                            const uint64_t *available_bytes,
+                                            char **out);
+
+/*
  Construct a download URL from a restored descriptor.
 
  # Safety

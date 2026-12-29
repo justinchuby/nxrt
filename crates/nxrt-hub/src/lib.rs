@@ -177,7 +177,7 @@ impl RepositoryInfo {
 }
 
 mod artifact;
-pub use artifact::{Artifact, metadata_url};
+pub use artifact::{Artifact, InstallReport, metadata_url};
 
 #[cfg(test)]
 mod tests {
@@ -206,6 +206,28 @@ mod tests {
             &serde_json::to_vec(&info)?,
             LIMIT,
         )
+    }
+
+    #[test]
+    fn preflight_rechecks_current_budget_without_installing() -> anyhow::Result<()> {
+        let pin = resolve(listing())?;
+        let unknown = pin.inspect_install(None)?;
+        assert_eq!(unknown.download_bytes, 3);
+        assert_eq!(unknown.installed_bytes, 3);
+        assert_eq!(unknown.peak_payload_bytes, 6);
+        assert_eq!(unknown.shortfall_bytes, None);
+        for (budget, missing) in [(6, 0), (0, 6), (5, 1), (u64::MAX, 0)] {
+            let report = pin.inspect_install(Some(budget))?;
+            assert_eq!(report.shortfall_bytes, Some(missing));
+            let json: serde_json::Value = serde_json::from_slice(&report.to_json()?)?;
+            assert_eq!(json["availableBytes"], budget);
+            assert_eq!(json["shortfallBytes"], missing);
+        }
+        let mut huge: serde_json::Value = serde_json::from_slice(&pin.to_json()?)?;
+        huge["bytes"] = json!(u64::MAX);
+        let large = Artifact::from_json(&serde_json::to_vec(&huge)?, u64::MAX)?;
+        assert!(large.inspect_install(None).is_err());
+        Ok(())
     }
 
     #[test]

@@ -25,7 +25,7 @@
         };
         100000000000000000000003 = {
             isa = PBXGroup;
-            children = (200000000000000000000002, 100000000000000000000011, 100000000000000000000035, 100000000000000000000041, 100000000000000000000015, 100000000000000000000012, 100000000000000000000031, 100000000000000000000004,);
+            children = (200000000000000000000002, 100000000000000000000011, 100000000000000000000035, 100000000000000000000041, 100000000000000000000015, 100000000000000000000012, 100000000000000000000031, 100000000000000000000045, 100000000000000000000004,);
             sourceTree = "<group>";
         };
         100000000000000000000004 = {
@@ -88,6 +88,8 @@
         100000000000000000000035 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Handwriting.swift; sourceTree = "<group>"; };
         100000000000000000000041 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
         100000000000000000000012 = { isa = PBXFileReference; lastKnownFileType = text; path = ../../native/relu.onnx.textproto; sourceTree = "<group>"; };
+        100000000000000000000045 = { isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+        100000000000000000000046 = { isa = PBXBuildFile; fileRef = 100000000000000000000045; };
         100000000000000000000031 = { isa = PBXFileReference; lastKnownFileType = text; path = ../../catalog/mnist.json; sourceTree = "<group>"; };
         100000000000000000000013 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Playground.app; sourceTree = BUILT_PRODUCTS_DIR; };
         100000000000000000000014 = { isa = XCSwiftPackageProductDependency; productName = NXRT; };
@@ -104,7 +106,7 @@
         100000000000000000000044 = { isa = PBXBuildFile; productRef = 100000000000000000000042; };
         100000000000000000000020 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000016, 100000000000000000000036, 100000000000000000000043,); runOnlyForDeploymentPostprocessing = 0; };
         100000000000000000000021 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000018, 100000000000000000000034, 100000000000000000000044,); runOnlyForDeploymentPostprocessing = 0; };
-        100000000000000000000022 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000017, 100000000000000000000033,); runOnlyForDeploymentPostprocessing = 0; };
+        100000000000000000000022 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000017, 100000000000000000000033, 100000000000000000000046,); runOnlyForDeploymentPostprocessing = 0; };
 
         200000000000000000000001 = {
             isa = PBXNativeTarget;

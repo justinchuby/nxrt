@@ -100,6 +100,29 @@ pub unsafe extern "C" fn nxrt_hub_resolve(
     })
 }
 
+/// Inspect the disk budget for a fresh same-volume transfer and verified copy.
+/// Pass a null available_bytes for an unknown budget. Returns UTF-8 JSON.
+///
+/// # Safety
+/// Supply a live descriptor string, an optional readable u64 and a disjoint output slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_hub_inspect_install(
+    descriptor: *const c_char,
+    max_bytes: u64,
+    available_bytes: *const u64,
+    out: *mut *mut c_char,
+) -> *mut OrtStatus {
+    // SAFETY: caller guarantees the lifetime and validity of all three pointers.
+    guard(|| unsafe {
+        output(out.as_mut(), || {
+            Artifact::from_json(string(descriptor, "descriptor")?.as_bytes(), max_bytes)
+                .and_then(|a| a.inspect_install(available_bytes.as_ref().copied()))
+                .and_then(|r| r.to_json())
+                .map_err(invalid)
+        })
+    })
+}
+
 /// Construct a download URL from a restored descriptor.
 ///
 /// # Safety

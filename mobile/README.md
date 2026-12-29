@@ -164,3 +164,22 @@ are discarded. Normal **Run locally** performs one run without timing.
 `nxrt.mobile.run.v1` JSON report. It contains platform, OS and runtime version,
 five durations and the session counters. It omits paths, repository and graph
 names, input values, outputs and credentials. No upload happens automatically.
+
+## Inspect an installation before downloading
+
+For a freshly resolved pin, use Swift `try pin.inspectInstall(availableBytes: budget)`
+or Kotlin `pin.inspectInstall(budget)`. The host supplies a current disk grant
+in bytes. Omitting it leaves the shortfall unknown. This operation makes no
+network or file requests. Both SDKs and Models use the same Rust report.
+
+For example, MNIST requires 26,143 download bytes and 26,143 retained bytes.
+A fresh installation needs at least 52,286 bytes while the transfer and verified
+copy coexist on one volume. Allow extra space for the descriptor, filesystem
+allocation and concurrent writers. Recheck before starting the transfer. Models
+refuses known shortfalls and lets the user retry after freeing space. A missing
+budget is advisory. All writes can still fail.
+
+This check says nothing about model memory, external assets or kernel coverage.
+Only the Playground host reads available space. On Apple platforms see the
+[required reason for checking space before a write](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype).
+The host keeps this value local and excludes it from shared measurements.

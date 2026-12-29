@@ -7,6 +7,12 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
+/** Payload storage only. Null shortfall means the host did not supply a disk budget. */
+data class InstallReport(
+    val downloadBytes: Long, val installedBytes: Long, val peakPayloadBytes: Long,
+    val availableBytes: Long?, val shortfallBytes: Long?, val explanation: String
+)
+
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
  * A verified file may still require other assets or unsupported operators.
  */
@@ -33,6 +39,17 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             val data = HubNative.resolve(repo, rev, name, listing.toByteArray(), maxBytes, maxFiles)
             return HubArtifact(data.decodeToString(), maxBytes)
         }
+    }
+
+    /** No I/O. Assumes a fresh download and verified copy on the same volume. */
+    fun inspectInstall(availableBytes: Long? = null): InstallReport {
+        require(availableBytes == null || availableBytes >= 0) { "Provide a nonnegative disk budget or null" }
+        require(bytes <= Long.MAX_VALUE / 2) { "Installation exceeds the storage counter. Choose a smaller file." }
+        val report = JSONObject(HubNative.inspect(json, maxBytes, availableBytes ?: -1L).decodeToString())
+        return InstallReport(report.getLong("downloadBytes"), report.getLong("installedBytes"),
+            report.getLong("peakPayloadBytes"), availableBytes,
+            if (report.isNull("shortfallBytes")) null else report.getLong("shortfallBytes"),
+            report.getString("explanation"))
     }
 
     /** For existence checks or deletion. Call open before use. */
@@ -101,6 +118,7 @@ private object HubNative {
     external fun metadata(repo: ByteArray, revision: ByteArray): ByteArray
     external fun resolve(repo: ByteArray, revision: ByteArray, filename: ByteArray,
                          listing: ByteArray, limit: Long, count: Int): ByteArray
+    external fun inspect(json: ByteArray, limit: Long, available: Long): ByteArray
     external fun url(json: ByteArray, limit: Long): ByteArray
     external fun basename(json: ByteArray, limit: Long): ByteArray
     external fun open(json: ByteArray, limit: Long, root: ByteArray): ByteArray
