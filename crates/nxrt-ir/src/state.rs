@@ -286,6 +286,63 @@ fn derived_producer(g: &Graph, id: ValueId, op: &str, dtype: DataType) -> Option
     producer(g, id, op).ok()
 }
 
+/// Trace the original output axes, never their extents. Exporters can
+/// insert singleton axes together or one at a time. Each node numbers
+/// axes in its own output rank, before we remove any of its insertions.
+fn unsqueezed(
+    g: &Graph,
+    mut id: ValueId,
+    dtype: DataType,
+    rank: usize,
+    inserted: &[usize],
+) -> Option<ValueId> {
+    let input_rank = rank.checked_sub(inserted.len())?;
+    let mut axes = (0..rank).collect::<Vec<_>>();
+    while axes.len() > input_rank {
+        // ONNX need not annotate intermediate views. The root below
+        // proves the element type, and every Unsqueeze preserves it.
+        let view = g.value(id);
+        if view.is_graph_input()
+            || g.is_initializer(id)
+            || view.rank().is_some_and(|r| r != axes.len())
+            || match view.tensor_dtype() {
+                Some(actual) => actual != dtype,
+                None => view.declared_type.is_some(),
+            }
+        {
+            return None;
+        }
+        let node = g.node(producer(g, id, "Unsqueeze").ok()?);
+        let [Some(source), Some(control)] = node.inputs() else {
+            return None;
+        };
+        let crate::WeightRef::Inline(t) = immutable(g, *control)? else {
+            return None;
+        };
+        let [count] = t.dims[..] else { return None };
+        if !node.attributes.is_empty()
+            || t.dtype != DataType::Int64
+            || count == 0
+            || count > axes.len() - input_rank
+            || t.data.len() != count * 8
+        {
+            return None;
+        }
+        let values = crate::read_vec_le::<i64>(&t.data).ok()?;
+        let mut indices = crate::squeeze::normalize_axes(&values, axes.len()).ok()?;
+        indices.sort_unstable();
+        for index in indices.into_iter().rev() {
+            if !inserted.contains(&axes.remove(index)) {
+                return None;
+            }
+        }
+        id = *source;
+    }
+    let source = g.value(id);
+    (source.tensor_dtype() == Some(dtype) && source.rank().is_none_or(|r| r == input_rank))
+        .then_some(id)
+}
+
 fn immutable(g: &Graph, id: ValueId) -> Option<&crate::WeightRef> {
     let v = g.value(id);
     if v.is_graph_input() || v.producer().is_some() {

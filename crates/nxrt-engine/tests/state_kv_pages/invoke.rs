@@ -15,6 +15,60 @@ fn cpu() -> anyhow::Result<ExecutionProviderOrder> {
     )))
 }
 
+/// Spell a rank-two broadcast as two separate negative-axis operations,
+/// as an exporter of sequential tensor indexing would do.
+fn split_broadcasts(g: &mut Graph) -> usize {
+    use nxrt_ir::{Node, NodeId, TensorData, WeightRef, static_shape};
+    let nodes = g
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Unsqueeze")
+        .filter_map(|n| {
+            let input = n.inputs()[0]?;
+            let control = n.inputs()[1]?;
+            let WeightRef::Inline(t) = g.initializer(control)? else {
+                return None;
+            };
+            let [a, b] = nxrt_ir::read_vec_le::<i64>(&t.data).unwrap()[..] else {
+                return None;
+            };
+            Some((n.id(), input, a, b))
+        })
+        .collect::<Vec<_>>();
+    for &(id, input, a, b) in &nodes {
+        assert!(0 <= a && a < b && b < 4);
+        let mut axis = |x: i64| {
+            let value = g.create_value(DataType::Int64, static_shape([1]));
+            g.set_initializer(
+                value,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    x.to_le_bytes().to_vec(),
+                ))),
+            );
+            value
+        };
+        let first = axis(b - 4);
+        let second = axis(a - 4);
+        // Exporters can omit value_info for these private intermediates.
+        let mid = g.create_value(DataType::Undefined, vec![]);
+        g.value_mut(mid).clear_shape();
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(input), Some(first)],
+            vec![mid],
+        ));
+        g.replace_input(id, 0, Some(mid));
+        let old = g.replace_input(id, 1, Some(second)).unwrap();
+        if g.num_uses(old) == 0 {
+            g.remove_initializer(old);
+        }
+    }
+    nodes.len()
+}
+
 fn contiguous(capacity: usize, budget: u64) -> (ContiguousKvStore, Arc<LedgerGovernor>) {
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,

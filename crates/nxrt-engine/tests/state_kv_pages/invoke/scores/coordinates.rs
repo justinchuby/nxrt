@@ -90,16 +90,19 @@ fn position_rules_borrow_chronological_coordinates_without_a_score_matrix() -> a
             width: 3,
         },
     ] {
-        for padding in [true, false] {
-            check_reader(kind, padding)?;
+        for (padding, split) in [(true, false), (false, false), (false, true)] {
+            check_reader(kind, padding, split)?;
         }
     }
     Ok(())
 }
 
-fn check_reader(kind: KvPositionRule<()>, padding: bool) -> anyhow::Result<()> {
+fn check_reader(kind: KvPositionRule<()>, padding: bool, split: bool) -> anyhow::Result<()> {
     let cap = 16.try_into()?;
-    let graph = model(kind, padding)?;
+    let mut graph = model(kind, padding)?;
+    if split {
+        assert_eq!(split_broadcasts(&mut graph), 2);
+    }
     let root = NativeKvInput {
         input: graph.inputs()[0],
         capacity: cap,

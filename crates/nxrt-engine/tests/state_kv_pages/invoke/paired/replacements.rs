@@ -471,6 +471,54 @@ fn exact_migration_reuses_one_page_across_misaligned_banks() -> anyhow::Result<(
 }
 
 #[test]
+fn split_position_broadcasts_write_only_the_selected_page() -> anyhow::Result<()> {
+    let (pool, owner) = pages(5)?;
+    let (mut graph, binding) = writer(None, owner, false)?;
+    assert!(split_broadcasts(&mut graph) > 0);
+    // Even an inner control cannot be a caller-overridable default.
+    let inner = graph
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Unsqueeze" && n.inputs()[0] == graph.inputs().last().copied())
+        .unwrap();
+    let axis = inner.inputs()[1].unwrap();
+    let mut ambiguous = graph.clone();
+    ambiguous
+        .value_mut(axis)
+        .set_name(Some("inner_axis".into()));
+    ambiguous.add_input(axis);
+    assert!(open(ambiguous, binding.clone()).is_err());
+    let mut paged = open(graph, binding)?;
+    assert!(!paged.has_tensor_projection());
+    let mut dense = bank(None, KvOwner::dense(8.try_into()?), false)?;
+    let old = paged.initial("bank", data(8, 0)?)?;
+    let reference = dense.initial("bank", data(8, 0)?)?;
+    let [k, v] = data(2, 100)?;
+    let run =
+        |session: &mut InvocationSession, state: &StateValue, slots: &[i64]| -> anyhow::Result<_> {
+            let slots = Tensor::from_i64(&[1, 2], slots)?;
+            Ok(session.invoke(
+                &[("k", &k), ("v", &v), ("slots", &slots)],
+                &[("bank", state)],
+            )?)
+        };
+    assert!(run(&mut paged, &old, &[-1, 7]).is_err());
+    assert_eq!(pool.live_page_counts()?, (4, 0));
+    let got = run(&mut paged, &old, &[-1, 6])?;
+    let expected = run(&mut dense, &reference, &[-1, 6])?;
+    assert_eq!(pool.live_page_counts()?, (5, 3));
+    for (a, b) in got
+        .state("next")?
+        .export()?
+        .into_iter()
+        .zip(expected.state("next")?.export()?)
+    {
+        assert_eq!(a.to_vec_f32(), b.to_vec_f32());
+    }
+    Ok(())
+}
+
+#[test]
 fn guarded_writes_match_dense_and_detach_each_page_once() -> anyhow::Result<()> {
     for (mode, slots, detached) in [
         (None, Tensor::from_i64(&[1, 2], &[-1, 6])?, 1),

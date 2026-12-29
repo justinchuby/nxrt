@@ -69,25 +69,9 @@ fn canonical_slots(graph: &Graph, slots: ValueId, capacity: usize) -> bool {
 }
 
 pub(super) fn position_rows(graph: &Graph, view: ValueId) -> Result<ValueId, String> {
-    let expand = producer(graph, view, "Unsqueeze")?;
-    if !super::standard_output(expand, view)
-        || expand.inputs().len() != 2
-        || !expand.attributes.is_empty()
-    {
-        return Err(format!(
-            "expected a standard two-input Unsqueeze at {view:?} for row positions"
-        ));
-    }
-    let axes = input(expand, 1)?;
-    if !matches!(graph.initializer(axes), Some(WeightRef::Inline(t))
-        if graph.is_constant_initializer(axes) && t.dtype == DataType::Int64
-        && t.dims == [2] && t.data.len() == 16 && t.data[..8] == 1i64.to_le_bytes() && t.data[8..] == 3i64.to_le_bytes())
-    {
-        return Err(format!(
-            "logical prefix expects position axes [1, 3] at {view:?}. Use the full mask for other broadcasts"
-        ));
-    }
-    input(expand, 0)
+    super::unsqueezed(graph, view, DataType::Int64, 4, &[1, 3]).ok_or_else(|| format!(
+        "logical prefix requires positions [B,T] expanded to [B,1,T,1] by Unsqueeze at {view:?}. Use the full mask for other broadcasts"
+    ))
 }
 
 fn first_position(graph: &Graph, start: ValueId) -> Result<ValueId, String> {
@@ -628,14 +612,21 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
             // retire the producer when its last consumer has gone away.
             let sources = graph.node(comparison).inputs().to_vec();
             graph.remove_node(comparison);
-            for source in sources.into_iter().flatten() {
-                let value = graph.value(source);
-                if !graph.has_uses(source)
-                    && !value.is_graph_output()
+            for mut source in sources.into_iter().flatten() {
+                while source != positions
+                    && !graph.has_uses(source)
+                    && !graph.value(source).is_graph_output()
                     && !captured.contains(&source)
-                    && let Some(producer) = value.producer()
+                    && let Some(producer) = graph.value(source).producer()
                 {
+                    let node = graph.node(producer);
+                    let parent = match (node.op_type.as_str(), node.inputs()) {
+                        ("Unsqueeze", [input, _]) => *input,
+                        _ => None,
+                    };
                     graph.remove_node(producer);
+                    let Some(input) = parent else { break };
+                    source = input;
                 }
             }
         }

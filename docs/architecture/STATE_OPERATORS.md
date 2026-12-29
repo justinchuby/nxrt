@@ -5512,6 +5512,58 @@ The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs
 compare two readers with different numerical rules against scalar evaluation.
 They check which path exported the history and how many bytes moved.
 
+#### Exporting compact broadcasts
+
+Keep one validity flag per key and one destination per updated row.
+Let the graph insert the singleton axes. For example, these ONNX
+expressions give the same position view for `ScatterElements`.
+
+```text
+positions [B,T] ─┬─ Unsqueeze([1,3]) ──────────────────────────────┐
+                 ├─ Unsqueeze([-1,-3]) ────────────────────────────┤
+                 └─ Unsqueeze([-1]) → [B,T,1] → Unsqueeze([-3]) ───┘
+                                                                   ↓
+                                      [B,1,T,1] → Expand(Shape(update))
+```
+
+Use constant INT64 vectors for axes. Each `Unsqueeze` counts negative
+axes from the end of **its own output**. The recognizer follows the
+source dimensions through both steps. Equal sizes alone are ambiguous,
+especially with one batch or one query.
+
+| Operand | Source | Required view | Example axes in execution order |
+|---|---|---|---|
+| Key padding after any Boolean cast | `[B,L]` | `[B,1,1,L]` | `[-2]` then `[-3]` |
+| Query positions or destination slots | `[B,T]` | `[B,1,T,1]` | `[-1]` then `[-3]` |
+| Chunk or prefix predicate | `[U,L]` | `[1,1,U,L]` | `[-3]` then `[-4]` |
+
+For an [explicitly bound tensor pair](#noncontiguous-kv-rows), use
+the same position source for both lanes. For a native reader, keep
+the predicate tied to the exact query and key version. No extra
+metadata is needed for the broadcast. A public mask still has to be
+returned. Duplicate, out-of-range or caller-overridable axes cannot
+prove a private broadcast. Keep ordinary tensor execution when the
+state binding cannot be proven.
+
+Run these seven CPU checks from the repository root.
+
+```sh
+bazelisk test //:nxrt-mobius-test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=split_position_broadcasts --test_arg=prefix_boundary_uses \
+  --test_arg=chunked_and_global --test_arg=bidirectional_prefix_and_global \
+  --test_arg=position_proof_rejects_ --test_arg=aligned_queries_share_ \
+  --test_arg=position_rules_borrow_ --test_output=all --nocache_test_results
+```
+
+The fixed-bank test writes slots `[-1,6]` in an eight-row bank with two
+rows per page. It compares K and V with a dense run and checks that only
+one extra page is live. The prefix test uses 32 queries and 32,768 keys.
+It checks the output at the prefix boundary, requires
+`session.has_tensor_projection()` to stay false and checks that the
+calling thread requests fewer heap bytes during invocation than one
+Boolean query-by-key grid.
+
 #### Broadcast masks in row plans
 
 Native and recognized tensor invocations can borrow the source of a

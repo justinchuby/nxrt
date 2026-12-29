@@ -75,11 +75,16 @@ fn bidirectional_prefix_and_global_readers_share_untrimmed_pages() -> anyhow::Re
 
 fn compare(rule: KvIndexRule) -> anyhow::Result<()> {
     let cap = 16.try_into()?;
-    for (visibility, causal) in [Visibility::All, Visibility::Padding, Visibility::Vector]
+    for (visibility, causal, split) in [Visibility::All, Visibility::Padding, Visibility::Vector]
         .into_iter()
-        .flat_map(|v| [(v, true), (v, false)])
+        .flat_map(|v| [(v, true, false), (v, false, false)])
+        .chain([(Visibility::Padding, false, true)])
     {
         let mut graph = model(visibility, causal, rule)?;
+        if split {
+            // Both the padding row and the query/key predicate are split.
+            assert_eq!(split_broadcasts(&mut graph), 2);
+        }
         // Input order in commutative predicates can change during export.
         if visibility == Visibility::Vector {
             let nodes: Vec<_> = graph
@@ -114,10 +119,17 @@ fn compare(rule: KvIndexRule) -> anyhow::Result<()> {
                 shared_heads: true,
             })
         };
-        assert_eq!(
-            region.reader_options().map(|r| r.score).collect::<Vec<_>>(),
-            [kind, None]
-        );
+        // Independent readers can be scheduled in either order. Check the
+        // actual public context wired to each kernel result.
+        let outputs = &part.regions[0].1.outputs;
+        assert_eq!(outputs.len(), 2);
+        assert_ne!(outputs[0], outputs[1]);
+        assert_eq!(region.readers(), 2);
+        for (&output, reader) in outputs.iter().zip(region.reader_options()) {
+            let masked = output == graph.outputs()[0];
+            assert!(masked || output == graph.outputs()[1]);
+            assert_eq!(reader.score, if masked { kind } else { None });
+        }
         let counts = StoreCounts::chunks();
         let owner = KvOwner::with_store(cap, counts.observe(pool(16)?));
         for (paged, mut s) in [
@@ -265,14 +277,22 @@ fn prefix_proof_requires_the_same_indices_and_exact_comparison() -> anyhow::Resu
 
 #[test]
 fn prefix_boundary_uses_a_padding_row_without_allocating_a_32k_grid() -> anyhow::Result<()> {
+    check_prefix_grid(false)?;
+    check_prefix_grid(true)
+}
+
+fn check_prefix_grid(split: bool) -> anyhow::Result<()> {
     const L: usize = 32768;
     const U: usize = 32;
     const P: usize = L - U / 2;
-    let graph = model(
+    let mut graph = model(
         Visibility::Vector,
         false,
         KvIndexRule::BidirectionalPrefix { length: P },
     )?;
+    if split {
+        assert_eq!(split_broadcasts(&mut graph), 1);
+    }
     let pages = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
         128,
         KvDType::F32,

@@ -36,10 +36,10 @@ fn feed(
     Some((source, v.tensor_shape()?.as_slice().try_into().ok()?))
 }
 
-fn matrix(g: &Graph, id: ValueId, axes: &[i64]) -> Option<ValueId> {
+fn matrix(g: &Graph, id: ValueId, axes: &[usize]) -> Option<ValueId> {
     let cast = derived(
         g,
-        unsqueezed(g, id, DataType::Int64, axes)?,
+        unsqueezed(g, id, DataType::Int64, 4, axes)?,
         "Cast",
         DataType::Int64,
     )?;
