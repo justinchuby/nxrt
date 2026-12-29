@@ -108,6 +108,19 @@ pub struct KvRowFeed<'a> {
     pub axis: usize,
 }
 
+/// The public rows needed to select a synchronized prefix of K and V.
+#[derive(Debug, Clone, Copy)]
+pub struct KvPrefixInputs<'a>([(KvRowFeed<'a>, &'a [String]); 2]);
+
+impl<'a> KvPrefixInputs<'a> {
+    /// A feed can occur more than once when K and V share a producer.
+    pub fn feeds(self) -> impl Iterator<Item = KvRowFeed<'a>> {
+        self.0.into_iter().flat_map(|(data, extra)| {
+            std::iter::once(data).chain(extra.iter().map(|name| KvRowFeed { name, axis: 1 }))
+        })
+    }
+}
+
 /// A borrowed tensor binding. Masks and write indices require contiguous Host bytes.
 pub struct Binding<'a> {
     pub dtype: DataType,
@@ -176,15 +189,14 @@ impl KvPlan {
 
     /// A cut after row N cannot depend on later feed rows. This proof
     /// applies only to the appended state, never to reader outputs.
-    pub fn prefix_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [KvRowFeed<'_>; 2])> {
+    /// Check every returned feed, including per-row auxiliary inputs.
+    pub fn prefix_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, KvPrefixInputs<'_>)> {
         self.appends_with(|source| match source {
-            Source::Feed { name, .. } => Some(KvRowFeed { name, axis: 2 }),
-            Source::Projected { proof, .. } => {
-                let (name, axis) = proof.prefix_feed()?;
-                Some(KvRowFeed { name, axis })
-            }
+            Source::Feed { name, .. } => Some((KvRowFeed { name, axis: 2 }, &[][..])),
+            Source::Projected { proof, .. } => proof.prefix_feeds(),
             _ => None,
         })
+        .map(|(past, next, operands)| (past, next, KvPrefixInputs(operands)))
     }
 
     fn appends_with<'a, T: 'a>(

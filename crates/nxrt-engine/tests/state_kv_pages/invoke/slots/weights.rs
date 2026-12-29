@@ -151,8 +151,13 @@ fn mapped_bias_runs_before_append_and_survives_the_source_session() -> anyhow::R
     let admitted = NativeStateGraph::new(graph.clone(), &[input]).map_err(anyhow::Error::msg)?;
     let plan = admitted.plan().kv().unwrap();
     assert_eq!(plan.direct_appends().count(), 0);
-    let (_, _, feeds) = plan.prefix_appends().next().expect("immutable row bias");
-    assert_eq!(feeds.map(|f| (f.name, f.axis)), [("k", 2), ("v", 2)]);
+    let (_, _, inputs) = plan.prefix_appends().next().expect("immutable row bias");
+    assert!(
+        inputs
+            .feeds()
+            .map(|f| (f.name, f.axis))
+            .eq([("k", 2), ("v", 2)])
+    );
 
     let counts = Arc::new(StoreCounts::default());
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));

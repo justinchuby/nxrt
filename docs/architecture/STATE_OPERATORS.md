@@ -5956,8 +5956,8 @@ memory, mask, and both gate inputs.
 #### Rotary projections
 
 Position and history length can differ. Keep position IDs, phase generation
-and standard ONNX `RotaryEmbedding` in the tensor program. The state plan
-only needs the number of rows. It follows the data input through the
+and standard ONNX `RotaryEmbedding` in the tensor program. For whole calls
+the state plan follows the data input through the
 rotation and checks the declared head geometry and phase dimensions.
 
 ```text
@@ -5973,6 +5973,22 @@ accepts packed `[B,T,H*D]` with an explicit head count or head-major
 `R <= D` with adjacent or split-half pairing. The phase tensors are either
 `[B,T,R/2]` or matching tables `[N,R/2]` indexed by Int64 `[B,T]`.
 The tensor kernel validates lookup bounds before the affected append.
+
+For a [partial acceptance](../STATEFUL_INFERENCE.md#select-a-row-prefix)
+the position path must also preserve rows. The planner checks both phases
+in either layout. Every public feed listed by `KvPrefixInputs::feeds()`
+must have the proposed width on its specified axis.
+
+| Phase source | Inputs to synchronize with K and V |
+| --- | --- |
+| Immutable lookup tables | The position IDs on axis 1. The table length is independent. |
+| Explicit per-row cosine and sine | Both public phase tensors on axis 1. |
+| Pointwise sine or cosine of positions times fixed frequencies | The source positions on axis 1. Casting to FP32, scalar position division, inserting the last axis and scaling the result by a scalar preserve rows. |
+
+An arbitrary indexed table input, a phase reduction across time or an
+unrecognized computation cannot justify an interior cut. A complete
+invocation can still run. The same restriction applies if an earlier
+attention read mixes the rows feeding the projection.
 
 Mobius `Rotary::rotate_pair` lets Q and K use different head counts with
 shared phases. In the [three-layer test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
