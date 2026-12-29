@@ -104,21 +104,28 @@ pub mod plugin_interop {
     //! Low-level native execution-provider plugin ABI and host-staging interop.
     pub mod amdgpu;
 
-    /// Resolve only the app-bundled image in Android's native library namespace.
+    /// Resolve only the platform's app-bundled image.
     /// Model paths, metadata and caller strings never participate in library selection.
-    #[cfg(target_os = "android")]
-    pub(crate) fn bundled_drift_gles() -> crate::Result<crate::PluginExecutionProvider> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(crate) fn bundled_drift() -> crate::Result<crate::PluginExecutionProvider> {
         if std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some() {
             return Err(crate::SessionError::ExecutionProviderUnavailable(
                 "Remove the Drift development library override before using the bundled provider"
                     .into(),
             ));
         }
+        #[cfg(target_os = "android")]
+        let (image, backend) = ("libnxrt_ep_drift.so", "opengl_es");
+        #[cfg(target_os = "ios")]
+        let (image, backend) = (
+            "@executable_path/Frameworks/NXRTDrift.framework/NXRTDrift",
+            "metal",
+        );
         let spec = NativePluginSpec::host(
-            "libnxrt_ep_drift.so".into(),
-            Some("ml_drift:opengl_es".into()),
+            image.into(),
+            Some(format!("ml_drift:{backend}")),
             "ml_drift",
-            "opengl_es",
+            backend,
             Default::default(),
             PluginPlacement::Exclusive,
         )?;

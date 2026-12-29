@@ -555,8 +555,8 @@ struct NxrtStatus *nxrt_session_diagnostics(const struct NxrtSession *session,
 /*
  Request a canonical NXRT device type at ordinal zero. Allow CPU fallback
  with 1, or require exclusive graph placement with 0. Omit for automatic.
- Android also accepts ml_drift:opengl_es with fallback disabled for
- the app-bundled Drift plugin. Unrecognized names always fail.
+ With fallback disabled the app-bundled Drift plugin also accepts
+ ml_drift:opengl_es on Android or ml_drift:metal on iOS. Unknown names fail.
 
  # Safety
  Provide exclusive options and a live, NUL-terminated UTF-8 device name.

@@ -38,8 +38,8 @@ pub struct NxrtSessionPlacement {
 
 /// Request a canonical NXRT device type at ordinal zero. Allow CPU fallback
 /// with 1, or require exclusive graph placement with 0. Omit for automatic.
-/// Android also accepts ml_drift:opengl_es with fallback disabled for
-/// the app-bundled Drift plugin. Unrecognized names always fail.
+/// With fallback disabled the app-bundled Drift plugin also accepts
+/// ml_drift:opengl_es on Android or ml_drift:metal on iOS. Unknown names fail.
 ///
 /// # Safety
 /// Provide exclusive options and a live, NUL-terminated UTF-8 device name.
@@ -62,11 +62,15 @@ pub unsafe extern "C" fn nxrt_set_session_device(
             .to_str()
             .map_err(|_| invalid("use a UTF-8 device name"))?;
         #[cfg(target_os = "android")]
-        if name == "ml_drift:opengl_es" {
+        let bundled = ("ml_drift:opengl_es", DeviceRequest::RequireDriftGles);
+        #[cfg(target_os = "ios")]
+        let bundled = ("ml_drift:metal", DeviceRequest::RequireDriftMetal);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if name == bundled.0 {
             if allow_cpu_fallback != 0 {
-                return Err(invalid("Bundled Drift GLES requires exclusive placement"));
+                return Err(invalid("Bundled Drift requires exclusive placement"));
             }
-            options.device = DeviceRequest::RequireDriftGles;
+            options.device = bundled.1;
             return Ok(());
         }
         let kind = DeviceType::from_trace_name(name)

@@ -463,8 +463,10 @@ The **Models** tab lets you compare automatic selection, CPU-only execution
 and preferred or required Core ML (iOS) or QNN (Android). These accelerator
 requests currently demonstrate fallback or refusal. An Android build with
 [the optional Drift libraries](android/README.md#bundle-opengl-es-explicitly)
-also offers exclusive OpenGL ES execution with Host I/O. Automatic selection
-never loads that plugin.
+also offers exclusive OpenGL ES execution with Host I/O. On iOS the
+[optional Drift frameworks](apple/README.md#bundle-metal-explicitly) offer
+exclusive Metal execution with Host I/O. Automatic selection never loads
+either plugin.
 
 ```swift
 let model = try await Session.load(url, placement: .prefer(.coreML))

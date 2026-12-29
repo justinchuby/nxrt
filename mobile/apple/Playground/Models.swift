@@ -323,6 +323,14 @@ private enum DeviceChoice: String, CaseIterable {
   case cpu = "CPU only"
   case prefer = "Prefer Core ML"
   case require = "Require Core ML"
+  case metal = "Require Drift Metal"
+
+  static var available: [Self] {
+    let bundled = ["NXRTDrift", "NXRTMetal"].allSatisfy { name in
+      Bundle.main.path(forResource: name, ofType: "framework", inDirectory: "Frameworks") != nil
+    }
+    return allCases.filter { $0 != .metal || bundled }
+  }
 
   var policy: PlacementPolicy {
     switch self {
@@ -330,6 +338,7 @@ private enum DeviceChoice: String, CaseIterable {
     case .cpu: .require(.cpu)
     case .prefer: .prefer(.coreML)
     case .require: .require(.coreML)
+    case .metal: .requireDriftMetal
     }
   }
 }
@@ -719,8 +728,9 @@ struct Models: View {
       Section("Outputs") {
         ForEach(signature.outputs.indices, id: \.self) { i in Text(label(signature.outputs[i])) }
         Picker("Placement", selection: $choice) {
-          ForEach(DeviceChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          ForEach(DeviceChoice.available, id: \.self) { Text($0.rawValue).tag($0) }
         }
+        .accessibilityIdentifier("placement")
         .onChange(of: choice) { _ in result = nil; report = nil; message = nil }
         if choice == .prefer || choice == .require {
           Text("This build has no Core ML provider. Prefer allows CPU fallback. Require rejects the run.")
