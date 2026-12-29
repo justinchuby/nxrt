@@ -115,6 +115,24 @@ fn declared_read_length_is_checked_before_page_export() -> anyhow::Result<()> {
     let short = s.initial("kv_tensor_0", [row.clone(), row])?;
     assert!(s.invoke(&[], &[("kv_tensor_0", &short)]).is_err());
     assert_eq!(counts.calls(), (1, 0, 0));
+
+    // The unused side is absent from private feeds but still participates
+    // in the original schema. Its length alone must reject a short input.
+    for selected in 0..2 {
+        let mut graph = fields_graph(&[("kv_tensor_0", "chosen", selected)])?;
+        let read = graph
+            .nodes()
+            .values()
+            .find(|node| node.op_type == "KVRead")
+            .unwrap();
+        let unused = read.outputs()[1 - selected].unwrap();
+        graph
+            .value_mut(unused)
+            .set_shape(vec![1.into(), 1.into(), 2.into(), 2.into()]);
+        let mut s = session(graph, cpu()?, &owner)?;
+        assert!(s.invoke(&[], &[("kv_tensor_0", &short)]).is_err());
+    }
+    assert_eq!(counts.calls(), (1, 0, 0));
     Ok(())
 }
 
@@ -169,5 +187,160 @@ fn if_can_capture_only_the_dynamic_value_side_of_a_read() -> anyhow::Result<()> 
             }
         }
     }
+    Ok(())
+}
+
+fn fields_graph(readers: &[(&str, &str, usize)]) -> anyhow::Result<Graph> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 0,
+    });
+    for &(input, output, index) in readers {
+        let kv = g.kv_state_input(input)?;
+        let fields = kv.read(&mut g.ops())?;
+        g.output(output, &fields[index])?;
+    }
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    Ok(nxrt_loader::load_model_ir_bytes(
+        &bytes,
+        &Default::default(),
+    )?)
+}
+
+#[test]
+fn one_sided_reads_fit_only_the_requested_field_at_32k() -> anyhow::Result<()> {
+    const ROWS: usize = 32 * 1024;
+    const HEADS: usize = 2;
+    let data = |width: usize| {
+        (0..ROWS * HEADS * width)
+            .map(|n| (n + width) as f32)
+            .collect::<Vec<_>>()
+    };
+    let fields = [data(2), data(3)];
+    let cap = (ROWS + 1).try_into()?;
+    let pages = bounded_pages(
+        128,
+        ROWS / 128,
+        nxrt_kv::LayerTensorConfig::with_widths(HEADS, 2, 3),
+    )?;
+    let (bank, _) = contiguous(ROWS + 1, ((ROWS + 1) * HEADS * 5 * 4) as u64);
+    let counts = StoreCounts::chunks();
+    for owner in [
+        KvOwner::dense(cap),
+        KvOwner::with_store(cap, counts.observe(pages)),
+        KvOwner::with_store(cap, counts.observe(bank)),
+    ] {
+        for (index, expected) in fields.iter().enumerate() {
+            let graph = fields_graph(&[("kv_tensor_0", "chosen", index)])?;
+            let mut s = session(graph, cpu()?, &owner)?;
+            let prior = s.initial(
+                "kv_tensor_0",
+                [
+                    Tensor::from_f32(&[1, HEADS, ROWS, 2], &fields[0])?,
+                    Tensor::from_f32(&[1, HEADS, ROWS, 3], &fields[1])?,
+                ],
+            )?;
+            let bytes = expected.len() * size_of::<f32>();
+            let (allocator, _, _) = staging_allocator(bytes as u64)?;
+            s.set_state_allocator(allocator.clone());
+            // Explicit export remains complete even in a one-sided session.
+            assert!(prior.export_in(&allocator).is_err());
+            let output = s.invoke(&[], &[("kv_tensor_0", &prior)])?;
+            assert_eq!(&output.tensor("chosen")?.to_vec_f32(), expected);
+            assert_eq!(prior.history()?.length, ROWS);
+        }
+    }
+    assert_eq!(counts.calls().1, 4);
+    assert_eq!(counts.exported_bytes(), 2 * ROWS * HEADS * (2 + 3) * 4);
+    Ok(())
+}
+
+#[test]
+fn aliases_union_their_requested_fields_before_export() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
+    for second in [0, 1] {
+        let graph = fields_graph(&[("a", "first", 0), ("b", "second", second)])?;
+        let mut session = InvocationSession::new(
+            graph,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            cpu()?,
+            &[("a", owner.clone()), ("b", owner.clone())],
+        )?;
+        let fields = [[1., 2., 3., 4., 5., 6.], [-1., -2., -3., -4., -5., -6.]];
+        let state = session.initial(
+            "a",
+            [
+                Tensor::from_f32(&[1, 1, 3, 2], &fields[0])?,
+                Tensor::from_f32(&[1, 1, 3, 2], &fields[1])?,
+            ],
+        )?;
+        let alias = state.clone();
+        let before = counts.exported_bytes();
+        let out = session.invoke(&[], &[("a", &state), ("b", &alias)])?;
+        assert_eq!(out.tensor("first")?.to_vec_f32(), fields[0]);
+        assert_eq!(out.tensor("second")?.to_vec_f32(), fields[second]);
+        assert_eq!(counts.exported_bytes() - before, (1 + second) * 6 * 4);
+    }
+    assert_eq!(counts.calls().1, 2);
+    Ok(())
+}
+
+#[test]
+fn failed_value_only_export_releases_staging_and_preserves_the_pin() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
+    let graph = fields_graph(&[("kv_tensor_0", "values", 1)])?;
+    let mut s = session(graph, cpu()?, &owner)?;
+    let (allocator, books, memory) = staging_allocator(8)?;
+    s.set_state_allocator(allocator);
+    let prior = s.initial(
+        "kv_tensor_0",
+        [
+            Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?,
+            Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?,
+        ],
+    )?;
+    let inputs = [("kv_tensor_0", &prior)];
+    counts.fail_on_export(1);
+    let Err(error) = s.invoke(&[], &inputs) else {
+        panic!("partial field published")
+    };
+    assert!(
+        format!("{error:#}").contains("first requested head"),
+        "{error:#}"
+    );
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(books.used(Tier::Host), 0);
+    let out = s.invoke(&[], &inputs)?;
+    assert_eq!(out.tensor("values")?.to_vec_f32(), [3., 4.]);
+    assert_eq!(counts.calls().1, 2);
+    assert_eq!(counts.exported_bytes(), 8);
+    let [k, v] = prior.export()?;
+    assert_eq!(k.to_vec_f32(), [1., 2.]);
+    assert_eq!(v.to_vec_f32(), [3., 4.]);
+    Ok(())
+}
+
+#[test]
+fn unused_read_exports_neither_field() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 4,
+        max_inline_bytes: 0,
+    });
+    let prior = g.kv_state_input("kv_tensor_0")?;
+    let _ = prior.read(&mut g.ops())?;
+    let x = g.input("x", DataType::Float32, vec![2.into()])?;
+    let y = g.ops().unary("Relu", &x)?;
+    g.output("y", &y)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(4)?));
+    let mut session = session(g.finish()?, cpu()?, &owner)?;
+    let row = Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?;
+    let prior = session.initial("kv_tensor_0", [row.clone(), row])?;
+    let input = Tensor::from_f32(&[2], &[-1., 2.])?;
+    let out = session.invoke(&[("x", &input)], &[("kv_tensor_0", &prior)])?;
+    assert_eq!(out.tensor("y")?.to_vec_f32(), [0., 2.]);
+    assert_eq!(counts.calls(), (1, 0, 0));
     Ok(())
 }

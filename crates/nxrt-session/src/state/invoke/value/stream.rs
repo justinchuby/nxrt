@@ -24,6 +24,7 @@ impl Source<'_> {
                         .into_iter()
                         .zip([h.key_width, h.value_width])
                     {
+                        let field = field.expect("row imports always require both fields");
                         let bytes = width * size_of::<f32>();
                         reader
                             .read_exact(&mut field[offset * bytes..][..bytes])

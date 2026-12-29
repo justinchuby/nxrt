@@ -117,17 +117,30 @@ impl StoredKv for CountOperations<Box<dyn StoredKv>> {
     fn export_into(&self, mut destination: KvExport<'_>) -> StoreResult<()> {
         let n = self.counts.exports.fetch_add(1, Ordering::Relaxed) + 1;
         if self.counts.fail_export.load(Ordering::Relaxed) == n {
-            destination.head_mut(0, 0)?[0].fill(0xab);
+            destination
+                .head_mut(0, 0)?
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap()
+                .fill(0xab);
             return Err(nxrt_session::SessionError::UnsupportedExecutionState {
-                reason: format!("injected failure after writing first key head on export {n}"),
+                reason: format!(
+                    "injected failure after writing first requested head on export {n}"
+                ),
             });
         }
         let h = destination.history();
+        let bytes = destination
+            .head_mut(0, 0)?
+            .into_iter()
+            .flatten()
+            .map(|field| field.len())
+            .sum::<usize>();
         self.inner.export_into(destination)?;
-        self.counts.exported_bytes.fetch_add(
-            h.batch * h.heads * h.length * (h.key_width + h.value_width) * size_of::<f32>(),
-            Ordering::Relaxed,
-        );
+        self.counts
+            .exported_bytes
+            .fetch_add(h.batch * h.heads * bytes, Ordering::Relaxed);
         Ok(())
     }
 

@@ -293,7 +293,10 @@ fn direct_migration_funds_the_bank_before_export_and_discards_partial_rows() -> 
     assert_eq!(plan.payload_bytes(), 192);
     assert_eq!(plan.kv_staging_bytes(), 0);
     let err = plan.stage(&allocator).err().expect("partial bank");
-    assert!(format!("{err:#}").contains("first key head"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("first requested head"),
+        "{err:#}"
+    );
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(counts.calls().1, 1);
     verify(&old)?;
