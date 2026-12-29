@@ -611,6 +611,19 @@ pub(super) fn gemm(
     Ok(b.linear(x, &w, bias.as_ref())?)
 }
 
+// Keep the reciprocal RMS normal in FP16 by bounding both branches at
+// 16384. Above 1024, mean((x/4)²) > 65536/width. When width*epsilon <=
+// 1/256, adding 256*epsilon perturbs the denominator by less than 8 ppm.
+// Otherwise keep large rows unscaled: mean(x²) > 2048²/8192, giving the
+// same bound for lossy epsilon.
+pub(super) fn rms_scale_bounds(width: usize, epsilon: f32) -> (f32, f32) {
+    if width as f32 * epsilon <= 1. / 256. {
+        (1024., 0.25)
+    } else {
+        (2048., 1.)
+    }
+}
+
 pub(super) fn rms_norm(
     b: &Builder,
     n: &Node,
@@ -635,17 +648,17 @@ pub(super) fn rms_norm(
         }
     }
     let lifted;
-    // Relative rounding error above 2^-10 implies epsilon < 2^-15.
-    // RMS(16x, 256 epsilon) = RMS(x, epsilon). On rows too large to
-    // lift, mean(x²) > 2048² / 8192, so the extra epsilon changes the
-    // denominator by less than 8 ppm.
+    // RMS(s*x, s²*epsilon) = RMS(x, epsilon). Relative rounding error
+    // above 2^-10 implies epsilon < 2^-15.
     let x = if stabilize
-        && x.shape().last().is_some_and(|&w| w <= 8192)
+        && let Some(&width) = x.shape().last()
+        && width <= 8192
         && lower::lossy_epsilon(epsilon)
     {
         let peak = b.reduction_maximum(&b.absolute(x)?, &[-1])?;
-        let small = b.greater_than_or_equal_to(&scalar(b, 2048.)?, &peak)?;
-        let factor = b.select(&small, &scalar(b, 16.)?, &scalar(b, 1.)?)?;
+        let (limit, down) = rms_scale_bounds(width, epsilon);
+        let small = b.greater_than_or_equal_to(&scalar(b, limit)?, &peak)?;
+        let factor = b.select(&small, &scalar(b, 16.)?, &scalar(b, down)?)?;
         lifted = b.multiplication(x, &factor)?;
         epsilon *= 256.;
         &lifted
