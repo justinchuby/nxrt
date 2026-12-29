@@ -37,13 +37,13 @@ class HubNotice internal constructor(json: JSONObject) {
 /** One bounded repository snapshot. Call on a worker thread. */
 class HubSnapshot private constructor(
     val repository: String, val revision: String, val files: List<HubFile>, val notice: HubNotice,
-    private val listing: ByteArray, private val maxFiles: Int
+    private val listing: ByteArray, private val maxFiles: Int, private val access: HubAccess?
 ) {
     companion object {
-        fun search(query: String, checkCancelled: () -> Unit = {}): List<HubModel> {
+        fun search(query: String, access: HubAccess? = null, checkCancelled: () -> Unit = {}): List<HubModel> {
             val address = URL(hubNative.searchUrl(query.encoded()).decodeToString())
             val data = ByteArrayOutputStream()
-            read(address, 256L * 1024, checkCancelled) { bytes, count -> data.write(bytes, 0, count) }
+            read(address, 256L * 1024, checkCancelled, access = access) { bytes, count -> data.write(bytes, 0, count) }
             val models = JSONArray(hubNative.searchResults(data.toByteArray()).decodeToString())
             return List(models.length()) {
                 val item = models.getJSONObject(it)
@@ -52,11 +52,11 @@ class HubSnapshot private constructor(
         }
 
         fun browse(repository: String, revision: String = "main", maxFiles: Int = 10000,
-                   checkCancelled: () -> Unit = {}): HubSnapshot {
+                   access: HubAccess? = null, checkCancelled: () -> Unit = {}): HubSnapshot {
             require(maxFiles > 0)
             val repo = repository.encoded()
             val rev = revision.encoded()
-            val listing = metadata(repo, rev, checkCancelled)
+            val listing = metadata(repo, rev, access, checkCancelled)
             val view = JSONObject(hubNative.browse(repo, rev, listing, maxFiles).decodeToString())
             val entries = view.getJSONArray("files")
             val files = List(entries.length()) {
@@ -65,7 +65,7 @@ class HubSnapshot private constructor(
                     if (file.isNull("sha256")) null else file.getString("sha256"))
             }
             return HubSnapshot(repository, view.getString("revision"), files,
-                HubNotice(view.getJSONObject("notice")), listing, maxFiles)
+                HubNotice(view.getJSONObject("notice")), listing, maxFiles, access)
         }
     }
 
@@ -73,14 +73,14 @@ class HubSnapshot private constructor(
     fun select(filename: String, maxBytes: Long): HubArtifact {
         require(maxBytes > 0)
         val data = hubNative.resolve(repository.encoded(), revision.encoded(), filename.encoded(), listing, maxBytes, maxFiles)
-        return HubArtifact.reviewed(data, maxBytes)
+        return HubArtifact.reviewed(data, maxBytes, access)
     }
 }
 
-private fun metadata(repo: ByteArray, rev: ByteArray, checkCancelled: () -> Unit): ByteArray {
+private fun metadata(repo: ByteArray, rev: ByteArray, access: HubAccess?, checkCancelled: () -> Unit): ByteArray {
     val address = URL(hubNative.metadata(repo, rev).decodeToString())
     val listing = ByteArrayOutputStream()
-    read(address, 8L * 1024 * 1024, checkCancelled) { data, count -> listing.write(data, 0, count) }
+    read(address, 8L * 1024 * 1024, checkCancelled, access = access) { data, count -> listing.write(data, 0, count) }
     return listing.toByteArray()
 }
 
@@ -100,7 +100,7 @@ class HubGroup private constructor(
                  checkCancelled: () -> Unit = {}): HubGroup {
             require(maxBytes > 0 && maxFiles > 0)
             val pin = JSONObject(graph.descriptor)
-            val listing = metadata(pin.getString("repository").encoded(), pin.getString("revision").encoded(), checkCancelled)
+            val listing = metadata(pin.getString("repository").encoded(), pin.getString("revision").encoded(), graph.access, checkCancelled)
             checkCancelled()
             return plan(graph, directory, listing, maxBytes, maxFiles)
         }
@@ -112,7 +112,7 @@ class HubGroup private constructor(
                 listing, maxBytes, maxFiles).decodeToString()
             val report = JSONObject(plan)
             val dependencies = report.getJSONArray("files")
-            val files = List(dependencies.length()) { HubArtifact(dependencies.getJSONObject(it).toString(), maxBytes) }
+            val files = List(dependencies.length()) { HubArtifact(dependencies.getJSONObject(it).toString(), maxBytes).withAccess(graph.access) }
             val peak = report.getString("additionalPeakBytes").toLongOrNull()
                 ?: error("Assembly exceeds the storage counter. Choose a smaller model.")
             return HubGroup(plan, files, report.getLong("downloadBytes"), peak, maxBytes, maxFiles)
@@ -136,8 +136,12 @@ class HubGroup private constructor(
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
  * A verified file may still require other assets or unsupported operators.
  */
-class HubArtifact private constructor(val descriptor: String, private val maxBytes: Long, val notice: HubNotice?) : ModelSource {
+class HubArtifact private constructor(val descriptor: String, private val maxBytes: Long, val notice: HubNotice?,
+                                      internal val access: HubAccess? = null) : ModelSource {
     constructor(descriptor: String, maxBytes: Long) : this(descriptor, maxBytes, null)
+
+    /** Bind network operations on this copy only. The descriptor remains credential-free. */
+    fun withAccess(access: HubAccess?): HubArtifact = HubArtifact(descriptor, maxBytes, notice, access)
 
     private val json = descriptor.encoded()
     init {
@@ -157,20 +161,20 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
     }
 
     companion object {
-        internal fun reviewed(data: ByteArray, maxBytes: Long): HubArtifact {
+        internal fun reviewed(data: ByteArray, maxBytes: Long, access: HubAccess?): HubArtifact {
             val review = JSONObject(data.decodeToString())
-            return HubArtifact(review.getString("descriptor"), maxBytes, HubNotice(review.getJSONObject("notice")))
+            return HubArtifact(review.getString("descriptor"), maxBytes, HubNotice(review.getJSONObject("notice")), access)
         }
 
         /** Resolve metadata only. Obtain user consent before downloading the selected file. */
         fun resolve(repository: String, filename: String, maxBytes: Long, revision: String = "main",
-                    maxFiles: Int = 10000, checkCancelled: () -> Unit = {}): HubArtifact {
+                    maxFiles: Int = 10000, access: HubAccess? = null, checkCancelled: () -> Unit = {}): HubArtifact {
             require(maxBytes > 0 && maxFiles > 0) { "Provide positive byte and file limits" }
             val repo = repository.encoded()
             val rev = revision.encoded()
             val name = filename.encoded()
-            val data = hubNative.resolve(repo, rev, name, metadata(repo, rev, checkCancelled), maxBytes, maxFiles)
-            return HubArtifact.reviewed(data, maxBytes)
+            val data = hubNative.resolve(repo, rev, name, metadata(repo, rev, access, checkCancelled), maxBytes, maxFiles)
+            return HubArtifact.reviewed(data, maxBytes, access)
         }
     }
 
@@ -184,7 +188,7 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
         val size = minOf(bytes, maxBytes.toLong()).toInt()
         val start = bytes - size
         val data = java.io.ByteArrayOutputStream(size)
-        read(url, bytes, checkCancelled, start, connect, preview = true, accept = { status, range ->
+        read(url, bytes, checkCancelled, start, connect, access = access, preview = true, accept = { status, range ->
             check(status == 206 && range == "bytes $start-${bytes - 1}/$bytes") {
                 "Expected the exact preview range. No full download requested."
             }
@@ -239,6 +243,7 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
                                         connect: (URL) -> HttpsURLConnection): File {
         require(availableBytes == null || availableBytes >= 0) { "Provide a nonnegative disk budget or null" }
         checkCancelled()
+        access?.checkActive()
         val position = LongArray(1)
         val handle = hubNative.begin(json, maxBytes, cache.absolutePath.encoded(), position)
         try {
@@ -251,7 +256,7 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
             }
             progress(offset, bytes)
             if (offset < bytes) {
-                read(url, bytes, checkCancelled, offset, connect, accept = { status, range ->
+                read(url, bytes, checkCancelled, offset, connect, access = access, accept = { status, range ->
                     hubNative.accept(handle, status, range?.encoded())
                     if (status == 200 && offset != 0L) {
                         offset = 0
@@ -264,6 +269,7 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
                 }
             }
             checkCancelled()
+            access?.checkActive()
             return File(hubNative.finish(handle, directory.absolutePath.encoded()).decodeToString())
         } finally {
             hubNative.release(handle)
@@ -278,13 +284,17 @@ private fun String.encoded(): ByteArray {
 
 private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long = 0,
                  connect: (URL) -> HttpsURLConnection = { it.openConnection() as HttpsURLConnection },
-                 preview: Boolean = false, accept: ((Int, String?) -> Unit)? = null, consume: (ByteArray, Int) -> Unit) {
+                 access: HubAccess?, preview: Boolean = false, accept: ((Int, String?) -> Unit)? = null, consume: (ByteArray, Int) -> Unit) {
     var target = url
+    var onHub = true
     for (hop in 0..8) {
         checkCancelled()
         check(target.protocol == "https" && target.host.isNotEmpty() && target.userInfo == null) {
             "Expected an HTTPS Hub destination without embedded credentials. Check the link."
         }
+        // Never re-enable authentication after leaving the canonical Hub origin.
+        onHub = onHub && target.toExternalForm().startsWith("https://huggingface.co/")
+        access?.checkActive()
         val request = connect(target)
         try {
             // Rebuild the GET at each hop so the CDN receives the original range.
@@ -295,7 +305,9 @@ private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long
             request.setRequestProperty("Accept-Encoding", "identity")
             if (preview) request.setRequestProperty("Range", "bytes=$offset-${limit - 1}")
             else if (offset > 0) request.setRequestProperty("Range", "bytes=$offset-")
+            access?.register(request, onHub)
             val status = request.responseCode
+            access?.checkActive()
             when (status) {
                 301, 302, 303, 307, 308 -> {
                     val location = request.getHeaderField("Location")
@@ -312,9 +324,14 @@ private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long
                 200, 206 -> Unit
                 else -> error("Hugging Face returned HTTP $status. Check public access and revision.")
             }
-            readBody(request, status, limit, offset, checkCancelled, accept, consume)
+            readBody(request, status, limit, offset, {
+                checkCancelled()
+                access?.checkActive()
+            }, accept, consume)
+            access?.checkActive()
             return
         } finally {
+            access?.remove(request)
             request.disconnect()
         }
     }
@@ -339,6 +356,7 @@ private fun readBody(request: HttpsURLConnection, status: Int, limit: Long, offs
         while (true) {
             checkCancelled()
             val count = stream.read(buffer, 0, minOf(left, buffer.size.toLong() - 1).toInt() + 1)
+            checkCancelled()
             if (count < 0) break
             check(count <= left) { "Response exceeded $limit bytes. Retry the pinned revision." }
             consume(buffer, count)

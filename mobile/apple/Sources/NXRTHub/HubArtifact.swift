@@ -68,6 +68,7 @@ public struct HubSnapshot: Sendable {
   public let notice: HubNotice
   private let listing: Data
   private let maxFiles: Int
+  private let access: HubAccess?
 
   /// Validate user input before sending it to a catalog adapter.
   public static func searchURL(_ query: String) throws -> URL {
@@ -77,10 +78,10 @@ public struct HubSnapshot: Sendable {
     return url
   }
 
-  public static func search(_ query: String) async throws -> [HubModel] {
+  public static func search(_ query: String, access: HubAccess? = nil) async throws -> [HubModel] {
     let url = try searchURL(query)
     var data = Data()
-    try await read(url, maxBytes: 256 * 1024) { data.append($0) }
+    try await read(url, maxBytes: 256 * 1024, access: access) { data.append($0) }
     return try searchResults(data)
   }
 
@@ -93,10 +94,10 @@ public struct HubSnapshot: Sendable {
   }
 
   public static func browse(repository: String, revision: String = "main",
-                            maxFiles: Int = 10000) async throws -> Self {
+                            maxFiles: Int = 10000, access: HubAccess? = nil) async throws -> Self {
     guard maxFiles > 0, !repository.utf8.contains(0), !revision.utf8.contains(0)
     else { throw HubError("Use a positive file limit and Hub identifiers without NUL bytes.") }
-    let listing = try await metadata(repository, revision)
+    let listing = try await metadata(repository, revision, access)
     let text = try listing.withUnsafeBytes { raw in
       try result {
         nxrt_hub_browse(repository, revision, raw.bindMemory(to: UInt8.self).baseAddress,
@@ -106,21 +107,23 @@ public struct HubSnapshot: Sendable {
     struct View: Decodable { let revision: String; let files: [HubFile]; let notice: HubNotice }
     let view = try JSONDecoder().decode(View.self, from: Data(text.utf8))
     return Self(repository: repository, revision: view.revision, files: view.files,
-                notice: view.notice, listing: listing, maxFiles: maxFiles)
+                notice: view.notice, listing: listing, maxFiles: maxFiles, access: access)
   }
 
   /// Offline. Revalidate the exact path against the original listing and commit.
   public func select(filename: String, maxBytes: UInt64) throws -> HubArtifact {
     guard !filename.utf8.contains(0) else { throw HubError("Remove NUL bytes from the filename.") }
-    return try HubArtifact.resolve(repository, revision, filename, maxBytes, maxFiles, listing)
+    var artifact = try HubArtifact.resolve(repository, revision, filename, maxBytes, maxFiles, listing)
+    artifact.access = access
+    return artifact
   }
 }
 
-private func metadata(_ repository: String, _ revision: String) async throws -> Data {
+private func metadata(_ repository: String, _ revision: String, _ access: HubAccess?) async throws -> Data {
   let address = try result { nxrt_hub_metadata_url(repository, revision, $0) }
   guard let url = URL(string: address) else { throw HubError("Invalid Hub metadata URL.") }
   var listing = Data()
-  try await read(url, maxBytes: 8 * 1024 * 1024) { listing.append($0) }
+  try await read(url, maxBytes: 8 * 1024 * 1024, access: access) { listing.append($0) }
   return listing
 }
 
@@ -134,6 +137,14 @@ public struct HubArtifact: Sendable {
   private let basename: String
   private let json: String
   private let limit: UInt64
+  fileprivate var access: HubAccess?
+
+  /// Bind network operations on this copy only. The descriptor remains credential-free.
+  public func withAccess(_ access: HubAccess) -> Self {
+    var copy = self
+    copy.access = access
+    return copy
+  }
 
   /// Restore an identity supplied by the application or saved from resolve().
   public init(descriptor: Data, maxBytes: UInt64) throws {
@@ -158,11 +169,13 @@ public struct HubArtifact: Sendable {
 
   /// Fetch metadata only. Confirm the returned file size with the user before installing.
   public static func resolve(repository: String, revision: String = "main", filename: String,
-                             maxBytes: UInt64, maxFiles: Int = 10000) async throws -> HubArtifact {
+                             maxBytes: UInt64, maxFiles: Int = 10000, access: HubAccess? = nil) async throws -> HubArtifact {
     guard maxFiles > 0, ![repository, revision, filename].contains(where: { $0.utf8.contains(0) })
     else { throw HubError("Use a positive file limit and Hub identifiers without NUL bytes.") }
-    let listing = try await metadata(repository, revision)
-    return try resolve(repository, revision, filename, maxBytes, maxFiles, listing)
+    let listing = try await metadata(repository, revision, access)
+    var artifact = try resolve(repository, revision, filename, maxBytes, maxFiles, listing)
+    artifact.access = access
+    return artifact
   }
 
   fileprivate static func resolve(_ repository: String, _ revision: String, _ filename: String,
@@ -199,7 +212,7 @@ public struct HubArtifact: Sendable {
     let size = min(bytes, maxBytes)
     let start = bytes - size
     var data = Data()
-    try await read(url, maxBytes: bytes, offset: start, configuration: configuration, preview: true,
+    try await read(url, maxBytes: bytes, access: access, offset: start, configuration: configuration, preview: true,
                    accept: { status, range in
       guard status == 206, range == "bytes \(start)-\(bytes - 1)/\(bytes)" else {
         throw HubError("Expected the exact preview range. No full download requested.")
@@ -230,6 +243,7 @@ public struct HubArtifact: Sendable {
   func download(to directory: URL, cache: URL? = nil, configuration: URLSessionConfiguration,
                 availableBytes: UInt64? = nil,
                 progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> URL {
+    try access?.check()
     let root = try localPath(directory)
     let partials = try localPath(cache ?? directory.appendingPathComponent(".transfers"))
     try Task.checkCancellation()
@@ -247,7 +261,7 @@ public struct HubArtifact: Sendable {
     try Task.checkCancellation()
     if offset < bytes {
       let start = offset
-      try await read(url, maxBytes: bytes, offset: start, configuration: configuration, accept: { status, range in
+      try await read(url, maxBytes: bytes, access: access, offset: start, configuration: configuration, accept: { status, range in
         try checkTransfer(nxrt_hub_transfer_accept(transfer, status, range))
         #if TEST_HUB_RECOVERY
         if start > 0 {
@@ -269,6 +283,7 @@ public struct HubArtifact: Sendable {
       }
     }
     try Task.checkCancellation()
+    try access?.check()
     return URL(fileURLWithPath: try result { nxrt_hub_transfer_finish(transfer, root, $0) })
   }
 
@@ -320,6 +335,16 @@ private func checkTransfer(_ error: OpaquePointer?) throws {
 // Rebuild each GET so a CDN redirect cannot strip the byte range or change
 // the encoding. Reject a downgrade before sending anything to the next hop.
 private final class ManualRedirect: NSObject, URLSessionTaskDelegate {
+  let access: HubAccess?
+
+  init(access: HubAccess?) { self.access = access }
+
+  // Synchronous task creation closes the gap between authorizing the request
+  // and revoke() enumerating outstanding tasks.
+  func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+    do { try access?.check() } catch { task.cancel() }
+  }
+
   func urlSession(_ session: URLSession, task: URLSessionTask,
                   willPerformHTTPRedirection response: HTTPURLResponse,
                   newRequest request: URLRequest,
@@ -328,10 +353,11 @@ private final class ManualRedirect: NSObject, URLSessionTaskDelegate {
   }
 }
 
-private func openResponse(_ url: URL, session: URLSession, offset: UInt64, lastByte: UInt64?)
+private func openResponse(_ url: URL, session: URLSession, access: HubAccess?, offset: UInt64, lastByte: UInt64?)
   async throws -> (URLSession.AsyncBytes, HTTPURLResponse)
 {
   var target = url
+  var onHub = true
   for hop in 0...8 {
     try Task.checkCancellation()
     guard target.scheme?.lowercased() == "https", target.host?.isEmpty == false,
@@ -339,6 +365,10 @@ private func openResponse(_ url: URL, session: URLSession, offset: UInt64, lastB
       throw HubError("Expected an HTTPS Hub destination without embedded credentials. Check the link.")
     }
     var request = URLRequest(url: target)
+    // A CDN cannot re-enable authentication by redirecting back to the Hub.
+    onHub = onHub && target.absoluteString.hasPrefix("https://huggingface.co/")
+    try access?.check()
+    if onHub { try access?.authorize(&request) }
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
     if let lastByte {
       request.setValue("bytes=\(offset)-\(lastByte)", forHTTPHeaderField: "Range")
@@ -367,7 +397,7 @@ private func openResponse(_ url: URL, session: URLSession, offset: UInt64, lastB
   throw HubError("Invalid or excessive Hub redirects. Check the link and retry.")
 }
 
-private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
+private func read(_ url: URL, maxBytes: UInt64, access: HubAccess?, offset: UInt64 = 0,
                   configuration: URLSessionConfiguration = .ephemeral,
                   preview: Bool = false, accept: ((UInt32, String?) throws -> Void)? = nil,
                   consume: (Data) throws -> Void) async throws {
@@ -375,9 +405,15 @@ private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
   precondition(ProcessInfo.processInfo.environment["NXRT_RECOVERY_OFFLINE"] == nil,
                "Unexpected Hub request during cold recovery")
   #endif
-  let session = URLSession(configuration: configuration, delegate: ManualRedirect(), delegateQueue: nil)
-  defer { session.invalidateAndCancel() }
-  let (stream, http) = try await openResponse(url, session: session, offset: offset, lastByte: preview ? maxBytes - 1 : nil)
+  let session = URLSession(configuration: configuration, delegate: ManualRedirect(access: access), delegateQueue: nil)
+  defer {
+    access?.remove(session)
+    session.invalidateAndCancel()
+  }
+  try access?.register(session)
+  let (stream, http) = try await openResponse(url, session: session, access: access,
+                                              offset: offset, lastByte: preview ? maxBytes - 1 : nil)
+  try access?.check()
   var remaining = http.statusCode == 206 ? maxBytes - offset : maxBytes
   if http.expectedContentLength >= 0 && UInt64(http.expectedContentLength) > remaining {
     throw HubError("Hugging Face response exceeds \(remaining) bytes. Check the selected revision.")
@@ -396,11 +432,13 @@ private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
     chunk.append(byte)
     if chunk.count == 65536 {
       try Task.checkCancellation()
+      try access?.check()
       try consume(chunk)
       chunk.removeAll(keepingCapacity: true)
     }
   }
   try Task.checkCancellation()
+  try access?.check()
   if !chunk.isEmpty { try consume(chunk) }
 }
 
@@ -422,7 +460,7 @@ public struct HubGroup: Sendable {
       let revision: String
     }
     let pin = try JSONDecoder().decode(Pin.self, from: graph.descriptor)
-    let listing = try await metadata(pin.repository, pin.revision)
+    let listing = try await metadata(pin.repository, pin.revision, graph.access)
     try Task.checkCancellation()
     return try plan(graph: graph, in: directory, listing: listing, maxBytes: maxBytes, maxFiles: maxFiles)
   }
@@ -444,7 +482,9 @@ public struct HubGroup: Sendable {
           let dependencies = object["files"] as? [[String: Any]]
     else { throw HubError("Invalid Hub plan. Check the linked NXRT library version.") }
     let files = try dependencies.map {
-      try HubArtifact(descriptor: JSONSerialization.data(withJSONObject: $0), maxBytes: maxBytes)
+      var file = try HubArtifact(descriptor: JSONSerialization.data(withJSONObject: $0), maxBytes: maxBytes)
+      file.access = graph.access
+      return file
     }
     struct Report: Decodable {
       let downloadBytes: UInt64

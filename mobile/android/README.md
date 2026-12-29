@@ -165,7 +165,11 @@ files pending deletion. Hidden files, subdirectories and the store records
 Keep payloads at the top level. Check temporary space and physical capacity
 separately. The store does not validate model contents or evict automatically.
 
-## Optional public Hub files
+## Optional Hub files
+
+Public access is anonymous by default. For a private or gated repository,
+supply [an account-scoped HubAccess](../README.md#authenticated-hub-access)
+when resolving a file or browsing a snapshot.
 
 Choose `nxrt-hub-release.aar` instead of the core AAR for the same Session API
 plus `ai.nxrt.HubArtifact`. Grant Internet access in the app for remote operations.
