@@ -589,6 +589,8 @@ CASES = {
         "engine::runtime::tests::native_delta::fork_inherited_prefix_survives_a_longer_ssd_hit",
         "engine::runtime::tests::native_delta::tiered_prefix_respects_group_denial_even_with_a_recurrent_sidecar",
         "engine::runtime::tests::native_delta::tiered_import_cancel_restores_live_prefix_then_retries_from_ram",
+        "engine::runtime::tests::native_delta::recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit",
+        "engine::runtime::tests::native_delta::recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix",
         "engine::runtime::tests::native_delta::tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing",
         "engine::runtime::tests::native_delta::tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut",
         "engine::runtime::tests::native_delta::tiered_prefix_waits_for_commit_before_ram_or_ssd_publication",

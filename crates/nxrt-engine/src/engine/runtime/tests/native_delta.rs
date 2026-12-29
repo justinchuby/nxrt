@@ -1552,6 +1552,151 @@ fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyho
 }
 
 #[test]
+fn recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let cache = dir.path().join("cache");
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let full = |boundary| {
+        let mut req = request(prompt.to_vec(), SessionPromptMode::Full);
+        req.options.semantic_prefix_len = boundary;
+        req
+    };
+    // Seed a four-row radix checkpoint, then two complete SSD blocks.
+    let first = engine.create_session()?;
+    let fresh = engine.generate_in_session(first, full(Some(4)))?;
+    engine.close_session(first)?;
+    engine.tiered_prefix_store = Some(tiered_store(&engine, &cache)?);
+    for len in [7, 10] {
+        let peer = engine.create_session()?;
+        engine.generate_in_session(
+            peer,
+            request(prompt[..len].to_vec(), SessionPromptMode::Full),
+        )?;
+        engine.close_session(peer)?;
+    }
+    engine.flush_tiered_prefix_cache();
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(prompt[..3].to_vec(), SessionPromptMode::Full))?;
+    let base = engine.native_session_version(id)?;
+    let before = engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .snapshot_past()?
+        .host_contents();
+    let store = tiered_store(&engine, &cache)?;
+    engine.tiered_prefix_store = Some(store.clone());
+    let control = crate::GenerationControl::new();
+    let stop = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    // The requested cut at seven excludes the nine-row block. Install six
+    // directly, evaluate one more row, then abort before publishing seven.
+    let err = engine
+        .generate_native_at_version(base, full(Some(7)), Some(control))
+        .unwrap_err();
+    assert!(err.is::<crate::GenerationCancelled>(), "{err:#}");
+    assert_eq!(store.stats().restored_tokens, 6);
+    assert_eq!(store.stats().ssd_hits, 1);
+    assert_eq!(engine.native_recurrent_prefix_stats.hits, 0);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 1);
+    assert_eq!(engine.native_session_version(id)?, base);
+    let native = engine.native_session.as_mut().unwrap();
+    assert_eq!(native.current_len(), 3);
+    assert!(native.snapshot_past()?.host_contents() == before);
+
+    let retry = engine.generate_native_at_version(base, full(Some(7)), None)?;
+    assert_eq!(retry.prefix_cache_hit_len, 6);
+    assert_eq!(retry.token_ids, fresh.token_ids);
+    assert_eq!(store.stats().ram_hits, 1);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
+
+    // A new stream can now resume at seven. No block through eight can
+    // improve on that choice, so even the six-row RAM entry stays untouched.
+    let lookups = store.stats().lookups;
+    let peer = engine.create_session()?;
+    let result = engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(peer),
+        full(Some(8)),
+        ToolCallPolicy::Disabled,
+        crate::pipeline::StreamingGenerationControl::new(),
+        None,
+        None,
+    )?;
+    assert_eq!(result.prefix_cache_hit_len, 7);
+    assert_eq!(result.token_ids, fresh.token_ids);
+    assert_eq!(store.stats().lookups, lookups);
+    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 7);
+    Ok(())
+}
+
+#[test]
+fn recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let full = |fifth, boundary| {
+        let mut req = request(vec![1, 2, 3, 4, fifth, 6, 7], SessionPromptMode::Full);
+        req.options.semantic_prefix_len = boundary;
+        req
+    };
+    let original = engine.create_session()?;
+    let fresh = engine.generate_in_session(original, full(5, Some(4)))?;
+    engine.close_session(original)?;
+    let store = tiered_store(&engine, &dir.path().join("cache"))?;
+    engine.tiered_prefix_store = Some(store.clone());
+    let source = engine.create_session()?;
+    engine.generate_in_session(source, full(5, None))?;
+    engine.close_session(source)?;
+
+    let stream = engine.create_session()?;
+    let exact = engine.generate_committed_stream_with_tool_policy_callbacks(
+        Some(stream),
+        full(5, Some(6)),
+        ToolCallPolicy::Disabled,
+        crate::pipeline::StreamingGenerationControl::new(),
+        None,
+        None,
+    )?;
+    assert_eq!(exact.token_ids, fresh.token_ids);
+    assert_eq!(exact.prefix_cache_hit_len, 6);
+    let timings = exact.timings.unwrap();
+    assert_eq!(
+        (timings.cached_prompt_tokens, timings.prompt_tokens),
+        (6, 1)
+    );
+    assert_eq!(store.stats().restored_tokens, 6);
+    assert_eq!(engine.native_recurrent_prefix_stats.stores, 2);
+
+    // The committed six-row radix cut wins ties without a second tiered read.
+    let lookups = store.stats().lookups;
+    let peer = engine.create_session()?;
+    let replay = engine.generate_in_session(peer, full(5, Some(6)))?;
+    assert_eq!(replay.prefix_cache_hit_len, 6);
+    assert_eq!(store.stats().lookups, lookups);
+    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 6);
+
+    // The edit invalidates both copies of six. Restore the complete
+    // four-row cut and recompute every dependent row, including 6 and 7.
+    let edit = engine.generate_in_session(peer, full(8, Some(6)))?;
+    assert_eq!(edit.prefix_cache_hit_len, 4);
+    assert_eq!(store.stats().lookups, lookups + 1);
+    assert_eq!(store.stats().restored_tokens, 6);
+    assert_eq!(engine.native_recurrent_prefix_stats.restored_tokens, 10);
+    let mut cold = full(8, Some(6));
+    cold.options.cold_start = true;
+    let reference = engine.create_session()?;
+    let expected = engine.generate_in_session(reference, cold)?;
+    assert_eq!(expected.prefix_cache_hit_len, 0);
+    assert_eq!(edit.token_ids, expected.token_ids);
+    Ok(())
+}
+
+#[test]
 fn tiered_import_cancel_restores_live_prefix_then_retries_from_ram() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;

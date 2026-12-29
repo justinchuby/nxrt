@@ -316,9 +316,20 @@ impl Engine {
         // breaks ancestry can reuse a matching checkpoint normally.
         let preserve_inherited_state = state.fork_point.is_some() && !breaks_fork;
 
-        let mut prepared_boundary = false;
+        // Choose one restore before changing decoder state. Publication is
+        // independent: a tiered hit can seed the requested recurrent cut.
+        enum Capture {
+            Recurrent(Vec<TokenId>),
+            Tiered {
+                store: Arc<nxrt_kv::TieredPrefixStore>,
+                hash: nxrt_kv::PrefixBlockHash,
+                sidecar: Option<String>,
+            },
+        }
+        let mut capture = None;
+        let mut radix = None;
         let mut evaluated_semantic_prefix = None;
-        let mut semantic_key = None;
+        let mut semantic_end = None;
         if let Some(boundary) = semantic_prefix_len
             && resume_from < boundary
             && !options.cold_start
@@ -332,6 +343,7 @@ impl Engine {
                 self.native_proposer.as_ref(),
             )?
         {
+            semantic_end = Some(boundary);
             let key = native_semantic_prefix_key(native, scope, &prompt_tokens[..boundary]);
             self.native_recurrent_prefix_stats.lookups += 1;
             let mut saved = 0;
@@ -349,84 +361,18 @@ impl Engine {
                     "Native semantic prefix snapshot differs in length, loaded artifact or conditioning source; discard the cache before retrying"
                 );
                 saved = restored;
-                // A longer cut replaces the current map, even when the
-                // logical request only appends. Never rewind to a shorter hit.
-                if !preserve_inherited_state
-                    && restored > resume_from
-                    && turn.admit_prefix_restore(self)?
-                {
-                    let native = self
-                        .native_session
-                        .as_mut()
-                        .context("Native prefix restore lost the decoder, reload the model")?;
-                    native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
-                        .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
-                    self.native_recurrent_prefix_stats.hits += 1;
-                    self.native_recurrent_prefix_stats.restored_tokens += restored as u64;
-                    resume_from = restored;
-                    prepared_boundary = true;
+                if !preserve_inherited_state && restored > resume_from {
+                    radix = Some(snapshot);
                 }
             }
             if saved < boundary {
-                semantic_key = Some((boundary, key));
-            }
-        }
-
-        if let Some((boundary, key)) = semantic_key {
-            let native = self
-                .native_session
-                .as_mut()
-                .context("Native semantic prefill lost the decoder, reload the model")?;
-            if let Some(control) = control {
-                control.report_prompt_progress(crate::pipeline::PromptProgress {
-                    total: prompt_tokens.len(),
-                    cache: resume_from,
-                    processed: resume_from,
-                    elapsed: std::time::Duration::ZERO,
-                })?;
-            }
-            let preparation_started = std::time::Instant::now();
-            {
-                // An active owner's old suffix can still be installed on a
-                // miss. Never append a replacement prefix to those rows.
-                if resume_from == 0 && native.current_len() > 0 {
-                    native.reset()?;
-                    native.bind_logical_state(identity)?;
-                }
-                let progress_scope =
-                    control.map(|control| crate::decode_loop::PrefillProgressScope {
-                        total: prompt_tokens.len(),
-                        cache: resume_from,
-                        base_processed: resume_from,
-                        base_elapsed: std::time::Duration::ZERO,
-                        started: preparation_started,
-                        control: control.clone(),
-                    });
-                native.with_prefill_progress(progress_scope, |native| {
-                    native.prefill_prefix(&prompt_tokens[resume_from..boundary])
-                })?;
-                // The prefill succeeded even if a cache export is refused.
-                evaluated_semantic_prefix = Some(crate::decode_loop::PreparedPrompt::Evaluated {
-                    tokens: boundary,
-                    cached: resume_from,
-                    elapsed: preparation_started.elapsed(),
-                });
-                resume_from = boundary;
-                prepared_boundary = true;
-            }
-            let capture = NativePrefixSnapshot::capture(native, self.governor.memory(), &key);
-            match capture {
-                Ok(snapshot) => {
-                    pending_prefix = Some(PendingNativePrefix::Recurrent(key, Arc::new(snapshot)))
-                }
-                Err(error) => {
-                    tracing::debug!(error = %error, "skipping optional recurrent prefix capture after prefill")
-                }
+                capture = Some((boundary, Capture::Recurrent(key)));
             }
         }
 
         self.connector.reset_stats();
-        if !preserve_inherited_state
+        if semantic_end.is_none()
+            && !preserve_inherited_state
             && resume_from == 0
             && prefix_reuse_permitted
             && !options.cold_start
@@ -449,10 +395,15 @@ impl Engine {
             resume_from = native.restore_connector(model, fetch)?;
         }
 
+        // A semantic cut must still be reachable by forward evaluation.
+        // Block chains leave their last input row for logits, so include
+        // exactly one row past that cut. Skip hashing for a guaranteed miss.
+        let best = radix.as_ref().map_or(resume_from, |hit| hit.snapshot.len());
+        let limit = semantic_end.unwrap_or(prompt_tokens.len().saturating_sub(1));
         if !options.cold_start
-            && !prepared_boundary
+            && !(semantic_end.is_some() && preserve_inherited_state)
             && let Some(store) = self.reusable_tiered_prefix_store()?
-            && prompt_tokens.len() > store.block_tokens()
+            && limit / store.block_tokens() > best / store.block_tokens()
             && self
                 .native_session
                 .as_mut()
@@ -466,7 +417,7 @@ impl Engine {
                 native.tiered_prefix_block_chain(
                     &self.tiered_prefix_model_hint,
                     scope,
-                    prompt_tokens,
+                    &prompt_tokens[..=limit],
                     store.block_tokens(),
                 )
             };
@@ -474,7 +425,7 @@ impl Engine {
             // its own execution. Avoid fetching an unusable SSD block.
             if !preserve_inherited_state
                 && let Some((matched, block, tier)) =
-                    store.find_longest_prefix(&chain, resume_from, sidecar_sig.as_deref())
+                    store.find_longest_prefix(&chain, best, sidecar_sig.as_deref())
             {
                 let native = self
                     .native_session
@@ -500,65 +451,110 @@ impl Engine {
                         tracing::warn!(
                             matched_tokens = matched,
                             error = %err,
-                            "tiered prefix block import failed; falling back to prefill"
+                            "tiered prefix block import failed; keeping the best local prefix"
                         );
                     }
                 }
             }
-            if let Some(&(deepest_boundary, deepest_hash)) = chain.last()
-                && deepest_boundary > resume_from
-                && deepest_boundary < prompt_tokens.len()
+            if semantic_end.is_none()
+                && let Some(&(boundary, hash)) = chain.last()
+                && boundary > resume_from
             {
-                let capture_started = std::time::Instant::now();
+                capture = Some((
+                    boundary,
+                    Capture::Tiered {
+                        store,
+                        hash,
+                        sidecar: sidecar_sig,
+                    },
+                ));
+            }
+        }
+
+        if let Some(snapshot) = radix
+            && best > resume_from
+            && turn.admit_prefix_restore(self)?
+        {
+            let native = self
+                .native_session
+                .as_mut()
+                .context("Native prefix restore lost the decoder, reload the model")?;
+            native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
+                .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
+            self.native_recurrent_prefix_stats.hits += 1;
+            self.native_recurrent_prefix_stats.restored_tokens += best as u64;
+            resume_from = best;
+        }
+
+        if let Some((boundary, target)) = capture {
+            let native = self
+                .native_session
+                .as_mut()
+                .context("Native prefix capture lost the decoder, reload the model")?;
+            if resume_from < boundary {
+                if matches!(target, Capture::Recurrent(_))
+                    && let Some(control) = control
                 {
-                    let native = self
-                        .native_session
-                        .as_mut()
-                        .context("native decoder session is unavailable")?;
-                    // Align physical cursor strictly to `resume_from` before
-                    // appending so edited dense-KV prompts never preserve stale
-                    // rows beyond `resume_from`.
-                    if resume_from == 0 && native.current_len() > 0 {
-                        native.reset()?;
-                        native.bind_logical_state(identity)?;
-                    } else if resume_from < native.current_len() {
-                        native.rewind(resume_from)?;
-                    }
-                    let progress_scope =
-                        control.map(|control| crate::decode_loop::PrefillProgressScope {
-                            total: prompt_tokens.len(),
-                            cache: resume_from,
-                            base_processed: resume_from,
-                            base_elapsed: std::time::Duration::ZERO,
-                            started: capture_started,
-                            control: control.clone(),
-                        });
-                    // Propagate real prefill errors so turn rollback stays authoritative.
-                    native.with_prefill_progress(progress_scope, |native| {
-                        native.prefill_prefix(&prompt_tokens[resume_from..deepest_boundary])
+                    control.report_prompt_progress(crate::pipeline::PromptProgress {
+                        total: prompt_tokens.len(),
+                        cache: resume_from,
+                        processed: resume_from,
+                        elapsed: std::time::Duration::ZERO,
                     })?;
                 }
-                // Prefill succeeded: advance `resume_from` unconditionally even
-                // if exporting the advisory checkpoint subsequently fails.
+                let started = std::time::Instant::now();
+                // Discard stale rows before appending an edited suffix.
+                if resume_from == 0 && native.current_len() > 0 {
+                    native.reset()?;
+                    native.bind_logical_state(identity)?;
+                } else if resume_from < native.current_len() {
+                    native.rewind(resume_from)?;
+                }
+                let progress_scope =
+                    control.map(|control| crate::decode_loop::PrefillProgressScope {
+                        total: prompt_tokens.len(),
+                        cache: resume_from,
+                        base_processed: resume_from,
+                        base_elapsed: std::time::Duration::ZERO,
+                        started,
+                        control: control.clone(),
+                    });
+                native.with_prefill_progress(progress_scope, |native| {
+                    native.prefill_prefix(&prompt_tokens[resume_from..boundary])
+                })?;
+                // A refused optional export cannot undo completed prefill.
                 evaluated_semantic_prefix = Some(crate::decode_loop::PreparedPrompt::Evaluated {
-                    tokens: deepest_boundary,
+                    tokens: boundary,
                     cached: resume_from,
-                    elapsed: capture_started.elapsed(),
+                    elapsed: started.elapsed(),
                 });
-                resume_from = deepest_boundary;
-                let native = self
-                    .native_session
-                    .as_mut()
-                    .context("native decoder session is unavailable")?;
-                pending_prefix = StagedPrefixBlock::capture(
+                resume_from = boundary;
+            }
+            pending_prefix = match target {
+                Capture::Recurrent(key) => {
+                    match NativePrefixSnapshot::capture(native, self.governor.memory(), &key) {
+                        Ok(snapshot) => {
+                            Some(PendingNativePrefix::Recurrent(key, Arc::new(snapshot)))
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "skipping optional recurrent prefix capture");
+                            None
+                        }
+                    }
+                }
+                Capture::Tiered {
+                    store,
+                    hash,
+                    sidecar,
+                } => StagedPrefixBlock::capture(
                     native,
                     store,
-                    deepest_hash,
-                    sidecar_sig.as_deref(),
+                    hash,
+                    sidecar.as_deref(),
                     self.governor.memory(),
                 )
-                .map(|block| PendingNativePrefix::Tiered(Box::new(block)));
-            }
+                .map(|block| PendingNativePrefix::Tiered(Box::new(block))),
+            };
         }
 
         Ok(NativePreparedSessionPrompt {
