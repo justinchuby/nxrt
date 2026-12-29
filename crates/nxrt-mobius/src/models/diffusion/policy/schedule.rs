@@ -268,7 +268,9 @@ impl Grid {
     fn retained_count(&self, steps: usize, strength: f64) -> usize {
         let product = steps as f64 * strength;
         match self {
-            Self::Flow { .. } => steps - (steps as f64 - product) as usize,
+            Self::Flow { .. } | Self::FlowLinspace { .. } => {
+                steps - (steps as f64 - product) as usize
+            }
             _ => product as usize,
         }
     }
@@ -307,7 +309,7 @@ impl Grid {
                 &[],
             )?;
             let k = match self {
-                Self::Flow { .. } => {
+                Self::Flow { .. } | Self::FlowLinspace { .. } => {
                     let skipped = op.sub(&n, &safe)?;
                     let skipped = op.cast(&skipped, DataType::Int64)?;
                     op.sub(steps, &skipped)?

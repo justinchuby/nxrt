@@ -114,9 +114,15 @@ pub(super) fn assemble(
     if text_tokens.is_none() {
         o.guidance_scale.get_or_insert(if dit { 4. } else { 1. });
     }
+    let edit = o.noise.edit();
     ensure!(
-        matches!(o.noise, NoiseInput::Supplied) && (text_tokens.is_none() || o.t5_tokens.is_none()),
-        "supply a seed or latent noise and explicit text states"
+        matches!(o.noise, NoiseInput::Supplied)
+            || (profile == Profile::Sd3 && text_tokens.is_none() && edit.is_some()),
+        "supply a seed or latent noise. Image editing requires an SD3 prompt pipeline"
+    );
+    ensure!(
+        text_tokens.is_none() || o.t5_tokens.is_none(),
+        "omit --t5-tokens when providing precomputed text states"
     );
     ensure!(
         (1..=10000).contains(&o.steps)
@@ -158,6 +164,9 @@ pub(super) fn assemble(
     } else {
         scheduler.training_flow(!sd3)?
     };
+    if let Some((_, strength)) = edit {
+        grid.edit_steps(o.steps, strength)?;
+    }
     let dim = |key| usize::try_from(model.dimension(key)?).context("flow dimension exceeds usize");
     let patch = dim("patch_size")?;
     let channels = dim("in_channels")?;
@@ -256,17 +265,33 @@ pub(super) fn assemble(
         max_side,
         time_id_rows: None,
     };
-    wf = noise::spatial(wf, limits, request_shape, spatial, None, &mut stages)?;
-    let draw = Stage::policy("draw_noise", spatial.draw(limits)?);
+    let (request, text_request) = noise::spatial_requests(
+        WorkflowBuilder::new(),
+        &o,
+        request_shape,
+        spatial,
+        || scheduler.training_flow(false),
+        &mut stages,
+    )?;
     stages.extend([
-        draw,
         Stage::policy("prepare", shape.prepare(limits, guided, f)?),
         Stage::policy("solver", shape.solver(limits, f)?),
     ]);
-    wf = scheduled(wf, o.steps, &grid, Some(spatial), None, "sampling_grid")?;
+    let mut request = scheduled(
+        request,
+        o.steps,
+        &grid,
+        Some(spatial),
+        edit.map(|(_, s)| s),
+        "sampling_grid",
+    )?;
     stages.push(Stage::policy(
         "sampling_grid",
-        grid.build_with_geometry(limits, None, Some(spatial))?,
+        grid.build_with_geometry(
+            limits,
+            edit.map(|(_, default)| EditStrength::Request { default }),
+            Some(spatial),
+        )?,
     ));
     if video {
         wf = select_output_frames(wf, &mut stages, limits, frames)?;
@@ -378,14 +403,31 @@ pub(super) fn assemble(
         }
         feeds.push((input, input));
     }
-    let (decoder, _) = crate::vae::Codec {
+    let (decoder, encoder) = crate::vae::Codec {
         source: &vae,
         channels,
         default_scale: None,
         fixed_grid: None,
         default_shift: (!sd3).then_some(0.),
     }
-    .build(None, o.weight_limits, limits, admission, false, Some(f))?;
+    .build(
+        None,
+        o.weight_limits,
+        limits,
+        admission,
+        matches!(o.noise, NoiseInput::ImageEdit { .. }),
+        Some(f),
+    )?;
+    if edit.is_some() {
+        request = edit_initialization(
+            request,
+            &mut stages,
+            limits,
+            request_shape,
+            "initial_noise",
+            EditEncoder::bind(encoder, &decoder, image)?,
+        )?;
+    }
     ensure!(
         sd3 || decoder.shift_factor == 0.,
         "this pipeline requires unshifted VAE latents"
@@ -475,5 +517,9 @@ pub(super) fn assemble(
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
         .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
-    finish_image(model, MetadataBuilder::new().workflow(wf.build()?), assets)
+    finish_image(
+        model,
+        image_programs(wf.build()?, request, text_request)?,
+        assets,
+    )
 }

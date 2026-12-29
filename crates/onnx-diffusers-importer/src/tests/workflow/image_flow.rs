@@ -329,8 +329,8 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             write(p, file, config);
         }
         write(p, "model_index.json", index.clone());
-        let build = |scale| {
-            let mut o = media_options(NoiseInput::Supplied, 2, 2);
+        let build_mode = |scale, mode| {
+            let mut o = media_options(mode, 2, 2);
             o.max_output_pixels = 192;
             o.latent_height = Some(4);
             o.latent_width = Some(6);
@@ -339,6 +339,7 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             o.t5_tokens = None;
             import_diffusers(p, Arc::new(Admission), o)
         };
+        let build = |scale| build_mode(scale, NoiseInput::Supplied);
         let dir = tempdir()?;
         let mut engine = package(dir.path(), build(Some(4.))?)?;
         let req = |batch: usize| -> Result<_> {
@@ -434,6 +435,56 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
                 doc["pre_tokenizer"]["pretokenizers"][1]["type"],
                 "Metaspace"
             );
+        }
+        let mode = NoiseInput::ImageEdit { strength: 0.25 };
+        if sd3 {
+            let dst = tempdir()?;
+            let artifact = build_mode(None, mode)?;
+            let pipeline = artifact.metadata().unwrap().pipeline.as_ref().unwrap();
+            let text = &pipeline.additional_workflows["text2image"];
+            assert!(text.components.is_empty());
+            assert!(!text.inputs.contains_key("source_image"));
+            assert!(!text.inputs.contains_key("strength"));
+            assert!(!text.steps.iter().any(|step| matches!(step,nxrt_metadata::WorkflowStep::Invoke{component,..} if component=="encoder")));
+            let mut edit = package(dst.path(), artifact)?;
+            let source = || -> Result<_> {
+                Ok(req(2)?.with_input(
+                    "source_image",
+                    Tensor::from_slice_f32(&vec![0.5; 576], &[2, 3, 8, 12])?,
+                ))
+            };
+            let edited = rgb(&mut edit, source()?)?;
+            assert_eq!(edit.component_invocations()["encoder"], 1);
+            assert_eq!(edit.component_invocations()["transformer"], 1);
+            let full = source()?.with_input("strength", Tensor::from_slice_f32(&[1.], &[])?);
+            assert_eq!(rgb(&mut edit, full)?, positive);
+            let longer = source()?
+                .with_input("steps", Tensor::from_slice_i64(&[5], &[])?)
+                .with_input("strength", Tensor::from_slice_f32(&[0.5], &[])?);
+            rgb(&mut edit, longer)?;
+            assert_eq!(edit.component_invocations()["transformer"], 3);
+            let text = edit.run_named_pipeline_outputs(Some("text2image"), req(2)?)?;
+            assert_eq!(text.aggregate("image").unwrap().to_vec_f32()?, positive);
+            assert!(
+                edit.run_pipeline_outputs(
+                    source()?.with_input("strength", Tensor::from_slice_f32(&[0.], &[])?)
+                )
+                .is_err()
+            );
+            assert_eq!(rgb(&mut edit, source()?)?, edited);
+            let latent_dir = tempdir()?;
+            let mut latent = package(
+                latent_dir.path(),
+                build_mode(None, NoiseInput::Edit { strength: 0.25 })?,
+            )?;
+            let latent_req = req(2)?.with_input(
+                "source_latent",
+                Tensor::from_slice_f32(&[0.; 96], &[2, 2, 4, 6])?,
+            );
+            rgb(&mut latent, latent_req)?;
+            assert_eq!(latent.component_invocations()["transformer"], 1);
+        } else {
+            assert!(build_mode(None, mode).is_err());
         }
         index[if sd3 { "tokenizer_3" } else { "tokenizer" }] =
             json!(["transformers", "CLIPTokenizer"]);

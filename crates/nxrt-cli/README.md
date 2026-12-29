@@ -107,7 +107,7 @@ corresponding import default. Each override applies only to that request.
 
 `--steps` specifies the full schedule before editing. For example, the SDXL
 edit above retains 12 of 24 steps. Discrete schedulers round down the number
-of retained steps. FLUX rounds down the number of skipped steps. Skipped-PRK
+of retained steps. FLUX, SD3 and SD3.5 round down the number of skipped steps. Skipped-PRK
 PNDM adds one startup evaluation. The full schedule must fit the training
 table even when an edit skips the first timestep. With 1000 training entries
 and a leading schedule offset of 1, request at most 999 steps.
