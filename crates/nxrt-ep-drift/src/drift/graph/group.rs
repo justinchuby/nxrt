@@ -7,19 +7,120 @@ pub(super) fn aligned([_, _, _, width]: [i32; 4], [_, _, _, size]: [i32; 4]) -> 
     width % 4 == 0 && size >= 1024
 }
 
-pub(super) fn emit(
+pub(super) struct Activation {
+    pub(super) id: NodeId,
+    pub(super) output: ValueId,
+    alpha: f32,
+}
+
+fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
+    let [(id, 0)] = graph.uses(mid)[..] else {
+        return None;
+    };
+    let node = graph.node(id);
+    if graph.value(mid).is_graph_output()
+        || !graph.captured_inputs_by_node().is_empty()
+        || node.has_runtime_artifact()
+        || !node.overload.is_empty()
+    {
+        return None;
+    }
+    let alpha = crate::elementwise::swish_alpha(node, graph.effective_opset(node)?)?;
+    let output = node.outputs()[0]?;
+    (graph.value(mid).dtype() == DataType::Float32
+        && graph.value(output).dtype() == DataType::Float32
+        && logical_shape(graph, output).ok()? == logical_shape(graph, mid).ok()?)
+    .then_some(Activation { id, output, alpha })
+}
+
+pub(super) fn lower(
+    graph: &Graph,
+    node: &Node,
+    builder: &mut Builder,
+    [x, scale, bias]: [&Value; 3],
+    eps: f32,
+    subgroup: bool,
+) -> Result<(Value, Option<Activation>)> {
+    let ([Some(input), Some(gain), Some(offset)], [Some(output)]) = (node.inputs(), node.outputs())
+    else {
+        return Err(unsupported(
+            node,
+            "expected input, scale, bias and one normalized output",
+        ));
+    };
+    let version = graph.effective_opset(node).unwrap_or(0);
+    let first = logical_shape(graph, *input)?;
+    let rank = first.len();
+    let channels = first[1];
+    if logical_shape(graph, *output)? != first
+        || logical_shape(graph, *gain)? != [channels]
+        || logical_shape(graph, *offset)? != [channels]
+    {
+        return Err(unsupported(
+            node,
+            "channel normalization requires matching output and per-channel scale and bias",
+        ));
+    }
+    // The wire format right-aligns logical axes. Keep N and C,
+    // reducing every axis after C (including the last lane).
+    let channel_axis = 4 - rank + 1;
+    let mut affine = [1; 4];
+    affine[channel_axis] = x.shape()[channel_axis];
+    let mask = (0b1111 << (channel_axis + 1)) & 0b1111;
+    let normed = if node.op_type == "GroupNormalization" {
+        // Normalize a contiguous row per (batch, group), then
+        // restore logical channels before the per-channel affine.
+        let shapes = [first.clone(), vec![channels], vec![channels]];
+        let matrix = crate::region::Normalization::new(node, version, &shapes)
+            .and_then(|spec| spec.group_matrix())
+            .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
+        let rows = builder.reshape(x, matrix)?;
+        let (centered, std) =
+            centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
+        // Match RegionProgram::normalize_rows, including rounding
+        // the inverse before multiplication on deep residual paths.
+        let one = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
+        let one = expand_wire(builder, &one, std.shape())?;
+        let inverse = builder.binary(Binary::Div, &one, &std)?;
+        if subgroup && rank == 4 && aligned(x.shape(), matrix) {
+            let fused = swish(graph, *output);
+            let value = emit(
+                builder,
+                x.shape(),
+                &centered,
+                &inverse,
+                scale,
+                bias,
+                fused.as_ref().map(|a| a.alpha),
+            )?;
+            return Ok((value, fused));
+        }
+        let normalized = builder.binary(Binary::Mul, &centered, &inverse)?;
+        builder.reshape(&normalized, x.shape())?
+    } else {
+        normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
+    };
+    let scale = builder.reshape(scale, affine)?;
+    let bias = builder.reshape(bias, affine)?;
+    let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
+    Ok((builder.binary(Binary::Add, &scaled, &bias)?, None))
+}
+
+fn emit(
     builder: &mut Builder,
     shape: [i32; 4],
     centered: &Value,
     inverse: &Value,
     scale: &Value,
     bias: &Value,
+    swish: Option<f32>,
 ) -> Result<Value> {
     let [batch, channels, height, width] = shape;
     let slices = width / 4;
     let groups = centered.shape()[2] / batch;
     // Keep each FP32 rounding point through the channel affine. Even
     // a single contraction here can change later low-precision inputs.
+    let activation = swish.map(float_swish).unwrap_or_default();
     let shader = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -41,6 +142,7 @@ MAIN_FUNCTION($0) {{
     float4 z = args.src.Read(row,0,idx,0) * v;
     result = z * gain + bias;
   }}
+  {activation}
   args.output.Write(result, y, c, s, b);
 }}
 "#,
@@ -66,6 +168,36 @@ MAIN_FUNCTION($0) {{
     .clone())
 }
 
+#[cfg(test)]
+fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
+    let mut graph = group_graph(DataType::Float32, shape, 1e-5);
+    let mid = graph.outputs()[0];
+    let out = graph.create_value(
+        DataType::Float32,
+        nxrt_ir::static_shape(shape.iter().copied()),
+    );
+    let mut gate = Node::new(NodeId(1), "Swish", vec![Some(mid)], vec![out]);
+    gate.attributes
+        .insert("alpha".into(), nxrt_ir::Attribute::Float(alpha));
+    graph.insert_node(gate);
+    graph.set_outputs(vec![out]);
+    (graph, mid)
+}
+
+#[test]
+fn spatial_swish_requires_a_private_single_consumer() {
+    let (mut graph, mid) = activated(&[2, 4, 16, 32], 0.75);
+    let matched = swish(&graph, mid).unwrap();
+    assert_eq!(matched.alpha, 0.75);
+    assert_eq!(matched.output, graph.outputs()[0]);
+    graph.add_output(mid);
+    assert!(swish(&graph, mid).is_none());
+    graph.set_outputs(vec![matched.output]);
+    let other = graph.create_value(DataType::Float32, nxrt_ir::static_shape([2, 4, 16, 32]));
+    graph.insert_node(Node::new(NodeId(2), "Relu", vec![Some(mid)], vec![other]));
+    assert!(swish(&graph, mid).is_none());
+}
+
 #[test]
 fn spatial_affine_requires_complete_channel_vectors() {
     assert!(aligned([2, 6, 43, 12], [1, 1, 6, 1032]));
@@ -86,17 +218,24 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
                 offset + ((i * 37 % 251) as f32 - 125.) * 0.0071
             })
             .collect();
-        let run = |shape: &[usize]| {
-            run_static_metal(
-                &group_graph(DataType::Float32, shape, 1e-5),
-                &[&data, &gain, &bias],
-            )
-        };
-        let reference = run(&[2, 4, h * w])?;
-        let y = run(&[2, 4, h, w])?;
-        for (i, (actual, expected)) in y.iter().zip(reference).enumerate() {
-            assert!(actual.is_finite());
-            assert_eq!(actual.to_bits(), expected.to_bits(), "{h}x{w} at {i}");
+        for alpha in [None, Some(1.), Some(-0.75)] {
+            let run = |shape: &[usize]| {
+                let g = match alpha {
+                    Some(alpha) => activated(shape, alpha).0,
+                    None => group_graph(DataType::Float32, shape, 1e-5),
+                };
+                run_static_metal(&g, &[&data, &gain, &bias])
+            };
+            let reference = run(&[2, 4, h * w])?;
+            let y = run(&[2, 4, h, w])?;
+            for (i, (actual, expected)) in y.iter().zip(reference).enumerate() {
+                assert!(actual.is_finite());
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{h}x{w} {alpha:?} at {i}"
+                );
+            }
         }
     }
     Ok(())

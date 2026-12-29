@@ -283,6 +283,15 @@ slice including three padding zeros. Grouped transfers, batched inputs and
 strided planes retain general indexing. Both paths still convert the layout
 and are included in the shared copy counters.
 
+### Spatial normalization
+
+For FP32 rank-four GroupNormalization with a width divisible by four
+and at least 1024 values per group, the Metal subgroup path can apply
+a following Swish while writing the per-channel affine result. It keeps
+the intermediate FP32 rounding and the same sigmoid expression as
+standalone Swish. Shared or externally visible normalized values keep
+their own output.
+
 ### Convolution filter matrices
 
 For convolutions lowered to matrix products, Drift can bind a private Float32

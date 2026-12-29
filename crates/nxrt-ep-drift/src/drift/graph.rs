@@ -334,6 +334,24 @@ fn normalize_centered(
     builder.binary(Binary::Div, &centered, &std)
 }
 
+// Share the stable sigmoid and its FP32 operation order with fused epilogues.
+fn float_swish(alpha: f32) -> String {
+    let scaled = if alpha == 1.0 {
+        "result".to_owned()
+    } else {
+        format!(
+            "result * ucl::Reinterpret<uint, float>({}u)",
+            alpha.to_bits()
+        )
+    };
+    format!(
+        r#"float4 scaled = {scaled};
+  float4 e = exp(-abs(scaled));
+  float4 gate = select(e / (1.0f + e), 1.0f / (1.0f + e), scaled >= 0.0f);
+  result *= gate;"#
+    )
+}
+
 fn graph_channel_norm(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
     if node.op_type != "InstanceNormalization"
         && !(node.op_type == "GroupNormalization"
@@ -8083,9 +8101,21 @@ MAIN_FUNCTION($0) {{
         } else {
             None
         };
+        let mut destination = *output;
         let result = if let Some((value, status)) = checked {
             failed.push(status);
             value
+        } else if let [x, scale, bias] = inputs.as_slice()
+            && node.is_default_domain()
+            && let Some(eps) = graph_channel_norm(graph, node, version)
+        {
+            let (result, fused) =
+                group::lower(graph, node, &mut builder, [x, scale, bias], eps, subgroup)?;
+            if let Some(activation) = fused {
+                skipped_views.insert(activation.id);
+                destination = activation.output;
+            }
+            result
         } else {
             emit(
                 graph,
@@ -8107,7 +8137,7 @@ MAIN_FUNCTION($0) {{
                 ),
             ));
         }
-        values.insert(*output, result);
+        values.insert(destination, result);
     }
     let mut outputs = graph
         .outputs()
@@ -12261,54 +12291,6 @@ MAIN_FUNCTION($0) {{
             }
             .map(|mut outs| outs.pop().expect("gelu output"))
         }
-        ("InstanceNormalization" | "GroupNormalization", [x, scale, bias])
-            if let Some(eps) = graph_channel_norm(graph, node, version) =>
-        {
-            let channels = first[1];
-            if logical_shape(graph, output)? != first
-                || logical_shape(graph, node.inputs()[1].unwrap())? != [channels]
-                || logical_shape(graph, node.inputs()[2].unwrap())? != [channels]
-            {
-                return Err(unsupported(
-                    node,
-                    "channel normalization requires matching output and per-channel scale and bias",
-                ));
-            }
-            // The wire format right-aligns logical axes. Keep N and C,
-            // reducing every axis after C (including the last lane).
-            let channel_axis = 4 - rank + 1;
-            let mut affine = [1; 4];
-            affine[channel_axis] = x.shape()[channel_axis];
-            let mask = (0b1111 << (channel_axis + 1)) & 0b1111;
-            let normed = if node.op_type == "GroupNormalization" {
-                // Normalize a contiguous row per (batch, group), then
-                // restore logical channels before the per-channel affine.
-                let shapes = [first.clone(), vec![channels], vec![channels]];
-                let matrix = crate::region::Normalization::new(node, version, &shapes)
-                    .and_then(|spec| spec.group_matrix())
-                    .ok_or_else(|| unsupported(node, "invalid grouped normalization geometry"))?;
-                let rows = builder.reshape(x, matrix)?;
-                let (centered, std) =
-                    centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
-                // Match RegionProgram::normalize_rows, including rounding
-                // the inverse before multiplication on deep residual paths.
-                let one =
-                    builder.constant(Tensor::new([1; 4], Scalar::F32)?, &1f32.to_le_bytes())?;
-                let one = expand_wire(builder, &one, std.shape())?;
-                let inverse = builder.binary(Binary::Div, &one, &std)?;
-                if subgroup && rank == 4 && group::aligned(x.shape(), matrix) {
-                    return group::emit(builder, x.shape(), &centered, &inverse, scale, bias);
-                }
-                let normalized = builder.binary(Binary::Mul, &centered, &inverse)?;
-                builder.reshape(&normalized, x.shape())?
-            } else {
-                normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
-            };
-            let scale = builder.reshape(scale, affine)?;
-            let bias = builder.reshape(bias, affine)?;
-            let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
-            builder.binary(Binary::Add, &scaled, &bias)
-        }
         ("LayerNormalization", [x, scale] | [x, scale, _])
             if version >= 17
                 && node.outputs().len() == 1
@@ -12384,12 +12366,7 @@ MAIN_FUNCTION($0) {{
                         "",
                     )
                 };
-            let alpha_bits = alpha.to_bits();
-            let scale_expr = if alpha == 1.0 {
-                "float4 s = v;".to_owned()
-            } else {
-                format!("float4 s = v * ucl::Reinterpret<uint, float>({alpha_bits}u);")
-            };
+            let activation = float_swish(alpha);
             let source = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -12399,11 +12376,8 @@ MAIN_FUNCTION($0) {{
   int b = linear_x / args.output.Width();
   int x = linear_x % args.output.Width();
   if (b >= args.output.Batch() || y >= args.output.Height() || slice >= args.output.Slices()) return;
-  float4 v = args.input.Read(x, y, slice, b);
-  {scale_expr}
-  float4 e = exp(-abs(s));
-  float4 gate = select(e / (1.0f + e), 1.0f / (1.0f + e), s >= 0.0f);
-  float4 result = v * gate;
+  float4 result = args.input.Read(x, y, slice, b);
+  {activation}
   {product}
   args.output.Write(result, x, y, slice, b);
 }}
