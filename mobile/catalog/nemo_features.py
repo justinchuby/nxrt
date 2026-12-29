@@ -101,7 +101,7 @@ def build() -> onnx.ModelProto:
         ],
         constants,
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 24)])
     onnx.checker.check_model(model, full_check=True)
     return model
 
