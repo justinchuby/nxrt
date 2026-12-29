@@ -1508,7 +1508,20 @@ fn fourier_scales(
     delta: bool,
     post: Option<bool>,
 ) -> Graph {
-    fourier_coordinates(runtime_weight, scaled, rows, delta, post, &[])
+    fourier_coordinates(
+        runtime_weight,
+        scaled,
+        rows,
+        delta,
+        post,
+        CoordinateSuffix::None,
+    )
+}
+
+enum CoordinateSuffix {
+    None,
+    Concat(f32),
+    Pad([i64; 2], Option<f32>),
 }
 
 fn fourier_coordinates(
@@ -1517,7 +1530,7 @@ fn fourier_coordinates(
     rows: usize,
     delta: bool,
     post: Option<bool>,
-    suffix: &[f32],
+    suffix: CoordinateSuffix,
 ) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -1537,18 +1550,30 @@ fn fourier_coordinates(
     } else {
         x
     };
-    let rows = rows + suffix.len();
-    let x = if suffix.is_empty() {
-        x
-    } else {
-        let fixed = weight(&mut g, DataType::Float32, &[suffix.len()], suffix);
-        op(
-            &mut g,
-            "Concat",
-            &[x, fixed],
-            &[rows],
-            &[("axis", Attribute::Int(0))],
-        )
+    let (x, rows) = match suffix {
+        CoordinateSuffix::None => (x, rows),
+        CoordinateSuffix::Concat(fill) => {
+            let fixed = weight(&mut g, DataType::Float32, &[1], &[fill]);
+            (
+                op(
+                    &mut g,
+                    "Concat",
+                    &[x, fixed],
+                    &[rows + 1],
+                    &[("axis", Attribute::Int(0))],
+                ),
+                rows + 1,
+            )
+        }
+        CoordinateSuffix::Pad(widths, fill) => {
+            let pads = weight(&mut g, DataType::Int64, &[2], &widths);
+            let mut args = vec![x, pads];
+            if let Some(v) = fill {
+                args.push(weight(&mut g, DataType::Float32, &[], &[v]));
+            }
+            let rows = rows + widths.iter().sum::<i64>() as usize;
+            (op(&mut g, "Pad", &args, &[rows], &[]), rows)
+        }
     };
     let axes = weight(&mut g, DataType::Int64, &[1], &[1i64]);
     let row = op(&mut g, "Unsqueeze", &[x, axes], &[rows, 1], &[]);
@@ -8220,7 +8245,14 @@ fn native_integer_gather_keeps_duplicates() {
 
 #[test]
 fn fourier_suffix_requires_fixed_coordinates() {
-    let mut g = fourier_coordinates(false, Some(false), 2, false, None, &[0.375]);
+    let mut g = fourier_coordinates(
+        false,
+        Some(false),
+        2,
+        false,
+        None,
+        CoordinateSuffix::Concat(0.375),
+    );
     let count = |g: &Graph| {
         build(g)
             .unwrap()
@@ -8230,6 +8262,28 @@ fn fourier_suffix_requires_fixed_coordinates() {
             .count()
     };
     assert_eq!(count(&g), 2);
+    for (pads, expected) in [([0, 1], 2), ([0, 2], 2), ([1, 0], 0), ([1, 1], 0)] {
+        let mut padded = fourier_coordinates(
+            false,
+            Some(false),
+            2,
+            false,
+            None,
+            CoordinateSuffix::Pad(pads, None),
+        );
+        assert_eq!(count(&padded), expected);
+        let id = padded
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "Pad")
+            .unwrap()
+            .0;
+        padded
+            .node_mut(id)
+            .attributes_mut()
+            .insert("mode".into(), Attribute::String(b"edge".to_vec()));
+        assert_eq!(count(&padded), 0);
+    }
     let fixed = g
         .nodes()
         .values()
@@ -8244,17 +8298,23 @@ fn fourier_suffix_requires_fixed_coordinates() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_fourier_suffix_bypasses_live_scale() {
-    let g = fourier_coordinates(false, Some(true), 2, false, None, &[0.375]);
-    let outputs = run_native(g, &[&[0.431, 0.731]]);
-    for (j, x) in [0.431f32 * 1000., 0.731 * 1000., 0.375]
-        .into_iter()
-        .enumerate()
-    {
-        for (i, w) in [0.94537, 0.5002, -0.24433].into_iter().enumerate() {
-            let (s, c) = (x * w).sin_cos();
-            let k = j * 6 + i;
-            for (row, a, b) in [(&outputs[0], s, c), (&outputs[1], c, s)] {
-                assert!((row[k] + a).abs() < 0.001 && (row[k + 3] + b).abs() < 0.001);
+    for (suffix, fill) in [
+        (CoordinateSuffix::Concat(0.375), 0.375),
+        (CoordinateSuffix::Pad([0, 1], None), 0.),
+        (CoordinateSuffix::Pad([0, 1], Some(0.375)), 0.375),
+    ] {
+        let g = fourier_coordinates(false, Some(true), 2, false, None, suffix);
+        let outputs = run_native(g, &[&[0.431, 0.731]]);
+        for (j, x) in [0.431f32 * 1000., 0.731 * 1000., fill]
+            .into_iter()
+            .enumerate()
+        {
+            for (i, w) in [0.94537, 0.5002, -0.24433].into_iter().enumerate() {
+                let (s, c) = (x * w).sin_cos();
+                let k = j * 6 + i;
+                for (row, a, b) in [(&outputs[0], s, c), (&outputs[1], c, s)] {
+                    assert!((row[k] + a).abs() < 0.001 && (row[k + 3] + b).abs() < 0.001);
+                }
             }
         }
     }

@@ -594,11 +594,13 @@ of FP16 scores per tile and at most 64 tiles. When the split divides
 heads evenly and the tile budget allows, each head group uses two query
 chunks to reduce the live key and value footprint. Every row retains all keys.
 
-The FP32 interface stages singleton Fourier features on the host when a
-scalar times an immutable frequency row feeds paired sine and cosine
+The FP32 interface stages bounded Fourier features on the host when a
+coordinate column times an immutable frequency row feeds paired sine and cosine
 branches concatenated along the last axis. Computing the angles in FP32
 avoids rounding the phase before evaluating the periodic functions. The
-EP writes the bounded feature row directly into the input IOSurface and
+EP precomputes constant trailing coordinates appended by Concat or Pad
+after live coordinate scaling. Leading padding stays in the graph. The EP
+writes the bounded feature rows directly into the input IOSurface and
 shares that binding within a wave. Other live consumers retain their
 original graph dependencies. For FP32 feeds cast to INT64 and back, the EP
 truncates before scaling or staging to FP16. Boolean masks lifted through

@@ -1,6 +1,7 @@
 //! Preserve phase precision for batched Fourier features. Rounding the
 //! coordinate or frequency before multiplication changes the angle itself.
 use super::*;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 // Bound FP32 feature synthesis and surface size per coordinate feed.
@@ -89,7 +90,7 @@ impl Fourier {
         // The normal lowering has already checked shape metadata and casts.
         // A timestep may be scaled before the frequency bank. Preserve
         // both FP32 multiplications in their original order.
-        let mut suffix: &[f32] = &[];
+        let mut suffix: Cow<[f32]> = Cow::Borrowed(&[]);
         let mut coordinate_scale = None;
         let mut subtract = None;
         let mut truncate_input = false;
@@ -125,17 +126,29 @@ impl Fourier {
             }
             // Appended reference coordinates bypass the scale on the live
             // branch. Precompute their rows once to avoid an ANE concat.
-            if node.op_type == "Concat"
+            if matches!(node.op_type.as_str(), "Concat" | "Pad")
                 && suffix.is_empty()
                 && coordinate_scale.is_none()
-                && let [Some(live), Some(fixed)] = *node.inputs()
-                && movement::axis(node, 1).ok()? == 0
                 && dims(g, x).ok()? == [rows]
-                && dims(g, live).ok()?.len() == 1
-                && dims(g, fixed).ok()?.len() == 1
-                && g.value(live).dtype() == DataType::Float32
             {
-                suffix = floats(g, fixed).ok()?;
+                let live = input(node, 0).ok()?;
+                if dims(g, live).ok()?.len() != 1 || g.value(live).dtype() != DataType::Float32 {
+                    return None;
+                }
+                suffix = if node.op_type == "Pad" {
+                    let ([0, 0, 0, count], fill) = movement::constant_padding(g, node).ok()? else {
+                        return None;
+                    };
+                    Cow::Owned(vec![fill; count])
+                } else {
+                    let [Some(_), Some(fixed)] = *node.inputs() else {
+                        return None;
+                    };
+                    if movement::axis(node, 1).ok()? != 0 || dims(g, fixed).ok()?.len() != 1 {
+                        return None;
+                    }
+                    Cow::Borrowed(floats(g, fixed).ok()?)
+                };
                 if suffix.len() >= rows {
                     return None;
                 }
