@@ -700,6 +700,136 @@ fn read_both_versions_without_exporting_the_bank() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn mixed_banks(writer: KvOwner, reader: KvOwner) -> anyhow::Result<InvocationSession> {
+    let (mut g, bank) = reader_graph(Some(IndexedMode::Linear), writer, false)?;
+    let q = g
+        .inputs()
+        .iter()
+        .copied()
+        .find(|&id| g.value(id).name.as_deref() == Some("q"))
+        .unwrap();
+    let k = g.create_named_value("ek", DataType::Float32, static_shape([1, 2, 3, 1]));
+    let v = g.create_named_value("ev", DataType::Float32, static_shape([1, 2, 3, 2]));
+    g.add_input(k);
+    g.add_input(v);
+    let n = Dim::Symbolic(g.intern_symbol("queries"));
+    let out = g.create_named_value(
+        "cross",
+        DataType::Float32,
+        vec![1.into(), 4.into(), n, 2.into()],
+    );
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![out],
+    ));
+    g.add_output(out);
+    let encoder = TensorKvBinding {
+        input: "encoder",
+        past: [k, v],
+        present: None,
+        owner: reader,
+    };
+    InvocationSession::from_tensor_kv(
+        g,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        cpu()?,
+        &[encoder, bank],
+    )
+    .map_err(Into::into)
+}
+
+#[test]
+fn fixed_write_and_independent_read_share_one_atomic_invocation() -> anyhow::Result<()> {
+    let (pool, _) = pages(5)?;
+    let (source, _) = pages(2)?;
+    let writes = StoreCounts::chunks();
+    let reads = StoreCounts::without_replacements();
+    let session = mixed_banks(
+        KvOwner::with_store(8.try_into()?, writes.observe(pool.clone())),
+        KvOwner::with_store(3.try_into()?, reads.observe(source.clone())),
+    )?;
+    assert!(session.row_provider().is_some());
+    assert!(!session.has_tensor_projection());
+    let slots = StateSlots::start(&[
+        ("history", session.initial("bank", data(8, 0)?)?),
+        ("source", session.initial("encoder", data(3, 200)?)?),
+    ])?;
+    let pin = slots.pin()?;
+    let mut bound = session.bind_slots(&[
+        SlotBinding {
+            slot: "history",
+            input: "bank",
+            successor: Some("next"),
+        },
+        SlotBinding {
+            slot: "source",
+            input: "encoder",
+            successor: None,
+        },
+    ])?;
+    let [k, v] = data(2, 100)?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 4, 1, 1])?;
+    let keep = Tensor::from_raw(DataType::Bool, vec![8], &[0, 0, 0, 0, 0, 0, 0, 1])?;
+    let start = Tensor::from_i64(&[1], &[6])?;
+    let inputs = [
+        ("k", &k),
+        ("v", &v),
+        ("q", &q),
+        ("slots", &start),
+        ("keep", &keep),
+    ];
+    reads.fail_on_read(1);
+    let err = bound
+        .stage(slots.reserve(pin.version())?, &inputs)
+        .err()
+        .expect("reader fault");
+    assert!(
+        format!("{err:#}").contains("injected failure after read 1"),
+        "{err:#}"
+    );
+    assert_eq!(slots.version()?, *pin.version());
+    assert_eq!(writes.replacements(), 1);
+    assert_eq!(pool.live_page_counts()?, (4, 0));
+    let result = bound
+        .stage(slots.reserve(pin.version())?, &inputs)?
+        .publish()?;
+    let context = |name: &str| result.outputs[name].as_tensor().unwrap().to_vec_f32();
+    assert_eq!(context("old")[0], 14.);
+    assert_eq!(context("new")[0], 102.);
+    assert_eq!(
+        context("cross"),
+        [202., 203., 202., 203., 208., 209., 208., 209.]
+    );
+    assert_eq!(pool.live_page_counts()?, (5, 3));
+    assert_eq!(reads.reads(), 2);
+    assert_eq!(reads.replacements(), 0);
+    assert_eq!(writes.replacements(), 2);
+    for counts in [reads, writes] {
+        assert_eq!(counts.calls(), (1, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_banks_require_every_read_and_only_the_actual_write() -> anyhow::Result<()> {
+    let (pool, writer) = pages(5)?;
+    let reader = KvOwner::with_store(3.try_into()?, Arc::new(pool.clone()));
+    let declined = KvOwner::with_store(
+        8.try_into()?,
+        StoreCounts::without_replacements().observe(pool),
+    );
+    for session in [
+        mixed_banks(writer, KvOwner::dense(3.try_into()?))?,
+        mixed_banks(declined, reader)?,
+    ] {
+        assert!(session.has_tensor_projection());
+        assert!(session.row_provider().is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn attention_does_not_hide_a_second_bank_consumer() -> anyhow::Result<()> {
     let (_, owner) = pages(8)?;

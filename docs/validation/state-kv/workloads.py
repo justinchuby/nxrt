@@ -289,6 +289,8 @@ CASES = {
         "invoke::paired::replacements::direct_migration_funds_the_bank_before_export_and_discards_partial_rows",
         "invoke::paired::replacements::borrowed_import_retires_partial_pages_on_a_bad_head",
         "invoke::paired::replacements::exact_migration_reuses_one_page_across_misaligned_banks",
+        "invoke::paired::replacements::fixed_write_and_independent_read_share_one_atomic_invocation",
+        "invoke::paired::replacements::mixed_banks_require_every_read_and_only_the_actual_write",
         "invoke::paired::replacements::unsupported_read_width_falls_back_before_writes_then_resumes_rows",
         "invoke::provenance::packaged_context_identity_and_restore_share_one_mapping",
         "invoke::provenance::projected_context_reads_the_pinned_package_only_after_row_decline",

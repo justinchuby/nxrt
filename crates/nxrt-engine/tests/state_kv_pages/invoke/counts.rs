@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Default)]
 pub(super) struct StoreCounts {
     chunks: bool,
+    decline_replacements: bool,
     imports: AtomicUsize,
     exports: AtomicUsize,
     exported_bytes: AtomicUsize,
@@ -20,6 +21,13 @@ impl StoreCounts {
     pub(super) fn chunks() -> Arc<Self> {
         Arc::new(Self {
             chunks: true,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn without_replacements() -> Arc<Self> {
+        Arc::new(Self {
+            decline_replacements: true,
             ..Self::default()
         })
     }
@@ -67,7 +75,7 @@ type StoreResult<T> = Result<T, nxrt_session::SessionError>;
 
 impl<S: KvRowStore> KvRowStore for CountOperations<S> {
     fn supports_replacements(&self) -> bool {
-        self.inner.supports_replacements()
+        !self.counts.decline_replacements && self.inner.supports_replacements()
     }
 
     fn supports_chunks(&self) -> bool {

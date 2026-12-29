@@ -5669,11 +5669,14 @@ also exercises masked attention over the updated physical slots.
 A fork often edits just one page. Exporting the old bank and importing
 a new one would still move every row. An explicit paired invocation can
 [skip that round trip](../../crates/nxrt-ir/src/state/paired.rs) when
-each input bank has one independent fixed replacement. Updates and
-compact indices are ordinary graph feeds. The proof covers every node,
-including private index expansion. A raw tensor tap on the bank, a
-computed update or a store without replacement support keeps the original
-execution path. Bare ONNX execution is unchanged.
+each updated bank has one independent fixed replacement. Other banks
+can be read-only. For example, a decoder can update its self-attention
+history and read a shorter encoder history in the same forward. Both
+stores must offer row access. Only the decoder store needs replacement
+support. Updates and compact indices are ordinary graph feeds. The proof
+covers every node, including private index expansion. A raw tensor tap,
+computed update or missing capability keeps the original execution path.
+Bare ONNX execution is unchanged.
 
 The session binds all original guards before the first write. It passes
 [borrowed updates and a slot iterator](../../crates/nxrt-session/src/state/invoke/replacement.rs)
@@ -5697,7 +5700,8 @@ bank or expanding a length to a score matrix.
 ```text
 old bank ─┬──────────────────────────→ old-version readers ─┐
           └→ checked writes → private bank → new readers ──┤
-                                  └────────────────────────┴→ results
+                                  └────────────────────────┤
+read-only bank ──────────────────────→ independent readers ┴→ results
 ```
 
 A two-row replacement may have a single query or many. Check the

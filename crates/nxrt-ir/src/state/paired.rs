@@ -105,7 +105,13 @@ impl RecognizedKvGraph {
                     }) {
                         return None;
                     }
+                    let capacity = std::num::NonZeroUsize::new(capacity)?;
                     roots.insert(pair, capacity);
+                    banks.push(KvBinding {
+                        past: pair,
+                        present: None,
+                        capacity,
+                    });
                 }
                 KvOp::Update {
                     past: KvSource::Tensors(past),
@@ -116,14 +122,11 @@ impl RecognizedKvGraph {
                     if self.ports.get(&next[0]) != Some(&next) {
                         return None;
                     }
-                    let capacity = std::num::NonZeroUsize::new(roots.remove(&past)?)?;
-                    for pair in [past, next] {
-                        banks.push(KvBinding {
-                            past: pair,
-                            present: None,
-                            capacity,
-                        });
-                    }
+                    banks.push(KvBinding {
+                        past: next,
+                        present: None,
+                        capacity: roots.remove(&past)?,
+                    });
                     writes.insert(
                         next[0],
                         KvReplacement {
@@ -137,10 +140,17 @@ impl RecognizedKvGraph {
                     );
                     outputs.extend(next);
                 }
+                // Recognition leaves indexed readers in the tensor graph.
+                // Independent read-only imports already have a proven reader.
+                // Recheck both together in the residual graph below.
+                KvOp::Attention {
+                    state: KvSource::Tensors(pair),
+                    ..
+                } if roots.contains_key(&pair) => {}
                 _ => return None,
             }
         }
-        if !roots.is_empty() || writes.is_empty() {
+        if writes.is_empty() {
             return None;
         }
         // Recognition proved the scatter and any private index grid. Its

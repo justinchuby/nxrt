@@ -220,15 +220,20 @@ impl InvocationSession {
         let tensor_stages = !out_ports
             .iter()
             .any(|p| matches!(p.kind, InvocationType::Collection(_)));
+        let row_stores = tensor_stages
+            && admitted.source().1.kv().is_some()
+            && owners.values().all(|owner| match owner {
+                StateOwner::Kv(kv) => kv.supports_rows(),
+                StateOwner::Bundle(_) => true,
+            });
+        // Read-only banks participate in the same row graph without
+        // having to offer a write operation.
         let replacements = match &admitted {
-            InvocationGraph::Paired(graph)
-                if tensor_stages
-                    && owners.values().all(
-                        |owner| matches!(owner, StateOwner::Kv(kv) if kv.supports_replacements()),
-                    ) =>
-            {
-                graph.replacements()
-            }
+            InvocationGraph::Paired(graph) if row_stores => graph.replacements().filter(|split| {
+                split.writes.iter().all(|write| {
+                    matches!(owners.get(&write.past), Some(StateOwner::Kv(kv)) if kv.supports_replacements())
+                })
+            }),
             _ => None,
         };
         let select = |graph: &InvocationGraph| {
@@ -248,15 +253,7 @@ impl InvocationSession {
                 let rows = select(&InvocationGraph::Paired(readers))?;
                 (rows.is_some().then_some(writes), rows)
             }
-            None if tensor_stages
-                && admitted.source().1.kv().is_some()
-                && owners.values().all(|owner| match owner {
-                    StateOwner::Kv(kv) => kv.supports_rows(),
-                    StateOwner::Bundle(_) => true,
-                }) =>
-            {
-                (None, select(&admitted)?)
-            }
+            None if row_stores => (None, select(&admitted)?),
             None => (None, None),
         };
         let order = &resources.providers;
