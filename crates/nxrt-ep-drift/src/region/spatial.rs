@@ -554,6 +554,8 @@ fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
         assert_eq!(first.workgroup.unwrap().0, [128 * 9, 1, 1]);
         assert_eq!(next.workgroup.unwrap().0, [128 * 16, 2, 4]);
         assert_eq!(first.code, next.code);
+        assert!(first.code.contains("frag_id % image_h : image_h + 1"));
+        assert!(first.code.contains("(frag_id / image_h) * 2"));
         // A 32-channel output needs a different matrix descriptor.
         assert_ne!(first.code, program(1, 32, 32, 7, 40, dtype).code);
     }
@@ -1512,6 +1514,10 @@ MAIN_FUNCTION($0) {{
         // With FP32 ports the physical BHWC dimensions carry the logical
         // NCHW extents. Use them as uniforms across shapes and batches.
         // Dispatch one batch per grid row to avoid dividing by the plane size.
+        // Height is the contiguous physical axis. Walk it first so neighboring
+        // lanes read adjacent rows of the same pair of four-pixel slices.
+        // For a partial group, image_h + 1 makes even the top halo invalid
+        // while keeping every lane active through the shared barriers.
         let (grid, coords) = if runtime_extent {
             (
                 [128 * plane_tiles, batch, oc / channels],
@@ -1520,7 +1526,8 @@ MAIN_FUNCTION($0) {{
   int frag_id = ucl::GetGroupId<0>() * 4 + sub;
   int frags = image_w / 8;
   int batch_id[1] = {int(ucl::GetGroupId<1>())};
-  int row[1] = {frag_id / frags}, slice[1] = {(frag_id % frags) * 2};
+  int row[1] = {frag_id < image_h * frags ? frag_id % image_h : image_h + 1};
+  int slice[1] = {(frag_id / image_h) * 2};
 "#
                 .to_owned(),
             )
