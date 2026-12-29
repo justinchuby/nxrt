@@ -2371,12 +2371,24 @@ fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
 }
 
 fn run_native_inputs(g: Graph, data: &[&[f32]], typed: Option<&[u8]>) -> Vec<Vec<f32>> {
+    run_native_policy(g, data, typed, GroupNorm::Strict)
+}
+fn run_native_policy(
+    g: Graph,
+    data: &[&[f32]],
+    typed: Option<&[u8]>,
+    group_norm: GroupNorm,
+) -> Vec<Vec<f32>> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     assert_eq!(data.len() + usize::from(typed.is_some()), g.inputs().len());
-    let k = crate::AneExecutionProvider::default()
-        .compile_fp32_with_fp16_compute(&g)
-        .unwrap();
+    let k = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        group_norm,
+        ..Default::default()
+    }
+    .compile_fp32_with_fp16_compute(&g)
+    .unwrap();
     let layout = |&id| {
         let d = dims(&g, id).unwrap();
         let s = compute_contiguous_strides(&d).unwrap();
@@ -2973,6 +2985,103 @@ fn static_shape_program_is_folded_only_on_the_private_partition() {
     assert!(g.initializer(shape).is_none());
 }
 
+fn residual_norm(shared: bool) -> (Graph, ValueId, Vec<ValueId>) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 1, 4, 8];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let mut weights = vec![];
+    let mut conv = |g: &mut Graph, x, factor: f32, offset: f32| {
+        let w = weight(g, DataType::Float32, &[1, 1, 1, 1], &[factor]);
+        let b = weight(g, DataType::Float32, &[1], &[offset]);
+        weights.extend([w, b]);
+        op(g, "Conv", &[x, w, b], &shape, &[])
+    };
+    let first = conv(&mut g, x, 512., 256.);
+    let next = conv(&mut g, first, 2., 1024.);
+    let other = conv(&mut g, x, 128., -512.);
+    let sum = op(&mut g, "Add", &[next, other], &shape, &[]);
+    let scale = if shared {
+        weights[1]
+    } else {
+        weight(&mut g, DataType::Float32, &[1], &[1f32])
+    };
+    let bias = weight(&mut g, DataType::Float32, &[1], &[0f32]);
+    let y = op(
+        &mut g,
+        "GroupNormalization",
+        &[sum, scale, bias],
+        &shape,
+        &[("num_groups", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    (g, first, weights)
+}
+
+#[test]
+fn scaled_residual_requires_closed_uses_and_private_weights() {
+    let (mut g, first, weights) = residual_norm(false);
+    let range =
+        |g: &Graph| range::RangePlan::new(&Source::from(g), GroupNorm::Scaled, &HashMap::new());
+    let selected = range(&g);
+    // The second filter consumes a scaled input and must not scale twice.
+    assert_eq!(
+        selected.weights,
+        [weights[0], weights[1], weights[3], weights[4], weights[5]].into()
+    );
+    GroupNorm::Scaled.plan(&g).unwrap();
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    let adjusted = selected.adjust(&g, g.node(id)).unwrap();
+    assert_eq!(
+        adjusted.attr("epsilon").unwrap().as_float(),
+        Some(f16::from_bits(1).to_f32())
+    );
+    assert!(g.node(id).attr("epsilon").is_none());
+    let mut exposed = g.clone();
+    exposed.add_output(first);
+    assert!(range(&exposed).weights.is_empty());
+    assert!(range(&residual_norm(true).0).weights.is_empty());
+    let mut side = g.clone();
+    let x = side.inputs()[0];
+    let add = op(&mut side, "Add", &[first, x], &[1, 1, 4, 8], &[]);
+    side.add_output(add);
+    assert!(range(&side).weights.is_empty());
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("epsilon".into(), Attribute::Float(0.25));
+    let adjusted = range(&g).adjust(&g, g.node(id)).unwrap();
+    assert_eq!(
+        adjusted.attr("epsilon").unwrap().as_float(),
+        Some(0.25 / 4096.)
+    );
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("epsilon".into(), Attribute::Float(0.));
+    assert!(range(&g).weights.is_empty());
+    g.node_mut(id).attributes_mut().remove("epsilon");
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("stash_type".into(), Attribute::Int(10));
+    assert!(range(&g).weights.is_empty());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_scaled_residual_preserves_above_half_range() {
+    let (g, _, _) = residual_norm(false);
+    let x: Vec<f32> = (0..32).map(|i| 128. + (i % 4) as f32).collect();
+    let constant = run_native_policy(g.clone(), &[&[128.; 32]], None, GroupNorm::Scaled);
+    assert!(constant[0].iter().all(|&y| y == 0.), "{constant:?}");
+    let out = run_native_policy(g, &[&x], None, GroupNorm::Scaled);
+    for (i, &y) in out[0].iter().enumerate() {
+        let expected = ((i % 4) as f32 - 1.5) / 1.25f32.sqrt();
+        assert!(
+            (y - expected).abs() < 0.06,
+            "{i} got {y} expected {expected}"
+        );
+    }
+}
 fn image_group_norm() -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -3006,15 +3115,10 @@ fn image_group_norm() -> Graph {
 #[ignore = "requires Apple Neural Engine"]
 fn native_image_group_norm_reduces_across_channels_and_pixels() {
     let graph = image_group_norm();
-    let ep = crate::AneExecutionProvider {
-        allow_fp16_compute: true,
-        allow_fp16_group_norm: true,
-        ..Default::default()
-    };
     let input: Vec<f32> = (0..192)
         .map(|i| (i % 48) as f32 - 24. + (i / 48) as f32 * 2.)
         .collect();
-    let out = run_native(ep.compute_graph(&graph).unwrap().into_owned(), &[&input]);
+    let out = run_native_policy(graph, &[&input], None, GroupNorm::Half);
     let std = ((48f32.powi(2) - 1.) / 12. + 1e-5).sqrt();
     for (i, actual) in out[0].iter().enumerate() {
         let normalized = ((i % 48) as f32 - 23.5) / std;
@@ -3036,26 +3140,20 @@ fn group_norm_precision_is_opt_in_and_preserves_explicit_stash() {
     let shape = [1, 8, 4, 6];
     let y = g.outputs()[0];
     let id = g.value(y).producer().unwrap();
-    let mut ep = crate::AneExecutionProvider {
-        allow_fp16_compute: true,
-        ..Default::default()
-    };
-    assert!(plan(&ep.compute_graph(&g).unwrap()).is_err());
-    ep.allow_fp16_group_norm = true;
-    let compiled = ep.compute_graph(&g).unwrap();
-    assert!(g.node(id).attr("stash_type").is_none());
-    let result = plan(&compiled).unwrap();
-    assert_eq!(result.outputs[0].shape(), shape);
+    assert!(plan(&g).is_err());
+    for mode in [GroupNorm::Half, GroupNorm::Scaled] {
+        let result = mode.plan(&g).unwrap();
+        assert_eq!(result.outputs[0].shape(), shape);
+        assert!(g.node(id).attr("stash_type").is_none());
+    }
     for stash in [1, 10, 11] {
         g.node_mut(id)
             .attributes_mut()
             .insert("stash_type".into(), Attribute::Int(stash));
-        let graph = ep.compute_graph(&g).unwrap();
-        assert_eq!(
-            graph.node(id).attr("stash_type").unwrap().as_int(),
-            Some(stash)
-        );
-        assert_eq!(plan(&graph).is_ok(), stash == 10);
+        for mode in [GroupNorm::Half, GroupNorm::Scaled] {
+            assert_eq!(mode.plan(&g).is_ok(), stash == 10);
+            assert_eq!(g.node(id).attr("stash_type").unwrap().as_int(), Some(stash));
+        }
     }
 }
 

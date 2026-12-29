@@ -181,6 +181,22 @@ pub(super) fn finite_fp16(bytes: &[u8]) -> bool {
         && tail.as_chunks::<2>().0.iter().all(finite)
 }
 
+pub(super) fn scaled_constant(
+    g: &Source,
+    b: &Builder,
+    id: ValueId,
+    shape: &[usize],
+) -> Result<Tensor> {
+    pack(
+        g,
+        b,
+        id,
+        shape,
+        None::<std::ops::Range<usize>>,
+        range::SCALE,
+    )
+}
+
 fn pack(
     g: &Source,
     b: &Builder,
