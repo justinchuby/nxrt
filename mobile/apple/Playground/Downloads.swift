@@ -98,3 +98,70 @@ actor Downloads {
     return destination
   }
 }
+
+/// One process owns the app-private library. Installation paths are unique and
+/// never reused. Keep the marker outside the tree until recursive removal ends.
+actor ModelFiles {
+  static let shared = ModelFiles()
+  private var users: [String: Int] = [:]
+  private let fm = FileManager.default
+  private let retired = ".delete-"
+
+  private func valid(_ name: String) -> Bool {
+    name == "ModelLab" || (name.hasPrefix("ModelLab-") && UUID(uuidString: String(name.dropFirst(9))) != nil)
+  }
+
+  private func marker(_ root: URL) -> URL {
+    root.deletingLastPathComponent().appendingPathComponent(retired + root.lastPathComponent)
+  }
+
+  private func installed(_ root: URL) -> Bool {
+    guard valid(root.lastPathComponent),
+          let flags = try? URL(fileURLWithPath: root.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    else { return false }
+    return flags.isDirectory == true && flags.isSymbolicLink != true
+  }
+
+  private func reclaim(_ root: URL) throws {
+    guard users[root.path] == nil, fm.fileExists(atPath: marker(root).path) else { return }
+    if fm.fileExists(atPath: root.path) {
+      guard installed(root) else { throw LabError("Cannot remove an invalid model directory. Check local storage.") }
+      try fm.removeItem(at: root)
+    }
+    try fm.removeItem(at: marker(root))
+  }
+
+  func remove(_ root: URL) throws {
+    guard installed(root) else { throw LabError("Model already removed. Reopen the library.") }
+    if !fm.fileExists(atPath: marker(root).path) {
+      try Data().write(to: marker(root), options: .atomic)
+    }
+    try reclaim(root)
+  }
+
+  func roots(in directory: URL) throws -> [URL] {
+    let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    for file in files where file.lastPathComponent.hasPrefix(retired) {
+      let name = String(file.lastPathComponent.dropFirst(retired.count))
+      if valid(name) { try reclaim(directory.appendingPathComponent(name, isDirectory: true)) }
+    }
+    return files.filter { installed($0) && !fm.fileExists(atPath: marker($0).path) }
+  }
+
+  func withLease(_ root: URL, _ operation: @MainActor @Sendable () async throws -> Void) async throws {
+    guard installed(root), !fm.fileExists(atPath: marker(root).path) else {
+      throw LabError("Model removed. Reopen the library or install it again.")
+    }
+    users[root.path, default: 0] += 1
+    defer {
+      users[root.path, default: 0] -= 1
+      if users[root.path] == 0 {
+        users.removeValue(forKey: root.path)
+        // A failed cleanup leaves the marker for the next scan. Preserve the operation's result.
+        try? reclaim(root)
+      }
+    }
+    try Task.checkCancellation()
+    try await operation()
+  }
+}

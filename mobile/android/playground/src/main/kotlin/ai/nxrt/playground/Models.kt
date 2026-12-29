@@ -73,7 +73,7 @@ private data class Entry(val root: File, val label: String = "", val source: Str
         else storedPlan()?.open(root) ?: localFile(root)
 
     fun delete() {
-        check(root.deleteRecursively()) { "Could not delete the local model. Check storage and retry." }
+        ModelFiles.remove(root)
     }
 }
 
@@ -82,14 +82,9 @@ private class Library(private val context: Context) {
     private val directory = context.noBackupFilesDir
     val downloads = Downloads(directory)
 
-    fun entries(): List<Entry> = checkNotNull(directory.listFiles()) { "Cannot read the model library." }
-        .filter { root ->
-            val suffix = root.name.removePrefix("ModelLab-")
-            val known = root.name == "ModelLab" || (suffix != root.name &&
-                runCatching { UUID.fromString(suffix).toString() == suffix }.getOrDefault(false))
-            known && root.isDirectory && !Files.isSymbolicLink(root.toPath())
-        }
-        .map { root ->
+    // Serialize descriptor reads and pending group recovery with deletion.
+    fun entries(): List<Entry> = synchronized(ModelFiles) {
+        ModelFiles.roots(directory).map { root ->
             runCatching {
                 val plan = Entry(root).storedPlan()
                 val name = if (plan != null) plan.url.path.substringAfterLast('/') else {
@@ -107,8 +102,8 @@ private class Library(private val context: Context) {
                 Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile,
                     payload.extension.equals("nxrtpackage", true))
             }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
-        }
-        .sortedBy { it.label }
+        }.sortedBy { it.label }
+    }
 
     val transfer = MutableStateFlow<Pair<Long, Long>?>(null)
 
@@ -399,18 +394,22 @@ internal fun Models(lifecycle: Lifecycle) {
         if (uri != null) start { refresh(library.install(null, uri)) }
     }
 
-    fun inspect(mode: Inspection) = start {
+    fun useModel(slot: Entry, action: suspend () -> Unit) = start {
+        check(slot.root == selectedEntry?.root) { "Select a saved model." }
+        ModelFiles.withLease(slot.root, action)
+    }
+
+    fun inspect(slot: Entry, mode: Inspection) = useModel(slot) {
         val count = when (mode) {
             Inspection.Measure -> 5
             Inspection.Extended -> 51
             else -> 1
         }
         val measure = count > 1
-        val slot = checkNotNull(selectedEntry)
         if (mode == Inspection.Source) {
             val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
             declaration = source
-            return@start
+            return@useModel
         }
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
         val placement = policy.second
@@ -501,11 +500,11 @@ internal fun Models(lifecycle: Lifecycle) {
         }
         if (slot != null) {
             if (slot.source == stories.model.url.toString()) {
-                key(slot.root) { StoryLab(stories, slot.root, lifecycle, idle, ::start) }
+                key(slot.root) { StoryLab(stories, slot.root, lifecycle, idle, { useModel(slot, it) }) }
             }
             Text(slot.label)
             slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Button({ inspect(Inspection.Source) }, enabled = idle) { Text("Inspect model") }
+            Button({ inspect(slot, Inspection.Source) }, enabled = idle) { Text("Inspect model") }
             TextButton({
                 start {
                     withContext(Dispatchers.IO) { slot.delete() }
@@ -514,13 +513,13 @@ internal fun Models(lifecycle: Lifecycle) {
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
             if (slot.packaged) {
-                key(slot.root) { PackageGeneration(slot, lifecycle, idle, ::start) { job?.cancel() } }
+                key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
             }
             if (slot.source == speech.url.toString()) {
-                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, ::start) }
+                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, { useModel(slot, it) }) }
             }
             if (slot.source == vision.url.toString()) {
-                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, ::start) }
+                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, { useModel(slot, it) }) }
             }
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {
@@ -534,7 +533,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     val group = weights
                     if (group == null) {
                         OutlinedButton({
-                            start {
+                            useModel(slot) {
                                 weights = withContext(Dispatchers.IO) {
                                     val task = currentCoroutineContext()
                                     HubGroup.plan(checkNotNull(slot.storedPlan()), slot.root, limit) { task.ensureActive() }
@@ -548,7 +547,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         group.files.take(8).forEach { file -> Text("${file.url.path.substringAfterLast('/')} · ${file.bytes} bytes") }
                         if (group.files.size > 8) Text("Plus ${group.files.size - 8} more files")
                         Button({
-                            start {
+                            useModel(slot) {
                                 library.complete(slot, group)
                                 refresh(slot.root)
                             }
@@ -590,10 +589,10 @@ internal fun Models(lifecycle: Lifecycle) {
                     Text("This build has no QNN provider. Prefer allows CPU fallback. Require rejects the run.")
                 }
                 val ready = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))
-                OutlinedButton({ inspect(Inspection.Placement) }, enabled = ready) { Text("Check placement") }
-                Button({ inspect(Inspection.Run) }, enabled = ready) { Text("Run locally") }
-                OutlinedButton({ inspect(Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
-                OutlinedButton({ inspect(Inspection.Extended) }, enabled = ready) { Text("Measure 51 runs") }
+                OutlinedButton({ inspect(slot, Inspection.Placement) }, enabled = ready) { Text("Check placement") }
+                Button({ inspect(slot, Inspection.Run) }, enabled = ready) { Text("Run locally") }
+                OutlinedButton({ inspect(slot, Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
+                OutlinedButton({ inspect(slot, Inspection.Extended) }, enabled = ready) { Text("Measure 51 runs") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)

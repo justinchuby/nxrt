@@ -61,6 +61,12 @@ tensor editor still handles ordinary tensor graphs only.
    files. Each entry shows the graph file size and a short local identifier.
    Switching clears inputs, results and measurements. **Delete from Models**
    removes only the selected copy. The original local file is untouched.
+   A deletion hides the entry on the next library scan and rejects new work
+   from stale windows. Existing requests can still open companions and
+   finish. The last request releases the installation after native teardown.
+   A separate deletion marker lets the next scan retry interrupted cleanup.
+   This coordination covers windows in one Playground process. SDK callers
+   managing their own files must coordinate their own readers and writers.
    Each installation has a private directory. This library has no overall
    quota or background eviction. Review free space before adding large files.
 5. In **Models**, select **Add model** if needed, then **Download MobileNetV2**
