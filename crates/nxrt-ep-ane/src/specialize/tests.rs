@@ -3348,10 +3348,10 @@ fn static_shape_program_is_folded_only_on_the_private_partition() {
     assert!(g.initializer(shape).is_none());
 }
 
-fn residual_norm(shared: bool) -> (Graph, ValueId, Vec<ValueId>) {
+fn residual_norm(shared: bool, width: usize) -> (Graph, ValueId, Vec<ValueId>) {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let shape = [1, 1, 4, 8];
+    let shape = [1, 1, 4, width];
     let x = g.create_value(DataType::Float32, static_shape(shape));
     g.add_input(x);
     let mut weights = vec![];
@@ -3384,9 +3384,13 @@ fn residual_norm(shared: bool) -> (Graph, ValueId, Vec<ValueId>) {
 
 #[test]
 fn scaled_residual_requires_closed_uses_and_private_weights() {
-    let (mut g, first, weights) = residual_norm(false);
-    let range =
-        |g: &Graph| range::RangePlan::new(&Source::from(g), GroupNorm::Scaled, &HashMap::new());
+    let (mut g, first, weights) = residual_norm(false, 8);
+    let plan = |g: &Graph, mode| {
+        let policy = GroupNorm::parse(Some(mode)).unwrap();
+        range::RangePlan::new(&Source::from(g), policy, &HashMap::new())
+    };
+    assert!(plan(&g, "1").weights.is_empty());
+    let range = |g: &Graph| plan(g, "scaled");
     let selected = range(&g);
     // The second filter consumes a scaled input and must not scale twice.
     assert_eq!(
@@ -3404,7 +3408,7 @@ fn scaled_residual_requires_closed_uses_and_private_weights() {
     let mut exposed = g.clone();
     exposed.add_output(first);
     assert!(range(&exposed).weights.is_empty());
-    assert!(range(&residual_norm(true).0).weights.is_empty());
+    assert!(range(&residual_norm(true, 8).0).weights.is_empty());
     let mut side = g.clone();
     let x = side.inputs()[0];
     let add = op(&mut side, "Add", &[first, x], &[1, 1, 4, 8], &[]);
@@ -3432,7 +3436,7 @@ fn scaled_residual_requires_closed_uses_and_private_weights() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_scaled_residual_preserves_above_half_range() {
-    let (g, _, _) = residual_norm(false);
+    let (g, _, _) = residual_norm(false, 8);
     let x: Vec<f32> = (0..32).map(|i| 128. + (i % 4) as f32).collect();
     let constant = run_native_policy(g.clone(), &[&[128.; 32]], None, GroupNorm::Scaled);
     assert!(constant[0].iter().all(|&y| y == 0.), "{constant:?}");
@@ -3445,6 +3449,23 @@ fn native_scaled_residual_preserves_above_half_range() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_scaled_spatial_residual_matches_fp32_at_large_magnitudes() {
+    // Exercise spatial statistics beyond the small-group centering path.
+    // The two branches sum to 1152*x + 1024, peaking above 480,000.
+    let (g, _, _) = residual_norm(false, 64);
+    let x: Vec<f32> = (0..256).map(|i| (i % 8) as f32 * 120. - 420.).collect();
+    let policy = GroupNorm::parse(Some("scaled")).unwrap();
+    let out = run_native_policy(g, &[&x], None, policy);
+    let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    for (&actual, &value) in out[0].iter().zip(&x) {
+        let expected = value / rms;
+        assert!((actual - expected).abs() < 0.005, "{actual} vs {expected}");
+    }
+}
+
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_short_group_norm_preserves_small_differences_on_large_offsets() {

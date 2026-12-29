@@ -1,0 +1,28 @@
+{
+  "components": {
+    "clip": {
+      "library": "../../target/release/libnxrt_ep_drift.dylib",
+      "provider": "ml_drift",
+      "registration": "ml_drift:metal"
+    },
+    "unet": {
+      "library": "../../target/release/libnxrt_ep_drift.dylib",
+      "provider": "ml_drift",
+      "registration": "ml_drift:metal"
+    },
+    "vae": {
+      "library": "../../target/release/libnxrt_ep_ane.dylib",
+      "provider": "ane",
+      "registration": "ane:ane",
+      "options": {
+        "ep.ane.allow_fp16_compute": "1",
+        "ep.ane.allow_fp16_group_norm": "1"
+      }
+    },
+    "encoder": {
+      "library": "../../target/release/libnxrt_ep_drift.dylib",
+      "provider": "ml_drift",
+      "registration": "ml_drift:metal"
+    }
+  }
+}
