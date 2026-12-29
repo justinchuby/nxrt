@@ -8598,3 +8598,19 @@ fn native_batched_head_scores_preserve_each_prompt() {
         }
     }
 }
+
+#[test]
+fn fp16_checkpoint_scan_matches_every_encoding_and_unaligned_tail() {
+    let mut data = [0u8; 99];
+    for bits in 0..=u16::MAX {
+        let offset = 1 + 2 * (bits as usize % 49);
+        data[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(
+            projection::finite_fp16(&data[1..]),
+            f16::from_bits(bits).is_finite(),
+            "{bits:#x}"
+        );
+        data[offset..offset + 2].fill(0);
+    }
+    assert!(!projection::finite_fp16(&data));
+}
