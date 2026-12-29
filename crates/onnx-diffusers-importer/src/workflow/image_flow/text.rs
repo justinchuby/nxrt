@@ -8,6 +8,8 @@ pub(super) struct Text {
     pub tokens: usize,
     pub assets: PromptAssets,
     pub workflow: WorkflowBuilder,
+    pub steps: Vec<WorkflowStep>,
+    pub max_batch: usize,
 }
 
 fn declared(component: &Option<Declaration>, folder: &str, accepted: &[&str]) -> Result<String> {
@@ -414,10 +416,9 @@ pub(super) fn encode(
             }
         }
     };
-    ensure!(
-        tokens <= MAX_TEXT_TOKENS / rows / o.batch,
-        "caption batch exceeds token budget"
-    );
+    let max_batch = MAX_TEXT_TOKENS / rows / tokens;
+    ensure!(o.batch <= max_batch, "caption batch exceeds token budget");
+    let mut steps = Vec::new();
     if rows == 2 {
         let graph = nxrt_mobius::models::diffusion::policy::caption_groups(limits, &paired)?;
         stages.push(Stage::policy("caption_groups", graph));
@@ -429,19 +430,20 @@ pub(super) fn encode(
             .collect::<Vec<_>>();
         let mut outputs = vec![("enabled", "cfg_enabled")];
         outputs.extend(names.iter().map(|name| (name.as_str(), name.as_str())));
-        wf = wf.step(invoke("caption_groups", inputs, outputs));
+        steps.push(invoke("caption_groups", inputs, outputs));
     }
-    for tower in towers {
-        wf = wf.step(tower);
-    }
-    let indices = if o.batch > 1 {
+    steps.extend(towers);
+    let video = profile == Profile::Latte;
+    let indices = if video {
+        None
+    } else {
+        let batch = g.input("batch", DataType::Int64, vec![])?;
+        feeds.push(("batch", "actual_batch"));
         Some(nxrt_mobius::models::diffusion::policy::conditioning_rows(
             &mut g.ops(),
             &context,
-            Input::I64(i64::try_from(o.batch)?),
+            (&batch).into(),
         )?)
-    } else {
-        None
     };
     let mut repeat = |v: GraphValue| -> Result<_> {
         let Some(idx) = indices.as_ref() else {
@@ -463,10 +465,12 @@ pub(super) fn encode(
         outputs.push(("pool", "pooled_projections"));
     }
     stages.push(Stage::policy("join_text", g.finish()?));
-    wf = wf.step(invoke("join_text", feeds, outputs));
+    steps.push(invoke("join_text", feeds, outputs));
     Ok(Text {
         tokens,
         workflow: wf,
+        steps,
+        max_batch,
         assets: PromptAssets {
             files: assets,
             copies: 1,
