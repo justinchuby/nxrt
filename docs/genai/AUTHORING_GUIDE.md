@@ -292,9 +292,12 @@ for x in [1., 2., 4., 8.] {
 }
 let preview = attempt.inspect(2.try_into()?, "score")?;
 // The decision in this example accepts two inputs.
-let outputs = attempt.rewind(2)?
-    .advance(&mut program, step_inputs(None, 2)?)?
-    .publish(3.try_into()?)?;
+let corrected = attempt.rewind(2)?
+    .advance(&mut program, step_inputs(None, 2)?)?;
+assert_eq!(corrected.issued_turns(), 5);
+assert!(corrected.output_turns().iter().map(|id| id.get()).eq([1, 2, 5]));
+let decision = corrected.retained_turns().next_back().unwrap();
+let outputs = corrected.publish(decision)?;
 ```
 
 The caller gets the two accepted outputs and the decision output together.
@@ -302,9 +305,22 @@ The model has advanced twice and the sampler four times. The workflow
 defines the switches and draw counts. See the [executable test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 for every rejection position, a bonus on full acceptance and the next turn.
 
-- Each ordinary advance costs a workflow fork and its outputs. Set the
-  limit to cover the longest path, including any decision turn.
-  All groups must allow branching. Ordinary calls retain no extra history.
+A turn ID names one execution within this attempt. Rewinding drops
+outputs and workers while preserving the IDs of earlier decisions.
+Here the correction is the third output and has ID 5. Publishing ID 3
+would refer to a rejected proposal and abort the attempt.
+
+```text
+executed            1     2     3     4     5
+original path       A ─── B ─── C ─── D
+                          └──────────────── decision
+outputs to deliver  A     B                 decision
+```
+
+- Budget all executions, including discarded proposals, moves that run
+  a turn on another worker, and any decision turn. Rewinding to zero
+  also keeps this count. Each ordinary advance costs a fork and its
+  outputs. Every group must allow branching.
 - Inspection borrows a provisional host tensor. Keep external effects until
   publication succeeds. The attempt holds exclusive access to this state.
   The program can still serve other states between calls.
@@ -340,7 +356,8 @@ pub fn stage_pairs<'a>(
     control: GenerationControl,
 ) -> anyhow::Result<WorkflowAttempt<'a>> {
     let [a, b, c, d] = chunks;
-    let attempt = program.attempt(state, 4.try_into()?, control)?
+    // Four inputs and room for one possible replacement.
+    let attempt = program.attempt(state, 5.try_into()?, control)?
         .advance(program, a)?
         .advance_replacing_tip(program, b)?
         .advance(program, c)?
@@ -350,8 +367,8 @@ pub fn stage_pairs<'a>(
 }
 ```
 
-- `turns()` returns 4 and `retained_turns()` lists 2 and 4. The limit
-  counts every turn on the current path. Rewind shortens that path.
+- `issued_turns()` returns 4. `output_turns()` lists 1 through 4 and
+  `retained_turns()` lists 2 and 4.
 - `inspect(3.try_into()?, "score")` can still read a provisional aggregate
   if the workflow emits `score`. `publish(4.try_into()?)` returns all four
   outputs in order, including the ones at turns 1 and 3. Budget for them.
@@ -359,13 +376,31 @@ pub fn stage_pairs<'a>(
   to commit A and B. To try a different suffix, use `rewind(2)?` and
   advance again. A direct request to publish or rewind to 3 fails and
   drops the whole attempt. Zero always refers to the parent. Use
-  `rewind(0)?` to restart or drop the attempt to abort.
+  `rewind(0)?` to restart within the remaining budget or drop the
+  attempt to abort.
 - After a [program transfer](../architecture/STATE_OPERATORS.md#commit-a-program-switch-with-the-first-consumer-turn),
   continue with the destination program. The private worker remembers
   that it crossed owners even when you replace its first recovery point.
 - For [direct slot calls](../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision),
   publication returns just one selected result. Replacing the tip there
   releases its previous output too.
+
+#### Choose a turn after a rewind
+
+When moving from `turns()`, choose the query that matches the decision.
+
+| Question | Query |
+| --- | --- |
+| How much work has the attempt consumed? | `issued_turns()` |
+| How many outputs would publishing the tip deliver? | `output_turns().len()` |
+| Which ID belongs to output number N (one-based)? | `output_turns().get(n - 1)` for N greater than zero |
+| Which workers still have a complete state? | `retained_turns()` |
+| Which of those can I resume at or before a given ID? | `latest_retained_at_or_before(id.get())?` |
+
+Use IDs only with their original attempt. To accept exactly N outputs,
+look up the corresponding ID and check that it is retained. A predecessor
+may indicate an earlier replay point. Only the caller can decide to
+replay or accept less. Zero selects the parent for rewind only.
 
 #### Release workers after scoring
 
