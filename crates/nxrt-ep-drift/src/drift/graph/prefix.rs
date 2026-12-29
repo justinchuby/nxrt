@@ -36,7 +36,7 @@ impl OptimizationPass for Fuse {
         if !views
             && (!g.nodes().values().any(|n| {
                 n.is_default_domain()
-                    && (n.op_type == "TopK"
+                    && (matches!(n.op_type.as_str(), "TopK" | "NonZero")
                         || packed_convolution(g, n)
                         || half_projection::is_product(g, n))
             }) || admits_source_on_backend(g, || true))
@@ -57,6 +57,13 @@ impl OptimizationPass for Fuse {
         } else {
             Vec::new()
         };
+        if groups.is_empty()
+            && g.nodes()
+                .values()
+                .any(|n| n.is_default_domain() && n.op_type == "NonZero")
+        {
+            groups = static_segments(g, &order);
+        }
         let mut claimed = groups
             .iter()
             .flat_map(|(ids, _)| ids.iter().copied())
@@ -79,6 +86,57 @@ impl OptimizationPass for Fuse {
         }
         Ok(())
     }
+}
+
+// A data-dependent row count interrupts a static Metal plan. Group static
+// computations by their last dynamic dependency so that contracting any
+// group cannot create a cycle through the intervening dynamic kernels.
+fn static_segments(g: &Graph, order: &[NodeId]) -> Vec<(Vec<NodeId>, Node)> {
+    let mut depth = HashMap::new();
+    let mut segments = std::collections::BTreeMap::<usize, Vec<NodeId>>::new();
+    for &id in order {
+        let n = g.node(id);
+        let level = n
+            .input_values()
+            .filter_map(|v| g.value(v).producer())
+            .filter_map(|p| depth.get(&p).copied())
+            .max()
+            .unwrap_or(0);
+        // Keep shape-driven fills and predicates feeding NonZero outside.
+        // A graph boundary cannot export Drift's internal BOOL words.
+        let fixed = n.input_values().chain(n.output_values()).all(|v| {
+            g.value(v)
+                .tensor_shape()
+                .is_some_and(|s| s.iter().all(|d| d.is_static()))
+        });
+        if fixed
+            && !matches!(n.op_type.as_str(), "NonZero" | "ConstantOfShape")
+            && !n.output_values().any(|v| {
+                g.value(v).dtype() == DataType::Bool
+                    && g.consumers(v)
+                        .iter()
+                        .any(|&c| g.node(c).op_type == "NonZero")
+            })
+        {
+            segments.entry(level).or_default().push(id);
+            depth.insert(id, level);
+        } else {
+            depth.insert(id, level + 1);
+        }
+    }
+    segments
+        .into_values()
+        .filter(|ids| {
+            ids.len() > 1
+                && ids.iter().any(|&id| {
+                    matches!(g.node(id).op_type.as_str(), "Gemm" | "MatMul" | "Attention")
+                })
+        })
+        .filter_map(|ids| {
+            let members = ids.iter().copied().collect();
+            extract(g, ids, &members)
+        })
+        .collect()
 }
 
 // A private Shape is resolved when the region specializes on concrete
@@ -793,6 +851,50 @@ mod tests {
                 assert_eq!(inner.num_nodes(), if visible || shared { 6 } else { 9 });
             }
         }
+    }
+
+    #[test]
+    fn static_segments_keep_row_selection_and_its_boolean_mask_outside() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, w, y, z] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([2, 2])));
+        let mask = g.create_value(DataType::Bool, static_shape([2, 2]));
+        let symbol = g.create_symbol(None);
+        let rows = g.create_value(
+            DataType::Int64,
+            vec![nxrt_ir::Dim::Static(2), nxrt_ir::Dim::Symbolic(symbol)],
+        );
+        // A runtime-sized view after compaction must not block the prefix.
+        let dims = g.create_value(DataType::Int64, static_shape([1]));
+        let flat_symbol = g.create_symbol(None);
+        let flat = g.create_value(DataType::Int64, vec![nxrt_ir::Dim::Symbolic(flat_symbol)]);
+        g.set_inputs(vec![x, w, dims]);
+        g.set_outputs(vec![flat, z]);
+        for (i, (op, inputs, out)) in [
+            ("MatMul", vec![x, w], y),
+            ("Relu", vec![y], z),
+            ("Equal", vec![z, x], mask),
+            ("NonZero", vec![mask], rows),
+            ("Reshape", vec![rows, dims], flat),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            g.insert_node(Node::new(
+                NodeId(i as u32),
+                op,
+                inputs.into_iter().map(Some).collect(),
+                vec![out],
+            ));
+        }
+        Fuse.run(&mut g, &PassContext::new()).unwrap();
+        g.validate().unwrap();
+        let region = g.nodes().values().find_map(|n| body(&g, n)).unwrap();
+        assert_eq!(region.num_nodes(), 2);
+        assert_eq!(region.outputs(), &[z]);
+        assert!(g.nodes().values().any(|n| n.op_type == "NonZero"));
+        assert!(g.nodes().values().any(|n| n.op_type == "Equal"));
     }
 
     #[test]

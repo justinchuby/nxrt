@@ -7403,6 +7403,9 @@ MAIN_FUNCTION($0) {{
                 values.extend(node.output_values().zip(result));
                 continue;
             }
+            let mut attention = attention;
+            let fixed_lengths = uniform_attention_length(graph, node)
+                .is_some_and(|length| attention.fold_full_lengths(&shapes, length));
             let sparse_source = sparse_attention_indices.remove(&id);
             let inputs = node
                 .inputs()
@@ -7410,7 +7413,7 @@ MAIN_FUNCTION($0) {{
                 .zip(&shapes)
                 .enumerate()
                 .map(|(idx, (slot, shape))| {
-                    if idx == 3 && sparse_source.is_some() {
+                    if (idx == 3 && sparse_source.is_some()) || (idx == 6 && fixed_lengths) {
                         return Ok(None);
                     }
                     let empty_cache = shape.contains(&0);
@@ -7430,7 +7433,9 @@ MAIN_FUNCTION($0) {{
                 .is_some_and(|id| graph.value(id).dtype() == DataType::Bool);
             if node.inputs().iter().enumerate().any(|(slot, id)| {
                 id.is_some_and(|id| {
-                    graph.value(id).dtype() != DataType::Float32 && !(slot == 3 && bool_mask)
+                    graph.value(id).dtype() != DataType::Float32
+                        && !(slot == 3 && bool_mask)
+                        && !(slot == 6 && fixed_lengths)
                 })
             }) || node
                 .output_values()
@@ -8606,7 +8611,7 @@ pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
             Tensor::new(shape, Scalar::F32)
         }
         DataType::Bool => {
-            let shape = crate::bhwc(&shape)
+            let shape = wire_shape(&shape)
                 .ok_or_else(|| invalid(format!("BOOL value {id:?} exceeds BHWC limits")))?;
             Tensor::new(shape, Scalar::I32)
         }
@@ -9103,6 +9108,29 @@ fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduction::Reduc
                 .next()
                 .is_some_and(|id| graph.value(id).dtype() == DataType::Float32)))
     .then_some(spec)
+}
+
+// Only fold immutable, batch-uniform lengths. A scalar Expand is the
+// usual spelling when a sliced query attends a complete prefix.
+fn uniform_attention_length(graph: &Graph, node: &Node) -> Option<i64> {
+    let id = node.inputs().get(6).copied().flatten()?;
+    if graph.value(id).dtype() != DataType::Int64 {
+        return None;
+    }
+    if let Ok(lengths) = constant_i64(graph, node, 6) {
+        let first = *lengths.first()?;
+        return (logical_shape(graph, id).ok()? == [lengths.len()]
+            && lengths.iter().all(|&n| n == first))
+        .then_some(first);
+    }
+    let expand = graph.node(graph.value(id).producer()?);
+    if !expand.is_default_domain() || expand.op_type != "Expand" {
+        return None;
+    }
+    let [length] = *constant_i64_tensor(graph, expand, 0, 0).ok()?.as_slice() else {
+        return None;
+    };
+    Some(length)
 }
 
 pub(super) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
@@ -9912,13 +9940,14 @@ fn emit_selection(
         ));
     }
     let tensor = tensor(graph, output)?;
-    let wire_shapes = shapes
-        .iter()
-        .map(|s| {
-            crate::bhwc(s).ok_or_else(|| unsupported(node, "selection operand exceeds BHWC limits"))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let (source, operands) = if integer {
+        let wire_shapes = shapes
+            .iter()
+            .map(|s| {
+                crate::bhwc(s)
+                    .ok_or_else(|| unsupported(node, "selection operand exceeds BHWC limits"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         (
             crate::select_shader::int64_predicate_source(op, &wire_shapes)?,
             inputs.to_vec(),
@@ -9926,7 +9955,13 @@ fn emit_selection(
     } else {
         let operands = inputs
             .iter()
-            .map(|input| expand_wire(builder, input, tensor.shape()))
+            .zip(&shapes)
+            .map(|(input, logical)| {
+                let aligned = aligned_wire(logical, &shape)
+                    .ok_or_else(|| unsupported(node, "selection exceeds four broadcast axes"))?;
+                let input = builder.reshape(input, aligned)?;
+                expand_wire(builder, &input, tensor.shape())
+            })
             .collect::<Result<Vec<_>>>()?;
         let source = if word_predicate {
             crate::select_shader::word_predicate_source(op, inputs.len())?
@@ -18984,6 +19019,42 @@ fn mask_cast_graph() -> Graph {
     );
     g.insert_node(cast);
     g
+}
+
+#[test]
+fn attention_length_must_be_immutable_and_uniform_across_the_batch() {
+    use nxrt_ir::{TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let lengths = g.create_value(DataType::Int64, static_shape([2]));
+    let mut ports = vec![None; 7];
+    ports[6] = Some(lengths);
+    let node = Node::new(NodeId(0), "Attention", ports, vec![]);
+    for (values, expected) in [([7i64, 6], None), ([7, 7], Some(7))] {
+        let data = TensorData::from_raw(
+            DataType::Int64,
+            vec![2],
+            values.into_iter().flat_map(i64::to_le_bytes).collect(),
+        );
+        g.set_initializer(lengths, WeightRef::Inline(data.into()));
+        assert_eq!(uniform_attention_length(&g, &node), expected);
+    }
+    g.add_input(lengths);
+    assert_eq!(uniform_attention_length(&g, &node), None);
+}
+
+#[test]
+fn high_rank_bool_selection_preserves_broadcast_axes() {
+    let mut g = Graph::new();
+    let shape = [1, 2, 1, 3, 4, 5];
+    let mask = g.create_value(DataType::Bool, nxrt_ir::static_shape(shape));
+    assert_eq!(tensor(&g, mask).unwrap().shape(), [2, 3, 4, 5]);
+    assert_eq!(
+        aligned_wire(&[1, 2, 1, 1, 4, 1], &shape),
+        Some([2, 1, 4, 1])
+    );
+    assert_eq!(aligned_wire(&[3, 1, 5], &shape), Some([1, 3, 1, 5]));
+    assert_eq!(aligned_wire(&[1], &[2, 3, 4, 5, 6]), None);
 }
 
 #[test]
