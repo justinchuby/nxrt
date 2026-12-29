@@ -282,20 +282,18 @@ impl RegionRouting {
                 _ => &mut empty,
             };
             let limit = self.program.device_scratch_bytes;
-            let mut dispatch = self.bind_device_call(
-                index,
-                run,
-                stream,
-                bindings,
-                |resolved, _, feeds, residents, outputs| {
-                    let inputs = feeds
-                        .iter()
-                        .map(|input| input.device_tensor(residents))
-                        .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
-                    Ok(resolved
-                        .prepare_budgeted_dispatch(stream, &inputs, outputs, loans, limit)?)
-                },
-            )?;
+            let mut dispatch =
+                self.bind_device_call(
+                    index,
+                    run,
+                    stream,
+                    bindings,
+                    |resolved, _, feeds, residents, outputs| {
+                        let inputs = feeds.iter().map(|input| input.device_tensor(residents));
+                        Ok(resolved
+                            .prepare_budgeted_dispatch(stream, inputs, outputs, loans, limit)?)
+                    },
+                )?;
             dispatch.run_during(|| run.advance(self, index + 1))?
         };
         if let Some(entry) = scratch {
@@ -352,26 +350,15 @@ impl RegionRouting {
             stream,
             bindings,
             |resolved, ports, feeds, residents, outputs| {
-                let inputs = feeds
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, input)| {
-                        if let Some((call, output)) = ports.forwarded(slot, first) {
-                            return Ok(DeviceDispatchInput::EarlierOutput { call, output });
-                        }
-                        input
-                            .device_tensor(residents)
-                            .map(DeviceDispatchInput::Resident)
-                    })
-                    .collect::<Result<smallvec::SmallVec<_, 4>>>()?;
-                Ok(
-                    resolved.prepare_sequence_dispatch(
-                        stream,
-                        &inputs,
-                        outputs,
-                        &mut Vec::new(),
-                    )?,
-                )
+                let inputs = feeds.iter().enumerate().map(|(slot, input)| {
+                    if let Some((call, output)) = ports.forwarded(slot, first) {
+                        return Ok(DeviceDispatchInput::EarlierOutput { call, output });
+                    }
+                    input
+                        .device_tensor(residents)
+                        .map(DeviceDispatchInput::Resident)
+                });
+                Ok(resolved.prepare_dispatch(stream, inputs, outputs, &mut Vec::new())?)
             },
         )
     }

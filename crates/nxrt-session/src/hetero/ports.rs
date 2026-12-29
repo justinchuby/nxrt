@@ -39,11 +39,11 @@ impl RegionInput {
     pub(super) fn device_tensor<'a>(
         &self,
         residents: &'a RegionValues,
-    ) -> Result<&'a nxrt_ep_api::abi::PluginDeviceTensor> {
+    ) -> nxrt_ep_api::Result<&'a nxrt_ep_api::abi::PluginDeviceTensor> {
         match residents.get(self.slot) {
             Some(RegionValue::Opaque(tensor)) => Ok(tensor),
-            _ => Err(SessionError::Internal(format!(
-                "Device input '{}' has no resident tensor on planned EpId({})",
+            _ => Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "Device input '{}' has no resident tensor on planned EpId({}). Check the producer and its planned release before binding",
                 self.name, self.owner.0
             ))),
         }

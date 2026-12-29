@@ -4432,7 +4432,13 @@ pub(crate) mod domain_tests {
             assert!(reclaimed.is_none());
             let mut loans = vec![stream.allocate(size_of::<f32>()).unwrap()];
             let initial = empty
-                .prepare_budgeted_dispatch(&stream, &[&seed_port], &mut loans, &mut Vec::new(), 0)
+                .prepare_budgeted_dispatch(
+                    &stream,
+                    [Ok(&seed_port)],
+                    &mut loans,
+                    &mut Vec::new(),
+                    0,
+                )
                 .unwrap()
                 .run()
                 .unwrap()

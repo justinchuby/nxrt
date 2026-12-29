@@ -2127,7 +2127,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   16 bytes each with one Flush. The split plan transfers 32 bytes each way
   with two Flush calls. These are plugin ABI counts. Separate fixtures cover
   failed readback, capture and refusal to share opaque peer storage.
-  Streamed calls bind completed tensors into their final input slots.
+  Synchronous uploads move their descriptors directly into the Compute context.
+  The lane reclaims the ports after all readbacks succeed. Region feeds
+  and feedback sessions iterate in compiled order without a second input
+  table. Ordinary feedback uploads reuse the stream's Host staging buffer.
   Forwarded and resident inputs use the same runtime, descriptor and geometry
   checks. Only nonempty Host inputs need upload storage. A single external
   producer stays alive through the fence, including on acquisition failure.

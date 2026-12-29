@@ -2155,7 +2155,7 @@ fn submit_streamed<T: ReadbackTarget>(
     Ok(match completion {
         SubmissionCompletion::Blocking(staging) => staging,
         SubmissionCompletion::Streamed(staging) => {
-            let mut outputs = context.take_device_outputs();
+            let (_, mut outputs) = context.into_device_ports();
             for (index, host) in staging {
                 outputs[index] = host;
             }
@@ -4081,29 +4081,40 @@ mod tests {
                     .take()
                     .expect("allocator reused its released token"),
             );
+            let resolved = invocation.resolve_resident(None).unwrap();
             let prepare = |scratch_bytes| {
-                invocation
-                    .prepare_bound_dispatch(
+                resolved
+                    .prepare_dispatch(
                         &stream,
-                        &[&first],
+                        [Ok(&first)],
                         &mut vec![stream.allocate(4).unwrap()],
                         &mut vec![stream.allocate(scratch_bytes).unwrap()],
-                        None,
                     )
                     .unwrap()
             };
             let mut output = vec![stream.allocate(4).unwrap()];
             let slots = output.as_ptr();
+            let mut scratch = vec![stream.allocate(4).unwrap()];
+            for (inputs, cause) in [
+                (vec![], "missing input 0"),
+                (vec![Ok(&first), Ok(&first)], "remove extra bindings"),
+                (
+                    vec![Err(kernel_error("missing resident feed"))],
+                    "missing resident feed",
+                ),
+            ] {
+                let error = resolved
+                    .prepare_dispatch(&stream, inputs, &mut output, &mut scratch)
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains(cause), "{error}");
+                assert_eq!((output.len(), scratch.len()), (1, 1));
+                assert_eq!(output.as_ptr(), slots);
+            }
+            drop(scratch);
             let allocations = DEVICE_ALLOCS.load(Relaxed);
-            let error = invocation
-                .prepare_budgeted_dispatch(
-                    &stream,
-                    &[&first],
-                    &mut output,
-                    &mut Vec::new(),
-                    3,
-                    None,
-                )
+            let error = resolved
+                .prepare_budgeted_dispatch(&stream, [Ok(&first)], &mut output, &mut Vec::new(), 3)
                 .unwrap()
                 .run()
                 .err()
@@ -4119,14 +4130,13 @@ mod tests {
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             // The Host callback runs with all Device owners still live.
             // Even a panic must fence before dropping the output and scratch.
-            let mut interrupted = invocation
+            let mut interrupted = resolved
                 .prepare_budgeted_dispatch(
                     &stream,
-                    &[&first],
+                    [Ok(&first)],
                     &mut vec![stream.allocate(4).unwrap()],
                     &mut Vec::new(),
                     4,
-                    None,
                 )
                 .unwrap();
             let flushes = FLUSHES.load(Relaxed);
@@ -4151,15 +4161,8 @@ mod tests {
             assert_eq!(DEVICE_FREES.load(Relaxed), frees + 2);
             let mut output = vec![stream.allocate(4).unwrap()];
             let allocations = DEVICE_ALLOCS.load(Relaxed);
-            let mut warm = invocation
-                .prepare_budgeted_dispatch(
-                    &stream,
-                    &[&first],
-                    &mut output,
-                    &mut Vec::new(),
-                    4,
-                    None,
-                )
+            let mut warm = resolved
+                .prepare_budgeted_dispatch(&stream, [Ok(&first)], &mut output, &mut Vec::new(), 4)
                 .unwrap()
                 .run()
                 .unwrap();
@@ -4177,15 +4180,8 @@ mod tests {
                     .ok()
                     .unwrap(),
             ];
-            let error = invocation
-                .prepare_budgeted_dispatch(
-                    &stream,
-                    &[&first],
-                    &mut output,
-                    &mut warm.scratch,
-                    3,
-                    None,
-                )
+            let error = resolved
+                .prepare_budgeted_dispatch(&stream, [Ok(&first)], &mut output, &mut warm.scratch, 3)
                 .err()
                 .unwrap();
             assert!(
@@ -4209,14 +4205,13 @@ mod tests {
                 let frees = DEVICE_FREES.load(Relaxed);
                 let computes = COMPUTES.load(Relaxed);
                 EXTRA_SCRATCH.with(|slot| slot.set(extra));
-                warm = invocation
+                warm = resolved
                     .prepare_budgeted_dispatch(
                         &stream,
-                        &[&first],
+                        [Ok(&first)],
                         &mut output,
                         &mut warm.scratch,
                         9,
-                        None,
                     )
                     .unwrap()
                     .run()
@@ -4244,13 +4239,12 @@ mod tests {
                 );
             }
             drop(output);
-            let mut first_call = invocation
-                .prepare_bound_dispatch(
+            let mut first_call = resolved
+                .prepare_dispatch(
                     &stream,
-                    &[&first],
+                    [Ok(&first)],
                     &mut vec![stream.allocate(4).unwrap()],
                     &mut warm.scratch,
-                    None,
                 )
                 .unwrap();
             assert!(warm.scratch.is_empty());
@@ -4293,14 +4287,8 @@ mod tests {
                 frees,
                 "busy enqueue keeps the prepared loans"
             );
-            let error = invocation
-                .prepare_bound_dispatch(
-                    &stream,
-                    &[&first],
-                    &mut held_outputs,
-                    &mut held_scratch,
-                    None,
-                )
+            let error = resolved
+                .prepare_dispatch(&stream, [Ok(&first)], &mut held_outputs, &mut held_scratch)
                 .err()
                 .unwrap()
                 .to_string();
@@ -4734,13 +4722,12 @@ mod tests {
             }
             let output = stream.allocate(4).unwrap();
             let output_token = output.0.token;
-            let mut reader = invocation
-                .prepare_bound_dispatch(
+            let mut reader = resident
+                .prepare_dispatch(
                     &stream,
-                    &[&prepared],
+                    [Ok(&prepared)],
                     &mut vec![output],
                     &mut vec![stream.allocate(4).unwrap()],
-                    None,
                 )
                 .unwrap();
             let allocations = DEVICE_ALLOCS.load(Relaxed);
@@ -4770,13 +4757,12 @@ mod tests {
                 .try_into_allocation()
                 .ok()
                 .unwrap();
-            let mut result = invocation
-                .prepare_bound_dispatch(
+            let mut result = resident
+                .prepare_dispatch(
                     &stream,
-                    &[&input],
+                    [Ok(&input)],
                     &mut vec![output],
                     &mut completed.scratch,
-                    None,
                 )
                 .unwrap()
                 .enqueue()
@@ -4814,13 +4800,12 @@ mod tests {
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
-                invocation
-                    .prepare_bound_dispatch(
+                resident
+                    .prepare_dispatch(
                         stream,
-                        &[input],
+                        [Ok(input)],
                         &mut vec![stream.allocate(4).unwrap()],
                         &mut vec![stream.allocate(scratch_bytes).unwrap()],
-                        None,
                     )
                     .unwrap()
             };
@@ -4869,12 +4854,13 @@ mod tests {
 
             let prepare_consumer = |invocation: &super::super::PreparedDeviceInvocation| {
                 invocation
-                    .prepare_sequence_dispatch(
+                    .resolve_resident(None)
+                    .unwrap()
+                    .prepare_dispatch(
                         &stream,
-                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        [DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }].map(Ok),
                         &mut vec![stream.allocate(4).unwrap()],
                         &mut vec![stream.allocate(4).unwrap()],
-                        None,
                     )
                     .unwrap()
             };
@@ -4943,12 +4929,13 @@ mod tests {
             }
             .prepare_device_invocation(&resident_only)
             .unwrap()
-            .prepare_bound_dispatch(
+            .resolve_resident(None)
+            .unwrap()
+            .prepare_dispatch(
                 &stream,
-                &[&first],
+                [Ok(&first)],
                 &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
                 &mut vec![stream.allocate(4).unwrap()],
-                None,
             )
             .unwrap();
             let mut linked = [incomplete, prepare_consumer(&invocation)];
@@ -5047,25 +5034,23 @@ mod tests {
             assert_eq!(TRANSFERS_CREATED.with(Cell::get), transfers + 1);
             assert_eq!(STAGING_ALLOCS.with(Cell::get), staging + 1);
             let prepare = |seed: &PluginDeviceTensor, mut scratch| {
-                invocation
-                    .prepare_bound_dispatch(
+                resolved
+                    .prepare_dispatch(
                         &stream,
-                        &[seed],
+                        [Ok(seed)],
                         &mut vec![stream.allocate(4).unwrap()],
                         &mut scratch,
-                        None,
                     )
                     .unwrap()
             };
             let mut calls = [
                 prepare(&seed, vec![]),
-                invocation
-                    .prepare_sequence_dispatch(
+                resolved
+                    .prepare_dispatch(
                         &stream,
-                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        [DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }].map(Ok),
                         &mut vec![stream.allocate(4).unwrap()],
                         &mut vec![],
-                        None,
                     )
                     .unwrap(),
                 prepare(&seed, vec![]),
@@ -5083,13 +5068,12 @@ mod tests {
             CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
             {
                 let linked = |call| {
-                    invocation
-                        .prepare_sequence_dispatch(
+                    resolved
+                        .prepare_dispatch(
                             &stream,
-                            &[DeviceDispatchInput::EarlierOutput { call, output: 0 }],
+                            [DeviceDispatchInput::EarlierOutput { call, output: 0 }].map(Ok),
                             &mut vec![stream.allocate(4).unwrap()],
                             &mut vec![],
-                            None,
                         )
                         .unwrap()
                 };
@@ -5331,12 +5315,13 @@ mod tests {
             assert_eq!(Arc::strong_count(&owner), 1);
             let next_seed = next_invocation.upload_input(0, &changed, None).unwrap();
             let next_call = next_invocation
-                .prepare_bound_dispatch(
+                .resolve_resident(None)
+                .unwrap()
+                .prepare_dispatch(
                     &next_stream,
-                    &[&next_seed],
+                    [Ok(&next_seed)],
                     &mut vec![next_stream.allocate(4).unwrap()],
                     &mut vec![],
-                    None,
                 )
                 .unwrap();
             let mut failed_refill = next_stream
@@ -5382,12 +5367,13 @@ mod tests {
                     .unwrap();
                 let prepare = |stream: &PluginDeviceStream, input| {
                     invocation
-                        .prepare_sequence_dispatch(
+                        .resolve_resident(None)
+                        .unwrap()
+                        .prepare_dispatch(
                             stream,
-                            &[input],
+                            [Ok(input)],
                             &mut vec![stream.allocate(4).unwrap()],
                             &mut vec![],
-                            None,
                         )
                         .unwrap()
                 };
@@ -5586,12 +5572,13 @@ mod tests {
             let input = invocation.upload_input(0, &seed, None).unwrap();
             let mut calls = [(); 2].map(|()| {
                 invocation
-                    .prepare_bound_dispatch(
+                    .resolve_resident(None)
+                    .unwrap()
+                    .prepare_dispatch(
                         &stream,
-                        &[&input],
+                        [Ok(&input)],
                         &mut vec![stream.allocate(4).unwrap()],
                         &mut vec![stream.allocate(4).unwrap()],
-                        None,
                     )
                     .unwrap()
             });
@@ -6712,12 +6699,13 @@ mod tests {
                 .unwrap();
             let stream = invocation.open_device_stream().unwrap();
             let pending = invocation
-                .prepare_bound_dispatch(
+                .resolve_resident(None)
+                .unwrap()
+                .prepare_dispatch(
                     &stream,
-                    &[&input],
+                    [Ok(&input)],
                     &mut vec![stream.allocate(4).unwrap()],
                     &mut vec![stream.allocate(4).unwrap()],
-                    None,
                 )
                 .unwrap()
                 .enqueue()
@@ -6772,13 +6760,14 @@ mod tests {
             );
             let stream = invocation.open_device_stream().unwrap();
             let mut warm = invocation
+                .resolve_resident(None)
+                .unwrap()
                 .prepare_budgeted_dispatch(
                     &stream,
-                    &[&input],
+                    [Ok(&input)],
                     &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
                     &mut vec![stream.allocate(4).unwrap()],
                     8,
-                    None,
                 )
                 .unwrap();
             let (allocs, frees, states) = (
