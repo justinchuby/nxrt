@@ -40,7 +40,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
-| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend replay beyond the bundled graph. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
+| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify additional public replay recipes beyond MNIST. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
 
 ## Try Playground
 
@@ -985,6 +985,25 @@ excluded from the warm median. The candidate closes before the required CPU
 reference opens. Both runners check Y=[2] on every run and print the route
 and native nanoseconds. Check the reported providers when comparing devices.
 Automatic placement, thermal conditions, SDK builds and latency can differ.
+
+To replay a downloaded model, open the default Hub file in **Models**,
+install it, inspect it and use the same comparison with unedited inputs.
+For **Replay · mnist-zero-v1**, provide a separate local copy of
+[MNIST-12](https://huggingface.co/onnxmodelzoo/mnist-12/blob/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5/mnist-12.onnx)
+alongside the exported report. The check never downloads models.
+
+```bash
+export NXRT_REPLAY_REPORT="$PWD/report.json" NXRT_REPLAY_MNIST="$PWD/mnist-12.onnx"
+mobile/apple/check-ios.sh --simulator
+ANDROID_SERIAL=emulator-5554 mobile/android/check-maven.sh
+```
+
+The host stages only the 26,143-byte file matching the [catalog pin](catalog/mnist.json).
+The runners feed Float32 zeros to `Input3` with shape [1, 1, 28, 28] and
+check all ten `Plus214_Output_0` scores on every run against independent
+ONNX Runtime 1.32.0 CPU output (absolute tolerance 1e-5). The optional
+Android fixture adds 26 KB before compression to SDK test APKs. Leave the
+variables unset for baseline package size checks.
 
 Reports for edited inputs, media or other models omit the recipe. Unsupported
 configurations fail before the build. No report content supplies a model path,

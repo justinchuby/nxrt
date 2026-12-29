@@ -3,7 +3,6 @@
 # simulator UDID or --simulator to also run it. The device executable remains unsigned.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-replay=$(python3 mobile/replay.py)
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 simulator=${1:-}
 if [[ $# -gt 2 || "$simulator" == --playground || ( $# -eq 2 && ( "${2:-}" != --playground || -z "$simulator" ) ) ]]; then
@@ -21,6 +20,9 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
+replay=$(python3 mobile/replay.py "$work")
+model="$PWD/mobile/native/external.nxrtpackage"
+if [[ "$replay" == *-mnist ]]; then model="$work/mnist-12.onnx"; fi
 if [[ "$simulator" == --simulator ]]; then
     xcrun simctl list devices available -j > "$work/devices.json"
     selection=$(python3 - "$work/devices.json" <<'PYTHON'
@@ -105,7 +107,7 @@ for platform in iphoneos iphonesimulator; do
                 "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json" | tee "$dir/result"
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
             if [[ "$variant" == core ]]; then
-                xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$PWD/mobile/native/external.nxrtpackage" | tee "$dir/replay"
+                xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" | tee "$dir/replay"
                 grep -qx 'NXRT replay passed' "$dir/replay"
             fi
             if [[ "$variant" == hub ]]; then

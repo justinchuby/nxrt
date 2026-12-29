@@ -116,6 +116,7 @@ extension PlaygroundUITests {
     if !run.isHittable { app.swipeUp() }
     run.tap()
     let output = app.staticTexts["modelResult"]
+    if !output.waitForExistence(timeout: 2) { app.swipeUp(velocity: .slow) }
     XCTAssertTrue(output.waitForExistence(timeout: 15), app.debugDescription)
     XCTAssertTrue(output.label.contains("Device · cpu:0"))
     XCTAssertTrue(output.label.contains("Plus214_Output_0 · [1, 10] · 40 bytes"))
@@ -153,12 +154,17 @@ extension PlaygroundUITests {
     XCTAssertTrue(app.buttons["Library (1)"].waitForExistence(timeout: 5))
     inspect.tap()
     XCTAssertTrue(app.staticTexts["IR 7 · opset 12"].waitForExistence(timeout: 5))
-    if !run.isHittable { app.swipeUp() }
-    run.tap()
+    let compare = app.buttons["Compare 5 runs with CPU"]
+    if !compare.isHittable { app.swipeUp() }
+    compare.tap()
+    if !output.waitForExistence(timeout: 2) { app.swipeUp(velocity: .slow) }
     XCTAssertTrue(output.waitForExistence(timeout: 15))
     XCTAssertTrue(output.label.contains("Plus214_Output_0 · [1, 10] · 40 bytes"))
-    app.swipeDown()
+    if !timings.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(timings.waitForExistence(timeout: 15), app.debugDescription)
+    XCTAssertTrue(timings.label.contains("Replay · mnist-zero-v1"), timings.label)
     let delete = app.buttons["Delete from Models"]
+    for _ in 0..<3 where !delete.isHittable { app.swipeDown() }
     XCTAssertTrue(delete.waitForExistence(timeout: 5) && delete.isEnabled, app.debugDescription)
     delete.tap()
     XCTAssertTrue(resolve.waitForExistence(timeout: 5), app.debugDescription)
