@@ -328,10 +328,13 @@ fn centered_statistics(
     };
     let sq = builder.unary(Unary::Square, &centered)?;
     let var = builder.reduce(crate::drift::builder::Reduction::Mean, &sq, mask)?;
+    Ok((centered, standard_deviation(builder, &var, eps)?, mean))
+}
+
+fn standard_deviation(builder: &mut Builder, variance: &Value, eps: f32) -> Result<Value> {
     let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
-    let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
-    let std = builder.unary(Unary::Sqrt, &var_eps)?;
-    Ok((centered, std, mean))
+    let var_eps = builder.binary(Binary::Add, variance, &eps_c)?;
+    builder.unary(Unary::Sqrt, &var_eps)
 }
 
 fn normalize_centered(
