@@ -383,9 +383,13 @@ impl NativeDecoderTurnParticipant {
                 self.baseline = undo;
                 Ok(true)
             }
+            // The payload reservation reports MemoryError directly. A
+            // descriptor admission may wrap it in a process-manager error.
             Err(error)
                 if matches!(
-                    error.downcast_ref::<MemoryError>(),
+                    error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<MemoryError>()),
                     Some(
                         MemoryError::TierExhausted { .. }
                             | MemoryError::CapacityUnavailable { .. }
@@ -393,7 +397,7 @@ impl NativeDecoderTurnParticipant {
                     )
                 ) =>
             {
-                tracing::debug!(%error, "keep live prefix when replacement undo cannot be funded");
+                tracing::debug!(%error, "skip recurrent checkpoint when replacement undo cannot be funded");
                 Ok(false)
             }
             Err(error) => Err(error),

@@ -301,11 +301,21 @@ later session in the same scope can reuse the new checkpoint. Cancellation
 can warm RAM from SSD but cannot publish the private checkpoint. Editing
 token five invalidates the six-token block even if the suffix still matches.
 
+What if a seven-token recurrent checkpoint also exists? The engine prefers
+it over the six-token block. If it cannot reserve rollback space before
+installing that checkpoint, it tries complete RAM or SSD blocks at or
+below seven that improve on the live prefix. A block can fit when the
+checkpoint cannot because the CPU decoder can sometimes
+[append into spare capacity](#storage-and-publication). You can keep using
+the same `semantic_prefix_len`. The engine never retries a longer block it
+already rejected. Errors while installing a selected recurrent checkpoint
+still abort the turn.
+
 Check `result.prefix_cache_hit_len` for the request. Compare
 `engine.recurrent_prefix_cache_stats()` and `engine.tiered_prefix_cache_stats()`
 before and after a turn to see which store supplied rows. Counters include
-work performed on cancelled turns. Try both cases locally without a model
-download. Expect two passing tests.
+work performed on cancelled turns. Try the [three selection cases](validation/state-kv/README.md#check-tiered-prefix-recovery)
+locally without a model download. Expect three passing tests.
 
 ```sh
 bazelisk test //:nxrt-engine-test \
