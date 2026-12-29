@@ -13,7 +13,7 @@ pub(super) enum Profile {
 }
 impl Profile {
     pub(super) fn parse(class: &str) -> Option<Self> {
-        Some(match class {
+        Some(match recipe::base_class(class) {
             "StableDiffusion3Pipeline" => Self::Sd3,
             "AuraFlowPipeline" => Self::Aura,
             "PixArtAlphaPipeline" => Self::PixArtAlpha,

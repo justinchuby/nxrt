@@ -15,7 +15,18 @@ fn clip(root: &Path, cfg: &Value, limits: Limits, vocab_size: u64) -> Result<(Va
         cfg["do_lower_case"] == true && cfg["add_prefix_space"] == false,
         "expected lowercase CLIP byte BPE without a prefix space"
     );
-    let vocab: BTreeMap<String, u32> = read_json(&root.join("vocab.json"), limits)?;
+    let serialized = root.join("tokenizer.json");
+    let mut backend = if cfg["backend"] == "tokenizers" || !root.join("vocab.json").try_exists()? {
+        Some(read_json::<Value>(&serialized, limits)?)
+    } else {
+        None
+    };
+    let vocab: BTreeMap<String, u32> = if let Some(doc) = &mut backend {
+        ensure!(doc["model"]["type"] == "BPE", "expected CLIP byte BPE");
+        serde_json::from_value(doc["model"]["vocab"].take()).context("invalid CLIP vocabulary")?
+    } else {
+        read_json(&root.join("vocab.json"), limits)?
+    };
     let ids = vocab.values().copied().collect::<BTreeSet<_>>();
     ensure!(
         vocab.len() == ids.len()
@@ -37,6 +48,56 @@ fn clip(root: &Path, cfg: &Value, limits: Limits, vocab_size: u64) -> Result<(Va
             .with_context(|| format!("missing CLIP token {key}"))
     };
     let (start, end, padding) = (id(bos)?, id(eos)?, id(pad)?);
+    let check_pair = |a: &str, b: &str| -> Result<()> {
+        ensure!(
+            vocab.contains_key(a)
+                && vocab.contains_key(b)
+                && vocab.contains_key(&format!("{a}{b}")),
+            "merge pair {a:?} {b:?} disagrees with the CLIP vocabulary"
+        );
+        Ok(())
+    };
+    if let Some(mut doc) = backend {
+        let processor = &doc["post_processor"];
+        ensure!(
+            processor["type"] == "RobertaProcessing"
+                && processor["cls"] == json!([bos, start])
+                && processor["sep"] == json!([eos, end])
+                && doc["model"]["unk_token"] == eos
+                && doc["model"]["end_of_word_suffix"] == "</w>"
+                && doc["model"]["dropout"].is_null(),
+            "unsupported CLIP BPE or special token processing"
+        );
+        for item in doc["added_tokens"]
+            .as_array()
+            .context("expected CLIP added tokens")?
+        {
+            let word = item["content"]
+                .as_str()
+                .context("invalid CLIP added token")?;
+            ensure!(
+                item["id"].as_u64() == Some(u64::from(id(word)?)),
+                "inconsistent CLIP added token ID"
+            );
+        }
+        for pair in doc["model"]["merges"]
+            .as_array()
+            .context("expected CLIP BPE merges")?
+        {
+            let (a, b) = if let Some(line) = pair.as_str() {
+                line.split_once(' ').context("expected a CLIP merge pair")?
+            } else {
+                let Some([Value::String(a), Value::String(b)]) = pair.as_array().map(Vec::as_slice)
+                else {
+                    bail!("expected a CLIP merge pair")
+                };
+                (a.as_str(), b.as_str())
+            };
+            check_pair(a, b)?;
+        }
+        doc["model"]["vocab"] = serde_json::to_value(vocab)?;
+        return Ok((doc, padding, pad.to_owned()));
+    }
     let raw = read_bytes(&root.join("merges.txt"), limits)?;
     let mut lines = std::str::from_utf8(&raw)?.lines();
     ensure!(
@@ -46,12 +107,7 @@ fn clip(root: &Path, cfg: &Value, limits: Limits, vocab_size: u64) -> Result<(Va
     let mut merges = Vec::new();
     for line in lines.filter(|l| !l.is_empty()) {
         let (a, b) = line.split_once(' ').context("expected a CLIP merge pair")?;
-        ensure!(
-            vocab.contains_key(a)
-                && vocab.contains_key(b)
-                && vocab.contains_key(&format!("{a}{b}")),
-            "merge pair {line:?} disagrees with the CLIP vocabulary"
-        );
+        check_pair(a, b)?;
         merges.push([a, b]);
     }
     let special = |(word, id)| json!({"id":id,"content":word,"single_word":false,"lstrip":false,"rstrip":false,"normalized":true,"special":true});

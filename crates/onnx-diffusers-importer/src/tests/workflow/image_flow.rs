@@ -493,6 +493,17 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             assert_eq!(rgb(&mut edit, source()?)?, edited);
             assert_eq!(latent.component_invocations()["transformer"], 1);
         }
+        if sd3 {
+            let mut saved = index.clone();
+            saved["_class_name"] = json!("StableDiffusion3Img2ImgPipeline");
+            write(p, "model_index.json", saved);
+            assert_edit_defaults(&build(None)?, 0.6, 7.);
+            assert_edit_defaults(
+                &build_mode(Some(2.), NoiseInput::ImageEdit { strength: 0.5 })?,
+                0.5,
+                2.,
+            );
+        }
         index[if sd3 { "tokenizer_3" } else { "tokenizer" }] =
             json!(["transformers", "CLIPTokenizer"]);
         write(p, "model_index.json", index);

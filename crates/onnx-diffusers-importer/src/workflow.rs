@@ -248,7 +248,7 @@ pub fn import_diffusers(
 pub fn import_with_audio_limit(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
-    options: TokenPipelineOptions,
+    mut options: TokenPipelineOptions,
     max_audio_samples: Option<usize>,
 ) -> Result<ModelArtifact<WeightStore>> {
     #[derive(Deserialize)]
@@ -261,6 +261,18 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    if let Some(edit) = recipe::edit_defaults(class) {
+        if matches!(options.noise, NoiseInput::Supplied) {
+            options.noise = NoiseInput::ImageEdit {
+                strength: edit.strength,
+            };
+        }
+        ensure!(
+            options.noise.edit().is_some(),
+            "{class} requires RGB or latent editing"
+        );
+        options.guidance_scale = options.guidance_scale.or(edit.guidance);
+    }
     if image_flow::Profile::parse(class).is_some() {
         return image_flow::assemble(root, image_flow::Captions::Pipeline, admission, options);
     }
