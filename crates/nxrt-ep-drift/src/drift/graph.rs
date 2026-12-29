@@ -170,6 +170,7 @@ static SPARSE_INDEXED_ATTENTION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
 #[cfg(test)]
 pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
     let (executable, index_status, _, _) = compile_graph(
+        &|_| false,
         device,
         graph,
         crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
@@ -2946,6 +2947,7 @@ pub(super) fn needs_shape_folding(graph: &Graph) -> bool {
 }
 
 fn compile_graph(
+    shifted_filters: &dyn Fn(usize) -> bool,
     device: &Device,
     graph: &Graph,
     chunk_limit: usize,
@@ -3743,7 +3745,7 @@ fn compile_graph(
                 values.insert(id, logical);
                 continue;
             }
-            let descriptor = match recurrent_layouts
+            let mut descriptor = match recurrent_layouts
                 .get(&id)
                 .or_else(|| flat_cache_layouts.get(&id))
                 .copied()
@@ -3752,6 +3754,15 @@ fn compile_graph(
                 Some(descriptor) => descriptor,
                 None => tensor(graph, id)?,
             };
+            if !half_conv_casts.is_empty()
+                && shifted_filters(slot)
+                && private_half_filter(graph, id)
+                && let [1, 1, 1, words] = descriptor.shape()
+                && let Some(padded) = words.checked_add(4)
+            {
+                descriptor = Tensor::new([1, 1, 1, padded], Scalar::I32)?;
+                descriptor.half_prefix = true;
+            }
             bindings.push((slot, 0..descriptor.bytes));
             let input = if private_matrix_rhs(graph, id) {
                 builder.matrix_input(descriptor)?
@@ -12832,6 +12843,43 @@ fn half_conv_cast_input(graph: &Graph, value: ValueId) -> Option<(ValueId, DataT
     Some((*raw_id, raw_dtype))
 }
 
+// A two-byte prefix aligns the binding. Round the port up by one
+// int4 so the backend can use the original slab without repacking.
+// Only the logical half elements are addressed by the filter shader.
+fn filter_window(range: &std::ops::Range<usize>, backing: usize) -> Option<std::ops::Range<usize>> {
+    let start = range.start.checked_sub(2)?;
+    let end = range.end.checked_add(14)?;
+    (!range.is_empty()
+        && start.is_multiple_of(4)
+        && range.len().is_multiple_of(16)
+        && end <= backing)
+        .then_some(start..end)
+}
+
+fn can_shift_filter(input: &TensorView<'_>) -> bool {
+    if !matches!(input.dtype, DataType::Float16 | DataType::BFloat16) {
+        return false;
+    }
+    let Some(backing) = input.mapped_source() else {
+        return false;
+    };
+    imported_range(backing, input.data_ptr(), input.byte_size())
+        .is_ok_and(|range| filter_window(&range, backing.len()).is_some())
+}
+
+fn private_half_filter(graph: &Graph, id: ValueId) -> bool {
+    let uses = graph.uses(id);
+    if uses.is_empty() || graph.outputs().contains(&id) {
+        return false;
+    }
+    uses.iter().all(|&(node, slot)| {
+        let [Some(out)] = graph.node(node).outputs() else {
+            return false;
+        };
+        slot == 0 && half_conv_weight_source(graph, *out).is_some_and(|(raw, _)| raw == id)
+    })
+}
+
 fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
     let (raw_id, raw_dtype) = half_conv_cast_input(graph, value)?;
     let uses = graph.uses(value);
@@ -15400,12 +15448,17 @@ impl Kernel for SymbolicGraph {
                 inputs: inputs.iter().map(|input| input.shape.to_vec()).collect(),
                 decode_past,
                 kernel: {
-                    let mut kernel = prepare_graph_kernel(
+                    let shifted = |slot: usize| {
+                        self.constants.get(slot) == Some(&true)
+                            && inputs.get(slot).is_some_and(can_shift_filter)
+                    };
+                    let mut kernel = prepare_with_filters(
                         device,
                         &graph,
                         self.chunk_limit,
                         &aliased_outputs,
                         self.row_compiler.as_ref(),
+                        &shifted,
                     )?;
                     kernel.set_profile_constants(&self.constants)?;
                     kernel
@@ -15617,6 +15670,24 @@ fn prepare_graph_kernel(
     aliased_outputs: &[bool],
     row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<GraphKernel> {
+    prepare_with_filters(
+        device,
+        graph,
+        chunk_limit,
+        aliased_outputs,
+        row_compiler,
+        &|_| false,
+    )
+}
+
+fn prepare_with_filters(
+    device: Device,
+    graph: &Graph,
+    chunk_limit: usize,
+    aliased_outputs: &[bool],
+    row_compiler: Option<&RowIndexCompiler>,
+    shifted_filters: &dyn Fn(usize) -> bool,
+) -> Result<GraphKernel> {
     let capabilities = device.info()?.capabilities;
     if !whole_graph_capable(capabilities) {
         return Err(invalid(
@@ -15660,13 +15731,14 @@ fn prepare_graph_kernel(
             (graph, aliased_outputs)
         };
     let (executable, index_status, bindings, row_bindings) = compile_graph(
+        shifted_filters,
         &device,
         compile_target,
         chunk_limit,
         compile_aliased,
         row_compiler,
     )?;
-    let staged_inputs: Vec<_> = input_shapes
+    let mut staged_inputs: Vec<_> = input_shapes
         .iter()
         .zip(&input_bytes)
         .map(|((dtype, _), &bytes)| {
@@ -15686,6 +15758,17 @@ fn prepare_graph_kernel(
             if range.start != 0 || bytes.checked_mul(4) != Some(range.end) {
                 return Err(invalid(
                     "whole graph BOOL inputs require one word per element",
+                ));
+            }
+            continue;
+        }
+        if executable.inputs[port].half_prefix {
+            if range.start != 0
+                || bytes.checked_add(16) != Some(range.end)
+                || !bytes.is_multiple_of(16)
+            {
+                return Err(invalid(
+                    "shifted half filter requires a padded full-vector port",
                 ));
             }
             continue;
@@ -15726,6 +15809,11 @@ fn prepare_graph_kernel(
     } else {
         Vec::new()
     };
+    // If a mapped filter is rebound to plain host data the wire port
+    // includes padding and must never borrow that shorter host slice.
+    for ((slot, _), port) in bindings.iter().zip(&executable.inputs) {
+        staged_inputs[*slot] |= port.half_prefix;
+    }
     let weight_inputs = graph
         .inputs()
         .iter()
@@ -16319,14 +16407,21 @@ impl Kernel for GraphKernel {
                 slot.0 = remap[slot.0];
             }
         }
-        // SafeTensors payloads, including UINT32, may start between GPU words.
-        // Keep the exact bytes in resident staging if any port for this slot
-        // cannot bind its subrange directly. Never shift a weight boundary.
+        // Revalidate the physical window on every binding. A cached profile
+        // can also run with a different mapping or an ordinary host slice.
         for ((slot, part), port) in self.bindings.iter().zip(&executable.inputs) {
-            if let Some((_, whole)) = &imported[*slot]
-                && !(whole.start + part.start).is_multiple_of(port.element_bytes())
-            {
-                imported[*slot] = None;
+            if let Some((idx, whole)) = &mut imported[*slot] {
+                if port.half_prefix {
+                    if let Some(window) =
+                        filter_window(whole, mappings[*idx].1.source.bytes().len())
+                    {
+                        *whole = window;
+                    } else {
+                        imported[*slot] = None;
+                    }
+                } else if !(whole.start + part.start).is_multiple_of(port.element_bytes()) {
+                    imported[*slot] = None;
+                }
             }
         }
         let can_borrow_host = device.can_borrow_host();
@@ -16376,6 +16471,7 @@ impl Kernel for GraphKernel {
             if constant_resident[port] && staging.is_some() {
                 continue;
             }
+            let prefix = usize::from(executable.inputs[port].half_prefix) * 2;
             let size = range.len();
             staged_input_bytes += size;
             if self.weight_inputs[*slot] {
@@ -16391,7 +16487,7 @@ impl Kernel for GraphKernel {
             } else {
                 let end = range.end.min(self.input_bytes[*slot]);
                 // SAFETY: compilation validated the host range. Its only
-                // wire expansion is half-word padding or BOOL widening.
+                // wire expansions are half padding and BOOL widening.
                 unsafe {
                     std::slice::from_raw_parts(
                         inputs[*slot].data_ptr::<u8>().add(range.start),
@@ -16408,7 +16504,9 @@ impl Kernel for GraphKernel {
                 constant_resident[port] = self.constants[*slot];
                 continue;
             }
-            let (data, padding) = buffer.host_bytes()?.split_at_mut(bytes.len());
+            let (start, rest) = buffer.host_bytes()?.split_at_mut(prefix);
+            start.fill(0);
+            let (data, padding) = rest.split_at_mut(bytes.len());
             if self.constants[*slot] && self.weight_inputs[*slot] {
                 transfer::stage_weight(data, bytes);
             } else {
@@ -20506,9 +20604,27 @@ fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
         [2, 32, 5, 64],
         [4, 32, 3, 96],
     ] {
-        check_bfloat_filter(shape)?;
+        check_bfloat_filter(shape, false)?;
+        check_bfloat_filter(shape, true)?;
     }
     Ok(())
+}
+
+#[test]
+fn filter_window_stays_inside_the_certified_backing() {
+    assert_eq!(filter_window(&(6..38), 52), Some(4..52));
+    assert_eq!(filter_window(&(2..18), 32), Some(0..32));
+    for (range, size) in [
+        (6..38, 51),
+        (0..16, 32),
+        (1..17, 32),
+        (2..2, 32),
+        (2..10, 32),
+        (4..20, 34),
+        (usize::MAX - 17..usize::MAX - 1, usize::MAX),
+    ] {
+        assert_eq!(filter_window(&range, size), None);
+    }
 }
 
 #[test]
@@ -20543,6 +20659,11 @@ fn fusion_reuses_half_filter_and_bias_only_for_compatible_consumers() {
         y = next;
     }
     graph.set_outputs(vec![y]);
+    assert!(private_half_filter(&graph, weight));
+    assert!(!private_half_filter(&graph, bias));
+    graph.add_output(weight);
+    assert!(!private_half_filter(&graph, weight));
+    graph.set_outputs(vec![y]);
     let sources = half_conv_weight_casts(&graph);
     assert_eq!(sources.get(&w), Some(&weight));
     assert_eq!(sources.get(&b), Some(&bias));
@@ -20558,10 +20679,11 @@ fn fusion_reuses_half_filter_and_bias_only_for_compatible_consumers() {
     ));
     graph.set_outputs(vec![y, exposed]);
     assert!(half_conv_weight_casts(&graph).is_empty());
+    assert!(!private_half_filter(&graph, weight));
 }
 
 #[cfg(test)]
-fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
+fn check_bfloat_filter(shape: [usize; 4], shifted: bool) -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{Attribute, DeviceId, static_shape};
     let strides = nxrt_ir::compute_contiguous_strides(&shape)?;
@@ -20591,7 +20713,23 @@ fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
     let path =
         std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| anyhow::anyhow!("select Metal"))?;
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(backend.primitive_api.clone(), &g)?;
+    // Reuse a profile compiled for a shifted mapping with plain host
+    // bytes. Its fallback must initialize both ends of the padded port.
+    let kernel: Box<dyn Kernel> = if shifted {
+        let device = Device::open_device(backend.primitive_api.clone(), 0)?;
+        let kernel = prepare_with_filters(
+            device,
+            &g,
+            crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+            &[],
+            None,
+            &|slot| slot == 1,
+        )?;
+        assert!(kernel.staged_inputs[1]);
+        Box::new(kernel)
+    } else {
+        prepare(backend.primitive_api.clone(), &g)?
+    };
     // Identity filter. The increment disappears when rounded to BF16.
     let input = (0..shape.iter().product::<usize>())
         .map(|i| 1.0f32 + (i % 503) as f32 / 512.0)

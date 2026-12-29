@@ -35,6 +35,8 @@ pub(crate) struct Tensor {
     pub(super) bytes: usize,
     // A hint to attempt a certified import. The backend checks actual strides.
     pub(super) matrix_import_candidate: bool,
+    // A raw half filter may start one half after the aligned binding.
+    pub(super) half_prefix: bool,
     scalar: Scalar,
 }
 
@@ -64,6 +66,7 @@ impl Tensor {
             },
             bytes,
             matrix_import_candidate: false,
+            half_prefix: false,
             scalar,
         })
     }
@@ -130,6 +133,10 @@ pub(crate) struct Value {
 }
 
 impl Value {
+    pub(crate) fn half_prefix(&self) -> bool {
+        self.tensor.half_prefix
+    }
+
     pub(crate) fn shape(&self) -> [i32; 4] {
         self.tensor.shape()
     }
