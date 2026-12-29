@@ -129,6 +129,42 @@ Hub downloads on the same volume. Pass a throwing `checkCancelled` callback
 for cancellation and a `progress` callback for received and expected bytes.
 The expected count may be unknown.
 
+## Manage an offline library
+
+Use one trusted app-private directory per library, owned by one process.
+Create a fresh staging directory directly inside it. After verifying the
+payload, use `publish` to admit its logical size and rename it into place.
+A rejected stage stays with the caller for retry or cleanup.
+
+Use `ai.nxrt.ModelStore` on an I/O worker. Its suspend callbacks require only
+the Kotlin standard library. Supply a cancellation check before publication.
+
+```kotlin
+ModelStore.setLimit(directory, 512L * 1024 * 1024)
+val root = ModelStore.publish(stage) { task.ensureActive() }
+val installed = ModelStore.roots(directory)
+val result = ModelStore.withLease(root) {
+    runAndCloseSession(root)
+}
+ModelStore.remove(root)
+```
+
+Here `task` is the calling coroutine's `currentCoroutineContext()` when using
+kotlinx.coroutines.
+
+Keep every session and file mapping inside the lease. Removal hides an
+installation immediately and rejects new leases. Files and quota remain
+until the last reader and writer exit. Listing roots retries interrupted
+deletions. For a custom installer, allocate a fresh `destination` and use
+`reserving` for the entire transfer and atomic rename. A second writer for
+the same destination fails. Never reuse a removed path.
+
+`budget` counts reservations plus visible top-level payload files, including
+files pending deletion. Hidden files, subdirectories and the store records
+`title`, `hub.json`, `group.json`, `pending.json` and `download.json` are excluded.
+Keep payloads at the top level. Check temporary space and physical capacity
+separately. The store does not validate model contents or evict automatically.
+
 ## Optional public Hub files
 
 Choose `nxrt-hub-release.aar` instead of the core AAR for the same Session API

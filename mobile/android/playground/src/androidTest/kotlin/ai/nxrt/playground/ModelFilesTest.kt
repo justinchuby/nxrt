@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.ModelStore
 import ai.nxrt.Session
 import ai.nxrt.Tensor
 import androidx.test.platform.app.InstrumentationRegistry
@@ -34,12 +35,12 @@ class ModelFilesTest {
         try {
             val model = File(root, "relu.onnx.textproto")
             context.assets.open(model.name).use { src -> model.outputStream().use { src.copyTo(it) } }
-            ModelFiles.withLease(root) {
-                ModelFiles.withLease(root) {
-                    ModelFiles.remove(root)
-                    assertTrue(ModelFiles.roots(directory).isEmpty())
+            ModelStore.withLease(root) {
+                ModelStore.withLease(root) {
+                    ModelStore.remove(root)
+                    assertTrue(ModelStore.roots(directory).isEmpty())
                     try {
-                        ModelFiles.withLease(root) { fail("Admitted a new reader") }
+                        ModelStore.withLease(root) { fail("Admitted a new reader") }
                         fail("Missing removal error")
                     } catch (_: IllegalStateException) {}
                 }
@@ -55,6 +56,56 @@ class ModelFilesTest {
         }
     }
 
+    @Test fun publishAfterQuotaAdmission() = runBlocking {
+        val directory = File(context.cacheDir, UUID.randomUUID().toString())
+        val stage = File(directory, "staging")
+        check(stage.mkdirs())
+        try {
+            File(stage, "model.onnx").writeText("abc")
+            ModelStore.setLimit(directory, 2)
+            check(runCatching { ModelStore.publish(stage) }.isFailure)
+            check(ModelStore.roots(directory).isEmpty())
+            ModelStore.setLimit(directory, 3)
+            val root = ModelStore.publish(stage)
+            check(ModelStore.roots(directory).single() == root)
+            check(runCatching { ModelStore.publish(root) }.isFailure)
+            val data = ModelStore.withLease(root) {
+                ModelStore.remove(root)
+                File(root, "model.onnx").readText()
+            }
+            assertEquals("abc", data)
+            assertEquals(0L, ModelStore.budget(directory).charged)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun deletionDrainsWriter() = runBlocking {
+        val directory = File(context.cacheDir, UUID.randomUUID().toString())
+        val root = ModelStore.destination(directory)
+        check(root.mkdirs())
+        val alias = File(directory, "alias")
+        try {
+            java.nio.file.Files.createSymbolicLink(alias.toPath(), directory.toPath())
+            val other = File(alias, root.name)
+            ModelStore.setLimit(directory, 5)
+            val result = ModelStore.reserving(root, 5) {
+                val conflict = runCatching { ModelStore.reserving(other, 0) { fail("Duplicate writer") } }
+                check(conflict.exceptionOrNull() is IllegalStateException)
+                ModelStore.remove(other)
+                check(ModelStore.roots(directory).isEmpty() && root.exists())
+                assertEquals(5L, ModelStore.budget(alias).charged)
+                42
+            }
+            assertEquals(42, result)
+            assertFalse(root.exists())
+            assertEquals(0L, ModelStore.budget(directory).charged)
+        } finally {
+            java.nio.file.Files.deleteIfExists(alias.toPath())
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun quotaReservationsAndDeletion() = runBlocking {
         val directory = File(context.cacheDir, UUID.randomUUID().toString())
         val root = File(directory, "ModelLab-${UUID.randomUUID()}")
@@ -63,32 +114,32 @@ class ModelFilesTest {
         try {
             File(root, "local.onnx").writeText("abc")
             File(root, "title").writeText("metadata")
-            ModelFiles.setLimit(directory, 8)
-            assertEquals(ModelFiles.Budget(3, 8), ModelFiles.budget(directory))
+            ModelStore.setLimit(directory, 8)
+            assertEquals(ModelStore.Budget(3, 8), ModelStore.budget(directory))
             val admitted = CompletableDeferred<Unit>()
             val writer = launch {
-                ModelFiles.reserving(root, 5) {
+                ModelStore.reserving(root, 5) {
                     File(root, "weights.bin").writeText("ab")
                     admitted.complete(Unit)
                     awaitCancellation()
                 }
             }
             withTimeout(5000) { admitted.await() }
-            assertEquals(8L, ModelFiles.budget(directory).charged)
+            assertEquals(8L, ModelStore.budget(directory).charged)
             try {
-                ModelFiles.reserving(other, 1) { fail("Overcommit") }
+                ModelStore.reserving(other, 1) { fail("Overcommit") }
                 fail("Missing quota error")
             } catch (_: IllegalStateException) {}
             writer.cancelAndJoin()
-            assertEquals(5L, ModelFiles.budget(directory).charged)
-            ModelFiles.withLease(root) {
-                ModelFiles.remove(root)
-                assertEquals(5L, ModelFiles.budget(directory).charged)
-                assertThrows(IllegalStateException::class.java) { ModelFiles.setLimit(directory, 4) }
+            assertEquals(5L, ModelStore.budget(directory).charged)
+            ModelStore.withLease(root) {
+                ModelStore.remove(root)
+                assertEquals(5L, ModelStore.budget(directory).charged)
+                assertThrows(IllegalStateException::class.java) { ModelStore.setLimit(directory, 4) }
             }
-            ModelFiles.reserving(other, 8) {}
-            ModelFiles.setLimit(directory, null)
-            assertEquals(ModelFiles.Budget(0, null), ModelFiles.budget(directory))
+            ModelStore.reserving(other, 8) {}
+            ModelStore.setLimit(directory, null)
+            assertEquals(ModelStore.Budget(0, null), ModelStore.budget(directory))
         } finally {
             directory.deleteRecursively()
         }
@@ -101,19 +152,19 @@ class ModelFilesTest {
         try {
             val admitted = CompletableDeferred<Unit>()
             val reader = launch {
-                ModelFiles.withLease(root) {
+                ModelStore.withLease(root) {
                     admitted.complete(Unit)
                     awaitCancellation()
                 }
             }
             withTimeout(5000) { admitted.await() }
-            ModelFiles.remove(root)
+            ModelStore.remove(root)
             assertTrue(root.isDirectory)
             reader.cancelAndJoin()
             assertFalse(root.exists())
             check(root.mkdir())
             check(File(directory, ".delete-ModelLab").createNewFile())
-            assertTrue(ModelFiles.roots(directory).isEmpty())
+            assertTrue(ModelStore.roots(directory).isEmpty())
             assertTrue(directory.list()!!.isEmpty())
         } finally {
             directory.deleteRecursively()

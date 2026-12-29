@@ -26,3 +26,26 @@ import Testing
   #expect(try Data(contentsOf: copy) == data)
   #expect(try Data(contentsOf: file) == data)
 }
+
+@Test func modelStorePublishesAfterQuotaAdmission() async throws {
+  let store = ModelStore.shared
+  let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  let stage = directory.appendingPathComponent("staging", isDirectory: true)
+  try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  try Data("abc".utf8).write(to: stage.appendingPathComponent("model.onnx"))
+  try await store.setLimit(2, in: directory)
+  await #expect(throws: ModelStoreError.self) { try await store.publish(stage) }
+  #expect(try await store.roots(in: directory).isEmpty)
+  try await store.setLimit(3, in: directory)
+  let root = try await store.publish(stage)
+  let listed = try await store.roots(in: directory)
+  #expect(listed == [root])
+  await #expect(throws: ModelStoreError.self) { try await store.publish(root) }
+  let data = try await store.withLease(root) {
+    try await store.remove(root)
+    return try Data(contentsOf: root.appendingPathComponent("model.onnx"))
+  }
+  #expect(data == Data("abc".utf8))
+  #expect(try await store.budget(directory).charged == 0)
+}

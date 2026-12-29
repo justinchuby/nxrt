@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.ModelStore
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubSelection
 import ai.nxrt.StagingPolicy
@@ -8,7 +9,6 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.MessageDigest
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -78,8 +78,8 @@ internal class Downloads(private val directory: File) {
         require(files.size <= 2)
         checkBudget(files, budget)
         val selection = HubSelection(pin, companions, budget)
-        val dest = File(directory, "ModelLab-${UUID.randomUUID()}")
-        return ModelFiles.reserving(dest, selection.bytes) {
+        val dest = ModelStore.destination(directory)
+        return ModelStore.reserving(dest, selection.bytes) {
             transfer(selection, dest, progress)
         }
     }

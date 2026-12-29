@@ -30,7 +30,7 @@ private struct Entry: Identifiable, Sendable {
     return Library.localFile(in: id)
   }
 
-  func delete() async throws { try await ModelFiles.shared.remove(id) }
+  func delete() async throws { try await ModelStore.shared.remove(id) }
 }
 
 private enum Library {
@@ -62,7 +62,7 @@ private enum Library {
 
   // Only committed directories appear here. ModelLab is the original single install.
   // Serialize descriptor reads and pending group recovery with deletion.
-  static func entries(_ files: isolated ModelFiles = .shared) throws -> [Entry] {
+  static func entries(_ files: isolated ModelStore = .shared) throws -> [Entry] {
     let fm = FileManager.default
     try fm.createDirectory(at: directory, withIntermediateDirectories: true)
     var entries: [Entry] = []
@@ -124,7 +124,7 @@ private enum Library {
     if let free = availableBytes(), free < required {
       throw LabError("Free at least \(required - free) more bytes to install weights.")
     }
-    try await ModelFiles.shared.reserving(root, adding: total) { [missing] in
+    try await ModelStore.shared.reserving(root, adding: total) { [missing] in
       progress.totalUnitCount = Int64(total)
       let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
       var completed: Int64 = 0
@@ -179,9 +179,8 @@ private enum Library {
   }
 
   private static func publish(_ source: any ModelSource, as name: String, budget: UInt64) async throws -> URL {
-    let root = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
     let fm = FileManager.default
-    let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    let stage = directory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: stage, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: stage) }
     var staging = stage
@@ -202,12 +201,7 @@ private enum Library {
     if file.path != target.path { try fm.moveItem(at: file, to: target) }
     try Data(source.filename.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
     try Task.checkCancellation()
-    let bytes = try await ModelFiles.shared.payload(stage)
-    try await ModelFiles.shared.reserving(root, adding: bytes) {
-      try Task.checkCancellation()
-      try FileManager.default.moveItem(at: stage, to: root)
-    }
-    return root
+    return try await ModelStore.shared.publish(stage)
   }
 
   static func storedPlan(in root: URL) throws -> HubArtifact? {
@@ -342,7 +336,7 @@ struct Models: View {
   @State private var filename = "mnist-12.onnx"
   @State private var storage = ""
   @State private var preview: (descriptor: Data, text: String)?
-  @State private var budget: ModelFiles.Budget?
+  @State private var budget: ModelStore.Budget?
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
   @State private var selected: Entry?
@@ -715,14 +709,14 @@ struct Models: View {
   }
 
   private func changeQuota(_ limit: UInt64?) {
-    start { try await ModelFiles.shared.setLimit(limit, in: Library.directory) }
+    start { try await ModelStore.shared.setLimit(limit, in: Library.directory) }
   }
 
   private func refresh(preferred: URL? = nil) async throws {
     let items = try await Library.entries()
     pending = try await Downloads.shared.list()
     entries = items
-    budget = try? await ModelFiles.shared.budget(Library.directory)
+    budget = try? await ModelStore.shared.budget(Library.directory)
     select(items.first { $0.id == preferred } ?? items.first)
   }
 
@@ -1007,7 +1001,7 @@ struct Models: View {
     let root = entry.id
     start {
       guard root == selected?.id else { throw LabError("Select a saved model.") }
-      try await ModelFiles.shared.withLease(root, operation)
+      try await ModelStore.shared.withLease(root, operation)
     }
   }
 
@@ -1021,7 +1015,7 @@ struct Models: View {
       catch is CancellationError {}
       catch { message = error.localizedDescription }
       if let items = try? await Downloads.shared.list() { pending = items }
-      budget = try? await ModelFiles.shared.budget(Library.directory)
+      budget = try? await ModelStore.shared.budget(Library.directory)
     }
   }
 }

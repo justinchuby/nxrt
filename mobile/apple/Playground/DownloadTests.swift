@@ -2,6 +2,7 @@
 import NXRT
 import NXRTHub
 import NXRTGenAI
+import NXRTModelSource
 @testable import Playground
 import XCTest
 
@@ -16,7 +17,7 @@ final class DownloadTests: XCTestCase {
     let source = try XCTUnwrap(Bundle.main.url(forResource: "relu", withExtension: "onnx.textproto"))
     let model = root.appendingPathComponent("relu.onnx.textproto")
     try fm.copyItem(at: source, to: model)
-    let files = ModelFiles()
+    let files = ModelStore.shared
     try await files.withLease(root) {
       try await files.withLease(root) {
         try await files.remove(root)
@@ -25,7 +26,7 @@ final class DownloadTests: XCTestCase {
         do {
           try await files.withLease(root) { XCTFail("Admitted a new request after deletion") }
           XCTFail("Missing removal error")
-        } catch is LabError {}
+        } catch is ModelStoreError {}
       }
       // The first reader can still open the graph after the second reader drains.
       let session = try await Session.load(model)
@@ -44,7 +45,7 @@ final class DownloadTests: XCTestCase {
     let root = directory.appendingPathComponent("ModelLab", isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: directory) }
-    let files = ModelFiles()
+    let files = ModelStore.shared
     do {
       try await files.withLease(root) {
         try await files.remove(root)
@@ -54,9 +55,39 @@ final class DownloadTests: XCTestCase {
     XCTAssertFalse(fm.fileExists(atPath: root.path))
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     try Data().write(to: directory.appendingPathComponent(".delete-ModelLab"))
-    let visible = try await ModelFiles().roots(in: directory)
+    let visible = try await ModelStore.shared.roots(in: directory)
     XCTAssertTrue(visible.isEmpty)
     XCTAssertTrue(try fm.contentsOfDirectory(atPath: directory.path).isEmpty)
+  }
+
+  func testDeletionDrainsWriter() async throws {
+    let fm = FileManager.default
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let store = ModelStore.shared
+    let root = ModelStore.destination(in: directory)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: directory) }
+    let alias = directory.appendingPathComponent("alias", isDirectory: true)
+    try fm.createSymbolicLink(at: alias, withDestinationURL: directory)
+    let other = alias.appendingPathComponent(root.lastPathComponent, isDirectory: true)
+    try await store.setLimit(5, in: directory)
+    let result = try await store.reserving(root, adding: 5) {
+      do {
+        try await store.reserving(other, adding: 0) { XCTFail("Duplicate writer") }
+        XCTFail("Missing writer conflict")
+      } catch is ModelStoreError {}
+      try await store.remove(other)
+      let roots = try await store.roots(in: directory)
+      XCTAssertTrue(roots.isEmpty)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: root.path))
+      let budget = try await store.budget(alias)
+      XCTAssertEqual(budget.charged, 5)
+      return 42
+    }
+    XCTAssertEqual(result, 42)
+    XCTAssertFalse(fm.fileExists(atPath: root.path))
+    let budget = try await store.budget(directory)
+    XCTAssertEqual(budget.charged, 0)
   }
 
   func testQuotaReservationsAndDeletion() async throws {
@@ -66,11 +97,11 @@ final class DownloadTests: XCTestCase {
     let other = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: directory) }
-    let files = ModelFiles()
+    let files = ModelStore.shared
     try Data("abc".utf8).write(to: root.appendingPathComponent("local.onnx"))
     try Data("metadata".utf8).write(to: root.appendingPathComponent("title"))
     try await files.setLimit(8, in: directory)
-    let reopened = try await ModelFiles().budget(directory)
+    let reopened = try await ModelStore.shared.budget(directory)
     XCTAssertEqual(reopened.limit, 8)
     XCTAssertEqual(reopened.charged, 3)
     do {
@@ -81,7 +112,7 @@ final class DownloadTests: XCTestCase {
         do {
           try await files.reserving(other, adding: 1) { XCTFail("Overcommit") }
           XCTFail("Missing quota error")
-        } catch is LabError {}
+        } catch is ModelStoreError {}
         throw CancellationError()
       }
     } catch is CancellationError {}
@@ -94,7 +125,7 @@ final class DownloadTests: XCTestCase {
       do {
         try await files.setLimit(4, in: directory)
         XCTFail("Released quota before the last reader closed")
-      } catch is LabError {}
+      } catch is ModelStoreError {}
     }
     try await files.reserving(other, adding: 8) {}
     try await files.setLimit(nil, in: directory)
@@ -216,17 +247,17 @@ final class DownloadTests: XCTestCase {
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
     let part = tokenizer.file(in: cache).appendingPathExtension("2.part")
     try Data("{}".utf8).write(to: part)
-    try await ModelFiles.shared.setLimit(4, in: directory)
+    try await ModelStore.shared.setLimit(4, in: directory)
     do {
       _ = try await store.install(item.files[0], companions: [item.files[1]], progress: nil)
       XCTFail("Quota did not include the tokenizer")
-    } catch let error as LabError {
+    } catch let error as ModelStoreError {
       XCTAssertTrue(error.message.contains("quota"))
     }
     XCTAssertEqual(try Data(contentsOf: part), Data("{}".utf8))
-    try await ModelFiles.shared.setLimit(5, in: directory)
+    try await ModelStore.shared.setLimit(5, in: directory)
     let result = try await store.install(item.files[0], companions: [item.files[1]], progress: nil)
-    let usage = try await ModelFiles.shared.budget(directory)
+    let usage = try await ModelStore.shared.budget(directory)
     XCTAssertEqual(usage.charged, 5)
     XCTAssertFalse(FileManager.default.fileExists(atPath: result.appendingPathComponent(".transfers").path))
     XCTAssertEqual(try Data(contentsOf: model.open(in: result)), Data("abc".utf8))

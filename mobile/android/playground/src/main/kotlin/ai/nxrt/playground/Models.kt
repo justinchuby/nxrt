@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.ModelStore
 import ai.nxrt.PackagePreview
 import ai.nxrt.ChatMessage
 import ai.nxrt.GenerationModel
@@ -43,7 +44,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import java.io.File
-import java.util.UUID
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.*
@@ -96,7 +96,7 @@ private data class Entry(val root: File, val label: String = "", val source: Str
         else selection()?.open(root)?.first() ?: localFile(root)
 
     fun delete() {
-        ModelFiles.remove(root)
+        ModelStore.remove(root)
     }
 }
 
@@ -106,8 +106,8 @@ private class Library(private val context: Context) {
     val downloads = Downloads(directory)
 
     // Serialize descriptor reads and pending group recovery with deletion.
-    fun entries(): List<Entry> = synchronized(ModelFiles) {
-        ModelFiles.roots(directory).map { root ->
+    fun entries(): List<Entry> = synchronized(ModelStore) {
+        ModelStore.roots(directory).map { root ->
             runCatching {
                 val plan = Entry(root).storedPlan()
                 val name = if (plan != null) plan.url.path.substringAfterLast('/') else {
@@ -158,7 +158,7 @@ private class Library(private val context: Context) {
             check(available == null || available >= required) {
                 "Free at least ${required - (available ?: 0)} more bytes to install weights."
             }
-            ModelFiles.reserving(root, total) {
+            ModelStore.reserving(root, total) {
                 var completed = 0L
                 try {
                     for (file in missing) {
@@ -193,7 +193,6 @@ private class Library(private val context: Context) {
                 transfer.value = null
             }
         }
-        val root = File(directory, "ModelLab-${UUID.randomUUID()}")
         val stage = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "selection").toFile()
         try {
             val task = currentCoroutineContext()
@@ -218,11 +217,7 @@ private class Library(private val context: Context) {
             Files.move(file.toPath(), File(stage, name).toPath())
             File(stage, "title").writeText(source.filename.take(128))
             task.ensureActive()
-            ModelFiles.reserving(root, ModelFiles.payload(stage)) {
-                task.ensureActive()
-                Files.move(stage.toPath(), root.toPath(), StandardCopyOption.ATOMIC_MOVE)
-            }
-            root
+            ModelStore.publish(stage) { task.ensureActive() }
         } finally {
             transfer.value = null
             stage.deleteRecursively()
@@ -352,9 +347,9 @@ internal fun Models(lifecycle: Lifecycle) {
     var modelLimit by remember { mutableStateOf(limit) }
     val graphLimit = minOf(modelLimit, Downloads.graphCeiling)
     var policy by remember { mutableStateOf(devicePolicies.first()) }
-    var budget by remember { mutableStateOf<ModelFiles.Budget?>(null) }
+    var budget by remember { mutableStateOf<ModelStore.Budget?>(null) }
     suspend fun updateBudget() {
-        budget = withContext(Dispatchers.IO) { runCatching { ModelFiles.budget(context.noBackupFilesDir) }.getOrNull() }
+        budget = withContext(Dispatchers.IO) { runCatching { ModelStore.budget(context.noBackupFilesDir) }.getOrNull() }
     }
     var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
@@ -450,7 +445,9 @@ internal fun Models(lifecycle: Lifecycle) {
 
     fun useModel(slot: Entry, action: suspend () -> Unit) = start {
         check(slot.root == selectedEntry?.root) { "Select a saved model." }
-        ModelFiles.withLease(slot.root, action)
+        withContext(Dispatchers.IO) {
+            ModelStore.withLease(slot.root) { withContext(Dispatchers.Main.immediate) { action() } }
+        }
     }
 
     fun inspect(slot: Entry, mode: Inspection) = useModel(slot) {
@@ -598,7 +595,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         quotaMenu = false
                         start {
                             withContext(Dispatchers.IO) {
-                                ModelFiles.setLimit(context.noBackupFilesDir, size?.times(1048576L))
+                                ModelStore.setLimit(context.noBackupFilesDir, size?.times(1048576L))
                             }
                         }
                     })
