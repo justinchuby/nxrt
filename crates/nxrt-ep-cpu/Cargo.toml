@@ -9,6 +9,7 @@ keywords = ["onnx", "cpu", "execution-provider", "inference", "runtime"]
 categories = ["science", "hardware-support"]
 
 [features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
 default = ["full"]
 # Default-on compatibility umbrella. Minimal builds disable defaults and select
 # only the capability groups emitted by the operator-selection manifest.

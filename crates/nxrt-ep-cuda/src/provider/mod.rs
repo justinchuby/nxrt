@@ -355,6 +355,8 @@ pub(crate) use execution_provider::{packed_grouped_unsupported_reason, specializ
 /// CUDA device is present or the driver / cuBLASLt cannot be loaded. Callers on
 /// a machine without a GPU should treat that error as "CUDA EP unavailable".
 pub struct CudaExecutionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     device: DeviceId,
     runtime: Arc<CudaRuntime>,
     initialized: bool,
@@ -488,6 +490,12 @@ impl std::fmt::Debug for CudaExecutionProvider {
 }
 
 impl CudaExecutionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub fn with_ablation(mut self, policy: nxrt_optimizer::ablation::Ablation) -> Self {
+        self.ablation = policy;
+        self
+    }
+
     fn artifact_policy(&self) -> ExecutorArtifactPolicy {
         ExecutorArtifactPolicy::new(
             self.artifact_provider_id,
@@ -927,6 +935,8 @@ impl CudaExecutionProvider {
             registry,
             conv_transpose_contract,
             native_einsum_dtype_extensions,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             fixed_pair_replay: None,
             csa_metrics,
             offload_policy,

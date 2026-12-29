@@ -288,7 +288,7 @@ pub fn standard_with_rules(
     graph: &mut Graph,
     ctx: &PassContext,
     ep: &dyn ExecutionProvider,
-    select: fn(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+    select: impl FnOnce(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
 ) -> Result<()> {
     if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
@@ -300,10 +300,19 @@ pub fn standard_with_rules(
 /// Fold and fuse at the authored versions. A provider that converts each node
 /// privately calls this instead of [`standard`].
 pub fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+    fold_and_fuse_with_rules(graph, ctx, std::convert::identity)
+}
+
+/// Select portable rules without changing the provider's version policy.
+pub fn fold_and_fuse_with_rules(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    select: impl FnOnce(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+) -> Result<()> {
     if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
     }
-    fold_and_fuse_valid(graph, ctx, std::convert::identity)
+    fold_and_fuse_valid(graph, ctx, select)
 }
 
 /// Fold shape expressions on a private partition with fixed inputs. Unlike
@@ -388,7 +397,7 @@ pub fn fold_static_partition(graph: &mut Graph, provider: &str) -> Result<()> {
 fn fold_and_fuse_valid(
     graph: &mut Graph,
     ctx: &PassContext,
-    select: fn(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+    select: impl FnOnce(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
 ) -> Result<()> {
     // Leave invalid candidates intact so the host can report the original
     // typed error or try another provider before folding hides a bad operand.
@@ -419,7 +428,7 @@ pub fn standard_for_partition<T>(
 fn run_folding(
     graph: &mut Graph,
     ctx: &PassContext,
-    select: fn(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+    select: impl FnOnce(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
 ) -> Result<()> {
     let passes = if ctx.folding_only() {
         nxrt_optimizer::default_passes()

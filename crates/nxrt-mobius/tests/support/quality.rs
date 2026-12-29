@@ -79,6 +79,7 @@ fn redundant(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<&'static
             Some(match n.op_type.as_str() {
                 "Cast" => "reuse the same dtype instead of Cast",
                 "CastLike" => "reuse the same dtype instead of CastLike",
+                "Reshape" if source != x => "remove inverse Reshape pair",
                 "Transpose" if source == x => "remove identity Transpose",
                 "Transpose" => "remove inverse Transpose pair",
                 _ => "reuse input instead of a no-op view",

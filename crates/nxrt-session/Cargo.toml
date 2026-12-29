@@ -9,6 +9,7 @@ keywords = ["onnx", "session", "inference", "runtime"]
 categories = ["science", "api-bindings"]
 
 [features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation", "nxrt-ep-cpu/fusion-ablation", "nxrt-ep-cuda/fusion-ablation"]
 # Standalone calibration enables complete CPU/target fragment trace qualification.
 expert-cost-calibration = ["nxrt-ep-cpu/tracing"]
 staged-kv-tail-test-probe = ["nxrt-executor/staged-kv-tail-test-probe"]
@@ -79,3 +80,7 @@ harness = false
 name = "expert_cost_calibration"
 harness = false
 required-features = ["expert-cost-calibration"]
+
+[[test]]
+name = "packed_fusion_perf"
+required-features = ["fusion-ablation"]

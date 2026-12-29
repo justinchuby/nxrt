@@ -494,3 +494,45 @@ separately. Hardware-specific kernels require their respective device suites.
   AMD GPU provider and tests passed cross-target checking and Clippy for
   x86_64-unknown-linux-gnu. These are host and compile checks. No CUDA,
   ROCm, Metal, ANE or QNN hardware result is asserted.
+
+## Measuring fusion on identical graphs
+
+Use the opt-in Cargo feature `fusion-ablation` in Rust tests. A control
+clones the source graph and passes an `Ablation` to a fresh provider. The
+candidate passes the default policy to the same provider factory. Keep
+folding, view simplification, required lowering and memory planning active.
+A Reshape is a data operation and cannot serve as an optimization barrier.
+In particular, the optimizer and Mobius audit recognize private static
+Reshape round trips after resolving both literal shapes independently.
+
+```rust
+use nxrt_optimizer::ablation::{Ablation, Fusion};
+
+let single = Ablation::default().without([Fusion::AffineMatMul]);
+let group = single.without([Fusion::PackedBias, Fusion::PackedSwiGlu]);
+let all_enrolled = Ablation::ALL;
+```
+
+CPU and CUDA accept the policy with `with_ablation`. Drift's Rust
+`open_provider_with_ablation` carries it to whole-graph compilation as
+well as pass registration. The policy is local to the provider. It adds
+no environment switch, model metadata or plugin ABI entry. `ALL` covers
+only explicitly enrolled rules. It does not promise scalar execution or
+disable opaque vendor kernels. Enroll alternative matching sites together
+and verify the resulting plan before attributing time to a rule.
+
+For the packed CPU probe, run from the checkout root under the default
+shared queue. For CUDA add `gpu-tests` and select `packed_fusion_cuda_release_ab`.
+
+```sh
+tq run cargo test --release -p nxrt-session --features fusion-ablation \
+  --test packed_fusion_perf -- --ignored --exact packed_fusion_cpu_release_ab --nocapture
+```
+
+The fixture has inline weights, one target and one output. Reject fallback,
+different devices, quantized activation preferences and missing or duplicate
+target operators. Check output shape, dtype and numbers before timing.
+Inspect both printed plans for downstream changes. A difference measures
+the whole resulting execution chain, including host output reads. CUDA
+64-row prefill is an A/A control. When the unfused path cannot execute
+with the same semantics, report the comparison as unsupported.

@@ -4932,8 +4932,28 @@ fn metal_v5_paired_projection_preserves_small_accumulated_terms() -> anyhow::Res
 fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()> {
     use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
-    use nxrt_optimizer::packed_matmul::PackedMatMulFusion;
 
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use nxrt_optimizer::ablation::{Ablation, Fusion};
+        let path =
+            std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| {
+                anyhow::anyhow!("set {} to the built Metal backend", crate::BACKEND_PATH)
+            })?);
+        for (policy, enabled) in [
+            (Ablation::default(), true),
+            (Ablation::default().without([Fusion::PackedMatMul]), false),
+        ] {
+            // SAFETY: same trusted test backend as metal_device below.
+            let provider = unsafe { crate::open_provider_with_ablation(&path, "metal", policy)? };
+            let passes = provider.custom_passes();
+            assert_eq!(
+                passes.iter().any(|p| p.name() == "PackedMatMulFusion"),
+                enabled
+            );
+            assert!(passes.iter().any(|p| p.name() == "QuantizedGroupedFusion"));
+        }
+    }
     let device = metal_device()?;
     for (rows, depth) in [(1, 64), (3, 64), (3, 512), (17, 64)] {
         let columns = 6;
@@ -4996,8 +5016,21 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
                 assert!(nxrt_ir::packed_matmul::channel_product(&graph, projection).is_some());
             }
             let mut plan = graph.clone();
-            PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
-                .run(&mut plan, &PassContext::new())?;
+            #[cfg(feature = "fusion-ablation")]
+            {
+                let mut control = device.api().clone();
+                control.ablation = control
+                    .ablation
+                    .without([nxrt_optimizer::ablation::Fusion::PackedMatMul]);
+                crate::drift::graph::rewrite_packed(&control, &mut plan, &PassContext::new())?;
+                assert_eq!(plan.num_nodes(), graph.num_nodes());
+                assert!(
+                    plan.nodes()
+                        .values()
+                        .any(|n| n.op_type == "DequantizePacked")
+                );
+            }
+            crate::drift::graph::rewrite_packed(device.api(), &mut plan, &PassContext::new())?;
             assert_eq!(plan.num_nodes(), 1 + usize::from(biased));
             assert_eq!(
                 plan.nodes()

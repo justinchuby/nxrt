@@ -13,6 +13,7 @@ categories = ["science", "hardware-support"]
 crate-type = ["cdylib", "rlib"]
 
 [features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
 bundle-runtime = ["cuda"]
 default = ["cuda-13000", "cuda"]
 # Forwarded so the device-memory crate is built for the same target as the

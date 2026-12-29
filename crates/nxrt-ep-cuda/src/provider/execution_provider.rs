@@ -245,6 +245,11 @@ impl ExecutionProvider for CudaExecutionProvider {
         _: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        return nxrt_ep_ops::optimize::fold_and_fuse_with_rules(graph, ctx, |rules| {
+            rules.with_ablation(self.ablation)
+        });
+        #[cfg(not(feature = "fusion-ablation"))]
         nxrt_ep_ops::optimize::fold_and_fuse(graph, ctx)
     }
 
@@ -1249,6 +1254,20 @@ impl ExecutionProvider for CudaExecutionProvider {
                     crate::kernels::affine_moe::admits,
                 )),
             );
+        }
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use nxrt_optimizer::ablation::Fusion;
+            self.ablation.filter(&mut passes);
+            passes.retain(|p| {
+                self.ablation.allows(match p.name() {
+                    "CudaSiluFusion" => Fusion::Activation,
+                    "CudaSwiGluFusion" => Fusion::Gate,
+                    "CudaBiasGeluFusion" => Fusion::Gelu,
+                    "CudaHalfWeightMatMulFusion" => Fusion::PackedMatMul,
+                    _ => return true,
+                })
+            });
         }
         passes
     }

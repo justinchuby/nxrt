@@ -8,6 +8,9 @@ repository.workspace = true
 keywords = ["onnx", "optimizer", "fusion", "inference", "runtime"]
 categories = ["science", "compilers"]
 
+[features]
+fusion-ablation = []
+
 [dependencies]
 nxrt-ir = { workspace = true }
 nxrt-tracer = { workspace = true }

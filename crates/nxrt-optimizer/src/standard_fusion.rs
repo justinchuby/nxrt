@@ -106,11 +106,19 @@ impl StandardOpFusionConfig {
 /// opset 17–29 operators.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StandardOpFusion {
+    #[cfg(feature = "fusion-ablation")]
+    ablation: crate::ablation::Ablation,
     config: StandardOpFusionConfig,
     defer_matmul_bias: bool,
 }
 
 impl StandardOpFusion {
+    #[cfg(feature = "fusion-ablation")]
+    pub fn with_ablation(mut self, policy: crate::ablation::Ablation) -> Self {
+        self.ablation = policy;
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -160,29 +168,62 @@ impl OptimizationPass for StandardOpFusion {
 
         // Run compound operators first so their inner ops are not prematurely
         // claimed by smaller elementwise rules.
-        run_if_allowed(
-            OPSET_LINEAR_ATTENTION,
-            graph,
-            linear_attention::fuse_linear_attention,
-        )?;
-        run_if_allowed(OPSET_ATTENTION, graph, fuse_attention)?;
-        run_if_allowed(OPSET_ROTARY_EMBEDDING, graph, rotary::fuse_rotary_embedding)?;
-        run_if_allowed(OPSET_LAYER_NORM, graph, fuse_layer_norm)?;
-        run_if_allowed(OPSET_RMS_NORM, graph, fuse_rms_norm)?;
-        run_if_allowed(OPSET_GELU, graph, fuse_gelu)?;
-        run_if_allowed(OPSET_SWISH, graph, fuse_scaled_swish)?;
-        highest_emitted = highest_emitted.max(fuse_activations(graph, self.config, &mut emitted));
-        if self.config.allows_opset(initial_opset, 28) && fuse_gate::<28>(graph, ctx, &mut emitted)?
+        // Compile out the test controls and their identifiers in production.
+        macro_rules! enabled {
+            ($rule:ident) => {{
+                #[cfg(feature = "fusion-ablation")]
+                {
+                    self.ablation.allows(crate::ablation::Fusion::$rule)
+                }
+                #[cfg(not(feature = "fusion-ablation"))]
+                {
+                    true
+                }
+            }};
+        }
+        if enabled!(LinearAttention) {
+            run_if_allowed(
+                OPSET_LINEAR_ATTENTION,
+                graph,
+                linear_attention::fuse_linear_attention,
+            )?;
+        }
+        if enabled!(Attention) {
+            run_if_allowed(OPSET_ATTENTION, graph, fuse_attention)?;
+        }
+        if enabled!(RotaryEmbedding) {
+            run_if_allowed(OPSET_ROTARY_EMBEDDING, graph, rotary::fuse_rotary_embedding)?;
+        }
+        if enabled!(LayerNormalization) {
+            run_if_allowed(OPSET_LAYER_NORM, graph, fuse_layer_norm)?;
+        }
+        if enabled!(RmsNormalization) {
+            run_if_allowed(OPSET_RMS_NORM, graph, fuse_rms_norm)?;
+        }
+        if enabled!(Gelu) {
+            run_if_allowed(OPSET_GELU, graph, fuse_gelu)?;
+        }
+        if enabled!(Activation) {
+            run_if_allowed(OPSET_SWISH, graph, fuse_scaled_swish)?;
+            highest_emitted =
+                highest_emitted.max(fuse_activations(graph, self.config, &mut emitted));
+        }
+
+        if enabled!(Gate)
+            && self.config.allows_opset(initial_opset, 28)
+            && fuse_gate::<28>(graph, ctx, &mut emitted)?
         {
             highest_emitted = highest_emitted.max(28);
         }
-        if self.config.allows_opset(initial_opset, 29) && fuse_gate::<29>(graph, ctx, &mut emitted)?
+        if enabled!(Gate)
+            && self.config.allows_opset(initial_opset, 29)
+            && fuse_gate::<29>(graph, ctx, &mut emitted)?
         {
             highest_emitted = highest_emitted.max(29);
         }
 
         // Keep matrix projections on the existing import whenever possible.
-        if self.config.allows_opset(initial_opset, 13) {
+        if enabled!(Projection) && self.config.allows_opset(initial_opset, 13) {
             highest_emitted = highest_emitted.max(projection::fuse(
                 graph,
                 self.defer_matmul_bias,

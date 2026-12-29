@@ -11,6 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
+fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
 default = ["bundle-runtime"]
 bundle-runtime = []
 
