@@ -404,6 +404,17 @@ fn segformer_classifier_matches_scalar_on_rectangular_grids() {
                 .all(|n| n.is_default_domain())
         );
 
+        // The reduced key/value grid remains a single attention per block.
+        assert_eq!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .filter(|n| n.op_type == "Attention")
+                .count(),
+            DEPTHS.iter().sum::<usize>()
+        );
+
         let bytes = fs::read(root.path().join("model.safetensors")).unwrap();
         let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
         let header: Value = serde_json::from_slice(&bytes[8..data]).unwrap();

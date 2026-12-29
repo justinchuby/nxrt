@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Value},
     component::{LinearWeights, TensorBinding},
     nn::{Activation, LayerNorm, Linear, read_parameter},
 };
@@ -198,13 +198,7 @@ impl PatchFoldVision {
         .forward(op, x)
     }
 
-    fn linear(
-        &self,
-        op: &mut OpBuilder<'_>,
-        layout: &PatchLayout,
-        spec: &LinearWeights,
-        x: &Value,
-    ) -> Result<Value> {
+    fn linear(&self, op: &mut OpBuilder<'_>, spec: &LinearWeights, x: &Value) -> Result<Value> {
         if spec.scale.is_some() {
             return Err(invalid("patch projections require unscaled affine weights"));
         }
@@ -216,17 +210,8 @@ impl PatchFoldVision {
                 .transpose()?,
             DataType::Float32,
         )?;
-        let input_width = op
-            .type_info(x)?
-            .and_then(|info| info.shape.last())
-            .and_then(|dim| dim.as_const())
-            .filter(|&n| n > 0)
-            .ok_or_else(|| invalid("token projection needs a static positive input width"))?;
-        let output_width = i64::try_from(linear.output_width())
-            .map_err(|_| invalid("token projection output width exceeds ONNX Int64"))?;
-        let input = op.reshape_to(x, &[-1, input_width])?;
-        let output = linear.forward(op, input)?;
-        op.reshape_to(&output, &[layout.offsets, layout.tokens, output_width])
+        // Opset 29 Gemm projects the last axis and preserves the patch axes.
+        linear.forward(op, x.clone())
     }
 
     fn transformer(
@@ -250,34 +235,23 @@ impl PatchFoldVision {
         let head_width = i64::try_from(width / stage.heads)
             .map_err(|_| invalid("attention head width exceeds ONNX Int64"))?;
         let normalized = self.norm(op, &block.attention_norm, x.clone(), width)?;
-        let mut project = |weights, perm: &[i64]| {
-            let p = self.linear(op, layout, weights, &normalized)?;
+        let mut project = |weights| {
+            let p = self.linear(op, weights, &normalized)?;
             let p = op.reshape_to(&p, &[layout.offsets, layout.tokens, heads, head_width])?;
-            op.transpose(&p, perm)
+            op.transpose(&p, &[0, 2, 1, 3])
         };
-        let q = project(&block.query, &[0, 2, 1, 3])?;
-        let k = project(&block.key, &[0, 2, 3, 1])?;
-        let v = project(&block.value, &[0, 2, 1, 3])?;
-        let scores = op.matmul(&q, &k)?;
-        let scores = op.onnx(
-            "Div",
-            &[(&scores).into(), Input::F32((head_width as f32).sqrt())],
-            &[],
-        )?;
-        let probs = op.onnx(
-            "Softmax",
-            &[(&scores).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let context = op.matmul(&probs, &v)?;
+        let q = project(&block.query)?;
+        let k = project(&block.key)?;
+        let v = project(&block.value)?;
+        let context = op.onnx("Attention", &[(&q).into(), (&k).into(), (&v).into()], &[])?;
         let context = op.transpose(&context, &[0, 2, 1, 3])?;
         let context = op.reshape_to(&context, &[layout.offsets, layout.tokens, -1])?;
-        let update = self.linear(op, layout, &block.attention_output, &context)?;
+        let update = self.linear(op, &block.attention_output, &context)?;
         let x = op.add(&update, &x)?;
         let normalized = self.norm(op, &block.mlp_norm, x.clone(), width)?;
-        let expanded = self.linear(op, layout, &block.mlp_expand, &normalized)?;
+        let expanded = self.linear(op, &block.mlp_expand, &normalized)?;
         let activated = self.activation.forward(op, expanded)?;
-        let update = self.linear(op, layout, &block.mlp_reduce, &activated)?;
+        let update = self.linear(op, &block.mlp_reduce, &activated)?;
         op.add(&update, &x)
     }
 

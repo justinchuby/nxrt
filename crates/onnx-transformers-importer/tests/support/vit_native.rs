@@ -194,6 +194,20 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
         assert_eq!(imported.pixel_dimensions, Some((IMAGE, IMAGE)));
         assert_eq!(imported.num_labels, LABELS);
         assert_eq!(imported.graph.opset_import(""), Some(29));
+        // A class-only head has no consumer for a patch-only observation.
+        for node in imported
+            .graph
+            .nodes()
+            .values()
+            .filter(|node| node.op_type == "Slice")
+        {
+            for id in node.output_values() {
+                assert!(
+                    imported.graph.outputs().contains(&id)
+                        || !imported.graph.consumers(id).is_empty()
+                );
+            }
+        }
         let features = import_image_feature_checkpoint(
             root.path(),
             Arc::new(Admission),

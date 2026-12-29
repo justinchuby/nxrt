@@ -1206,7 +1206,7 @@ fn token_rows(op: &mut OpBuilder<'_>, input: &Value, start: i64, end: i64) -> Re
 }
 
 fn batch_shape(op: &mut OpBuilder<'_>, input: &Value) -> Result<Value> {
-    op.onnx("Shape", &[input.into()], &[("end", Attribute::Int(1))])
+    op.shape_span(input, 0..1)
 }
 
 fn token_at(op: &mut OpBuilder<'_>, sequence: &Value, index: i64) -> Result<Value> {
@@ -1225,13 +1225,42 @@ fn expand_extra_tokens(
     hidden: i64,
 ) -> Result<Value> {
     let tokens = nn::read_parameter(op, parameter, DataType::Float32)?;
-    let batch = batch_shape(op, sequence)?;
-    let target = op.onnx(
-        "Concat",
-        &[(&batch).into(), Input::Ints(&[rows as i64, hidden])],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    op.onnx("Expand", &[(&tokens).into(), (&target).into()], &[])
+    expand_tokens(op, &tokens, sequence, rows as i64, hidden)
+}
+
+fn expand_tokens(
+    op: &mut OpBuilder<'_>,
+    tokens: &Value,
+    sequence: &Value,
+    rows: i64,
+    hidden: i64,
+) -> Result<Value> {
+    let target = if let Some(batch) = op
+        .type_info(sequence)?
+        .and_then(|ty| ty.shape.first()?.as_const())
+    {
+        if batch == 1
+            && op.type_info(tokens)?.is_some_and(|ty| {
+                ty.rank() == 3
+                    && ty
+                        .shape
+                        .iter()
+                        .zip([1, rows, hidden])
+                        .all(|(dim, n)| dim.as_const() == Some(n))
+            })
+        {
+            return Ok(tokens.clone());
+        }
+        op.literal_value(Input::Ints(&[batch, rows, hidden]))?
+    } else {
+        let batch = batch_shape(op, sequence)?;
+        op.onnx(
+            "Concat",
+            &[(&batch).into(), Input::Ints(&[rows, hidden])],
+            &[("axis", Attribute::Int(0))],
+        )?
+    };
+    op.onnx("Expand", &[tokens.into(), (&target).into()], &[])
 }
 
 fn make_shape(op: &mut OpBuilder<'_>, scalars: &[Input<'_>]) -> Result<Value> {
@@ -1772,6 +1801,37 @@ pub struct ClipFeatures {
     pub patch_features: Value,
 }
 
+// Token classifiers and full-sequence exports can leave the patch-only
+// view unbuilt. Observations must reuse it if a projector already requested it.
+struct EncodedSequence {
+    encoder_input: Value,
+    encoder_features: Value,
+    patch_span: Option<(i64, i64)>,
+    patches: Option<Value>,
+}
+
+impl EncodedSequence {
+    fn patches(&mut self, op: &mut OpBuilder<'_>) -> Result<Value> {
+        let Some((start, end)) = self.patch_span else {
+            return Ok(self.encoder_features.clone());
+        };
+        if let Some(value) = &self.patches {
+            return Ok(value.clone());
+        }
+        let value = token_rows(op, &self.encoder_features, start, end)?;
+        self.patches = Some(value.clone());
+        Ok(value)
+    }
+
+    fn observe(mut self, op: &mut OpBuilder<'_>) -> Result<ClipFeatures> {
+        Ok(ClipFeatures {
+            patch_features: self.patches(op)?,
+            encoder_input: self.encoder_input,
+            encoder_features: self.encoder_features,
+        })
+    }
+}
+
 #[derive(Clone)]
 enum ClsModule {
     None,
@@ -1854,7 +1914,7 @@ impl ClipEncoder {
         op: &mut OpBuilder<'_>,
         mut input: Value,
         runtime_grid: Option<&RuntimeGrid>,
-    ) -> Result<ClipFeatures> {
+    ) -> Result<EncodedSequence> {
         let input_type = op.type_info(&input)?;
         if self.window_attention.is_some() {
             let height = self.grid.height as i64 * self.patch_size;
@@ -1940,17 +2000,7 @@ impl ClipEncoder {
             ClsModule::Prefix(cls_param) | ClsModule::Suffix(cls_param) => {
                 let cls = nn::read_parameter(op, cls_param, DataType::Float32)?;
                 let cls = op.reshape_to(&cls, &[1, 1, self.hidden])?;
-                let batch = batch_shape(op, &patches)?;
-                let cls_shape = op.onnx(
-                    "Concat",
-                    &[Input::Value(&batch), Input::Ints(&[1, self.hidden])],
-                    &[("axis", Attribute::Int(0))],
-                )?;
-                let cls = op.onnx(
-                    "Expand",
-                    &[Input::Value(&cls), Input::Value(&cls_shape)],
-                    &[],
-                )?;
+                let cls = expand_tokens(op, &cls, &patches, 1, self.hidden)?;
                 if matches!(self.class_token, ClsModule::Prefix(_)) {
                     if let Some((param, ExtraTokenPositions::Included)) = &self.extra_prefix {
                         let extra =
@@ -2190,24 +2240,16 @@ impl ClipEncoder {
             hidden = post.forward(op, hidden)?;
         }
 
-        let patch_features = match &self.class_token {
-            ClsModule::None => hidden.clone(),
-            ClsModule::Prefix(_) => token_rows(op, &hidden, 1 + extra_rows as i64, i64::MAX)?,
-            ClsModule::Suffix(_) => op.onnx(
-                "Slice",
-                &[
-                    Input::Value(&hidden),
-                    Input::Ints(&[0]),
-                    Input::Ints(&[n_patches as i64]),
-                    Input::Ints(&[1]),
-                ],
-                &[],
-            )?,
+        let patch_span = match &self.class_token {
+            ClsModule::None => None,
+            ClsModule::Prefix(_) => Some((1 + extra_rows as i64, i64::MAX)),
+            ClsModule::Suffix(_) => Some((0, n_patches as i64)),
         };
-        Ok(ClipFeatures {
+        Ok(EncodedSequence {
             encoder_input,
             encoder_features: hidden,
-            patch_features,
+            patch_span,
+            patches: None,
         })
     }
 }
@@ -3358,7 +3400,14 @@ impl Module for ClipModel {
     type Inputs = Value;
     type Outputs = VisionFeatures;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<VisionFeatures> {
-        self.forward_with_grid(op, input, None)
+        let (image_features, sequence) = self.forward_with_grid(op, input, None)?;
+        let features = sequence.observe(op)?;
+        Ok(VisionFeatures {
+            encoder_input: features.encoder_input,
+            encoder_features: features.encoder_features,
+            patch_features: features.patch_features,
+            image_features,
+        })
     }
 }
 
@@ -3368,9 +3417,9 @@ impl ClipModel {
         op: &mut OpBuilder<'_>,
         input: Value,
         runtime_grid: Option<&RuntimeGrid>,
-    ) -> Result<VisionFeatures> {
+    ) -> Result<(Value, EncodedSequence)> {
         op.type_info(&input)?;
-        let features = self.encoder.forward(op, input, runtime_grid)?;
+        let mut features = self.encoder.forward(op, input, runtime_grid)?;
         let merged = match (runtime_grid, &self.projector) {
             (Some(grid), ProjectorModule::PatchMergerMlp { spatial_merge, .. }) => {
                 Some(grid.merge(op, *spatial_merge)?)
@@ -3382,10 +3431,11 @@ impl ClipModel {
                 features.encoder_features.clone()
             }
             ProjectorModule::Classifier { index, pooling, .. } => {
-                let mean_patches = |op: &mut OpBuilder<'_>| {
+                let mean_patches = |op: &mut OpBuilder<'_>, features: &mut EncodedSequence| {
+                    let patches = features.patches(op)?;
                     op.onnx(
                         "ReduceMean",
-                        &[Input::Value(&features.patch_features), Input::Ints(&[1])],
+                        &[Input::Value(&patches), Input::Ints(&[1])],
                         &[("keepdims", Attribute::Int(0))],
                     )
                 };
@@ -3393,10 +3443,10 @@ impl ClipModel {
                     ClassifierPooling::ClassToken => {
                         token_at(op, &features.encoder_features, *index)?
                     }
-                    ClassifierPooling::MeanPatches => mean_patches(op)?,
+                    ClassifierPooling::MeanPatches => mean_patches(op, &mut features)?,
                     ClassifierPooling::ClassAndMeanPatches => {
                         let cls = token_at(op, &features.encoder_features, *index)?;
-                        let mean = mean_patches(op)?;
+                        let mean = mean_patches(op, &mut features)?;
                         op.onnx(
                             "Concat",
                             &[(&cls).into(), (&mean).into()],
@@ -3405,7 +3455,7 @@ impl ClipModel {
                     }
                 }
             }
-            _ => features.patch_features.clone(),
+            _ => features.patches(op)?,
         };
         let mut projected =
             self.projector
@@ -3466,12 +3516,7 @@ impl ClipModel {
                 &[],
             )?;
         }
-        Ok(VisionFeatures {
-            encoder_input: features.encoder_input,
-            encoder_features: features.encoder_features,
-            patch_features: features.patch_features,
-            image_features: projected,
-        })
+        Ok((projected, features))
     }
 }
 
@@ -3537,21 +3582,22 @@ impl VisionTask {
         let grid = dynamic_grid
             .then(|| RuntimeGrid::from_pixels(&mut op, &input, model.encoder.patch_size))
             .transpose()?;
-        let features = model.forward_with_grid(&mut op, input, grid.as_ref())?;
+        let (image_features, sequence) = model.forward_with_grid(&mut op, input, grid.as_ref())?;
         let (output, projected) = match &model.projector {
-            ProjectorModule::EncoderTokens => ("hidden_states", features.image_features),
+            ProjectorModule::EncoderTokens => ("hidden_states", image_features),
             ProjectorModule::Classifier { .. } | ProjectorModule::PrefixPairClassifier { .. } => {
-                ("logits", features.image_features)
+                ("logits", image_features)
             }
             _ => (
                 "image_features",
                 graph
                     .ops()
-                    .reshape_to(&features.image_features, &[-1, model.projected as i64])?,
+                    .reshape_to(&image_features, &[-1, model.projected as i64])?,
             ),
         };
         graph.output(output, &projected)?;
         if self.observations {
+            let features = sequence.observe(&mut graph.ops())?;
             graph.output("encoder_input", &features.encoder_input)?;
             graph.output("encoder_features", &features.encoder_features)?;
             graph.output("patch_features", &features.patch_features)?;

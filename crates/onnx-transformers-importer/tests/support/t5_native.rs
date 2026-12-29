@@ -334,6 +334,17 @@ fn assert_native(config: &Value, weights: Weights, head: &str, scale: f32, dupli
     assert_eq!(decoder.max_sequence_length, 12);
     assert_eq!(decoder.decoder_start_token_id, Some(0));
     assert_eq!(decoder.state_groups.len(), DECODER_LAYERS);
+    // Cached decoder blocks share the same causal positions, even when
+    // different tables are used for the additive relative bias.
+    assert_eq!(
+        decoder
+            .graph
+            .nodes()
+            .values()
+            .filter(|node| node.op_type == "LessOrEqual")
+            .count(),
+        1
+    );
     let mut branches = Vec::new();
     for (idx, (graph, store)) in [
         (encoder.graph, imported.encoder_weights),

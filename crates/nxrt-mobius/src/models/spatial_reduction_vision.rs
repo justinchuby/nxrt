@@ -96,19 +96,15 @@ fn to_tokens(op: &mut OpBuilder<'_>, grid: &Value, channels: usize) -> Result<Va
     op.transpose(&rows, &[0, 2, 1])
 }
 
-fn to_grid(
-    op: &mut OpBuilder<'_>,
-    tokens: &Value,
-    channels: usize,
-    height_width: &Value,
-) -> Result<Value> {
+#[derive(Clone)]
+struct StageShape {
+    height_width: Value,
+    grid: Value,
+}
+
+fn to_grid(op: &mut OpBuilder<'_>, tokens: &Value, shape: &StageShape) -> Result<Value> {
     let rows = op.transpose(tokens, &[0, 2, 1])?;
-    let shape = op.onnx(
-        "Concat",
-        &[Input::Ints(&[1, dim(channels)?]), height_width.into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    op.reshape(&rows, &shape)
+    op.reshape(&rows, &shape.grid)
 }
 
 fn adaptive_average_axis(
@@ -202,7 +198,7 @@ impl SpatialReductionVision {
         op: &mut OpBuilder<'_>,
         x: &Value,
         width: usize,
-        height_width: &Value,
+        shape: &StageShape,
         a: &SpatialAttention,
     ) -> Result<Value> {
         let query = self.linear(&a.query, width, None)?;
@@ -220,7 +216,7 @@ impl SpatialReductionVision {
         let output = self.linear(&a.output, projected, Some(width))?;
 
         let kv = if let Some(reduction) = &a.reduction {
-            let grid = to_grid(op, x, width, height_width)?;
+            let grid = to_grid(op, x, shape)?;
             let grid = if let Some(adaptive) = &reduction.adaptive {
                 let [h, w] = adaptive.output;
                 let projection = &reduction.projection;
@@ -259,23 +255,20 @@ impl SpatialReductionVision {
         } else {
             x.clone()
         };
-        let mut project = |linear: &Linear, source: &Value, perm: &[i64]| {
+        let mut project = |linear: &Linear, source: &Value| {
             let y = linear.forward(op, source.clone())?;
             let y = op.reshape_to(&y, &[0, 0, heads, head_dim])?;
-            op.transpose(&y, perm)
+            op.transpose(&y, &[0, 2, 1, 3])
         };
-        let q = project(&query, x, &[0, 2, 1, 3])?;
-        let k = project(&key, &kv, &[0, 2, 3, 1])?;
-        let v = project(&value, &kv, &[0, 2, 1, 3])?;
-        let scores = op.matmul(&q, &k)?;
+        let q = project(&query, x)?;
+        let k = project(&key, &kv)?;
+        let v = project(&value, &kv)?;
         let scale = (head_dim as f64).sqrt().recip() as f32;
-        let scores = op.onnx("Mul", &[(&scores).into(), Input::F32(scale)], &[])?;
-        let probs = op.onnx(
-            "Softmax",
-            &[(&scores).into()],
-            &[("axis", Attribute::Int(-1))],
+        let context = op.onnx(
+            "Attention",
+            &[(&q).into(), (&k).into(), (&v).into()],
+            &[("scale", Attribute::Float(scale))],
         )?;
-        let context = op.matmul(&probs, &v)?;
         let context = op.transpose(&context, &[0, 2, 1, 3])?;
         let context = op.reshape_to(&context, &[0, 0, dim(projected)?])?;
         output.forward(op, context)
@@ -286,11 +279,11 @@ impl SpatialReductionVision {
         op: &mut OpBuilder<'_>,
         x: Value,
         width: usize,
-        height_width: &Value,
+        shape: &StageShape,
         block: &SpatialBlock,
     ) -> Result<Value> {
         let y = self.normalize(op, x.clone(), width, &block.attention_norm)?;
-        let y = self.attention(op, &y, width, height_width, &block.attention)?;
+        let y = self.attention(op, &y, width, shape, &block.attention)?;
         let x = op.add(&x, &y)?;
 
         let y = self.normalize(op, x.clone(), width, &block.mlp_norm)?;
@@ -302,7 +295,7 @@ impl SpatialReductionVision {
         } else {
             y
         };
-        let grid = to_grid(op, &y, inner, height_width)?;
+        let grid = to_grid(op, &y, shape)?;
         let conv = &block.mlp.depthwise;
         if conv.groups != inner || conv.stride != 1 {
             return Err(invalid(
@@ -359,30 +352,37 @@ impl SpatialReductionVision {
             let mut stage_outputs = Vec::new();
             let collect_stages = matches!(self.output, SpatialVisionOutput::Segmentation(_));
             for (i, stage) in self.stages.iter().enumerate() {
-                let (tokens, channels, height_width) =
-                    op.with_scope(format!("stages/{i}"), |op| {
-                        let (grid, channels) = stage.patch.forward(op, &self.tensors, &x, width)?;
-                        let height_width =
-                            op.onnx("Shape", &[(&grid).into()], &[("start", Attribute::Int(2))])?;
-                        let tokens = to_tokens(op, &grid, channels)?;
-                        let mut tokens = self.normalize(op, tokens, channels, &stage.patch_norm)?;
-                        for (j, block) in stage.blocks.iter().enumerate() {
-                            tokens = op.with_scope(format!("blocks/{j}"), |op| {
-                                self.block(op, tokens, channels, &height_width, block)
-                            })?;
-                        }
-                        let tokens = self.normalize(op, tokens, channels, &stage.output_norm)?;
-                        Ok((tokens, channels, height_width))
-                    })?;
+                let (tokens, channels, shape) = op.with_scope(format!("stages/{i}"), |op| {
+                    let (grid, channels) = stage.patch.forward(op, &self.tensors, &x, width)?;
+                    // Reshape copies batch and channels from [B,C,T]. The
+                    // same target works for both expanded and residual widths.
+                    let height_width = op.shape_span(&grid, 2..4)?;
+                    let target = op.onnx(
+                        "Concat",
+                        &[Input::Ints(&[0, 0]), (&height_width).into()],
+                        &[("axis", Attribute::Int(0))],
+                    )?;
+                    let shape = StageShape {
+                        height_width,
+                        grid: target,
+                    };
+                    let tokens = to_tokens(op, &grid, channels)?;
+                    let mut tokens = self.normalize(op, tokens, channels, &stage.patch_norm)?;
+                    for (j, block) in stage.blocks.iter().enumerate() {
+                        tokens = op.with_scope(format!("blocks/{j}"), |op| {
+                            self.block(op, tokens, channels, &shape, block)
+                        })?;
+                    }
+                    let tokens = self.normalize(op, tokens, channels, &stage.output_norm)?;
+                    Ok((tokens, channels, shape))
+                })?;
                 if collect_stages {
-                    stage_outputs.push((tokens.clone(), channels, height_width.clone()));
+                    stage_outputs.push((tokens.clone(), channels, shape.clone()));
                 }
                 x = if i + 1 == self.stages.len() && keep_final_tokens {
                     tokens
                 } else {
-                    op.with_scope(format!("stages/{i}"), |op| {
-                        to_grid(op, &tokens, channels, &height_width)
-                    })?
+                    op.with_scope(format!("stages/{i}"), |op| to_grid(op, &tokens, &shape))?
                 };
                 width = channels;
             }

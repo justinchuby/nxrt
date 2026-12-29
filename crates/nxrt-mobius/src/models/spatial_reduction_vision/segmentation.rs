@@ -1,4 +1,4 @@
-use super::{SpatialProjection, SpatialReductionVision, invalid, to_grid};
+use super::{SpatialProjection, SpatialReductionVision, StageShape, invalid, to_grid};
 use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
@@ -19,7 +19,7 @@ impl SpatialSegmentation {
         &self,
         encoder: &SpatialReductionVision,
         op: &mut OpBuilder<'_>,
-        stages: &[(Value, usize, Value)],
+        stages: &[(Value, usize, StageShape)],
     ) -> Result<(Value, usize)> {
         let Some((_, _, target_size)) = stages.first() else {
             return Err(invalid("segmentation needs at least one encoder stage"));
@@ -43,7 +43,7 @@ impl SpatialSegmentation {
                 let x = encoder
                     .linear(projection, *width, Some(self.decoder_width))?
                     .forward(op, tokens.clone())?;
-                let x = to_grid(op, &x, self.decoder_width, size)?;
+                let x = to_grid(op, &x, size)?;
                 if i == 0 {
                     Ok(x)
                 } else {
@@ -53,7 +53,7 @@ impl SpatialSegmentation {
                             (&x).into(),
                             Input::Missing,
                             Input::Missing,
-                            target_size.into(),
+                            (&target_size.height_width).into(),
                         ],
                         &[
                             ("axes", Attribute::Ints(vec![2, 3])),
