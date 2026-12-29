@@ -17368,6 +17368,15 @@ fn persistent_region_reservation_and_dispatch_reclaim_ports_after_failure() {
         .unwrap();
     let warm = capacity(&mixed);
     assert!(warm >= bindings.len());
+    let parked = |session: &crate::InferenceSession| {
+        session
+            .exec
+            .routing()
+            .unwrap()
+            .scratch_bindings
+            .parked_groups()
+    };
+    assert!(parked(&mixed).is_empty(), "reservation projected a port");
     for (mut bad, expected) in [
         (allocate(&mixed, "past"), "duplicate binding"),
         (allocate(&whole, "x"), "allocation domain"),
@@ -17397,11 +17406,13 @@ fn persistent_region_reservation_and_dispatch_reclaim_ports_after_failure() {
     assert_eq!(bindings[0].read_bytes().unwrap(), tensor(77.).as_bytes());
     for step in 0..4 {
         bindings.rotate_left(1);
+        let before = parked(&mixed);
         mixed
             .prepare_with_device_bindings(&[], &mut bindings)
             .unwrap()
             .require_complete()
             .unwrap();
+        assert_eq!(parked(&mixed), before, "reservation changed parked groups");
         let outputs = mixed.run_with_device_bindings(&[], &mut bindings).unwrap();
         assert!(outputs[0].is_none() && outputs[2].is_none());
         assert_eq!(capacity(&mixed), warm);

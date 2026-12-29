@@ -466,16 +466,6 @@ impl RegionRouting {
         Ok((route, child))
     }
 
-    fn with_host_bindings<'a, T>(
-        &mut self,
-        invoke: impl FnOnce(&mut Self, &mut HostBindings<'a>) -> Result<T>,
-    ) -> Result<T> {
-        let mut plan = std::mem::take(&mut self.scratch_bindings);
-        let result = invoke(self, &mut plan);
-        self.scratch_bindings = plan.recycle();
-        result
-    }
-
     pub(super) fn dispatch_bindings(
         &mut self,
         native: &mut NativeRegions,
@@ -547,29 +537,12 @@ impl RegionRouting {
         Ok((route, child))
     }
 
-    pub(crate) fn prepare_workspaces(
+    fn prepare_workspaces(
         &mut self,
         native: &mut NativeRegions,
-        inputs: &[(&str, &Tensor)],
-        bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
     ) -> Result<crate::WorkspacePreparationReport> {
         use crate::WorkspacePreparationReport;
-        // Reservation needs the exact admission checks, but no executor
-        // consumes a projected port or borrows an address during this pass.
-        let mut bound = std::mem::take(&mut self.scratch_bindings.bound);
-        let admission = bindings
-            .iter()
-            .try_for_each(|binding| {
-                self.claim_persistent(native, binding, None, &mut bound)?;
-                Ok(())
-            })
-            .and_then(|()| {
-                self.bind_inputs(RegionInputs::Tensors(inputs), |id| bound.contains(&id))
-            });
-        bound.clear();
-        self.scratch_bindings.bound = bound;
-        admission?;
         self.settle_submissions()?;
         let report = native.prepare()?;
         let Some(first) = self.program.first_device() else {
@@ -604,6 +577,12 @@ impl RegionRouting {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BindingPhase {
+    Reserve,
+    Execute,
+}
+
 // The schedule supplies either the already activated executor or a set of
 // projected ports. Only the latter needs a region map and an execution lane.
 enum BindingPorts<'a, 'call> {
@@ -620,20 +599,64 @@ impl SessionPlan {
     fn with_binding_ports<'call, T>(
         &mut self,
         lane: Option<&mut DeviceLane>,
+        phase: BindingPhase,
         invoke: impl FnOnce(BindingPorts<'_, 'call>) -> Result<T>,
     ) -> Result<T> {
         if let Some((routes, native)) = self.routed_mut() {
-            return routes.with_host_bindings(|routes, plan| {
-                invoke(BindingPorts::Projected {
-                    routes,
-                    native,
-                    plan,
-                    lane,
-                })
+            // Capacity checks need only the value set. Leave any parked
+            // group table untouched, even after a large mixed invocation.
+            let mut plan = match phase {
+                BindingPhase::Reserve => HostBindings {
+                    bound: std::mem::take(&mut routes.scratch_bindings.bound),
+                    ..HostBindings::default()
+                },
+                BindingPhase::Execute => std::mem::take(&mut routes.scratch_bindings),
+            };
+            let result = invoke(BindingPorts::Projected {
+                routes,
+                native,
+                plan: &mut plan,
+                lane,
             });
+            match phase {
+                BindingPhase::Reserve => {
+                    plan.bound.clear();
+                    routes.scratch_bindings.bound = plan.bound;
+                }
+                BindingPhase::Execute => routes.scratch_bindings = plan.recycle(),
+            }
+            return result;
         }
         self.run_identity("region bindings", |exec| {
             invoke(BindingPorts::Identity(exec))
+        })
+    }
+
+    pub(crate) fn prepare_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<crate::WorkspacePreparationReport> {
+        self.ensure_original_host_arena()?;
+        self.with_binding_ports(lane, BindingPhase::Reserve, |ports| match ports {
+            BindingPorts::Identity(exec) => {
+                Ok(exec.prepare_with_device_bindings(inputs, bindings)?)
+            }
+            BindingPorts::Projected {
+                routes,
+                native,
+                plan,
+                lane,
+            } => {
+                // Admission needs the same owner and port checks as execution.
+                // It never borrows an address or creates a projected group.
+                for binding in bindings {
+                    routes.claim_persistent(native, binding, None, &mut plan.bound)?;
+                }
+                routes.bind_inputs(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
+                routes.prepare_workspaces(native, lane)
+            }
         })
     }
 
@@ -642,7 +665,7 @@ impl SessionPlan {
         run: BoundRun<'_>,
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
-        self.with_binding_ports(lane, |ports| match ports {
+        self.with_binding_ports(lane, BindingPhase::Execute, |ports| match ports {
             BindingPorts::Identity(exec) => Ok(run.execute(exec)?),
             BindingPorts::Projected {
                 routes,
@@ -695,7 +718,7 @@ impl SessionPlan {
                 ),
             });
         }
-        self.with_binding_ports(lane, |ports| {
+        self.with_binding_ports(lane, BindingPhase::Execute, |ports| {
             // SAFETY: the caller holds the owners through synchronous return.
             unsafe { ports.execute_external(inputs, external) }
         })
