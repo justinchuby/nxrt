@@ -398,6 +398,44 @@ fn later_capacity_failure_releases_all_private_versions() -> anyhow::Result<()> 
 }
 
 #[test]
+fn retention_budget_preserves_whole_steps_across_two_slots() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(12.try_into()?);
+    let (mut components, state) = setup(&owner, Execution::Dense, 1)?;
+    let initial = state.version()?;
+    let serial = state.fork()?;
+    let x = row(2.)?;
+    let feeds = [("x", &x)];
+    let mut attempt = components.stage("populate", &state, &initial, 5.try_into()?, &feeds)?;
+    for _ in 2..=4 {
+        attempt = components.advance("populate", attempt, &feeds)?;
+    }
+    // Two KV pairs of 16 bytes per row. The second slot starts one row
+    // ahead. Retaining 3, 2 and 1 costs another 144, 112 and 80 bytes.
+    for (bytes, expected) in [(0, 4), (143, 4), (144, 3), (255, 3), (256, 2), (336, 1)] {
+        assert_eq!(attempt.earliest_retained_within(bytes)?.get(), expected);
+    }
+    assert_eq!(state.version()?, initial);
+    assert_eq!(attempt.slot_retention()?.additional_bytes(), 336);
+    let attempt = attempt.retain_steps(|s| s.get() != 2)?;
+    assert_eq!(attempt.earliest_retained_within(224)?.get(), 1);
+    let first = attempt.earliest_retained_within(223)?;
+    assert_eq!(first.get(), 3);
+    let attempt = attempt.retain_steps(|s| s >= first)?;
+    assert_eq!(attempt.slot_retention()?.additional_bytes(), 144);
+    let attempt = components.advance("populate", attempt, &feeds)?;
+    assert_eq!(attempt.earliest_retained_within(223)?.get(), 4);
+    for _ in 0..3 {
+        components.run("populate", &serial, &feeds)?;
+    }
+    attempt.publish(first)?;
+    assert_eq!(
+        read(&mut components, &state)?,
+        read(&mut components, &serial)?
+    );
+    Ok(())
+}
+
+#[test]
 fn pruning_reuses_the_snapshot_budget_across_imports() -> anyhow::Result<()> {
     let store = pool(32)?;
     let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
@@ -414,6 +452,7 @@ fn pruning_reuses_the_snapshot_budget_across_imports() -> anyhow::Result<()> {
     let before = store.live_page_counts()?.0;
     let usage = second.slot_retention()?;
     assert_eq!(usage.additional_bytes(), 0);
+    assert_eq!(second.earliest_retained_within(0)?.get(), 1);
     assert!(usage.combined.logical_bytes > usage.live.logical_bytes);
     let second = second.retain_steps(|_| false)?;
     assert_eq!(second.retained_snapshots(), 0);
@@ -442,6 +481,7 @@ fn pruning_reuses_the_snapshot_budget_across_imports() -> anyhow::Result<()> {
     let again = components.advance("populate", again, &feeds)?;
     again.cancellation().cancel();
     assert!(again.slot_retention().is_err());
+    assert!(again.earliest_retained_within(u64::MAX).is_err());
     assert!(
         again
             .retain_steps(|_| panic!("cancelled decision"))

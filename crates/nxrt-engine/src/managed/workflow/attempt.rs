@@ -81,6 +81,48 @@ impl WorkflowAttempt<'_> {
         )
     }
 
+    /// First turn of the longest retained suffix fitting the extra opaque
+    /// slot budget over the parent and tip. Returns None before the first
+    /// turn. Tensor carries and outputs are outside the selected scope.
+    /// Apply with [Self::retain_turns] to release earlier workers explicitly.
+    pub fn earliest_retained_within(
+        &self,
+        scope: SlotScope<&str>,
+        max_additional_bytes: u64,
+    ) -> Result<Option<NonZeroUsize>> {
+        self.check_active()?;
+        let Some((tip, earlier)) = self.cuts.split_last() else {
+            return Ok(None);
+        };
+        let mut live = Vec::new();
+        scope.collect(
+            [Ok(self.parent.frame()), Ok(tip.state.frame())],
+            &mut live,
+            std::convert::identity,
+        )?;
+        ensure!(
+            !live.is_empty(),
+            "no opaque slots in {scope:?}, select a workflow with state slots"
+        );
+        if earlier.is_empty() {
+            return Ok(Some(tip.turn));
+        }
+        let mut saved = Vec::new();
+        for cut in earlier.iter().rev() {
+            scope.collect([Ok(cut.state.frame())], &mut saved, |pin| (cut.turn, pin))?;
+        }
+        let excess = nxrt_session::state::StateStorageUsage::first_over_budget(
+            live,
+            saved,
+            max_additional_bytes,
+        )
+        .with_context(|| format!("measuring backing for {scope:?}"))?;
+        let first = self
+            .cuts
+            .partition_point(|cut| excess.is_some_and(|end| cut.turn <= end));
+        Ok(Some(self.cuts[first].turn))
+    }
+
     /// One-based attempt positions available for both rewind and publication.
     pub fn retained_turns(
         &self,

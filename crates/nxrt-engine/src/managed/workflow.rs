@@ -72,9 +72,9 @@ impl SlotScope<&str> {
         saved: impl IntoIterator<Item = Result<SlotFrameRef<'a>>>,
     ) -> Result<nxrt_session::state::StateStorageRetention> {
         let mut values = Vec::new();
-        self.collect(live, &mut values)?;
+        self.collect(live, &mut values, std::convert::identity)?;
         let split = values.len();
-        self.collect(saved, &mut values)?;
+        self.collect(saved, &mut values, std::convert::identity)?;
         ensure!(
             !values.is_empty(),
             "no slots selected for {self:?}, supply a committed branch or a saved turn"
@@ -87,10 +87,11 @@ impl SlotScope<&str> {
         .with_context(|| format!("measuring backing for {self:?}"))
     }
 
-    fn collect<'a>(
+    fn collect<'a, T>(
         self,
         frames: impl IntoIterator<Item = Result<SlotFrameRef<'a>>>,
-        values: &mut Vec<&'a StateValue>,
+        values: &mut Vec<T>,
+        tag: impl Fn(&'a StateValue) -> T,
     ) -> Result<()> {
         for frame in frames {
             let (runtime, slots) = frame?;
@@ -99,12 +100,12 @@ impl SlotScope<&str> {
                     .try_reserve(binding.slots.len())
                     .context("cannot inspect this many state slots, select fewer branches")?;
                 for id in binding.slots.keys() {
-                    values.push(slots.get(id)?);
+                    values.push(tag(slots.get(id)?));
                 }
                 Ok(())
             };
             match self {
-                Self::Slot(name) => values.push(slots.get(name)?),
+                Self::Slot(name) => values.push(tag(slots.get(name)?)),
                 Self::Group(name) => {
                     let groups = runtime.resolved_state_plan().opaque_slots().groups();
                     let group = groups.get(name).with_context(|| {

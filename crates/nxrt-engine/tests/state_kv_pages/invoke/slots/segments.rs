@@ -352,6 +352,14 @@ fn tensor_projection_ends_the_chain_and_charges_one_anchor() -> anyhow::Result<(
             proposal.recovery(cut, "data")?,
             SlotRecovery::ExactPrefix { rows: n + 1 }
         );
+        // Turn 3 stops being selectable but its payload is still the
+        // only anchor for turn 2. Turn 4 can use a prefix of the tip.
+        let proposal = proposal.retain_steps(|s| s.get() == 2 || s.get() == 4)?;
+        let cost = proposal.slot_retention()?.additional_bytes();
+        assert!(cost > 0);
+        assert_eq!(proposal.earliest_retained_within(cost - 1)?.get(), 4);
+        assert_eq!(proposal.earliest_retained_within(cost)?, cut);
+        assert_eq!(proposal.retained_snapshots(), 1);
         let (result, [total, largest]) = allocation_observer::requested_bytes(|| {
             proposal.publish(cut).map_err(anyhow::Error::from)
         });

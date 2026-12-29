@@ -487,6 +487,12 @@ impl ManagedTrajectory {
         Ok(self.staged.slot_retention()?)
     }
 
+    /// Preview the earliest choice in a suffix fitting the extra slot
+    /// backing budget. See [SlotTrajectory::earliest_retained_within].
+    pub fn earliest_retained_within(&self, max_additional_bytes: u64) -> Result<NonZeroUsize> {
+        Ok(self.staged.earliest_retained_within(max_additional_bytes)?)
+    }
+
     /// Bound the number of additional immutable slot versions for this attempt.
     pub fn limit_snapshots(mut self, limit: usize) -> Result<Self> {
         self.staged = self.staged.limit_snapshots(limit)?;

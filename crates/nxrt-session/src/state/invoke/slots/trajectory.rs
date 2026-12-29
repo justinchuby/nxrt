@@ -170,26 +170,58 @@ impl SlotTrajectory {
         Ok(self)
     }
 
-    /// Compare the base and tip with their union including all displaced
-    /// pins. Prefix lengths and ordinary outputs contribute no slot backing.
-    pub fn slot_retention(&self) -> Result<StateStorageRetention> {
-        self.ticket.ensure_active()?;
-        let live = self
-            .ticket
+    fn live_slots(&self) -> impl Iterator<Item = &StateValue> {
+        self.ticket
             .base()
             .get()
             .0
             .values()
-            .chain(self.tip.0.values());
-        let saved = self
-            .changes
+            .chain(self.tip.0.values())
+    }
+
+    fn displaced(&self) -> impl Iterator<Item = (NonZeroUsize, &StateValue)> {
+        self.changes
             .values()
             .flatten()
             .filter_map(|change| match &change.before {
-                Before::Pin(value) => Some(value),
+                Before::Pin(value) => Some((change.through, value)),
                 _ => None,
-            });
-        StateStorageUsage::measure_retention(live, saved)
+            })
+    }
+
+    /// Compare the base and tip with their union including all displaced
+    /// pins. Prefix lengths and ordinary outputs contribute no slot backing.
+    pub fn slot_retention(&self) -> Result<StateStorageRetention> {
+        self.ticket.ensure_active()?;
+        StateStorageUsage::measure_retention(self.live_slots(), self.displaced().map(|(_, v)| v))
+    }
+
+    /// First step of the longest suffix of retained choices that fits the
+    /// extra slot backing budget over the base and tip. Gaps stay gaps.
+    /// This only inspects the attempt. Apply the result with [Self::retain_steps].
+    pub fn earliest_retained_within(&self, max_additional_bytes: u64) -> Result<NonZeroUsize> {
+        self.ticket.ensure_active()?;
+        if self.pins == 0 {
+            return Ok(self.outcomes[0].step);
+        }
+        // Every remaining pin serves the last retained step <= through.
+        // Either that step sees the pin directly or it needs the pin as
+        // its first full anchor after a prefix. Later steps never need it.
+        let mut pins = Vec::new();
+        pins.try_reserve(self.pins).map_err(|e| {
+            rejected(format!(
+                "cannot order displaced snapshots, shorten the attempt: {e}"
+            ))
+        })?;
+        pins.extend(self.displaced());
+        pins.sort_unstable_by_key(|&(through, _)| std::cmp::Reverse(through));
+        let excess =
+            StateStorageUsage::first_over_budget(self.live_slots(), pins, max_additional_bytes)?;
+        let first = self
+            .outcomes
+            .partition_point(|o| excess.is_some_and(|end| o.step <= end));
+        // No displaced pin can reach the tip.
+        Ok(self.outcomes[first].step)
     }
 
     /// Limit additional immutable slot versions retained after a step.
