@@ -22,6 +22,7 @@ declarations. CI checks the header and the compiled library's exported symbols.
 | `oge_engine_load` / `oge_engine_free` | load/free a decoder directory or a managed text workflow |
 | `oge_generation_new` / `oge_generation_free` | own one stream request |
 | `oge_engine_stream` | deliver token IDs and UTF-8 fragments, then return a terminal reason |
+| `oge_engine_stream_chat` | render complete text history using the loaded package and stream the reply |
 | `oge_generation_cancel` | request cancellation from any thread |
 | `oge_engine_generate` | generate with the engine's default sampler |
 | `oge_engine_generate_with_sampler` | generate with your sampler (consumes it) |
@@ -51,6 +52,15 @@ Load and drive the engine on a dedicated thread. A managed `.nxrtpackage`
 must declare a default text generation workflow with opaque state slots, its
 tokenizer artifacts and a positive context capacity. A tensor-only archive
 can be opened with the Session SDK.
+
+For text chat, pass a UTF-8 JSON array such as
+`[{"role":"user","content":"hello"}]` to `oge_engine_stream_chat`. Each call
+supplies the complete history (1–4096 messages, up to 1 MiB total). Only
+system, user and assistant text is supported. The admitted workflow must
+provide `package.prompt_template` and a tokenizer. The template owns special
+tokens and the generation prefix. Rendering is limited to 1 MiB of output
+and one million VM operations. Missing templates and unsupported message
+fields fail before generation. Use `oge_engine_stream` for raw prompts.
 
 Create one request per invocation. Publish it to the cancelling thread under
 a lock, then release the lock before calling `oge_engine_stream`. The prompt

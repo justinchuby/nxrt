@@ -107,6 +107,7 @@ pub(crate) use runtime::{EndTokenPolicy, apply_eos_policy};
 mod session_fork;
 pub(crate) mod session_state;
 mod speculative_load;
+mod text_chat;
 mod workflow_api;
 mod workflow_state_file;
 pub use execution_error::{

@@ -179,6 +179,63 @@ pub unsafe extern "C" fn oge_engine_stream(
     callback: OgeTokenFn,
     user_data: *mut c_void,
 ) -> OgeFinish {
+    // SAFETY: both public entry points require the same live buffers and handles.
+    unsafe {
+        stream(
+            engine,
+            request,
+            prompt,
+            prompt_len,
+            max_new_tokens,
+            callback,
+            user_data,
+            false,
+        )
+    }
+}
+
+/// Stream a complete JSON array of text messages using package.prompt_template.
+/// Each message must contain only role (system, user or assistant) and content
+/// (a string). Supply 1 to 4096 messages in at most 1 MiB of UTF-8.
+/// # Safety
+/// The engine, request, input bytes and callback obey oge_engine_stream's
+/// lifetime, exclusivity and cancellation requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oge_engine_stream_chat(
+    engine: *mut OgeEngine,
+    request: *const OgeGeneration,
+    prompt: *const u8,
+    prompt_len: usize,
+    max_new_tokens: usize,
+    callback: OgeTokenFn,
+    user_data: *mut c_void,
+) -> OgeFinish {
+    // SAFETY: both public entry points require the same live buffers and handles.
+    unsafe {
+        stream(
+            engine,
+            request,
+            prompt,
+            prompt_len,
+            max_new_tokens,
+            callback,
+            user_data,
+            true,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn stream(
+    engine: *mut OgeEngine,
+    request: *const OgeGeneration,
+    prompt: *const u8,
+    prompt_len: usize,
+    max_new_tokens: usize,
+    callback: OgeTokenFn,
+    user_data: *mut c_void,
+    chat: bool,
+) -> OgeFinish {
     clear_last_error();
     guard("oge_engine_stream", OgeFinish::Error, || {
         let (Some(engine), Some(request), Some(callback)) = (
@@ -227,7 +284,17 @@ pub unsafe extern "C" fn oge_engine_stream(
             }
             Ok(())
         };
-        let input = build_request(prompt, max_new_tokens);
+        let input = if chat {
+            match engine.0.text_chat_prompt(prompt) {
+                Ok(ids) => build_request(ids, max_new_tokens),
+                Err(error) => {
+                    set_last_error(format!("oge_engine_stream_chat: {error:#}"));
+                    return OgeFinish::Error;
+                }
+            }
+        } else {
+            build_request(prompt, max_new_tokens)
+        };
         let result = match &request.control {
             Control::Native(control) => engine
                 .0
@@ -262,6 +329,71 @@ pub unsafe extern "C" fn oge_engine_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_history_uses_admitted_template_and_fails_closed() {
+        use crate::{oge_engine_free, oge_engine_load, oge_last_error};
+        use std::ffi::{CStr, CString};
+        unsafe extern "C" fn receive(data: *mut c_void, id: u32, _: *const u8, _: usize) -> u8 {
+            // SAFETY: synchronous callback with the caller's exclusive vector.
+            unsafe { (*data.cast::<Vec<u32>>()).push(id) };
+            1
+        }
+        for (path, packaged) in [
+            (
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../mobile/native/generation.nxrtpackage"
+                ),
+                true,
+            ),
+            (
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/tiny-llm"),
+                false,
+            ),
+        ] {
+            let path = CString::new(path).unwrap();
+            // SAFETY: handles are exclusively owned and each input and callback
+            // context stays live until synchronous streaming completes.
+            unsafe {
+                let engine = oge_engine_load(path.as_ptr());
+                assert!(!engine.is_null());
+                for json in ["[]", r#"[{"role":"user","content":"hello"}]"#] {
+                    let request = oge_generation_new(engine);
+                    let mut ids = Vec::<u32>::new();
+                    let finish = oge_engine_stream_chat(
+                        engine,
+                        request,
+                        json.as_ptr(),
+                        json.len(),
+                        4,
+                        Some(receive),
+                        (&raw mut ids).cast(),
+                    );
+                    if packaged && json != "[]" {
+                        if finish == OgeFinish::Error {
+                            panic!("{:?}", CStr::from_ptr(oge_last_error()));
+                        }
+                        assert_eq!(finish, OgeFinish::Eos);
+                        assert_eq!(ids, [4, 5]);
+                    } else {
+                        assert_eq!(finish, OgeFinish::Error);
+                        assert!(ids.is_empty());
+                        assert!(!oge_last_error().is_null());
+                        if !packaged {
+                            assert!(
+                                CStr::from_ptr(oge_last_error())
+                                    .to_string_lossy()
+                                    .contains("package.prompt_template")
+                            );
+                        }
+                    }
+                    oge_generation_free(request);
+                }
+                oge_engine_free(engine);
+            }
+        }
+    }
 
     #[test]
     fn delivery_stop_survives_a_workflow_error_boundary() {

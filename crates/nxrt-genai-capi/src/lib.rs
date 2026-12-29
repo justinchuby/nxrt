@@ -403,8 +403,11 @@ pub unsafe extern "C" fn oge_engine_free(engine: *mut OgeEngine) {
     });
 }
 
-fn build_request(prompt: &str, max_new_tokens: usize) -> GenerateRequest {
-    let mut request = GenerateRequest::new(prompt.to_string());
+fn build_request(
+    prompt: impl Into<nxrt_engine::GeneratePrompt>,
+    max_new_tokens: usize,
+) -> GenerateRequest {
+    let mut request = GenerateRequest::new(prompt);
     if max_new_tokens > 0 {
         request.options = GenerateOptions {
             max_new_tokens,
