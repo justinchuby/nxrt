@@ -8687,6 +8687,154 @@ fn native_sorted_mass_resolves_ties_by_original_column() {
     }
 }
 
+fn expert_slots(k: usize) -> (Graph, ValueId, ValueId) {
+    use DataType::{Bool, Float32, Int64};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(Float32, static_shape([2, 4]));
+    let scores = g.create_value(Float32, static_shape([2, 3]));
+    g.set_inputs(vec![x, scores]);
+    let zero = weight(&mut g, Int64, &[1], &[0i64]);
+    let one = weight(&mut g, Int64, &[1], &[1i64]);
+    let count = weight(&mut g, Int64, &[1], &[k as i64]);
+    let v = g.create_value(Float32, static_shape([2, k]));
+    let ids = g.create_value(Int64, static_shape([2, k]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(scores), Some(count)],
+        vec![v, ids],
+    ));
+    let flat = weight(&mut g, Int64, &[1], &[-1i64]);
+    let ids = op(&mut g, "Reshape", &[ids, flat], &[2 * k], &[]);
+    g.value_mut(ids).set_dtype(Int64);
+    let mut positions = vec![];
+    let mut updates = vec![];
+    for i in 0..3 {
+        let len = nxrt_ir::Dim::Symbolic(g.intern_symbol(&format!("routed_{i}")));
+        let index = weight(&mut g, Int64, &[], &[i as i64]);
+        let eq = op(&mut g, "Equal", &[ids, index], &[2 * k], &[]);
+        let nz = op(&mut g, "NonZero", &[eq], &[1, 1], &[]);
+        g.value_mut(nz).set_dim(1, len);
+        let slots = op(&mut g, "Squeeze", &[nz, zero], &[1], &[]);
+        let tokens = op(&mut g, "Div", &[slots, count], &[1], &[]);
+        let rows = op(&mut g, "Gather", &[x, tokens], &[1, 4], &[]);
+        let data = op(&mut g, "Unsqueeze", &[rows, one], &[1, 1, 4], &[]);
+        let size = op(&mut g, "Shape", &[slots], &[1], &[]);
+        let used = op(&mut g, "Greater", &[size, zero], &[1], &[]);
+        let active = op(&mut g, "Cast", &[used], &[1], &[("to", Attribute::Int(7))]);
+        for id in [nz, slots, tokens, size, active] {
+            g.value_mut(id).set_dtype(Int64);
+        }
+        for id in [eq, used] {
+            g.value_mut(id).set_dtype(Bool);
+        }
+        let project = |g: &mut Graph, source, factor| {
+            let mut values = [0f32; 16];
+            for j in 0..4 {
+                values[5 * j] = factor;
+            }
+            let w = weight(g, Float32, &[4, 4], &values);
+            let bank = op(g, "Unsqueeze", &[w, zero], &[1, 4, 4], &[]);
+            let view = op(g, "Slice", &[bank, zero, active, zero], &[1, 4, 4], &[]);
+            let matrix = op(
+                g,
+                "Transpose",
+                &[view],
+                &[1, 4, 4],
+                &[("perm", Attribute::Ints(vec![0, 2, 1]))],
+            );
+            let y = op(g, "MatMul", &[source, matrix], &[1, 1, 4], &[]);
+            g.value_mut(y).set_dim(0, len);
+            y
+        };
+        let gate = project(&mut g, data, 1.);
+        let up = project(&mut g, data, 0.5);
+        let product = op(&mut g, "SwiGLU", &[gate, up], &[1, 1, 4], &[]);
+        let down = project(&mut g, product, (i + 1) as f32);
+        let y = op(&mut g, "Squeeze", &[down, one], &[1, 4], &[]);
+        for id in [slots, tokens, rows, data, product, y] {
+            g.value_mut(id).set_dim(0, len);
+        }
+        positions.push(slots);
+        updates.push(y);
+    }
+    let axis = [("axis", Attribute::Int(0))];
+    let order = op(&mut g, "Concat", &positions, &[2 * k], &axis);
+    let indices = op(&mut g, "Unsqueeze", &[order, one], &[2 * k, 1], &[]);
+    for id in [order, indices] {
+        g.value_mut(id).set_dtype(Int64);
+    }
+    let data = op(&mut g, "Concat", &updates, &[2 * k, 4], &axis);
+    let base = weight(&mut g, Float32, &[2 * k, 4], &vec![10f32; 8 * k]);
+    let out = op(
+        &mut g,
+        "ScatterND",
+        &[base, indices, data],
+        &[2 * k, 4],
+        &[],
+    );
+    g.add_output(out);
+    (g, positions[0], order)
+}
+
+#[test]
+fn expert_slots_require_matching_private_indices() {
+    let (mut g, pos, order) = expert_slots(2);
+    plan(&g).unwrap();
+    g.add_output(pos);
+    assert!(plan(&g).is_err());
+    g.remove_output(1);
+    let mut shared = g.clone();
+    let external = op(
+        &mut shared,
+        "Cast",
+        &[pos],
+        &[1],
+        &[("to", Attribute::Int(1))],
+    );
+    shared.add_output(external);
+    assert!(plan(&shared).is_err());
+    let mut wrong = g.clone();
+    let div = wrong
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Div")
+        .unwrap()
+        .id();
+    let divisor = weight(&mut wrong, DataType::Int64, &[], &[1i64]);
+    wrong.replace_input(div, 1, Some(divisor));
+    assert!(plan(&wrong).is_err());
+    let concat = g.value(order).producer().unwrap();
+    g.replace_input(concat, 1, Some(pos));
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_expert_slots_keep_token_and_choice_order() {
+    let x = [-1f32, 0., 1., 2., -2., 0.5, 1.5, -0.5];
+    for k in [1, 2] {
+        for (scores, expected_ids) in [
+            ([0., 2., 3., 0., 3., 2.], [[2, 1], [1, 2]]),
+            ([3., 3., 1., 4., 2., 1.], [[0, 1], [0, 1]]),
+        ] {
+            let outputs = run_native(expert_slots(k).0, &[&x, &scores]);
+            for (i, &actual) in outputs[0].iter().enumerate() {
+                let token = i / (k * 4);
+                let choice = (i / 4) % k;
+                let factor = (expected_ids[token][choice] + 1) as f32;
+                let v = x[token * 4 + i % 4];
+                let expected = factor * 0.5 * v * v / (1. + (-v).exp());
+                assert!(
+                    (actual - expected).abs() < 0.006,
+                    "k={k} lane {i}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
 fn routed_rows(rows: usize, step: i64) -> (Graph, ValueId, ValueId) {
     let mut g = Graph::new();
     g.set_opset_import("", 29);

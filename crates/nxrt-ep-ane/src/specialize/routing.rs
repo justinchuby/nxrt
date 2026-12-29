@@ -138,6 +138,7 @@ pub(super) fn bounds(
     captured: &mut HashSet<ValueId>,
 ) -> Result<HashMap<ValueId, usize>> {
     let mut limits = HashMap::new();
+    let mut expert_values = HashSet::new();
     if !order.iter().any(|&id| g.node(id).op_type == "TopK") {
         return Ok(limits);
     }
@@ -155,6 +156,11 @@ pub(super) fn bounds(
             continue;
         }
         let [Some(out)] = n.outputs() else { continue };
+        if n.op_type == "ScatterND"
+            && let Some(experts) = experts::detect(g, n, &limits, &mut expert_values)
+        {
+            regions.insert(*out, Region::Experts(experts));
+        }
         if g.value(*out).dtype() != DataType::Int64 {
             continue;
         }
@@ -183,6 +189,7 @@ pub(super) fn bounds(
                 ("Reshape" | "Transpose", 0) | ("Add", 0 | 1) => {
                     matches!(n.outputs(),[Some(v)] if limits.contains_key(v))
                 }
+                ("Equal", 0) => matches!(n.outputs(),[Some(v)] if expert_values.contains(v)),
                 ("Gather" | "ScatterND", 1) => dims(g, input(n, 0)?)?
                     .first()
                     .is_some_and(|rows| (limit..=MAX_GATHER_ROWS).contains(rows)),
@@ -193,6 +200,7 @@ pub(super) fn bounds(
             }
         }
     }
+    captured.extend(expert_values);
     Ok(limits)
 }
 
