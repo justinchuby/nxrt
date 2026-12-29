@@ -159,6 +159,7 @@ impl ConstantFolding {
                 "Cast" if dtype == DataType::Int64 => static_indices(graph, n, &mut budget),
                 "Cast" if dtype == DataType::Float32 => fold_integer_cast(graph, n, budget),
                 "Where" => fold_where(graph, n, budget),
+                "Gather" => fold_index_table(graph, n, budget),
                 "Neg" | "Abs" if n.attributes.is_empty() => fold_signed_unary(graph, n, budget),
                 "Add" | "Mul" | "Sub" | "Div" | "Max" | "Min" | "Greater" | "Less"
                     if n.attributes.is_empty() && dtype != DataType::Float32 =>
@@ -1510,6 +1511,10 @@ fn read_bounded_int(tensor: &TensorData) -> Option<Vec<i64>> {
 /// Gather from an integer shape vector. With one data axis, the index shape
 /// is also the output shape, including scalar or empty index tensors.
 fn fold_gather(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
+    fold_index_table(graph, node, MAX_FOLD_ELEMS)
+}
+
+fn fold_index_table(graph: &Graph, node: &nxrt_ir::Node, limit: usize) -> Option<TensorData> {
     let opset = graph.effective_opset(node)?;
     let [Some(data), Some(indices)] = node.inputs() else {
         return None;
@@ -1528,7 +1533,7 @@ fn fold_gather(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
     };
     normalize_axis(axis, 1)?;
     bounded_int_numel(data)?;
-    let indices_values = read_bounded_int(indices)?;
+    let indices_values = read_dense_int(indices, limit)?;
     let element_bytes = data.dtype.byte_size();
     let mut bytes = Vec::with_capacity(indices_values.len() * element_bytes);
     for index in indices_values {
@@ -2564,6 +2569,40 @@ mod tests {
                 .all(|(i, &d)| d == (i / 77).abs_diff(i % 77) as i64)
         );
         assert!(inline_const(&g, other).is_none());
+    }
+
+    #[test]
+    fn dense_index_lookup_keeps_signed_offsets_and_obeys_budget() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let table = const_init(&mut g, "table", vec![3], &[1, 2, 0]);
+        let ids = const_init(&mut g, "offsets", vec![120, 120], &[-1, 0, 1].repeat(4800));
+        let buckets = g.create_value(DataType::Int64, static_shape([120, 120]));
+        let lookup = Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(table), Some(ids)],
+            vec![buckets],
+        );
+        assert!(fold_gather(&g, &lookup).is_none());
+        assert!(fold_index_table(&g, &lookup, 120 * 120 - 1).is_none());
+        g.insert_node(lookup);
+        let values = g.create_value(DataType::Float32, static_shape([3]));
+        g.add_input(values);
+        let y = g.create_value(DataType::Float32, static_shape([120, 120]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(values), Some(buckets)],
+            vec![y],
+        ));
+        g.add_output(y);
+        ConstantFolding::fold_static_indices(&mut g);
+        assert_eq!(
+            read_dense_int(inline_const(&g, buckets).unwrap(), 120 * 120).unwrap(),
+            [0, 1, 2].repeat(4800)
+        );
+        g.validate().unwrap();
     }
 
     #[test]

@@ -1192,6 +1192,17 @@ pub(super) fn borrowed_plan(
     g: &Graph,
     weights: &PartitionWeights<'_>,
 ) -> nxrt_ep_api::Result<lower::Plan> {
+    let index_table = |n: &Node| {
+        if !n.is_default_domain() || n.op_type != "Gather" {
+            return None;
+        }
+        let id = n.inputs().first().copied().flatten()?;
+        let v = g.value(id);
+        (matches!(v.dtype(), DataType::Int32 | DataType::Int64)
+            && v.shape().len() == 1
+            && g.is_initializer(id))
+        .then_some(id)
+    };
     let static_program = g
         .outputs()
         .iter()
@@ -1200,7 +1211,8 @@ pub(super) fn borrowed_plan(
             // Fold immutable integer masks before testing tensor eligibility.
             // In particular, adjacent positions can alias after FP16 narrowing.
             n.domain().is_empty()
-                && (matches!(n.op_type.as_str(), "Shape" | "Size")
+                && (index_table(n).is_some()
+                    || matches!(n.op_type.as_str(), "Shape" | "Size")
                     || (matches!(
                         n.op_type.as_str(),
                         "Less" | "Greater" | "Equal" | "LessOrEqual" | "GreaterOrEqual"
@@ -1221,6 +1233,30 @@ pub(super) fn borrowed_plan(
     }
     private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
     if static_program {
+        // The folder reads owned constants. Expose only small, certified
+        // integer lookup tables, with one aggregate byte cap per partition.
+        let mut remaining = 8192;
+        for id in g.nodes().values().filter_map(index_table) {
+            if !weights.contains_key(&id)
+                || matches!(private.initializer(id), Some(WeightRef::Inline(_)))
+            {
+                continue;
+            }
+            let dtype = private.value(id).dtype();
+            let source = Source {
+                graph: &private,
+                ports: g.inputs(),
+                weights: Some(weights),
+            };
+            if let Ok(t) = constant(&source, id, dtype)
+                && t.data.len() <= remaining
+                && t.dims[0] <= 1024
+            {
+                remaining -= t.data.len();
+                let tensor = nxrt_ir::TensorData::from_raw(dtype, t.dims, t.data.to_vec());
+                private.set_initializer(id, WeightRef::Inline(tensor.into()));
+            }
+        }
         nxrt_ep_ops::optimize::fold_static_partition(&mut private, "ane").map_err(error)?;
     }
     let mut plan = build_source(&Source {
