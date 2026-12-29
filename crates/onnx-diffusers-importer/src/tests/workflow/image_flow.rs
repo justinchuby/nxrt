@@ -335,7 +335,8 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             o.latent_height = Some(4);
             o.latent_width = Some(6);
             o.guidance_scale = scale;
-            o.t5_tokens = with_t5.then(|| std::num::NonZeroUsize::new(5).unwrap());
+            // The small source limits the default length below the pipeline default.
+            o.t5_tokens = None;
             import_diffusers(p, Arc::new(Admission), o)
         };
         let dir = tempdir()?;
@@ -403,6 +404,13 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
                 )
                 .is_err()
         );
+        if with_t5 {
+            let short = req(2)?
+                .with_negative_prompt("b")
+                .with_input("t5_tokens", Tensor::from_slice_i64(&[2], &[])?);
+            let actual = rgb(&mut engine, short)?;
+            assert_ne!(actual, guided);
+        }
         let replay = rgb(&mut engine, req(2)?.with_negative_prompt("b"))?;
         assert_eq!(replay, guided);
         assert_eq!(engine.component_invocations()["guidance"], 2);
@@ -590,7 +598,11 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             fs::create_dir(&path)?;
             package(&path, import_diffusers(root, Arc::new(Admission), o)?)
         };
-        let generate = |engine: &mut Engine, text: &str, positive: bool| -> Result<Vec<f32>> {
+        let generate = |engine: &mut Engine,
+                        text: &str,
+                        positive: bool,
+                        length: Option<i64>|
+         -> Result<Vec<f32>> {
             let r = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
                 text.into(),
             )))
@@ -602,6 +614,11 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                     &shape.iter().map(|&n| n as i64).collect::<Vec<_>>(),
                 )?,
             );
+            let r = if let Some(n) = length {
+                r.with_input("t5_tokens", Tensor::from_slice_i64(&[n], &[])?)
+            } else {
+                r
+            };
             let r = if positive {
                 r.with_input("guidance_scale", Tensor::from_slice_f32(&[1.], &[])?)
             } else {
@@ -635,14 +652,18 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             Ok(out.aggregate("image").unwrap().to_vec_f32()?)
         };
         let mut padded = raw(7)?;
-        let a = generate(&mut padded, " AB ", false)?;
-        let b = generate(&mut raw(3)?, "ab", false)?;
+        let a = generate(&mut padded, " AB ", false, None)?;
+        let b = generate(&mut raw(3)?, "ab", false, None)?;
+        assert_eq!(b, generate(&mut padded, "ab", false, Some(3))?);
+        for n in [1, 513] {
+            assert!(generate(&mut padded, "ab", false, Some(n)).is_err());
+        }
         for (x, y) in a.iter().zip(b) {
             assert!((x - y).abs() < 3e-5, "{name}: {x} vs {y}");
         }
-        generate(&mut padded, "ab", true)?;
-        assert_eq!(a, generate(&mut padded, " AB ", false)?);
-        assert_ne!(a, generate(&mut padded, "ba", false)?);
+        generate(&mut padded, "ab", true, None)?;
+        assert_eq!(a, generate(&mut padded, " AB ", false, None)?);
+        assert_ne!(a, generate(&mut padded, "ba", false, None)?);
 
         // A checkpoint trained on a 2x2 patch grid can render a 2x3 grid.
         // Keep the original height and account for every decoded frame.

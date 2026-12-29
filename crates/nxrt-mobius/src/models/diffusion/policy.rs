@@ -605,6 +605,36 @@ pub fn flow_text(
     terminal: Option<i64>,
     guidance: bool,
 ) -> Result<Graph> {
+    prepare_text(limits, capacity, terminal, TextLayout::Flow { guidance })
+}
+
+/// Truncate right-padded captions after selecting the active prompt rows.
+/// Some towers attend to padding, others require a non-padding mask.
+pub fn caption_text(
+    limits: Limits,
+    capacity: usize,
+    eos: i64,
+    mask_padding: bool,
+) -> Result<Graph> {
+    prepare_text(
+        limits,
+        capacity,
+        Some(eos),
+        TextLayout::Caption { mask_padding },
+    )
+}
+
+enum TextLayout {
+    Flow { guidance: bool },
+    Caption { mask_padding: bool },
+}
+
+fn prepare_text(
+    limits: Limits,
+    capacity: usize,
+    terminal: Option<i64>,
+    layout: TextLayout,
+) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
     let batch = g.symbol("batch")?;
     let tokens = g.symbol("tokens")?;
@@ -618,7 +648,15 @@ pub fn flow_text(
     };
     let mut op = g.ops();
     let cap = i64::try_from(capacity).map_err(|_| invalid("text capacity overflow"))?;
-    let positive = op.onnx("Greater", &[(&length).into(), Input::I64(0)], &[])?;
+    let minimum = match layout {
+        TextLayout::Flow { .. } => 1,
+        TextLayout::Caption { .. } => 2,
+    };
+    let positive = op.onnx(
+        "GreaterOrEqual",
+        &[(&length).into(), Input::I64(minimum)],
+        &[],
+    )?;
     let within = op.onnx("LessOrEqual", &[(&length).into(), Input::I64(cap)], &[])?;
     let fits = op.onnx("LessOrEqual", &[(&length).into(), (&width).into()], &[])?;
     let valid = op.onnx("And", &[(&positive).into(), (&within).into()], &[])?;
@@ -667,14 +705,21 @@ pub fn flow_text(
     } else {
         selected
     };
-    let dims = op.shape(&selected)?;
-    let mask = op.onnx("Expand", &[Input::I64(1), (&dims).into()], &[])?;
-    if guidance {
+    let mask = if matches!(layout, TextLayout::Caption { mask_padding: true }) {
+        let visible = op.onnx("Greater", &[(&selected).into(), Input::I64(0)], &[])?;
+        op.cast(&visible, DataType::Int64)?
+    } else {
+        let dims = op.shape(&selected)?;
+        op.onnx("Expand", &[Input::I64(1), (&dims).into()], &[])?
+    };
+    if matches!(layout, TextLayout::Flow { guidance: true }) {
         expand_guidance(&mut g, &ids)?;
     }
     g.output("tokens", &selected)?;
     g.output("mask", &mask)?;
-    g.output("text_length", &length)?;
+    if matches!(layout, TextLayout::Flow { .. }) {
+        g.output("text_length", &length)?;
+    }
     g.finish()
 }
 
@@ -890,6 +935,29 @@ mod tests {
                 previous.copy_from_slice(&row[3..]);
             }
             assert_eq!(previous, [1., 0.]);
+        }
+    }
+
+    #[test]
+    fn caption_length_preserves_each_terminal_and_the_tower_padding_policy() {
+        let ids = Tensor::from_i64(&[2, 5], &[3, 1, 0, 0, 0, 4, 5, 6, 7, 1]).unwrap();
+        for masked in [true, false] {
+            let mut graph = session(caption_text(LIMITS, 5, 1, masked).unwrap());
+            for n in [3, 1, 6, 5, 3] {
+                let length = Tensor::from_i64(&[], &[n]).unwrap();
+                let result = graph.run(&[("input_ids", &ids), ("length", &length)]);
+                if !(2..=5).contains(&n) {
+                    assert!(result.is_err());
+                    continue;
+                }
+                let out = result.unwrap();
+                if n == 5 {
+                    assert_eq!(out[0].to_vec_i64(), ids.to_vec_i64());
+                } else {
+                    assert_eq!(out[0].to_vec_i64(), [3, 1, 0, 4, 5, 1]);
+                    assert_eq!(out[1].to_vec_i64(), [1, 1, i64::from(!masked), 1, 1, 1]);
+                }
+            }
         }
     }
 

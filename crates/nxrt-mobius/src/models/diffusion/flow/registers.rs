@@ -122,7 +122,13 @@ impl RegisterFlow {
             )
         };
         let mut text = join(op, &regs, &text)?;
-        let split = (self.text_tokens + n) as i64;
+        let length;
+        let split = if spatial {
+            length = sequence_extent(op, &text)?;
+            TextBoundary::Runtime(&length)
+        } else {
+            TextBoundary::Fixed((self.text_tokens + n) as i64)
+        };
         let time = op.onnx("Mul", &[(&t).into(), Input::F32(1000.)], &[])?;
         let time = self.time.forward(op, time)?;
         let cond = Activation::Silu.forward(op, time)?;
@@ -135,8 +141,8 @@ impl RegisterFlow {
                 &img,
                 Some((&caption.attention, &txt)),
             )?;
-            let left = slice(op, &joint, 0, split)?;
-            let right = slice(op, &joint, split, i64::MAX)?;
+            let left = split.part(op, &joint, true)?;
+            let right = split.part(op, &joint, false)?;
             text = caption.finish(op, text, left, tp)?;
             image = pixels.finish(op, image, right, ip)?;
         }
@@ -147,7 +153,7 @@ impl RegisterFlow {
                 let y = attention.forward(op, &stream.attention, &norm, None)?;
                 x = stream.finish(op, x, y, params)?;
             }
-            image = slice(op, &x, split, i64::MAX)?;
+            image = split.part(op, &x, false)?;
         }
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, d)?;
         let y = shifted_scale(op, &image, &shift, &scale)?;

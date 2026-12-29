@@ -199,6 +199,11 @@ pub(super) fn assemble(
     };
     let mut stages = Vec::new();
     let mut wf = WorkflowBuilder::new();
+    if let Some(scale) = o.guidance_scale {
+        ensure!(scale.is_finite(), "expected finite guidance");
+        wf = guidance_control(wf, scale)?;
+        stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
+    }
     // Size admission from the joint caption length before drawing noise.
     // Run the encoders only after the schedule validates the actual batch.
     let (text_tokens, assets, caption_steps, image_batch) = if let Some(tokens) = text_tokens {
@@ -233,11 +238,6 @@ pub(super) fn assemble(
         Stage::policy("prepare", shape.prepare(limits, guided, f)?),
         Stage::policy("solver", shape.solver(limits, f)?),
     ]);
-    if let Some(scale) = o.guidance_scale {
-        ensure!(scale.is_finite(), "expected finite guidance");
-        wf = guidance_control(wf, scale)?;
-        stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
-    }
     wf = scheduled(wf, o.steps, &grid, Some(spatial), None, "sampling_grid")?;
     stages.push(Stage::policy(
         "sampling_grid",
@@ -313,6 +313,10 @@ pub(super) fn assemble(
             _ => bail!("unsupported flow conditioning {name}"),
         };
         if assets.is_none() {
+            let mut port = port;
+            if input == "encoder_hidden_states" {
+                port.shape[1] = TensorDimension::Fixed(i64::try_from(text_tokens)?);
+            }
             wf = wf.application_input(input, input, port);
         }
         feeds.push((input, input));

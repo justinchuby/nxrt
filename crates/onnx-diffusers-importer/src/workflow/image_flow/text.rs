@@ -37,6 +37,7 @@ struct CaptionTower {
     bytes: Vec<u8>,
     vocab: usize,
     len: usize,
+    default: usize,
     stage: Stage,
     output: String,
 }
@@ -58,11 +59,6 @@ fn caption_tower(
         Profile::PixArtSigma => 300,
         _ => 256,
     };
-    let len = o.t5_tokens.map_or(default, NonZeroUsize::get);
-    ensure!(
-        (2..=512).contains(&len),
-        "T5 length must be between 2 and 512"
-    );
     let (enc, folder, expected, tokenizer, token_dir, asset, input) = if sd3 {
         (
             &index.text_encoder_3,
@@ -98,6 +94,12 @@ fn caption_tower(
     let tok = root.join(token_dir);
     let class = declared(tokenizer, token_dir, &["T5Tokenizer", "T5TokenizerFast"])?;
     let tokenizer = Component::read(tok.clone(), Role::Tokenizer, class, cfg)?;
+    let len = t5_capacity(&encoder.config, Some(&tokenizer.config))?.get();
+    let default = o.t5_tokens.map_or(default.min(len), NonZeroUsize::get);
+    ensure!(
+        (2..=len).contains(&default),
+        "requested T5 length {default} outside 2..={len}"
+    );
     let vocab = usize::try_from(encoder.dimension("vocab_size")?)?;
     let bytes = tokenizer::tokenizer_bytes(
         &tok,
@@ -131,6 +133,7 @@ fn caption_tower(
         bytes,
         vocab,
         len,
+        default,
         output: t5.encoder.output_name,
         stage: Stage {
             name: "t5",
@@ -157,6 +160,7 @@ pub(super) fn encode(
     let f = DataType::Float32;
     let mut feeds = Vec::new();
     let mut towers = Vec::new();
+    let mut padding = None;
     let mut paired = Vec::new();
     let active = |name: &str| {
         if rows == 2 {
@@ -324,6 +328,7 @@ pub(super) fn encode(
             bytes,
             vocab,
             len,
+            default,
             stage,
             output,
         } = caption_tower(root, index, o, admission, rows, joint)?;
@@ -336,52 +341,32 @@ pub(super) fn encode(
             bytes,
         });
         let ids = contract("int64", &[rows, len])?;
-        wf = wf.application_input(input, input, ids.clone());
+        wf = wf.application_input(input, input, ids);
         paired.push((input, len));
         let selected = active(input);
-        let mask_name = if sd3 {
-            active("t5_mask")
-        } else {
-            "t5_mask".to_owned()
-        };
-        if sd3 {
-            paired.push(("t5_mask", len));
-            // SD3 attends to the complete padded sequence.
-            wf = wf.literal_input(
-                "t5_mask",
-                ids,
-                LiteralValue::Elements(vec![ScalarValue::Integer(1); len * rows]),
-            );
-        } else {
-            let mut mask = GraphBuilder::new(limits);
-            let groups = if rows == 2 {
-                mask.symbol("groups")?
-            } else {
-                1usize.into()
-            };
-            let ids = mask.input("ids", DataType::Int64, vec![groups, len.into()])?;
-            let visible = mask
-                .ops()
-                .onnx("Greater", &[(&ids).into(), Input::I64(0)], &[])?;
-            let valid = mask.ops().cast(&visible, DataType::Int64)?;
-            mask.output("mask", &valid)?;
-            stages.push(Stage::policy("padding", mask.finish()?));
-            towers.push(invoke(
-                "padding",
-                [("ids", selected.as_str())],
-                [("mask", "t5_mask")],
-            ));
-        };
+        wf = t5_control(wf, default)?;
+        stages.push(Stage::policy(
+            "padding",
+            nxrt_mobius::models::diffusion::policy::caption_text(
+                limits,
+                len,
+                tokenizer::T5_EOS,
+                !sd3,
+            )?,
+        ));
+        padding = Some(invoke(
+            "padding",
+            [("input_ids", selected.as_str()), ("length", "t5_tokens")],
+            [("tokens", "caption_ids"), ("mask", "t5_mask")],
+        ));
         towers.push(invoke(
             "t5",
-            [
-                ("input_ids", selected.as_str()),
-                ("attention_mask", mask_name.as_str()),
-            ],
+            [("input_ids", "caption_ids"), ("attention_mask", "t5_mask")],
             [(output.as_str(), "caption")],
         ));
+        let length = g.symbol("t5_length")?;
         stages.push(stage);
-        let caption = g.input("caption", f, vec![groups, len.into(), joint.into()])?;
+        let caption = g.input("caption", f, vec![groups, length, joint.into()])?;
         feeds.push(("caption", "caption"));
         if let Some((context, pool, seq)) = clips {
             (
@@ -390,12 +375,12 @@ pub(super) fn encode(
                 seq + len,
             )
         } else {
-            let mask = g.input("mask", DataType::Int64, vec![groups, len.into()])?;
+            let mask = g.input("mask", DataType::Int64, vec![groups, length])?;
             let mask = g.ops().cast(&mask, f)?;
             feeds.push(("mask", "t5_mask"));
             if profile.discrete() {
                 // Latte truncates both captions to the positive prompt's
-                // visible length. Mask those same keys on the fixed grid.
+                // visible length. Mask those same keys on the requested grid.
                 attention = Some(if profile == Profile::Latte && rows == 2 {
                     let shape = g.ops().shape(&mask)?;
                     let last =
@@ -418,7 +403,6 @@ pub(super) fn encode(
     };
     let max_batch = MAX_TEXT_TOKENS / rows / tokens;
     ensure!(o.batch <= max_batch, "caption batch exceeds token budget");
-    let mut steps = Vec::new();
     if rows == 2 {
         let graph = nxrt_mobius::models::diffusion::policy::caption_groups(limits, &paired)?;
         stages.push(Stage::policy("caption_groups", graph));
@@ -430,9 +414,11 @@ pub(super) fn encode(
             .collect::<Vec<_>>();
         let mut outputs = vec![("enabled", "cfg_enabled")];
         outputs.extend(names.iter().map(|name| (name.as_str(), name.as_str())));
-        steps.push(invoke("caption_groups", inputs, outputs));
+        wf = wf.step(invoke("caption_groups", inputs, outputs));
     }
-    steps.extend(towers);
+    if let Some(step) = padding {
+        wf = wf.step(step);
+    }
     let video = profile == Profile::Latte;
     let indices = if video {
         None
@@ -465,11 +451,11 @@ pub(super) fn encode(
         outputs.push(("pool", "pooled_projections"));
     }
     stages.push(Stage::policy("join_text", g.finish()?));
-    steps.push(invoke("join_text", feeds, outputs));
+    towers.push(invoke("join_text", feeds, outputs));
     Ok(Text {
         tokens,
         workflow: wf,
-        steps,
+        steps: towers,
         max_batch,
         assets: PromptAssets {
             files: assets,

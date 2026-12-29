@@ -69,6 +69,13 @@ impl MultimodalFlow {
         let t = g.input("timestep", F, vec![batch])?;
         let op = &mut g.ops();
         let (mut image, restore) = grid.embed_positions(op, x, positions)?;
+        let length;
+        let split = if spatial {
+            length = sequence_extent(op, &image)?;
+            TextBoundary::Runtime(&length)
+        } else {
+            TextBoundary::Fixed(-(self.text_tokens as i64))
+        };
         let mut text = self.context.forward(op, text)?;
         let time = self.time.forward(op, t)?;
         let pool = self.pooled.forward(op, pool)?;
@@ -125,13 +132,13 @@ impl MultimodalFlow {
                 &context,
                 Some((&block.image.attention, &pixels)),
             )?;
-            let left = slice(op, &joint, 0, -(self.text_tokens as i64))?;
+            let left = split.part(op, &joint, true)?;
             image =
                 block
                     .image
                     .finish(op, image, left, params, &FlowActivation::GeluTanh, extra)?;
             if let Some((stream, t)) = update {
-                let right = slice(op, &joint, -(self.text_tokens as i64), i64::MAX)?;
+                let right = split.part(op, &joint, false)?;
                 text = stream.finish(op, text, right, t, &FlowActivation::GeluTanh, None)?;
             }
         }
@@ -216,10 +223,15 @@ pub(super) fn raster_inputs(
         None
     };
     let x = g.input("sample", F, dims)?;
+    let tokens = if spatial {
+        g.symbol("caption_tokens")?
+    } else {
+        text_tokens.into()
+    };
     let text = g.input(
         "encoder_hidden_states",
         F,
-        vec![batch, text_tokens.into(), context.input_width().into()],
+        vec![batch, tokens, context.input_width().into()],
     )?;
     Ok(RasterInputs {
         batch,

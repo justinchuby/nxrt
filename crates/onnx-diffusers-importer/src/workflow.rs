@@ -353,20 +353,10 @@ fn assemble(
     let dynamic = edit.is_some() || matches!(o.noise, NoiseInput::Supplied);
     let text_default = if dynamic && flow {
         let encoder = &i.components[&Role::SecondTextEncoder].config;
-        let mut capacity = 512;
-        for key in ["n_positions", "max_position_embeddings"] {
-            if let Some(n) = encoder[key].as_u64() {
-                capacity = capacity.min(n);
-            }
-        }
-        if with_assets
-            && let Some(n) =
-                i.components[&Role::SecondTokenizer].config["model_max_length"].as_u64()
-        {
-            capacity = capacity.min(n);
-        }
-        let cap =
-            std::num::NonZeroUsize::new(capacity as usize).context("empty FLUX text context")?;
+        let cap = t5_capacity(
+            encoder,
+            with_assets.then(|| &i.components[&Role::SecondTokenizer].config),
+        )?;
         let default = o.t5_tokens.unwrap_or(cap);
         ensure!(
             default <= cap,
@@ -1087,6 +1077,31 @@ fn image_programs(
 
 const MAX_TEXT_TOKENS: usize = 1_048_576;
 
+fn t5_capacity(
+    encoder: &serde_json::Value,
+    tokenizer: Option<&serde_json::Value>,
+) -> Result<std::num::NonZeroUsize> {
+    let capacity = [
+        encoder["n_positions"].as_u64(),
+        encoder["max_position_embeddings"].as_u64(),
+        tokenizer.and_then(|cfg| cfg["model_max_length"].as_u64()),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(512, u64::min);
+    std::num::NonZeroUsize::new(capacity as usize).context("empty T5 text context")
+}
+
+fn t5_control(workflow: WorkflowBuilder, default: usize) -> Result<WorkflowBuilder> {
+    Ok(workflow.application_control(
+        "t5_tokens",
+        "t5_tokens",
+        contract("int64", &[])?,
+        nxrt_metadata::RuntimeInputRole::TextSequenceLength,
+        LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(default)?)),
+    ))
+}
+
 /// Bind and bound the variable-length tower before the seeded latent allocation.
 fn flow_text_inputs(
     mut workflow: WorkflowBuilder,
@@ -1110,13 +1125,7 @@ fn flow_text_inputs(
         ("text_length", "text_length"),
     ];
     if let Some(default) = text_default {
-        workflow = workflow.application_control(
-            "t5_tokens",
-            "t5_tokens",
-            contract("int64", &[])?,
-            nxrt_metadata::RuntimeInputRole::TextSequenceLength,
-            LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(default)?)),
-        );
+        workflow = t5_control(workflow, default)?;
         feeds.push(("length", "t5_tokens"));
     }
     if o.guidance_scale.is_some() {

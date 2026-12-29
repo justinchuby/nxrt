@@ -19,8 +19,9 @@ latent dimensions to use the corresponding UNet `sample_size` defaults
 (square integer or height/width pair). Supply missing axes explicitly in
 latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
 Fixed grids always require both axes.
-The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. Supply
-`--t5-tokens` for FLUX, SD3 or SD3.5 with T5, AuraFlow, or Stable Audio. For SD and SDXL, omit `--guidance-scale` for
+The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. For FLUX, SD3 and SD3.5 with T5, AuraFlow, PixArt and Latte, `--t5-tokens`
+sets a default at import or overrides the padded length for one request.
+Stable Audio accepts this setting at import. For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
@@ -593,7 +594,7 @@ nxrt import ./latte --package-dir latte-video --guidance-scale 4 --steps 30
 nxrt generate ./latte-video "A boat sailing past a lighthouse" --negative-prompt "fog" --width 512 --height 320 --steps 20 --seed 42 --output clip.mp4 --fps 8
 nxrt import ./pixart --package-dir still --guidance-scale 4
 nxrt generate ./still "An island at dawn" --width 768 --height 512 --seed 42 --output wide.png
-nxrt generate ./still "A waterfall" --width 512 --height 768 --seed 42 --output tall.png
+nxrt generate ./still "A waterfall" --t5-tokens 64 --width 512 --height 768 --seed 42 --output tall.png
 ```
 
 The DDIM profiles below also accept raw prompts through `import_diffusers`
@@ -613,9 +614,10 @@ axes and any supplied dimensions must agree. The workflow computes positions
 once per request and reuses them across steps. For Latte, the pixel budget covers
 the entire clip at the configured frame count.
 
-Default token capacities are 120 for Latte and PixArt Alpha and 300 for PixArt Sigma.
-Use `--t5-tokens` to set a capacity from 2 to 512 within the tokenizer
-limit. The packaged tokenizer lowercases and trims like the Diffusers
+Default padded lengths are 120 for Latte and PixArt Alpha and 300 for PixArt Sigma.
+Defaults are capped by the source. Use `--t5-tokens` at import or generation
+to select 2 to 512 tokens within the encoder and tokenizer limits. Each
+truncated prompt retains its terminal token. The packaged tokenizer lowercases and trims like the Diffusers
 `clean_caption=False` path. No resolution binning or HTML cleanup runs.
 
 The workflow encodes each prompt once. PixArt masks the padding of each
@@ -852,7 +854,8 @@ For supported `StableDiffusion3Pipeline` snapshots the package tokenizes
 one prompt with both projected CLIP towers and optional T5. It combines
 the penultimate CLIP states, pooled projections and T5 states once per
 request, then repeats conditioning across images. Set `--t5-tokens` at
-import to choose 2 to 512 tokens (default 256). When both `text_encoder_3`
+import or generation to choose 2 to 512 tokens within the source limit
+(default 256, capped by the source). Both CLIP lengths stay fixed. When both `text_encoder_3`
 and `tokenizer_3` explicitly declare `[null, null]`, omit this option.
 The package appends one CLIP sequence of zeros in place of the T5 states.
 
@@ -922,8 +925,7 @@ The workflow masks zero padding in the encoder and clears padded caption
 states before projecting them. It encodes the requested prompt rows once
 and shares the result across images and steps. As with SD3, each request
 can set pixel dimensions within the position bank. Import fixes the
-guidance layout and token length (`--t5-tokens`, 2 to
-512, default 256). A paired export accepts runtime `--guidance-scale`.
+guidance layout. UMT5 accepts the same length control and bounds as SD3. A paired export accepts runtime `--guidance-scale`.
 At or below 1 only the positive prompt is encoded and denoised.
 The workflow expects an unshifted VAE and accepts a seed or latent noise.
 

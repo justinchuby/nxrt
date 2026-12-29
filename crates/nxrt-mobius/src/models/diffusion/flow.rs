@@ -579,6 +579,14 @@ impl<M> DualStream<M> {
     }
 }
 
+fn sequence_extent(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+    op.onnx(
+        "Shape",
+        &[x.into()],
+        &[("start", Attribute::Int(1)), ("end", Attribute::Int(2))],
+    )
+}
+
 // One text boundary is shared by every block in a joint sequence.
 #[derive(Clone, Copy)]
 enum TextBoundary<'a> {
@@ -975,11 +983,7 @@ impl FlowTransformer {
         let cond = Activation::Silu.forward(op, cond)?;
         let length;
         let split = if dynamic {
-            length = op.onnx(
-                "Shape",
-                &[(&text).into()],
-                &[("start", Attribute::Int(1)), ("end", Attribute::Int(2))],
-            )?;
+            length = sequence_extent(op, &text)?;
             TextBoundary::Runtime(&length)
         } else {
             TextBoundary::Fixed(grid.text as i64)
