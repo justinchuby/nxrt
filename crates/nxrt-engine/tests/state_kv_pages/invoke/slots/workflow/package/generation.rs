@@ -613,40 +613,166 @@ fn initial_transfer_clears_a_live_destination_without_materializing_slots() -> a
     Ok(())
 }
 
-#[test]
-fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> {
-    use nxrt_engine::{
-        NativeStateFilePolicy, SessionVersionConflict,
-        managed::{
-            ManagedKvStorage::{Contiguous, Paged},
-            PreparedWorkflowPackage,
-        },
-    };
-    use nxrt_session::state::KvOwner;
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().join("package");
+fn handoff_package(dir: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let root = dir.join("package");
     let mut doc = fixture(&root)?;
     doc["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
         json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
     save(&root, &doc)?;
-    let archive = temp.path().join("generation.nxrtpackage");
+    let archive = dir.join("generation.nxrtpackage");
     pack(&root, &archive)?;
-    let load = |storage, rows: usize, owner: Option<KvOwner>| {
-        let config = EngineConfig {
-            native_state_files: NativeStateFilePolicy::Required,
-            managed_kv: storage,
-            page_size: 2,
-            ..Default::default()
-        };
-        PreparedWorkflowPackage::discover(&archive, None, &config)?
-            .unwrap()
-            .into_engine_with(rows.try_into()?, None, |bindings| {
-                if let Some(owner) = owner {
-                    bindings.kv_owners.insert("left", owner);
-                }
-                Ok(())
-            })
+    Ok(archive)
+}
+
+fn handoff_engine(
+    archive: &Path,
+    storage: nxrt_engine::managed::ManagedKvStorage,
+    rows: usize,
+    owner: Option<KvOwner>,
+) -> anyhow::Result<Engine> {
+    use nxrt_engine::{NativeStateFilePolicy, managed::PreparedWorkflowPackage};
+    let config = EngineConfig {
+        native_state_files: NativeStateFilePolicy::Required,
+        managed_kv: storage,
+        page_size: 2,
+        ..Default::default()
     };
+    PreparedWorkflowPackage::discover(archive, None, &config)?
+        .unwrap()
+        .into_engine_with(rows.try_into()?, None, |bindings| {
+            if let Some(owner) = owner {
+                bindings.kv_owners.insert("left", owner);
+            }
+            Ok(())
+        })
+}
+
+#[test]
+fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        SessionVersionConflict,
+        managed::{ManagedKvStorage, SwitchBudget, SwitchEstimate},
+    };
+    let temp = tempfile::tempdir()?;
+    let package = handoff_package(temp.path())?;
+    let open = |storage| -> anyhow::Result<_> {
+        let mut engine = handoff_engine(&package, storage, 32, None)?;
+        let id = engine.create_session()?;
+        Ok((engine, id))
+    };
+    let (mut source, from) = open(ManagedKvStorage::Paged)?;
+    let (mut bank, fixed) = open(ManagedKvStorage::Contiguous)?;
+    let (mut pages, to) = open(ManagedKvStorage::Paged)?;
+    let budget = SwitchBudget {
+        turns: 4.try_into()?,
+        current_turn_ns: 100.try_into()?,
+        min_savings_ns: 4,
+        host_headroom: 112,
+    };
+    let estimate = SwitchEstimate {
+        turn_ns: 60.try_into()?,
+        setup_ns: 0,
+        copy_bytes_per_second: 1_000_000_000.try_into()?,
+        execution_host_bytes: 8,
+    };
+    let empty = source.session_version(from)?;
+    let b = bank.session_version(fixed)?;
+    let earlier = source.quote_managed_session_handoff(&empty, &bank, &b, budget, estimate)?;
+    assert_eq!(earlier.quote().peak_host_bytes, 8);
+    source.generate_in_session(from, input("x").request)?;
+    assert!(
+        earlier
+            .install(&mut source, &mut bank)
+            .unwrap_err()
+            .is::<SessionVersionConflict>()
+    );
+    let a = source.session_version(from)?;
+    let c = pages.session_version(to)?;
+    let stale = source.quote_managed_session_handoff(&a, &pages, &c, budget, estimate)?;
+    pages.generate_in_session(to, input("y").request)?;
+    assert!(
+        stale
+            .install(&mut source, &mut pages)
+            .unwrap_err()
+            .is::<SessionVersionConflict>()
+    );
+    let c = pages.session_version(to)?;
+    let full = source.quote_managed_session_handoff(&a, &bank, &b, budget, estimate)?;
+    let padded = source.quote_managed_session_handoff(&a, &pages, &c, budget, estimate)?;
+    assert_eq!(
+        (full.quote().copy_bytes, full.quote().peak_host_bytes),
+        (88, 528)
+    );
+    assert_eq!(
+        (padded.quote().copy_bytes, padded.quote().peak_host_bytes),
+        (88, 112)
+    );
+    assert_eq!(padded.quote().savings_ns, 72);
+    assert!(!full.quote().eligible && padded.quote().eligible);
+    let error = full.install(&mut source, &mut bank).unwrap_err();
+    assert!(
+        error.to_string().contains("528 peak Host bytes"),
+        "{error:#}"
+    );
+    let tied = SwitchBudget {
+        min_savings_ns: 72,
+        ..budget
+    };
+    let marginal = source.quote_managed_session_handoff(&a, &pages, &c, tied, estimate)?;
+    assert!(!marginal.quote().eligible);
+    assert!(marginal.install(&mut source, &mut pages).is_err());
+    source.require_session_version(from, &a)?;
+    bank.require_session_version(fixed, &b)?;
+    pages.require_session_version(to, &c)?;
+
+    // Neither engine advances, but the receiver can change its import offer.
+    let store = Arc::new(ChangingStore {
+        pool: pool(32)?,
+        blocks: true.into(),
+        grown: false.into(),
+    });
+    let owner = KvOwner::with_store(32.try_into()?, store.clone());
+    let mut volatile = handoff_engine(&package, ManagedKvStorage::Paged, 32, Some(owner))?;
+    let slot = volatile.create_session()?;
+    let stamp = volatile.session_version(slot)?;
+    let room = SwitchBudget {
+        host_headroom: 128,
+        ..budget
+    };
+    let grow = source.quote_managed_session_handoff(&a, &volatile, &stamp, room, estimate)?;
+    let pair = source.quote_managed_session_handoff(&a, &volatile, &stamp, room, estimate)?;
+    assert_eq!(grow.quote().peak_host_bytes, 128);
+    store.grown.store(true, Ordering::Relaxed);
+    let err = grow.install(&mut source, &mut volatile).unwrap_err();
+    assert!(err.to_string().contains("destination storage"), "{err:#}");
+    store.grown.store(false, Ordering::Relaxed);
+    store.blocks.store(false, Ordering::Relaxed);
+    let err = pair.install(&mut source, &mut volatile).unwrap_err();
+    assert!(err.to_string().contains("KV staging"), "{err:#}");
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    volatile.require_session_version(slot, &stamp)?;
+
+    let fork = source.prepare_session_fork_at_version(from, &a)?;
+    let control = source.fork_session(fork)?;
+    let report = padded.install(&mut source, &mut pages)?;
+    assert_eq!(report.host_copy_bytes, 88);
+    assert!(source.session_version(from).is_err());
+    assert!(pages.require_session_version(to, &c).is_err());
+    let next = pages.generate_in_session(to, input("y").request)?;
+    let expected = source.generate_in_session(control, input("x").request)?;
+    assert_eq!(next.token_ids, expected.token_ids);
+    Ok(())
+}
+
+#[test]
+fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        SessionVersionConflict,
+        managed::ManagedKvStorage::{Contiguous, Paged},
+    };
+    let temp = tempfile::tempdir()?;
+    let archive = handoff_package(temp.path())?;
+    let load = |storage, rows, owner| handoff_engine(&archive, storage, rows, owner);
     let shared = KvOwner::dense(32.try_into()?);
     let bad = load(Paged, 4, Some(shared.clone())).err().unwrap();
     assert!(format!("{bad:#}").contains("effective capacity"), "{bad:#}");

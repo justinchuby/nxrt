@@ -560,6 +560,12 @@ reset session transfers with zero migrated and shared slots. The caller
 authorizes sharing allocation domains.
 An incompatible transfer returns an error without trying another route.
 
+To decide whether a move pays off, [compare generation offers](genai/WORKFLOW_CHECKPOINTS.md#compare-destinations-for-a-live-generation-session)
+with `source.quote_managed_session_handoff`. Inspect `offer.quote()` for
+the peak additional Host bytes and projected savings. `offer.install`
+rechecks the two versions and costs before staging. The next generation
+is a separate operation on the new owner.
+
 The report counts shared and migrated slots, logical Host copy bytes and
 peak provisional KV tensor bytes. A [shared owner](genai/MODEL_PACKAGE.md)
 keeps the original immutable history and its grants. Other owners negotiate

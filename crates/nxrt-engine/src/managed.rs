@@ -44,6 +44,11 @@ pub struct SlotGroupTransfer {
     pub kv_staging_bytes: usize,
 }
 
+pub(crate) enum HandoffLimit {
+    Logical(u64),
+    Quoted(SwitchQuote),
+}
+
 /// Payload accounting for an installed in-process managed session handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedSessionHandoff {

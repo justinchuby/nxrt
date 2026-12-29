@@ -84,7 +84,8 @@ mod native_proposer_state;
 mod native_session_snapshot;
 mod session_transfer;
 pub use session_transfer::{
-    SessionRetirementFailure, SessionTransfer, SessionTransferLimits, SessionTransferStorage,
+    ManagedSessionOffer, SessionRetirementFailure, SessionTransfer, SessionTransferLimits,
+    SessionTransferStorage,
 };
 mod session_version;
 pub use session_version::{

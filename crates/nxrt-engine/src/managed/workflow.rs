@@ -110,6 +110,32 @@ impl SlotTransfer<'_> {
         Ok(total)
     }
 
+    fn quote(&self, budget: SwitchBudget, estimate: SwitchEstimate) -> Result<SwitchQuote> {
+        let cost = self.host_footprint()?;
+        Ok(budget.quote(
+            estimate,
+            self.host_copy_bytes,
+            cost.retained_bytes,
+            cost.scratch_bytes,
+        ))
+    }
+
+    // plan_slots has already bounded logical copies by quote.copy_bytes.
+    fn check_quote(&self, quote: SwitchQuote) -> Result<()> {
+        let cost = self.host_footprint()?;
+        ensure!(
+            cost.retained_bytes <= quote.retained_bytes,
+            "destination storage exceeds the quoted {} bytes, replan the workflow move",
+            quote.retained_bytes
+        );
+        ensure!(
+            cost.scratch_bytes <= quote.staging_bytes,
+            "KV staging exceeds the quoted {} bytes, replan the workflow move",
+            quote.staging_bytes
+        );
+        Ok(())
+    }
+
     fn kv_staging_bytes(&self) -> usize {
         self.migrations
             .values()
@@ -1143,12 +1169,28 @@ impl ManagedBackend {
         self.histories.get(session)
     }
 
+    pub(crate) fn quote_handoff(
+        &self,
+        source: &Self,
+        runtime: &WorkflowRuntime,
+        session: &str,
+        budget: SwitchBudget,
+        estimate: SwitchEstimate,
+    ) -> Result<SwitchQuote> {
+        let Some(slots) = source.committed_slots(session) else {
+            return Ok(budget.quote(estimate, 0, 0, 0));
+        };
+        self.program
+            .plan_slots(runtime, session, slots, Transfer::Resume(u64::MAX))?
+            .quote(budget, estimate)
+    }
+
     pub(crate) fn stage_handoff(
         &self,
         source: &Self,
         runtime: &WorkflowRuntime,
         session: &str,
-        max_host_bytes: u64,
+        limit: HandoffLimit,
     ) -> Result<(Option<Arc<StateSlots>>, ManagedSessionHandoff)> {
         let Some(slots) = source.committed_slots(session) else {
             // The package identity and both checkpoint policies were checked
@@ -1163,9 +1205,16 @@ impl ManagedBackend {
                 },
             ));
         };
+        let max_host_bytes = match limit {
+            HandoffLimit::Logical(bytes) => bytes,
+            HandoffLimit::Quoted(quote) => quote.copy_bytes,
+        };
         let plan =
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
+        if let HandoffLimit::Quoted(quote) = limit {
+            plan.check_quote(quote)?;
+        }
         let migrated_slots = plan.migrations.len();
         let report = ManagedSessionHandoff {
             host_copy_bytes: plan.host_copy_bytes,
