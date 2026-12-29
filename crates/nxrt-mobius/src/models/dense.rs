@@ -3136,6 +3136,14 @@ pub struct DenseOutputs<C = KvCache> {
     pub caches: Vec<C>,
     pub position_history: Option<PositionHistory>,
 }
+enum Readout<'a> {
+    Vocabulary(Option<&'a Value>),
+    Marked(
+        &'a super::decision::MarkedScalarDecision,
+        &'a Value,
+        &'a Value,
+    ),
+}
 enum StackMask<'a> {
     Tensor {
         indexed: bool,
@@ -4510,7 +4518,14 @@ impl DenseForward<'_> {
         input: DenseInputs,
         logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs> {
-        self.forward_with_inputs(op, input, logits_indices, None, None, None)
+        self.forward_with_inputs(
+            op,
+            input,
+            Readout::Vocabulary(logits_indices),
+            None,
+            None,
+            None,
+        )
     }
 
     /// Restrict reads with Boolean or INT32/INT64 key validity [batch, keys].
@@ -4523,7 +4538,14 @@ impl DenseForward<'_> {
         input: DenseInputs,
         padding: &Value,
     ) -> Result<DenseOutputs> {
-        self.forward_with_inputs(op, input, None, Some(padding), None, None)
+        self.forward_with_inputs(
+            op,
+            input,
+            Readout::Vocabulary(None),
+            Some(padding),
+            None,
+            None,
+        )
     }
 
     /// Compose the same decoder stack with immutable KV versions in a caller's
@@ -4552,7 +4574,14 @@ impl DenseForward<'_> {
                 "supply INT64 [batch,tokens] positions matching the embedding rows",
             )?;
         }
-        self.forward_stack(op, input, None, StackMask::Attention(mask), None, None)
+        self.forward_stack(
+            op,
+            input,
+            Readout::Vocabulary(None),
+            StackMask::Attention(mask),
+            None,
+            None,
+        )
     }
 
     fn validate_sequence<'a, C>(
@@ -4639,7 +4668,7 @@ impl DenseForward<'_> {
         &self,
         op: &mut OpBuilder<'_>,
         input: DenseInputs,
-        logits_indices: Option<&Value>,
+        readout: Readout<'_>,
         attention_mask: Option<&Value>,
         residuals: Option<&mut Vec<Value>>,
         visual_residuals: Option<(&Value, &[Value])>,
@@ -4704,7 +4733,7 @@ impl DenseForward<'_> {
         self.forward_stack(
             op,
             input,
-            logits_indices,
+            readout,
             StackMask::Tensor {
                 indexed: fixed,
                 padding: attention_mask,
@@ -4718,7 +4747,7 @@ impl DenseForward<'_> {
         &self,
         op: &mut OpBuilder<'_>,
         input: DenseInputs<C>,
-        logits_indices: Option<&Value>,
+        readout: Readout<'_>,
         mask: StackMask<'_>,
         mut residuals: Option<&mut Vec<Value>>,
         visual_residuals: Option<(&Value, &[Value])>,
@@ -4828,23 +4857,28 @@ impl DenseForward<'_> {
                 None => Ok(hidden),
             }
         })?;
-        let logits = op.with_scope("lm_head", |op| {
-            let logits_hidden = if let Some(indices) = logits_indices {
-                op.onnx(
-                    "Gather",
-                    &[(&hidden).into(), indices.into()],
-                    &[("axis", Attribute::Int(1))],
-                )?
-            } else {
-                hidden.clone()
-            };
-            let logits = decoder.output.forward(op, logits_hidden)?;
-            let logits = apply_gain(op, logits, decoder.logits_gain)?;
-            match &decoder.final_softcap {
-                Some(cap) => cap.forward(op, logits),
-                None => Ok(logits),
+        let logits = match readout {
+            Readout::Marked(head, positions, valid) => {
+                head.forward(op, &hidden, positions, valid)?
             }
-        })?;
+            Readout::Vocabulary(logits_indices) => op.with_scope("lm_head", |op| {
+                let logits_hidden = if let Some(indices) = logits_indices {
+                    op.onnx(
+                        "Gather",
+                        &[(&hidden).into(), indices.into()],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                } else {
+                    hidden.clone()
+                };
+                let logits = decoder.output.forward(op, logits_hidden)?;
+                let logits = apply_gain(op, logits, decoder.logits_gain)?;
+                match &decoder.final_softcap {
+                    Some(cap) => cap.forward(op, logits),
+                    None => Ok(logits),
+                }
+            })?,
+        };
         Ok(DenseOutputs {
             logits,
             hidden,
@@ -5227,7 +5261,7 @@ impl CausalLMTask {
                 caches,
                 position_history: history_state.clone(),
             },
-            logits_indices.as_ref(),
+            Readout::Vocabulary(logits_indices.as_ref()),
             attention_mask.as_ref(),
             (fixed || !tap_layers.is_empty()).then_some(&mut residuals),
             visual
@@ -5347,6 +5381,90 @@ impl CausalLMTask {
         ))
     }
 
+    /// Score marked rows in one unpadded prompt, without a vocabulary
+    /// projection or persistent state. Positions and masks are [1, options].
+    pub fn build_marked_decision(
+        self,
+        module: &DenseDecoder,
+        head: &super::decision::MarkedScalarDecision,
+        limits: Limits,
+    ) -> Result<nxrt_ir::Graph> {
+        let capacity =
+            NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
+                .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
+        let lowered = module.lower(capacity)?;
+        let mut graph = GraphBuilder::new(limits);
+        let tokens = graph.symbol("tokens")?;
+        let options = graph.symbol("options")?;
+        let ids = graph.input("input_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let positions = graph.input("opt_positions", DataType::Int64, vec![1.into(), options])?;
+        let mask = graph.input("opt_mask", DataType::Bool, vec![1.into(), options])?;
+        let mut op = graph.ops();
+        let (input, _) = Self::prefill(&mut op, module, &ids)?;
+        let result = lowered.forward_with_inputs(
+            &mut op,
+            input,
+            Readout::Marked(head, &positions, &mask),
+            None,
+            None,
+            None,
+        )?;
+        graph.output("logits", &result.logits)?;
+        graph.finish()
+    }
+
+    fn prefill(
+        op: &mut OpBuilder<'_>,
+        module: &DenseDecoder,
+        input_ids: &Value,
+    ) -> Result<(DenseInputs, Value)> {
+        let pos_dtype = if module.position_history {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        };
+        let (length, positions) = super::decision::prefill_positions(op, input_ids, pos_dtype)?;
+        let position_history = if module.position_history {
+            let empty = super::decision::zero_tensor(op, &[1, 0], DataType::Int32)?;
+            Some(PositionHistory::new(op, empty)?)
+        } else {
+            None
+        };
+        let mut caches = Vec::with_capacity(module.cache_layers.len());
+        for &i in &module.cache_layers {
+            let AttentionModule::Causal(layer) = &module.blocks[i].attention else {
+                return Err(invalid(
+                    "cache participants",
+                    format!("original source layer {i} is not its validated causal cache owner"),
+                ));
+            };
+            let key = super::decision::zero_tensor(
+                op,
+                &[1, layer.kv_heads as i64, 0, layer.width as i64],
+                DataType::Float32,
+            )?;
+            let value = super::decision::zero_tensor(
+                op,
+                &[1, layer.kv_heads as i64, 0, layer.value_width as i64],
+                DataType::Float32,
+            )?;
+            caches.push(op.transient_kv(key, value)?);
+        }
+        let embeddings = op.with_scope("model/embed_tokens", |op| {
+            crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
+                .forward(op, input_ids.clone())
+        })?;
+        Ok((
+            DenseInputs {
+                embeddings,
+                positions,
+                caches,
+                position_history,
+            },
+            length,
+        ))
+    }
+
     /// Build a prefill-only non-generative decision graph emitting calibrated
     /// `probabilities: float32 [options]` with zero KV state ports.
     pub fn build_decision(
@@ -5368,57 +5486,13 @@ impl CausalLMTask {
             None
         };
         let mut op = graph.ops();
-        let pos_dtype = if module.position_history {
-            DataType::Int32
-        } else {
-            DataType::Int64
-        };
-        let (_seq_len, last_idx, positions) =
-            super::decision::build_prefill_positions(&mut op, &input_ids, pos_dtype)?;
-        let position_history = if module.position_history {
-            let empty = super::decision::zero_tensor(&mut op, &[1, 0], DataType::Int32)?;
-            Some(PositionHistory::new(&op, empty)?)
-        } else {
-            None
-        };
-        let mut caches = Vec::with_capacity(module.cache_layers.len());
-        for &i in &module.cache_layers {
-            let AttentionModule::Causal(layer) = &module.blocks[i].attention else {
-                return Err(invalid(
-                    "cache participants",
-                    format!("original source layer {i} is not its validated causal cache owner"),
-                ));
-            };
-            let key = super::decision::zero_tensor(
-                &mut op,
-                &[1, layer.kv_heads as i64, 0, layer.width as i64],
-                DataType::Float32,
-            )?;
-            let value = super::decision::zero_tensor(
-                &mut op,
-                &[1, layer.kv_heads as i64, 0, layer.value_width as i64],
-                DataType::Float32,
-            )?;
-            caches.push(op.transient_kv(key, value)?);
-        }
-        let embeddings = op.with_scope("model/embed_tokens", |op| {
-            crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
-                .forward(op, input_ids.clone())
-        })?;
+        let (input, length) = Self::prefill(&mut op, module, &input_ids)?;
+        let last_idx = op.onnx("Sub", &[(&length).into(), Input::Ints(&[1])], &[])?;
         let logits_indices = match head {
             super::decision::DecisionHeadSpec::KevPointer { .. } => None,
             super::decision::DecisionHeadSpec::LogitLabels { .. } => Some(&last_idx),
         };
-        let result = lowered.forward_with_logits_indices(
-            &mut op,
-            DenseInputs {
-                embeddings,
-                positions,
-                caches,
-                position_history,
-            },
-            logits_indices,
-        )?;
+        let result = lowered.forward_with_logits_indices(&mut op, input, logits_indices)?;
         let probabilities = super::decision::apply_decision_head(
             &mut op,
             &input_ids,

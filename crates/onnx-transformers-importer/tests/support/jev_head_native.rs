@@ -252,3 +252,49 @@ fn tiny_jev_published_weights_match_scalar_reference() {
         assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
     }
 }
+
+#[test]
+#[ignore = "requires NXRT_TINY_JEV_DIR pointing at lostargon/Tiny-Jev revision 62449fb"]
+fn tiny_jev_published_prompt_runs_without_vocabulary_projection() {
+    let root = std::env::var("NXRT_TINY_JEV_DIR").unwrap();
+    let model = onnx_transformers_importer::import_tiny_jev_checkpoint(
+        std::path::Path::new(&root),
+        Arc::new(Admission),
+        ImportOptions {
+            context_limit: std::num::NonZeroUsize::new(128),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(model.cue, " - correct?");
+    assert_eq!(model.opt_token, "<opt>");
+    assert_eq!(model.max_sequence_length, 128);
+    assert_eq!(model.graph.inputs().len(), 3);
+    assert_eq!(model.graph.outputs().len(), 1);
+    // "Please refund my order." / "Does the customer want a refund?" / no, yes.
+    let ids = [
+        27, 2454, 397, 5501, 20965, 847, 1973, 13, 198, 522, 2454, 397, 27, 7841, 397, 21468, 279,
+        6002, 1366, 264, 20965, 5267, 522, 7841, 397, 27, 2875, 397, 2152, 481, 4396, 30, 151669,
+        198, 9693, 481, 4396, 30, 151669, 198, 522, 2875, 29,
+    ];
+    let tokens = Tensor::from_i64(&[1, ids.len()], &ids).unwrap();
+    let positions = Tensor::from_i64(&[1, 2], &[31, 37]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 1]).unwrap();
+    let mut session = crate::checked_model(model.graph, model.weights)
+        .execution_provider(super::cpu_for_test("all"))
+        .build()
+        .unwrap();
+    let output = session
+        .run(&[
+            ("input_ids", &tokens),
+            ("opt_positions", &positions),
+            ("opt_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(output[0].shape, [1, 2]);
+    let scores = output[0].to_vec_f32();
+    // Independent Float64 evaluation with the original BF16 weights.
+    for (actual, expected) in scores.iter().zip([-4.527014, 5.568573]) {
+        assert!((actual - expected).abs() < 1e-3, "{scores:?} vs {expected}");
+    }
+}
