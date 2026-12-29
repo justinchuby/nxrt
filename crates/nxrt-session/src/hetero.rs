@@ -51,6 +51,7 @@ use nxrt_ep_api::abi::{
     uses_runtime_leaf_compatibility,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
+use nxrt_ep_api::source_region::SourceBoundary;
 use nxrt_ep_api::{
     DeviceBuffer, DeviceId, DeviceType, EpError, EpId, ExecutionProvider, KernelStructure,
     SourceRegionClaim,
@@ -1136,7 +1137,7 @@ pub(crate) fn plan_ordered_host_cover(
         let ports = OrtGraphView::new(&view);
         if let Some(offer) = offers
             .into_iter()
-            .find(|offer| is_exact_whole_host_offer(&ports, graph.num_nodes(), offer))
+            .find(|offer| ports.classify_boundary(offer) == SourceBoundary::ExactWhole)
         {
             let region = compiled_host_partition(provider, offer, None);
             return bind_discovered_host_cover(
@@ -1811,7 +1812,7 @@ impl crate::InferenceSession {
         let host_boundary = OrtGraphView::new(&view);
         if let Some(invalid) = host_offers
             .iter()
-            .find(|offer| !host_boundary.exact_source_ports(offer))
+            .find(|offer| !host_boundary.classify_boundary(offer).is_exact())
         {
             return Err(SessionError::Internal(format!(
                 "selected Host region {:?} does not have the exact source boundary; query a new offer on this graph before compiling",
@@ -2168,7 +2169,7 @@ fn checked_device_proposal_members(
 ) -> Result<HashSet<NodeId>> {
     let mut members = HashSet::new();
     for claim in claims {
-        if !ports.exact_source_ports(claim) {
+        if !ports.classify_boundary(claim).is_exact() {
             return Err(EpError::KernelFailed(format!(
                 "provider '{provider}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
                 claim.node_ids,
@@ -3357,7 +3358,7 @@ impl SessionPlan {
         let exact = || {
             host_offers
                 .iter()
-                .filter(|offer| ports.exact_source_ports(offer))
+                .filter(|offer| ports.classify_boundary(offer).is_exact())
         };
         let complete = |selected: &[&SourceRegionClaim]| {
             occupied.len()
@@ -3391,7 +3392,7 @@ impl SessionPlan {
                     }
                 })
                 .collect();
-            selected = select_host_offers(
+            selected = select_closed_host_offers(
                 &ports,
                 &retained,
                 &occupied,
@@ -3405,7 +3406,7 @@ impl SessionPlan {
             let validate_completion = |candidate: &[&SourceRegionClaim]| {
                 validate_host_completion(graph, &providers[0], &retained, candidate)
             };
-            selected = select_host_offers(
+            selected = select_closed_host_offers(
                 &ports,
                 &retained,
                 &occupied,
@@ -3621,10 +3622,22 @@ impl SessionPlan {
 pub struct HostRegionOffer {
     provider: ProviderPlacement,
     claim: Arc<SourceRegionClaim>,
-    closed: bool,
+    boundary: SourceBoundary,
 }
 
 impl HostRegionOffer {
+    fn new(
+        provider: &ProviderPlacement,
+        claim: SourceRegionClaim,
+        ports: &OrtGraphView<'_, '_>,
+    ) -> Self {
+        Self {
+            provider: provider.clone(),
+            boundary: ports.classify_boundary(&claim),
+            claim: Arc::new(claim),
+        }
+    }
+
     pub fn ep(&self) -> EpId {
         self.provider.ep
     }
@@ -3968,14 +3981,9 @@ impl HostRegionOffers {
                 offers.extend(
                     claims
                         .into_iter()
-                        .filter(|claim| {
-                            is_exact_whole_host_offer(&ports, source.num_nodes(), claim)
-                        })
-                        .map(|claim| HostRegionOffer {
-                            provider: provider.clone(),
-                            claim: Arc::new(claim),
-                            closed: true,
-                        }),
+                        .filter(|claim| claim.node_ids.len() == source.num_nodes())
+                        .map(|claim| HostRegionOffer::new(&provider, claim, &ports))
+                        .filter(|offer| offer.boundary == SourceBoundary::ExactWhole),
                 );
                 continue;
             }
@@ -4011,7 +4019,7 @@ impl HostRegionOffers {
                     let mut covered = unavailable.as_ref().clone();
                     for claim in &claims {
                         if claim.node_ids.iter().all(|id| !unavailable.contains(id))
-                            && ports.closed_source_ports(claim)
+                            && ports.classify_boundary(claim).is_closed()
                             && admits_members(provider.ep, &claim.node_ids)
                             && constraints
                                 .region_violation(provider.ep, &claim.node_ids)
@@ -4093,33 +4101,35 @@ impl HostRegionOffers {
             }
             // An incompatible offer can request residual discovery but can
             // never be retained as a hint or need a lowered-work estimate.
-            claims.retain(|claim| admits_members(provider.ep, &claim.node_ids));
+            let start = offers.len();
+            offers.extend(
+                claims
+                    .into_iter()
+                    .filter(|claim| admits_members(provider.ep, &claim.node_ids))
+                    .map(|claim| HostRegionOffer::new(&provider, claim, &ports)),
+            );
             if retain_hints {
-                let hints = claims.iter().filter(|claim| {
-                    if constraints.region_violation(provider.ep, &claim.node_ids).is_some() {
-                        return false;
+                let hints = offers[start..].iter().filter_map(|offer| {
+                    let claim = offer.claim();
+                    if !offer.boundary.is_closed()
+                        || constraints.region_violation(provider.ep, &claim.node_ids).is_some()
+                    {
+                        return None;
                     }
                     if let Err(error) = shape_cuts
                         .get_or_init(|| HostShapeCuts::new(&source))
                         .validate(claim)
                     {
                         tracing::trace!(provider = provider.provider.name(), %error, "not retaining a Host discovery hint");
-                        return false;
+                        return None;
                     }
-                    true
+                    Some(claim)
                 });
-                for claim in select_host_offers(&ports, &preferred, &occupied, hints, None)? {
+                for claim in select_closed_host_offers(&ports, &preferred, &occupied, hints, None)?
+                {
                     occupied.extend(claim.node_ids.iter().copied());
                     preferred.push(compiled_host_partition(&provider, claim.clone(), None));
                 }
-            }
-            for claim in claims {
-                let closed = ports.closed_source_ports(&claim);
-                offers.push(HostRegionOffer {
-                    provider: provider.clone(),
-                    claim: Arc::new(claim),
-                    closed,
-                });
             }
         }
         Ok(Self {
@@ -4154,7 +4164,7 @@ impl HostRegionOffers {
     fn populate_required_work(&mut self) -> Result<()> {
         if self.preparation == crate::PreparationOptions::Fixed {
             for offer in &mut self.offers {
-                if offer.closed
+                if offer.boundary.is_closed()
                     && offer.claim.lowered_work.is_none()
                     && validate_host_region_ports(
                         &self.source,
@@ -4182,13 +4192,7 @@ impl HostRegionOffers {
     }
 
     /// Drop partial offers from whole-program owners and return owners without a valid offer.
-    pub(crate) fn retain_exact_whole_offers(
-        &mut self,
-        owners: &BTreeSet<EpId>,
-    ) -> Result<BTreeSet<EpId>> {
-        let cache = source_view_cache(&self.source)?;
-        let view = nxrt_ir::GraphView::new(&self.source, &cache);
-        let ports = OrtGraphView::new(&view);
+    pub(crate) fn retain_exact_whole_offers(&mut self, owners: &BTreeSet<EpId>) -> BTreeSet<EpId> {
         let shape_cuts = HostShapeCuts::new(&self.source);
         let mut missing = owners.clone();
         self.offers.retain(|offer| {
@@ -4196,15 +4200,14 @@ impl HostRegionOffers {
             if !owners.contains(&ep) {
                 return true;
             }
-            let admitted = offer.closed
-                && is_exact_whole_host_offer(&ports, self.source.num_nodes(), &offer.claim)
+            let admitted = offer.boundary == SourceBoundary::ExactWhole
                 && shape_cuts.validate(&offer.claim).is_ok();
             if admitted {
                 missing.remove(&ep);
             }
             admitted
         });
-        Ok(missing)
+        missing
     }
 
     /// Keep a schedulable baseline for pinned nodes while allowing every
@@ -4222,7 +4225,7 @@ impl HostRegionOffers {
                 let [node] = offer.claim.node_ids.as_slice() else {
                     return None;
                 };
-                (offer.closed && shape_cuts.validate(&offer.claim).is_ok())
+                (offer.boundary.is_closed() && shape_cuts.validate(&offer.claim).is_ok())
                     .then_some((offer.ep(), *node))
             })
             .collect();
@@ -4240,7 +4243,7 @@ impl HostRegionOffers {
         let mut seen = HashSet::new();
         for offer in &self.offers {
             let claim = offer.claim.as_ref();
-            if offer.closed
+            if offer.boundary.is_closed()
                 && claim
                     .node_ids
                     .iter()
@@ -4486,7 +4489,7 @@ impl HostRegionOffers {
             if constraints
                 .region_violation(offer.ep(), &offer.claim.node_ids)
                 .is_some()
-                || !offer.closed
+                || !offer.boundary.is_closed()
             {
                 continue;
             }
@@ -4630,7 +4633,7 @@ impl HostRegionOffers {
             |selected| {
                 if let [offer] = selected
                     && reserved_whole_owners.contains(&offer.ep())
-                    && is_exact_whole_host_offer(&ports, nodes.len(), &offer.claim)
+                    && offer.boundary == SourceBoundary::ExactWhole
                 {
                     reached_whole_owners.insert(offer.ep());
                 }
@@ -4648,7 +4651,7 @@ impl HostRegionOffers {
                 for &offer in &by_node[first] {
                     if !reserved_whole_owners.contains(&offer.ep())
                         || reached_whole_owners.contains(&offer.ep())
-                        || !is_exact_whole_host_offer(&ports, nodes.len(), &offer.claim)
+                        || offer.boundary != SourceBoundary::ExactWhole
                     {
                         continue;
                     }
@@ -4899,14 +4902,6 @@ fn validate_source_for_whole_host_region(
     validate_host_region_ports(graph, source_ports_requiring_fixed_geometry(graph))
 }
 
-pub(super) fn is_exact_whole_host_offer(
-    ports: &OrtGraphView<'_, '_>,
-    source_nodes: usize,
-    offer: &SourceRegionClaim,
-) -> bool {
-    offer.node_ids.len() == source_nodes && ports.exact_source_ports(offer)
-}
-
 fn validate_region_source(
     graph: &Graph,
     providers: &[ProviderPlacement],
@@ -4953,7 +4948,9 @@ fn validate_host_completion(
     validate_host_cover_shapes(graph, retained.iter().chain(&tail))
 }
 
-fn select_host_offers<'a>(
+/// Score already checked boundaries. Keep membership and scheduling local
+/// to this trial since the selected prefix may change during backtracking.
+fn select_closed_host_offers<'a>(
     view: &OrtGraphView<'_, '_>,
     retained: &[Partition],
     covered: &HashSet<NodeId>,
@@ -4961,9 +4958,9 @@ fn select_host_offers<'a>(
     completion: Option<(&Graph, HostCompletion<'_>)>,
 ) -> Result<Vec<&'a SourceRegionClaim>> {
     let eligible = || {
-        offers.clone().filter(|offer| {
-            offer.node_ids.iter().all(|id| !covered.contains(id)) && view.closed_source_ports(offer)
-        })
+        offers
+            .clone()
+            .filter(|offer| offer.node_ids.iter().all(|id| !covered.contains(id)))
     };
     let schedulable = |chosen: &[&SourceRegionClaim]| {
         view.source_regions_are_schedulable(
@@ -5099,7 +5096,7 @@ fn visit_pinned_host_cuts<'a>(
         .iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|node| !occupied.contains(node))
-                && ports.exact_source_ports(claim)
+                && ports.classify_boundary(claim).is_exact()
         })
         // Match the complete-cover visitor: work estimates do not change
         // the invocation or the cuts submitted for Device confirmation.
@@ -5151,8 +5148,13 @@ fn visit_pinned_host_cuts<'a>(
                 .collect();
             let mut covered = occupied.clone();
             covered.extend(selected.iter().flat_map(|part| part.nodes.iter().copied()));
-            let optional =
-                select_host_offers(ports, &selected, &covered, eligible.iter().copied(), None)?;
+            let optional = select_closed_host_offers(
+                ports,
+                &selected,
+                &covered,
+                eligible.iter().copied(),
+                None,
+            )?;
             let claims: Vec<_> = offers.iter().copied().chain(optional).collect();
             let keep_searching = visit_once(&claims)?;
             stopped = !keep_searching;
@@ -5266,9 +5268,25 @@ struct HostOfferDiscovery<'a> {
     mode: HostOfferMode,
 }
 
+/// Validate the ordered offers once before greedy selection and recovery.
+/// Only the owning batch can retain this evidence, never a residual query
+/// against a different set of source cuts.
+struct ClosedHostOffers(Vec<SourceRegionClaim>);
+
+impl ClosedHostOffers {
+    fn new(view: &OrtGraphView<'_, '_>, mut offers: Vec<SourceRegionClaim>) -> Self {
+        offers.retain(|offer| view.classify_boundary(offer).is_closed());
+        Self(offers)
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, SourceRegionClaim> {
+        self.0.iter()
+    }
+}
+
 struct HostRecoveryBatch<'a> {
     slot: &'a ProviderPlacement,
-    unseeded_offers: Option<Vec<SourceRegionClaim>>,
+    unseeded_offers: Option<ClosedHostOffers>,
 }
 
 struct LeafDecline<'a> {
@@ -5390,14 +5408,17 @@ fn recover_priority_host_cover(
             _ => None,
         })
         .collect();
-    let has_alternate = first.unseeded_offers.iter().flatten().any(|claim| {
-        !greedy_offers.contains(&(
-            claim.node_ids.as_slice(),
-            claim.input_values.as_slice(),
-            claim.output_values.as_slice(),
-        )) && view.closed_source_ports(claim)
-            && shape_cuts.validate(claim).is_ok()
-    });
+    let has_alternate = first
+        .unseeded_offers
+        .iter()
+        .flat_map(ClosedHostOffers::iter)
+        .any(|claim| {
+            !greedy_offers.contains(&(
+                claim.node_ids.as_slice(),
+                claim.input_values.as_slice(),
+                claim.output_values.as_slice(),
+            )) && shape_cuts.validate(claim).is_ok()
+        });
     if !has_alternate {
         return Ok(None);
     }
@@ -5418,7 +5439,7 @@ fn recover_priority_host_cover(
         if matches!(discovery.mode, HostOfferMode::Automatic) {
             claims.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
         }
-        batch.unseeded_offers = Some(claims);
+        batch.unseeded_offers = Some(ClosedHostOffers::new(view, claims));
     }
     let mut seen = HashSet::new();
     let offers: Vec<_> = batches
@@ -5427,12 +5448,10 @@ fn recover_priority_host_cover(
         .flat_map(|batch| {
             batch
                 .unseeded_offers
-                .as_deref()
-                .unwrap_or_default()
                 .iter()
+                .flat_map(ClosedHostOffers::iter)
                 .filter(|claim| {
                     (batch.slot.ep == earliest || claim.node_ids.len() < graph.num_nodes())
-                        && view.closed_source_ports(claim)
                         && shape_cuts.validate(claim).is_ok()
                 })
                 .map(|claim| (batch.slot, claim))
@@ -5762,7 +5781,7 @@ fn select_priority_regions<'a>(
                     {
                         tracing::trace!(provider = slot.provider.name(), %error, "declining Host offer before retaining source nodes");
                         if providers.len() == 1
-                            && offer_view.closed_source_ports(offer)
+                            && offer_view.classify_boundary(offer).is_closed()
                             && let SessionError::HeterogeneousExecutionUnsupported {
                                 placement_summary,
                             } = error
@@ -5779,25 +5798,21 @@ fn select_priority_regions<'a>(
                     true
                 });
             }
+            // A complete winner ends ordered discovery before we inspect
+            // the boundaries of any fragment offered alongside it.
             if ordered_host_discovery && covered.is_empty() {
-                for offer in offers
-                    .iter()
-                    .filter(|offer| offer.node_ids.len() == graph.num_nodes())
-                {
-                    if offer_view.closed_source_ports(offer) {
-                        let region = compiled_host_partition(slot, offer.clone(), None);
-                        return Ok(PriorityRegionSelection::Cover(vec![region]));
-                    }
+                let whole = |offer: &SourceRegionClaim| offer.node_ids.len() == graph.num_nodes();
+                if let Some(index) = offers.iter().position(|offer| {
+                    whole(offer) && offer_view.classify_boundary(offer).is_closed()
+                }) {
+                    let region = compiled_host_partition(slot, offers.swap_remove(index), None);
+                    return Ok(PriorityRegionSelection::Cover(vec![region]));
                 }
-                // The remaining whole offers are not closed.
-                offers.retain(|offer| offer.node_ids.len() != graph.num_nodes());
+                offers.retain(|offer| !whole(offer));
             }
+            let offers = ClosedHostOffers::new(&offer_view, offers);
             if !rejected_host_boundaries.is_empty() {
-                for id in offers
-                    .iter()
-                    .filter(|offer| offer_view.closed_source_ports(offer))
-                    .flat_map(|offer| offer.node_ids.iter())
-                {
+                for id in offers.iter().flat_map(|offer| offer.node_ids.iter()) {
                     rejected_host_boundaries.remove(id);
                 }
             }
@@ -5815,7 +5830,7 @@ fn select_priority_regions<'a>(
                     || (is_requested_fork && !unseeded && !exclusive))
                     .then_some(HostCompletion::ValidateGreedy(&validate_completion))
             };
-            let selected = select_host_offers(
+            let selected = select_closed_host_offers(
                 &offer_view,
                 &regions,
                 &covered,

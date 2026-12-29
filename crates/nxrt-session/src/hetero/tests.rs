@@ -5431,7 +5431,7 @@ fn legacy_singleton_offer_preserves_ordered_source_ports() {
         assert_eq!(offer.node_ids, [node]);
         assert_eq!(offer.input_values, inputs);
         assert_eq!(offer.output_values, [output]);
-        assert!(adapter.exact_source_ports(&offer));
+        assert!(adapter.classify_boundary(&offer).is_exact());
         assert_eq!(
             offer,
             offers.next().unwrap().unwrap().into_claim(&view).unwrap()
@@ -13511,6 +13511,42 @@ fn host_cover_search_limits_resource_admission_trials() {
 }
 
 #[test]
+fn whole_owner_filter_preserves_only_exact_registered_boundaries() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let nodes: Vec<_> = view.nodes().collect();
+    let full = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+    let prefix = SourceRegionClaim::from_membership(&view, &nodes[..1], |node| node == nodes[0]);
+    let mut extra = full.clone();
+    extra.output_values.push(prefix.output_values[0]);
+    let mut incomplete = full.clone();
+    incomplete.output_values.clear();
+    let offers = [extra, incomplete, full.clone(), prefix.clone()]
+        .into_iter()
+        .enumerate()
+        .map(|(index, claim)| HostRegionOffer::new(&cpu_slot(index as u32), claim, &ports))
+        .collect();
+    let mut snapshot = HostRegionOffers {
+        source: Arc::new(graph),
+        weights: weights(),
+        model_path: None,
+        candidates: Vec::new(),
+        offers,
+        limits: OnnxLoadLimits::default(),
+        preparation: crate::PreparationOptions::Fixed,
+        required_work_collected: false,
+    };
+    assert!(snapshot.offers[0].boundary.is_closed());
+    let missing = snapshot.retain_exact_whole_offers(&BTreeSet::from([EpId(0), EpId(1), EpId(2)]));
+    assert_eq!(missing, BTreeSet::from([EpId(0), EpId(1)]));
+    assert_eq!(snapshot.offers.len(), 2);
+    assert_eq!(snapshot.offers[0].claim(), &full);
+    assert_eq!(snapshot.offers[1].claim(), &prefix);
+}
+
+#[test]
 fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -13545,11 +13581,7 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
             };
             (
                 EpCandidate::from_provider(ep, host.clone()),
-                HostRegionOffer {
-                    provider,
-                    closed: OrtGraphView::new(&view).closed_source_ports(&claim),
-                    claim: Arc::new(claim),
-                },
+                HostRegionOffer::new(&provider, claim, &OrtGraphView::new(&view)),
             )
         })
         .unzip();
@@ -16147,7 +16179,13 @@ fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
             lowered_work: None,
         },
     ];
-    let selected = select_host_offers(
+    let offers = ClosedHostOffers::new(&view, offers.into());
+    assert_eq!(
+        offers.iter().count(),
+        3,
+        "incomplete offers cannot enter recovery"
+    );
+    let selected = select_closed_host_offers(
         &view,
         &plan.partitions[1..2],
         &HashSet::from([relu, add]),
@@ -18309,6 +18347,26 @@ fn if_with_captured_inputs(cond_name: &str, then_branch: Graph, else_branch: Gra
 }
 
 #[test]
+fn whole_source_boundary_requires_captured_initializers_once_across_branches() {
+    let mut graph = if_with_captured_inputs("cond", build_chain(&["Abs"]), build_chain(&["Neg"]));
+    let x = graph.inputs()[0];
+    let cond = graph.inputs()[1];
+    graph.set_inputs(vec![cond]);
+    graph.set_initializer(x, inline_f32(&[4], &[1.; 4]));
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let mut claim =
+        SourceRegionClaim::from_membership(&view, &view.nodes().collect::<Vec<_>>(), |_| true);
+    assert_eq!(claim.input_values, [cond, x]);
+    claim.input_values.reverse();
+    assert_eq!(ports.classify_boundary(&claim), SourceBoundary::ExactWhole);
+    assert_eq!(claim.input_values, [x, cond]);
+    claim.input_values.remove(0);
+    assert_eq!(ports.classify_boundary(&claim), SourceBoundary::Incomplete);
+}
+
+#[test]
 fn ordered_session_probes_even_the_unselected_nested_branch() {
     let mut graph = if_with_captured_inputs(
         "outer",
@@ -18847,7 +18905,7 @@ fn host_completion_recovers_when_the_greedy_cover_exposes_a_symbolic_edge() {
     let claims = [offer(&nodes[..1]), offer(&nodes[1..]), offer(&nodes)];
     let validate =
         |candidate: &[&SourceRegionClaim]| validate_host_completion(&graph, &host, &[], candidate);
-    let selected = select_host_offers(
+    let selected = select_closed_host_offers(
         &ports,
         &[],
         &HashSet::new(),
@@ -18862,7 +18920,7 @@ fn host_completion_recovers_when_the_greedy_cover_exposes_a_symbolic_edge() {
     );
     validate(&selected).unwrap();
 
-    let selected = select_host_offers(
+    let selected = select_closed_host_offers(
         &ports,
         &[],
         &HashSet::new(),
@@ -18887,7 +18945,7 @@ fn host_completion_does_not_rescan_disjoint_incomplete_offers() {
         .map(|node| SourceRegionClaim::from_membership(&view, &[node], |member| member == node))
         .collect::<Vec<_>>();
     let visits = std::cell::Cell::new(0);
-    let selected = select_host_offers(
+    let selected = select_closed_host_offers(
         &ports,
         &[],
         &HashSet::new(),
@@ -18917,7 +18975,7 @@ fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
         offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
     }
     offers.extend([claim(&nodes[..1]), claim(&nodes[1..])]);
-    let selected = select_host_offers(
+    let selected = select_closed_host_offers(
         &ports,
         &[],
         &HashSet::new(),

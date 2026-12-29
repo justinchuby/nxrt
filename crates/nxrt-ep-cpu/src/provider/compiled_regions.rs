@@ -252,7 +252,7 @@ impl CpuExecutionProvider {
                 if offer.node_ids.iter().any(|id| covered.contains(id)) {
                     return Ok(false);
                 }
-                if !boundary.exact_source_ports(offer) {
+                if !boundary.classify_boundary(offer).is_exact() {
                     return Err(decline(
                         "CPU compiler did not offer exactly the escaping source boundary; supply all and only the region's external inputs and escaping outputs".into(),
                     ));
@@ -387,7 +387,7 @@ impl CpuExecutionProvider {
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = SourceRegionView::new(&view);
-        if !boundary.exact_source_ports(claim)
+        if !boundary.classify_boundary(claim).is_exact()
             || !boundary.source_regions_are_schedulable([claim.node_ids.as_slice()])
         {
             return Err(EpError::KernelFailed(format!(

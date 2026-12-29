@@ -389,6 +389,16 @@ the fallback tries the whole graph directly: no requested provider can
 contribute a standalone region to a legacy split or retry a resident Device
 cover. The same rule applies to unprepared custom-domain source without live
 function calls.
+Source claims use the same dependency walk for construction and validation.
+It includes lexical captures and initializers, preserves the provider's port
+order and distinguishes exact subsets, exact whole graphs and closed regions
+that expose extra results. An exact whole offer must cover all live nodes
+and expose only required results. Missing inputs, unused input ports and
+duplicate members invalidate the boundary. Host placement retains this fact
+with the original claim. Backtracking still checks overlap, shape compatibility
+and scheduling against the current selection. A new source or a new residual
+offer requires fresh validation.
+
 A provider selects a `HostRootOffer` containing a complete source claim
 and a `NativeHostRegion`. Whole and routed regions move the admitted
 private graph and its execution leaf into the selected executor. The
