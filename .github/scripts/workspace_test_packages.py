@@ -107,6 +107,10 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     "mobius-producer-conformance.yml": (
         "Mobius metadata packages (signal)",
     ),
+    "package-exchange.yml": (
+        "produce",
+        "receive",
+    ),
     "publish-ep-plugins.yml": (
         "Publish nxrt-ep-cpu",
         "Publish nxrt-ep-cuda",
@@ -537,6 +541,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-bench",
         "nxrt-cli",
         "nxrt-comfyui-config",
+        "nxrt-context-compaction",
         "nxrt-decode",
         "nxrt-engine",
         "nxrt-genai-capi",
@@ -595,6 +600,15 @@ BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 
 def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     if section != "dev-dependencies":
+        # Even optional/target-only edges must not hide application policy
+        # in a runtime feature. The workflow harness may use Engine in tests.
+        if dep == "nxrt-context-compaction" and package in {"nxrt-engine", "nxrt-serving"}:
+            return True
+        if package == "nxrt-context-compaction" and (
+            dep in GENAI_LAYER_PACKAGES or dep in {"nxrt-session", "nxrt-executor"}
+            or dep.startswith("nxrt-ep-")
+        ):
+            return True
         # The application loads GPU providers through the plugin ABI.
         # Permit direct kernel fixtures, but never linked production providers.
         if dep in {"nxrt-ep-amdgpu", "nxrt-ep-cuda", "nxrt-ep-drift", "nxrt-ep-mlx"}:
@@ -3435,6 +3449,27 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-engine", "dependencies", "nxrt-ep-cuda")},
             1,
             ["nxrt-engine", "nxrt-ep-cuda"],
+        ),
+        (
+            "verify rejects application context policy in Engine",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-engine", "dependencies", "nxrt-context-compaction")},
+            1,
+            ["nxrt-engine", "nxrt-context-compaction"],
+        ),
+        (
+            "verify keeps Engine out of context planning",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-context-compaction", "dependencies", "nxrt-engine")},
+            1,
+            ["nxrt-context-compaction", "nxrt-engine"],
+        ),
+        (
+            "verify allows the public Engine workflow harness",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-context-compaction", "dev-dependencies", "nxrt-engine")},
+            0,
+            [],
         ),
         (
             "verify rejects a linked AMD provider in Session",

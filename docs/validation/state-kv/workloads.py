@@ -8,6 +8,15 @@ from pathlib import Path
 # Exact libtest names keep a physical-device variant from entering the default
 # run. Each target must report its own successes, even on a Bazel cache hit.
 CASES = {
+    "nxrt-context-compaction-test": [
+        "tests::stale_inputs_never_reach_callbacks_and_stale_pins_refuse_the_plan",
+        "tests::delayed_submission_rechecks_summary_origins",
+        "tests::same_text_with_another_revision_does_not_match",
+        "tests::declines_count_against_work_and_never_trigger_unbudgeted_callbacks",
+    ],
+    "nxrt-context-compaction-test-workflow": [
+        "compacted_middle_replays_the_suffix_and_matches_fresh_execution",
+    ],
     "onnx-model-package-test": [
         "archive::tests::repack_preserves_shared_executor_and_verifies_all_source_members",
     ],

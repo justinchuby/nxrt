@@ -23,6 +23,7 @@ members = [
     "crates/nxrt-scheduler",
     "crates/nxrt-decode",
     "crates/nxrt-engine",
+    "crates/nxrt-context-compaction",
     "crates/nxrt-regex-automata",
     "crates/nxrt-fancy-regex",
     "crates/nxrt-toktrie-hf-tokenizers",

@@ -372,8 +372,10 @@ result with fresh segmented and whole-prompt execution. Eight-way forks exercise
 a Native CPU decoder. The latter compares the Host budget of eight
 independent snapshots with eight branches from one 32K version.
 Run [scheduler fairness](fair-prefill.md) separately.
-External tool journaling, compaction policy and end-to-end agent
-latency belong to separate application experiments.
+The [optional compaction harness](../../../crates/nxrt-context-compaction/README.md)
+compares a shorter prompt to a fresh Native run and separately checks
+retained facts. Summary quality and end-to-end agent latency depend on the
+application's policy, model and workload.
 
 The [LoRA fork test](../../../crates/nxrt-engine/src/engine/prepared_gguf_lora_tests.rs)
 disables a real GGUF adapter on a child and resumes its parent with the

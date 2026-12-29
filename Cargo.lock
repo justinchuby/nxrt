@@ -2727,6 +2727,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-context-compaction"
+version = "0.1.0-dev.9"
+dependencies = [
+ "nxrt-engine",
+]
+
+[[package]]
 name = "nxrt-cost-model"
 version = "0.1.0-dev.9"
 dependencies = [
