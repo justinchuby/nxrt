@@ -125,6 +125,12 @@ impl SessionRecoveryPoint {
         self.0.transfer.retained_bytes()
     }
 
+    /// Logical shared slot payload held under existing grants, separate
+    /// from the encoded bytes. Multiple points can pin the same history.
+    pub fn pinned_slot_bytes(&self) -> u64 {
+        self.0.transfer.pinned_slot_bytes()
+    }
+
     pub fn storage(&self) -> SessionTransferStorage {
         self.0.transfer.storage()
     }
@@ -198,7 +204,16 @@ impl SavedSession {
         Ok(owner)
     }
 
+    fn require_portable(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.transfer.storage() != SessionTransferStorage::SharedSlots,
+            "shared slots cannot follow model eviction or reload, take a Host or Disk checkpoint before parking or recovering across instances"
+        );
+        Ok(())
+    }
+
     fn park(&self, source: &SessionLeaseGuard) -> anyhow::Result<()> {
+        self.require_portable()?;
         let mut owner = self.live_owner(source)?;
         self.registry.detach(&self.client_id, source)?;
         owner.revision = None;
@@ -1439,8 +1454,8 @@ impl EngineDriver {
 
     /// Restore a current checkpoint as an independent session on a live peer.
     /// The parent retains its placement and recovery point. No local child,
-    /// new capture, or promotion edge is created. For a local branch with
-    /// shared backing use [Self::fork_session].
+    /// new capture, or promotion edge is created. SharedSlots retains the
+    /// immutable frame on sibling workers. For local forks use [Self::fork_session].
     ///
     /// Only a fresh child ID can be published. A disconnect before publication
     /// discards the child. Inspect the registry after a lost acknowledgement.
@@ -1519,7 +1534,7 @@ impl EngineDriver {
         .await
     }
 
-    /// Export and relocate an idle portable session under one lease.
+    /// Transfer an idle session under one lease. Select SharedSlots for managed peers.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
     /// Use [`Self::migrate_checkpoint`] to retain an existing recovery point.
     pub async fn migrate_session(

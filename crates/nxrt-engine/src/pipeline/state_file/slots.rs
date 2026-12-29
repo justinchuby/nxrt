@@ -161,6 +161,44 @@ impl Inventory for Layout {
     }
 }
 
+// A peer envelope has a distinct marker. It contains the checked slot
+// inventory but cannot restore any slot without its private immutable pin.
+#[derive(Serialize, Deserialize)]
+struct PeerLayout(Layout);
+
+impl Inventory for PeerLayout {
+    const MARKER: &'static [u8; 8] = b"NXRTWP01";
+    fn measure(
+        &self,
+        entries: usize,
+        bytes: u64,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<(usize, u64)> {
+        let (entries, _) = self.0.measure(entries, 0, limits)?;
+        Ok((entries, bytes))
+    }
+}
+
+pub(crate) struct SharedSlotPin {
+    domain: std::sync::Weak<()>,
+    frame: Arc<StateSlots>,
+    bytes: u64,
+}
+
+impl SharedSlotPin {
+    pub(crate) fn logical_bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+struct SlotCut {
+    layout: Layout,
+    maps: CommittedWorkflowSessionState,
+    contract: FileContract,
+    bound: u64,
+    _metadata: crate::ProcessorExternalAdmission,
+}
+
 impl SlotFile<'_> {
     pub(super) fn identity(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
@@ -362,6 +400,25 @@ impl WorkflowRuntime {
         file: SlotFile<'_>,
         writer: impl FnOnce(u64) -> anyhow::Result<W>,
     ) -> anyhow::Result<(SessionStateFileSummary, W)> {
+        let SlotCut {
+            layout,
+            maps,
+            contract,
+            bound,
+            _metadata,
+        } = self.prepare_slot_cut(session, frame, &file)?;
+        let manifest = self.file_manifest(&maps, logical_tokens, layout)?;
+        self.encode_file(&maps, manifest, contract, bound, writer, |sink| {
+            file.write(frame, sink)
+        })
+    }
+
+    fn prepare_slot_cut(
+        &self,
+        session: &str,
+        frame: &StateSlots,
+        file: &SlotFile<'_>,
+    ) -> anyhow::Result<SlotCut> {
         let contract = file.contract(self)?;
         let scope = &self.worker.session_allocation_scope;
         let bound = add(self.metadata_bound(session)?, file.metadata_bound()?)?;
@@ -373,10 +430,102 @@ impl WorkflowRuntime {
         )?;
         let layout = file.layout(frame, self.session_turn_version(session))?;
         let maps = self.capture_committed_maps(session, scope)?;
-        let manifest = self.file_manifest(&maps, logical_tokens, layout)?;
-        self.encode_file(&maps, manifest, contract, bound, writer, |sink| {
-            file.write(frame, sink)
+        Ok(SlotCut {
+            layout,
+            maps,
+            contract,
+            bound,
+            _metadata,
         })
+    }
+
+    pub(crate) fn capture_shared_slots<W: Write>(
+        &self,
+        session: &str,
+        logical_tokens: usize,
+        limits: WorkflowStateFileLimits,
+        writer: impl FnOnce(u64) -> anyhow::Result<W>,
+    ) -> anyhow::Result<(W, SharedSlotPin)> {
+        let backend = self
+            .backend
+            .managed
+            .as_ref()
+            .context(
+                "shared slots require a managed package, use Host or Disk for tensor workflows",
+            )?
+            .try_borrow()
+            .context("wait for the managed turn before pinning slots")?;
+        let domain = Arc::downgrade(backend.peer_domain()?);
+        let frame = backend.committed_slots(session)?;
+        let SlotCut {
+            layout,
+            maps,
+            contract,
+            bound,
+            _metadata,
+        } = self.prepare_slot_cut(session, frame, &backend.session_file(limits)?)?;
+        let (_, bytes) = layout.measure(0, 0, limits)?;
+        let manifest = self.file_manifest(&maps, logical_tokens, PeerLayout(layout))?;
+        let prepare = |encoded| {
+            let total = add(bytes, encoded)?;
+            ensure!(
+                total <= limits.max_bytes,
+                "shared transfer needs {bytes} logical slot bytes and {encoded} encoded bytes, \
+                 raise max_bytes to {total} within your retention budget"
+            );
+            writer(encoded)
+        };
+        let (_, encoded) =
+            self.encode_file(&maps, manifest, contract, bound, prepare, |_| Ok(()))?;
+        Ok((
+            encoded,
+            SharedSlotPin {
+                domain,
+                frame: frame.clone(),
+                bytes,
+            },
+        ))
+    }
+
+    pub(crate) fn restore_shared_slots(
+        &self,
+        target: &str,
+        pin: &SharedSlotPin,
+        reader: &mut impl Read,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<SessionStateFileSummary> {
+        self.require_session_idle(target)?;
+        let mut backend = self
+            .backend
+            .managed
+            .as_ref()
+            .context("shared slots require a managed destination from the source worker factory")?
+            .try_borrow_mut()
+            .context("wait for the managed turn before restoring slots")?;
+        ensure!(
+            pin.domain.ptr_eq(&Arc::downgrade(backend.peer_domain()?)),
+            "shared slots belong to a different worker factory, use Host or Disk before reloading"
+        );
+        let file = backend.session_file(limits)?;
+        let decoded = self.decode_file(
+            reader,
+            file.contract(self)?,
+            &self.worker.session_allocation_scope,
+            |manifest: &Manifest<PeerLayout>| {
+                file.validate(&manifest.components.0)?;
+                for (name, (_, input)) in file.slots {
+                    input.validate(pin.frame.get(name)?).with_context(|| {
+                        format!(
+                            "cannot share slot {name:?}, restore on a compatible sibling worker"
+                        )
+                    })?;
+                }
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+        )?;
+        self.install_managed_cut(&mut backend, target, pin.frame.clone(), decoded.maps)?;
+        Ok(decoded.summary)
     }
 
     fn decode_slot_file(

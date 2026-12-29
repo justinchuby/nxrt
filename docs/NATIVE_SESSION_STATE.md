@@ -646,6 +646,22 @@ the retained checkpoint and the destination's private restore. The byte
 limit covers encoded data, excluding filesystem overhead, allocator
 metadata and codec workspace.
 
+For a managed package with multiple workers, select
+`limits.storage = SessionTransferStorage::SharedSlots` to pin the immutable
+slot frame. The Host envelope encodes the checked inventory, tensor carries,
+effects, output cursors and generation accounting. No slot payload is
+serialized. `workflow.max_bytes` bounds the sum of `retained_bytes()`
+(encoded) and `pinned_slot_bytes()` (logical slot payload). The latter can
+count the same shared pages across points. Physical capacity stays charged
+under the original grants until the last reference drops. Allow headroom
+for divergence and release obsolete points.
+
+Only siblings built by the same `ManagedWorkerFactory` can reuse the pins.
+A peer fork, live move or recovery after worker exit uses the existing lease
+and revision checks. A new factory cannot use the pins even if it loads
+identical artifacts. Parking refuses shared points before detachment.
+Capture a Host or Disk point for planned eviction or last-worker recovery.
+
 The lower-level `Engine::write_native_session_checkpoint` and
 `Engine::write_workflow_session_checkpoint` APIs take a writer factory.
 Use its size argument to admit the backing. Finalize the returned writer
@@ -654,7 +670,7 @@ before publishing the bytes and revision together. The ordinary
 
 ```rust,ignore
 let point = driver.checkpoint_session(registry.clone(), id.clone(), limits).await?;
-let retained = (point.storage(), point.retained_bytes());
+let retained = (point.storage(), point.retained_bytes(), point.pinned_slot_bytes());
 // Move an idle session off a busy worker using the existing checkpoint.
 let moved = driver.migrate_checkpoint(&point, peer).await?;
 // If that peer fails and exits before the next commit, reuse the same point.

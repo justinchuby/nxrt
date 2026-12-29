@@ -13,6 +13,10 @@ pub enum SessionTransferStorage {
     Host,
     /// Use a private temporary file under the configured Disk spill limit.
     Disk,
+    /// Pin immutable slots within one managed worker factory. Only the
+    /// remaining workflow state and checked inventory occupy a Host buffer.
+    /// The workflow byte limit covers encoded and pinned logical bytes.
+    SharedSlots,
 }
 
 enum Backing {
@@ -34,7 +38,7 @@ impl CheckpointPayload {
         bytes: u64,
     ) -> anyhow::Result<Self> {
         let (backing, admission) = match storage {
-            SessionTransferStorage::Host => {
+            SessionTransferStorage::Host | SessionTransferStorage::SharedSlots => {
                 let len = usize::try_from(bytes)
                     .context("checkpoint exceeds Host address space, choose Disk storage")?;
                 let admission = scope.reserve_external(bytes, ProcessorAllocationRole::SemanticState)

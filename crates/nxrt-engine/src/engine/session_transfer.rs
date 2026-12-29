@@ -1,4 +1,4 @@
-//! A portable cut carries its codec bounds and the grant for its backing.
+//! Each transfer owns its codec bounds, backing grant and any shared pins.
 //! The caller owns routing, branch rights and publication of a new name.
 mod payload;
 use super::*;
@@ -17,33 +17,50 @@ pub struct SessionTransferLimits {
 
 enum Archive {
     Workflow(crate::WorkflowStateFileLimits),
+    Shared(
+        crate::WorkflowStateFileLimits,
+        crate::pipeline::SharedSlotPin,
+    ),
     Native {
         limits: crate::NativeStateFileLimits,
         scope: Option<crate::PrefixCacheScope>,
     },
 }
 
-/// Complete, immutable bytes from one committed session. This is a portable
-/// file in governed storage. It does not prove the source is still current
-/// or grant authority to branch, retire or publish a session.
+/// One immutable committed cut. Host and Disk are portable. SharedSlots
+/// requires the live factory domain. No cut proves the source is current
+/// or grants authority to branch, retire or publish a session.
 pub struct SessionTransfer {
     payload: CheckpointPayload,
     archive: Archive,
 }
 
 impl SessionTransfer {
+    /// Encoded bytes charged for this transfer, excluding shared slot pins.
     pub fn retained_bytes(&self) -> u64 {
         self.payload.retained_bytes()
     }
 
+    /// Logical bytes kept alive by slot references. Multiple transfers
+    /// may retain the same physical allocation under its original grant.
+    pub fn pinned_slot_bytes(&self) -> u64 {
+        match &self.archive {
+            Archive::Shared(_, pin) => pin.logical_bytes(),
+            _ => 0,
+        }
+    }
+
     pub fn storage(&self) -> SessionTransferStorage {
-        self.payload.storage()
+        match self.archive {
+            Archive::Shared(..) => SessionTransferStorage::SharedSlots,
+            _ => self.payload.storage(),
+        }
     }
 
     pub fn prefix_scope(&self) -> Option<crate::PrefixCacheScope> {
         match self.archive {
             Archive::Native { scope, .. } => scope,
-            Archive::Workflow(_) => None,
+            Archive::Workflow(_) | Archive::Shared(..) => None,
         }
     }
 
@@ -57,7 +74,7 @@ impl SessionTransfer {
     pub fn create_destination(&self, engine: &mut Engine) -> anyhow::Result<SessionId> {
         match self.archive {
             Archive::Native { scope, .. } => engine.create_native_session_for_restore(scope),
-            Archive::Workflow(_) => {
+            Archive::Workflow(_) | Archive::Shared(..) => {
                 anyhow::ensure!(
                     !engine.holds_decode_core(),
                     "workflow checkpoint requires a workflow worker. Choose a matching destination"
@@ -67,7 +84,7 @@ impl SessionTransfer {
         }
     }
 
-    /// Replace exactly the observed destination. The file supplies neither
+    /// Replace exactly the observed destination. The transfer supplies neither
     /// local version authority nor permission to change the prefix scope.
     pub fn restore_at_version(
         &self,
@@ -80,6 +97,20 @@ impl SessionTransfer {
             require_scope(engine, id, scope)?;
         }
         self.payload.read_with(|mut reader| match self.archive {
+            Archive::Shared(limits, ref pin) => {
+                engine.workflow_file_identity()?;
+                let count = engine.workflow_sessions.get_mut(&id).context(
+                    "missing shared slot destination, create a session on a sibling worker",
+                )?;
+                let summary = engine.workflow.restore_shared_slots(
+                    &id.to_string(),
+                    pin,
+                    &mut reader,
+                    limits,
+                )?;
+                *count = summary.logical_tokens;
+                Ok(summary)
+            }
             Archive::Workflow(limits) => {
                 engine.restore_workflow_session_state(id, &mut reader, limits)
             }
@@ -130,7 +161,7 @@ pub struct SessionRetirementFailure {
 impl Engine {
     /// Capture the current committed cut and a non-owning freshness witness.
     /// Use an exclusive lease through publication or revalidate the witness
-    /// after fencing the source. Retaining the file does not pin the worker.
+    /// after fencing the source. Retaining a cut does not pin the worker.
     pub fn capture_session_transfer(
         &mut self,
         id: SessionId,
@@ -138,7 +169,28 @@ impl Engine {
     ) -> anyhow::Result<(SessionTransfer, SessionRevision)> {
         let scope = self.external_host_allocation_scope()?;
         let prepare = |bytes| CheckpointPayload::new(&scope, limits.storage, bytes);
-        let (payload, archive, revision) = if self.holds_decode_core() {
+        let (payload, archive, revision) = if limits.storage == SessionTransferStorage::SharedSlots
+        {
+            anyhow::ensure!(
+                !self.holds_decode_core(),
+                "shared slots require a managed workflow, use Host or Disk for Native decoder sessions"
+            );
+            self.workflow_file_identity()?;
+            let tokens = runtime::hosted_logical_len(self, id).with_context(|| {
+                format!("cannot pin missing session {id}, create and run it before transfer")
+            })?;
+            let (payload, pin) = self.workflow.capture_shared_slots(
+                &id.to_string(),
+                tokens,
+                limits.workflow,
+                prepare,
+            )?;
+            (
+                payload,
+                Archive::Shared(limits.workflow, pin),
+                self.observe_workflow_session_revision(id)?,
+            )
+        } else if self.holds_decode_core() {
             let (payload, revision, scope) =
                 self.write_native_session_checkpoint(id, prepare, limits.native)?;
             (
