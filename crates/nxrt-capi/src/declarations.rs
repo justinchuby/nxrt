@@ -41,6 +41,16 @@ pub struct NxrtDeclarations {
     outputs: Vec<Port>,
 }
 
+pub(super) fn limits(max_bytes: usize) -> OnnxLoadLimits {
+    let mut limits = OnnxLoadLimits::default();
+    if let Some(cap) = NonZeroUsize::new(max_bytes) {
+        limits.binary_bytes = limits.binary_bytes.min(cap);
+        limits.text_bytes = limits.text_bytes.min(cap);
+        limits.inline_tensor_bytes = limits.inline_tensor_bytes.min(cap);
+    }
+    limits
+}
+
 type Failure = (OrtErrorCode, String);
 fn invalid(message: &str) -> Failure {
     (OrtErrorCode::InvalidArgument, message.into())
@@ -121,12 +131,7 @@ pub unsafe extern "C" fn nxrt_inspect_model(
         let path = unsafe { CStr::from_ptr(path) }
             .to_str()
             .map_err(|_| invalid("provide a UTF-8 ONNX path"))?;
-        let mut limits = OnnxLoadLimits::default();
-        if let Some(cap) = NonZeroUsize::new(max_bytes) {
-            limits.binary_bytes = limits.binary_bytes.min(cap);
-            limits.text_bytes = limits.text_bytes.min(cap);
-            limits.inline_tensor_bytes = limits.inline_tensor_bytes.min(cap);
-        }
+        let limits = limits(max_bytes);
         let source = nxrt_loader::read_declared_graph_ports(path, &limits)
             .map_err(|e| (map_loader_error(&e), e.to_string()))?;
         let mut imports = source

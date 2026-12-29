@@ -28,7 +28,7 @@ class Tensor(val dtype: Int, val shape: LongArray, val data: ByteArray) {
 class NxrtException internal constructor(val code: Int, detail: ByteArray) :
     RuntimeException(detail.decodeToString())
 
-private fun String.utf8(field: String): ByteArray {
+internal fun String.utf8(field: String): ByteArray {
     require(isNotEmpty() && '\u0000' !in this) { "$field must be nonempty and contain no NUL" }
     return encodeToByteArray(throwOnInvalidSequence = true)
 }

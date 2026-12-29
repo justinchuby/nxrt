@@ -23,3 +23,17 @@ let descriptor = try Data(contentsOf: URL(fileURLWithPath: arguments[3]))
 let pin = try HubArtifact(descriptor: descriptor, maxBytes: 1_000_000)
 precondition(pin.url.host == "huggingface.co", "Hub SDK failed to restore the pin")
 print("NXRT \(Session.runtimeVersion) standalone SwiftPM inference and Hub checks passed")
+
+let history = file.deletingLastPathComponent().appendingPathComponent("history.onnx.textproto")
+let owner = try StateOwner(.kvCache(capacity: 2))
+let session = try await InvocationSession.load(history, owners: ["history": owner])
+let empty = try await session.empty("history")
+let first = try await session.invoke(["x": Tensor([2, 4], shape: [1, 1, 1, 2])],
+                                     states: ["history": empty], outputs: [], successors: ["next"])
+guard let prefix = first.states["next"] else { fatalError("Missing KV successor") }
+let next = try await session.invoke(["x": Tensor([0, 0], shape: [1, 1, 1, 2])],
+                                    states: ["history": prefix], outputs: ["y"], successors: [])
+await session.close()
+let mean = try next.tensors["y"]?.floats()
+precondition(mean == [1, 2], "Expected attention over both rows")
+print("NXRT SwiftPM state handoff passed")

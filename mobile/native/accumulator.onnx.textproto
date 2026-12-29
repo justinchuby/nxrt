@@ -1,0 +1,39 @@
+ir_version: 14
+opset_import { version: 29 }
+opset_import { domain: "pkg.nxrt.state" version: 2 }
+graph {
+  name: "mobile_accumulator"
+  input {
+    name: "prior"
+    type { opaque_type { domain: "pkg.nxrt.state" name: "TensorBundle" } }
+  }
+  input {
+    name: "delta"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } }
+  }
+  node {
+    domain: "pkg.nxrt.state" op_type: "StateRead"
+    input: "prior" output: "old"
+    attribute { name: "schema" type: STRING s: "accumulator.v1" }
+    attribute { name: "fields" type: STRINGS strings: "total" }
+  }
+  value_info {
+    name: "old"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } }
+  }
+  node { op_type: "Add" input: "old" input: "delta" output: "sum" }
+  node {
+    domain: "pkg.nxrt.state" op_type: "StateReplace"
+    input: "prior" input: "sum" output: "next"
+    attribute { name: "schema" type: STRING s: "accumulator.v1" }
+    attribute { name: "fields" type: STRINGS strings: "total" }
+  }
+  output {
+    name: "next"
+    type { opaque_type { domain: "pkg.nxrt.state" name: "TensorBundle" } }
+  }
+  output {
+    name: "sum"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } }
+  }
+}

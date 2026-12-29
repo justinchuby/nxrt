@@ -14,7 +14,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
 mkdir -p "$work/src/main/assets" "$work/src/hub/assets" build/consumer
-cp ../native/relu.onnx.textproto "$work/src/main/assets/"
+cp ../native/{relu,history,accumulator}.onnx.textproto "$work/src/main/assets/"
 cp ../catalog/mnist.json "$work/src/hub/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/main/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"

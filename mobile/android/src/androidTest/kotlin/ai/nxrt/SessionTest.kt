@@ -17,6 +17,14 @@ class SessionTest {
                 model.outputStream().use { stream.copyTo(it) }
             }
             smoke(model.absolutePath)
+            instrumentation.context.assets.open("history.onnx.textproto").use { input ->
+                model.outputStream().use { input.copyTo(it) }
+            }
+            historySmoke(model.absolutePath)
+            instrumentation.context.assets.open("accumulator.onnx.textproto").use { input ->
+                model.outputStream().use { input.copyTo(it) }
+            }
+            accumulatorSmoke(model.absolutePath)
         } finally {
             model.delete()
         }

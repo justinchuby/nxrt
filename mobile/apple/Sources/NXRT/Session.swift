@@ -102,40 +102,23 @@ public final class Session: Sendable {
         "Expected a local ONNX file URL without NUL bytes. Download the file before loading it.")
     }
     let session = Session()
-    let worker = session.worker
-    try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
-      let thread = Thread {
-        var handle: OpaquePointer?
-        defer {
-          nxrt_release_session(handle)
-          worker.finished()
+    try await session.worker.start(release: { nxrt_release_session($0) }) {
+      var handle: OpaquePointer?
+      if diagnostics || maxLoadBytes != nil || placement != .automatic {
+        var options: OpaquePointer?
+        try check(nxrt_create_session_options(&options), "Creating session options")
+        defer { nxrt_release_session_options(options) }
+        try placement.apply(options)
+        if diagnostics { try check(nxrt_enable_session_diagnostics(options), "Enabling diagnostics") }
+        if let maxLoadBytes {
+          try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Setting load limit")
         }
-        do {
-          if diagnostics || maxLoadBytes != nil || placement != .automatic {
-            var options: OpaquePointer?
-            try check(nxrt_create_session_options(&options), "Creating session options")
-            defer { nxrt_release_session_options(options) }
-            try placement.apply(options)
-            if diagnostics { try check(nxrt_enable_session_diagnostics(options), "Enabling diagnostics") }
-            if let maxLoadBytes {
-              try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Setting load limit")
-            }
-            try check(nxrt_create_session_with_options(path, options, &handle), "Loading \(path)")
-          } else {
-            try check(nxrt_create_session(path, &handle), "Loading \(path)")
-          }
-          guard let handle else { throw NXRTError("Loading \(path) returned no session.") }
-          ready.resume()
-          while let job = worker.next() {
-            autoreleasepool { job(handle) }
-          }
-        } catch {
-          ready.resume(throwing: error)
-        }
+        try check(nxrt_create_session_with_options(path, options, &handle), "Loading \(path)")
+      } else {
+        try check(nxrt_create_session(path, &handle), "Loading \(path)")
       }
-      thread.name = "NXRT Session"
-      thread.stackSize = 4 * 1024 * 1024
-      thread.start()
+      guard let handle else { throw NXRTError("Loading \(path) returned no session.") }
+      return handle
     }
     try Task.checkCancellation()
     return session
@@ -144,19 +127,19 @@ public final class Session: Sendable {
   /// Pass exact ONNX names. Inputs and results are independent Swift values.
   /// Cancellation is observed at call boundaries. An in-flight native call runs to completion.
   public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
-    try await perform { try invoke($0, inputs, outputs) }
+    try await worker.perform { try invoke($0, inputs, outputs) }
   }
 
   /// Copied graph facts. A successful query does not prove execution for a given input.
   public func signature() async throws -> ModelSignature {
-    try await perform {
+    try await worker.perform {
       try ModelSignature(inputs: ports($0, output: 0), outputs: ports($0, output: 1))
     }
   }
 
   /// Actual prepared graph placement, available without timing.
   public func placement() async throws -> SessionPlacement {
-    try await perform { session in
+    try await worker.perform { session in
       var value = NxrtSessionPlacement()
       try check(nxrt_session_placement(session, &value), "Reading session placement")
       return SessionPlacement(value)
@@ -165,27 +148,11 @@ public final class Session: Sendable {
 
   /// Requires diagnostics at load. Read before closing. The copy survives close.
   public func diagnostics() async throws -> SessionDiagnostics {
-    try await perform { session in
+    try await worker.perform { session in
       var value = NxrtSessionDiagnostics()
       try check(nxrt_session_diagnostics(session, &value), "Reading session diagnostics")
       return SessionDiagnostics(value)
     }
-  }
-
-  private func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
-    try Task.checkCancellation()
-    let result = try await withCheckedThrowingContinuation {
-      (reply: CheckedContinuation<T, Error>) in
-      do {
-        try worker.submit { session in
-          reply.resume(with: Result { try operation(session) })
-        }
-      } catch {
-        reply.resume(throwing: error)
-      }
-    }
-    try Task.checkCancellation()
-    return result
   }
 
   /// Stop accepting work, drain accepted calls and await native teardown. Safe to repeat.
@@ -198,7 +165,7 @@ public final class Session: Sendable {
 
 // A Swift actor alone can change threads across invocations. Keep raw handles entirely
 // on the owner thread. Only this condition-protected mailbox crosses thread boundaries.
-private final class Worker: @unchecked Sendable {
+final class Worker: @unchecked Sendable {
   typealias Job = @Sendable (OpaquePointer) -> Void
   private let condition = NSCondition()
   private var pending: Job?
@@ -206,7 +173,43 @@ private final class Worker: @unchecked Sendable {
   private var stopped = false
   private var waiters: [CheckedContinuation<Void, Never>] = []
 
-  func submit(_ job: @escaping Job) throws {
+  func start(release: @escaping @Sendable (OpaquePointer) -> Void,
+             create: @escaping @Sendable () throws -> OpaquePointer) async throws {
+    try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
+      let thread = Thread { [self] in
+        defer { finished() }
+        do {
+          let handle = try create()
+          defer { release(handle) }
+          ready.resume()
+          while let job = next() { autoreleasepool { job(handle) } }
+        } catch {
+          ready.resume(throwing: error)
+        }
+      }
+      thread.name = "NXRT Session"
+      thread.stackSize = 4 * 1024 * 1024
+      thread.start()
+    }
+  }
+
+  func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let result = try await withCheckedThrowingContinuation {
+      (reply: CheckedContinuation<T, Error>) in
+      do {
+        try submit { session in
+          reply.resume(with: Result { try operation(session) })
+        }
+      } catch {
+        reply.resume(throwing: error)
+      }
+    }
+    try Task.checkCancellation()
+    return result
+  }
+
+  private func submit(_ job: @escaping Job) throws {
     condition.lock()
     defer { condition.unlock() }
     guard !stopping else {
@@ -219,7 +222,7 @@ private final class Worker: @unchecked Sendable {
     condition.signal()
   }
 
-  func next() -> Job? {
+  private func next() -> Job? {
     condition.lock()
     defer { condition.unlock() }
     while pending == nil && !stopping { condition.wait() }
@@ -240,7 +243,7 @@ private final class Worker: @unchecked Sendable {
     condition.unlock()
   }
 
-  func finished() {
+  private func finished() {
     condition.lock()
     stopped = true
     let replies = waiters

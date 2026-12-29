@@ -105,9 +105,9 @@ struct Outputs {
     }
 };
 
-jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectArray tensors,
-                 jobjectArray outputs) {
-    const Names input(env, names), output(env, outputs);
+using TensorHandle = std::unique_ptr<NxrtValue, decltype(&nxrt_release_value)>;
+
+std::vector<TensorHandle> readTensors(JNIEnv *env, const Names &input, jobjectArray tensors) {
     const jsize count = env->GetArrayLength(tensors);
     if (static_cast<size_t>(count) != input.pointers.size())
         throw std::length_error("Provide one tensor for each NXRT input name");
@@ -116,12 +116,9 @@ jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectA
     auto dtype = required(env->GetFieldID(type, "dtype", "I"));
     auto shape = required(env->GetFieldID(type, "shape", "[J"));
     auto data = required(env->GetFieldID(type, "data", "[B"));
-    auto ctor = required(env->GetMethodID(type, "<init>", "(I[J[B)V"));
 
-    std::vector<std::unique_ptr<NxrtValue, decltype(&nxrt_release_value)>> owned;
-    std::vector<const NxrtValue *> inputs;
+    std::vector<TensorHandle> owned;
     owned.reserve(count);
-    inputs.reserve(count);
     for (jsize i = 0; i < count; ++i) {
         Frame frame(env);
         auto tensor = required(env->GetObjectArrayElement(tensors, i));
@@ -140,13 +137,14 @@ jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectA
         if (buffer) env->ReleaseByteArrayElements(raw, buffer, JNI_ABORT);
         check(env, status);
         owned.emplace_back(value, nxrt_release_value);
-        inputs.push_back(value);
     }
 
-    Outputs result(output.pointers.size());
-    check(env, nxrt_run(session, input.pointers.data(), inputs.data(), inputs.size(),
-                        output.pointers.data(), result.values.size(), result.values.data()));
+    return owned;
+}
 
+jobjectArray copyOutputs(JNIEnv *env, const Outputs &result) {
+    auto type = required(env->FindClass("ai/nxrt/Tensor"));
+    auto ctor = required(env->GetMethodID(type, "<init>", "(I[J[B)V"));
     const auto outCount = arraySize(result.values.size());
     auto array = required(env->NewObjectArray(outCount, type, nullptr));
     for (jsize i = 0; i < outCount; ++i) {
@@ -172,6 +170,44 @@ jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectA
     }
     return array;
 }
+
+jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectArray tensors,
+                 jobjectArray outputs) {
+    const Names input(env, names), output(env, outputs);
+    auto owned = readTensors(env, input, tensors);
+    std::vector<const NxrtValue *> inputs;
+    for (auto &value : owned) inputs.push_back(value.get());
+    Outputs result(output.pointers.size());
+    check(env, nxrt_run(session, input.pointers.data(), inputs.data(), inputs.size(),
+                        output.pointers.data(), result.values.size(), result.values.data()));
+
+    return copyOutputs(env, result);
+}
+
+template <typename Binding, typename Handle>
+std::vector<Binding> namedHandles(JNIEnv *env, const Names &names, jlongArray handles) {
+    const auto n = env->GetArrayLength(required(handles));
+    if (static_cast<size_t>(n) != names.pointers.size())
+        throw std::length_error("Provide one state handle per name");
+    std::vector<jlong> raw(n);
+    if (n) env->GetLongArrayRegion(handles, 0, n, raw.data());
+    checked(env);
+    std::vector<Binding> bindings;
+    for (jsize i = 0; i < n; ++i)
+        bindings.push_back({names.pointers[i], reinterpret_cast<const Handle *>(raw[i])});
+    return bindings;
+}
+
+struct TensorBindings {
+    Names names;
+    std::vector<TensorHandle> owned;
+    std::vector<NxrtTensorInput> feeds;
+    TensorBindings(JNIEnv *env, jobjectArray keys, jobjectArray values)
+        : names(env, keys), owned(readTensors(env, names, values)) {
+        for (size_t i = 0; i < owned.size(); ++i)
+            feeds.push_back({names.pointers[i], owned[i].get()});
+    }
+};
 } // namespace
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path, jboolean diagnostics, jlong limit,
@@ -383,4 +419,87 @@ extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_placement(JNIEnv *env, 
             static_cast<jlong>(p.regions), static_cast<jlong>(p.transfers),
             bytes(env, p.fallback_reason, p.fallback_reason_len)));
     });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_owner(
+    JNIEnv *env, jobject, jbyteArray type, jint rows) {
+    return guarded<jlong>(env, [&] {
+        NxrtStateOwner *owner = nullptr;
+        check(env, nxrt_create_state_owner("pkg.nxrt.state", utf8(env, type).c_str(), rows, &owner));
+        return reinterpret_cast<jlong>(owner);
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_open(
+    JNIEnv *env, jobject, jbyteArray path, jlong limit, jobjectArray names, jlongArray owners) {
+    return guarded<jlong>(env, [&] {
+        Names keys(env, names);
+        auto bindings = namedHandles<NxrtOwnerInput, NxrtStateOwner>(env, keys, owners);
+        NxrtInvocation *session = nullptr;
+        check(env, nxrt_create_invocation(utf8(env, path).c_str(), limit, bindings.data(), bindings.size(), &session));
+        return reinterpret_cast<jlong>(session);
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_initial(
+    JNIEnv *env, jobject, jlong session, jbyteArray name, jobjectArray names, jobjectArray fields) {
+    return guarded<jlong>(env, [&] {
+        auto invocation = reinterpret_cast<NxrtInvocation *>(session);
+        auto key = utf8(env, name);
+        NxrtState *state = nullptr;
+        if (fields) {
+            TensorBindings input(env, names, fields);
+            check(env, nxrt_initial_fields(invocation, key.c_str(), input.feeds.data(), input.feeds.size(), &state));
+        } else {
+            check(env, nxrt_empty_state(invocation, key.c_str(), &state));
+        }
+        return reinterpret_cast<jlong>(state);
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_invoke(
+    JNIEnv *env, jobject, jlong session, jobjectArray names, jobjectArray tensors,
+    jobjectArray stateNames, jlongArray states) {
+    return guarded<jlong>(env, [&] {
+        TensorBindings inputs(env, names, tensors);
+        Names keys(env, stateNames);
+        auto pins = namedHandles<NxrtStateInput, NxrtState>(env, keys, states);
+        NxrtResults *results = nullptr;
+        check(env, nxrt_invoke(reinterpret_cast<NxrtInvocation *>(session), inputs.feeds.data(),
+                               inputs.feeds.size(), pins.data(), pins.size(), &results));
+        return reinterpret_cast<jlong>(results);
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_StateNative_tensors(
+    JNIEnv *env, jobject, jlong results, jobjectArray names) {
+    return guarded<jobjectArray>(env, [&] {
+        Names keys(env, names);
+        Outputs out(keys.pointers.size());
+        for (size_t i = 0; i < keys.pointers.size(); ++i)
+            check(env, nxrt_take_tensor(reinterpret_cast<NxrtResults *>(results), keys.pointers[i], &out.values[i]));
+        return copyOutputs(env, out);
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StateNative_take(
+    JNIEnv *env, jobject, jlong results, jbyteArray name) {
+    return guarded<jlong>(env, [&] {
+        NxrtState *state = nullptr;
+        check(env, nxrt_take_state(reinterpret_cast<NxrtResults *>(results), utf8(env, name).c_str(), &state));
+        return reinterpret_cast<jlong>(state);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StateNative_releaseOwner(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_state_owner(reinterpret_cast<NxrtStateOwner *>(ptr));
+}
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StateNative_releaseState(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_state(reinterpret_cast<NxrtState *>(ptr));
+}
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StateNative_releaseResults(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_results(reinterpret_cast<NxrtResults *>(ptr));
+}
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StateNative_close(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_invocation(reinterpret_cast<NxrtInvocation *>(ptr));
 }

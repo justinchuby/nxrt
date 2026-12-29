@@ -106,5 +106,66 @@ fun main(args: Array<String>) {
     val model = File(args.single())
     check(model.isFile)
     smoke(model.absolutePath)
-    println("NXRT Kotlin/JNI CPU smoke passed")
+    historySmoke(File(model.parentFile, "history.onnx.textproto").absolutePath)
+    accumulatorSmoke(File(model.parentFile, "accumulator.onnx.textproto").absolutePath)
+    println("NXRT Kotlin/JNI CPU and state handoff smoke passed")
+}
+
+fun historySmoke(path: String) {
+    val shape = longArrayOf(1, 1, 1, 2)
+    val x = mapOf("x" to Tensor.floats(shape, floatArrayOf(2f, 4f)))
+    val zero = mapOf("x" to Tensor.floats(shape, floatArrayOf(0f, 0f)))
+    StateOwner.kvCache(2).use { owner ->
+        val binding = mapOf("history" to owner)
+        val prefix = InvocationSession.open(path, binding).use { first ->
+            first.empty("history").use { empty ->
+                first.invoke(x, mapOf("history" to empty), emptyList()).use { it.takeState("next") }
+            }
+        }
+        prefix.use {
+            val history = mapOf("history" to prefix)
+            val thread = FutureTask { runCatching { prefix.close() }.exceptionOrNull() }
+            Thread(thread).start()
+            check(thread.get() is IllegalStateException)
+            StateOwner.kvCache(2).use { other ->
+                InvocationSession.open(path, mapOf("history" to other)).use { foreign ->
+                    failure<NxrtException>("") { foreign.invoke(zero, history, listOf("y")).close() }
+                }
+            }
+            InvocationSession.open(path, binding).use { session ->
+                session.invoke(zero, history, listOf("y")).use { branch ->
+                    check(branch.tensors.getValue("y").toFloatArray().contentEquals(floatArrayOf(1f, 2f)))
+                    branch.takeState("next").use { full ->
+                        failure<NxrtException>("next") { branch.takeState("next").close() }
+                        failure<NxrtException>("") {
+                            session.invoke(zero, mapOf("history" to full), listOf("y")).close()
+                        }
+                    }
+                }
+                session.invoke(x, history, listOf("y")).use { retry ->
+                    check(retry.tensors.getValue("y").toFloatArray().contentEquals(floatArrayOf(2f, 4f)))
+                }
+                prefix.close()
+                failure<IllegalStateException>("closed") { session.invoke(x, history, emptyList()).close() }
+            }
+        }
+    }
+}
+
+fun accumulatorSmoke(path: String) {
+    val seed = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
+    val delta = mapOf("delta" to Tensor.floats(longArrayOf(1), floatArrayOf(2f)))
+    StateOwner.tensorBundle().use { owner ->
+        InvocationSession.open(path, mapOf("prior" to owner)).use { session ->
+            failure<NxrtException>("") { session.initial("prior", mapOf("wrong" to seed)).close() }
+            session.initial("prior", mapOf("total" to seed)).use { base ->
+                fun step(value: StateValue) = session.invoke(delta, mapOf("prior" to value), listOf("sum"))
+                fun sum(result: InvocationResult) = result.tensors.getValue("sum").toFloatArray().single()
+                step(base).use { check(sum(it) == 5f); it.takeState("next") }.use { next ->
+                    step(next).use { check(sum(it) == 7f) }
+                }
+                step(base).use { check(sum(it) == 5f) }
+            }
+        }
+    }
 }

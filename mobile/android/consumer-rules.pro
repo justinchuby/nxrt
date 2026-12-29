@@ -18,3 +18,4 @@
 -keep class ai.nxrt.SessionPlacement {
     <init>(byte[], long, boolean, long, long, byte[]);
 }
+-keep class ai.nxrt.StateNative { native <methods>; }
