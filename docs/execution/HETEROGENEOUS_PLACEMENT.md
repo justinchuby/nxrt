@@ -24,6 +24,13 @@ provider's submission strategy. Binding a direct port, projecting a port
 into a region and recording a Device sequence still require different
 ownership proofs.
 
+Explicit assignments enter `SessionBuildEnvironment::build_assigned`
+directly. For ordered search, `session_build::ordered` tries whole
+registrations first, then `OrderedRegions` considers mixed covers.
+`build_native` handles Native candidate admission for all three modes.
+Only a clean coverage decline can lead to `replace_declined`, which
+compiles the authorized replacement once against the original source.
+
 Ordered Device probes share the session's immutable graph. A selected whole
 or mixed Device cover keeps that same source through compilation and execution.
 Candidates that need mutable preparation still get an independent graph.
