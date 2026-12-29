@@ -266,18 +266,43 @@ precondition(values == [5], "Expected the package weight at the declared offset"
 
 print("NXRT packaged external weight passed")
 
-let history = file.deletingLastPathComponent().appendingPathComponent("history.nxrtpackage")
-let owner = try StateOwner(.kvCache(capacity: 2))
-let session = try await InvocationSession.load(history, owners: ["history": owner], admission: host)
-let empty = try await session.empty("history")
-let first = try await session.invoke(["x": Tensor([2, 4], shape: [1, 1, 1, 2])],
-                                     states: ["history": empty], outputs: [], successors: ["next"])
-guard let prefix = first.states["next"] else { fatalError("Missing KV successor") }
-let next = try await session.invoke(["x": Tensor([0, 0], shape: [1, 1, 1, 2])],
-                                    states: ["history": prefix], outputs: ["y"], successors: [])
-await session.close()
-let mean = try next.tensors["y"]?.floats()
-precondition(mean == [1, 2], "Expected attention over both rows")
+// The owner authorizes handoff. Each matrix cell starts a fresh request.
+@MainActor
+func historyTrace(from source: URL, to destination: URL) async throws -> [Data] {
+  let owners = ["history": try StateOwner(.kvCache(capacity: 2))]
+  let shape: [Int64] = [1, 1, 1, 2]
+  let x = ["x": Tensor([2, 4], shape: shape)]
+  let zero = ["x": Tensor([0, 0], shape: shape)]
+  let producer = try await InvocationSession.load(source, owners: owners, admission: host)
+  let empty = try await producer.empty("history")
+  let first = try await producer.invoke(x, states: ["history": empty], outputs: ["y"], successors: ["next"])
+  guard let prefix = first.states["next"] else { fatalError("Missing KV successor") }
+  await producer.close()
+
+  let consumer = try await InvocationSession.load(destination, owners: owners, admission: host)
+  let history = ["history": prefix]
+  let branch = try await consumer.invoke(zero, states: history, outputs: ["y"], successors: [])
+  let fresh = try await consumer.empty("history")
+  let isolated = try await consumer.invoke(zero, states: ["history": fresh], outputs: ["y"], successors: [])
+  let retry = try await consumer.invoke(x, states: history, outputs: ["y"], successors: [])
+  await consumer.close()
+
+  let expected: [[Float]] = [[2, 4], [1, 2], [0, 0], [2, 4]]
+  return try zip([first, branch, isolated, retry], expected).map { result, values in
+    guard let tensor = result.tensors["y"] else { fatalError("Missing attention output") }
+    let actual = try tensor.floats()
+    precondition(tensor.shape == shape && actual == values, "Unexpected KV handoff result")
+    return tensor.bytes
+  }
+}
+
+let direct = file.deletingLastPathComponent().appendingPathComponent("history.onnx.textproto")
+let packaged = file.deletingLastPathComponent().appendingPathComponent("history.nxrtpackage")
+let baseline = try await historyTrace(from: direct, to: direct)
+for (source, destination) in [(direct, packaged), (packaged, direct), (packaged, packaged)] {
+  let trace = try await historyTrace(from: source, to: destination)
+  precondition(trace == baseline, "Direct and packaged KV handoffs differ")
+}
 print("NXRT state handoff passed")
 
 #if CHECK_GENAI
