@@ -24,13 +24,16 @@ impl GroupNorm {
     }
 }
 
-fn implicit(g: &Graph, n: &Node) -> Option<ValueId> {
+fn unstashed(g: &Graph, n: &Node) -> Option<ValueId> {
     if n.op_type != "GroupNormalization" || !n.is_default_domain() || n.attr("stash_type").is_some()
     {
         return None;
     }
     let x = input(n, 0).ok()?;
-    (g.value(x).dtype() == DataType::Float32).then_some(x)
+    (g.value(x).dtype() == DataType::Float32 || reduced(g.value(x).dtype())).then_some(x)
+}
+fn implicit(g: &Graph, n: &Node) -> Option<ValueId> {
+    unstashed(g, n).filter(|&x| g.value(x).dtype() == DataType::Float32)
 }
 
 #[derive(Default)]
@@ -83,7 +86,7 @@ impl RangePlan {
         if self.policy == GroupNorm::Strict {
             return None;
         }
-        let x = implicit(g, n)?;
+        let x = unstashed(g, n)?;
         let mut node = n.clone();
         node.attributes
             .insert("stash_type".into(), Attribute::Int(10));

@@ -163,8 +163,25 @@ fn scalar_float(g: &Source, id: ValueId) -> Result<f32> {
     }
     Ok(floats(g, id)?[0])
 }
+fn reduced(dtype: DataType) -> bool {
+    matches!(dtype, DataType::Float16 | DataType::BFloat16)
+}
 fn terminal(g: &Graph, id: ValueId) -> bool {
-    g.value(id).is_graph_output() && g.uses(id).is_empty()
+    if g.value(id).is_graph_output() {
+        return g.uses(id).is_empty();
+    }
+    // A final widening Cast preserves the dense layout and logical axes.
+    reduced(g.value(id).dtype())
+        && private_fp32_consumers(g, id)
+        && g.uses(id).iter().all(|&(user, _)| {
+            let n = g.node(user);
+            n.is_default_domain()
+                && n.output_values().all(|out| {
+                    g.value(out).is_graph_output()
+                        && g.uses(out).is_empty()
+                        && g.value(out).shape() == g.value(id).shape()
+                })
+        })
 }
 
 // A leading singleton leaves flat order and trailing broadcast
@@ -238,7 +255,10 @@ fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
     }
     if logical.len() == 5
         && let Some(producer) = g.value(id).producer()
-        && matches!(g.node(producer).op_type.as_str(), "Transpose" | "Reshape")
+        && matches!(
+            g.node(producer).op_type.as_str(),
+            "Transpose" | "Reshape" | "Cast"
+        )
         && (terminal(g, id)
             || g.uses(id).into_iter().all(|(user, slot)| {
                 let n = g.node(user);
@@ -373,7 +393,7 @@ impl Compiler<'_> {
         let shape = lower::constant_shape(self.g, id, dims(self.g, id)?);
         let v = if self.range.weights.contains(&id) {
             projection::scaled_constant(self.g, &self.b, id, &shape)?
-        } else if self.g.value(id).dtype() == DataType::Float16 {
+        } else if reduced(self.g.value(id).dtype()) {
             projection::projection_constant(self.g, &self.b, id, &shape, false)?
         } else if self.g.value(id).dtype() == DataType::Bool {
             embed(
@@ -997,9 +1017,26 @@ impl GroupNorm {
         self.borrowed_plan(g, &HashMap::new())
     }
 }
-// Only explicit low-precision projection chains may use FP16 compute.
-// A graph boundary or any other consumer must retain its declared type.
-fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
+
+// Only data operands can carry reduced activations. Shape and scale inputs
+// keep their own types and are checked by the corresponding lowering.
+fn reduced_view(n: &Node) -> bool {
+    matches!(
+        n.op_type.as_str(),
+        "Transpose" | "Reshape" | "Slice" | "Resize" | "Unsqueeze" | "Expand"
+    )
+}
+fn reduced_activation(n: &Node, slot: u32) -> bool {
+    n.op_type == "Concat"
+        || (n.op_type == "GeGLU" && slot < 2)
+        || slot == 0
+            && matches!(
+                n.op_type.as_str(),
+                "Conv" | "GroupNormalization" | "LayerNormalization" | "Swish"
+            )
+}
+
+fn reduced_result(g: &Graph, n: &Node, v: ValueId) -> bool {
     if n.op_type == "Gather" {
         let [Some(table), Some(_)] = *n.inputs() else {
             return false;
@@ -1013,14 +1050,15 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
             && private_fp32_consumers(g, v);
     }
     let dtype = g.value(v).dtype();
-    matches!(dtype, DataType::Float16 | DataType::BFloat16)
+    reduced(dtype)
         && !g.value(v).is_graph_output()
         && (n.op_type == "Gemm"
             || matches!(
                 n.op_type.as_str(),
                 "CausalConvWithState" | "Attention" | "Add"
             )
-            || (matches!(n.op_type.as_str(), "Transpose" | "Reshape" | "Slice")
+            || (reduced_activation(n, 0) && n.input_values().all(|v| g.value(v).dtype() == dtype))
+            || (reduced_view(n)
                 && n.input_values()
                     .next()
                     .is_some_and(|id| g.value(id).dtype() == dtype))
@@ -1032,14 +1070,18 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
         && g.uses(v).iter().all(|&(id, slot)| {
             let next = g.node(id);
             (next.op_type == "Attention" && slot < 3)
+                || (reduced_activation(next, slot)
+                    && next.output_values().all(|v| g.value(v).dtype() == dtype))
                 || (next.op_type == "Add"
                     && slot < 2
-                    && next.input_values().all(|v| g.value(v).dtype() == dtype))
+                    && next
+                        .input_values()
+                        .chain(next.output_values())
+                        .all(|v| g.value(v).dtype() == dtype))
                 || slot == 0
-                    && (matches!(
-                        next.op_type.as_str(),
-                        "Gemm" | "CausalConvWithState" | "Transpose" | "Reshape" | "Slice"
-                    ) || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
+                    && (matches!(next.op_type.as_str(), "Gemm" | "CausalConvWithState")
+                        || reduced_view(next)
+                        || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
         })
 }
 
@@ -1499,7 +1541,7 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
                         && !selectors.contains_key(&v)
                         && !routes.contains_key(&v)
                         && !private_comparison(g, n, v)
-                        && !projection_result(g, n, v)
+                        && !reduced_result(g, n, v)
                         && !projection::bf16_round_trip(g, n, v)
                 })
             })
@@ -1646,8 +1688,10 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
                             && (op.op_type == "Reshape"
                                 || (shape.len() == 5
                                     && (op.op_type == "Pad"
-                                        || (matches!(op.op_type.as_str(), "Transpose" | "Conv")
-                                            && op.output_values().all(|v| !live.contains(&v))))))
+                                        || (matches!(
+                                            op.op_type.as_str(),
+                                            "Transpose" | "Conv" | "Cast"
+                                        ) && op.output_values().all(|v| !live.contains(&v))))))
                     }) =>
             {
                 c.b.placeholder(
