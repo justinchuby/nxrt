@@ -190,7 +190,7 @@ fn ordinary_generation_with_opaque_history() -> anyhow::Result<()> {
         let original = source.path().join("original");
         fixture(&original)?;
         let (reference, kv) = explicit(&original)?;
-        let root = clean.path().join("program.nxpkg");
+        let root = clean.path().join("program.nxrtpackage");
         if zip {
             pack(&original, &root)?;
         } else {

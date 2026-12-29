@@ -55,7 +55,7 @@ the original containers via Native `keyed_weight_file` when loading the graph.
 On macOS the default copy can use an APFS clone. Use `nxrt import --help` for PT2-specific options.
 
 `generate` and `show` accept a model directory, a config file inside it or
-a standalone `.nxpkg` or `.nxrtpackage` archive. For example, a package can
+a standalone `.nxrtpackage` archive. For example, a package can
 declare two generation programs sharing one component registry.
 
 ```sh

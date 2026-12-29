@@ -601,7 +601,7 @@ fn zip64_large_payload_and_offset_interoperate() {
     use onnx_model_package::archive::{Limits, PackageArchive, PackageWriter};
     use std::io::{self, Read};
     const LEN: u64 = (1 << 32) + 33;
-    let path = scratch("large-offset").join("large.nxpkg");
+    let path = scratch("large-offset").join("large.nxrtpackage");
     let file = fs::File::create_new(&path).unwrap();
     let source = io::repeat(0).take(LEN - 3).chain(&b"end"[..]);
     let file = PackageWriter::new(file)

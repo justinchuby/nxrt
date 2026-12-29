@@ -1,4 +1,4 @@
-//! Seekable .nxpkg storage. Opening validates structure only. The caller must
+//! Seekable .nxrtpackage storage. Opening validates structure only. The caller must
 //! keep the backing object immutable and decide whether to trust its publisher.
 //! A CRC detects accidental corruption, it does not authenticate the package.
 
@@ -24,7 +24,7 @@ type Result<T> = std::result::Result<T, PackageError>;
 
 fn invalid(reason: impl Display) -> PackageError {
     PackageError::Invalid(format!(
-        "{reason}. Repack as a single-disk .nxpkg with regular files"
+        "{reason}. Repack as a single-disk .nxrtpackage with regular files"
     ))
 }
 fn context(field: impl Display, error: impl Display) -> PackageError {

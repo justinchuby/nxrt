@@ -266,7 +266,7 @@ surface added earlier.
 
 1. **Directory** with ordinary files, suitable for ORT-compatible packages.
 2. **Single file** with the same relative paths at the root of a ZIP archive.
-   Use ZIP64 for large sizes, offsets or entry counts. The suffix is `.nxpkg`.
+   Use ZIP64 for large sizes, offsets or entry counts. The suffix is `.nxrtpackage`.
 
 **Implemented storage API** in [onnx-model-package](../../crates/onnx-model-package/src/archive.rs).
 `PackageArchive::open` indexes a stable seekable source. It checks central and
@@ -457,13 +457,12 @@ changes to the workflow or CLI defaults.
 #### Inspecting, running and serving the root workflow
 
 For managed text generation, point the CLI or server at the self-contained
-archive or its expanded directory. Both accept `.nxpkg` and
-`.nxrtpackage` as archive filenames.
+archive or its expanded directory. Use `.nxrtpackage` for archives.
 
 ```sh
-nxrt show assistant.nxpkg
-nxrt generate assistant.nxpkg --prompt "Hello" --stream
-nxrt-server assistant.nxpkg --model-id assistant --managed-kv paged --parallel 2
+nxrt show assistant.nxrtpackage
+nxrt generate assistant.nxrtpackage --prompt "Hello" --stream
+nxrt-server assistant.nxrtpackage --model-id assistant --managed-kv paged --parallel 2
 ```
 
 `show` reports declared components, ports, state groups and prompt assets.
@@ -800,8 +799,8 @@ pub struct ModelPackageFormat;
 
 impl ModelFormat for ModelPackageFormat {
     fn id(&self) -> &str { "ort-model-package" }
-    fn extensions(&self) -> &[&str] { &["ortpackage", "nxpackage", "nxpkg"] }
-    // A directory probes by manifest.json; .nxpkg probes by archive magic
+    fn extensions(&self) -> &[&str] { &["nxrtpackage"] }
+    // A directory probes by manifest.json; .nxrtpackage probes by archive magic
     // plus a root manifest.json entry.
 }
 ```
@@ -1252,7 +1251,7 @@ impl Engine {
 ```
 
 `from_model` auto-detects a flat directory, ONNX file, package directory, or
-`.nxpkg`. After selection it builds a resolved `ModelAssets`:
+`.nxrtpackage`. After selection it builds a resolved `ModelAssets`:
 
 ```rust,ignore
 pub struct ModelAssets {
@@ -1472,14 +1471,14 @@ nxrt package pack model-dir/ \
   --output phi4.ortpackage/
 
 # Create deterministic single-file transport.
-nxrt package archive phi4.ortpackage/ --output phi4.nxpkg
+nxrt package archive phi4.ortpackage/ --output phi4.nxrtpackage
 
 # Extract without loading.
-nxrt package unpack phi4.nxpkg --output phi4.ortpackage/
+nxrt package unpack phi4.nxrtpackage --output phi4.ortpackage/
 
 # Inspect structure and explain local selection.
 nxrt package inspect phi4.ortpackage/
-nxrt package inspect phi4.nxpkg --device gpu:0 --json
+nxrt package inspect phi4.nxrtpackage --device gpu:0 --json
 
 # Structural, path, hash, and optional load validation.
 nxrt package validate phi4.ortpackage/ --rehash-assets --load-selected
@@ -1504,7 +1503,7 @@ envelope. `inspect` reports:
 ### 6.2 Rust
 
 ```rust,ignore
-let package = ModelPackage::open("phi4.nxpkg", &PackageOpenOptions::default())?;
+let package = ModelPackage::open("phi4.nxrtpackage", &PackageOpenOptions::default())?;
 let report = package.inspect(&LocalCapabilities::detect()?)?;
 let selected = package.select("model", &SelectionRequest::auto())?;
 let session = InferenceSession::builder()
@@ -1517,30 +1516,30 @@ let session = InferenceSession::builder()
 ```python
 import nxrt
 
-# Same zero-config entry point for .onnx, package directories, and .nxpkg.
+# Same zero-config entry point for .onnx, package directories, and .nxrtpackage.
 session = nxrt.load("phi4.ortpackage")
 
 # Explicit component/device/variant.
 session = nxrt.load(
-    "phi4.nxpkg",
+    "phi4.nxrtpackage",
     component="model",
     device="gpu:0",
     variant="cuda-sm90",
 )
 
-pkg = nxrt.ModelPackage.open("phi4.nxpkg")
+pkg = nxrt.ModelPackage.open("phi4.nxrtpackage")
 print(pkg.inspect(device="gpu:0"))
 pkg.validate(rehash_assets=True)
 
 nxrt.package.pack("model-dir", output="phi4.ortpackage")
-nxrt.package.archive("phi4.ortpackage", output="phi4.nxpkg")
-nxrt.package.unpack("phi4.nxpkg", output="phi4.ortpackage")
+nxrt.package.archive("phi4.ortpackage", output="phi4.nxrtpackage")
+nxrt.package.unpack("phi4.nxrtpackage", output="phi4.ortpackage")
 ```
 
 For GenAI, the high-level engine should also accept the package directly:
 
 ```python
-engine = nxrt.genai.Engine.from_model("phi4.nxpkg", device="auto")
+engine = nxrt.genai.Engine.from_model("phi4.nxrtpackage", device="auto")
 ```
 
 ## 7. Security and reliability requirements
@@ -1578,7 +1577,7 @@ not publisher authenticity.
 |---|---|---|
 | MP-1 | ORT package schema 1.x is the base format. | Maximum interoperability; avoids a competing manifest. |
 | MP-2 | Canonical executable form is a directory. | ORT compatibility, stable relative paths, and weight/context `mmap`. |
-| MP-3 | `.nxpkg` is an optional seekable ZIP archive with ZIP64 as needed. | Meets single-file distribution without sacrificing mmap or pretending ORT accepts archives. |
+| MP-3 | `.nxrtpackage` is an optional seekable ZIP archive with ZIP64 as needed. | Meets single-file distribution without sacrificing mmap or pretending ORT accepts archives. |
 | MP-4 | Use `executor_info["nxrt"]`, with safe `"ort"` compatibility reads. | The ORT schema explicitly delegates consumer payloads by namespace. |
 | MP-5 | nxrt uses EPContext as its only compiled-graph interchange. | Existing ORT ecosystem and existing repository implementation; no duplicate compiled format. |
 | MP-6 | Generic fallback is a separate variant. | Deterministic selection, inspection, minimal-build analysis, and no hidden graph switch. |
@@ -1593,7 +1592,7 @@ not publisher authenticity.
 
 - Finalize `executor_info["nxrt"]` JSON schema and fixtures.
 - Cross-read fixtures with ORT's standalone library.
-- Decide `.nxpkg` archive limits and canonicalization.
+- Decide `.nxrtpackage` archive limits and canonicalization.
 - Resolve the open questions below.
 
 ### Phase 1 — directory MVP
@@ -1619,7 +1618,7 @@ not publisher authenticity.
 
 ### Phase 3 — transport and distribution
 
-- Integrate the deterministic `.nxpkg` writer and reader with distribution tools.
+- Integrate the deterministic `.nxrtpackage` writer and reader with distribution tools.
 - Atomic materialization and leases for selected path-only assets.
 - Python authoring/inspection APIs.
 - Optional detached signatures and registry integration.

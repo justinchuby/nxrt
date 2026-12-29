@@ -465,7 +465,7 @@ fn package_graphs_keep_only_their_own_mappings() -> anyhow::Result<()> {
         let root = temp.path().join("source");
         write_package(&root)?;
         let path = if zip {
-            let path = temp.path().join("group.nxpkg");
+            let path = temp.path().join("group.nxrtpackage");
             pack(&root, &path)?;
             path
         } else {
@@ -607,7 +607,7 @@ fn compare_packaged_calls(zip: bool, fixture: Fixture) -> anyhow::Result<()> {
         assemble_accumulator(&original, |_| {})?;
     }
     let root = if zip {
-        let target = root.with_extension("nxpkg");
+        let target = root.with_extension("nxrtpackage");
         pack(&original, &target)?;
         target
     } else {
@@ -920,7 +920,7 @@ fn reject_corrupt_member(member: &str) -> anyhow::Result<()> {
     let root = temp.path().join("original");
     let mut doc = write_package(&root)?;
     artifact_seed(&root, &mut doc)?;
-    let path = temp.path().join("fixture.nxpkg");
+    let path = temp.path().join("fixture.nxrtpackage");
     pack(&root, &path)?;
     let offset = {
         let package = onnx_model_package::archive::PackageArchive::open(
@@ -957,7 +957,7 @@ fn zip_weight_window_cannot_read_into_the_next_member() -> anyhow::Result<()> {
         value: "4".into(),
     });
     fs::write(&path, model.encode_to_vec())?;
-    let package = temp.path().join("bad-window.nxpkg");
+    let package = temp.path().join("bad-window.nxrtpackage");
     pack(&root, &package)?;
     refuses(&package, None, options(Default::default())?, "exceeds file");
     Ok(())
@@ -969,7 +969,7 @@ fn zip_cannot_fall_back_to_adjacent_files() -> anyhow::Result<()> {
     let root = temp.path().join("source");
     write_package(&root)?;
     fs::rename(root.join("bias.bin"), temp.path().join("bias.bin"))?;
-    let path = temp.path().join("incomplete.nxpkg");
+    let path = temp.path().join("incomplete.nxrtpackage");
     pack(&root, &path)?;
     let grants = Arc::new(Mappings::default());
     refuses(&path, None, options(grants.clone())?, "bias.bin");
@@ -1379,11 +1379,11 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
     let root = temp.path().join("source");
     write_package(&root)?;
     let target = stage_artifact(&root, "sum", "sum.onnx", "embedded-v1")?;
-    let path = temp.path().join("model.nxpkg");
+    let path = temp.path().join("model.nxrtpackage");
     pack(&root, &path)?;
     let limits = Default::default();
     let (assets, mut pinned) = PipelineAssets::load_entrypoint(&path, None, &limits)?;
-    fs::rename(&path, temp.path().join("first.nxpkg"))?;
+    fs::rename(&path, temp.path().join("first.nxrtpackage"))?;
     fs::write(root.join("bias.bin"), [0; 8])?;
     fs::write(root.join("manifest.json"), "invalid replacement")?;
     fs::write(root.join("sum.plan"), "fake")?;
