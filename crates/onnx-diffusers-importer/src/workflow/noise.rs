@@ -88,9 +88,10 @@ pub(super) fn waveform(
 
 pub(super) fn latent_contract(latent: &[usize; 4], batch: ImageBatch) -> Result<TensorContract> {
     let mut port = spatial_contract(latent, "latent", batch.dynamic())?;
-    if let Some(frames) = batch.frames() {
+    if batch.frame_limit().is_some() {
+        port.shape[0] = TensorDimension::Fixed(1);
         port.shape
-            .insert(2, TensorDimension::Fixed(i64::try_from(frames)?));
+            .insert(2, TensorDimension::Symbol("frames".into()));
     }
     Ok(port)
 }
@@ -119,7 +120,7 @@ pub(super) fn spatial(
         axes.push((
             "batch",
             nxrt_metadata::RuntimeInputRole::BatchSize,
-            latent[0],
+            profile.batch.frame_limit().unwrap_or(latent[0]),
         ));
     } else {
         wf = wf.literal_input(
@@ -165,7 +166,7 @@ pub(super) fn spatial(
             EditSource::Rgb => (
                 "source_image",
                 [
-                    latent[0],
+                    profile.batch.frame_limit().unwrap_or(latent[0]),
                     3,
                     latent[2] * profile.expansion,
                     latent[3] * profile.expansion,
