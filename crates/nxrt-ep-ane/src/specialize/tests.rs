@@ -7679,15 +7679,16 @@ fn native_embedding_indices_cover_every_admitted_row() {
     }
 }
 
-fn mixed_surface_graph() -> Graph {
+fn mixed_surface_graph(dynamic: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let mut half = || g.create_value(DataType::Float16, static_shape([1, 16]));
-    let x = half();
-    let narrow = half();
-    let sum = half();
-    let y = half();
-    let t = g.create_value(DataType::Float32, static_shape([1, 16]));
+    let mut shape = static_shape([1, 16]);
+    if dynamic {
+        shape[0] = nxrt_ir::Dim::Symbolic(g.intern_symbol("tokens"));
+    }
+    let [x, narrow, sum, y] =
+        std::array::from_fn(|_| g.create_value(DataType::Float16, shape.clone()));
+    let t = g.create_value(DataType::Float32, shape);
     g.set_inputs(vec![x, t]);
     let mut cast = Node::new(NodeId(0), "Cast", vec![Some(t)], vec![narrow]);
     cast.attributes.insert("to".into(), Attribute::Int(10));
@@ -7716,7 +7717,7 @@ fn mixed_surface_graph() -> Graph {
 
 #[test]
 fn mixed_ports_require_opt_in_and_uniform_half_outputs() {
-    let mut g = mixed_surface_graph();
+    let mut g = mixed_surface_graph(false);
     let provider = crate::AneExecutionProvider {
         allow_fp16_compute: true,
         ..Default::default()
@@ -7751,51 +7752,101 @@ fn mixed_ports_require_opt_in_and_uniform_half_outputs() {
 }
 
 #[test]
-#[ignore = "requires Apple Neural Engine"]
-fn native_mixed_ports_preserve_f16_output() {
-    use nxrt_ep_api::{DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
-    use nxrt_ir::DeviceId;
-    let g = mixed_surface_graph();
+fn dynamic_half_outputs_bind_both_input_types_and_reject_mixed_outputs() {
+    use nxrt_ep_api::{ExecutionProvider, Kernel, TensorMetadata};
+    let mut g = mixed_surface_graph(true);
     let provider = crate::AneExecutionProvider {
         allow_fp16_compute: true,
         ..Default::default()
     };
-    let (p, dtype) = provider
-        .partition_plan(&g, &Default::default(), true)
-        .unwrap();
-    let k = crate::compile(&g, &p, dtype, false).unwrap();
-    let x = [f16::from_f32(1.); 16];
-    for delta in [0.5_f32, -1.5] {
-        let t = [delta; 16];
-        let mut y = [f16::ZERO; 16];
-        let inputs = [
-            TensorView::new(
-                DevicePtr(x.as_ptr().cast()),
-                DataType::Float16,
-                &[1, 16],
-                &[16, 1],
-                DeviceId::cpu(),
-            ),
-            TensorView::new(
-                DevicePtr(t.as_ptr().cast()),
-                DataType::Float32,
-                &[1, 16],
-                &[16, 1],
-                DeviceId::cpu(),
-            ),
-        ];
-        k.execute(
-            &inputs,
-            &mut [TensorMut::new(
-                DevicePtrMut(y.as_mut_ptr().cast()),
-                DataType::Float16,
-                &[1, 16],
-                &[16, 1],
-                DeviceId::cpu(),
-            )],
-        )
-        .unwrap();
-        assert_eq!(y, [f16::from_f32(2. * (1. + delta)); 16]);
+    let weights = Default::default();
+    assert!(!crate::AneExecutionProvider::default().borrow_partition_initializers(&g));
+    assert!(provider.borrow_partition_initializers(&g));
+    assert!(plan(&g).is_err());
+    let (_, dtype) = provider.partition_plan(&g, &weights, false).unwrap();
+    assert_eq!(dtype, DataType::Float16);
+    let kernel = crate::dynamic::Dynamic::new(&g, &weights, &provider);
+    let resolve = |a, b| {
+        kernel.resolve_output_shapes(&[
+            TensorMetadata::new(DataType::Float16, &[a, 16], true),
+            TensorMetadata::new(DataType::Float32, &[b, 16], true),
+        ])
+    };
+    assert!(resolve(3, 4).is_err());
+    for n in [3, 7, 3] {
+        assert_eq!(resolve(n, n).unwrap(), Some(vec![vec![n, 16]]));
+    }
+    g.set_outputs(vec![g.outputs()[0], g.inputs()[1]]);
+    assert!(!provider.borrow_partition_initializers(&g));
+    assert!(provider.partition_plan(&g, &weights, false).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_mixed_ports_preserve_f16_output() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+
+    let provider = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        ..Default::default()
+    };
+    for dynamic in [false, true] {
+        let g = mixed_surface_graph(dynamic);
+        let k = provider
+            .compile_claimed_partition(&g, &Default::default())
+            .unwrap()
+            .unwrap();
+        let rows = if dynamic { 7 } else { 1 };
+        for (n, delta) in [(1, 0.5_f32), (rows, -1.5), (1, 2.)] {
+            let x = vec![f16::from_f32(1.); n * 16];
+            let t = vec![delta; n * 16];
+            let mut y = vec![f16::ZERO; n * 16];
+            let shape = [n, 16];
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(x.as_ptr().cast()),
+                    DataType::Float16,
+                    &shape,
+                    &[16, 1],
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(t.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &[16, 1],
+                    DeviceId::cpu(),
+                ),
+            ];
+            if dynamic && n == 7 {
+                let mut wrong = vec![0f32; n * 16];
+                let mut output = TensorMut::new(
+                    DevicePtrMut(wrong.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &[16, 1],
+                    DeviceId::cpu(),
+                );
+                assert!(
+                    k.execute(&inputs, std::slice::from_mut(&mut output))
+                        .is_err()
+                );
+                assert_eq!(wrong, vec![0.; n * 16]);
+            }
+            k.execute(
+                &inputs,
+                &mut [TensorMut::new(
+                    DevicePtrMut(y.as_mut_ptr().cast()),
+                    DataType::Float16,
+                    &shape,
+                    &[16, 1],
+                    DeviceId::cpu(),
+                )],
+            )
+            .unwrap();
+            assert_eq!(y, vec![f16::from_f32(2. * (1. + delta)); n * 16]);
+        }
     }
 }
 

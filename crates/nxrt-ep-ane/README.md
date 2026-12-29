@@ -263,8 +263,8 @@ computation on supported graphs with FP32 ports. Omitting the option
 or setting it to `0` keeps the default FP16-only plugin contract. Each new
 session reads its own value.
 
-With this option, a static partition can also combine FP32 conditioning
-and FP16 activations when every output is FP16. Input surfaces keep the
+With this option, static and shape-specialized partitions can combine
+FP32 conditioning and FP16 activations when every output is FP16. Input surfaces keep the
 declared types, and the output stays in FP16. This mode still enforces
 operator precision requirements, including the GroupNormalization stash.
 Mixed output types are unsupported.
@@ -362,7 +362,8 @@ an ANE program. Unsupported concrete shapes return an error. Each kernel keeps
 the two most recently executed programs and their surfaces. Output shape
 queries can prepare up to two other shapes without evicting either program.
 After compilation the kernel releases the folded graph and reads output
-shapes from the program. Cache-only compilation requires fixed dimensions.
+shapes from the program. Cache-only compilation checks each concrete shape
+on its first execution. Warm each required shape before enabling it.
 
 For large filters and projections the plugin borrows host-certified immutable
 bytes during discovery and compilation. Dynamic kernels borrow them again
