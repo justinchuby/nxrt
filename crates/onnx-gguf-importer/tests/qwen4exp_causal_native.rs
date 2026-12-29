@@ -365,14 +365,39 @@ fn run_with_qsa_profiles(
         output_names.iter().cloned().collect::<BTreeSet<_>>(),
         expected_names
     );
+    // Compare optimized chunked FP16 KV against the unfused full sequence.
+    // Inspect the executed region, since the outer graph may only expose a partition.
+    let fused_decode = cache_dtype == DataType::Float16 && chunks.len() > 1;
+    let cpu = if fused_decode {
+        std::sync::Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap())
+    } else {
+        nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap()
+    };
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             built.graph,
             vec![KeyedWeightFile::gguf_source(source.clone())],
         )
-        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
+        .execution_provider(cpu)
         .build()
         .unwrap();
+    if fused_decode {
+        let optimized = session
+            .whole_native_graph()
+            .unwrap_or_else(|| session.graph());
+        let fused = optimized
+            .nodes()
+            .values()
+            .filter(|node| {
+                node.domain() == nxrt_ir::RUNTIME_DOMAIN
+                    && node.op_type == nxrt_ir::storage_attention::OP
+            })
+            .count();
+        assert_eq!(
+            fused, 1,
+            "lost FP16 KV fusion with fixed={prefer_fixed_qsa}, sparse={fixed_sparse_qsa}"
+        );
+    }
     let mut start = 0;
     let mut hidden = Vec::new();
     let mut logits = Vec::new();
@@ -1103,3 +1128,74 @@ mod admitted_source {
 
 #[path = "../../nxrt-mobius/tests/support/runtime_cache.rs"]
 mod runtime_cache;
+
+#[test]
+fn qwen4_indexer_fuses_rank_lookup_before_shape_folding() {
+    use nxrt_ir::graph_rewrite::OptimizationPass;
+    use nxrt_mobius::{
+        builder::{GraphBuilder, Limits, Module},
+        nn::rank_to_physical::{RankToPhysical, RankToPhysicalInputs},
+    };
+    use nxrt_optimizer::rank_histogram::{OP, RankHistogramLookup};
+
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 64,
+        max_inline_bytes: 4096,
+    });
+    let batch = builder.symbol("batch").unwrap();
+    let selected_ranks = builder
+        .input("ranks", DataType::Int64, vec![batch, 3.into(), 4.into()])
+        .unwrap();
+    let boundary_counts = builder
+        .input("counts", DataType::Int64, vec![batch, 8.into()])
+        .unwrap();
+    let result = RankToPhysical
+        .forward(
+            &mut builder.ops(),
+            RankToPhysicalInputs {
+                selected_ranks,
+                boundary_counts,
+            },
+        )
+        .unwrap();
+    builder.output("physical", &result).unwrap();
+    let mut graph = builder.finish().unwrap();
+    // Specialize batch before the EP folds Shape nodes.
+    for mut value in graph.values_mut() {
+        value.map_shape_dims(|dim| if dim == batch { 2.into() } else { dim });
+    }
+    let span = graph
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Shape" && n.attr("end").is_some())
+        .unwrap()
+        .id();
+    let fuses = |mut graph: nxrt_ir::Graph| {
+        let ctx = Default::default();
+        RankHistogramLookup.run(&mut graph, &ctx).unwrap();
+        nxrt_optimizer::DeadNodeElimination
+            .run(&mut graph, &ctx)
+            .unwrap();
+        graph.validate().unwrap();
+        graph
+            .nodes()
+            .values()
+            .any(|node| node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == OP)
+    };
+    assert!(fuses(graph.clone()));
+    // Explicit start=0 is equivalent. A different extent must not qualify.
+    graph
+        .node_mut(span)
+        .attributes_mut()
+        .insert("start".into(), nxrt_ir::Attribute::Int(0));
+    assert!(fuses(graph.clone()));
+    graph
+        .node_mut(span)
+        .attributes_mut()
+        .insert("start".into(), nxrt_ir::Attribute::Int(1));
+    graph
+        .node_mut(span)
+        .attributes_mut()
+        .insert("end".into(), nxrt_ir::Attribute::Int(2));
+    assert!(!fuses(graph));
+}

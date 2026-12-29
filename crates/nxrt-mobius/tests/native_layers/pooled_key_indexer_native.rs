@@ -28,7 +28,7 @@ struct Fixture {
     counts: Vec<Vec<i64>>,
 }
 impl Fixture {
-    fn new(packed: bool) -> Self {
+    fn new(packed: bool, shared_rotary: bool) -> Self {
         let batch = if packed { 1 } else { 2 };
         let mut weights = BTreeMap::new();
         for (name, shape, salt) in [
@@ -54,7 +54,8 @@ impl Fixture {
         let mut sin = Vec::new();
         for b in 0..batch {
             for t in 0..T {
-                let angle = (1 + b * 3 + t * t) as f32 * 0.31;
+                let row = if shared_rotary { 0 } else { b };
+                let angle = (1 + row * 3 + t * t) as f32 * 0.31;
                 cos.extend([angle.cos(); R]);
                 sin.extend([angle.sin(); R]);
             }
@@ -241,8 +242,9 @@ fn near(a: &[f32], b: &[f32]) {
         assert!((a - b).abs() <= 2e-5 * (1. + b.abs()), "{a} != {b}");
     }
 }
-fn case(packed: bool) {
-    let fixture = Fixture::new(packed);
+fn case(packed: bool, shared_rotary: bool) {
+    let fixture = Fixture::new(packed, shared_rotary);
+    let rows = if shared_rotary { 1 } else { fixture.batch };
     let b = fixture.batch;
     let correct = fixture.scalar(0, T, false, false, None);
     for wrong in [
@@ -269,10 +271,10 @@ fn case(packed: bool) {
         .input("hidden", DataType::Float32, vec![b.into(), s, H.into()])
         .unwrap();
     let cos = graph
-        .input("cos", DataType::Float32, vec![b.into(), s, R.into()])
+        .input("cos", DataType::Float32, vec![rows.into(), s, R.into()])
         .unwrap();
     let sin = graph
-        .input("sin", DataType::Float32, vec![b.into(), s, R.into()])
+        .input("sin", DataType::Float32, vec![rows.into(), s, R.into()])
         .unwrap();
     let counts = graph
         .input(
@@ -358,11 +360,21 @@ fn case(packed: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("original.safetensors");
     let original = fixture.source(&path);
+    let graph = crate::quality::checked(graph.finish().unwrap());
+    let mut broadcasts = 0;
+    for node in graph.nodes().values() {
+        if let Some(&Some(id)) = node.inputs().first() {
+            if matches!(graph.value(id).name.as_deref(), Some("cos" | "sin")) {
+                broadcasts += usize::from(node.op_type == "Expand");
+            }
+            if node.op_type == "Identity" {
+                assert!(!graph.is_initializer(id));
+            }
+        }
+    }
+    assert_eq!(broadcasts, if rows == b { 0 } else { 2 });
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(
-            graph.finish().unwrap(),
-            vec![KeyedWeightFile::safetensors(&path)],
-        )
+        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -378,10 +390,16 @@ fn case(packed: bool) {
             let hidden =
                 Tensor::from_f32(&[b, n, H], &fixture.chunk(&fixture.input, H, offset, end))
                     .unwrap();
-            let cos =
-                Tensor::from_f32(&[b, n, R], &fixture.chunk(&fixture.cos, R, offset, end)).unwrap();
-            let sin =
-                Tensor::from_f32(&[b, n, R], &fixture.chunk(&fixture.sin, R, offset, end)).unwrap();
+            let cos = Tensor::from_f32(
+                &[rows, n, R],
+                &fixture.chunk(&fixture.cos, R, offset, end)[..rows * n * R],
+            )
+            .unwrap();
+            let sin = Tensor::from_f32(
+                &[rows, n, R],
+                &fixture.chunk(&fixture.sin, R, offset, end)[..rows * n * R],
+            )
+            .unwrap();
             let full_counts = fixture.full_counts(end);
             let counts = Tensor::from_i64(
                 if packed {
@@ -426,9 +444,10 @@ fn case(packed: bool) {
 }
 #[test]
 fn pooled_indexer_batched_partial_rotary_groupstart_cache_overwrite_scores_match_scalar() {
-    case(false);
+    case(false, false);
+    case(false, true);
 }
 #[test]
 fn pooled_indexer_packed_boundary_negative_capacity_cross_chunk_matches_scalar() {
-    case(true);
+    case(true, false);
 }

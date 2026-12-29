@@ -298,7 +298,7 @@ fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complet
         file = file.rename(source, initializer);
     }
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(model.graph, vec![file])
+        .model_graph_with_keyed_weights(quality::checked(model.graph), vec![file])
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -394,7 +394,7 @@ fn fixed_dense_native_prefill_and_decode_preserve_unwritten_kv_rows() {
         file = file.rename(source, initializer);
     }
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(model.graph, vec![file])
+        .model_graph_with_keyed_weights(quality::checked(model.graph), vec![file])
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -571,7 +571,7 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
             .unwrap();
         let mut token_session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                token_model.graph,
+                quality::checked(token_model.graph),
                 vec![{
                     let mut source = KeyedWeightFile::safetensors(&path);
                     for (initializer, original) in &sources {
@@ -585,7 +585,7 @@ fn raw_inputs_embeds_matches_scalar_all_outputs_gain_once_and_raw_tied_head() {
             .unwrap();
         let mut token_cache = BTreeMap::new();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(model.graph, vec![file])
+            .model_graph_with_keyed_weights(quality::checked(model.graph), vec![file])
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -663,3 +663,6 @@ mod normalization_clip {
     use super::*;
     include!("support/normalization_clip_native.rs");
 }
+
+#[path = "support/quality.rs"]
+pub mod quality;

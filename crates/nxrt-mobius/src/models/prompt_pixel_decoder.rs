@@ -121,12 +121,7 @@ impl PromptPixelDecoder {
 }
 
 pub(super) fn nearest_like(op: &mut OpBuilder<'_>, x: &Value, skip: &Value) -> Result<Value> {
-    let shape = op.shape(skip)?;
-    let sizes = op.onnx(
-        "Slice",
-        &[(&shape).into(), Input::Ints(&[2]), Input::Ints(&[4])],
-        &[],
-    )?;
+    let sizes = op.shape_span(skip, 2..4)?;
     nearest_resize(op, x, Input::Missing, (&sizes).into())
 }
 pub(super) fn nearest_resize(

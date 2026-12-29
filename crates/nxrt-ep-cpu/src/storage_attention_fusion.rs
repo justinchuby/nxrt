@@ -119,32 +119,48 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
         scalar_i64(graph, vid)
     }
 
-    fn is_shape_gather(graph: &Graph, vid: ValueId, target_val: ValueId, axis_idx: i64) -> bool {
-        let Some(g_id) = graph.value(vid).producer() else {
+    // Match both scalar reads of a sequence extent. A sliced Shape is
+    // relative to its own input, so prove the source and both slice bounds
+    // before dropping a mask. Equal example lengths alone are insufficient.
+    fn is_axis_length(graph: &Graph, vid: ValueId, source: ValueId, axis: i64) -> bool {
+        let Some(id) = graph.value(vid).producer() else {
             return false;
         };
-        let g = graph.node(g_id);
-        if !g.is_default_domain() || g.op_type != "Gather" || g.inputs().len() != 2 {
-            return false;
-        }
-        if g.attr("axis").and_then(|a| a.as_int()).unwrap_or(0) != 0 {
-            return false;
-        }
-        let (Some(data), Some(idx)) = (g.inputs()[0], g.inputs()[1]) else {
+        let read = graph.node(id);
+        let [Some(data), Some(index)] = read.inputs() else {
             return false;
         };
-        if scalar_i64(graph, idx) != Some(axis_idx) {
-            return false;
-        }
-        let Some(s_id) = graph.value(data).producer() else {
+        let Some(shape_id) = graph.value(*data).producer() else {
             return false;
         };
-        let s = graph.node(s_id);
-        s.is_default_domain()
-            && s.op_type == "Shape"
-            && s.inputs().first().copied().flatten() == Some(target_val)
-            && s.attr("start").is_none()
-            && s.attr("end").is_none()
+        let shape = graph.node(shape_id);
+        if ![read, shape]
+            .iter()
+            .all(|n| n.is_default_domain() && n.overload.is_empty() && !n.has_runtime_artifact())
+            || shape.op_type != "Shape"
+            || shape.inputs() != [Some(source)]
+        {
+            return false;
+        }
+        match read.op_type.as_str() {
+            "Gather" => {
+                shape.attributes.is_empty()
+                    && read
+                        .attributes
+                        .iter()
+                        .all(|(name, attr)| name == "axis" && attr.as_int() == Some(0))
+                    && scalar_i64(graph, *index) == Some(axis)
+            }
+            "Squeeze" => {
+                read.attributes.is_empty()
+                    && shape.attributes.len() == 2
+                    && shape.attr("start").and_then(Attribute::as_int) == Some(axis)
+                    && shape.attr("end").and_then(Attribute::as_int) == Some(axis + 1)
+                    && matches!(graph.initializers().get(index), Some(WeightRef::Inline(t)) if t.dims == [1])
+                    && scalar_i64(graph, *index) == Some(0)
+            }
+            _ => false,
+        }
     }
 
     let candidates: Vec<(NodeId, ValueId, i64)> = graph
@@ -259,7 +275,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
                 return None;
             }
             let past_len_val = q_range.inputs()[0]?;
-            if !is_shape_gather(graph, past_len_val, past_key, 2) {
+            if !is_axis_length(graph, past_len_val, past_key, 2) {
                 return None;
             }
             // total = Add(past_len, q_len) (either operand order)
@@ -278,7 +294,7 @@ fn fold_sliding_window_masks(graph: &mut Graph) {
             } else {
                 return None;
             };
-            if !is_shape_gather(graph, q_len_val, q, q_seq_axis) {
+            if !is_axis_length(graph, q_len_val, q, q_seq_axis) {
                 return None;
             }
             Some((id, mask, width - 1))
@@ -537,24 +553,58 @@ mod tests {
             g.add_output(out);
         }
 
-        fold_sliding_window_masks(&mut g);
+        let mut sliced = g.clone();
+        sliced.set_opset_import(String::new(), 29);
+        let axes = add_i64(&mut sliced, "axes", &[0], vec![1]);
+        for (source, shape, read, len) in [(pk, pk_shape, gp, p_len), (q, q_shape, gq, q_len)] {
+            let id = sliced.value(shape).producer().unwrap();
+            let mut span = Node::new(id, "Shape", vec![Some(source)], vec![shape]);
+            span.attributes.insert("start".into(), Attribute::Int(2));
+            span.attributes.insert("end".into(), Attribute::Int(3));
+            sliced.replace_node(id, span);
+            sliced
+                .value_mut(shape)
+                .set_tensor_facts(DataType::Int64, vec![Dim::Static(1)]);
+            sliced.replace_node(
+                read,
+                Node::new(read, "Squeeze", vec![Some(shape), Some(axes)], vec![len]),
+            );
+        }
+        // P and D are both 16 in this fixture. Only P proves the history length.
+        let mut wrong = sliced.clone();
+        let id = wrong.value(pk_shape).producer().unwrap();
+        {
+            let mut attrs = wrong.node_mut(id);
+            attrs
+                .attributes_mut()
+                .insert("start".into(), Attribute::Int(3));
+            attrs
+                .attributes_mut()
+                .insert("end".into(), Attribute::Int(4));
+        }
+        fold_sliding_window_masks(&mut wrong);
+        assert_eq!(wrong.node(attn).inputs()[3], Some(mask));
 
-        let attn_node = g.node(attn);
-        assert!(
-            attn_node.inputs()[3].is_none(),
-            "mask input must be cleared"
-        );
-        assert!(
-            matches!(
-                attn_node.attributes.get("left_window_size"),
-                Some(Attribute::Int(255))
-            ),
-            "left_window_size must be width - 1 = 255"
-        );
-        assert_eq!(
-            g.nodes().len(),
-            1,
-            "all dead SlidingWindowMask nodes must be pruned"
-        );
+        for mut g in [g, sliced] {
+            fold_sliding_window_masks(&mut g);
+
+            let attn_node = g.node(attn);
+            assert!(
+                attn_node.inputs()[3].is_none(),
+                "mask input must be cleared"
+            );
+            assert!(
+                matches!(
+                    attn_node.attributes.get("left_window_size"),
+                    Some(Attribute::Int(255))
+                ),
+                "left_window_size must be width - 1 = 255"
+            );
+            assert_eq!(
+                g.nodes().len(),
+                1,
+                "all dead SlidingWindowMask nodes must be pruned"
+            );
+        }
     }
 }

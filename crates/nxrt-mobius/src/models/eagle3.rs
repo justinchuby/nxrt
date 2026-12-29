@@ -432,10 +432,9 @@ fn build_decoder_graph(facts: &Eagle3Facts, limits: Limits) -> Result<Graph> {
     let prenorm = op.add(&ffn_out, &ffn_inp)?;
 
     // Project only the final row (`seq - 1`) to logits and select greedy ArgMax.
-    let last_idx = op.onnx("Identity", &[Input::Ints(&[-1])], &[])?;
     let last_prenorm = op.onnx(
         "Gather",
-        &[(&prenorm).into(), (&last_idx).into()],
+        &[(&prenorm).into(), Input::Ints(&[-1])],
         &[("axis", Attribute::Int(1))],
     )?;
     let out_norm = RmsNorm::new(

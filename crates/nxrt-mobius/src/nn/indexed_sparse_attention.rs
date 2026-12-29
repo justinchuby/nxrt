@@ -335,31 +335,17 @@ impl IndexedSparseAttention {
             )?
         };
         // One full KV table is the actual decoder past plus current query rows.
-        let query_shape = op.shape(query)?;
-        let past_shape = op.shape(past_key)?;
-        let batch = op.onnx(
-            "Gather",
-            &[(&query_shape).into(), Input::Ints(&[0])],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let queries = op.onnx(
-            "Gather",
-            &[(&query_shape).into(), Input::Ints(&[1])],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let old = op.onnx(
-            "Gather",
-            &[(&past_shape).into(), Input::Ints(&[2])],
-            &[("axis", Attribute::Int(0))],
-        )?;
+        let prefix = op.shape_span(query, 0..2)?;
+        let old = op.shape_span(past_key, 2..3)?;
         let length = if fixed_positions.is_some() {
             old
         } else {
+            let queries = op.shape_span(query, 1..2)?;
             op.add(&old, &queries)?
         };
         let mask_shape = op.onnx(
             "Concat",
-            &[(&batch).into(), (&queries).into(), (&length).into()],
+            &[(&prefix).into(), (&length).into()],
             &[("axis", Attribute::Int(0))],
         )?;
         let empty = fill_i64(op, &mask_shape)?;

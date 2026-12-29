@@ -144,6 +144,8 @@ pub struct GraphBuilder {
     facts: HashMap<ValueId, NodeIo>,
     parameters: BTreeMap<String, (TensorBinding, ValueId)>,
     constants: HashMap<u64, Vec<ValueId>>,
+    shapes: HashMap<(ValueId, usize, usize), ValueId>,
+    position_casts: HashMap<ValueId, ValueId>,
     memo_pairs: HashMap<(ValueId, Vec<u8>), (ValueId, ValueId)>,
     names: HashSet<String>,
     scope: Vec<String>,
@@ -172,6 +174,8 @@ impl GraphBuilder {
             facts: HashMap::new(),
             parameters: BTreeMap::new(),
             constants: HashMap::new(),
+            shapes: HashMap::new(),
+            position_casts: HashMap::new(),
             memo_pairs: HashMap::new(),
             names: HashSet::new(),
             scope: Vec::new(),
@@ -1110,8 +1114,13 @@ impl OpBuilder<'_> {
         id
     }
     pub fn constant(&mut self, tensor: &TensorData) -> Result<Value> {
-        let c = literal(Input::Tensor(tensor), self.builder.limits.max_inline_bytes)?
-            .expect("tensor literal");
+        self.literal_value(Input::Tensor(tensor))
+    }
+    /// Reuse the same bitwise-interned initializer as a literal operand, even
+    /// when a helper needs an SSA handle rather than an inline input.
+    pub(crate) fn literal_value(&mut self, input: Input<'_>) -> Result<Value> {
+        let c = literal(input, self.builder.limits.max_inline_bytes)?
+            .ok_or_else(|| invalid("expected a numeric literal for a constant value"))?;
         if let Some(id) = self.existing_constant(&c) {
             return Ok(self.builder.handle(id));
         }
@@ -1554,8 +1563,9 @@ impl OpBuilder<'_> {
         )
     }
     pub fn cast(&mut self, x: &Value, dtype: DataType) -> Result<Value> {
-        if dtype == DataType::Float32 && self.type_info(x)?.is_some_and(|info| info.dtype == dtype)
-        {
+        // Only the immediate input can prove this is a no-op. A narrowing
+        // followed by widening must retain both conversions.
+        if self.type_info(x)?.is_some_and(|info| info.dtype == dtype) {
             return Ok(x.clone());
         }
         self.op(
@@ -1564,8 +1574,60 @@ impl OpBuilder<'_> {
             &[("to", Attribute::Int(i64::from(dtype.to_onnx())))],
         )
     }
+    /// A rank-one shape fragment. Shape already supports slicing at opset 29.
+    /// Keep dynamic axes tied to the tensor that actually supplies them.
+    pub(crate) fn shape_span(&mut self, x: &Value, axes: std::ops::Range<usize>) -> Result<Value> {
+        if let Some(ty) = self.type_info(x)? {
+            let dims = ty.shape.get(axes.clone()).ok_or_else(|| {
+                invalid(format!(
+                    "Shape axes {axes:?} exceed rank {}. Select a valid axis range",
+                    ty.rank()
+                ))
+            })?;
+            if let Some(values) = dims
+                .iter()
+                .map(DimExpr::as_const)
+                .collect::<Option<Vec<_>>>()
+            {
+                return self.literal_value(Input::Ints(&values));
+            }
+        }
+        let key = (x.id, axes.start, axes.end);
+        if let Some(&id) = self.builder.shapes.get(&key) {
+            return Ok(self.builder.handle(id));
+        }
+        let shape = if self.type_info(x)?.is_some_and(|ty| axes == (0..ty.rank())) {
+            self.unary("Shape", x)?
+        } else {
+            self.onnx(
+                "Shape",
+                &[x.into()],
+                &[
+                    ("start", Attribute::Int(axes.start as i64)),
+                    ("end", Attribute::Int(axes.end as i64)),
+                ],
+            )?
+        };
+        self.builder.shapes.insert(key, shape.id);
+        Ok(shape)
+    }
     pub fn shape(&mut self, x: &Value) -> Result<Value> {
+        if let Some(ty) = self.type_info(x)? {
+            return self.shape_span(x, 0..ty.rank());
+        }
         self.unary("Shape", x)
+    }
+
+    /// Layers with different frequency tables can still share the position
+    /// conversion. Do not share weight casts across independent EP regions.
+    pub(crate) fn float_positions(&mut self, x: &Value) -> Result<Value> {
+        let key = self.builder.check(x)?;
+        if let Some(&id) = self.builder.position_casts.get(&key) {
+            return Ok(self.builder.handle(id));
+        }
+        let output = self.cast(x, DataType::Float32)?;
+        self.builder.position_casts.insert(key, output.id);
+        Ok(output)
     }
 }
 
@@ -1649,13 +1711,14 @@ mod tests {
     }
 
     #[test]
-    fn known_f32_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
+    fn same_dtype_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
         let mut graph = builder();
         let x = graph.input("x", DataType::Float32, vec![3.into()])?;
         let mut op = graph.ops();
         assert_eq!(op.cast(&x, DataType::Float32)?, x);
 
         let narrow = op.cast(&x, DataType::BFloat16)?;
+        assert_eq!(op.cast(&narrow, DataType::BFloat16)?, narrow);
         let widened = op.cast(&narrow, DataType::Float32)?;
         assert_ne!(widened, x);
         assert_eq!(op.type_info(&narrow)?.unwrap().dtype, DataType::BFloat16);

@@ -433,7 +433,7 @@ fn run_gate(dtype: DataType, output_gate: GatedDeltaOutputGate) {
     let original = fixture.write(&path);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            graph.finish().unwrap(),
+            crate::quality::checked(graph.finish().unwrap()),
             vec![KeyedWeightFile::safetensors(&path)],
         )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
@@ -514,7 +514,7 @@ fn gated_rms_f32_uses_canonical_normalization() {
     .unwrap();
     builder.output("gated", &outputs.output).unwrap();
     builder.output("weighted", &outputs.weighted).unwrap();
-    let graph = builder.finish().unwrap();
+    let graph = crate::quality::checked(builder.finish().unwrap());
     let weighted = graph.node(graph.value(graph.outputs()[1]).producer().unwrap());
     assert_eq!(weighted.op_type, "RMSNormalization");
     assert_eq!(weighted.inputs()[0], Some(graph.inputs()[0]));
@@ -578,7 +578,7 @@ fn gated_rms_half_cast_before_scale_is_observed_at_actual_native_stage() {
         one.write(&path);
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                graph.finish().unwrap(),
+                crate::quality::checked(graph.finish().unwrap()),
                 vec![KeyedWeightFile::safetensors(&path)],
             )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())

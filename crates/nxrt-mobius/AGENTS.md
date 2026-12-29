@@ -25,3 +25,12 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## KV storage boundary
 
 Use KvState and opaque graph ports for native full-history FP32 append and read. Declare tensor roles and shapes for explicit tensor contracts such as indexed banks. Validate workflow slot bindings against IR lineage separately from the tensor port inventory. Keep request capacity and publication out of native graph values. Keep physical cache choices, scaling and storage casts out of builders. Preserve explicitly authored external ONNX types.
+
+## Graph quality
+
+Inspect the authored graph before binding weights or running EP passes. Pass new native layer and model execution fixtures through `tests/support/quality.rs` using `quality::checked(graph)`. The normal Mobius test targets run these checks in offline Linux CI. Use `quality::comparison` only for fixtures intentionally evaluating separate implementations on the same inputs. It checks common expressions within each output and still checks liveness across the whole graph.
+
+- Keep every computation reachable from a declared output, including state successors and lexical captures. Reuse deterministic expressions with identical inputs, slots and attributes. Keep distinct draws, state versions and externally observable aliases separate.
+- Prefer `op.shape` and `op.shape_span` for dimensions. Use known literal extents and preserve unknown dimensions, zero-sized tensors and runtime validity checks. Avoid identity casts, layout changes and broadcasts.
+- Prefer standard opset 29 operations for equivalent decompositions. The gate recognizes private Swish and Mish expressions. Extend it with positive and near-miss cases when adding another pattern.
+- Preserve source weight layout and precision. Check numerical results and affected provider fusion matches after changing a canonical spelling. The test audit never rewrites production graphs.

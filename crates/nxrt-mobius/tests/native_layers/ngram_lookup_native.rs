@@ -126,7 +126,7 @@ fn graph(module: &NGramLookup, refuse_foreign: bool) -> Graph {
     graph.output("embeddings", &out.embeddings).unwrap();
     graph.output("indices", &out.indices).unwrap();
     graph.output("present", &out.present_tokens).unwrap();
-    graph.finish().unwrap()
+    crate::quality::checked(graph.finish().unwrap())
 }
 // Independent scalar reconstructs each local segment, not the graph's valid
 // chain. Products are reduced modulo 2^64 before signed remainder semantics.

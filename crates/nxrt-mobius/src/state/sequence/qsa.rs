@@ -177,10 +177,9 @@ impl CompressionTail {
         let axis = [("axis", Attribute::Int(1))];
         let tail = if let Some([batch, group, width]) = expand_shape {
             let indices = op.onnx("Unsqueeze", &[completed.into(), Input::Ints(&[2, 3])], &[])?;
-            let one = op.onnx("Identity", &[Input::Ints(&[1])], &[])?;
             let shape = op.onnx(
                 "Concat",
-                &[batch.into(), (&one).into(), group.into(), width.into()],
+                &[batch.into(), Input::Ints(&[1]), group.into(), width.into()],
                 &[("axis", Attribute::Int(0))],
             )?;
             let indices = op.onnx("Expand", &[(&indices).into(), (&shape).into()], &[])?;

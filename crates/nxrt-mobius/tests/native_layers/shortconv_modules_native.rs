@@ -100,7 +100,7 @@ fn test(storage: DataType, dilation: usize) {
     graph.output("present", &output.present).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            graph.finish().unwrap(),
+            crate::quality::checked(graph.finish().unwrap()),
             vec![KeyedWeightFile::safetensors(path)],
         )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())

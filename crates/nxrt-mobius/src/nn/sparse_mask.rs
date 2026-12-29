@@ -11,11 +11,14 @@ pub(crate) fn causal(
     present_k: &Value, // [1, H, kv_len, D]
 ) -> Result<Value> {
     let length = |op: &mut OpBuilder<'_>, cache: &Value| {
-        let extent = op.onnx(
-            "Shape",
-            &[cache.into()],
-            &[("start", Attribute::Int(2)), ("end", Attribute::Int(3))],
-        )?;
+        if let Some(n) = op
+            .type_info(cache)?
+            .and_then(|ty| ty.shape.get(2))
+            .and_then(|d| d.as_const())
+        {
+            return op.literal_value(Input::I64(n));
+        }
+        let extent = op.shape_span(cache, 2..3)?;
         op.onnx("Squeeze", &[(&extent).into(), Input::Ints(&[0])], &[])
     };
     let past_len = length(op, past_k)?;
@@ -58,9 +61,17 @@ pub(crate) fn select(
 ) -> Result<Value> {
     let cap = i64::try_from(top_k)
         .map_err(|_| invalid(format!("top_k {top_k} exceeds the INT64 TopK input range")))?;
-    let shape = op.shape(scores)?;
-    let keys = op.onnx("Gather", &[(&shape).into(), Input::Ints(&[2])], &[])?;
-    let count = op.onnx("Min", &[(&keys).into(), Input::Ints(&[cap])], &[])?;
+    let shape = op.shape_span(scores, 0..3)?;
+    let count = if let Some(n) = op
+        .type_info(scores)?
+        .and_then(|ty| ty.shape.get(2))
+        .and_then(|d| d.as_const())
+    {
+        op.literal_value(Input::Ints(&[n.min(cap)]))?
+    } else {
+        let keys = op.onnx("Gather", &[(&shape).into(), Input::Ints(&[2])], &[])?;
+        op.onnx("Min", &[(&keys).into(), Input::Ints(&[cap])], &[])?
+    };
     let axis = [("axis", Attribute::Int(-1))];
     let top = op.onnx_multi("TopK", 2, &[scores.into(), (&count).into()], &axis)?;
     let picks = &top[1];
@@ -102,6 +113,12 @@ fn selected_future_keys_and_unselected_past_keys_stay_blocked() -> Result<()> {
     let y = select(&mut op, &scores, &bias, 2)?;
     graph.output("y", &y)?;
     let g = graph.finish()?;
+    let top = g
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "TopK")
+        .unwrap();
+    assert!(g.is_initializer(top.inputs()[1].unwrap()));
     assert!(
         !g.nodes()
             .values()

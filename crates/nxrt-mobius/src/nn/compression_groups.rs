@@ -181,18 +181,25 @@ impl CompressionGroups {
         // entries start nonnegative, slots fit the declared full mask capacity,
         // and all differences/products fit INT64. These are count semantics,
         // not assumptions inferred from model names or position IDs.
-        let state_shape = op.onnx("Shape", &[(&input).into()], &[])?;
+        let state_shape = op.shape(&input)?;
         let batch = shape_dim(op, &state_shape, 0)?;
         let time = shape_dim(op, &state_shape, 1)?;
-        let width = shape_dim(op, &state_shape, 2)?;
-        let counts_shape = op.onnx("Shape", &[(&boundary_counts).into()], &[])?;
-        let full_len = shape_dim(op, &counts_shape, length_axis as i64)?;
-        let counts = if query_window {
-            boundary_counts
+        let width = op.literal_value(Input::Ints(&[self.width]))?;
+        // Query-window counts already cover this block. Packed capacity,
+        // in contrast, includes the prefix and uses the full mask length.
+        let (counts, candidate_length, window) = if query_window {
+            (boundary_counts, time, None)
         } else {
+            let full_len = op.shape_span(&boundary_counts, length_axis..length_axis + 1)?;
             let window_len = op.onnx("Add", &[(&time).into(), Input::I64(1)], &[])?;
             let query_start = op.sub(&full_len, &window_len)?;
-            slice(op, &boundary_counts, &query_start, i64::MAX, -1)?
+            let counts = slice(op, &boundary_counts, &query_start, i64::MAX, -1)?;
+            let candidate_length = if self.layout == CompressionCountLayout::Packed {
+                op.onnx("Sub", &[(&full_len).into(), Input::I64(1)], &[])?
+            } else {
+                time
+            };
+            (counts, candidate_length, Some(window_len))
         };
         let counts = if self.layout == CompressionCountLayout::Packed {
             unsqueeze(op, &counts, &[0])?
@@ -222,16 +229,21 @@ impl CompressionGroups {
         let past_groups = op.onnx("Div", &[(&start).into(), Input::I64(self.group_size)], &[])?;
         let last_groups = op.onnx("Div", &[(&end).into(), Input::I64(self.group_size)], &[])?;
         let completed_groups = op.sub(&last_groups, &past_groups)?;
-        let candidate_length = if self.layout == CompressionCountLayout::Packed {
-            op.onnx("Sub", &[(&full_len).into(), Input::I64(1)], &[])?
-        } else {
-            time
+
+        // For pairs of tokens, ceil(S / 2) uses the same S+1 as the
+        // batched boundary slice. Packed capacity uses the entire history.
+        let rounded = match window {
+            Some(length)
+                if self.layout == CompressionCountLayout::Batched && self.group_size == 2 =>
+            {
+                length
+            }
+            _ => op.onnx(
+                "Add",
+                &[(&candidate_length).into(), Input::I64(self.group_size - 1)],
+                &[],
+            )?,
         };
-        let rounded = op.onnx(
-            "Add",
-            &[(&candidate_length).into(), Input::I64(self.group_size - 1)],
-            &[],
-        )?;
         let candidates = op.onnx(
             "Div",
             &[(&rounded).into(), Input::I64(self.group_size)],
@@ -271,11 +283,8 @@ impl CompressionGroups {
         )?;
         let valid = op.onnx("Greater", &[(&next).into(), (&previous).into()], &[])?;
         let valid = unsqueeze(op, &valid, &[2])?;
-        let zero_scalar = op.onnx(
-            "Cast",
-            &[Input::F32(0.)],
-            &[("to", Attribute::Int(i64::from(self.dtype.to_onnx())))],
-        )?;
+        let zero_scalar = op.literal_value(Input::F32(0.))?;
+        let zero_scalar = op.cast(&zero_scalar, self.dtype)?;
         let updates = op.onnx(
             "Where",
             &[(&valid).into(), (&input).into(), (&zero_scalar).into()],
@@ -300,7 +309,7 @@ impl CompressionGroups {
             ],
         )?;
         let groups_plus_one = op.onnx("Add", &[(&candidates).into(), Input::I64(1)], &[])?;
-        let group = op.onnx("Identity", &[Input::Ints(&[self.group_size])], &[])?;
+        let group = op.literal_value(Input::Ints(&[self.group_size]))?;
         let group_shape = concat(op, &[&batch, &groups_plus_one, &group, &width])?;
         let groups = op.onnx(
             "Reshape",

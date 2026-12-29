@@ -300,7 +300,7 @@ fn run_projection_case(
         g.output("readout", &readout).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                g.finish().unwrap(),
+                crate::quality::comparison(g.finish().unwrap()),
                 vec![KeyedWeightFile::safetensors(&path)],
             )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
@@ -397,7 +397,7 @@ fn grouped_stream_modules_reject_foreign_context_and_invalid_geometry_then_retry
     // or submitted arithmetic in the destination graph.
     let retry = mixer.forward(&mut b.ops(), xb).unwrap();
     b.output("healthy_readout", &retry).unwrap();
-    let second = b.finish().unwrap();
+    let second = crate::quality::checked(b.finish().unwrap());
     let sources = second
         .initializers()
         .iter()
@@ -424,6 +424,7 @@ fn grouped_stream_modules_reject_foreign_context_and_invalid_geometry_then_retry
     let state = residual.forward(&mut a.ops(), xa).unwrap();
     let output = state.context.combine(&mut a.ops(), block).unwrap();
     a.output("healthy", &output).unwrap();
+    // The failed contexts above deliberately leave unbound branches.
     a.finish().unwrap();
 }
 

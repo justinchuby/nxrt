@@ -157,7 +157,6 @@ impl HybridMtpTask {
             )?;
             Ok((pooled, tail))
         })?;
-        let first_key = (!fixed_kv).then(|| state.cache.operands()[0].clone());
 
         let mut op = graph.ops();
         // RoPE cos/sin from position_ids
@@ -202,15 +201,13 @@ impl HybridMtpTask {
                 &[("axis", Attribute::Int(1))],
             )?;
             op.onnx("Squeeze", &[(&start).into(), Input::Ints(&[0])], &[])?
-        } else if let Some(key) = first_key {
-            let key_shape = op.shape(&key)?;
+        } else {
+            let key_shape = op.shape(&state.cache.operands()[0])?;
             op.onnx(
                 "Gather",
                 &[(&key_shape).into(), Input::I64(2)],
                 &[("axis", Attribute::Int(0))],
             )?
-        } else {
-            op.onnx("Identity", &[Input::I64(0)], &[])?
         };
         let total = op.add(&start, &length)?;
         let counts = if fixed_kv {

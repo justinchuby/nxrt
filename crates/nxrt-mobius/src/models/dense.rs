@@ -2470,16 +2470,29 @@ impl Rotary {
         }
 
         op.memo_pair(positions, key, |op| {
-            let positions = op.cast(positions, DataType::Float32)?;
-            let scaled = if self.scale == 1.0 {
-                positions
-            } else {
-                op.onnx(
-                    "Div",
-                    &[Input::Value(&positions), Input::F32(self.scale)],
-                    &[],
-                )?
-            };
+            // Different frequency tables may share the same position column.
+            let mut position_key = b"rotary_positions".to_vec();
+            position_key.extend_from_slice(&self.scale.to_bits().to_le_bytes());
+            let interleaved = matches!(self.sections, Some(RotarySections::Interleaved(_)));
+            position_key.push(u8::from(interleaved));
+            let (scaled, column) = op.memo_pair(positions, position_key, |op| {
+                let positions = op.float_positions(positions)?;
+                let scaled = if self.scale == 1.0 {
+                    positions
+                } else {
+                    op.onnx(
+                        "Div",
+                        &[Input::Value(&positions), Input::F32(self.scale)],
+                        &[],
+                    )?
+                };
+                let column = if interleaved {
+                    scaled.clone()
+                } else {
+                    op.onnx("Unsqueeze", &[(&scaled).into(), Input::Ints(&[-1])], &[])?
+                };
+                Ok((scaled, column))
+            })?;
             let frequencies = |op: &mut OpBuilder<'_>| {
                 let base = op.constant(&self.frequencies)?;
                 match &self.factors {
@@ -2507,7 +2520,6 @@ impl Rotary {
                 let frequencies = frequencies(op)?;
                 op.mul(&by_lane, &frequencies)?
             } else {
-                let column = op.onnx("Unsqueeze", &[(&scaled).into(), Input::Ints(&[-1])], &[])?;
                 if let Some(RotarySections::Contiguous(sections)) = self.sections {
                     let factored = self.factors.as_ref().map(|_| frequencies(op)).transpose()?;
                     let mut start = 0;
@@ -3494,7 +3506,7 @@ impl CausalBlock {
                 query = op.with_scope("temp_tuning", |op| {
                     // Llama 4 temperature tuning:
                     //   scale(pos) = log(floor((pos + 1) / floor_scale) + 1) * attn_scale + 1
-                    let pos_f32 = op.cast(&input.positions, DataType::Float32)?;
+                    let pos_f32 = op.float_positions(&input.positions)?;
                     let pos_p1 = op.onnx("Add", &[Input::Value(&pos_f32), Input::F32(1.)], &[])?;
                     let bucket = op.onnx(
                         "Div",

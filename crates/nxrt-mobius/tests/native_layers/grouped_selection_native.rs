@@ -36,7 +36,7 @@ fn graph(group: usize, budget: usize, candidates: usize) -> Graph {
         )
         .unwrap();
     graph.output("ranks", &selected).unwrap();
-    graph.finish().unwrap()
+    crate::quality::checked(graph.finish().unwrap())
 }
 fn counts(group: usize) -> (Vec<i64>, Vec<i64>) {
     let g = group as i64;
@@ -239,7 +239,7 @@ fn late_foreign_count_refuses_before_any_operator_then_same_builder_retries() {
         )
         .unwrap();
     task.output("ranks", &selected).unwrap();
-    let actual = task.finish().unwrap();
+    let actual = crate::quality::checked(task.finish().unwrap());
     let healthy = graph(3, 7, 6);
     assert_eq!(
         actual.num_nodes(),

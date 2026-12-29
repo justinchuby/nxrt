@@ -46,7 +46,7 @@ fn task() -> Result<Graph> {
     )?;
     graph.output("mask3", &mask3)?;
     graph.output("mask4", &mask4)?;
-    graph.finish()
+    graph.finish().map(crate::quality::comparison)
 }
 #[test]
 fn canonical_3d_and_4d_queries_execute_identical_causal_window_masks() {
@@ -110,7 +110,7 @@ fn prefix_window_mask_keeps_causal_prefix_through_eviction() {
         .unwrap();
     graph.output("mask", &mask).unwrap();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
+        .model_graph_with_keyed_weights(crate::quality::checked(graph.finish().unwrap()), vec![])
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

@@ -313,7 +313,7 @@ fn case_with_vector(storage: DataType, vector: bool) {
         graph.output("z", &z).unwrap();
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                graph.finish().unwrap(),
+                crate::quality::comparison(graph.finish().unwrap()),
                 vec![KeyedWeightFile::safetensors(&path)],
             )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())

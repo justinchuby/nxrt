@@ -96,13 +96,11 @@ impl Module for GroupedCausalSelection {
             ));
         }
         let query_counts = unsqueeze(op, &input.query_counts, -1)?;
-        let starts = unsqueeze(op, &input.sequence_starts, -1)?;
         let complete = op.onnx(
             "Div",
             &[(&query_counts).into(), Input::I64(self.group_size)],
             &[],
         )?;
-        let first = op.onnx("Div", &[(&starts).into(), Input::I64(self.group_size)], &[])?;
         let group_budget = self.budget / self.group_size;
         let ranks = if group_budget == 0 {
             let prefix = op.shape(&input.query_counts)?;
@@ -124,6 +122,8 @@ impl Module for GroupedCausalSelection {
                 )],
             )?
         } else {
+            let starts = unsqueeze(op, &input.sequence_starts, -1)?;
+            let first = op.onnx("Div", &[(&starts).into(), Input::I64(self.group_size)], &[])?;
             let shape = op.shape(&input.scores)?;
             let length = op.onnx(
                 "Gather",

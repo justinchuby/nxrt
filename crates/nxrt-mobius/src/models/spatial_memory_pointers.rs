@@ -1,9 +1,6 @@
 //! Project selected mask tokens and pack temporal pointers for spatial attention.
 
-use super::{
-    absolute_seq2seq::{dimension, unsqueeze},
-    two_way_spatial_attention::SpatialFeedForward,
-};
+use super::{absolute_seq2seq::unsqueeze, two_way_spatial_attention::SpatialFeedForward};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -134,8 +131,7 @@ impl SpatialPointerPacking {
             None
         };
         let mut op = graph.ops();
-        let b = dimension(&mut op, &pointers, 1)?;
-        let b = unsqueeze(&mut op, &b, &[0])?;
+        let b = op.shape_span(&pointers, 1..2)?;
         let shape = op.onnx(
             "Concat",
             &[Input::Ints(&[-1]), (&b).into(), Input::Ints(&[extent])],
@@ -143,10 +139,10 @@ impl SpatialPointerPacking {
         )?;
         let pointers = op.reshape_to(&pointers, &[0, 0, splits, extent])?;
         let pointers = op.transpose(&pointers, &[0, 2, 1, 3])?;
-        let source_shape = op.shape(&pointers)?;
-        let pointers = op.onnx("Reshape", &[(&pointers).into(), (&shape).into()], &[])?;
+        let packed = op.reshape(&pointers, &shape)?;
         let positions =
             if let (Some(offsets), Some(projection)) = (offsets, &self.temporal_projection) {
+                let source_shape = op.shape(&pointers)?;
                 let sine = temporal_phase(&mut op, &offsets, width / 2)?;
                 let projected = projection.forward(&mut op, sine)?;
                 let projected = unsqueeze(&mut op, &projected, &[1, 2])?;
@@ -157,10 +153,10 @@ impl SpatialPointerPacking {
                 )?;
                 op.onnx("Reshape", &[(&projected).into(), (&shape).into()], &[])?
             } else {
-                let shape = op.shape(&pointers)?;
+                let shape = op.shape(&packed)?;
                 op.onnx("ConstantOfShape", &[(&shape).into()], &[])?
             };
-        graph.output("object_pointers", &pointers)?;
+        graph.output("object_pointers", &packed)?;
         graph.output("pointer_positions", &positions)?;
         graph.finish()
     }
