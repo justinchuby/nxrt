@@ -5635,6 +5635,7 @@ fn compile_graph(
     };
     let mut split_gates = math29::split::find(graph, &mut skipped_views, projection_scratch);
     let mut rotary_views = BTreeSet::new();
+    let mut deferred_resizes = HashMap::<NodeId, (&Node, Value)>::new();
     let affine = affine_projection::Plan::find(graph);
     let biased_projections = if projection_scratch > 0 {
         half_projection::biased_projections(
@@ -7687,6 +7688,7 @@ MAIN_FUNCTION($0) {{
             .copied()
             .flatten()
             .and_then(|id| projection_views.get(&id));
+        let resize = deferred_resizes.remove(&id);
         let mut inputs = Vec::with_capacity(node.inputs().len());
         let operands = if (is_static_view(node) && !runtime_gather)
             || graph_dft(graph, node).is_some()
@@ -7703,6 +7705,12 @@ MAIN_FUNCTION($0) {{
             [Some(out_id)] if in_place_scatter_outputs.contains(out_id)
         );
         for (index, slot) in operands.iter().enumerate() {
+            if index == 0
+                && let Some((_, source)) = &resize
+            {
+                inputs.push(source.clone());
+                continue;
+            }
             if index == 0 && skip_in_place_data {
                 continue;
             }
@@ -8133,7 +8141,24 @@ MAIN_FUNCTION($0) {{
             None
         };
         let mut destination = *output;
-        let result = if let Some((value, status)) = checked {
+        let result = if subgroup
+            && node.op_type == "Resize"
+            && let [x] = inputs.as_slice()
+            && let Some(consumer) = doubled_conv(graph, node, *output)
+        {
+            deferred_resizes.insert(consumer, (node, x.clone()));
+            continue;
+        } else if let Some((resize, _)) = resize {
+            emit_spatial_conv(
+                graph,
+                &mut builder,
+                node,
+                &inputs,
+                *output,
+                subgroup,
+                Some(resize),
+            )?
+        } else if let Some((value, status)) = checked {
             failed.push(status);
             value
         } else if let [x, scale, bias] = inputs.as_slice()
@@ -11940,20 +11965,7 @@ fn emit(
             .map_err(|error| unsupported(node, error));
     }
     if packed_convolution(graph, node) {
-        let shapes = node
-            .input_values()
-            .map(|v| logical_shape(graph, v))
-            .collect::<Result<Vec<_>>>()?;
-        return crate::region::spatial::emit_packed_conv(
-            builder,
-            subgroup,
-            node,
-            version,
-            inputs,
-            &shapes,
-            graph.value(output).dtype(),
-            &logical_shape(graph, output)?,
-        );
+        return emit_spatial_conv(graph, builder, node, inputs, output, subgroup, None);
     }
     if is_graph_resize(graph, node) {
         let [x] = inputs else {
@@ -13080,7 +13092,7 @@ fn emit_graph_conv_or_transpose(
         }
         3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output),
         4 | 5 if node.op_type == "Conv" => {
-            emit_graph_conv2d_or_3d(graph, builder, node, inputs, output, subgroup)
+            emit_spatial_conv(graph, builder, node, inputs, output, subgroup, None)
         }
         _ => Err(unsupported(node, "unsupported Conv rank")),
     }
@@ -13364,14 +13376,72 @@ MAIN_FUNCTION($0) {
     Ok(out[0].clone())
 }
 
-fn emit_graph_conv2d_or_3d(
+fn emit_spatial_conv(
     graph: &Graph,
     builder: &mut Builder,
     node: &Node,
     inputs: &[Value],
     output: ValueId,
     subgroup: bool,
+    resize: Option<&Node>,
 ) -> Result<Value> {
+    let lower = |builder: &mut Builder, inputs: &[Value], doubled: bool| {
+        if graph.value(output).dtype() == DataType::Float32 {
+            return try_emit_float_conv(graph, builder, node, inputs, output, subgroup, doubled);
+        }
+        let shapes = node
+            .input_values()
+            .map(|v| logical_shape(graph, v))
+            .collect::<Result<Vec<_>>>()?;
+        crate::region::spatial::try_emit_packed_conv(
+            builder,
+            subgroup,
+            node,
+            graph.effective_opset(node).unwrap_or(0),
+            inputs,
+            &shapes,
+            graph.value(output).dtype(),
+            &logical_shape(graph, output)?,
+            doubled,
+        )
+    };
+    let mut full;
+    let inputs = if let Some(resize) = resize {
+        if let Some(out) = lower(builder, inputs, true)? {
+            if graph_timer().is_some() {
+                eprintln!(
+                    "drift-fused-resize-conv dtype={:?}",
+                    graph.value(output).dtype()
+                );
+            }
+            return Ok(out);
+        }
+        // Unsupported device, tile or filter layout. Restore the private
+        // value before taking the ordinary convolution path.
+        full = inputs.to_vec();
+        full[0] = emit_graph_resize(
+            graph,
+            builder,
+            resize,
+            &inputs[0],
+            node.inputs()[0].unwrap(),
+        )?;
+        full.as_slice()
+    } else {
+        inputs
+    };
+    lower(builder, inputs, false)?.ok_or_else(|| unsupported(node, "missing convolution program"))
+}
+
+fn try_emit_float_conv(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+    subgroup: bool,
+    doubled: bool,
+) -> Result<Option<Value>> {
     let (x, w, bias) = match inputs {
         [x, w] => (x, w, None),
         [x, w, b] => (x, w, Some(b)),
@@ -13502,7 +13572,12 @@ fn emit_graph_conv2d_or_3d(
     let id_ih = in_dhw[0]
         .checked_mul(in_dhw[1])
         .ok_or_else(|| unsupported(node, "Conv id*ih overflow"))?;
-    let x_4d = builder.reshape(x, [b_i32, ic_i32, id_ih, in_dhw[2]])?;
+    let input_shape = if doubled {
+        [b_i32, ic_i32, id_ih / 2, in_dhw[2] / 2]
+    } else {
+        [b_i32, ic_i32, id_ih, in_dhw[2]]
+    };
+    let x_4d = builder.reshape(x, input_shape)?;
 
     let channels_last = channels_last_filter(graph, node).is_some();
     let dense = !channels_last
@@ -13540,12 +13615,15 @@ fn emit_graph_conv2d_or_3d(
             dilations,
             pads_before,
             oc_i32,
+            doubled,
         )?
     } else {
         None
     };
     let conv_out = if let Some(out) = flat {
         out
+    } else if doubled {
+        return Ok(None);
     } else {
         let kd_kh = k_dhw[0]
             .checked_mul(k_dhw[1])
@@ -13581,9 +13659,9 @@ fn emit_graph_conv2d_or_3d(
     };
     let target = tensor(graph, output)?.shape();
     if conv_out.shape() == target {
-        Ok(conv_out)
+        Ok(Some(conv_out))
     } else {
-        builder.reshape(&conv_out, target)
+        builder.reshape(&conv_out, target).map(Some)
     }
 }
 
@@ -13827,19 +13905,12 @@ fn linear_resize_lane(dtype: DataType, row: &str, col: &str, [_, ih, iw, ic]: [i
     )
 }
 
-fn emit_graph_resize(
+fn resize_scales(
     graph: &Graph,
-    builder: &mut Builder,
     node: &Node,
-    x: &Value,
-    output: ValueId,
-) -> Result<Value> {
-    let x_id = node.inputs()[0].unwrap();
-    let in_shape = logical_shape(graph, x_id)?;
-    let out_shape = logical_shape(graph, output)?;
-    if in_shape.len() != out_shape.len() || in_shape.contains(&0) || out_shape.contains(&0) {
-        return Err(unsupported(node, "Resize rank mismatch or empty shape"));
-    }
+    in_shape: &[usize],
+    out_shape: &[usize],
+) -> Result<Vec<f32>> {
     let axes = resize_axes(
         node,
         graph.effective_opset(node).unwrap_or(0),
@@ -13870,12 +13941,71 @@ fn emit_graph_resize(
     }
     if in_shape
         .iter()
-        .zip(&out_shape)
+        .zip(out_shape)
         .enumerate()
         .any(|(i, (a, b))| a != b && !axes.contains(&i))
     {
         return Err(unsupported(node, "Resize changed an unselected axis"));
     }
+    Ok(scales)
+}
+
+// Only defer a private nearest-neighbor view. The convolution can still
+// materialize it if its filter layout or the device rules out the tile.
+fn doubled_conv(graph: &Graph, node: &Node, output: ValueId) -> Option<NodeId> {
+    if !is_graph_resize(graph, node)
+        || graph.outputs().contains(&output)
+        || node
+            .attr("mode")
+            .and_then(|a| a.as_str())
+            .unwrap_or("nearest")
+            != "nearest"
+        || node.attr("coordinate_transformation_mode")?.as_str()? != "asymmetric"
+        || node.attr("nearest_mode")?.as_str()? != "floor"
+    {
+        return None;
+    }
+    let [(consumer, 0)] = graph.uses(output)[..] else {
+        return None;
+    };
+    let conv = graph.node(consumer);
+    if conv.op_type != "Conv"
+        || !(is_graph_conv_or_transpose(graph, conv) || packed_convolution(graph, conv))
+        || conv.has_runtime_artifact()
+        || !conv.overload.is_empty()
+        || conv.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
+    {
+        return None;
+    }
+    let src = logical_shape(graph, node.inputs()[0]?).ok()?;
+    let dst = logical_shape(graph, output).ok()?;
+    let [b, c, h, w] = src[..] else { return None };
+    // Match the exact floor(float(index) / 2) mapping of the unfused shader.
+    if src.contains(&0)
+        || h.max(w) > 1 << 23
+        || dst != [b, c, h * 2, w * 2]
+        || w % 4 != 0
+        || resize_scales(graph, node, &src, &dst).ok()? != [1., 1., 2., 2.]
+    {
+        return None;
+    }
+    Some(consumer)
+}
+
+fn emit_graph_resize(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    x: &Value,
+    output: ValueId,
+) -> Result<Value> {
+    let x_id = node.inputs()[0].unwrap();
+    let in_shape = logical_shape(graph, x_id)?;
+    let out_shape = logical_shape(graph, output)?;
+    if in_shape.len() != out_shape.len() || in_shape.contains(&0) || out_shape.contains(&0) {
+        return Err(unsupported(node, "Resize rank mismatch or empty shape"));
+    }
+    let scales = resize_scales(graph, node, &in_shape, &out_shape)?;
     let kept = retained_axes(&out_shape);
     if kept.len() > 4 {
         return Err(unsupported(node, "Resize exceeds four non-unit axes"));
@@ -20668,6 +20798,177 @@ fn group_graph(dtype: DataType, shape: &[usize], eps: f32) -> Graph {
     g.set_inputs(vec![x, scale, bias]);
     g.set_outputs(vec![y]);
     g
+}
+
+#[cfg(test)]
+fn doubled_graph(channels: usize, width: usize, dtype: DataType) -> Graph {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, up, w, y] = [
+        [2, channels, 3, width],
+        [2, channels, 6, 2 * width],
+        [32, channels, 3, 3],
+        [2, 32, 6, 2 * width],
+    ]
+    .map(|shape| g.create_value(dtype, static_shape(shape)));
+    let scales = g.create_value(DataType::Float32, static_shape([2]));
+    g.set_initializer(
+        scales,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [2f32; 2].into_iter().flat_map(f32::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut resize = Node::new(
+        NodeId(0),
+        "Resize",
+        vec![Some(x), None, Some(scales)],
+        vec![up],
+    );
+    resize
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1, 2]));
+    for (k, v) in [
+        ("coordinate_transformation_mode", "asymmetric"),
+        ("nearest_mode", "floor"),
+    ] {
+        resize
+            .attributes
+            .insert(k.into(), Attribute::String(v.into()));
+    }
+    g.insert_node(resize);
+    let mut conv = Node::new(NodeId(1), "Conv", vec![Some(up), Some(w)], vec![y]);
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![1; 4]));
+    g.insert_node(conv);
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn doubled_resize_requires_private_exact_sampling() {
+    let matched = |g: &Graph| {
+        let n = g.node(NodeId(0));
+        doubled_conv(g, n, n.outputs()[0].unwrap())
+    };
+    let mut g = doubled_graph(32, 12, DataType::Float32);
+    assert_eq!(matched(&g), Some(NodeId(1)));
+    assert!(matched(&doubled_graph(32, 11, DataType::Float32)).is_none());
+    for (key, val) in [
+        ("mode", "linear"),
+        ("coordinate_transformation_mode", "half_pixel"),
+        ("nearest_mode", "ceil"),
+    ] {
+        let mut other = g.clone();
+        other
+            .node_mut(NodeId(0))
+            .attributes_mut()
+            .insert(key.into(), nxrt_ir::Attribute::String(val.into()));
+        assert!(matched(&other).is_none());
+    }
+    let up = g.node(NodeId(0)).outputs()[0].unwrap();
+    let mut shared = g.clone();
+    let side = shared.create_value(DataType::Float32, nxrt_ir::static_shape([2, 32, 6, 24]));
+    shared.insert_node(Node::new(NodeId(2), "Neg", vec![Some(up)], vec![side]));
+    shared.add_output(side);
+    assert!(matched(&shared).is_none());
+    let mut scaled = g.clone();
+    let scales = scaled.node(NodeId(0)).inputs()[2].unwrap();
+    scaled.set_initializer(
+        scales,
+        WeightRef::Inline(
+            nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [2.01f32, 2.]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
+    );
+    assert!(matched(&scaled).is_none());
+    g.add_output(up);
+    assert!(matched(&g).is_none());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
+    // Every tap, partial tiles, multiple batches, and a filter that
+    // cannot take the direct path. Preserve low FP32 bits and skip
+    // padded Inf products in the border repair.
+    for (channels, dtype) in [
+        (32, DataType::Float32),
+        (12, DataType::Float32),
+        (32, DataType::Float16),
+        (32, DataType::BFloat16),
+        (12, DataType::Float16),
+    ] {
+        let g = doubled_graph(channels, 12, dtype);
+        let gain = if dtype == DataType::Float32 {
+            1. + 1. / 8192.
+        } else {
+            1.
+        };
+        let x = (0..2 * channels * 36)
+            .map(|i| ((i % 71) + 1) as f32)
+            .collect::<Vec<_>>();
+        let mut w = vec![0.; 32 * channels * 9];
+        for c in 0..32 {
+            w[(c * channels + c % channels) * 9 + c % 9] =
+                if c == 0 { f32::INFINITY } else { gain };
+        }
+        let result = if dtype == DataType::Float32 {
+            run_static_metal(&g, &[&x, &w])?
+        } else {
+            let bits = |&v: &f32| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    half::bf16::from_f32(v).to_bits()
+                }
+            };
+            let packed = [
+                x.iter().map(bits).collect::<Vec<_>>(),
+                w.iter().map(bits).collect::<Vec<_>>(),
+            ];
+            run_typed_metal(&g, &[&packed[0], &packed[1]], dtype, 0xdead)?
+                .into_iter()
+                .map(|v| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_bits(v).to_f32()
+                    } else {
+                        half::bf16::from_bits(v).to_f32()
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(result.len(), 2 * 32 * 6 * 24);
+        for (i, actual) in result.into_iter().enumerate() {
+            let b = i / (32 * 6 * 24);
+            let c = i / (6 * 24) % 32;
+            let row = (i / 24 % 6 + c % 9 / 3).wrapping_sub(1);
+            let col = (i % 24 + c % 3).wrapping_sub(1);
+            let base = (b * channels + c % channels) * 36;
+            let expected = if row >= 6 || col >= 24 {
+                0.
+            } else if c == 0 {
+                f32::INFINITY
+            } else {
+                x[base + row / 2 * 12 + col / 2] * gain
+            };
+            assert_eq!(actual, expected, "channels={channels}, index={i}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

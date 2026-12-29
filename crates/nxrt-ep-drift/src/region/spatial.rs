@@ -371,7 +371,7 @@ fn fp32_paired_windows_require_complete_vectors_and_shared_storage() {
             None,
             nxrt_ir::DataType::Float16,
             false,
-            false,
+            ConvInput::Float,
             [1, 5, width],
             [1, 3, 3],
             [1, 5, width],
@@ -412,7 +412,7 @@ fn fp32_window_sharing_requires_complete_output_tile_pairs() {
             None,
             nxrt_ir::DataType::BFloat16,
             false,
-            false,
+            ConvInput::Float,
             [1, 5, width],
             [1, 3, 3],
             [1, 5, width],
@@ -459,7 +459,7 @@ fn flat_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
                 None,
                 dtype,
                 false,
-                false,
+                ConvInput::Float,
                 shape,
                 [1, 3, 3],
                 shape,
@@ -505,7 +505,7 @@ fn flat_float_filter_shares_input_across_complete_channel_tiles() {
             None,
             DataType::Float32,
             false,
-            false,
+            ConvInput::Float,
             shape,
             [1, 3, 3],
             shape,
@@ -537,7 +537,7 @@ fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
             Some(DataType::Float32),
             dtype,
             false,
-            false,
+            ConvInput::Float,
             shape,
             [1, 3, 3],
             shape,
@@ -572,6 +572,37 @@ fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
 }
 
 #[test]
+fn doubled_fragments_require_direct_tiles() {
+    for input in [ConvInput::Doubled, ConvInput::PackedDoubled] {
+        let program = |width, tensor_ops| {
+            flat_filter_program(
+                true,
+                tensor_ops,
+                true,
+                2,
+                32,
+                None,
+                nxrt_ir::DataType::Float16,
+                false,
+                input,
+                [1, 6, width],
+                [1, 3, 3],
+                [1, 6, width],
+                [1; 3],
+                [1; 3],
+                [0, 1, 1],
+                32,
+            )
+        };
+        assert!(program(24, false).is_none());
+        assert!(program(20, true).is_none());
+        let tile = program(24, true).unwrap();
+        assert!(tile.code.contains("v.xxyy"));
+        assert_eq!(tile.direct, input == ConvInput::PackedDoubled);
+    }
+}
+
+#[test]
 fn fp32_staging_reads_complete_padded_tiles_only() {
     for (iw, ow, pad, aligned) in [
         (32, 32, 1, true),
@@ -589,7 +620,7 @@ fn fp32_staging_reads_complete_padded_tiles_only() {
             None,
             nxrt_ir::DataType::Float16,
             false,
-            false,
+            ConvInput::Float,
             [1, 5, iw],
             [1, 3, 3],
             [1, 5, ow],
@@ -629,7 +660,7 @@ fn stride_two_tiles_preserve_fp32_activations_with_narrow_weights() {
             None,
             nxrt_ir::DataType::Float16,
             false,
-            false,
+            ConvInput::Float,
             [1, 5, 69],
             [1, 3, width],
             [1, 3, (71 - width) / 2 + 1],
@@ -661,7 +692,11 @@ fn narrow_mma_requires_matching_activation_precision() {
                 None,
                 dtype,
                 false,
-                packed,
+                if packed {
+                    ConvInput::Packed
+                } else {
+                    ConvInput::Float
+                },
                 [1, 32, 32],
                 [1, 3, 3],
                 [1, 32, 32],
@@ -690,7 +725,7 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
                 Some(dtype),
                 dtype,
                 false,
-                true,
+                ConvInput::Packed,
                 [1, 8, iw],
                 [1, 3, 3],
                 [1, 4, ow],
@@ -732,7 +767,7 @@ fn pointwise_tiles_cover_ragged_planes_and_require_complete_channels() {
                 Some(dtype),
                 dtype,
                 false,
-                true,
+                ConvInput::Packed,
                 [1, h, w],
                 [1; 3],
                 [1, h, w],
@@ -802,7 +837,7 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                     None,
                     dtype,
                     false,
-                    true,
+                    ConvInput::Packed,
                     shape,
                     [1, 3, 3],
                     shape,
@@ -870,7 +905,7 @@ fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
                 None,
                 nxrt_ir::DataType::Float16,
                 false,
-                true,
+                ConvInput::Packed,
                 shape,
                 [1, 3, 3],
                 shape,
@@ -911,7 +946,11 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
                 None,
                 nxrt_ir::DataType::Float16,
                 false,
-                packed,
+                if packed {
+                    ConvInput::Packed
+                } else {
+                    ConvInput::Float
+                },
                 shape,
                 [1, 3, 3],
                 shape,
@@ -948,7 +987,7 @@ fn conv3d_window_distinguishes_depth_and_height() {
         None,
         nxrt_ir::DataType::Float16,
         false,
-        false,
+        ConvInput::Float,
         [17, 23, 29],
         [2, 3, 5],
         [7, 7, 7],
@@ -1029,6 +1068,14 @@ pub(super) fn filter_sharing(has_256_threads: bool, local_bytes: u32) -> bool {
     has_256_threads && local_bytes >= TWO_TILES + FILTER
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConvInput {
+    Float,
+    Packed,
+    Doubled,
+    PackedDoubled,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flat_filter_program(
     supports_subgroup: bool,
@@ -1039,7 +1086,7 @@ fn flat_filter_program(
     bias_dtype: Option<nxrt_ir::DataType>,
     weight_dtype: nxrt_ir::DataType,
     half_prefix: bool,
-    packed_input: bool,
+    input: ConvInput,
     in_dhw: [i32; 3],
     k_dhw: [i32; 3],
     out_dhw: [i32; 3],
@@ -1049,6 +1096,8 @@ fn flat_filter_program(
     oc: i32,
 ) -> Option<Conv3dProgram> {
     use nxrt_ir::DataType;
+    let packed_input = matches!(input, ConvInput::Packed | ConvInput::PackedDoubled);
+    let doubled = matches!(input, ConvInput::Doubled | ConvInput::PackedDoubled);
     let [id, ih, iw] = in_dhw;
     let [kd, kh, kw] = k_dhw;
     let [od, oh, ow] = out_dhw;
@@ -1104,7 +1153,9 @@ fn flat_filter_program(
     // Only the tensor kernel consumes dense FP32 words. Other FP32
     // kernels need the standard padded filter layout.
     let float_bank = weight_dtype == DataType::Float32;
-    if float_bank && (!can_use_subgroup_tile || packed_input || half_prefix) {
+    if (float_bank || doubled) && !can_use_subgroup_tile
+        || float_bank && (packed_input || half_prefix)
+    {
         return None;
     }
     if !can_use_subgroup_tile {
@@ -1199,7 +1250,7 @@ fn flat_filter_program(
         && ic % 32 == 0
         && oc % 32 == 0
         && [id, od, kd, pd] == [1, 1, 1, 0];
-    if float_bank && !direct_filter {
+    if (float_bank || doubled) && !direct_filter || doubled && (iw % 8 != 0 || ih % 2 != 0) {
         return None;
     }
     // Each fragment covers up to eight pixels without crossing a row.
@@ -1428,7 +1479,13 @@ MAIN_FUNCTION($0) {{
     } else {
         String::new()
     };
-    let repair_pixel = if direct_filter && packed_input && !direct {
+    let repair_pixel = if doubled && packed_input {
+        format!(
+            "float(reinterpret_cast<device const {sram_ty}*>(args.src.GetHandle())[((b * {ic} + ic_w) * ({ih}/2) + src_row/2) * ({iw}/2) + ix/2])"
+        )
+    } else if doubled {
+        "args.src.Read(src_row / 2, ic_w, ix / 8, b)[(ix / 2) % 4]".to_owned()
+    } else if direct_filter && packed_input && !direct {
         format!(
             "float(reinterpret_cast<device const {sram_ty}*>(args.src.GetHandle())[((b * {ic} + ic_w) * {ih} + src_row) * {iw} + ix])"
         )
@@ -1541,19 +1598,21 @@ MAIN_FUNCTION($0) {{
         // that order. Each (fragment, batch) pair has exactly one owner.
         // For a partial group, image_h + 1 makes even the top halo invalid
         // while keeping every lane active through the shared barriers.
+        let image = if doubled { "output" } else { "src" };
         let (grid, coords) = if runtime_extent {
             (
                 [128 * plane_tiles, batch, oc / channels],
-                r#"int image_h = args.src.Width(), image_w = args.src.Channels();
+                format!(
+                    r#"int image_h = args.{image}.Width(), image_w = args.{image}.Channels();
   int in_ch = args.src.Height(), out_ch = args.output.Height();
   int lane = ucl::GetGroupId<1>() * 4 + sub;
   int frag_id = ucl::GetGroupId<0>() * 4 + lane / args.src.Batch();
   int frags = image_w / 8;
-  int batch_id[1] = {lane % args.src.Batch()};
-  int row[1] = {frag_id < image_h * frags ? frag_id % image_h : image_h + 1};
-  int slice[1] = {(frag_id / image_h) * 2};
+  int batch_id[1] = {{lane % args.src.Batch()}};
+  int row[1] = {{frag_id < image_h * frags ? frag_id % image_h : image_h + 1}};
+  int slice[1] = {{(frag_id / image_h) * 2}};
 "#
-                .to_owned(),
+                ),
             )
         } else {
             (
@@ -1579,7 +1638,37 @@ MAIN_FUNCTION($0) {{
         let src_slices = extent(src_slices, "args.src.Slices()");
         // Packed rows may end inside a vector. Use scalar addresses
         // for those rows so padding cannot alias the next row.
-        let (pixel_ty, load_pixels, store0, store1) = if !packed_input {
+        // The virtual eight-pixel fragment spans four source pixels.
+        // Its neighbors are the final and first lanes of adjacent vectors.
+        // Test padding in the expanded domain before halving coordinates.
+        let (pixel_ty, load_pixels, store0, store1) = if doubled && packed_input {
+            (
+                format!("{sram_ty}4"),
+                format!(
+                    r#"
+        int sx = s0 / 2;
+        int base = valid ? ((b * {ic} + ic0 + channel) * ({ih}/2) + iy/2) * ({src_slices}/2) + sx : 0;
+        {sram_ty}4 v = valid ? x_ptr[base] : {sram_ty}4(0);
+        {sram_ty}4 a = v.xxyy, z = v.zzww;
+        {sram_ty} left = valid && sx > 0 ? x_ptr[base-1].w : {zero_sram};
+        {sram_ty} right = valid && sx+1 < {src_slices}/2 ? x_ptr[base+1].x : {zero_sram};
+"#
+                ),
+                store0,
+                store1,
+            )
+        } else if doubled {
+            (
+                "float4".to_owned(),
+                r#"
+        int sy = iy / 2, sx = s0 / 2;
+        float4 v = valid ? args.src.Read(sy, ic0 + channel, sx, b) : float4(0);
+        float4 a = v.xxyy, z = v.zzww;
+        float left = valid && sx > 0 ? args.src.Read(sy, ic0 + channel, sx - 1, b).w : 0.0f;
+        float right = valid && sx + 1 < args.src.Slices() ? args.src.Read(sy, ic0 + channel, sx + 1, b).x : 0.0f;
+"#.to_owned(),store0,store1,
+            )
+        } else if !packed_input {
             (
                 "float4".to_owned(),
                 format!(
@@ -2251,6 +2340,7 @@ pub(crate) fn try_emit_flat_conv3d(
     dilations: [i32; 3],
     pads: [i32; 3],
     oc: i32,
+    doubled: bool,
 ) -> Result<Option<crate::drift::builder::Value>> {
     use crate::drift::builder::{Scalar, Tensor};
     let [batch, ic, _, _] = input.shape();
@@ -2267,7 +2357,11 @@ pub(crate) fn try_emit_flat_conv3d(
         bias.map(|(_, dt)| dt),
         weight_dtype,
         weights.half_prefix(),
-        false,
+        if doubled {
+            ConvInput::Doubled
+        } else {
+            ConvInput::Float
+        },
         in_dhw,
         k_dhw,
         out_dhw,
@@ -2298,8 +2392,8 @@ impl super::Conv3d {
         sharing: bool,
         bias_dtype: Option<nxrt_ir::DataType>,
         dtype: nxrt_ir::DataType,
-        packed: bool,
-    ) -> Conv3dProgram {
+        input: ConvInput,
+    ) -> Option<Conv3dProgram> {
         flat_filter_program(
             subgroup,
             tensor_ops,
@@ -2309,7 +2403,7 @@ impl super::Conv3d {
             bias_dtype,
             dtype,
             false,
-            packed,
+            input,
             self.in_dhw,
             self.k_dhw,
             self.out_dhw,
@@ -2318,12 +2412,11 @@ impl super::Conv3d {
             self.pads,
             self.oc,
         )
-        .expect("half filters always have a scalar fallback")
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_packed_conv(
+pub(crate) fn try_emit_packed_conv(
     builder: &mut crate::drift::builder::Builder,
     subgroup: bool,
     node: &nxrt_ir::Node,
@@ -2332,7 +2425,8 @@ pub(crate) fn emit_packed_conv(
     shapes: &[Vec<usize>],
     dtype: nxrt_ir::DataType,
     output: &[usize],
-) -> Result<crate::drift::builder::Value> {
+    doubled: bool,
+) -> Result<Option<crate::drift::builder::Value>> {
     use crate::drift::builder::{Scalar, Tensor};
     let fail = || {
         nxrt_ep_api::EpError::KernelFailed("Drift packed Conv needs matching dense half input, filter, optional bias and output geometry".into())
@@ -2342,14 +2436,14 @@ pub(crate) fn emit_packed_conv(
         .ok_or_else(fail)?;
     if output != c.output
         || inputs.len() != shapes.len()
-        || inputs
-            .iter()
-            .zip(shapes)
-            .any(|(v, s)| v.shape() != [1, 1, 1, (s.iter().product::<usize>() / 2) as i32])
+        || inputs.iter().zip(shapes).enumerate().any(|(i, (v, s))| {
+            let lanes = if doubled && i == 0 { 8 } else { 2 };
+            v.shape() != [1, 1, 1, (s.iter().product::<usize>() / lanes) as i32]
+        })
     {
         return Err(fail());
     }
-    let program = c.half_program(
+    let Some(program) = c.half_program(
         subgroup,
         builder.supports_tensor_ops()?,
         filter_sharing(
@@ -2358,15 +2452,22 @@ pub(crate) fn emit_packed_conv(
         ),
         c.has_bias.then_some(dtype),
         dtype,
-        true,
-    );
+        if doubled {
+            ConvInput::PackedDoubled
+        } else {
+            ConvInput::Packed
+        },
+    ) else {
+        return Ok(None);
+    };
     let count = output.iter().product::<usize>();
     let target = Tensor::new([1, 1, 1, (count / 2) as i32], Scalar::I32)?;
     let [input, weights, rest @ ..] = inputs else {
         return Err(fail());
     };
     if program.direct {
-        return emit_graph_program(builder, &program, input, weights, rest.first(), target);
+        return emit_graph_program(builder, &program, input, weights, rest.first(), target)
+            .map(Some);
     }
     // Partial vectors and devices without native half MMA retain the same
     // FP32 staging boundaries as the standalone packed convolution.
@@ -2387,7 +2488,7 @@ pub(crate) fn emit_packed_conv(
         rest.first(),
         Tensor::new(program.output_shape, Scalar::F32)?,
     )?;
-    crate::cast::emit_graph_packed_float(builder, &y, dtype, target, count, false)
+    crate::cast::emit_graph_packed_float(builder, &y, dtype, target, count, false).map(Some)
 }
 
 fn emit_graph_program(
