@@ -2280,6 +2280,28 @@ fn visibility_graph(dtype: DataType) -> Graph {
 }
 
 #[test]
+fn two_key_attention_widens_only_the_softmax_domain() {
+    for keys in [2, 3] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = [24, 2, 2, 8];
+        let [q, k, v] = [shape, [24, 2, keys, 8], [24, 2, keys, 8]].map(|dims| {
+            let id = g.create_value(DataType::Float32, static_shape(dims));
+            g.add_input(id);
+            id
+        });
+        let out = op(&mut g, "Attention", &[q, k, v], &shape, &[]);
+        g.add_output(out);
+        let p = plan(&g).unwrap();
+        assert_eq!(p.outputs[0].shape(), shape);
+        let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+        let mil = program.mil().unwrap();
+        assert_eq!(mil.text.contains("concat("), keys == 2);
+        assert_eq!(mil.text.contains("slice_by_size("), keys == 2);
+    }
+}
+
+#[test]
 fn boolean_visibility_requires_predicate_consumers() {
     let mut g = visibility_graph(DataType::Bool);
     plan(&g).unwrap();

@@ -56,6 +56,7 @@ fn block(
 #[ignore = "requires Apple Neural Engine"]
 fn generated_attention_blocks() -> Result<(), Box<dyn std::error::Error>> {
     for (h, kh, s, t, d, causal, act) in [
+        (2, 2, 2, 2, 8, false, "none"),
         (4, 4, 64, 64, 32, false, "none"),
         (2, 2, 32, 96, 64, false, "tanh"),
         (4, 2, 64, 64, 64, true, "Swish"),
