@@ -283,6 +283,15 @@ grants already bound. Each selected call must consume exactly one kernel.
 Priority selection skips offers with non-static or unaddressable Host ports
 or a cut through source shape equalities before reserving their nodes.
 
+A routed session exposes the source graph through `InferenceSession::graph()`,
+even for a single compiled Host region. For whole-program metadata,
+`whole_native_graph()` returns the direct program or a sole compiled Host
+region. Port names and IDs are local to that program. To check a KV update,
+resolve the actual writer with `host_alias_writer` using the session's port
+names and check the plugin's declaration for the exact row count. Check the
+plan for provider and transfer counts. A single provider may also have a
+placement report.
+
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
 or `InferenceSession::from_graph_with_providers`. Built-in and caller-supplied

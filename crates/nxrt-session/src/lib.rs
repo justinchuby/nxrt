@@ -4089,9 +4089,11 @@ impl InferenceSession {
         &self.ep_context_config
     }
 
-    /// The session's (post-optimize) compiled graph.
+    /// The session graph in the namespace used for public ports and export.
+    /// A routed plan keeps its source graph here, even for one compiled region.
+    /// Use [`Self::whole_native_graph`] for private whole-program metadata.
     ///
-    /// This is the graph the executor runs and the same one
+    /// This is the graph
     /// [`Self::export_ep_context`] serialises — a caller identifying the
     /// [`NodeId`](nxrt_ir::NodeId)s of a compiled partition (the
     /// [`CompiledPartition::covered_nodes`]) must read them from here so they
@@ -4100,6 +4102,23 @@ impl InferenceSession {
     /// choose the subgraphs it claims.
     pub fn graph(&self) -> &nxrt_ir::Graph {
         self.exec.graph()
+    }
+
+    /// Inspect a direct program or the compiled Host region covering the
+    /// entire session. A Native region alongside Device work does not qualify.
+    ///
+    /// Port names and IDs are local to this graph. This is not permission to
+    /// alias a port or to bypass the session's binding and publication checks.
+    pub fn whole_native_graph(&self) -> Option<&nxrt_ir::Graph> {
+        if let Some(plan) = self.heterogeneous_plan() {
+            let [region] = plan.partitions.as_slice() else {
+                return None;
+            };
+            if !region.is_compiled_host() {
+                return None;
+            }
+        }
+        Some(self.exec.native_regions().next()?.graph())
     }
 
     /// Executor ownership identity used by provider lifecycle diagnostics.

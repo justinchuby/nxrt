@@ -130,10 +130,12 @@ fn native_session(
         .execution_provider(plugin)
         .execution_resources(Arc::new(resources))
         .build()?;
+    let program = session
+        .whole_native_graph()
+        .expect("one compiled MLX program");
     anyhow::ensure!(
-        !session.graph().nodes().is_empty()
-            && session
-                .graph()
+        !program.nodes().is_empty()
+            && program
                 .nodes()
                 .iter()
                 .all(|(_, node)| node.op_type == "NativePluginFused"

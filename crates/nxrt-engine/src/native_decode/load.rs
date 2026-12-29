@@ -1935,8 +1935,11 @@ impl NativeDecodeSession {
             None
         };
 
-        let has_plugin_fused = graph_has_plugin_fused(session.graph());
-        let uses_decode_pool = graph_uses_decode_pool(session.graph());
+        let program = session
+            .whole_native_graph()
+            .unwrap_or_else(|| session.graph());
+        let has_plugin_fused = graph_has_plugin_fused(program);
+        let uses_decode_pool = graph_uses_decode_pool(program);
         let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
         let cpu_kv = if use_persistent_cpu_kv
             && cpu_kv.is_none()
@@ -1995,7 +1998,11 @@ impl NativeDecodeSession {
         let has_sparse_indexed_attention = has_plugin_fused && {
             let mut saw_attention = false;
             let mut all_sparse = true;
-            for node in session.graph().nodes().values() {
+            for node in session
+                .whole_native_graph()
+                .into_iter()
+                .flat_map(|graph| graph.nodes().values())
+            {
                 let Some(body) = nxrt_session::plugin_interop::plugin_shape_graph(node) else {
                     continue;
                 };
