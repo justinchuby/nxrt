@@ -353,11 +353,25 @@ impl ManagedState {
         point: &ForkPoint,
         selected: &ManagedSnapshot,
     ) -> Result<ManagedSnapshot> {
+        self.promote_path(point, &[], selected)
+    }
+
+    /// Install one descendant snapshot without advancing intermediate states.
+    /// Pair each intermediate with the fork point it issued, starting with
+    /// the direct child. On a conflict all snapshots remain available.
+    pub fn promote_path(
+        &self,
+        point: &ForkPoint,
+        intermediates: &[(&ManagedState, &ForkPoint)],
+        selected: &ManagedSnapshot,
+    ) -> Result<ManagedSnapshot> {
         self.policy.require_branch()?;
-        let pin = self
-            .head
-            .reserve(point.parent())?
-            .promote(point, &selected.pin)?;
+        let ticket = self.head.reserve(point.parent())?;
+        let path: Vec<_> = intermediates
+            .iter()
+            .map(|&(state, edge)| (&state.head, edge))
+            .collect();
+        let pin = ticket.promote_path(point, &path, &selected.pin)?;
         Ok(ManagedSnapshot {
             policy: self.policy.clone(),
             pin,

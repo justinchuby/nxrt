@@ -551,6 +551,61 @@ fn replay_replaces_two_slot_suffix_only_after_a_complete_retry() -> anyhow::Resu
 }
 
 #[test]
+fn nested_selection_reuses_the_leaf_and_leaves_replay_parents_unchanged() -> anyhow::Result<()> {
+    for mode in [Execution::Paged, Execution::Mixed] {
+        let store = pool(32)?;
+        let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+        let (mut graph, root) = setup(&owner, mode, 1)?;
+        let original = root.snapshot()?;
+        let (child, outer) = original.fork_for_promotion()?;
+        let checkpoint = child.snapshot()?;
+        graph.run("populate", &child, &[("x", &row(9.)?)])?;
+        let prior = read(&mut graph, &child)?;
+
+        // Even restoring the same backing invalidates the outgoing edge.
+        let previous = child.snapshot()?;
+        let (other, stale) = previous.fork_for_promotion()?;
+        let saved = other.snapshot()?;
+        let current = child.restore(previous.version(), &previous)?;
+        let error = root
+            .promote_path(&outer, &[(&child, &stale)], &saved)
+            .err()
+            .unwrap();
+        assert!(matches!(error.downcast_ref::<StateConflict>(),
+            Some(StateConflict::PromotionParent { index: 0, cause }) if matches!(**cause, StateConflict::Stale { .. })));
+        assert_eq!(&root.version()?, original.version());
+        assert_eq!(other.version()?, *saved.version());
+        drop((previous, other, saved));
+
+        // Replay replaces 9 with 3. Select that cut even after the leaf
+        // advances and leave the child at its original reading.
+        let (leaf, inner) = child.fork_for_replay(&current, &checkpoint)?;
+        graph.run("populate", &leaf, &[("x", &row(3.)?)])?;
+        let chosen = leaf.snapshot()?;
+        graph.run("populate", &leaf, &[("x", &row(8.)?)])?;
+
+        let before = store.live_page_counts()?;
+        let published = root.promote_path(&outer, &[(&child, &inner)], &chosen)?;
+        assert_eq!(published.version().epoch(), original.version().epoch() + 1);
+        assert_eq!(store.live_page_counts()?, before);
+        assert_eq!(child.version()?, current);
+        assert_eq!(read(&mut graph, &child)?, prior);
+        assert_ne!(read(&mut graph, &leaf)?, read(&mut graph, &root)?);
+        let (mut serial, reference) = setup(&KvOwner::dense(12.try_into()?), Execution::Dense, 1)?;
+        serial.run("populate", &reference, &[("x", &row(3.)?)])?;
+        assert_eq!(read(&mut graph, &root)?, read(&mut serial, &reference)?);
+        assert!(
+            root.promote_path(&outer, &[(&child, &inner)], &chosen)
+                .is_err()
+        );
+        assert_eq!(child.version()?, current);
+        drop((published, chosen, leaf, child, checkpoint, original, root));
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<()> {
     // P = 2. The second slot starts one row ahead of the first.
     for length in [0usize, 1, 2, 3, 6] {

@@ -1903,10 +1903,8 @@ that immutable bundle in one parent commit, without copying or consuming
 the child. Child updates after the pin are independent. The caller must
 coordinate any external effects and outputs with publication.
 
-A sibling, grandchild or unrelated pin fails the child check. For nested
-choices, promote one edge at a time from the leaf upward. Each edge has
-its own atomic commit. A stale outer choice leaves the inner result on
-its own branch. Any intervening parent commit invalidates the point,
+A sibling, grandchild or unrelated pin fails the direct child check.
+Any intervening parent commit invalidates the point,
 including restoration of identical data. Cancellation and receipts use
 the ordinary writer contract. Dropping rejected branches releases their
 ownership subject to remaining pins and in-flight work.
@@ -1914,8 +1912,44 @@ ownership subject to remaining pins and in-flight work.
 For direct managed components, call `snapshot.fork_for_promotion()?`
 and `parent.promote(&point, &selected_snapshot)?`. Branch permission
 covers every group in the bundle. This API does not transfer state across
-workflow owners. See the [nested two-slot test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
-for selection at empty, partial and full page boundaries.
+workflow owners.
+
+### Selecting a descendant in one commit
+
+Use [`promote_path`](../STATEFUL_INFERENCE.md#publish-a-descendant) to
+install a complete descendant snapshot on the root. Repeated calls to
+`promote` are useful only when you want to change each intermediate
+independently. With separate commits, a stale root can reject the final
+step after an intermediate has already changed.
+
+The path proves each direct edge. Replay can start from a retained,
+earlier cut. The live parent must match the **expected head** recorded
+by `fork_for_replay`, even when that differs from the replay source epoch.
+The caller remains responsible for input equivalence and external effects.
+
+The storage guard runs before the runtime locks the heads. The final
+check locks the root and all intermediates in the same order as
+`StateHandle::pin_many`, checking each distinct head under one lock.
+Only the root consumes a ticket. A pending intermediate writer can still
+commit later. If it commits first, the stale path fails. Cancellation of
+the root competes with the same publication decision as a direct write.
+No device wait, storage callback or payload drop runs under these locks.
+
+`StateConflict::PromotionParent` reports the zero-based intermediate index
+and cause for a stale, revoked or foreign handle. A disconnected chain of
+fork points or a pin from another leaf fails with `WrongBranch`. A refusal
+leaves the selected pin available. Retain every intermediate handle for
+the call. Only the leaf can be represented solely by a committed pin.
+
+Run the [two-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+to compare selection with a serial run, including a replay that discards
+a suffix, a leaf that advances after selection and a stale intermediate.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::recovery::nested_ --test_output=all
+```
 
 ### Replacing a suffix without first publishing a rewind
 

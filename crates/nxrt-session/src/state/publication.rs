@@ -19,6 +19,14 @@ pub enum StateConflict {
     )]
     WrongBranch,
     #[error(
+        "promotion intermediate {index} no longer matches its fork point, check the path from the root and reevaluate the branch: {cause}"
+    )]
+    PromotionParent {
+        index: usize,
+        #[source]
+        cause: Box<StateConflict>,
+    },
+    #[error(
         "expected state epoch {expected}, found {actual}, reread the committed bundle before retrying"
     )]
     Stale { expected: u64, actual: u64 },
@@ -104,6 +112,10 @@ impl ForkPoint {
 
     fn check(&self, parent: &StateVersion, selected: &StateVersion) -> Result<(), StateConflict> {
         self.parent.check(parent)?;
+        self.check_child(selected)
+    }
+
+    fn check_child(&self, selected: &StateVersion) -> Result<(), StateConflict> {
         if !Arc::ptr_eq(&self.child, &selected.lineage) {
             return Err(StateConflict::WrongBranch);
         }
@@ -263,6 +275,30 @@ fn lock<T, G>(head: &Mutex<Head<T, G>>) -> MutexGuard<'_, Head<T, G>> {
 /// Cloning a handle follows the same latest head. Use a pin for a snapshot.
 pub struct StateHandle<T, G = ()>(Arc<Mutex<Head<T, G>>>);
 
+// One lock order for every operation that observes multiple live heads.
+// The position map restores caller order and makes aliases safe to inspect.
+struct LockedHeads<'a, T, G> {
+    locks: Vec<MutexGuard<'a, Head<T, G>>>,
+    positions: Vec<usize>,
+}
+
+impl<'a, T, G> LockedHeads<'a, T, G> {
+    fn new(members: impl Iterator<Item = &'a StateHandle<T, G>>) -> Self {
+        let mut order: Vec<_> = members.enumerate().collect();
+        order.sort_unstable_by_key(|(_, handle)| Arc::as_ptr(&handle.0));
+        let mut positions = vec![0; order.len()];
+        let mut locks = Vec::with_capacity(order.len());
+        for group in order.chunk_by(|(_, a), (_, b)| Arc::ptr_eq(&a.0, &b.0)) {
+            for &(i, _) in group {
+                positions[i] = locks.len();
+            }
+            let (_, handle) = group[0];
+            locks.push(lock(&handle.0));
+        }
+        Self { locks, positions }
+    }
+}
+
 impl<T, G> Clone for StateHandle<T, G> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -334,21 +370,8 @@ impl<T, G> StateHandle<T, G> {
     /// Locks only the selected heads, never across caller or device work.
     /// This does not group independent publications into one transaction.
     pub fn pin_many(members: &[&Self]) -> Result<Vec<VersionPin<T, G>>, StateConflict> {
-        let identity = |index: usize| Arc::as_ptr(&members[index].0);
-        let mut order: Vec<_> = (0..members.len()).collect();
-        order.sort_by_key(|&i| identity(i));
-
-        // Strong references keep the lock order stable. Group by head, not
-        // payload: aliases must lock once, forks must lock independently.
-        let mut positions = vec![0; members.len()];
         let mut pins = Vec::with_capacity(members.len());
-        let mut locks = Vec::with_capacity(members.len());
-        for group in order.chunk_by(|&a, &b| identity(a) == identity(b)) {
-            for &i in group {
-                positions[i] = locks.len();
-            }
-            locks.push(lock(&members[group[0]].0));
-        }
+        let LockedHeads { locks, positions } = LockedHeads::new(members.iter().copied());
         // All selected heads are now stable. Read in caller order so even
         // the first rejected input is independent of allocation order.
         for (index, position) in positions.into_iter().enumerate() {
@@ -582,7 +605,7 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
 
     /// Publish a pinned child outcome as a fresh parent epoch, sharing
     /// its immutable backing. The child may have advanced since the cut.
-    /// A nested choice must be promoted one direct edge at a time.
+    /// Use [Self::promote_path] for a descendant several forks away.
     pub fn promote(
         self,
         point: &ForkPoint,
@@ -592,6 +615,51 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
         self.commit(selected.value.clone())
     }
 
+    /// Publish a committed descendant in one root update. Supply the root's
+    /// fork point, then each live intermediate and its outgoing fork point
+    /// in root-to-leaf order. Only the final selection may be a historical
+    /// pin. Intermediate readers and pending writers retain their rights.
+    pub fn promote_path(
+        self,
+        point: &ForkPoint,
+        intermediates: &[(&StateHandle<T, G>, &ForkPoint)],
+        selected: &VersionPin<T, G>,
+    ) -> Result<VersionPin<T, G>, G::Error> {
+        if intermediates.is_empty() {
+            return self.promote(point, selected);
+        }
+        // Check the immutable edge identities before invoking the adapter.
+        self.ensure_active()?;
+        point.parent.check(self.base.version())?;
+        let mut outgoing = point;
+        for &(_, next) in intermediates {
+            outgoing.check_child(next.parent())?;
+            outgoing = next;
+        }
+        outgoing.check_child(selected.version())?;
+        let committed = self.prepare_commit(selected.value.clone())?;
+        let retired = {
+            let members = std::iter::once(&self.handle)
+                .chain(intermediates.iter().map(|&(handle, _)| handle));
+            let LockedHeads {
+                mut locks,
+                positions,
+            } = LockedHeads::new(members);
+            for (index, &(_, next)) in intermediates.iter().enumerate() {
+                locks[positions[index + 1]]
+                    .current()
+                    .and_then(|pin| next.parent().check(pin.version()))
+                    .map_err(|cause| StateConflict::PromotionParent {
+                        index,
+                        cause: Box::new(cause),
+                    })?;
+            }
+            self.install_locked(&mut locks[positions[0]], Install::Here(&committed))?
+        };
+        drop(retired);
+        Ok(committed)
+    }
+
     /// Restore exact data from this lineage at a fresh epoch.
     pub fn restore(self, snapshot: &VersionPin<T, G>) -> Result<StateVersion, G::Error> {
         self.base.version.check_lineage(snapshot.version())?;
@@ -599,14 +667,18 @@ impl<T, G: PublicationGuard<T>> WriteTicket<T, G> {
     }
 
     fn commit(self, value: Arc<T>) -> Result<VersionPin<T, G>, G::Error> {
+        let committed = self.prepare_commit(value)?;
+        self.install(Install::Here(&committed))?;
+        Ok(committed)
+    }
+
+    fn prepare_commit(&self, value: Arc<T>) -> Result<VersionPin<T, G>, G::Error> {
         G::check(self.base.get(), &value)?;
-        let committed = VersionPin {
+        Ok(VersionPin {
             version: self.successor_version(),
             value,
             guard: PhantomData,
-        };
-        self.install(Install::Here(&committed))?;
-        Ok(committed)
+        })
     }
 }
 
@@ -668,29 +740,34 @@ impl<T, G> WriteTicket<T, G> {
     }
 
     fn install(&self, target: Install<'_, T, G>) -> Result<(), StateConflict> {
-        let retired = {
-            let mut head = lock(&self.handle.0);
-            self.check_writer(&head)?;
-            // Cancellation can win even after check_writer. Only the winning
-            // initializer may swap the pin. Publish the receipt after the swap
-            // and retire the displaced payload outside both locks.
-            let mut previous = None;
-            let outcome = self.attempt.get_or_init(|| {
-                let (replacement, version) = match target {
-                    Install::Here(pin) => (Some(pin.clone()), pin.version()),
-                    Install::Moved(version) => (None, version),
-                };
-                previous = std::mem::replace(&mut head.current, replacement);
-                head.writer = None;
-                WriteOutcome::Published(version.clone())
-            });
-            if matches!(outcome, WriteOutcome::Aborted) {
-                return Err(StateConflict::Cancelled);
-            }
-            previous
-        };
+        let retired = self.install_locked(&mut lock(&self.handle.0), target)?;
         drop(retired);
         Ok(())
+    }
+
+    fn install_locked(
+        &self,
+        head: &mut Head<T, G>,
+        target: Install<'_, T, G>,
+    ) -> Result<Option<VersionPin<T, G>>, StateConflict> {
+        self.check_writer(head)?;
+        // Cancellation can win even after check_writer. Only the winning
+        // initializer may swap the pin. Publish the receipt after the swap
+        // and retire the displaced payload outside both locks.
+        let mut previous = None;
+        let outcome = self.attempt.get_or_init(|| {
+            let (replacement, version) = match target {
+                Install::Here(pin) => (Some(pin.clone()), pin.version()),
+                Install::Moved(version) => (None, version),
+            };
+            previous = std::mem::replace(&mut head.current, replacement);
+            head.writer = None;
+            WriteOutcome::Published(version.clone())
+        });
+        if matches!(outcome, WriteOutcome::Aborted) {
+            return Err(StateConflict::Cancelled);
+        }
+        Ok(previous)
     }
 }
 

@@ -764,6 +764,122 @@ fn replay_separates_the_retained_cut_from_the_parent_compare_and_swap() {
 }
 
 #[test]
+fn nested_promotion_checks_every_live_parent_and_keeps_pending_writers() {
+    let root = StateHandle::new(0);
+    let (a, outer) = root.pin().unwrap().fork_for_promotion();
+    let (b, middle) = a.pin().unwrap().fork_for_promotion();
+    let (leaf, inner) = b.pin().unwrap().fork_for_promotion();
+    let selected = leaf
+        .reserve(&leaf.version().unwrap())
+        .unwrap()
+        .publish_pinned(3)
+        .unwrap();
+    let reserve = || root.reserve(outer.parent()).unwrap();
+    let path = [(&a, &middle), (&b, &inner)];
+    // A missing edge, unrelated selection, wrong head or repeated lock
+    // cannot establish ancestry, even if all parent payloads are identical.
+    assert_eq!(
+        reserve().promote_path(&outer, &path[1..], &selected).err(),
+        Some(StateConflict::WrongBranch)
+    );
+    assert_eq!(
+        reserve()
+            .promote_path(&outer, &path, &a.pin().unwrap())
+            .err(),
+        Some(StateConflict::WrongBranch)
+    );
+    for wrong in [&a, &root] {
+        let error = reserve()
+            .promote_path(&outer, &[(&a, &middle), (wrong, &inner)], &selected)
+            .err();
+        assert_eq!(
+            error,
+            Some(StateConflict::PromotionParent {
+                index: 1,
+                cause: Box::new(StateConflict::Foreign)
+            })
+        );
+    }
+    assert_eq!(&root.version().unwrap(), outer.parent());
+    let pending = b.reserve(inner.parent()).unwrap();
+    let winner = reserve();
+    let receipt = winner.receipt();
+    let published = winner.promote_path(&outer, &path, &selected).unwrap();
+    assert_eq!(
+        receipt.outcome(),
+        Some(&WriteOutcome::Published(published.version().clone()))
+    );
+    assert!(std::ptr::eq(published.get(), selected.get()));
+    assert_eq!(&a.version().unwrap(), middle.parent());
+    assert_eq!(&b.version().unwrap(), inner.parent());
+    pending.publish(8).unwrap();
+    assert_eq!(*root.pin().unwrap().get(), 3);
+}
+
+#[test]
+fn nested_promotion_rechecks_after_the_storage_guard() {
+    struct Pause;
+    impl PublicationGuard<Option<Arc<Barrier>>> for Pause {
+        type Error = StateConflict;
+        fn check(
+            _: &Option<Arc<Barrier>>,
+            candidate: &Option<Arc<Barrier>>,
+        ) -> Result<(), Self::Error> {
+            if let Some(gate) = candidate {
+                gate.wait();
+                gate.wait();
+            }
+            Ok(())
+        }
+    }
+    for conflict in [
+        StateConflict::Stale {
+            expected: 0,
+            actual: 1,
+        },
+        StateConflict::Revoked,
+        StateConflict::Cancelled,
+    ] {
+        let gate = Arc::new(Barrier::new(2));
+        let root = StateHandle::<_, Pause>::with_guard(Some(gate.clone()));
+        let (child, outer) = root.pin().unwrap().fork_for_promotion();
+        let (leaf, inner) = child.pin().unwrap().fork_for_promotion();
+        let chosen = leaf.pin().unwrap();
+        let ticket = root.reserve(outer.parent()).unwrap();
+        let receipt = ticket.receipt();
+        let cancel = ticket.cancellation();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| ticket.promote_path(&outer, &[(&child, &inner)], &chosen));
+            // The guard must run without holding any of these head locks.
+            gate.wait();
+            let expected = if conflict == StateConflict::Cancelled {
+                cancel.cancel();
+                StateConflict::Cancelled
+            } else {
+                if conflict == StateConflict::Revoked {
+                    child.revoke();
+                } else {
+                    child
+                        .reserve(inner.parent())
+                        .unwrap()
+                        .publish(None)
+                        .unwrap();
+                }
+                StateConflict::PromotionParent {
+                    index: 0,
+                    cause: Box::new(conflict),
+                }
+            };
+            gate.wait();
+            assert_eq!(worker.join().unwrap().err(), Some(expected));
+        });
+        assert_eq!(receipt.outcome(), Some(&WriteOutcome::Aborted));
+        assert_eq!(&root.version().unwrap(), outer.parent());
+        root.reserve(outer.parent()).unwrap().publish(None).unwrap();
+    }
+}
+
+#[test]
 fn promotion_requires_both_ends_of_the_exact_fork() {
     let parent = StateHandle::new(String::from("base"));
     let base = parent.pin().unwrap();
