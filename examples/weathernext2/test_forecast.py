@@ -4,10 +4,15 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import nxrt
+import onnx
+import pytest
 import torch
+import xarray as xr
+from forecast import initial_state
 from transformers import WeatherNext2Config, WeatherNext2ForWeatherForecasting
 
 
@@ -49,6 +54,24 @@ def test_weather_step(tmp_path: Path):
     graph = tmp_path / "step.onnx"
     cli = os.environ.get("NXRT_BIN", "nxrt")
     subprocess.run([cli, "import", tmp_path, "-o", graph], check=True)
+    onnx.checker.check_model(str(graph))
+    step = onnx.load(graph, load_external_data=False).graph
+    # Only the irregular grid-to-mesh fan-in needs a scatter. All affine
+    # projections consume their original bias directly as Gemm input C.
+    assert sum(n.op_type == "ScatterND" for n in step.node) == 1
+    assert not any(i.name.endswith("mesh_to_grid_receivers") for i in step.initializer)
+    assert all(
+        n.op_type == "Gemm" and pos == 2
+        for n in step.node
+        for pos, key in enumerate(n.input)
+        if key.endswith(".bias")
+    )
+    assert sum(n.op_type == "Slice" for n in step.node) == 1  # remove mesh padding
+    live = {o.name for o in step.output}
+    for node in reversed(step.node):
+        assert not live.isdisjoint(node.output), node.name
+        live.update(node.input)
+    assert all(i.name in live for i in step.initializer)
     session = nxrt.InferenceSession(str(graph), providers=["CPUExecutionProvider"])
     for batch in (1, 2):
         mask = torch.rand(3, 1, 5, 15) > 0.4
@@ -68,6 +91,30 @@ def test_weather_step(tmp_path: Path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     bad = tmp_path / "bad.onnx"
     run = subprocess.run(
-        [cli, "import", tmp_path, "-o", bad], capture_output=True, text=True, check=False
+        [cli, "import", tmp_path, "-o", bad],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert run.returncode != 0 and "graph widths" in run.stderr and not bad.exists()
+
+
+def test_missing_winds(tmp_path: Path):
+    sample = tmp_path / "weather.nc"
+    xr.Dataset(
+        coords={"batch": [0], "time": [0, 1, 2], "level": [500], "lat": [0], "lon": [0]}
+    ).to_netcdf(sample)
+    processor = SimpleNamespace(
+        num_input_timesteps=2,
+        pressure_levels=[500],
+        forcing_variables=["clock"],
+        input_variables=[
+            "clock",
+            "100m_u_component_of_wind",
+            "100m_v_component_of_wind",
+        ],
+    )
+    with pytest.raises(
+        ValueError, match="100m_u_component_of_wind.*100m_v_component_of_wind"
+    ):
+        initial_state(processor, sample)

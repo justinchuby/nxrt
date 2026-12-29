@@ -9,7 +9,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::{Limits, Parameter},
-    models::mesh_forecast::{Encoder, Layer, MeshForecast, Mlp, Norm, Transfer},
+    models::mesh_forecast::{Encoder, Layer, MeshForecast, Mlp, Norm, Receivers, Transfer},
     nn::Linear,
 };
 use serde::Deserialize;
@@ -226,13 +226,20 @@ impl Config {
         Ok(Transfer {
             features: r.take_parameter(&format!("{geom}_edge_features"), &[count, f])?,
             senders,
-            receivers,
+            receivers: if to_grid {
+                Receivers::GridTriangles(linear(
+                    r,
+                    &format!("{p}.edge_update.receiver_proj"),
+                    h,
+                    h,
+                    false,
+                )?)
+            } else {
+                Receivers::Indexed(receivers)
+            },
             encode: self.encoder(r, &format!("{p}.edge_encoder"), f, e)?,
             edge: linear(r, &format!("{p}.edge_update.edge_proj"), e, h, true)?,
             sender: linear(r, &format!("{p}.edge_update.sender_proj"), h, h, false)?,
-            receiver: to_grid
-                .then(|| linear(r, &format!("{p}.edge_update.receiver_proj"), h, h, false))
-                .transpose()?,
             out: linear(r, &format!("{p}.edge_update.out_proj"), h, h, true)?,
             norm: self.norm(
                 r,

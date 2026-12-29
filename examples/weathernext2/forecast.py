@@ -14,6 +14,14 @@ def initial_state(processor, sample):
     count = processor.num_input_timesteps
     initial = data.isel(time=slice(0, count)).sel(level=processor.pressure_levels)
     initial = initial.transpose("batch", "time", "level", "lat", "lon")
+    missing = (
+        set(processor.input_variables) - set(processor.forcing_variables) - set(initial)
+    )
+    if missing:
+        raise ValueError(
+            f"{sample} lacks required weather fields {sorted(missing)}. "
+            "Supply all conditioning frames on the checkpoint grid or use a matching checkpoint."
+        )
     state = {
         key: initial[key].values.astype(np.float32)
         for key in processor.input_variables

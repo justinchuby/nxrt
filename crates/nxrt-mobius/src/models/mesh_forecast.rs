@@ -12,14 +12,18 @@ pub struct Norm {
 }
 pub struct Mlp(pub Linear, pub Linear);
 pub struct Encoder(pub Mlp, pub Norm);
+pub enum Receivers {
+    Indexed(Parameter),
+    // Importer proves receiver[i] == i / 3 for every edge.
+    GridTriangles(Linear),
+}
 pub struct Transfer {
     pub features: Parameter,
     pub senders: Parameter,
-    pub receivers: Parameter,
+    pub receivers: Receivers,
     pub encode: Encoder,
     pub edge: Linear,
     pub sender: Linear,
-    pub receiver: Option<Linear>,
     pub out: Linear,
     pub norm: Norm,
     pub update: Encoder,
@@ -94,21 +98,25 @@ impl Norm {
             &[(&x).into(), (&ones).into()],
             &[("epsilon", A::Float(self.epsilon))],
         )?;
-        let s = self.projection.forward(op, c.clone())?;
+        let s = self.projection.affine(op, c.clone())?;
         let s = op.reshape_to(&s, &[0, 1, -1])?;
-        let w = width as i64;
-        let scale = slice(op, &s, 0, w, 2)?;
-        let bias = slice(op, &s, w, w * 2, 2)?;
-        let scale = op.add(&scale, &ones)?;
+        let parts = op.onnx_multi(
+            "Split",
+            2,
+            &[(&s).into(), Input::Ints(&[width as i64, width as i64])],
+            &[("axis", A::Int(2))],
+        )?;
+        let scale = op.add(&parts[0], &ones)?;
+        let bias = &parts[1];
         let y = op.mul(&y, &scale)?;
-        op.add(&y, &bias)
+        op.add(&y, bias)
     }
 }
 impl Mlp {
     fn run(&self, op: &mut OpBuilder<'_>, x: Value, act: Activation) -> Result<Value> {
-        let x = self.0.forward(op, x)?;
+        let x = self.0.affine(op, x)?;
         let x = act.forward(op, x)?;
-        self.1.forward(op, x)
+        self.1.affine(op, x)
     }
 }
 impl Encoder {
@@ -129,40 +137,53 @@ impl Transfer {
         let features = op.parameter(&self.features)?;
         let features = op.onnx("Unsqueeze", &[(&features).into(), Input::Ints(&[0])], &[])?;
         let e = self.encode.run(op, features, c)?;
-        let edge = self.edge.forward(op, e)?;
+        let edge = self.edge.affine(op, e)?;
         let senders = op.parameter(&self.senders)?;
-        let receivers = op.parameter(&self.receivers)?;
-        let src = self.sender.forward(op, src.clone())?;
+        let src = self.sender.affine(op, src.clone())?;
         let src = op.onnx(
             "Gather",
             &[(&src).into(), (&senders).into()],
             &[("axis", A::Int(1))],
         )?;
         let mut x = op.add(&edge, &src)?;
-        if let Some(receiver) = &self.receiver {
-            let r = receiver.forward(op, dst.clone())?;
-            let r = op.onnx(
-                "Gather",
-                &[(&r).into(), (&receivers).into()],
-                &[("axis", A::Int(1))],
-            )?;
-            x = op.add(&x, &r)?;
+        let h = self.out.output_width() as i64;
+        if let Receivers::GridTriangles(receiver) = &self.receivers {
+            // Broadcast each receiver across its three incident edges.
+            let r = receiver.affine(op, dst.clone())?;
+            let r = op.reshape_to(&r, &[0, 0, 1, h])?;
+            let grouped = op.reshape_to(&x, &[0, -1, 3, h])?;
+            let grouped = op.add(&grouped, &r)?;
+            x = op.reshape_to(&grouped, &[0, -1, h])?;
         }
         let x = Activation::Silu.forward(op, x)?;
-        let x = self.out.forward(op, x)?;
+        let x = self.out.affine(op, x)?;
         let x = self.norm.run(op, x, c)?;
-        // Scatter whole [batch,hidden] rows, without expanding one index per feature.
-        let rows = op.transpose(&x, &[1, 0, 2])?;
-        let indices = op.onnx("Unsqueeze", &[(&receivers).into(), Input::Ints(&[1])], &[])?;
-        let transposed = op.transpose(dst, &[1, 0, 2])?;
-        let shape = op.shape(&transposed)?;
-        let zeros = op.onnx("ConstantOfShape", &[(&shape).into()], &[])?;
-        let sum = op.onnx(
-            "ScatterND",
-            &[(&zeros).into(), (&indices).into(), (&rows).into()],
-            &[("reduction", A::String(b"add".to_vec()))],
-        )?;
-        let mut sum = op.transpose(&sum, &[1, 0, 2])?;
+        let mut sum = match &self.receivers {
+            Receivers::GridTriangles(_) => {
+                let grouped = op.reshape_to(&x, &[0, -1, 3, h])?;
+                op.onnx(
+                    "ReduceSum",
+                    &[(&grouped).into(), Input::Ints(&[2])],
+                    &[("keepdims", A::Int(0))],
+                )?
+            }
+            Receivers::Indexed(indices) => {
+                let receivers = op.parameter(indices)?;
+                // Scatter whole [batch,hidden] rows, without expanding one index per feature.
+                let rows = op.transpose(&x, &[1, 0, 2])?;
+                let indices =
+                    op.onnx("Unsqueeze", &[(&receivers).into(), Input::Ints(&[1])], &[])?;
+                let shape = op.shape(dst)?;
+                let shape = op.onnx("Gather", &[(&shape).into(), Input::Ints(&[1, 0, 2])], &[])?;
+                let zeros = op.onnx("ConstantOfShape", &[(&shape).into()], &[])?;
+                let sum = op.onnx(
+                    "ScatterND",
+                    &[(&zeros).into(), (&indices).into(), (&rows).into()],
+                    &[("reduction", A::String(b"add".to_vec()))],
+                )?;
+                op.transpose(&sum, &[1, 0, 2])?
+            }
+        };
         if let Some(d) = divisor {
             sum = op.onnx("Div", &[(&sum).into(), Input::F32(d)], &[])?;
         }
@@ -203,6 +224,7 @@ impl MeshForecast {
         {
             return Err(MobiusError::InvalidArgument("forecast normalization or shift tensor exceeds max_inline_bytes, increase the graph budget".into()));
         }
+        let inline_limit = limits.max_inline_bytes;
         let mut g = GraphBuilder::new(limits);
         let b = g.symbol("batch")?;
         let grid = g.input(
@@ -236,7 +258,7 @@ impl MeshForecast {
             h as i64,
         );
         let op = &mut g.ops();
-        let c = self.noise.forward(op, noise)?;
+        let c = self.noise.affine(op, noise)?;
         let batch = op.onnx("Shape", &[(&c).into()], &[("end", A::Int(1))])?;
         let grid = op.reshape_to(&grid, &[0, self.grid_channels as i64, -1])?;
         let grid = op.transpose(&grid, &[0, 2, 1])?;
@@ -274,26 +296,39 @@ impl MeshForecast {
         )?;
         let mask = expand(op, &mask, &batch, &[n, 1, w, w * 3])?;
         let mask = op.reshape_to(&mask, &[-1, 1, w, w * 3])?;
+        // One shared list of adjacent blocks indexes the padded K/V for every layer.
+        if blocks > inline_limit / (3 * size_of::<i64>()) {
+            return Err(MobiusError::InvalidArgument(
+                "mesh neighbor table exceeds max_inline_bytes, increase the graph budget".into(),
+            ));
+        }
+        let adjacent = op.constant(&TensorData::from_raw(
+            DataType::Int64,
+            vec![blocks * 3],
+            (0..n)
+                .flat_map(|i| [i, i + 1, i + 2])
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+        ))?;
         for layer in &self.layers {
             let y = layer.pre.run(op, x.clone(), &c)?;
             let mut project = |linear: &Linear, neighbors: bool| -> Result<Value> {
-                let z = linear.forward(op, y.clone())?;
-                let mut z = op.reshape_to(&z, &[0, n, w, h])?;
-                if neighbors {
-                    // Mesh blocks have no wraparound. Concatenate the previous, current and next keys/values.
+                let z = linear.affine(op, y.clone())?;
+                let z = if neighbors {
+                    let z = op.reshape_to(&z, &[0, n, w, h])?;
                     let padded = op.onnx(
                         "Pad",
                         &[(&z).into(), Input::Ints(&[0, 1, 0, 0, 0, 1, 0, 0])],
                         &[],
                     )?;
-                    let prev = slice(op, &padded, 0, n, 1)?;
-                    let next = slice(op, &padded, 2, n + 2, 1)?;
-                    z = op.onnx(
-                        "Concat",
-                        &[(&prev).into(), (&z).into(), (&next).into()],
-                        &[("axis", A::Int(2))],
-                    )?;
-                }
+                    op.onnx(
+                        "Gather",
+                        &[(&padded).into(), (&adjacent).into()],
+                        &[("axis", A::Int(1))],
+                    )?
+                } else {
+                    z
+                };
                 let z = op.reshape_to(&z, &[-1, if neighbors { 3 * w } else { w }, heads, d])?;
                 op.transpose(&z, &[0, 2, 1, 3])
             };
@@ -307,7 +342,7 @@ impl MeshForecast {
             )?;
             let y = op.transpose(&y, &[0, 2, 1, 3])?;
             let y = op.reshape_to(&y, &[-1, n * w, h])?;
-            let y = layer.out.forward(op, y)?;
+            let y = layer.out.affine(op, y)?;
             x = op.add(&x, &y)?;
             let y = layer.post.run(op, x.clone(), &c)?;
             let y = layer.mlp.run(op, y, Activation::GeluTanh)?;

@@ -72,7 +72,7 @@ pub fn linear<G: LinearOps>(
     }
 }
 
-fn validate_linear<G: LinearOps>(
+pub(crate) fn validate_linear<G: LinearOps>(
     graph: &G,
     input: &G::Value,
     weight: &G::Value,
