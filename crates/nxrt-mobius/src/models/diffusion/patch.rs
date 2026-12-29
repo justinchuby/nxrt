@@ -158,7 +158,7 @@ fn rectangular_positions_use_training_coordinates_in_raster_order() {
 impl PatchGrid {
     // Build separable sine/cosine banks once per request, after the schedule
     // validates pixel and patch bounds. Only the shape of the noise is used.
-    fn position_graph(&self, limits: Limits) -> Result<Graph> {
+    fn position_graph(&self, limits: Limits, frames: Option<usize>) -> Result<Graph> {
         let PatchPositions::Spatial {
             base_size,
             interpolation,
@@ -167,12 +167,15 @@ impl PatchGrid {
             return Err(invalid("expected spatial positions"));
         };
         let mut g = GraphBuilder::new(limits);
-        let dims = vec![
+        let mut dims = vec![
             g.symbol("batch")?,
             self.channels.into(),
             g.symbol("height")?,
             g.symbol("width")?,
         ];
+        if let Some(n) = frames {
+            dims.insert(2, n.into());
+        }
         let x = g.input("latent", F, dims)?;
         let mut op = g.ops();
         let width = self.width / 4;
@@ -226,7 +229,7 @@ impl PatchGrid {
     fn patch_shape(&self, op: &mut OpBuilder<'_>, shape: &Value) -> Result<Value> {
         let hw = op.onnx(
             "Slice",
-            &[shape.into(), Input::Ints(&[2]), Input::Ints(&[4])],
+            &[shape.into(), Input::Ints(&[-2]), Input::Ints(&[i64::MAX])],
             &[],
         )?;
         op.onnx("Div", &[(&hw).into(), Input::I64(self.patch as i64)], &[])
@@ -458,7 +461,11 @@ impl PatchTransformer {
     /// A variable-resolution image predictor and its once-per-request positions.
     pub fn build_spatial_prediction(&self, limits: Limits) -> Result<(Graph, Graph)> {
         let graph = self.build_output(limits, true, true)?;
-        Ok((graph, self.grid.position_graph(limits)?))
+        let frames = match &self.conditioning {
+            PatchConditioning::Caption { temporal, .. } => temporal.as_ref().map(|v| v.frames),
+            _ => None,
+        };
+        Ok((graph, self.grid.position_graph(limits, frames)?))
     }
 
     fn build_output(&self, limits: Limits, noise_only: bool, spatial: bool) -> Result<Graph> {
@@ -519,7 +526,7 @@ impl PatchTransformer {
         check(&[b, frames, h, w, grid.channels.max(channels)])?;
         let [rows, columns] = grid.extent.map(|n| n / grid.patch);
         check(&[b, frames, rows, columns, d, 6])?;
-        let patches = rows * columns;
+        let patches = if spatial { -1 } else { (rows * columns) as i64 };
         if let PatchConditioning::Caption {
             tokens, channels, ..
         } = &self.conditioning
@@ -528,11 +535,8 @@ impl PatchTransformer {
         }
         let mut g = GraphBuilder::new(limits);
         let mut shape = vec![b.into(), grid.channels.into(), h.into(), w.into()];
-        if video {
-            shape.insert(2, frames.into());
-        }
         let positions = if spatial {
-            if video {
+            if rotation.is_some() {
                 return Err(bad());
             }
             shape[2] = g.symbol("height")?;
@@ -542,6 +546,9 @@ impl PatchTransformer {
         } else {
             None
         };
+        if video {
+            shape.insert(2, frames.into());
+        }
         let x = g.input("sample", F, shape)?;
         let t = g.input("timestep", F, vec![b.into()])?;
         let (input, frequency_shift) = match &self.conditioning {
@@ -594,9 +601,24 @@ impl PatchTransformer {
                 )
             })
             .transpose()?;
+        let frame_batch = (b * frames) as i64;
+        let mut clip_shape = None;
         let x = if video {
             let x = op.transpose(&x, &[0, 2, 1, 3, 4])?;
-            op.reshape_to(&x, &[-1, grid.channels as i64, h as i64, w as i64])?
+            if spatial {
+                clip_shape = Some(op.shape(&x)?);
+                let hw = op.onnx("Shape", &[(&x).into()], &[("start", Attribute::Int(-2))])?;
+                let dims = concatenate_dims(
+                    op,
+                    &[
+                        Input::Ints(&[frame_batch, grid.channels as i64]),
+                        (&hw).into(),
+                    ],
+                )?;
+                op.reshape(&x, &dims)?
+            } else {
+                op.reshape_to(&x, &[-1, grid.channels as i64, h as i64, w as i64])?
+            }
         } else {
             x
         };
@@ -609,7 +631,7 @@ impl PatchTransformer {
             (grid.embed(op, x)?, None)
         };
         if temporal.is_some() {
-            x = op.reshape_to(&x, &[b as i64, frames as i64, patches as i64, d as i64])?;
+            x = op.reshape_to(&x, &[b as i64, frames as i64, patches, d as i64])?;
         } else if video {
             x = op.reshape_to(&x, &[b as i64, -1, d as i64])?;
         }
@@ -667,7 +689,7 @@ impl PatchTransformer {
             let spatial = BlockLayout {
                 heads,
                 width: d as i64,
-                sequence: patches as i64,
+                attention_rows: [frame_batch, patches],
                 video: temporal.is_some(),
                 rotation: rotation.as_ref(),
                 mask: mask.as_ref(),
@@ -688,7 +710,7 @@ impl PatchTransformer {
                     x = op.add(&x, &positions)?;
                 }
                 let axis = BlockLayout {
-                    sequence: frames as i64,
+                    attention_rows: [-1, frames as i64],
                     ..spatial
                 };
                 x = axis.apply(op, block, x, params, self.epsilon, None)?;
@@ -702,7 +724,10 @@ impl PatchTransformer {
         let x = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.output.forward(op, x)?;
         let y = if video {
-            op.reshape_to(&y, &[-1, patches as i64, self.output.output_width() as i64])?
+            op.reshape_to(
+                &y,
+                &[frame_batch, patches, self.output.output_width() as i64],
+            )?
         } else {
             y
         };
@@ -732,10 +757,14 @@ impl PatchTransformer {
             grid.restore(op, y, channels)?
         };
         let y = if video {
-            let y = op.reshape_to(
-                &y,
-                &[b as i64, frames as i64, channels as i64, h as i64, w as i64],
-            )?;
+            let y = if let Some(shape) = clip_shape {
+                op.reshape(&y, &shape)?
+            } else {
+                op.reshape_to(
+                    &y,
+                    &[b as i64, frames as i64, channels as i64, h as i64, w as i64],
+                )?
+            };
             op.transpose(&y, &[0, 2, 1, 3, 4])?
         } else {
             y
@@ -752,7 +781,7 @@ struct BlockLayout<'a> {
     mask: Option<&'a Value>,
     heads: i64,
     width: i64,
-    sequence: i64,
+    attention_rows: [i64; 2],
     video: bool,
     epsilon: f32,
 }
@@ -774,7 +803,10 @@ impl BlockLayout<'_> {
         let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = params;
         let norm = affine(op, &x, &shift, &scale, attention_eps)?;
         let norm = if self.video {
-            op.reshape_to(&norm, &[-1, self.sequence, self.width])?
+            op.reshape_to(
+                &norm,
+                &[self.attention_rows[0], self.attention_rows[1], self.width],
+            )?
         } else {
             norm
         };

@@ -590,36 +590,61 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             out.aggregate("image").unwrap().shape(),
             [frames as i64, 3, 8, 12]
         );
-        if frames == 1 {
-            let first = out.aggregate("image").unwrap().to_vec_f32()?;
-            let size = |h, w| -> Result<_> {
-                Ok(request()?
-                    .with_input("height", Tensor::from_slice_i64(&[h], &[])?)
-                    .with_input("width", Tensor::from_slice_i64(&[w], &[])?))
-            };
-            let tall = engine.run_pipeline_outputs(size(12, 8)?)?;
-            assert_eq!(tall.aggregate("image").unwrap().shape(), [1, 3, 12, 8]);
-            for (h, w) in [(8, 10), (12, 12), (0, 8), (i64::MAX, 8)] {
-                assert!(engine.run_pipeline_outputs(size(h, w)?).is_err());
-            }
-            let supplied = || -> Result<_> {
-                let mut req = request()?;
-                req.inputs.remove("seed");
-                Ok(req.with_input("noise", Tensor::from_slice_f32(&noise, &[1, 2, 4, 4])?))
-            };
-            assert!(
-                engine
-                    .run_pipeline_outputs(
-                        supplied()?.with_input("width", Tensor::from_slice_i64(&[12], &[])?)
-                    )
-                    .is_err()
-            );
-            let square = engine.run_pipeline_outputs(supplied()?)?;
-            assert_eq!(square.aggregate("image").unwrap().shape(), [1, 3, 8, 8]);
-            let replay = engine.run_pipeline_outputs(request()?)?;
-            assert_eq!(replay.aggregate("image").unwrap().to_vec_f32()?, first);
-            assert_eq!(engine.component_invocations()["patch_positions"], 1);
+
+        let first = out.aggregate("image").unwrap().to_vec_f32()?;
+        let size = |h, w| -> Result<_> {
+            Ok(request()?
+                .with_input("height", Tensor::from_slice_i64(&[h], &[])?)
+                .with_input("width", Tensor::from_slice_i64(&[w], &[])?))
+        };
+        let tall = engine.run_pipeline_outputs(size(12, 8)?)?;
+        assert_eq!(
+            tall.aggregate("image").unwrap().shape(),
+            [frames as i64, 3, 12, 8]
+        );
+        for (h, w) in [(8, 10), (12, 12), (0, 8), (i64::MAX, 8)] {
+            assert!(engine.run_pipeline_outputs(size(h, w)?).is_err());
         }
+        let supplied = || -> Result<_> {
+            let mut req = request()?;
+            req.inputs.remove("seed");
+            Ok(req.with_input(
+                "noise",
+                Tensor::from_slice_f32(
+                    &noise,
+                    &shape.iter().map(|&d| d as i64).collect::<Vec<_>>(),
+                )?,
+            ))
+        };
+        assert!(
+            engine
+                .run_pipeline_outputs(
+                    supplied()?.with_input("width", Tensor::from_slice_i64(&[12], &[])?)
+                )
+                .is_err()
+        );
+        if frames > 1 {
+            // All frames count toward the pixel budget even with explicit noise.
+            for (t, side) in [(frames, 6usize), (frames + 1, 4)] {
+                let mut req = supplied()?;
+                req.inputs.insert(
+                    "noise".into(),
+                    Tensor::from_slice_f32(
+                        &data(2 * t * side * side),
+                        &[1, 2, t as i64, side as i64, side as i64],
+                    )?,
+                );
+                assert!(engine.run_pipeline_outputs(req).is_err());
+            }
+        }
+        let square = engine.run_pipeline_outputs(supplied()?)?;
+        assert_eq!(
+            square.aggregate("image").unwrap().shape(),
+            [frames as i64, 3, 8, 8]
+        );
+        let replay = engine.run_pipeline_outputs(request()?)?;
+        assert_eq!(replay.aggregate("image").unwrap().to_vec_f32()?, first);
+        assert_eq!(engine.component_invocations()["patch_positions"], 1);
     }
     Ok(())
 }

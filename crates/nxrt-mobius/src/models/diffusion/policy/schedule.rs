@@ -360,10 +360,16 @@ impl Grid {
         let mut g = GraphBuilder::new(limits);
         let requested = g.input("steps", DataType::Int64, vec![])?;
         let latent = if self.uses_latent_shape() || image.is_some() {
-            let dims = ["batch", "channels", "height", "width"]
+            let mut dims = ["batch", "channels", "height", "width"]
                 .into_iter()
                 .map(|s| g.symbol(s))
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(frames) = image.and_then(|i| i.batch.frames()) {
+                if self.uses_latent_shape() {
+                    return Err(invalid("2D schedule shift requires image latents"));
+                }
+                dims.insert(2, frames.into());
+            }
             Some(g.input("latent", F, dims)?)
         } else {
             None

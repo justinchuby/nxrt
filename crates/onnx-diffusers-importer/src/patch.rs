@@ -392,11 +392,10 @@ impl PatchImageModel {
         };
         let (graph, positions) = match prediction {
             Prediction::Standalone => (transformer.build(budget)?, None),
-            Prediction::Noise { .. } if frames.is_none() => {
+            Prediction::Noise { .. } => {
                 let (graph, positions) = transformer.build_spatial_prediction(budget)?;
                 (graph, Some(positions))
             }
-            Prediction::Noise { .. } => (transformer.build_noise_prediction(budget)?, None),
         };
         Ok((bind.finish(graph, inspected, admission)?, positions))
     }

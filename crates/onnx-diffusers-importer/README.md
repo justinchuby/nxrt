@@ -584,7 +584,7 @@ time conditions are outside these single-target profiles.
 
 ```sh
 nxrt import ./latte --package-dir latte-video --guidance-scale 4 --steps 30
-nxrt generate ./latte-video "A boat sailing past a lighthouse" --negative-prompt "fog" --steps 20 --seed 42 --output clip.mp4 --fps 8
+nxrt generate ./latte-video "A boat sailing past a lighthouse" --negative-prompt "fog" --width 512 --height 320 --steps 20 --seed 42 --output clip.mp4 --fps 8
 nxrt import ./pixart --package-dir still --guidance-scale 4
 nxrt generate ./still "An island at dawn" --width 768 --height 512 --seed 42 --output wide.png
 nxrt generate ./still "A waterfall" --width 512 --height 768 --seed 42 --output tall.png
@@ -599,12 +599,12 @@ For example, a VAE with 8x expansion and a 64-by-96 latent grid produces
 768 pixels across and 512 pixels vertically. Positions scale independently
 on each axis relative to the training grid.
 
-PixArt Alpha and Sigma accept `--height` and `--width` in pixels per request.
+PixArt Alpha, PixArt Sigma and Latte accept `--height` and `--width` in pixels per request.
 Each must be a multiple of the VAE expansion times the patch size. With a
 seed, omitted axes use the import defaults. Explicit noise determines both
 axes and any supplied dimensions must agree. The workflow computes positions
-once per request and reuses them across steps. Latte retains the exported
-grid and frame count.
+once per request and reuses them across steps. For Latte, the pixel budget covers
+the entire clip at the configured frame count.
 
 Default token capacities are 120 for Latte and PixArt Alpha and 300 for PixArt Sigma.
 Use `--t5-tokens` to set a capacity from 2 to 512 within the tokenizer
@@ -629,8 +629,8 @@ When exporting with guidance, prepend all negative rows. Use an explicit
 sequence of visible caption states. The package does not tokenize raw
 prompts or interpret a padding mask.
 
-Supply a UINT64 `seed` or explicit FP32 `noise`. PixArt uses NCHW and
-supports the same request dimensions as the text workflow. Latte uses
+Supply a UINT64 `seed` or explicit FP32 `noise`. Both profiles accept
+the same request dimensions as their text workflows. PixArt uses NCHW. Latte uses
 [1, channels, video_length, height, width] for one clip. Override `steps`
 and, on paired exports, `guidance_scale` per request. The DDIM graph drops
 the variance half of doubled predictions before restoring spatial patches.
