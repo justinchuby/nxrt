@@ -182,6 +182,16 @@ impl JoyImage {
             output: b.linear("proj_out", d, output, true)?,
         }
         .build(budget)?;
-        b.finish(graph, inspected, admission)
+        let last = format!("double_blocks.{}", c.num_layers - 1);
+        b.finish_without_text_update(
+            graph,
+            inspected,
+            admission,
+            [
+                format!("{last}.attn.txt_attn_proj"),
+                format!("{last}.txt_mlp.net.0.proj"),
+                format!("{last}.txt_mlp.net.2"),
+            ],
+        )
     }
 }

@@ -120,6 +120,7 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
             )
         };
         let graph = build(profile(case))?;
+        crate::tests::quality::assert_clean(&graph.graph);
         assert_eq!(
             graph
                 .graph
@@ -129,6 +130,16 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
                 .count(),
             2
         );
+        let bound = |name: &str| {
+            graph
+                .graph
+                .initializers()
+                .keys()
+                .any(|&id| graph.graph.value(id).name.as_deref() == Some(name))
+        };
+        assert!(bound("double_blocks.0.txt_mlp.net.2.weight"));
+        assert!(bound("double_blocks.1.attn.txt_attn_qkv.weight"));
+        assert!(!bound("double_blocks.1.txt_mlp.net.2.weight"));
         let mut engine = package(root.path(), graph.into_transformer()?)?;
         let shape = match case {
             0 => vec![1, 2, 1, 4, 4],
@@ -183,6 +194,45 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
                 &reference[..end],
                 4e-5,
                 format_args!("case {case}, change {change},"),
+            );
+        }
+        drop(engine);
+        if case == 0 {
+            // The inactive terminal MLP is still part of the source contract.
+            for extra in [false, true] {
+                named_weights(
+                    &dir.join("diffusion_pytorch_model.safetensors"),
+                    "F32",
+                    distinct_weights,
+                    |t| {
+                        weights(&mut |name, dims| {
+                            if !extra && name == "double_blocks.1.txt_mlp.net.2.weight" {
+                                t(name, &[16, 23]);
+                            } else {
+                                t(name, dims);
+                            }
+                        });
+                        if extra {
+                            t("double_blocks.1.txt_mlp.extra.weight", &[1]);
+                        }
+                    },
+                );
+                let err = build(profile(case))
+                    .err()
+                    .expect("reject incompatible source");
+                let name = if extra {
+                    "txt_mlp.extra.weight"
+                } else {
+                    "txt_mlp.net.2.weight"
+                };
+                assert!(format!("{err:#}").contains(name), "{err:#}");
+            }
+            // Restore valid weights before the independent configuration cases.
+            named_weights(
+                &dir.join("diffusion_pytorch_model.safetensors"),
+                "F32",
+                distinct_weights,
+                weights,
             );
         }
         let mut bad = profile(case);

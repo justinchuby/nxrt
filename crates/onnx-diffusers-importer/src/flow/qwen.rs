@@ -228,6 +228,19 @@ impl Component {
             }
             .build(budget)?
         };
-        b.finish(graph, inspected, admission)
+        if prefix {
+            return b.finish(graph, inspected, admission);
+        }
+        let last = format!("transformer_blocks.{}", c.num_layers - 1);
+        b.finish_without_text_update(
+            graph,
+            inspected,
+            admission,
+            [
+                format!("{last}.attn.to_add_out"),
+                format!("{last}.txt_mlp.net.0.proj"),
+                format!("{last}.txt_mlp.net.2"),
+            ],
+        )
     }
 }

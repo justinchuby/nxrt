@@ -277,43 +277,77 @@ impl JointVideo {
             .map_err(|_| bad())
         };
         for (i, l) in self.layers.iter().enumerate() {
-            let [video, caption, gate, tgate] = l.attention_norm.apply(op, &time, &x, &text, d)?;
+            // Every caption row still participates in the final attention.
+            // Projection, residuals and feed-forward are row-local, so the
+            // output head only needs the video suffix after that attention.
+            let last = i + 1 == self.layers.len();
+            let (video, caption, gate, tgate) = if last {
+                let norm = &l.attention_norm;
+                let [s, a, g, ts, ta] =
+                    selected_modulation(op, &norm.projection, &time, d, 6, [0, 1, 2, 3, 4])?;
+                let image = norm.norm.forward(op, x.clone())?;
+                let caption = norm.norm.forward(op, text.clone())?;
+                (
+                    shifted_scale(op, &image, &s, &a)?,
+                    shifted_scale(op, &caption, &ts, &ta)?,
+                    g,
+                    None,
+                )
+            } else {
+                let [v, c, g, tg] = l.attention_norm.apply(op, &time, &x, &text, d)?;
+                (v, c, g, Some(tg))
+            };
             let y = if let TextProjection::Separate(other) = &l.text {
                 attention.forward(op, &l.stream, &video, Some((&other.stream, &caption)))?
             } else {
                 let joint = join(op, &caption, &video)?;
                 attention.forward(op, &l.stream, &joint, None)?
             };
-            let [ty, y] = if matches!(l.text, TextProjection::Shared) {
-                let y = l.projection.forward(op, y)?;
-                split(op, &y)?
-            } else {
-                let [ty, y] = split(op, &y)?;
-                let ty = if let TextProjection::Separate(other) = &l.text {
-                    other.projection.forward(op, ty)?
+            if let Some(tgate) = tgate {
+                let [ty, y] = if matches!(l.text, TextProjection::Shared) {
+                    let y = l.projection.forward(op, y)?;
+                    split(op, &y)?
                 } else {
-                    ty
+                    let [ty, y] = split(op, &y)?;
+                    let ty = if let TextProjection::Separate(other) = &l.text {
+                        other.projection.forward(op, ty)?
+                    } else {
+                        ty
+                    };
+                    [ty, l.projection.forward(op, y)?]
                 };
-                [ty, l.projection.forward(op, y)?]
-            };
-            x = residual(op, &x, &gate, y)?;
-            text = residual(op, &text, &tgate, ty)?;
-            let [video, caption, gate, tgate] = l.ff_norm.apply(op, &time, &x, &text, d)?;
-            let [ty, y] = if let TextProjection::Separate(other) = &l.text {
-                [other.ff.forward(op, caption)?, l.ff.forward(op, video)?]
+                x = residual(op, &x, &gate, y)?;
+                text = residual(op, &text, &tgate, ty)?;
+                let [video, caption, gate, tgate] = l.ff_norm.apply(op, &time, &x, &text, d)?;
+                let [ty, y] = if let TextProjection::Separate(other) = &l.text {
+                    [other.ff.forward(op, caption)?, l.ff.forward(op, video)?]
+                } else {
+                    let joint = join(op, &caption, &video)?;
+                    let y = l.ff.forward(op, joint)?;
+                    split(op, &y)?
+                };
+                let after = |op: &mut OpBuilder<'_>, v: Value| match &l.after {
+                    Some(norm) => norm.forward(op, v),
+                    None => Ok(v),
+                };
+                let y = after(op, y)?;
+                let ty = after(op, ty)?;
+                x = residual(op, &x, &gate, y)?;
+                text = residual(op, &text, &tgate, ty)?;
             } else {
-                let joint = join(op, &caption, &video)?;
-                let y = l.ff.forward(op, joint)?;
-                split(op, &y)?
-            };
-            let after = |op: &mut OpBuilder<'_>, v: Value| match &l.after {
-                Some(norm) => norm.forward(op, v),
-                None => Ok(v),
-            };
-            let y = after(op, y)?;
-            let ty = after(op, ty)?;
-            x = residual(op, &x, &gate, y)?;
-            text = residual(op, &text, &tgate, ty)?;
+                let rows = super::super::flow::slice_axis(op, &y, t as i64, i64::MAX, 1)?;
+                let y = l.projection.forward(op, rows)?;
+                x = residual(op, &x, &gate, y)?;
+                let [s, a, g] =
+                    selected_modulation(op, &l.ff_norm.projection, &time, d, 6, [0, 1, 2])?;
+                let image = l.ff_norm.norm.forward(op, x.clone())?;
+                let image = shifted_scale(op, &image, &s, &a)?;
+                let mut y = l.ff.forward(op, image)?;
+                if let Some(norm) = &l.after {
+                    y = norm.forward(op, y)?;
+                }
+                x = residual(op, &x, &g, y)?;
+            }
             if let (Some(m), Some(features)) = (&self.identity, &face) {
                 x = m.inject(op, i, features, x)?;
             }

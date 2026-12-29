@@ -226,7 +226,29 @@ impl View {
             }
         };
         let rotary = matches!(self.layout, ViewLayout::Rotary { .. });
-        for layer in &self.layers {
+        for (index, layer) in self.layers.iter().enumerate() {
+            // Preserve joint attention. The last projection and MLP consume
+            // image rows only. Slot order varies with the source layout.
+            if index + 1 == self.layers.len() {
+                let slots = if rotary {
+                    [0, 2, 4, 6, 8, 10, 1, 3]
+                } else {
+                    [0, 1, 2, 3, 4, 5, 6, 7]
+                };
+                let [shift, scale, gate, ff_shift, ff_scale, ff_gate, ts, ta] =
+                    selected_modulation(op, &layer.modulation, &time, d, 12, slots)?;
+                let a = affine(op, &x, &shift, &scale, 1e-5)?;
+                let b = affine(op, &text, &ts, &ta, 1e-5)?;
+                let y = join(op, &b, &a)?;
+                let y = attn.split_half_attention(op, &layer.stream, &y)?;
+                let y = super::super::super::flow::slice_axis(op, &y, t as i64, i64::MAX, 1)?;
+                let y = layer.projection.forward(op, y)?;
+                x = residual(op, &x, &gate, y)?;
+                let a = affine(op, &x, &ff_shift, &ff_scale, 1e-5)?;
+                let y = layer.ff.forward(op, a)?;
+                x = residual(op, &x, &ff_gate, y)?;
+                break;
+            }
             let params: [Value; 12] = modulate(op, &layer.modulation, &time, d)?;
             // v3 groups by stream, v4 interleaves image/text per parameter.
             let param = |stream: usize, index: usize| {

@@ -71,6 +71,7 @@ fn native_centered_image_streams() -> Result<()> {
             )
         };
         let component = build(8 / rows)?;
+        crate::tests::quality::assert_clean(&component.graph);
         if prefix {
             let mut causal = 0;
             for node in component

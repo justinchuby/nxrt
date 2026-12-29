@@ -105,6 +105,7 @@ fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Res
             )
         };
         let graph = build()?;
+        crate::tests::quality::assert_clean(&graph.graph);
         assert_eq!(
             graph
                 .graph
@@ -267,6 +268,7 @@ fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
             )
         };
         let graph = build()?;
+        crate::tests::quality::assert_clean(&graph.graph);
         let lookup = graph
             .graph
             .nodes()

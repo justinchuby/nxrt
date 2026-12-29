@@ -444,7 +444,7 @@ impl JointAttention {
 
 use super::{
     TimeEmbedding,
-    patch::{affine, modulate, residual},
+    patch::{affine, modulate, residual, selected_modulation},
 };
 use crate::{
     builder::{GraphBuilder, Limits},
@@ -619,6 +619,35 @@ impl TextBoundary<'_> {
     }
 }
 
+// A subsequent joint layer consumes both streams. An image-only readout
+// still requires the caption for attention, including optional cross attention.
+enum CaptionStep {
+    Update([Value; 6]),
+    Read([Value; 2]),
+}
+impl CaptionStep {
+    fn project(
+        op: &mut OpBuilder<'_>,
+        linear: &Linear,
+        cond: &Value,
+        d: usize,
+        terminal: bool,
+    ) -> Result<Self> {
+        if terminal {
+            Ok(Self::Read(selected_modulation(
+                op,
+                linear,
+                cond,
+                d,
+                6,
+                [0, 1],
+            )?))
+        } else {
+            Ok(Self::Update(modulate(op, linear, cond, d)?))
+        }
+    }
+}
+
 impl<M> DualBlock<M> {
     fn forward<'a>(
         &self,
@@ -633,7 +662,7 @@ impl<M> DualBlock<M> {
             op,
             attention,
             [text, image],
-            [t, i],
+            (CaptionStep::Update(t), i),
             (split.into(), None),
             activation,
         )
@@ -643,10 +672,14 @@ impl<M> DualBlock<M> {
         op: &mut OpBuilder<'_>,
         attention: &JointAttention,
         [text, image]: [Value; 2],
-        [t, i]: [[Value; 6]; 2],
+        (step, i): (CaptionStep, [Value; 6]),
         (split, cross): (TextBoundary<'_>, Option<caption::CaptionQuery<'_>>),
         activation: &FlowActivation,
     ) -> Result<[Value; 2]> {
+        let t: &[Value] = match &step {
+            CaptionStep::Update(t) => t,
+            CaptionStep::Read(t) => t,
+        };
         let a = affine(op, &text, &t[0], &t[1], 1e-6)?;
         let z = affine(op, &image, &i[0], &i[1], 1e-6)?;
         let joined = attention.forward(
@@ -655,9 +688,14 @@ impl<M> DualBlock<M> {
             &z,
             Some((&self.text.attention, &a)),
         )?;
-        let left = split.part(op, &joined, true)?;
+        let text = match step {
+            CaptionStep::Update(t) => {
+                let left = split.part(op, &joined, true)?;
+                self.text.finish(op, text, left, t, activation, None)?
+            }
+            CaptionStep::Read(_) => text,
+        };
         let right = split.part(op, &joined, false)?;
-        let text = self.text.finish(op, text, left, t, activation, None)?;
         let image = if let Some(cross) = cross {
             let y = self.image.output.forward(op, right)?;
             let x = residual(op, &image, &i[2], y.clone())?;
@@ -1012,14 +1050,15 @@ impl FlowTransformer {
         };
         for (index, block) in self.dual.iter().enumerate() {
             text = inject(op, text, index)?;
-            let t = modulate::<6>(op, &block.text.modulation, &cond, width)?;
+            let terminal = self.single.is_empty() && index + 1 == self.dual.len();
+            let t = CaptionStep::project(op, &block.text.modulation, &cond, width, terminal)?;
             let i = modulate::<6>(op, &block.image.modulation, &cond, width)?;
-            [text, image] = block.forward(
+            [text, image] = block.conditioned(
                 op,
                 &attention,
                 [text, image],
-                [t, i],
-                split,
+                (t, i),
+                (split, None),
                 &self.activation,
             )?;
         }

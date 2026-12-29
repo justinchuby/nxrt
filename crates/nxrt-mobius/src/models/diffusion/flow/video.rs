@@ -430,14 +430,15 @@ impl<const N: usize> JointVideo<N> {
                 })
         };
         for (i, block) in self.dual.iter().enumerate() {
-            let a = modulate(op, &block.text.modulation, &cond, d)?;
+            let terminal = encoder == 0 && i + 1 == self.dual.len();
+            let a = CaptionStep::project(op, &block.text.modulation, &cond, d, terminal)?;
             let b = modulate(op, &block.image.modulation, &cond, d)?;
             let caption = cross(projected.and_then(|p| p.dual_cross.get(i)));
             [text, image] = block.conditioned(
                 op,
                 &attention,
                 [text, image],
-                [a, b],
+                (a, b),
                 (split.into(), caption),
                 &activation,
             )?;

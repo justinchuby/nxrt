@@ -290,6 +290,7 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
             assert!(build([3, 4, 4]).is_err());
         }
         let graph = build([2, 4, 4])?;
+        crate::tests::quality::assert_clean(&graph.graph);
         let mut engine = package(root.path(), graph.into_transformer()?)?;
         for case in if v15 {
             1..3
@@ -430,6 +431,7 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
         assert!(build(extent, (!volume).then_some(2)).is_err());
         assert!(build([3, 2, 8], tokens).is_err());
         let graph = build(extent, tokens)?;
+        crate::tests::quality::assert_clean(&graph.graph);
         let mut engine = package(root.path(), graph.into_transformer()?)?;
         let mut req = PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![]),
@@ -618,6 +620,7 @@ fn motif_video_text_attention_and_decoder() -> Result<()> {
         };
         assert!(build((!vision).then_some(2)).is_err());
         let graph = build(vision.then_some(2))?;
+        crate::tests::quality::assert_clean(&graph.graph);
         let cross = usize::from(dual) + usize::from(single) * (2 - decoder);
         let attentions = graph
             .graph

@@ -82,29 +82,40 @@ impl Module for TimeFeatures {
                 self.width, self.frequency_shift, self.max_period
             )));
         }
-        op.check_inline_budget(half.checked_mul(size_of::<f32>()).ok_or_else(|| {
-            invalid("frequency byte count overflow; reduce the time embedding width")
-        })?)?;
-        let decay = -self.max_period.ln();
-        let bytes = (0..half)
-            .flat_map(|index| (decay * index as f32 / denominator).exp().to_le_bytes())
-            .collect();
-        let frequencies =
-            op.constant(&TensorData::from_raw(DataType::Float32, vec![half], bytes))?;
-        let t = unsqueeze(op, &timestep, &[1])?;
-        let phase = op.mul(&t, &frequencies)?;
-        let sin = op.unary("Sin", &phase)?;
-        let cos = op.unary("Cos", &phase)?;
-        let (a, b) = if self.cosine_first {
-            (cos, sin)
-        } else {
-            (sin, cos)
-        };
-        op.onnx(
-            "Concat",
-            &[(&a).into(), (&b).into()],
-            &[("axis", Attribute::Int(1))],
-        )
+        // The token refiner and the denoiser can consume the same noise
+        // coordinate. Share the bank only for an identical Fourier profile.
+        let mut key = b"diffusion/time/".to_vec();
+        key.extend_from_slice(&self.width.to_le_bytes());
+        key.extend_from_slice(&self.frequency_shift.to_le_bytes());
+        key.extend_from_slice(&self.max_period.to_le_bytes());
+        key.push(u8::from(self.cosine_first));
+        let (_, features) = op.memo_pair(&timestep, key, |op| {
+            op.check_inline_budget(half.checked_mul(size_of::<f32>()).ok_or_else(|| {
+                invalid("frequency byte count overflow; reduce the time embedding width")
+            })?)?;
+            let decay = -self.max_period.ln();
+            let bytes = (0..half)
+                .flat_map(|index| (decay * index as f32 / denominator).exp().to_le_bytes())
+                .collect();
+            let frequencies =
+                op.constant(&TensorData::from_raw(DataType::Float32, vec![half], bytes))?;
+            let t = unsqueeze(op, &timestep, &[1])?;
+            let phase = op.mul(&t, &frequencies)?;
+            let sin = op.unary("Sin", &phase)?;
+            let cos = op.unary("Cos", &phase)?;
+            let (a, b) = if self.cosine_first {
+                (cos, sin)
+            } else {
+                (sin, cos)
+            };
+            let features = op.onnx(
+                "Concat",
+                &[(&a).into(), (&b).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            Ok((phase, features))
+        })?;
+        Ok(features)
     }
 }
 
