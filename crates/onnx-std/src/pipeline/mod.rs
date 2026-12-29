@@ -53,7 +53,8 @@ pub struct CurrentOpset {
 }
 
 /// Convert a private copy of `source` as [`require_current_opset`] does.
-/// `None` means `source` already executes at the current opset.
+/// Also upgrade supported, explicitly versioned inference IR on this copy.
+/// `None` means no executable scope needs conversion.
 pub fn current_opset(source: &Graph) -> std::result::Result<Option<CurrentOpset>, ConvertError> {
     current_domain(source, OpsetDomain::Standard)
 }
@@ -93,8 +94,20 @@ pub fn current_domain(
             diagnostics: report.diagnostics(),
         });
     }
-    let Some(mut graph) = candidate else {
-        return Ok(None);
+    // Run adapters with the source semantics first. They may have introduced
+    // initializer inputs required by IR 3. Normalize those too, before
+    // restoring unreachable declarations retained for export.
+    let target = nxrt_loader::DEFAULT_IR_VERSION;
+    let mut graph = match (candidate, input.ir_version) {
+        (candidate, Some(version)) if (3..target).contains(&version) => {
+            let mut graph = candidate.unwrap_or_else(|| input.clone());
+            upgrade_scope(&mut graph, version, target).map_err(|error| ConvertError::Rejected {
+                diagnostics: error.to_string(),
+            })?;
+            graph
+        }
+        (Some(graph), _) => graph,
+        (None, _) => return Ok(None),
     };
     let origins = report
         .changed_nodes

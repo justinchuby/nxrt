@@ -106,6 +106,43 @@ fn reject_cycle_and_failed_conversion_without_mutating_source() {
 }
 
 #[test]
+fn provider_upgrades_ir_even_at_current_opset_without_touching_source() {
+    let (mut g, _) = chain(&["Neg"]);
+    g.set_opset_import("", u64::from(OpsetDomain::Standard.latest()));
+    let k = g.inputs()[0];
+    let data = TensorData::from_raw(DataType::Float32, vec![2, 3, 4], vec![0; 96]);
+    g.set_initializer(k, WeightRef::Inline(data.into()));
+    assert!(current_opset(&g).unwrap().is_none());
+    for version in [3, 4] {
+        g.ir_version = Some(version);
+        let candidate = current_opset(&g).unwrap().unwrap();
+        assert_eq!(
+            candidate.graph.ir_version,
+            Some(nxrt_loader::DEFAULT_IR_VERSION)
+        );
+        assert_eq!(candidate.graph.is_constant_initializer(k), version == 3);
+        assert_eq!(candidate.graph.inputs().contains(&k), version >= 4);
+        assert_eq!(g.ir_version, Some(version));
+        assert_eq!(g.inputs(), &[k]);
+        assert!(candidate.origins.is_empty());
+        assert!(current_opset(&candidate.graph).unwrap().is_none());
+    }
+}
+
+#[test]
+fn conflicting_nested_ir_does_not_publish_an_opset_upgrade() {
+    let (mut g, ids) = chain(&["Neg"]);
+    g.ir_version = Some(8);
+    let (mut child, _) = chain(&["Relu"]);
+    child.ir_version = Some(7);
+    g.set_subgraph(ids[0], "body", child);
+    let error = require_current_opset(&mut g).unwrap_err();
+    assert!(error.to_string().contains("nested IR"), "{error}");
+    assert_eq!(g.ir_version, Some(8));
+    assert_eq!(g.opset_import(""), Some(11));
+}
+
+#[test]
 fn old_constant_inputs_do_not_become_overridable() {
     let (mut g, _) = chain(&["Neg"]);
     let k = g.inputs()[0];

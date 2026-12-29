@@ -111,7 +111,11 @@ source ABI. Inline subgraphs must be indexed before partition projection.
 New runtime graphs do not need an ONNX IR version; they still declare the opsets
 that define their operators. Exporting a new ONNX model defaults to IR 14. ONNX
 ingress retains the source version for legacy interpretation and round trips.
-`upgrade_ir` is opt-in and supports inference graphs from IR 3 through 14.
+Providers using `current_domain` (including `current_opset`) normalize IR 3
+through 14 to the latest supported IR on the private executable copy, even
+when the opset already matches. Unversioned graphs keep their absent version.
+Explicit opset conversion preserves IR. Custom pipelines can opt in with
+`upgrade_ir`.
 Crossing IR 4 removes immutable initializer declarations from formal inputs;
 modern overridable defaults remain inputs. This API does not rewrite model
 files or training graphs.
