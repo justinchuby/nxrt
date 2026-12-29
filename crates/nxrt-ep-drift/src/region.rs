@@ -2968,7 +2968,12 @@ impl Kernel for HalfConv3dKernel {
                     builder::WordFormat::BFloat16
                 });
                 let program = self.spec.half_program(
-                    b.supports_subgroup(),
+                    b.supports_subgroup()
+                        && (packed
+                            || spatial::stride_tile_fits(
+                                self.spec.strides[2],
+                                b.max_workgroup_bytes(),
+                            )),
                     b.supports_tensor_ops(),
                     spatial::filter_sharing(b.max_workgroup_x() >= 256, b.max_workgroup_bytes()),
                     bias_dtype,

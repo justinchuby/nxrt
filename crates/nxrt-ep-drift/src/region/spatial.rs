@@ -381,6 +381,41 @@ fn fp32_staging_reads_complete_padded_tiles_only() {
     }
 }
 
+// A stride-two tile holds two input planes, at most three filter
+// planes and a disjoint output tile. Size for FP32 even with narrow weights.
+pub(super) fn stride_tile_fits(stride: i32, local_bytes: u32) -> bool {
+    stride != 2 || local_bytes >= 32 * (76 + 3 * 36 + 36) * 4
+}
+
+#[test]
+fn stride_two_tiles_preserve_fp32_activations_with_narrow_weights() {
+    assert!(!stride_tile_fits(2, 28159));
+    assert!(stride_tile_fits(2, 28160));
+    assert!(stride_tile_fits(1, 16384));
+    for (channels, width, tiled) in [(7, 3, false), (8, 3, true), (35, 3, true), (32, 4, false)] {
+        let program = build_conv3d_half_program(
+            true,
+            true,
+            false,
+            2,
+            channels,
+            None,
+            nxrt_ir::DataType::Float16,
+            false,
+            [1, 5, 69],
+            [1, 3, width],
+            [1, 3, (71 - width) / 2 + 1],
+            [1, 2, 2],
+            [1; 3],
+            [0, 1, 1],
+            33,
+        );
+        assert_eq!(program.workgroup.is_some(), tiled);
+        assert_eq!(program.code.contains("simdgroup_float8x8"), tiled);
+        assert!(!program.direct);
+    }
+}
+
 #[test]
 fn narrow_mma_requires_matching_activation_precision() {
     for (dtype, fragment) in [
@@ -778,8 +813,11 @@ pub(super) fn build_conv3d_half_program(
         .and_then(|a| a.checked_add((kw as i64 - 1).checked_mul(dw as i64)?))
         .and_then(|a| a.checked_sub(pl as i64));
     let no_horizontal_pad = pl == 0 && last_h_tap.is_some_and(|t| t >= 0 && t < iw as i64);
+    // The two stride planes also support FP32 activations. Amortize
+    // staging over at least one complete eight-channel MMA fragment.
     let can_use_subgroup_tile = supports_subgroup
-        && (sw == 1 || (packed_input && sw == 2 && kw <= 3 && ow <= (i32::MAX - 96) / 2))
+        && (sw == 1
+            || ((packed_input || ic >= 8) && sw == 2 && kw <= 3 && ow <= (i32::MAX - 96) / 2))
         && dw == 1
         && (1..=12).contains(&kw)
         && (0..=i32::MAX - 32).contains(&pl)
@@ -1806,7 +1844,7 @@ pub(crate) fn emit_graph_conv3d_half(
     let [batch, ic, _, _] = input.shape();
     let supports_tensor_ops = builder.supports_tensor_ops()?;
     let program = build_conv3d_half_program(
-        supports_subgroup,
+        supports_subgroup && stride_tile_fits(strides[2], builder.max_workgroup_bytes()?),
         supports_tensor_ops,
         false,
         batch,
