@@ -23,14 +23,18 @@ pub struct SwitchEstimate {
     pub setup_ns: u64,
     /// Effective end-to-end throughput, including any packing.
     pub copy_bytes_per_second: NonZeroU64,
-    /// Peak additional Host bytes beyond copied payload and transfer scratch.
-    /// Include reserved capacity, padding, private writes and execution workspace.
-    pub extra_host_bytes: u64,
+    /// Additional Host headroom for execution, private writes and overhead.
+    /// Exclude the receiving cut and temporary transfer storage priced below.
+    pub execution_host_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwitchQuote {
+    /// Logical bytes moved, used only to price conversion time.
     pub copy_bytes: u64,
+    /// Receiving storage, including capacity and padding.
+    pub retained_bytes: u64,
+    /// Peak transfer scratch, including store-private workspace.
     pub staging_bytes: u64,
     pub peak_host_bytes: u128,
     pub conversion_ns: u128,
@@ -46,11 +50,12 @@ impl SwitchBudget {
         self,
         estimate: SwitchEstimate,
         copy_bytes: u64,
+        retained_bytes: u64,
         staging_bytes: u64,
     ) -> SwitchQuote {
-        let peak_host_bytes = u128::from(copy_bytes)
+        let peak_host_bytes = u128::from(retained_bytes)
             + u128::from(staging_bytes)
-            + u128::from(estimate.extra_host_bytes);
+            + u128::from(estimate.execution_host_bytes);
         // A u64 payload scaled by 1e9 and u64 timings scaled by a u32
         // horizon both fit in i128. Round transfer time against switching.
         let conversion_ns = (u128::from(copy_bytes) * 1_000_000_000)
@@ -62,6 +67,7 @@ impl SwitchBudget {
             - conversion_ns as i128;
         SwitchQuote {
             copy_bytes,
+            retained_bytes,
             staging_bytes,
             peak_host_bytes,
             conversion_ns,
@@ -194,17 +200,21 @@ mod tests {
             turn_ns: 7.try_into().unwrap(),
             setup_ns: 4,
             copy_bytes_per_second: 2_000_000_000.try_into().unwrap(),
-            extra_host_bytes: 5,
+            execution_host_bytes: 5,
         };
-        let tie = budget.quote(offer, 5, 2);
+        let tie = budget.quote(offer, 5, 5, 2);
         assert_eq!((tie.conversion_ns, tie.savings_ns), (3, 5));
         assert!(!tie.eligible);
         offer.setup_ns -= 1;
-        assert!(budget.quote(offer, 5, 2).eligible);
-        assert!(!budget.quote(offer, 5, 3).eligible);
+        assert!(budget.quote(offer, 5, 5, 2).eligible);
+        assert!(!budget.quote(offer, 5, 5, 3).eligible);
+        let padded = budget.quote(offer, 5, 6, 2);
+        assert_eq!(padded.peak_host_bytes, 13);
+        assert_eq!(padded.conversion_ns, tie.conversion_ns);
+        assert!(!padded.eligible);
         offer.copy_bytes_per_second = NonZeroU64::MIN;
-        offer.extra_host_bytes = u64::MAX;
-        let huge = budget.quote(offer, u64::MAX, u64::MAX);
+        offer.execution_host_bytes = u64::MAX;
+        let huge = budget.quote(offer, u64::MAX, u64::MAX, u64::MAX);
         assert_eq!(huge.peak_host_bytes, 3 * u128::from(u64::MAX));
         assert!(huge.savings_ns < 0 && !huge.eligible);
     }

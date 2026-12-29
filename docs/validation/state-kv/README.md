@@ -658,7 +658,13 @@ The [placement tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/sl
 use synthetic times and a real mixed state transfer. Stay paged at break-even,
 reject insufficient headroom and retry after a denied allocation. Replace
 a one-row import offer with a full pair between planning and execution.
-Reject the extra staging before import. On a successful switch compare
+Reject both additional staging and an increased storage charge before
+import. For the same 40 B logical transfer, check a 40 B dense cut and
+a 56 B paged cut. Include 8 B of execution headroom and verify that only
+dense fits a 48 B limit. Check a 256 B contiguous bank with no live rows
+and a shared history with no new KV charge. Compare independent paged
+roots with the [actual Host ledger](../../../crates/nxrt-engine/src/managed/storage.rs)
+across empty, partial and full pages. On a successful switch compare
 the output and both histories with dense execution. Keep the old pages
 until the last checkpoint drops.
 

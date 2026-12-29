@@ -2579,13 +2579,31 @@ let (committed, outputs) = plan.run(inputs, control)?;
 `SwitchBudget` gives remaining turns including this one, current time per
 turn, a minimum saving and additional Host headroom with existing pins live.
 `SwitchEstimate` supplies a candidate time per turn, setup cost, effective
-copy rate and additional Host bytes. Include unused capacity, packing,
-private writes and workspace in those additional bytes. The resume plan
-supplies logical copy bytes and peak provisional KV bytes across slots.
+copy rate and `execution_host_bytes`. Budget for private writes, future
+growth, allocator overhead and execution workspace there. Leave storage
+and scratch for the transfer itself to `WorkflowHandoff::host_footprint`.
+The same query on `StateMigration` prices a single bare graph value.
+
+- `copy_bytes` drives conversion time. It counts only logical payloads.
+- `retained_bytes` covers migrated slots, tensor carries and retained outputs
+  copied across scopes. A shared owner adds no slot storage. Dense values
+  use live bytes. A contiguous store charges full capacity even for an empty
+  import. Paged stores charge all occupied pages including a partial tail.
+  A fresh managed root reserves at least one page. The bound conservatively
+  charges occupied pages even if a pool has already funded spare pages.
+- `staging_bytes` is the maximum over serial slot imports. For each slot add
+  transfer tensors and private import scratch such as a multi-head gather
+  row. `kv_staging_bytes()` alone counts only temporary KV tensors.
+
+Custom stores implement `KvRowStore::import_footprint` to give bounds on
+retained storage and private scratch for this geometry. Include the largest
+scratch of any supported route. Session adds its own transfer tensors.
+An unknown bound makes `consider` return an error without displacing a
+previous offer. Callers can still make an explicit, governed transfer.
 
 ```text
 net saving = turns × (current time − candidate time) − setup − ceil(copy time)
-peak extra = copy bytes + KV staging + additional Host bytes
+peak extra = retained_bytes + staging_bytes + execution_host_bytes
 ```
 
 Require a strict gain over the margin and a peak within headroom. Choose
@@ -2595,7 +2613,7 @@ turns even a 56 ns copy leaves 104 ns. These are illustrative inputs.
 
 Use distinct labels and route the next call by the committed label.
 `None` means the incumbent ran this turn. A quote reserves nothing.
-Recheck copy and staging bounds before moving and enforce actual grants
+Recheck copy, retained and staging bounds before moving and enforce grants
 during execution. Failure leaves the source in charge. Retry explicitly
 from that cut. The caller owns telemetry and isolation policy.
 

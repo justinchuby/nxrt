@@ -224,6 +224,7 @@ from the graph's history requirements.
 | --- | --- |
 | Save a managed generation session across restarts | `Engine::write_workflow_session_state` and `restore_workflow_session_state` as above |
 | Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
+| Compare storage choices before the next tensor turn | [Workflow placement](#compare-storage-before-moving-a-tensor-workflow) |
 | Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
 | Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
 | Save a Native decode-core session | [Native decoder files](../NATIVE_SESSION_STATE.md) |
@@ -267,6 +268,54 @@ budget leaves both sessions intact.
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=managed_handoff_prices_real_rows_and_preserves_forks \
+  --test_output=all --nocache_test_results
+```
+
+### Compare storage before moving a tensor workflow
+
+Use `ManagedWorkflow::placement` with authorized loads of the same
+checkpoint-enabled package. The caller supplies comparable time estimates
+and Host headroom while the current state stays live. NXRT prices the
+actual state at this turn. The example uses synthetic timings.
+
+```rust
+use nxrt_engine::{GenerationControl, managed::{SwitchBudget, SwitchEstimate}};
+
+let budget = SwitchBudget {
+    turns: 4.try_into()?,
+    current_turn_ns: 100.try_into()?,
+    min_savings_ns: 0,
+    host_headroom: 48,
+};
+let estimate = SwitchEstimate {
+    turn_ns: 60.try_into()?,
+    setup_ns: 0,
+    copy_bytes_per_second: 1_000_000_000.try_into()?,
+    execution_host_bytes: 8,
+};
+let mut plan = source.placement(&mut state, budget)?;
+let first = plan.consider("dense", &mut dense, estimate)?;
+let padded = plan.consider("paged", &mut paged, estimate)?;
+assert!(first.eligible && !padded.eligible);
+let (chosen, outputs) = plan.run(inputs, GenerationControl::new())?;
+```
+
+In this fixture both moves copy 40 bytes. Dense storage needs 40 bytes
+plus 8 for execution. A partially filled page takes the paged candidate
+to 56 bytes plus 8. Only dense fits the 48-byte budget. Count future
+growth, private writes and execution overhead in `execution_host_bytes`.
+NXRT includes destination capacity and transfer scratch separately in
+`peak_host_bytes`. See [the accounting rules](../architecture/STATE_OPERATORS.md#when-is-a-move-worth-it).
+
+Use `chosen` to route the following turn. `None` keeps the source.
+A quote reserves no memory. If the move fails, the original state
+remains committed and you can replan. The [placement tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
+also exercise a shared owner, a denied grant and a changed storage offer.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::workflow::package::mixed::placement:: \
   --test_output=all --nocache_test_results
 ```
 
