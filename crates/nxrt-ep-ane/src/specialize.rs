@@ -601,6 +601,9 @@ impl Compiler<'_> {
                 let zero = scalar(b, 0.)?;
                 Ok(b.select(&b.not_equal(&x, &zero)?, &scalar(b, 1.)?, &zero)?)
             }
+            "Cast" if casts_to_fp32(n) && x.data_type() == ane::DataType::Bool => {
+                Ok(b.select(&x, &scalar(b, 1.)?, &scalar(b, 0.)?)?)
+            }
             "Cast" if projection::bf16_round_trip(g, n, out) => projection::round_bf16(b, &x),
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
@@ -1354,7 +1357,8 @@ fn private_comparison(g: &Graph, n: &Node, out: ValueId) -> bool {
         && g.uses(out).iter().all(|&(user, slot)| {
             let consumer = g.node(user);
             slot == 0
-                && consumer.op_type == "Where"
+                && (consumer.op_type == "Where"
+                    || (consumer.op_type == "Cast" && casts_to_fp32(consumer)))
                 && consumer
                     .output_values()
                     .all(|v| g.value(v).dtype() == DataType::Float32)
