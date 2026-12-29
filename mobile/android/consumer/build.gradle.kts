@@ -19,6 +19,7 @@ android {
     }
     flavorDimensions += "sdk"
     productFlavors {
+        create("genai") { dimension = "sdk" }
         create("core") { dimension = "sdk" }
         create("hub") { dimension = "sdk" }
         create("text") { dimension = "sdk" }
@@ -26,6 +27,10 @@ android {
     }
     sourceSets["hub"].java.srcDir("src/hubChecks/kotlin")
     sourceSets["text"].java.srcDir("src/textChecks/kotlin")
+    sourceSets["genai"].apply {
+        java.srcDirs("src/hubChecks/kotlin", "src/textChecks/kotlin")
+        assets.srcDir("src/hub/assets")
+    }
     sourceSets["hubText"].apply {
         java.srcDirs("src/hubChecks/kotlin", "src/textChecks/kotlin")
         assets.srcDir("src/hub/assets")
@@ -43,6 +48,7 @@ android {
 
 dependencies {
     val version = providers.gradleProperty("sdkVersion").get()
+    add("genaiImplementation", "ai.nxrt:nxrt-genai:$version")
     add("coreImplementation", "ai.nxrt:nxrt-core:$version")
     add("textImplementation", "ai.nxrt:nxrt-text:$version")
     add("hubTextImplementation", "ai.nxrt:nxrt-hub-text:$version")

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 repo="$PWD/build/maven"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-for variant in core hub text hubText; do
+for variant in core hub text hubText genai; do
     artifact=${variant/hubText/hub-text}
     test -s "$repo/ai/nxrt/nxrt-$artifact/$version/nxrt-$artifact-$version.aar" || {
         echo "Missing nxrt-$artifact $version. Run mobile/android/stage-maven.sh first." >&2
@@ -18,9 +18,12 @@ mkdir -p "$work/src/main/assets" "$work/src/hub/assets" build/consumer
 cp ../native/{relu,history,accumulator}.onnx.textproto "$work/src/main/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/main/assets/"
 cp ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
+mkdir -p "$work/src/genai/assets/tiny-llm"
+cp ../native/generation.nxrtpackage "$work/src/genai/assets/"
+cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/main/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
-for variant in core hub text hubText; do
+for variant in core hub text hubText genai; do
     artifact=${variant/hubText/hub-text}
     apk="build/consumer/$variant.apk"
     cp "$work/build/outputs/apk/$variant/release/consumer-$variant-release.apk" "$apk"

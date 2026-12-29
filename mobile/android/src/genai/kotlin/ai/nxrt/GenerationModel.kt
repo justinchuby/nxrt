@@ -1,0 +1,148 @@
+package ai.nxrt
+
+import java.io.Closeable
+import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+
+sealed interface GenerationEvent {
+    data class Token(val id: UInt, val text: String) : GenerationEvent
+    data class Finished(val reason: FinishReason) : GenerationEvent
+    enum class FinishReason { MAX_TOKENS, EOS, STOP_SEQUENCE, LENGTH, INDENTATION_LIMIT,
+        PREDICTION_TIME_LIMIT, TOOL_CALLS, OTHER }
+}
+
+/** Owns a decoder on a private native thread. Close with use {}. */
+class GenerationModel private constructor() : Closeable {
+    private val owner = Executors.newSingleThreadExecutor { task ->
+        Thread(null, task, "NXRT generation", 8L * 1024 * 1024)
+    }
+    private val dispatcher = owner.asCoroutineDispatcher()
+    private val closed = CompletableDeferred<Unit>()
+    private var closing = false
+    private var active: Turn? = null
+    private var engine = 0L // Owner thread only.
+
+    companion object {
+        suspend fun load(file: File): GenerationModel {
+            val path = file.absolutePath.utf8("Model path")
+            val model = GenerationModel()
+            try {
+                withContext(model.dispatcher) { model.engine = GenerationNative.open(path) }
+                return model
+            } catch (error: Throwable) {
+                model.close()
+                throw error
+            }
+        }
+    }
+
+    /** Cold flow. Each collection starts a new turn and only one can run at once. */
+    fun generate(prompt: String, maxNewTokens: Int = 128): Flow<GenerationEvent> = flow {
+        require(maxNewTokens > 0) { "Use a positive maxNewTokens for text generation" }
+        val input = prompt.encodeToByteArray(throwOnInvalidSequence = true)
+        val turn = Turn()
+        coroutineScope {
+            val producer = synchronized(this@GenerationModel) {
+                check(!closing) { "Generation model closed. Load a new model." }
+                check(active == null) { "Generation in progress. Finish the active collection first." }
+                active = turn
+                launch(dispatcher) {
+                    turn.run(engine, input, maxNewTokens)
+                }
+            }
+            try {
+                for (event in turn.events) {
+                    emit(event)
+                    if (event is GenerationEvent.Token) turn.demand.send(Unit)
+                }
+            } finally {
+                turn.cancel()
+                synchronized(this@GenerationModel) { active = null }
+                producer.cancel()
+            }
+        }
+    }
+
+    /** Stop delivery immediately. Destruction runs after native generation returns. */
+    @Synchronized
+    override fun close() {
+        if (closing) return
+        closing = true
+        active?.cancel()
+        owner.execute {
+            if (engine != 0L) GenerationNative.close(engine)
+            closed.complete(Unit)
+        }
+        dispatcher.close()
+    }
+
+    suspend fun awaitClosed() = closed.await()
+}
+
+private class Turn {
+    val events = Channel<GenerationEvent>(Channel.RENDEZVOUS)
+    val demand = Channel<Unit>(Channel.RENDEZVOUS)
+    private var request = 0L
+    private var stopped = false
+
+    @Synchronized
+    fun cancel() {
+        stopped = true
+        if (request != 0L) GenerationNative.cancel(request)
+        events.cancel()
+        demand.cancel()
+    }
+
+    // Called synchronously on the native owner. An event cannot be followed
+    // by another forward pass until downstream emit returns.
+    fun receive(id: Int, bytes: ByteArray): Boolean = try {
+        runBlocking {
+            events.send(GenerationEvent.Token(id.toUInt(), bytes.decodeToString(throwOnInvalidSequence = true)))
+            demand.receive()
+        }
+        true
+    } catch (_: CancellationException) {
+        false
+    }
+
+    suspend fun run(engine: Long, input: ByteArray, limit: Int) {
+        try {
+            val handle = synchronized(this) {
+                if (stopped) return
+                GenerationNative.request(engine).also { request = it }
+            }
+            val result = try {
+                GenerationNative.stream(engine, handle, input, limit, this)
+            } finally {
+                synchronized(this) { request = 0 }
+                GenerationNative.release(handle)
+            }
+            if (result == null) throw CancellationException("Generation cancelled")
+            val reason = GenerationEvent.FinishReason.valueOf(result.decodeToString())
+            events.send(GenerationEvent.Finished(reason))
+            events.close()
+        } catch (error: Throwable) {
+            events.close(error)
+        }
+    }
+}
+
+private object GenerationNative {
+    init { System.loadLibrary("nxrt_jni") }
+    external fun open(path: ByteArray): Long
+    external fun request(engine: Long): Long
+    external fun cancel(handle: Long)
+    external fun stream(engine: Long, handle: Long, input: ByteArray, limit: Int, sink: Turn): ByteArray?
+    external fun release(handle: Long)
+    external fun close(engine: Long)
+}

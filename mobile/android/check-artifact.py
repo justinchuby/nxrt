@@ -18,11 +18,14 @@ def library(path, folder):
         if folder == "jni":
             jar = archive.read("classes.jar")
             with zipfile.ZipFile(io.BytesIO(jar)) as classes:
+                has_generation = "ai/nxrt/GenerationNative.class" in classes.namelist()
+                if has_generation != (variant == "genai"):
+                    sys.exit(f"{path}: unexpected generation binding inventory")
                 has_hub = "ai/nxrt/HubNative.class" in classes.namelist()
                 has_text = "ai/nxrt/TextNative.class" in classes.namelist()
-                if has_text != (variant in ("text", "hubText")):
+                if has_text != (variant in ("text", "hubText", "genai")):
                     sys.exit(f"{path}: unexpected Text binding inventory")
-                if has_hub != (variant in ("hub", "hubText")):
+                if has_hub != (variant in ("hub", "hubText", "genai")):
                     sys.exit(f"{path}: unexpected Hub binding inventory")
             check_jni(variant, jar, data)
         return data
