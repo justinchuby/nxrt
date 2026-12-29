@@ -145,6 +145,54 @@ class PlaygroundTest {
         transcribeAndRemove()
     }
 
+    @Test fun storyInputs() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Download TinyStories").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        fun tap(text: String) {
+            val action = hasText(text) and isEnabled() and hasClickAction()
+            ui.waitUntil(90000) { ui.onAllNodes(action).fetchSemanticsNodes().size == 1 }
+            ui.onNode(action).performScrollTo().performClick()
+        }
+        fun generate(expected: String) {
+            waitForText("Generate story")
+            ui.onNode(hasSetTextAction() and hasText(expected)).assertExists()
+            ui.onNodeWithText("Prefill run", substring = true).assertDoesNotExist()
+            tap("Generate story")
+            ui.waitUntil(45000) {
+                ui.onAllNodesWithText("Prefill run", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            val result = ui.onNode(hasText(expected, substring = true) and !hasSetTextAction())
+                .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].single().text
+            check(result.startsWith(expected) && result.length > expected.length)
+        }
+        tap("Download TinyStories")
+        waitForText("Generate story", 90000)
+        tap("Add model")
+        tap("Download MobileNetV2")
+        tap("Try sample photo")
+        waitForText("Use top label in story", 45000)
+        val labels = ui.onNode(hasText("cat ·", substring = true) or hasText("tabby", substring = true))
+            .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].single().text
+        tap("Use top label in story")
+        generate("Once upon a time, there was a " + labels.substringBefore(" ·"))
+        tap("Add model")
+        tap("Download NeMo")
+        tap("Transcribe sample")
+        waitForText("where is my brother now", 45000)
+        tap("Use transcript in story")
+        generate("where is my brother now")
+        for (count in 3 downTo 1) {
+            waitForText("Library (" + count + ")")
+            tap("Delete from Models")
+        }
+        waitForText("Download TinyStories")
+    }
+
     @Test fun speech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

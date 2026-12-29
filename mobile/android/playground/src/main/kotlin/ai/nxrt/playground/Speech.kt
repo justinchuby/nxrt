@@ -130,7 +130,8 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
 }
 
 @Composable
-internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
+                      openStory: ((String) -> Unit)?, start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     var transcript by remember { mutableStateOf<Transcript?>(null) }
     var credits by remember { mutableStateOf(false) }
@@ -155,6 +156,13 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     OutlinedButton({ picker.launch(arrayOf("audio/*")) }, enabled = idle) { Text("Choose WAV") }
     transcript?.let {
         Text(it.text.ifEmpty { "No speech detected" })
+        if (it.text.isNotBlank()) {
+            if (openStory != null) {
+                Button({ openStory(it.text) }, enabled = idle) { Text("Use transcript in story") }
+            } else {
+                Text("Install TinyStories first to continue the transcript as fiction.")
+            }
+        }
         Text(it.timing.summary())
         Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.",
             style = MaterialTheme.typography.bodySmall)

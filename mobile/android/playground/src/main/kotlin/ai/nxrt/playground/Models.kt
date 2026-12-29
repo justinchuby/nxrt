@@ -360,6 +360,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var pending by remember { mutableStateOf<List<Downloads.Item>>(emptyList()) }
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
     var selectedEntry by remember { mutableStateOf<Entry?>(null) }
+    var storyPrompt by remember { mutableStateOf("Once upon a time") }
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
@@ -370,7 +371,10 @@ internal fun Models(lifecycle: Lifecycle) {
     var report by remember { mutableStateOf<Measurement?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) job?.cancel()
+            if (event == Lifecycle.Event.ON_STOP) {
+                job?.cancel()
+                storyPrompt = ""
+            }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
@@ -379,6 +383,7 @@ internal fun Models(lifecycle: Lifecycle) {
 
     fun select(entry: Entry?) {
         selectedEntry = entry
+        storyPrompt = "Once upon a time"
         weights = null
         dimensions.clear()
         plan = null
@@ -538,8 +543,8 @@ internal fun Models(lifecycle: Lifecycle) {
     val transfer by library.transfer.collectAsState()
     val idle = job == null
     val scroll = rememberScrollState()
-    LaunchedEffect(plan?.descriptor) {
-        if (plan != null) scroll.scrollTo(0)
+    LaunchedEffect(plan?.descriptor, selectedEntry?.root) {
+        if (plan != null || selectedEntry != null) scroll.scrollTo(0)
     }
     @Composable
     fun ModelContent() = Column(
@@ -624,7 +629,9 @@ internal fun Models(lifecycle: Lifecycle) {
         }
         if (slot != null) {
             if (slot.source == stories.model.url.toString()) {
-                key(slot.root) { StoryLab(stories, slot.root, lifecycle, idle, { useModel(slot, it) }) }
+                key(slot.root) {
+                    StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
+                }
             }
             Text(slot.label)
             slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -646,11 +653,17 @@ internal fun Models(lifecycle: Lifecycle) {
                     key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
                 }
             }
+            val openStory: ((String) -> Unit)? = items.find { it.source == stories.model.url.toString() }?.let { destination ->
+                { text ->
+                    select(destination)
+                    storyPrompt = text
+                }
+            }
             if (slot.source == speech.url.toString()) {
-                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, { useModel(slot, it) }) }
+                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
             if (slot.source == vision.url.toString()) {
-                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, { useModel(slot, it) }) }
+                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {

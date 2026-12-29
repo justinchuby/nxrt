@@ -117,6 +117,7 @@ struct SpeechLab: View {
   let pin: HubArtifact
   let root: URL
   let admission: HostAdmission
+  let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var picker = false
   @State private var transcript: Transcript?
@@ -131,6 +132,13 @@ struct SpeechLab: View {
       if let transcript {
         Text(transcript.text.isEmpty ? "No speech detected" : transcript.text).textSelection(.enabled)
           .accessibilityIdentifier("transcript")
+        if !transcript.text.isEmpty {
+          if let openStory {
+            Button("Use transcript in story") { openStory(transcript.text) }
+          } else {
+            Text("Install TinyStories first to continue the transcript as fiction.").font(.footnote)
+          }
+        }
         Text(transcript.timing.summary).monospacedDigit().accessibilityIdentifier("speechTiming")
         Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.")
           .font(.footnote)

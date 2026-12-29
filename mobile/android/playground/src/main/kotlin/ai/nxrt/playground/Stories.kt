@@ -90,16 +90,14 @@ internal class Stories(context: Context) {
 
 @Composable
 internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: Boolean,
-                      start: (suspend () -> Unit) -> Unit) {
+                      prompt: String, updatePrompt: (String) -> Unit, start: (suspend () -> Unit) -> Unit) {
     val host = LocalAdmission.current
-    var prompt by remember { mutableStateOf("Once upon a time") }
     var timing by remember { mutableStateOf<StreamTiming?>(null) }
     var story by remember { mutableStateOf("") }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 story = ""
-                prompt = ""
                 timing = null
             }
         }
@@ -111,7 +109,7 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         return
     }
     Text("TinyStories · CPU · up to 32 new tokens")
-    OutlinedTextField(prompt, { prompt = it; story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
+    OutlinedTextField(prompt, { updatePrompt(it); story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
     Button({
         val input = prompt
         start {

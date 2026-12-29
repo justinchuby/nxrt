@@ -134,6 +134,18 @@ remain open.
    and its tokenizer together (16 MB). Review the linked model card first.
    Tap **Generate story** to continue an English prompt offline. Use **Cancel**
    to stop between steps. See the [generation recipe](catalog/README.md#story-completion).
+
+   **Use a photo or recording as a starting point.** Install TinyStories
+   with its tokenizer first. Choose **Add model** to install MobileNetV2
+   or NeMo, or open either one from **Library**. After classification,
+   choose **Use top label in story**. After transcription, choose
+   **Use transcript in story**. Review or edit the English prompt, then
+   choose **Generate story**. Shorten prompts longer than 64 tokens.
+   Both steps run locally after installation. Only the top class name
+   or the transcript goes into the prompt. TinyStories generates fiction
+   and has no access to pixels or audio. It cannot verify a caption or
+   answer a spoken question reliably. No generation runs on selection,
+   and no prompt is saved to the library.
 8. In **Models**, choose **Add text generation example**, **Inspect model**, then
    **Generate up to 128 tokens**. The [synthetic decoder](native/chat.nxrtpackage)
    replies `reply` to `hello`. Send `hello hello` next and it replies `reply`
@@ -463,11 +475,15 @@ and after relaunch (iOS) or activity recreation (Android), then remove the
 download. The photo test downloads MobileNetV2, checks for a cat label in the
 top three on the bundled sample, then deletes the model. The speech test expects
 “where is my brother now” on the bundled WAV. The story test checks the first six generated tokens.
+The live story input test (`testStoryInputs` on iOS, `storyInputs` on
+Android) installs all three models, checks both editable prompts against
+the source results, verifies that both continuations add text and removes
+the installations. Allow about 57 MB of downloads plus staging space.
 Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
 settings. The external weights test downloads a pinned
 [MNIST graph and sidecar](https://huggingface.co/wenyun/cnn-mnist-digit-recognition/tree/70e94ef5c4153fc0490cb0d424c35c435b46a65c)
-and checks the output shape after reopening the library. Verify all eleven
+and checks the output shape after reopening the library. Verify the intended
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -497,7 +513,7 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```
 
-Omit the liveHub property to skip the seven network tests. The app and UI runner must
+Omit the liveHub property to skip the network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 

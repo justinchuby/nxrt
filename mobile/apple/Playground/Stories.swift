@@ -99,7 +99,7 @@ struct StoryLab: View {
   let root: URL
   let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
-  @State private var prompt = "Once upon a time"
+  @Binding var prompt: String
   @State private var story = ""
   @State private var timing: StreamTiming?
   @Environment(\.scenePhase) private var phase
@@ -126,6 +126,6 @@ struct StoryLab: View {
         Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
       }
     }
-    .onChange(of: phase) { if $0 == .background { story = ""; prompt = ""; timing = nil } }
+    .onChange(of: phase) { if $0 == .background { story = ""; timing = nil } }
   }
 }
