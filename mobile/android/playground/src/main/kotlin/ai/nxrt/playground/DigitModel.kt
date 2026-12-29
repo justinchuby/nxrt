@@ -29,9 +29,9 @@ internal class DigitModel(entry: JSONObject, private val directory: File) {
         artifact.download(directory) { context.ensureActive() }
     }
 
-    fun classify(pixels: FloatArray): Int {
+    fun classify(pixels: FloatArray, host: ai.nxrt.HostAdmission? = null): Int {
         checkLocal()
-        return Session.open(file.absolutePath).use { session ->
+        return Session.open(file.absolutePath, admission = host).use { session ->
             val image = Tensor.floats(longArrayOf(1, 1, 28, 28), pixels)
             val logits = session.run(mapOf(input to image), listOf(output)).getValue(output)
             val scores = logits.toFloatArray()

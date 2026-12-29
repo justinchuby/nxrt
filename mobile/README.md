@@ -122,6 +122,32 @@ Repository search, multi-file installs, managed workflows from
 [Hub](https://github.com/justinchuby/nxrt/issues/6384) and
 [Playground](https://github.com/justinchuby/nxrt/issues/6386).
 
+## Playground resource policy
+
+All Playground inference sessions in one scene or activity share the
+[optional host grant](native/README.md#optional-host-admission). The host
+uses these example limits. The SDK leaves them to the embedding application.
+
+| Signal | New native loads, initializations and runs |
+| --- | --- |
+| Background or stopped activity | No admission. Cancel producers at call boundaries. |
+| Foreground, low power or serious thermal pressure | One concurrent call. Android thermal hints require API 29+. |
+| Foreground, no reported constraints for 10 seconds | Up to two concurrent calls. |
+| Memory warning | Retire the grant, drop the demo screens and require **Start fresh**. |
+
+Already admitted calls can finish. The limit counts calls across sessions,
+independently of the number of CPU threads used by a kernel. No grant
+measures RAM or promises immediate reclamation. Inputs, results and saved
+branches are transient. The application never replays them after a warning.
+Committed models remain in the offline library. A new scene or activity
+after process loss starts with no in-memory checkpoint.
+
+The memory test injects the iOS notification through a Debug-only control
+and calls the Android trim callback. It saves a branch, applies pressure
+and checks that a fresh session starts from its initial state. Android's
+UI-hidden signal alone does not indicate memory pressure. Exercise physical
+pressure, OS termination, throttling and battery saver separately on devices.
+
 ## Validation
 
 Run host checks first, then build device targets. Test repeat inference,
@@ -139,7 +165,7 @@ top three on the bundled sample, then deletes the model. The speech test expects
 “where is my brother now” on the bundled WAV. The story test checks the first six generated tokens.
 Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
-settings. Verify all seven
+settings. Verify all eight
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -234,8 +260,11 @@ Cancel or background the Models screen to stop submitting further passes.
 Already running native work may finish before teardown. Partial comparisons
 are discarded. Normal **Run locally** performs one run without timing.
 **Share diagnostics** opens the system share sheet with a versioned
-`nxrt.mobile.run.v1` JSON report. It contains platform, OS and runtime version,
-five durations and the session counters. It omits paths, repository and graph
+`nxrt.mobile.run.v2` JSON report. It contains platform, OS and runtime version,
+five durations and the session counters. The before and after snapshots
+record the native call limit, power saver and the OS thermal category.
+These two samples cannot prove sustained performance or rule out an
+intermediate throttling event. The report omits paths, repository and graph
 names, input values, outputs and credentials. No upload happens automatically.
 
 ## Inspect an installation before downloading

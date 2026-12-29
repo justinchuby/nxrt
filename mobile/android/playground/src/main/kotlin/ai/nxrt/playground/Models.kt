@@ -205,10 +205,37 @@ private fun preview(outputs: Map<String, Tensor>): String = outputs.entries.join
 }
 
 // Only this allowlisted payload can reach the system share sheet.
-private class Measurement(val session: SessionDiagnostics, val samples: List<Long>) {
+private class HostConditions(context: Context, host: ai.nxrt.HostAdmission) {
+    private val callLimit = host.snapshot().limit
+    private val lowPower: Boolean
+    private val thermal: String
+
+    init {
+        val power = context.getSystemService(android.os.PowerManager::class.java)
+        lowPower = power.isPowerSaveMode
+        thermal = if (Build.VERSION.SDK_INT < 29) "unavailable" else when (power.currentThermalStatus) {
+            android.os.PowerManager.THERMAL_STATUS_NONE -> "none"
+            android.os.PowerManager.THERMAL_STATUS_LIGHT -> "light"
+            android.os.PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+            android.os.PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+            android.os.PowerManager.THERMAL_STATUS_CRITICAL -> "critical"
+            android.os.PowerManager.THERMAL_STATUS_EMERGENCY -> "emergency"
+            android.os.PowerManager.THERMAL_STATUS_SHUTDOWN -> "shutdown"
+            else -> "unavailable"
+        }
+    }
+
+    fun json() = JSONObject().put("callLimit", callLimit).put("lowPower", lowPower).put("thermal", thermal)
+    fun summary() = "$thermal · low power ${if (lowPower) "on" else "off"} · call limit $callLimit"
+}
+
+private class Measurement(val session: SessionDiagnostics, val samples: List<Long>,
+                          val before: HostConditions, val after: HostConditions) {
     fun json() = JSONObject().apply {
-        put("schema", "nxrt.mobile.run.v1")
+        put("schema", "nxrt.mobile.run.v2")
         put("platform", "Android")
+        put("before", before.json())
+        put("after", after.json())
         put("osVersion", Build.VERSION.RELEASE)
         put("runtime", Session.runtimeVersion)
         put("samplesNanoseconds", JSONArray(samples))
@@ -240,12 +267,15 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
             Kernel hits ${session.cacheHits} · misses ${session.cacheMisses} · prebound ${session.prebindHits}
             Activation plan $activation
             Process peak unavailable
+            Before · ${before.summary()}
+            After · ${after.summary()}
         """.trimIndent()
     }
 }
 
 @Composable
 internal fun Models(lifecycle: Lifecycle) {
+    val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
     val stories = remember { Stories(context) }
@@ -340,7 +370,8 @@ internal fun Models(lifecycle: Lifecycle) {
         val (signature, text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
             ensureActive()
-            Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement).use { session ->
+            val before = if (measure) HostConditions(context, host) else null
+            Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement, admission = host).use { session ->
                 ensureActive()
                 val plan = session.placement()
                 val route = if (plan.mixed) "Mixed devices" else "Device · ${plan.device}:${plan.deviceIndex}"
@@ -363,7 +394,9 @@ internal fun Models(lifecycle: Lifecycle) {
                     }
                     if (index == count - 1) text = "$route$detail\n${preview(outputs)}"
                 }
-                Triple(signature, text, last?.let { Measurement(it, samples) })
+                Triple(signature, text, last?.let {
+                    Measurement(it, samples, checkNotNull(before), HostConditions(context, host))
+                })
             }
         }
         ports = signature

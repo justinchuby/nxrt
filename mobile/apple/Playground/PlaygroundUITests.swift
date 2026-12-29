@@ -92,6 +92,7 @@ extension PlaygroundUITests {
     if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
     XCTAssertTrue(timings.waitForExistence(timeout: 10), app.debugDescription)
     XCTAssertTrue(timings.label.contains("cpu · 5 runs"))
+    XCTAssertTrue(timings.label.contains("call limit"))
     library.tap()
     XCTAssertTrue(app.navigationBars["Saved models"].waitForExistence(timeout: 5), app.debugDescription)
     app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "relu.onnx.textproto ·")).firstMatch.tap()
@@ -231,5 +232,26 @@ extension PlaygroundUITests {
     if !app.buttons["Delete from Models"].isHittable { app.swipeUp() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testMemoryWarning() {
+    let app = XCUIApplication()
+    app.launchArguments += ["-testMemoryWarning"]
+    app.launch()
+    app.tabBars.buttons["State Lab"].tap()
+    XCTAssertTrue(app.staticTexts["Step 0 · 3"].waitForExistence(timeout: 8))
+    app.buttons["Add 2"].tap()
+    XCTAssertTrue(app.staticTexts["Step 1 · 5"].waitForExistence(timeout: 8))
+    app.buttons["Save branch"].tap()
+    XCTAssertTrue(app.staticTexts["Saved · Step 1 · 5"].waitForExistence(timeout: 8))
+    app.buttons["Simulate memory warning"].tap()
+    XCTAssertTrue(app.staticTexts["Inference paused"].waitForExistence(timeout: 8))
+    app.buttons["Start fresh"].tap()
+    app.tabBars.buttons["State Lab"].tap()
+    XCTAssertTrue(app.staticTexts["Step 0 · 3"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.buttons["Restore branch"].isEnabled)
   }
 }

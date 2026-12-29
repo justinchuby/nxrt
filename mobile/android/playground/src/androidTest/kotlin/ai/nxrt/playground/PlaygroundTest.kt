@@ -16,6 +16,28 @@ class PlaygroundTest {
         ui.waitUntil(timeout) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
     }
 
+    @Suppress("DEPRECATION")
+    @Test fun memoryWarning() {
+        ui.onNodeWithText("State Lab").performClick()
+        waitForText("Step 0 · 3")
+        ui.onNodeWithText("Add 2").performScrollTo().performClick()
+        waitForText("Step 1 · 5")
+        ui.onNodeWithText("Save branch").performScrollTo().performClick()
+        waitForText("Saved · Step 1 · 5")
+        ui.activityRule.scenario.onActivity {
+            it.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        }
+        waitForText("Saved · Step 1 · 5")
+        ui.activityRule.scenario.onActivity {
+            it.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        }
+        waitForText("Inference paused")
+        ui.onNodeWithText("Start fresh").performClick()
+        ui.onNodeWithText("State Lab").performClick()
+        waitForText("Step 0 · 3")
+        ui.onNodeWithText("Restore branch").assertIsNotEnabled()
+    }
+
     @Test fun stateLab() {
         fun press(label: String, expected: String) {
             ui.onNodeWithText(label).performScrollTo().performClick()
@@ -179,6 +201,7 @@ class PlaygroundTest {
         ui.waitUntil(15000) {
             ui.onAllNodesWithText("cpu · fallback · 5 runs", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
+        ui.onNodeWithText("call limit", substring = true).assertExists()
         click("Library (2)")
         ui.onNodeWithText("relu.onnx.textproto ·", substring = true).performClick()
         ui.onNodeWithText("Share diagnostics").assertDoesNotExist()

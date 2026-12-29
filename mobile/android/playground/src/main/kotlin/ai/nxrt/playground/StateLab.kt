@@ -93,7 +93,7 @@ private suspend fun drive(
 }
 
 private suspend fun runGraph(
-    context: Context, graph: Graph, actions: Channel<Action>,
+    context: Context, graph: Graph, actions: Channel<Action>, host: ai.nxrt.HostAdmission,
     display: (String, String?, Boolean, String?) -> Unit
 ) {
     val file = File.createTempFile("state", ".onnx.textproto", context.cacheDir)
@@ -103,7 +103,7 @@ private suspend fun runGraph(
         }
         val owner = if (graph == Graph.SUM) StateOwner.tensorBundle() else StateOwner.kvCache(8)
         owner.use {
-            InvocationSession.open(file.absolutePath, mapOf(graph.port to owner)).use { session ->
+            InvocationSession.open(file.absolutePath, mapOf(graph.port to owner), admission = host).use { session ->
                 drive(session, graph, actions, display)
             }
         }
@@ -147,6 +147,7 @@ internal fun StateLab(lifecycle: Lifecycle) {
 @Composable
 private fun StateRun(graph: Graph, reset: () -> Unit) {
     val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
     val actions = remember { Channel<Action>(1) }
     var live by remember { mutableStateOf<String?>(null) }
     var saved by remember { mutableStateOf<String?>(null) }
@@ -157,7 +158,7 @@ private fun StateRun(graph: Graph, reset: () -> Unit) {
         try {
             Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
                 withContext(worker) {
-                    runGraph(context, graph, actions) { value, bookmark, atLimit, failure ->
+                    runGraph(context, graph, actions, host) { value, bookmark, atLimit, failure ->
                         live = value
                         saved = bookmark
                         full = atLimit

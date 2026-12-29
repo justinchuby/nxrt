@@ -23,7 +23,8 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 
 @Composable
-internal fun Handwriting() {
+internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
+    val host = LocalAdmission.current
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     val pixels = remember { mutableStateListOf<Float>().apply { repeat(784) { add(0f) } } }
@@ -32,6 +33,8 @@ internal fun Handwriting() {
     var message by remember { mutableStateOf<String?>(null) }
     var prediction by remember { mutableStateOf<Int?>(null) }
     var task by remember { mutableStateOf<Job?>(null) }
+
+    StopWork(lifecycle) { task?.cancel() }
 
     fun start(work: suspend () -> Unit) {
         if (task != null) return
@@ -101,7 +104,7 @@ internal fun Handwriting() {
                     }
                     Button(onClick = {
                         val values = pixels.toFloatArray()
-                        start { prediction = withContext(Dispatchers.IO) { entry.classify(values) } }
+                        start { prediction = withContext(Dispatchers.IO) { entry.classify(values, host) } }
                     }, enabled = task == null && pixels.contains(1f)) { Text("Recognize") }
                 }
             } else if (task == null) {

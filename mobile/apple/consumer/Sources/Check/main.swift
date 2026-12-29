@@ -7,7 +7,8 @@ let arguments = CommandLine.arguments
 precondition(arguments.count == 4, "Provide SDK version, model file and pinned Hub descriptor")
 precondition(Session.runtimeVersion == arguments[1], "Wrapper and native SDK versions differ")
 let file = URL(fileURLWithPath: arguments[2])
-let model = try await Session.load(file, diagnostics: true)
+let host = try HostAdmission(limit: 1)
+let model = try await Session.load(file, diagnostics: true, admission: host)
 let signature = try await model.signature()
 precondition(signature.inputs.map(\.name) == ["X"])
 precondition(signature.outputs.map(\.name) == ["Y"])
@@ -17,6 +18,16 @@ for _ in 0..<2 {
   let values = try outputs["Y"]?.floats()
   precondition(values == [0, 0, 2, 3], "Unexpected ReLU result")
 }
+try host.setLimit(0)
+do {
+  _ = try await model.run(["X": input], outputs: ["Y"])
+  fatalError("A suspended host accepted another call")
+} catch let error as NXRTError {
+  precondition(error.message.contains("admission denied"))
+}
+let paused = try host.snapshot()
+precondition(paused.active == 0 && paused.limit == 0)
+try host.setLimit(1)
 let stats = try await model.diagnostics()
 await model.close()
 precondition(stats.successfulRuns == 2)
@@ -32,7 +43,7 @@ print("NXRT \(Session.runtimeVersion) standalone SwiftPM inference, Text and Hub
 
 let history = file.deletingLastPathComponent().appendingPathComponent("history.onnx.textproto")
 let owner = try StateOwner(.kvCache(capacity: 2))
-let session = try await InvocationSession.load(history, owners: ["history": owner])
+let session = try await InvocationSession.load(history, owners: ["history": owner], admission: host)
 let empty = try await session.empty("history")
 let first = try await session.invoke(["x": Tensor([2, 4], shape: [1, 1, 1, 2])],
                                      states: ["history": empty], outputs: [], successors: ["next"])
