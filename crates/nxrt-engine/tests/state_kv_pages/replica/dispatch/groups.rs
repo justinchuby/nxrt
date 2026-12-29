@@ -205,6 +205,112 @@ fn compact_padding_skips_only_fully_hidden_pages_and_rechecks_every_read() -> an
 }
 
 #[test]
+fn mixed_reads_fit_the_pool_after_page_deduplication_and_masking() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let history = |base: f32| -> anyhow::Result<_> {
+        let head = store.start()?;
+        for i in 1..49 {
+            append(&cpu, &head, base + i as f32)?;
+        }
+        append(&cpu, &head, base + 49.)
+    };
+    let first = history(0.)?;
+    let second = history(100.)?;
+    let layout = ReplicaLayout {
+        batch: 2,
+        queries: 2,
+        blocks: 6,
+        blocks_per_sequence: 4,
+    };
+    let plan = || bank(Score::Padding, Some(1), &[KvVisibility::default()]);
+    let q = [("q", &[0.; 4][..])];
+    let mut keep = [0; 49];
+    keep[1] = 1;
+    keep[48] = 1;
+    let sparse = [("keep", KvRowMask::padding(&keep))];
+    let all = [("keep", KvRowMask::padding(&[1; 49]))];
+    let draft = (
+        first.get(),
+        KvRowInputs {
+            rows: &q,
+            masks: &sparse,
+        },
+    );
+    let full = (
+        first.get(),
+        KvRowInputs {
+            rows: &q,
+            masks: &all,
+        },
+    );
+    let verify = (second.get(), full.1);
+    let mut reference = boundary_reader(
+        &store,
+        None,
+        ReplicaLayout {
+            blocks: 8,
+            ..layout
+        },
+        plan()?,
+        8192,
+    )?;
+    let expected = reference.read(&[draft, verify])?.0.contexts;
+    assert_eq!(expected[0][0], [25.5, -25.5, 25.5, -25.5]);
+    for mut reader in [
+        boundary_reader(&store, None, layout, plan()?, 8192)?,
+        store
+            .host_replica(layout, &HostTensorAllocator::standalone())?
+            .compile_rows(
+                plan()?,
+                InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            )?,
+    ] {
+        // Both histories fit a single table row. Together they need eight
+        // pages unless the two completely hidden pages are excluded.
+        let (out, writes) = reader.read(&[draft, verify])?;
+        assert_eq!(out.contexts, expected);
+        assert_eq!((writes.pages, writes.kv_bytes), (6, (17 + 49) * 16));
+        let uploaded = |reader: &nxrt_engine::native_decode::ReplicaRowSession| {
+            reader
+                .binding_transfers()
+                .map(|(_, t)| t.host_upload_bytes)
+                .sum::<u64>()
+        };
+        let before = uploaded(&reader);
+        // Reject both an incompressible batch and one still too large
+        // after dropping one page, before touching the existing replica.
+        let mut three = keep;
+        three[16] = 1;
+        let masks = [("keep", KvRowMask::padding(&three))];
+        let partial = (
+            first.get(),
+            KvRowInputs {
+                rows: &q,
+                masks: &masks,
+            },
+        );
+        for lane in [full, partial] {
+            let err = reader.read(&[lane, verify]).unwrap_err();
+            assert!(err.to_string().contains("7 distinct pages"), "{err:#}");
+            assert_eq!(uploaded(&reader), before);
+        }
+        assert_eq!(reader.read(&[draft, verify])?.1, ReplicaWrites::default());
+        let (reordered, writes) = reader.read(&[verify, draft])?;
+        assert_eq!(
+            reordered.contexts,
+            [expected[1].clone(), expected[0].clone()]
+        );
+        assert_eq!((writes.kv_bytes, writes.cleared_bytes), (0, 0));
+        // One history supplied twice needs only four pages, even with
+        // different masks. Both lanes must still observe their own mask.
+        let (shared, writes) = reader.read(&[draft, full])?;
+        assert_eq!(shared.contexts, reference.read(&[draft, full])?.0.contexts);
+        assert_eq!(writes.kv_bytes, 32 * 16);
+    }
+    Ok(())
+}
+
+#[test]
 fn sparse_and_full_siblings_share_residency_but_not_table_width() -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let head = store.start()?;

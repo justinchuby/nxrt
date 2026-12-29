@@ -109,7 +109,7 @@ impl BoundPools {
         layout: ReplicaLayout,
         inputs: &[ReplicaInput<'_>],
         max_upload_bytes: Option<usize>,
-    ) -> Result<ReplicaWrites> {
+    ) -> Result<Option<ReplicaWrites>> {
         ensure!(
             self.phase.is_some(),
             "paged reader execution failed previously, rebuild the bound reader before retrying"
@@ -131,13 +131,15 @@ impl BoundPools {
         };
         let rows = index_rows(store, cache, requested, inputs, super::Indices::Table)?;
         let placement = &mut self.placement;
-        placement.build(
+        if !placement.try_build(
             cache,
             &rows,
             layout,
             self.resident.as_deref(),
             max_upload_bytes.is_some(),
-        )?;
+        )? {
+            return Ok(None);
+        }
         // A single history can cover every physical block without specifying
         // the other lanes' indices. Never price or write a partial table.
         let sparse =
@@ -212,7 +214,7 @@ impl BoundPools {
             }
             self.complete = complete;
             self.resident = Some(placement.finish(old));
-            return Ok(writes);
+            return Ok(Some(writes));
         }
         let bytes = self.table.unique_host_bytes_mut()?;
         let mut start = None;
@@ -236,7 +238,7 @@ impl BoundPools {
         }
         self.complete = true;
         self.resident = Some(placement.finish(old));
-        Ok(writes)
+        Ok(Some(writes))
     }
 
     pub(super) fn read(

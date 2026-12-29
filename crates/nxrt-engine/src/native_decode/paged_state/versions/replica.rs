@@ -31,6 +31,13 @@ pub struct ReplicaLayout {
 }
 
 impl ReplicaLayout {
+    fn require_fit(self, writes: Option<ReplicaWrites>) -> Result<ReplicaWrites> {
+        writes.with_context(|| format!(
+            "batch needs at least {} distinct pages, increase replica capacity from {} or split the batch",
+            self.blocks + 1, self.blocks
+        ))
+    }
+
     fn validate(self, size: usize) -> Result<()> {
         let Self {
             blocks,
@@ -394,7 +401,9 @@ impl PagedReplica {
     /// Bind compatible immutable histories, including frozen private candidates. Never materialize a full
     /// present tensor. Reordering alone does not move resident KV pages.
     pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
-        let writes = self.upload(inputs, Indices::Full, None)?;
+        let writes = self
+            .layout
+            .require_fit(self.upload(inputs, Indices::Full, None)?)?;
         let [table, mapping, past, cumulative] = &self.indices;
         Ok(ReplicaView {
             layers: &self.layers,
@@ -459,7 +468,7 @@ impl PagedReplica {
         inputs: &[ReplicaInput<'_>],
         indices: Indices,
         reader_table: Option<&mut Tensor>,
-    ) -> Result<ReplicaWrites> {
+    ) -> Result<Option<ReplicaWrites>> {
         let layout = match indices {
             Indices::Full => self.layout,
             Indices::Table => reader_table
@@ -476,8 +485,12 @@ impl PagedReplica {
         let cache = loan.cache();
         let size = cache.page_table.page_size();
         let rows = index_rows(&store, cache, layout, inputs, indices)?;
-        self.placement
-            .build(cache, &rows, layout, self.resident.as_deref(), false)?;
+        if !self
+            .placement
+            .try_build(cache, &rows, layout, self.resident.as_deref(), false)?
+        {
+            return Ok(None);
+        }
         if layout.blocks_per_sequence < self.layout.blocks_per_sequence {
             self.retain_sibling_pages(cache, inputs, rows.iter().any(|row| row.padding > 0));
         }
@@ -513,7 +526,7 @@ impl PagedReplica {
             writes.index_bytes += update(cumulative, std::iter::once(0).chain(ends))?;
         }
         self.resident = Some(placement.finish(old));
-        Ok(writes)
+        Ok(Some(writes))
     }
 }
 
@@ -815,14 +828,16 @@ impl Placement {
             })
     }
 
-    fn build(
+    // Only a shortage of distinct slots returns false. The caller may
+    // change its projection before any page or index has been written.
+    fn try_build(
         &mut self,
         cache: &PagedKvCache,
         rows: &[IndexSpan<'_>],
         layout: ReplicaLayout,
         old: Option<&[Option<Source>]>,
         prefetch: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let size = cache.page_table.page_size();
         let Self {
             slots,
@@ -854,12 +869,9 @@ impl Placement {
                         source.rows = source.rows.max(rows);
                     }
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        ensure!(
-                            order.len() < layout.blocks,
-                            "batch needs at least {} distinct pages, increase replica capacity from {} or split the batch",
-                            order.len() + 1,
-                            layout.blocks
-                        );
+                        if order.len() == layout.blocks {
+                            return Ok(false);
+                        }
                         order.push(page);
                         entry.insert(RequiredPage {
                             source: Source {
@@ -940,7 +952,7 @@ impl Placement {
                 entry.slot = Some(i);
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
