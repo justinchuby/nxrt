@@ -312,16 +312,28 @@ The full upstream matrix has also been run. See
 [`docs/execution/EP_CONFORMANCE.md`](../../docs/execution/EP_CONFORMANCE.md) for reproducible
 commands and the current CPU pass/fail/skip results.
 
-## Physical grid forecasting
+## Model packages and application inputs
 
-With the `genai` feature, open a package using
-`session = nxrt.ForecastSession(path)`. Inspect
-`session.describe()["application"]` for physical field axes, alternative
-inputs, output names and runtime defaults. Pass FP32 arrays to
-`session.run(state, seconds_since_epoch=[first_utc_second], steps=4, members=2)`.
-The package supplies normalization, cadence and the step graph. See the
-[complete example](../../examples/weathernext2/) for external forcings,
-reproducible noise and output selection.
+With the `genai` feature, `nxrt.load(path)` opens a package directory or
+a `.nxrtpackage` workflow archive with root inference metadata and relative
+component paths. For a variant package, archive the contents of the selected
+variant directory. A loose ONNX file still opens an `InferenceSession`.
+The Python package runner uses the Native CPU provider.
+
+```python
+model = nxrt.load("my-package")
+print(model.inputs, model.outputs)
+print(model.describe()["exactly_one"])
+result = model.run(inputs)  # one dictionary of logical names and values
+```
+
+Tensor workflows expose application source names, types, shapes, roles and
+literal defaults. The package interpreter executes its declared Loop and
+Carry operations. A preprocessing program can supply fields, arrays and scalar
+controls in the same dictionary. Its bindings name each input and determine
+its use, bounds and omission rules. Inspect `model.describe()` for alternate
+input groups and preprocessing geometry. See the [grid example](../../examples/weathernext2/)
+for an iterative program that publishes selected physical fields.
 
 ## Local generation
 

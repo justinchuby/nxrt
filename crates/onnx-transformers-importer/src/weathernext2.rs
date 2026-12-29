@@ -446,7 +446,7 @@ impl Config {
 fn metadata(
     graph: &Graph,
     artifact: &str,
-    program: Option<nxrt_metadata::schema::GridForecast>,
+    program: Option<nxrt_metadata::application::ApplicationProgram>,
 ) -> Result<nxrt_metadata::InferenceMetadata> {
     use nxrt_metadata::{
         BatchLayout, ComponentPorts, MetadataBuilder, WorkflowBuilder, WorkflowEmitMode,
@@ -481,7 +481,7 @@ fn metadata(
         .context("missing forecast prediction")?;
     let contract = tensor_contract(graph, id, BatchLayout::RequestAligned { axis: 0 })?;
     ports.outputs.insert("prediction".into(), contract.clone());
-    let flow = builder
+    let mut flow = builder
         .onnx_component("forecast", artifact, ports)
         .output("prediction", WorkflowOutputRole::Tensor, contract)
         .invoke(
@@ -491,10 +491,16 @@ fn metadata(
         )
         .emit("prediction", "result", WorkflowEmitMode::Replace)
         .build()?;
+    // The graph accepts independent rows on the symbolic leading axis.
+    // No other dimension varies across rows and the mask is shared.
+    flow.components
+        .get_mut("forecast")
+        .context("missing forecast component")?
+        .batch_capacity = Some(Default::default());
     let mut builder = MetadataBuilder::new().workflow(flow);
-    if let Some(forecast) = program {
+    if let Some(application) = program {
         builder = builder.preprocessing(nxrt_metadata::schema::PreprocessingSpec {
-            forecast: Some(forecast),
+            application: Some(application),
             ..Default::default()
         });
     }

@@ -702,6 +702,15 @@ impl Value {
         Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), bytes) })
     }
 
+    /// Recover an owned input vector when possible. Views and other Host
+    /// backings materialize only the logical range of this value.
+    pub fn into_raw_bytes(self) -> Result<Vec<u8>> {
+        match self.backing {
+            TensorBacking::Bytes(ElementBytes::Borrowed(bytes)) => Ok(bytes.data),
+            _ => self.to_raw_bytes(),
+        }
+    }
+
     pub fn to_raw_bytes(&self) -> Result<Vec<u8>> {
         self.ensure_host_accessible("to_raw_bytes")?;
         let bytes = self.numel() * self.dtype.byte_size();
@@ -1903,6 +1912,28 @@ mod argmax_tests {
 
 #[cfg(test)]
 mod reference_owner_tests {
+    #[test]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "a workflow alias shares a thread-local Value"
+    )]
+    fn reclaim_input_after_view_release() -> Result<()> {
+        let bytes = vec![1, 2, 3, 4];
+        let ptr = bytes.as_ptr();
+        let owner = Arc::new(Value::from_raw_bytes(bytes, &[4], DataType::Uint8)?);
+        let view = Value::alias_with_offset(owner.clone(), 1, &[2])?;
+        assert!(Arc::strong_count(&owner) > 1);
+        assert_eq!(view.into_raw_bytes()?, [2, 3]);
+        let recovered = Arc::into_inner(owner)
+            .expect("exclusive again")
+            .into_raw_bytes()?;
+        if (ptr as usize).is_multiple_of(MAX_ELEMENT_ALIGN) {
+            assert_eq!(recovered.as_ptr(), ptr);
+        }
+        assert_eq!(recovered, [1, 2, 3, 4]);
+        Ok(())
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

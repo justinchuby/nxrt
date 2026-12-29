@@ -1,0 +1,268 @@
+//! Bind logical inputs to a package and execute its admitted workflow.
+//! Package-owned transforms can reuse their request-local staging buffers
+//! between invocations. The workflow retains its own Loop and Carry semantics.
+mod grid;
+use crate::{
+    Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
+    pipeline::PipelineTensors,
+};
+use anyhow::{Context, Result, bail, ensure};
+use nxrt_ir::DataType;
+pub use nxrt_metadata::application::{ApplicationIo, Binding, Input, ScalarKind};
+use nxrt_metadata::application::{ApplicationProgram, Transform, Usage};
+use nxrt_model_io::Value;
+use nxrt_session::Tensor;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+pub type Fields = BTreeMap<String, Tensor>;
+pub enum Argument {
+    Tensor(Tensor),
+    Fields(Fields),
+    Count(u64),
+    Flag(bool),
+    Names(Vec<String>),
+}
+pub type Inputs = BTreeMap<String, Argument>;
+
+pub struct ApplicationSession {
+    engine: Engine,
+    io: ApplicationIo,
+    program: Option<ApplicationProgram>,
+}
+
+impl ApplicationSession {
+    pub fn open(path: &Path, config: EngineConfig) -> Result<Self> {
+        let engine = if !path.is_dir() && nxrt_model_io::PipelineAssets::is_archive_path(path) {
+            // Explicit archives carry a root workflow. The directory loader
+            // would treat a regular file as an imported weight source.
+            let capacity = config.context_limit.unwrap_or(std::num::NonZeroUsize::MIN);
+            Engine::from_workflow_package(path, None, &config, capacity, None)?
+        } else {
+            Engine::from_dir(path, config)?
+        };
+        let program = engine
+            .metadata()
+            .preprocessing
+            .as_ref()
+            .and_then(|p| p.application.clone());
+        let workflow = engine
+            .package_workflow()
+            .context("expected a package with a workflow")?;
+        let io = match &program {
+            Some(p) => {
+                p.validate_workflow(workflow).map_err(anyhow::Error::msg)?;
+                p.io()
+            }
+            None => ApplicationIo::workflow(workflow),
+        }
+        .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            engine,
+            io,
+            program,
+        })
+    }
+    pub fn io(&self) -> &ApplicationIo {
+        &self.io
+    }
+    pub fn describe_json(&self) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct Description<'a> {
+            #[serde(flatten)]
+            io: &'a ApplicationIo,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            transform: Option<&'a Transform>,
+        }
+        Ok(serde_json::to_string(&Description {
+            io: &self.io,
+            transform: self.program.as_ref().map(|p| &p.transform),
+        })?)
+    }
+    pub fn run(&mut self, args: Inputs) -> Result<Fields> {
+        for name in args.keys() {
+            ensure!(
+                self.io.inputs.contains_key(name),
+                "unknown application input {name:?}, inspect session.inputs"
+            );
+        }
+        for group in &self.io.exactly_one {
+            ensure!(
+                group.iter().filter(|n| args.contains_key(*n)).count() == 1,
+                "supply exactly one input from {group:?}"
+            );
+        }
+        for group in &self.io.at_most_one {
+            ensure!(
+                group.iter().filter(|n| args.contains_key(*n)).count() <= 1,
+                "supply at most one input from {group:?}"
+            );
+        }
+        match &self.program {
+            None => run_tensors(&mut self.engine, &self.io, args),
+            Some(program) => {
+                let bound = BoundInputs::new(program, &args)?;
+                let steps = bound.count(Usage::Iterations)?;
+                match &program.transform {
+                    Transform::RegularGrid(spec) => {
+                        let adapter = grid::bind(spec, &bound, steps)?;
+                        iterate(&mut self.engine, steps, adapter)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn request() -> PipelineGenerateRequest {
+    PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(Vec::new())))
+}
+
+fn run_tensors(engine: &mut Engine, io: &ApplicationIo, mut args: Inputs) -> Result<Fields> {
+    let mut q = request();
+    for (name, input) in &io.inputs {
+        let Input::Tensor {
+            required, minimum, ..
+        } = input
+        else {
+            bail!("expected workflow tensor {name}")
+        };
+        let Some(arg) = args.remove(name) else {
+            ensure!(!required, "missing required application input {name:?}");
+            continue;
+        };
+        let Argument::Tensor(t) = arg else {
+            bail!("expected tensor for {name:?}")
+        };
+        if let Some(min) = minimum {
+            ensure!(
+                t.dtype == DataType::Int64
+                    && t.shape.is_empty()
+                    && t.to_vec_i64().first().is_some_and(|v| v >= min),
+                "{name:?} requires an int64 scalar >= {min}"
+            );
+        }
+        q = q.with_input(
+            name,
+            crate::pipeline::native_tensor_to_value("application", name, t)?,
+        );
+    }
+    engine
+        .run_pipeline(q)?
+        .into_iter()
+        .map(|(name, value)| {
+            let shape = value
+                .shape()
+                .iter()
+                .map(|&n| usize::try_from(n))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                name,
+                Tensor::from_raw(value.dtype(), shape, value.as_raw_bytes()?)?,
+            ))
+        })
+        .collect()
+}
+
+struct BoundInputs<'a>(BTreeMap<Usage, (&'a str, &'a Binding, Option<&'a Argument>)>);
+impl<'a> BoundInputs<'a> {
+    fn new(p: &'a ApplicationProgram, args: &'a Inputs) -> Result<Self> {
+        let mut bound = BTreeMap::new();
+        for (name, b) in &p.inputs {
+            let arg = args.get(name);
+            let valid = match (b, arg) {
+                (Binding::Fields, Some(Argument::Fields(_))) => true,
+                (Binding::Fields, None) => bail!("missing required input {name:?}"),
+                (_, None) => true,
+                (Binding::ExternalFeatures, Some(Argument::Fields(_)))
+                | (Binding::RandomSamples | Binding::FirstTimestamp, Some(Argument::Tensor(_)))
+                | (
+                    Binding::Iterations { .. } | Binding::Replicas { .. } | Binding::Seed { .. },
+                    Some(Argument::Count(_)),
+                )
+                | (Binding::FinalOnly { .. }, Some(Argument::Flag(_)))
+                | (Binding::OutputSelection, Some(Argument::Names(_))) => true,
+                _ => false,
+            };
+            ensure!(
+                valid,
+                "wrong type for {name:?} ({:?}), inspect session.inputs",
+                b.usage()
+            );
+            bound.insert(b.usage(), (name.as_str(), b, arg));
+        }
+        Ok(Self(bound))
+    }
+    fn count(&self, role: Usage) -> Result<usize> {
+        let (name, b, arg) = self.0[&role];
+        let n = if let Some(Argument::Count(n)) = arg {
+            Some(usize::try_from(*n)?)
+        } else {
+            None
+        };
+        b.count(name, n).map_err(anyhow::Error::msg)
+    }
+}
+
+struct InputBuffer {
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+}
+impl InputBuffer {
+    fn new(shape: Vec<usize>) -> Result<Self> {
+        let size = shape
+            .iter()
+            .try_fold(4usize, |n, &d| n.checked_mul(d))
+            .context("input size overflow")?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size)?;
+        bytes.resize(size, 0);
+        Ok(Self { shape, bytes })
+    }
+}
+
+trait Iteration {
+    fn prepare(&mut self, index: usize) -> Result<Vec<(&str, &mut InputBuffer)>>;
+    fn consume(&mut self, index: usize, outputs: PipelineTensors) -> Result<()>;
+    fn finish(self) -> Fields;
+}
+
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "Value aliases share a thread-local workflow input owner"
+)]
+fn iterate(engine: &mut Engine, steps: usize, mut adapter: impl Iteration) -> Result<Fields> {
+    for i in 0..steps {
+        let mut q = request();
+        let mut owners = Vec::new();
+        for (name, input) in adapter.prepare(i)? {
+            let shape = input
+                .shape
+                .iter()
+                .map(|&n| i64::try_from(n))
+                .collect::<Result<Vec<_>, _>>()?;
+            let owner = Arc::new(Value::from_raw_bytes(
+                std::mem::take(&mut input.bytes),
+                &shape,
+                DataType::Float32,
+            )?);
+            q = q.with_input(name, Value::alias_from_shared_owner(owner.clone(), &shape)?);
+            owners.push((input, owner));
+        }
+        let results = engine
+            .run_pipeline(q)
+            .with_context(|| format!("workflow iteration {}", i + 1))?;
+        for (input, owner) in owners {
+            if i + 1 == steps {
+                break;
+            }
+            // Only reclaim exclusive storage. A retained output alias must
+            // never observe subsequent writes to the same buffer.
+            input.bytes = match Arc::try_unwrap(owner) {
+                Ok(v) => v.into_raw_bytes()?,
+                Err(v) => v.to_raw_bytes()?,
+            };
+        }
+        adapter.consume(i, results)?;
+    }
+    Ok(adapter.finish())
+}

@@ -495,6 +495,25 @@
         }
       ]
     },
+    "ApplicationProgram": {
+      "additionalProperties": false,
+      "properties": {
+        "inputs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Binding"
+          },
+          "type": "object"
+        },
+        "transform": {
+          "$ref": "#/$defs/Transform"
+        }
+      },
+      "required": [
+        "inputs",
+        "transform"
+      ],
+      "type": "object"
+    },
     "AttentionConfig": {
       "additionalProperties": false,
       "description": "Build-time attention architecture and dimensions.",
@@ -1119,6 +1138,177 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Binding": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "usage": {
+              "const": "fields",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "usage": {
+              "const": "first_timestamp",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "usage": {
+              "const": "external_features",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maximum": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "minimum": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "usage": {
+              "const": "iterations",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage",
+            "default",
+            "minimum"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maximum": {
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "minimum": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "usage": {
+              "const": "replicas",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage",
+            "default",
+            "minimum"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "usage": {
+              "const": "seed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage",
+            "default"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "usage": {
+              "const": "random_samples",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "usage": {
+              "const": "output_selection",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": "boolean"
+            },
+            "usage": {
+              "const": "final_only",
+              "type": "string"
+            }
+          },
+          "required": [
+            "usage",
+            "default"
           ],
           "type": "object"
         }
@@ -2615,95 +2805,6 @@
         "source",
         "mean",
         "scale"
-      ],
-      "type": "object"
-    },
-    "GridForecast": {
-      "additionalProperties": false,
-      "properties": {
-        "default_members": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "default_steps": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "global_port": {
-          "type": "string"
-        },
-        "grid_port": {
-          "type": "string"
-        },
-        "height": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "history": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "inputs": {
-          "items": {
-            "$ref": "#/$defs/GridField"
-          },
-          "type": "array"
-        },
-        "noise_channels": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "noise_port": {
-          "type": "string"
-        },
-        "prediction_port": {
-          "type": "string"
-        },
-        "pressure_levels_hpa": {
-          "items": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "type": "array"
-        },
-        "step_seconds": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "targets": {
-          "items": {
-            "$ref": "#/$defs/GridTarget"
-          },
-          "type": "array"
-        },
-        "width": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "height",
-        "width",
-        "pressure_levels_hpa",
-        "history",
-        "step_seconds",
-        "noise_channels",
-        "default_steps",
-        "default_members",
-        "inputs",
-        "targets",
-        "grid_port",
-        "global_port",
-        "noise_port",
-        "prediction_port"
       ],
       "type": "object"
     },
@@ -4337,6 +4438,17 @@
       "additionalProperties": false,
       "description": "Declared, architecture-neutral input preprocessing programs.",
       "properties": {
+        "application": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApplicationProgram"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Application input bindings and iterative preprocessing program."
+        },
         "audio": {
           "anyOf": [
             {
@@ -4347,17 +4459,6 @@
             }
           ],
           "description": "Typed audio preprocessing transform program and its named tensor outputs."
-        },
-        "forecast": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/GridForecast"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Ordered physical fields, temporal feedback and dynamic ensemble defaults."
         },
         "image": {
           "anyOf": [
@@ -7175,6 +7276,92 @@
         "version"
       ],
       "type": "object"
+    },
+    "Transform": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "global_port": {
+              "type": "string"
+            },
+            "grid_port": {
+              "type": "string"
+            },
+            "height": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "history": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "inputs": {
+              "items": {
+                "$ref": "#/$defs/GridField"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "regular_grid",
+              "type": "string"
+            },
+            "noise_channels": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "noise_port": {
+              "type": "string"
+            },
+            "prediction_port": {
+              "type": "string"
+            },
+            "pressure_levels_hpa": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "step_seconds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "targets": {
+              "items": {
+                "$ref": "#/$defs/GridTarget"
+              },
+              "type": "array"
+            },
+            "width": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "height",
+            "width",
+            "pressure_levels_hpa",
+            "history",
+            "step_seconds",
+            "noise_channels",
+            "inputs",
+            "targets",
+            "grid_port",
+            "global_port",
+            "noise_port",
+            "prediction_port"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "VisionOutputBinding": {
       "additionalProperties": false,

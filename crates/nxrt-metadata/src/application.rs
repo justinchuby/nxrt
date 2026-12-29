@@ -1,121 +1,344 @@
-//! Application-facing views derived from validated package programs. They are
-//! not a second wire description that could drift from the step contract.
-use crate::schema::{FieldSource, GridForecast};
-use serde::Serialize;
+//! Logical application inputs. Public names belong to the package. The
+//! executable bindings supply the type, defaults and constraints for each use.
+use crate::schema::{
+    FieldSource, GridTransform, LiteralValue, RuntimeInputRole, SemanticInputRole, TensorDimension,
+    WorkflowInputSource, WorkflowSpec,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Serialize)]
-pub struct ApplicationIo<'a> {
-    pub inputs: BTreeMap<&'a str, ApplicationInput<'a>>,
-    pub outputs: BTreeMap<&'a str, ApplicationTensor>,
-    pub parameters: BTreeMap<&'a str, Parameter>,
-    pub exactly_one: Vec<Vec<&'a str>>,
-    pub at_most_one: Vec<Vec<&'a str>>,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationProgram {
+    pub inputs: BTreeMap<String, Binding>,
+    pub transform: Transform,
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-pub enum ApplicationInput<'a> {
-    Tensor(ApplicationTensor),
-    Fields(BTreeMap<&'a str, ApplicationTensor>),
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Transform {
+    RegularGrid(GridTransform),
 }
 
-#[derive(Serialize)]
-pub struct ApplicationTensor {
-    pub dtype: &'static str,
-    pub axes: Vec<&'static str>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Parameter {
-    Count { default: usize },
-    Seed { default: u64 },
-    Flag { default: bool },
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "usage", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Binding {
+    Fields,
+    FirstTimestamp,
+    ExternalFeatures,
+    Iterations {
+        default: usize,
+        minimum: usize,
+        maximum: Option<usize>,
+    },
+    Replicas {
+        default: usize,
+        minimum: usize,
+        maximum: Option<usize>,
+    },
+    Seed {
+        default: u64,
+    },
+    RandomSamples,
     OutputSelection,
+    FinalOnly {
+        default: bool,
+    },
 }
 
-impl GridForecast {
-    /// Axes are logical. The leading graph dimension flattens batch × members.
-    pub fn application_io(&self) -> ApplicationIo<'_> {
-        use ApplicationInput::{Fields, Tensor};
-        let fp = |axes| ApplicationTensor {
-            dtype: "float32",
-            axes,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Usage {
+    Fields,
+    FirstTimestamp,
+    ExternalFeatures,
+    Iterations,
+    Replicas,
+    Seed,
+    RandomSamples,
+    OutputSelection,
+    FinalOnly,
+}
+
+impl Binding {
+    pub fn usage(&self) -> Usage {
+        match self {
+            Self::Fields => Usage::Fields,
+            Self::FirstTimestamp => Usage::FirstTimestamp,
+            Self::ExternalFeatures => Usage::ExternalFeatures,
+            Self::Iterations { .. } => Usage::Iterations,
+            Self::Replicas { .. } => Usage::Replicas,
+            Self::Seed { .. } => Usage::Seed,
+            Self::RandomSamples => Usage::RandomSamples,
+            Self::OutputSelection => Usage::OutputSelection,
+            Self::FinalOnly { .. } => Usage::FinalOnly,
+        }
+    }
+    pub fn count(&self, name: &str, value: Option<usize>) -> Result<usize, String> {
+        let (Self::Iterations {
+            default,
+            minimum,
+            maximum,
+        }
+        | Self::Replicas {
+            default,
+            minimum,
+            maximum,
+        }) = self
+        else {
+            return Err(format!("{name} is not a count"));
         };
-        let grid = |mut axes: Vec<&'static str>, levels: usize| {
-            if levels > 1 {
-                axes.push("pressure_levels_hpa");
+        let n = value.unwrap_or(*default);
+        if *minimum == 0 || n < *minimum || maximum.is_some_and(|max| n > max) {
+            let range = maximum.map_or_else(
+                || format!(">= {minimum}"),
+                |max| format!("in {minimum}..={max}"),
+            );
+            return Err(format!(
+                "input {name:?} requires a positive count {range}, got {n}"
+            ));
+        }
+        Ok(n)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApplicationIo {
+    pub inputs: BTreeMap<String, Input>,
+    pub outputs: BTreeMap<String, Port>,
+    pub exactly_one: Vec<Vec<String>>,
+    pub at_most_one: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Port {
+    pub dtype: String,
+    pub shape: Vec<TensorDimension>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScalarKind {
+    Bool,
+    Uint64,
+    #[serde(rename = "string[]")]
+    Names,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Input {
+    Tensor {
+        #[serde(flatten)]
+        port: Port,
+        required: bool,
+        default: Option<LiteralValue>,
+        role: SemanticInputRole,
+        minimum: Option<i64>,
+    },
+    Fields {
+        required: bool,
+        fields: BTreeMap<String, Port>,
+        #[serde(flatten)]
+        binding: Binding,
+    },
+    Array {
+        required: bool,
+        #[serde(flatten)]
+        port: Port,
+        #[serde(flatten)]
+        binding: Binding,
+    },
+    Scalar {
+        required: bool,
+        dtype: ScalarKind,
+        #[serde(flatten)]
+        binding: Binding,
+    },
+}
+
+impl ApplicationIo {
+    /// Ordinary workflows already have input contracts, including controls
+    /// read inside Loop. Keep these declarations authoritative.
+    pub fn workflow(w: &WorkflowSpec) -> Result<Self, String> {
+        let port = |c: &crate::TensorContract| Port {
+            dtype: c.dtype.clone(),
+            shape: c.shape.clone(),
+        };
+        let mut inputs = BTreeMap::new();
+        for i in w.inputs.values() {
+            let WorkflowInputSource::Application { name } = &i.source else {
+                continue;
+            };
+            let minimum = matches!(
+                i.role,
+                SemanticInputRole::Runtime {
+                    role: RuntimeInputRole::MaxIterations,
+                    ..
+                }
+            )
+            .then_some(1);
+            let input = Input::Tensor {
+                port: port(&i.contract),
+                required: i.required && i.default.is_none(),
+                default: i.default.clone(),
+                role: i.role.clone(),
+                minimum,
+            };
+            if inputs.insert(name.clone(), input).is_some() {
+                return Err(format!(
+                    "duplicate application input {name:?}, declare a single source"
+                ));
             }
-            axes.extend(["height", "width"]);
-            fp(axes)
+        }
+        Ok(Self {
+            inputs,
+            outputs: w
+                .outputs
+                .iter()
+                .map(|(k, o)| (k.clone(), port(&o.contract)))
+                .collect(),
+            exactly_one: vec![],
+            at_most_one: vec![],
+        })
+    }
+}
+
+impl ApplicationProgram {
+    pub fn validate_workflow(&self, w: &WorkflowSpec) -> Result<(), String> {
+        self.io()?;
+        match &self.transform {
+            Transform::RegularGrid(g) => g.validate_workflow(w),
+        }
+    }
+    pub fn io(&self) -> Result<ApplicationIo, String> {
+        use TensorDimension::{Fixed, Symbol};
+        let Transform::RegularGrid(g) = &self.transform;
+        let mut by_use = BTreeMap::new();
+        for (name, b) in &self.inputs {
+            if name.trim().is_empty() || by_use.insert(b.usage(), name.clone()).is_some() {
+                return Err(format!("empty or duplicate application binding {name:?}"));
+            }
+            if matches!(b, Binding::Iterations { .. } | Binding::Replicas { .. }) {
+                b.count(name, None)?;
+            }
+        }
+        let key = |role| {
+            by_use
+                .get(&role)
+                .cloned()
+                .ok_or_else(|| format!("missing application binding for {role:?}"))
+        };
+        let iterations = Symbol(key(Usage::Iterations)?);
+        let replicas = Symbol(key(Usage::Replicas)?);
+        let batch = || Symbol("batch".into());
+        let fixed = |n: usize| {
+            i64::try_from(n)
+                .map(Fixed)
+                .map_err(|_| "grid axis exceeds int64".to_owned())
+        };
+        let (height, width, history) = (fixed(g.height)?, fixed(g.width)?, fixed(g.history)?);
+        let fp = |shape| Port {
+            dtype: "float32".into(),
+            shape,
+        };
+        let grid = |mut shape: Vec<TensorDimension>, n: usize| {
+            if n > 1 {
+                shape.push(Fixed(n as i64))
+            }
+            shape.extend([height.clone(), width.clone()]);
+            fp(shape)
         };
         let mut state = BTreeMap::new();
-        let mut forcings = BTreeMap::new();
-        for field in &self.inputs {
-            let name = field.name.as_str();
+        let mut features = BTreeMap::new();
+        for field in &g.inputs {
             if field.source.forcing() {
-                let mut axes = vec!["batch", "history_plus_steps"];
+                let mut shape = vec![
+                    batch(),
+                    Symbol(format!("{}+{}", g.history, key(Usage::Iterations)?)),
+                ];
                 if !field.source.global() {
-                    axes.push("width");
+                    shape.push(width.clone())
                 }
-                forcings.insert(name, fp(axes));
+                features.insert(field.name.clone(), fp(shape));
             } else {
                 let axes = if field.source == FieldSource::History {
-                    vec!["batch", "history"]
+                    vec![batch(), history.clone()]
                 } else {
                     vec![]
                 };
-                state.insert(name, grid(axes, field.scale.len()));
+                state.insert(field.name.clone(), grid(axes, field.scale.len()));
             }
         }
-        ApplicationIo {
-            inputs: [
-                ("state", Fields(state)),
-                ("forcings", Fields(forcings)),
+        let outputs = g
+            .targets
+            .iter()
+            .map(|t| {
                 (
-                    "seconds_since_epoch",
-                    Tensor(ApplicationTensor {
-                        dtype: "int64",
-                        axes: vec!["batch"],
-                    }),
-                ),
-                (
-                    "noise",
-                    Tensor(fp(vec!["steps", "batch", "members", "noise_channels"])),
-                ),
-            ]
-            .into(),
-            outputs: self
-                .targets
-                .iter()
-                .map(|f| {
-                    (
-                        f.name.as_str(),
-                        grid(vec!["published_steps", "batch", "members"], f.scale.len()),
-                    )
-                })
-                .collect(),
-            parameters: [
-                (
-                    "steps",
-                    Parameter::Count {
-                        default: self.default_steps,
+                    t.name.clone(),
+                    grid(
+                        vec![Symbol("published_steps".into()), batch(), replicas.clone()],
+                        t.scale.len(),
+                    ),
+                )
+            })
+            .collect();
+        let mut inputs = BTreeMap::new();
+        for (name, b) in &self.inputs {
+            let binding = b.clone();
+            let input = match b {
+                Binding::Fields => Input::Fields {
+                    required: true,
+                    fields: std::mem::take(&mut state),
+                    binding,
+                },
+                Binding::ExternalFeatures => Input::Fields {
+                    required: false,
+                    fields: std::mem::take(&mut features),
+                    binding,
+                },
+                Binding::FirstTimestamp => Input::Array {
+                    required: false,
+                    port: Port {
+                        dtype: "int64".into(),
+                        shape: vec![batch()],
                     },
-                ),
-                (
-                    "members",
-                    Parameter::Count {
-                        default: self.default_members,
+                    binding,
+                },
+                Binding::RandomSamples => Input::Array {
+                    required: false,
+                    port: fp(vec![
+                        iterations.clone(),
+                        batch(),
+                        replicas.clone(),
+                        fixed(g.noise_channels)?,
+                    ]),
+                    binding,
+                },
+                _ => Input::Scalar {
+                    required: false,
+                    dtype: match b {
+                        Binding::FinalOnly { .. } => ScalarKind::Bool,
+                        Binding::OutputSelection => ScalarKind::Names,
+                        _ => ScalarKind::Uint64,
                     },
-                ),
-                ("seed", Parameter::Seed { default: 0 }),
-                ("last_only", Parameter::Flag { default: false }),
-                ("outputs", Parameter::OutputSelection),
-            ]
-            .into(),
-            exactly_one: vec![vec!["seconds_since_epoch", "forcings"]],
-            at_most_one: vec![vec!["seed", "noise"]],
+                    binding,
+                },
+            };
+            inputs.insert(name.clone(), input);
         }
+        for role in [Usage::Fields, Usage::FinalOnly, Usage::OutputSelection] {
+            key(role)?;
+        }
+        Ok(ApplicationIo {
+            inputs,
+            outputs,
+            exactly_one: vec![vec![
+                key(Usage::FirstTimestamp)?,
+                key(Usage::ExternalFeatures)?,
+            ]],
+            at_most_one: vec![vec![key(Usage::Seed)?, key(Usage::RandomSamples)?]],
+        })
     }
 }

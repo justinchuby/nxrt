@@ -966,7 +966,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             )?;
         let mut graphs = if let Some(owner) = backend.as_mut() {
             anyhow::ensure!(
-                self.request_count == 1,
+                self.request_count == 1 || !owner.has_opaque_slots(),
                 "opaque slots require one request per turn, submit each sequence separately"
             );
             Some(owner.turn(self.session_id.as_deref())?)

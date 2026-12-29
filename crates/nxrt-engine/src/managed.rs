@@ -559,6 +559,10 @@ impl ManagedComponents {
             "direct opaque execution cannot coordinate workflow tensor state or external effects"
         );
         BundlePolicy::require_private(&compiled)?;
+        ensure!(
+            !compiled.state_plan().opaque_slots().groups().is_empty(),
+            "declare slot_groups before binding managed components"
+        );
         Self::bind_plan(view, &compiled, BundlePolicy::resolve(&compiled)?, sessions)
     }
 
@@ -569,10 +573,6 @@ impl ManagedComponents {
         mut sessions: BTreeMap<String, InvocationSession>,
     ) -> Result<Self> {
         let bindings = compiled.state_plan().opaque_slots();
-        ensure!(
-            !bindings.groups().is_empty(),
-            "declare slot_groups before binding managed components"
-        );
         let mut slots = BTreeMap::new();
         for (group, g) in bindings.groups() {
             for (id, slot) in &g.binding.slots {

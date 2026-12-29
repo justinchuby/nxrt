@@ -1,7 +1,8 @@
 //! Lower the checkpoint feature extractor into a portable physical grid contract.
 use super::*;
 use crate::read_checkpoint_metadata;
-use nxrt_metadata::schema::{FieldSource, GridField, GridForecast, GridOrigin, GridTarget};
+use nxrt_metadata::application::{ApplicationProgram, Binding, Transform};
+use nxrt_metadata::schema::{FieldSource, GridField, GridOrigin, GridTarget, GridTransform};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -37,7 +38,7 @@ struct Defaults {
     num_members: usize,
 }
 
-pub(super) fn program(dir: &Path, c: &Config) -> Result<GridForecast> {
+pub(super) fn program(dir: &Path, c: &Config) -> Result<ApplicationProgram> {
     let p: Processor = serde_json::from_slice(&read_checkpoint_metadata(
         dir,
         "preprocessor_config.json",
@@ -133,7 +134,7 @@ pub(super) fn program(dir: &Path, c: &Config) -> Result<GridForecast> {
             scale,
         });
     }
-    Ok(GridForecast {
+    let grid = GridTransform {
         height: p.grid_latitudes,
         width: p.grid_longitudes,
         pressure_levels_hpa: p.pressure_levels,
@@ -143,13 +144,41 @@ pub(super) fn program(dir: &Path, c: &Config) -> Result<GridForecast> {
             .checked_mul(3600)
             .context("forecast cadence exceeds u32 seconds")?,
         noise_channels: p.noise_channels,
-        default_steps: defaults.num_steps,
-        default_members: defaults.num_members,
+
         inputs,
         targets,
         grid_port: "grid_features".into(),
         global_port: "global_features".into(),
         noise_port: "noise".into(),
         prediction_port: "prediction".into(),
+    };
+    Ok(ApplicationProgram {
+        inputs: [
+            ("state".into(), Binding::Fields),
+            ("seconds_since_epoch".into(), Binding::FirstTimestamp),
+            ("forcings".into(), Binding::ExternalFeatures),
+            ("noise".into(), Binding::RandomSamples),
+            (
+                "steps".into(),
+                Binding::Iterations {
+                    default: defaults.num_steps,
+                    minimum: 1,
+                    maximum: None,
+                },
+            ),
+            (
+                "members".into(),
+                Binding::Replicas {
+                    default: defaults.num_members,
+                    minimum: 1,
+                    maximum: None,
+                },
+            ),
+            ("seed".into(), Binding::Seed { default: 0 }),
+            ("outputs".into(), Binding::OutputSelection),
+            ("last_only".into(), Binding::FinalOnly { default: false }),
+        ]
+        .into(),
+        transform: Transform::RegularGrid(grid),
     })
 }

@@ -4,15 +4,13 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct GridForecast {
+pub struct GridTransform {
     pub height: usize,
     pub width: usize,
     pub pressure_levels_hpa: Vec<u32>,
     pub history: usize,
     pub step_seconds: u32,
     pub noise_channels: usize,
-    pub default_steps: usize,
-    pub default_members: usize,
     pub inputs: Vec<GridField>,
     pub targets: Vec<GridTarget>,
     pub grid_port: String,
@@ -68,7 +66,7 @@ pub enum GridOrigin {
     Mean(Vec<f32>),
 }
 
-impl GridForecast {
+impl GridTransform {
     /// Validate feedback and channel geometry before allocating any grids.
     pub fn channels(&self) -> Result<(usize, usize, usize), String> {
         let mut fields = BTreeSet::new();
@@ -83,8 +81,6 @@ impl GridForecast {
             self.width,
             self.history,
             self.step_seconds as usize,
-            self.default_members,
-            self.default_steps,
             self.noise_channels,
         ]
         .contains(&0)
@@ -159,52 +155,20 @@ impl GridForecast {
 
     pub fn validate_workflow(&self, w: &WorkflowSpec) -> Result<(), String> {
         let (g, s, o) = self.channels()?;
-        // The physical iteration driver calls a single stateless step. Never
-        // silently bypass an additional branch, adapter or conditional emit.
-        let [
-            WorkflowStep::Invoke {
-                component,
-                inputs,
-                outputs,
-                state_groups,
-            },
-            WorkflowStep::Emit {
-                value,
-                output,
-                mode: WorkflowEmitMode::Replace,
-                when: None,
-                valid_length: None,
-                stream: None,
-                axis: None,
-            },
-        ] = w.steps.as_slice()
-        else {
-            return Err(
-                "forecast needs a direct step invocation and an unconditional prediction".into(),
-            );
-        };
-        if !state_groups.is_empty()
-            || !matches!(
-                w.components.get(component).map(|c| &c.implementation),
-                Some(ComponentImplementation::Onnx { .. })
+        // Bind public source names. The workflow interpreter owns the
+        // internal wiring, including intermediate values and control flow.
+        let input_by_name = |name: &str| {
+            w.inputs.values().find(
+                |v| matches!(&v.source, WorkflowInputSource::Application{name:n} if n == name),
             )
-            || inputs.len() != 3
-            || w.inputs.keys().any(|k| inputs.get(k) != Some(k))
-            || outputs.len() != 1
-            || outputs.get(output) != Some(value)
-            || output != &self.prediction_port
-        {
-            return Err(
-                "forecast step ports must directly bind the declared ONNX inputs and prediction"
-                    .into(),
-            );
-        }
-        let batch = w
-            .inputs
-            .get(&self.grid_port)
-            .and_then(|v| v.contract.shape.first());
+        };
+        let batch = input_by_name(&self.grid_port).and_then(|v| v.contract.shape.first());
         if !matches!(batch, Some(TensorDimension::Symbol(_)))
-            || w.inputs.len() != 3
+            || w.inputs
+                .values()
+                .filter(|v| matches!(v.source, WorkflowInputSource::Application { .. }))
+                .count()
+                != 3
             || w.outputs.len() != 1
             || self.grid_port == self.global_port
             || self.global_port == self.noise_port
@@ -236,13 +200,9 @@ impl GridForecast {
             (&self.global_port, vec![s]),
             (&self.noise_port, vec![self.noise_channels]),
         ] {
-            let input = w
-                .inputs
-                .get(name)
-                .ok_or_else(|| format!("missing forecast input {name:?}"))?;
-            if !input.required
-                || !matches!(&input.source, WorkflowInputSource::Application{name:n} if n == name)
-            {
+            let input =
+                input_by_name(name).ok_or_else(|| format!("missing forecast input {name:?}"))?;
+            if !input.required {
                 return Err(format!("expected application input {name:?}"));
             }
             check(name, &input.contract, &dims)?;
@@ -264,15 +224,13 @@ mod tests {
     use super::*;
     #[test]
     fn forecast_checks_channel_geometry_and_feedback() {
-        let mut p = GridForecast {
+        let mut p = GridTransform {
             height: 3,
             width: 4,
             pressure_levels_hpa: vec![500, 850],
             history: 2,
             step_seconds: 21600,
             noise_channels: 4,
-            default_steps: 3,
-            default_members: 2,
             inputs: vec![
                 GridField {
                     name: "x".into(),
@@ -300,18 +258,6 @@ mod tests {
             prediction_port: "y".into(),
         };
         assert_eq!(p.channels(), Ok((7, 3, 2)));
-        let io = p.application_io();
-        assert_eq!(
-            io.outputs["x"].axes,
-            [
-                "published_steps",
-                "batch",
-                "members",
-                "pressure_levels_hpa",
-                "height",
-                "width"
-            ]
-        );
         p.history = usize::MAX;
         assert!(p.channels().is_err());
         p.history = 2;

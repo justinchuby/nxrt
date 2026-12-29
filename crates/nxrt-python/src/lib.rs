@@ -39,11 +39,11 @@
 //! capsule and its name-checking destructor. bf16/f16 are moved as opaque
 //! 2-byte little-endian storage — never reinterpreted through f32.
 
+#[cfg(feature = "genai")]
+mod application;
 mod dlpack;
 #[cfg(feature = "eager")]
 mod eager;
-#[cfg(feature = "genai")]
-mod forecast;
 #[cfg(feature = "genai")]
 mod genai;
 #[cfg(feature = "genai")]
@@ -1453,13 +1453,7 @@ fn device_to_providers(device: Option<&str>) -> PyResult<Vec<String>> {
     })
 }
 
-/// `nxrt.load(path, *, device=None, providers=None)` — friendly loader that
-/// returns a callable [`InferenceSession`].
-///
-/// `device` is sugar over provider selection (`"cpu"` default, `"cuda"`/
-/// `"cuda:N"`, `"metal"`). If `providers` is given it wins and `device` is
-/// ignored (the advanced escape hatch). This just calls through to the existing
-/// `InferenceSession(path, providers=...)` constructor.
+/// Open a model package with logical inputs, or a loose graph as an InferenceSession.
 #[pyfunction]
 #[pyo3(signature = (path, *, device=None, providers=None))]
 fn load(
@@ -1467,12 +1461,34 @@ fn load(
     path: &Bound<'_, PyAny>,
     device: Option<String>,
     providers: Option<Vec<String>>,
-) -> PyResult<InferenceSession> {
+) -> PyResult<Py<PyAny>> {
     let providers = match providers {
         Some(p) => p,
         None => device_to_providers(device.as_deref())?,
     };
-    InferenceSession::new(py, path, Some(providers), None, None)
+    #[cfg(feature = "genai")]
+    if !path.is_instance_of::<PyBytes>()
+        && let Ok(root) = path.extract::<std::path::PathBuf>()
+        && (root.is_dir()
+            || root
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("nxrtpackage")))
+    {
+        if !matches!(
+            select_provider(&providers, cuda_runtime_available()).map_err(PyValueError::new_err)?,
+            SelectedProvider::Cpu
+        ) {
+            return Err(PyValueError::new_err(
+                "Python model packages currently require the CPU provider",
+            ));
+        }
+        return Ok(Py::new(py, application::ModelPackage::open(py, root)?)?.into_any());
+    }
+    Ok(Py::new(
+        py,
+        InferenceSession::new(py, path, Some(providers), None, None)?,
+    )?
+    .into_any())
 }
 
 /// The numpy dtype *name* for a [`DataType`] (e.g. `"float32"`), falling back to
@@ -2009,7 +2025,7 @@ fn nxrt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "genai")]
     genai::register(m)?;
     #[cfg(feature = "genai")]
-    m.add_class::<forecast::ForecastSession>()?;
+    m.add_class::<application::ModelPackage>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(get_available_providers, m)?)?;
     m.add_function(wrap_pyfunction!(_dlpack_import_data_ptr, m)?)?;
