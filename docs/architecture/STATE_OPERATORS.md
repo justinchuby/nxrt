@@ -2415,6 +2415,24 @@ discards the entire attempt, including any earlier private turns. Only a
 published prefix returns outputs. For another loading of the same program
 that must keep its cursors, use `advance_resumed` below.
 
+#### Inspect sharing across live pins
+
+[Measure one slot across selected branches](../genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
+with `StateStorageUsage`. This optional observation gives no authority
+to fork, mutate, release or migrate a value. Only the selected pins
+participate. A unit shared by three pins contributes once to the union
+and twice to the savings.
+
+A `StoredKv` implementation can opt in with `record_storage`. Report
+each reachable unit once per pin with `units.record(&pool, page_id, bytes)?`
+or `units.record(&bank, 0, bytes)?`. Use a stable shared `Arc` owner and
+fixed unit size for the borrow. Count the backing capacity of live units,
+including unused rows. Skip idle units and unrelated histories. The
+identity map lives only for this query. When a store cannot identify
+its backing, leave the default error in place so a mixed query cannot
+silently undercount. The query needs temporary space proportional to
+the number of distinct units plus the selected references.
+
 #### Changing owners explicitly
 
 For independently opened programs, use the same admission rules and opt

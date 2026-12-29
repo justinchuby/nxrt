@@ -278,6 +278,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
 | --- | --- |
 | Save a managed generation session across restarts | `Engine::write_workflow_session_state` and `restore_workflow_session_state` as above |
 | Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
+| Check how much state forks still share | [Live storage](#measure-live-storage-across-branches) |
 | Compare storage choices before the next tensor turn | [Workflow placement](#compare-storage-before-moving-a-tensor-workflow) |
 | Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
 | Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
@@ -431,6 +432,90 @@ For tensor workflows, call `plan.slot_group_estimates()` on the
 Each entry is fallible because a custom store may lack an import forecast.
 Use `plan.slot_group_transfers()` for logical counts alone. For bare graphs,
 inspect `migration.kv_transfer()` on a `StateMigration`.
+
+### Measure live storage across branches
+
+How much of the prefix do two sessions still share after one writes?
+Run this after the first successful `generate_in_session` in step 3.
+Here `id` is the parent and `left` is a **slot name** in the [fork test package](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs).
+Use the name from your package's `slot_groups` and replace the example
+token IDs with valid inputs for your model.
+
+```rust
+let next_request = GenerateRequest {
+    prompt: GeneratePrompt::TokenIds(vec![1, 2, 3]),
+    options: GenerateOptions {
+        temperature: 0.,
+        max_new_tokens: 3,
+        ..Default::default()
+    },
+};
+let plan = engine.prepare_session_fork(id, engine.session_position(id)?)?;
+let child = engine.fork_session(plan)?;
+let p = id.to_string();
+let c = child.to_string();
+let names = [p.as_str(), c.as_str()];
+let before = engine.workflow_slot_storage(&names, "left")?;
+engine.generate_in_session(child, next_request)?;
+let after = engine.workflow_slot_storage(&names, "left")?;
+println!("shared {} -> {} B", before.shared_bytes, after.shared_bytes);
+println!("together {} B, saved {} B", after.unique_bytes, after.saved_bytes());
+engine.close_session(child)?;
+```
+
+Pass each authorized session once. A duplicate, a closed session, a
+session without a committed turn or a missing slot returns an error.
+Other sessions in the pool do not affect the result. Inspecting the
+parent alone reports zero shared bytes even while its child is live.
+
+| Question | `StateStorageUsage` field or method |
+| --- | --- |
+| How much payload would separate Host exports produce? | `logical_bytes` |
+| How much backing would separate copies at the same capacity use? | `referenced_bytes` |
+| What do these branches hold together, counting each unit once? | `unique_bytes` and `unique_units` |
+| How much of that union do at least two branches use? | `shared_bytes` and `shared_units` |
+| How much duplication does sharing avoid? | `saved_bytes()` equals `referenced_bytes - unique_bytes` |
+
+For example, fork twice from five 16 B rows. The three branches have
+240 B of logical payload. With two rows per page they reference 288 B
+including padding. They share all three pages, so the union is 96 B and
+the saving is 192 B. After one child appends, only the first two pages
+remain shared with its parent. The following numbers are **shared bytes**
+in the test fixture. The selection changes in each column.
+
+| Storage | All three just forked | Parent and first writer | Two children after both write |
+| --- | ---: | ---: | ---: |
+| Dense | 80 | 0 | 0 |
+| Paged | 96 | 64 | 64 |
+| Contiguous (32 rows) | 512 | 512 | 0 |
+
+The first contiguous writer can extend the bank beyond the protected
+prefix. The second needs its own bank. Equal contents in independent
+banks or pools never count as shared.
+
+For a tensor workflow, use
+`ManagedWorkflowState::slot_storage(&[&state, &fork], "carry")?`.
+For bare graph outputs, pass references to `StateValue` into
+`nxrt_session::state::StateStorageUsage::measure([&base, &next])?`.
+Both count each supplied reference. A segmented TensorBundle counts
+its original fields and each immutable append chunk separately.
+
+Queries run on demand and read backing metadata without exporting rows.
+An unsupported store returns an error. Use `StateValue::export_bytes()`
+if logical size alone suffices. These figures exclude idle pool capacity,
+allocator overhead, temporary buffers and device replicas. They measure
+current sharing. Use [placement estimates](#compare-storage-before-moving-a-tensor-workflow)
+for migration headroom and transfer costs.
+
+Run both the generation and segmented examples from the repository root.
+Expect two tests to pass.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=live_slot_storage_counts --test_arg=immutable_segments_cross \
+  --test_output=all --nocache_test_results
+```
 
 ### Compare storage before moving a tensor workflow
 

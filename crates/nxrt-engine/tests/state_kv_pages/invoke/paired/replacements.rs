@@ -227,6 +227,22 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
 }
 
 #[test]
+fn live_storage_rejects_unknown_backing_without_exporting_rows() -> anyhow::Result<()> {
+    use nxrt_session::state::StateStorageUsage;
+    let (pool, owner) = pages(8)?;
+    let known = bank(None, owner, false)?.initial("bank", data(8, 0)?)?;
+    let counts = StoreCounts::chunks();
+    let opaque = KvOwner::with_store(8.try_into()?, counts.observe(pool));
+    let unknown = bank(None, opaque, false)?.initial("bank", data(8, 0)?)?;
+    assert_eq!(unknown.export_bytes()?, 192);
+    let err = StateStorageUsage::measure([&known, &unknown]).unwrap_err();
+    assert!(err.to_string().contains("record_storage"), "{err}");
+    assert_eq!(counts.calls(), (1, 0, 0));
+    assert_eq!(counts.reads(), 0);
+    Ok(())
+}
+
+#[test]
 fn direct_migration_funds_the_bank_before_export_and_discards_partial_rows() -> anyhow::Result<()> {
     let (pool, _) = pages(4)?;
     let counts = StoreCounts::chunks();

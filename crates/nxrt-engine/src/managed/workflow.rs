@@ -348,6 +348,19 @@ impl ManagedWorkflowState {
         })
     }
 
+    /// Measure the union of a slot across these committed branches. Count
+    /// every supplied reference, even when two branches still share a frame.
+    pub fn slot_storage(
+        branches: &[&Self],
+        slot: &str,
+    ) -> Result<nxrt_session::state::StateStorageUsage> {
+        let mut values = Vec::with_capacity(branches.len());
+        for branch in branches {
+            values.push(branch.slots.get(slot)?);
+        }
+        Ok(nxrt_session::state::StateStorageUsage::measure(values)?)
+    }
+
     /// Logical payload bytes of one Host export of this committed slot.
     /// Querying a paged history never reads its pages.
     pub fn export_bytes(&self, slot: &str) -> Result<usize> {

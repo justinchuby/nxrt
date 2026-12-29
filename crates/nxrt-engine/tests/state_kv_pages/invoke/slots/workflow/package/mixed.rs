@@ -1373,6 +1373,12 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     oracle.run_tensors(&mut reference, feeds(seed)?)?;
     let old = first.checkpoint(&state)?;
     assert!(second.plan_migration(&mut state, 100).is_err());
+    let fork = first.fork(&state)?;
+    let shared =
+        nxrt_engine::managed::ManagedWorkflowState::slot_storage(&[&state, &fork], "carry")?;
+    assert_eq!((shared.logical_bytes, shared.unique_bytes), (32, 16));
+    assert_eq!(shared.shared_units, 2);
+    drop(fork);
     let plan = second.plan_resume(&mut state, 0)?;
     assert_eq!(plan.host_copy_bytes(), 0);
     assert_eq!(plan.migrated_slots().count(), 0);

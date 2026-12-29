@@ -7,7 +7,9 @@ use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
 mod segments;
 mod stream;
+mod usage;
 use stream::Source;
+pub use usage::{StateStorageUnits, StateStorageUsage};
 
 /// Exact import capability for this geometry. Every store accepts a
 /// complete pair. Stored sources can export directly into a private bank
@@ -400,6 +402,12 @@ impl<'a> KvExport<'a> {
 /// Trusted store implementation. No mutation of an observable version.
 /// Host projection is explicit even on a unified-memory device.
 pub trait StoredKv: Send + Sync {
+    /// Optional diagnostics. Report the live backing of this pin without
+    /// exporting rows, changing recency or counting other pool users.
+    fn record_storage<'a>(&'a self, _units: &mut StateStorageUnits<'a>) -> Result<()> {
+        Err(rejected("unknown KV backing, implement StoredKv::record_storage or query logical export bytes only".into()))
+    }
+
     fn export_into(&self, destination: KvExport<'_>) -> Result<()>;
     /// Opt in when export reconstructs this complete logical history
     /// exactly. This does not require support for interior prefix cuts.

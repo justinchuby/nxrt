@@ -361,6 +361,38 @@ impl WorkflowRuntime {
 }
 
 impl crate::Engine {
+    /// Inspect a committed slot across distinct named sessions. Only the
+    /// requested references contribute, even in a shared page pool. No
+    /// allocation identifiers, page contents or extra pins escape the call.
+    pub fn workflow_slot_storage(
+        &self,
+        sessions: &[&str],
+        slot: &str,
+    ) -> anyhow::Result<nxrt_session::state::StateStorageUsage> {
+        let backend = self
+            .workflow_runtime()
+            .backend
+            .managed
+            .as_ref()
+            .context("no managed slots, open a workflow package with slot_groups")?
+            .try_borrow()
+            .context("wait for the active workflow turn to complete")?;
+        let mut names = std::collections::HashSet::new();
+        let mut values = Vec::new();
+        for &session in sessions {
+            anyhow::ensure!(
+                names.insert(session),
+                "duplicate session {session:?}, supply each session once when measuring slot {slot:?}"
+            );
+            let slots = backend.committed_slots(session).with_context(|| {
+                format!("no committed history for session {session:?}, run a named turn first")
+            })?;
+            values.push(slots.get(slot)?);
+        }
+        nxrt_session::state::StateStorageUsage::measure(values)
+            .with_context(|| format!("measuring backing shared by slot {slot:?}"))
+    }
+
     /// Export independent Host copies from a committed, named workflow turn.
     pub fn export_workflow_kv(
         &self,

@@ -560,6 +560,12 @@ reset session transfers with zero migrated and shared slots. The caller
 authorizes sharing allocation domains.
 An incompatible transfer returns an error without trying another route.
 
+To check how much storage forks still share within one engine,
+[measure a committed slot](genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
+with `engine.workflow_slot_storage(&[&parent_name, &child_name], "left")?`.
+Use `unique_bytes` for their combined backing and `saved_bytes()` for
+the extra space separate copies at the same capacity would need.
+
 To decide whether a move pays off, [compare generation offers](genai/WORKFLOW_CHECKPOINTS.md#compare-destinations-for-a-live-generation-session)
 with `source.quote_managed_session_handoff`. Inspect `offer.quote()` for
 the peak additional Host bytes and projected savings. `offer.install`

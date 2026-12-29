@@ -35,6 +35,16 @@ pub(super) struct Segments {
 }
 
 impl Segments {
+    pub(super) fn record_storage<'a>(&'a self, units: &mut StateStorageUnits<'a>) -> Result<()> {
+        self.base.record_storage(units)?;
+        let mut tail = Some(&self.tail);
+        while let Some(chunk) = tail {
+            units.record(chunk, 0, chunk.step.try_as_host_bytes()?.len() as u64)?;
+            tail = chunk.previous.as_ref();
+        }
+        Ok(())
+    }
+
     // Only a link to this exact parent proves a recoverable boundary.
     // Siblings may have the same shape and owner but different contents.
     pub(super) fn parent_rows(&self, previous: &StateValue) -> Option<usize> {
