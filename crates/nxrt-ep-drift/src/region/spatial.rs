@@ -808,6 +808,7 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
             (2, 64, 96, 8, 32, true, true),
             (1, 64, 128, 14, 32, true, true),
             (1, 64, 128, 16, 32, true, true),
+            (3, 32, 256, 11, 15, true, true),
             (1, 32, 64, 9, 32, true, true),
             (1, 32, 64, 3, 32, true, true),
             (3, 32, 64, 3, 64, true, true),
@@ -853,10 +854,16 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                 if expected {
                     assert!(program.direct);
                     let tiles = batch * ((h * ((w + 7) / 8) + 3) / 4);
-                    let pixels = if tiles % 2 == 0 { 64 } else { 32 };
-                    // Four SIMD groups must write each (tile, filter row)
-                    // exactly once even for a single, partly padded tile.
-                    let (tile, rows) = if pixels == 32 {
+                    // The 14-row fixture keeps paired tiles. At 16 rows
+                    // the same SRAM can stage a double reduction instead.
+                    let wide = matches!((oc, h), (128, 16) | (256, 11));
+                    let pixels = if !wide && tiles % 2 == 0 { 64 } else { 32 };
+                    let reduction = if wide { 288 } else { 144 };
+                    let (tile, rows) = if wide {
+                        assert!(program.code.contains("ic0 += 32"));
+                        assert!(program.code.contains("int channel = ch % 32;"));
+                        ("int tile = 0;", "for (int fy = 0; fy < 3; fy += 1)")
+                    } else if pixels == 32 {
                         ("int tile = 0;", "for (int fy = ch / 16; fy < 3; fy += 2)")
                     } else {
                         ("int tile = ch / 16;", "for (int fy = 0; fy < 3; fy += 1)")
@@ -867,21 +874,26 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                     // fragments. Only the last group rounds up across batches.
                     let padded_width = (w + 7) / 8 * 8;
                     let groups = (batch * h * padded_width + pixels - 1) / pixels;
-                    let channels = if oc % 64 == 0 && groups >= 8 { 64 } else { 32 };
-                    assert!(
-                        program
-                            .code
-                            .contains(&format!("matmul2d_descriptor({channels}, {pixels}, 144,"))
-                    );
+                    let channels = if wide {
+                        128
+                    } else if oc % 64 == 0 && groups >= 8 {
+                        64
+                    } else {
+                        32
+                    };
+                    assert!(program.code.contains(&format!(
+                        "matmul2d_descriptor({channels}, {pixels}, {reduction},"
+                    )));
                     assert!(program.code.contains("bank.slice(ic0 * 9, oc0)"));
                     assert!(!program.code.contains("W[r][fx][lane]"));
                     assert!(
                         program
                             .code
-                            .contains(&format!("dextents<int32_t, 2>({pixels}, 144)"))
+                            .contains(&format!("dextents<int32_t, 2>({pixels}, {reduction})"))
                     );
                     assert!(program.code.contains("oy == 0 ||"));
-                    assert!(channels * pixels * 4 <= 16 * 9 * pixels * 2);
+                    assert!(channels * pixels * 4 <= reduction * pixels * 2);
+                    assert!(reduction * pixels * 2 <= 18 * 1024);
                     assert_eq!(
                         program.workgroup,
                         Some(([128, groups, oc / channels], [128, 1, 1]))
@@ -1457,9 +1469,13 @@ MAIN_FUNCTION($0) {{
         && ow % 32 == 0
         && ic >= 32;
     // A 144 x 32 activation tile takes 18 KiB in FP32. Two exceed
-    // the workgroup budget. The packed path fits twice as many pixels.
+    // the workgroup budget. With packed pixels spend the same 18 KiB
+    // on twice the input channels when a full 128-channel output fits.
+    // Keep at least as much spatial work as eight paired 64-pixel groups.
+    let wide_reduction =
+        packed_input && direct_filter && oc % 128 == 0 && batch * oh * fragments >= 8 * 8;
     let pair_tiles = if direct_filter {
-        packed_input
+        packed_input && !wide_reduction
     } else {
         aligned_float || (sharing && fragment_halos)
     };
@@ -1569,8 +1585,8 @@ MAIN_FUNCTION($0) {{
             format!("args.output.Write(v{k}, {row}, out_oc, {slice}, b);")
         }
     });
-    // Read 16 adjacent OIHW channels as one contiguous reduction of
-    // 144 elements. Only the activation tile needs local staging.
+    // Read adjacent OIHW channels as one contiguous reduction.
+    // Only the activation tile needs local staging.
     if direct_filter {
         // Packed inputs can fill the end of a spatial tile from the next
         // batch. Only the final workgroup needs padding. The packed port
@@ -1583,7 +1599,7 @@ MAIN_FUNCTION($0) {{
         // Keep at least eight independent pixel groups per wide channel tile.
         // FP32 staging holds 144 rows per pixel. Reuse that space
         // for 128 output rows only when the grid stays large.
-        let blocks = if runtime_extent && oc % 128 == 0 && pixel_groups >= 128 {
+        let blocks = if wide_reduction || runtime_extent && oc % 128 == 0 && pixel_groups >= 128 {
             4
         } else if oc % 64 == 0 && pixel_groups >= 8 {
             2
@@ -1742,9 +1758,13 @@ MAIN_FUNCTION($0) {{
                 store(1),
             )
         };
-        // Each half workgroup stages 16 channels by 32 pixels. With
-        // one tile, split the three filter rows between the halves.
-        let (tile, first_row, row_step) = if tiles_per_group == 1 {
+        // Each half stages 16 channels by 32 pixels. Split the halves
+        // over input channels, filter rows or spatial tiles respectively.
+        let staged_channels = if wide_reduction { 32 } else { 16 };
+        let reduction = staged_channels * 9;
+        let (tile, first_row, row_step) = if wide_reduction {
+            ("0", "0", 1)
+        } else if tiles_per_group == 1 {
             ("0", "ch / 16", 2)
         } else {
             ("ch / 16", "0", 1)
@@ -1761,20 +1781,20 @@ MAIN_FUNCTION($0) {{
   int od_idx = 0;
   {coords}  device const {ptr_ty}* w_ptr = reinterpret_cast<device const {ptr_ty}*>({filter});
   device const {pixel_ty}* x_ptr = reinterpret_cast<device const {pixel_ty}*>(args.src.GetHandle());
-  alignas(16) threadgroup {sram_ty}4 X[16][9][{slices}];
+  alignas(16) threadgroup {sram_ty}4 X[{staged_channels}][9][{slices}];
   using Bank = tensor<device {bank_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto bank = Bank(reinterpret_cast<device {bank_ty}*>({filter}), dextents<int32_t, 2>({ic}*9, {oc_expr}));
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto shape = dextents<int32_t, 2>({pixels}, {channels});
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor({channels}, {pixels}, 144, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor({channels}, {pixels}, {reduction}, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm;
   auto acc = mm.get_destination_cooperative_tensor<Bank, Matrix, float>();
   for (int i = 0; i < acc.get_capacity(); ++i) {{
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }}
-  for (int ic0 = 0; ic0 < {ic}; ic0 += 16) {{
-    int channel = ch % 16;
+  for (int ic0 = 0; ic0 < {ic}; ic0 += {staged_channels}) {{
+    int channel = ch % {staged_channels};
     {{
       int tile = {tile};
       #pragma unroll
@@ -1794,12 +1814,12 @@ MAIN_FUNCTION($0) {{
     }}
     ucl::SyncThreads<WorkGroup, Local>();
     auto weights = bank.slice(ic0 * 9, oc0);
-    auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[0][0][0]), dextents<int32_t, 2>({pixels}, 144));
+    auto pixels = Matrix(reinterpret_cast<threadgroup {sram_ty}*>(&X[0][0][0]), dextents<int32_t, 2>({pixels}, {reduction}));
     mm.run(weights, pixels, acc);
     ucl::SyncThreads<WorkGroup, Local>();
   }}
   // The final workgroup barrier retired all pixel reads. The FP32
-  // result uses at most 128 of the 144 {storage} rows per pixel.
+  // result uses at most 128 of the {reduction} {storage} rows per pixel.
   threadgroup float4* C = reinterpret_cast<threadgroup float4*>(&X[0][0][0]);
   auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
       reinterpret_cast<threadgroup float*>(C), shape);
