@@ -38,7 +38,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Qualify gated access and revocation separately from public downloads. On phones test process loss and space reclamation after the last lease. |
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
-| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Exercise accessibility, including assistive navigation and large text. Qualify real camera and microphone capture and permission flows on hardware. |
+| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
 | [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend replay beyond the bundled graph. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
 
@@ -668,9 +668,19 @@ separate build with that code removed.
 ### Device UI checks
 
 Use clean simulators or dedicated test devices. The live tests download the
-pinned public model, draw a vertical stroke, assert the predicted digit before
-and after relaunch (iOS) or activity recreation (Android), then remove the
-download. The photo test downloads MobileNetV2, checks for a cat label in the
+pinned public model and recognize a drawn stroke. After relaunch (iOS) or
+activity recreation (Android), they select **Use sample 1** without drawing,
+check the canvas state, run the same classifier again and remove the download.
+
+For an offline accessibility check, run `testLargeTensorControls` on iOS
+or `PlaygroundTest#adjustableInputs` on Android. The iOS test requests the
+largest accessibility size. Repeat the Android test at 200% font size on
+a dedicated emulator. Check with VoiceOver or TalkBack separately that
+each slider announces its numeric value, changing X1 from −1 to 10 clears
+the old result, and **Run on device** produces Y1 = 10. Automated UI tests
+inspect accessibility properties and actions, not spoken feedback.
+
+The photo test downloads MobileNetV2, checks for a cat label in the
 top three on the bundled sample, then deletes the model. The speech test expects
 “where is my brother now” on the bundled WAV. The story test checks the first six generated tokens.
 The live story input test (`testStoryInputs` on iOS, `storyInputs` on
@@ -697,6 +707,7 @@ xcodebuild -project mobile/apple/Playground/Playground.xcodeproj \
 
 For offline checks, add
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph`,
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testLargeTensorControls`,
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs`,
 `-only-testing:DriftTests/TensorEditorTests`,
 `-only-testing:DriftTests/DriftTests/testInFlightPressure`,

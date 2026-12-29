@@ -14,14 +14,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
     val host = LocalAdmission.current
@@ -72,7 +72,10 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
             Text("${entry.repository} · ${entry.license} · ${entry.revision.take(8)}")
             Text("Draw one digit in the middle. Leave a little space around it.")
             Canvas(Modifier.widthIn(max = 420.dp).fillMaxWidth().aspectRatio(1f)
-                .background(Color.Black).semantics { contentDescription = "Handwriting area" }
+                .background(Color.Black).semantics {
+                    contentDescription = "Handwriting area"
+                    stateDescription = if (pixels.contains(1f)) "Drawing present" else "Empty"
+                }
                 .pointerInput(task) {
                     if (task != null) return@pointerInput
                     detectDragGestures { change, delta ->
@@ -97,8 +100,18 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
                 }
             }
             if (ready) {
-                prediction?.let { Text("Prediction  $it", style = MaterialTheme.typography.headlineMedium) }
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton(onClick = {
+                    for (row in 4..23) for (col in 13..15) pixels[row * 28 + col] = 1f
+                    prediction = null
+                    message = null
+                }, enabled = task == null && !pixels.contains(1f)) { Text("Use sample 1") }
+                prediction?.let {
+                    Text("Prediction  $it", Modifier.semantics {
+                        liveRegion = LiveRegionMode.Polite
+                        heading()
+                    }, style = MaterialTheme.typography.headlineMedium)
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(onClick = { pixels.fill(0f); prediction = null }, enabled = task == null) {
                         Text("Clear")
                     }
@@ -109,7 +122,7 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
                 }
             } else if (task == null) {
                 Text("Download once. Your drawing stays on this device.")
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(onClick = { pixels.fill(0f) }) { Text("Clear") }
                     Button(onClick = {
                         start {
@@ -136,6 +149,8 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
             LinearProgressIndicator()
             TextButton(onClick = { job.cancel() }) { Text("Cancel") }
         }
-        message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        message?.let {
+            Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
+        }
     }
 }

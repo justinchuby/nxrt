@@ -17,8 +17,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import java.io.File
 import kotlin.math.roundToInt
@@ -103,10 +102,10 @@ class PlaygroundActivity : ComponentActivity() {
         Scaffold(
             bottomBar = {
                 NavigationBar {
-                    NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎") }, label = { Text("Digits") })
-                    NavigationBarItem(tab == 1, { tab = 1 }, { Text("□") }, label = { Text("Models") })
-                    NavigationBarItem(tab == 2, { tab = 2 }, { Text("⑂") }, label = { Text("State Lab") })
-                    NavigationBarItem(tab == 3, { tab = 3 }, { Text("∑") }, label = { Text("Tensor Lab") })
+                    NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎", Modifier.clearAndSetSemantics {}) }, label = { Text("Digits") })
+                    NavigationBarItem(tab == 1, { tab = 1 }, { Text("□", Modifier.clearAndSetSemantics {}) }, label = { Text("Models") })
+                    NavigationBarItem(tab == 2, { tab = 2 }, { Text("⑂", Modifier.clearAndSetSemantics {}) }, label = { Text("State Lab") })
+                    NavigationBarItem(tab == 3, { tab = 3 }, { Text("∑", Modifier.clearAndSetSemantics {}) }, label = { Text("Tensor Lab") })
                 }
             }
         ) { insets ->
@@ -145,7 +144,7 @@ private fun TensorLab(lifecycle: androidx.lifecycle.Lifecycle) {
     val context = LocalContext.current.applicationContext
     val input = remember { mutableStateListOf(-1f, 0f, 2f, 3f) }
     var running by remember { mutableStateOf(true) }
-    var output by remember { mutableStateOf<String?>(null) }
+    var output by remember { mutableStateOf<FloatArray?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     StopWork(lifecycle) { running = false }
     LaunchedEffect(running) {
@@ -153,7 +152,7 @@ private fun TensorLab(lifecycle: androidx.lifecycle.Lifecycle) {
         output = null
         failure = null
         try {
-            output = infer(context, input.toFloatArray(), host).joinToString("    ")
+            output = infer(context, input.toFloatArray(), host)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
@@ -171,18 +170,29 @@ private fun TensorLab(lifecycle: androidx.lifecycle.Lifecycle) {
         Text("This model runs offline. Try a negative input and see which values pass through.")
         input.forEachIndexed { i, value ->
             val label = "Input X${i + 1}"
-            Text("$label    ${value.toInt()}")
+            Text("$label    ${value.toInt()}", Modifier.clearAndSetSemantics {})
             Slider(
                 value = value,
                 onValueChange = { input[i] = it.roundToInt().toFloat(); output = null },
-                modifier = Modifier.semantics { contentDescription = label },
+                modifier = Modifier.semantics {
+                    contentDescription = label
+                    stateDescription = value.toInt().toString()
+                },
                 valueRange = -10f..10f, steps = 19, enabled = !running
             )
         }
         Button(onClick = { running = true }, enabled = !running) {
             Text(if (running) "Running…" else "Run on device")
         }
-        output?.let { Text("Output Y\n$it", style = MaterialTheme.typography.titleLarge) }
+        output?.let { values ->
+            val labels = values.mapIndexed { i, value -> "Y${i + 1} = $value" }
+            val result = if (androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.3f)
+                labels.joinToString("\n") else values.joinToString("    ")
+            Text("Output Y\n$result", Modifier.semantics {
+                contentDescription = labels.joinToString(", ")
+                liveRegion = LiveRegionMode.Polite
+            }, style = MaterialTheme.typography.titleLarge)
+        }
         failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
 }
