@@ -362,7 +362,7 @@ fn fp32_paired_windows_require_complete_vectors_and_shared_storage() {
         (2, 64, 3, true, false),
         (2, 64, 32, false, false),
     ] {
-        let program = build_conv3d_half_program(
+        let program = flat_filter_program(
             true,
             true,
             enabled,
@@ -379,7 +379,8 @@ fn fp32_paired_windows_require_complete_vectors_and_shared_storage() {
             [1; 3],
             [0, 1, 1],
             33,
-        );
+        )
+        .unwrap();
         let parts = if paired { 2 } else { 1 };
         let (grid, group) = program.workgroup.unwrap();
         assert_eq!(
@@ -402,7 +403,7 @@ fn fp32_window_sharing_requires_complete_output_tile_pairs() {
         (1, 64, 64, false, false),
         (3, 65, 64, true, false),
     ] {
-        let p = build_conv3d_half_program(
+        let p = flat_filter_program(
             true,
             true,
             sharing,
@@ -419,7 +420,8 @@ fn fp32_window_sharing_requires_complete_output_tile_pairs() {
             [1; 3],
             [0, 1, 1],
             oc,
-        );
+        )
+        .unwrap();
         let channels = if paired { 64 } else { 32 };
         let (grid, group) = p.workgroup.unwrap();
         assert_eq!(
@@ -433,9 +435,13 @@ fn fp32_window_sharing_requires_complete_output_tile_pairs() {
 }
 
 #[test]
-fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
+fn flat_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
     use nxrt_ir::DataType;
-    for (dtype, bank) in [(DataType::Float16, "half"), (DataType::BFloat16, "bfloat")] {
+    for (dtype, bank) in [
+        (DataType::Float16, "half"),
+        (DataType::BFloat16, "bfloat"),
+        (DataType::Float32, "float"),
+    ] {
         for (batch, width, sharing, tensor_ops, expected) in [
             (1, 40, true, true, true),
             (2, 64, true, true, true),
@@ -444,7 +450,7 @@ fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
             (1, 64, true, false, false),
         ] {
             let shape = [1, 5, width];
-            let p = build_conv3d_half_program(
+            let p = flat_filter_program(
                 true,
                 tensor_ops,
                 sharing,
@@ -462,6 +468,11 @@ fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
                 [0, 1, 1],
                 64,
             );
+            if dtype == DataType::Float32 && !expected {
+                assert!(p.is_none());
+                continue;
+            }
+            let p = p.unwrap();
             assert!(!p.direct);
             assert_eq!(p.code.contains("mpp::tensor_ops::matmul2d"), expected);
             if expected {
@@ -481,11 +492,43 @@ fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
 }
 
 #[test]
+fn flat_float_filter_shares_input_across_complete_channel_tiles() {
+    use nxrt_ir::DataType;
+    for (height, oc, tile) in [(63, 128, 64), (64, 128, 128), (64, 192, 64), (64, 256, 128)] {
+        let shape = [1, height, 64];
+        let p = flat_filter_program(
+            true,
+            true,
+            true,
+            1,
+            32,
+            None,
+            DataType::Float32,
+            false,
+            false,
+            shape,
+            [1, 3, 3],
+            shape,
+            [1; 3],
+            [1; 3],
+            [0, 1, 1],
+            oc,
+        )
+        .unwrap();
+        assert_eq!(p.workgroup.unwrap().0, [128 * height * 2, 1, oc / tile]);
+        assert!(
+            p.code
+                .contains(&format!("matmul2d_descriptor({tile}, 32, 144,"))
+        );
+    }
+}
+
+#[test]
 fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
     use nxrt_ir::DataType;
     let program = |batch, ic, oc, h, w, dtype| {
         let shape = [1, h, w];
-        build_conv3d_half_program(
+        flat_filter_program(
             true,
             true,
             true,
@@ -503,6 +546,7 @@ fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
             [0, 1, 1],
             oc,
         )
+        .unwrap()
     };
     for dtype in [DataType::Float16, DataType::BFloat16] {
         let first = program(1, 32, 64, 7, 40, dtype);
@@ -524,7 +568,7 @@ fn fp32_staging_reads_complete_padded_tiles_only() {
         (66, 64, 0, false),
         (63, 64, 1, false),
     ] {
-        let program = build_conv3d_half_program(
+        let program = flat_filter_program(
             true,
             true,
             false,
@@ -541,7 +585,8 @@ fn fp32_staging_reads_complete_padded_tiles_only() {
             [1; 3],
             [0, 1, pad],
             33,
-        );
+        )
+        .unwrap();
         let (grid, group) = program.workgroup.unwrap();
         assert_eq!(grid, [128, 2, 2 * 5 * ((ow + 31) / 32)]);
         assert_eq!(group, [128, 1, 1]);
@@ -563,7 +608,7 @@ fn stride_two_tiles_preserve_fp32_activations_with_narrow_weights() {
     assert!(stride_tile_fits(2, 28160));
     assert!(stride_tile_fits(1, 16384));
     for (channels, width, tiled) in [(7, 3, false), (8, 3, true), (35, 3, true), (32, 4, false)] {
-        let program = build_conv3d_half_program(
+        let program = flat_filter_program(
             true,
             true,
             false,
@@ -580,7 +625,8 @@ fn stride_two_tiles_preserve_fp32_activations_with_narrow_weights() {
             [1; 3],
             [0, 1, 1],
             33,
-        );
+        )
+        .unwrap();
         assert_eq!(program.workgroup.is_some(), tiled);
         assert_eq!(program.code.contains("simdgroup_float8x8"), tiled);
         assert!(!program.direct);
@@ -594,7 +640,7 @@ fn narrow_mma_requires_matching_activation_precision() {
         (nxrt_ir::DataType::BFloat16, "simdgroup_bfloat8x8"),
     ] {
         for packed in [true, false] {
-            let source = build_conv3d_half_program(
+            let source = flat_filter_program(
                 true,
                 true,
                 false,
@@ -612,6 +658,7 @@ fn narrow_mma_requires_matching_activation_precision() {
                 [0, 1, 1],
                 32,
             )
+            .unwrap()
             .code;
             assert_eq!(source.contains(fragment), packed);
         }
@@ -622,7 +669,7 @@ fn narrow_mma_requires_matching_activation_precision() {
 fn direct_half_ports_require_complete_input_and_output_vectors() {
     for dtype in [nxrt_ir::DataType::Float16, nxrt_ir::DataType::BFloat16] {
         for (iw, ow, direct) in [(64, 32, true), (63, 32, false), (60, 30, false)] {
-            let program = build_conv3d_half_program(
+            let program = flat_filter_program(
                 true,
                 true,
                 false,
@@ -639,7 +686,8 @@ fn direct_half_ports_require_complete_input_and_output_vectors() {
                 [1; 3],
                 [0, 1, 1],
                 6,
-            );
+            )
+            .unwrap();
             assert_eq!(program.direct, direct);
             assert_eq!(program.code.contains("args.src.Read"), !direct);
             assert_eq!(program.code.contains("args.output.Write"), !direct);
@@ -663,7 +711,7 @@ fn pointwise_tiles_cover_ragged_planes_and_require_complete_channels() {
             (24, 48, 8, 9, true),
             (24, 48, 9, 11, true),
         ] {
-            let p = build_conv3d_half_program(
+            let p = flat_filter_program(
                 true,
                 true,
                 true,
@@ -680,7 +728,8 @@ fn pointwise_tiles_cover_ragged_planes_and_require_complete_channels() {
                 [1; 3],
                 [0; 3],
                 oc,
-            );
+            )
+            .unwrap();
             assert_eq!(p.code.contains("simdgroup_load(bias_tile"), fast);
             if fast {
                 assert!(p.direct);
@@ -728,7 +777,7 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
         ] {
             let shape = [1, h, w];
             for bytes in [22272, 32768] {
-                let program = build_conv3d_half_program(
+                let program = flat_filter_program(
                     true,
                     true,
                     filter_sharing(enabled, bytes),
@@ -745,7 +794,8 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                     [1; 3],
                     [0, 1, 1],
                     oc,
-                );
+                )
+                .unwrap();
                 assert_eq!(program.code.contains("mpp::tensor_ops::matmul2d"), expected);
                 if expected {
                     assert!(program.direct);
@@ -792,7 +842,7 @@ fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
     ] {
         for enabled in [false, true] {
             let shape = [2, height, width];
-            let program = build_conv3d_half_program(
+            let program = flat_filter_program(
                 true,
                 true,
                 filter_sharing(enabled, 32768),
@@ -809,7 +859,8 @@ fn shared_filter_tiles_fit_the_device_and_stay_in_one_plane() {
                 [1; 3],
                 [0, 1, 1],
                 32,
-            );
+            )
+            .unwrap();
             let (grid, group) = program.workgroup.unwrap();
             let parts = if paired && enabled { 2 } else { 1 };
             let rows = if width == 8 { 4 } else { 1 };
@@ -832,7 +883,7 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
     ] {
         for packed in [true, false] {
             let shape = [3, height, width];
-            let program = build_conv3d_half_program(
+            let program = flat_filter_program(
                 true,
                 true,
                 false,
@@ -849,7 +900,8 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
                 [1; 3],
                 [0, 1, 1],
                 64,
-            );
+            )
+            .unwrap();
             let (grid, _) = program.workgroup.unwrap();
             let expected_grid = if packed {
                 [128, 6 * expected, 2]
@@ -868,7 +920,7 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
 
 #[test]
 fn conv3d_window_distinguishes_depth_and_height() {
-    let source = build_conv3d_half_program(
+    let source = flat_filter_program(
         false,
         false,
         false,
@@ -886,6 +938,7 @@ fn conv3d_window_distinguishes_depth_and_height() {
         [9, 10, 0],
         1,
     )
+    .unwrap()
     .code;
     assert!(source.contains("od_idx * 4 + fz * 7 - 9"));
     assert!(source.contains("oy * 6 + fy * 8 - 10"));
@@ -958,7 +1011,7 @@ pub(super) fn filter_sharing(has_256_threads: bool, local_bytes: u32) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_conv3d_half_program(
+fn flat_filter_program(
     supports_subgroup: bool,
     supports_tensor_ops: bool,
     sharing: bool,
@@ -975,7 +1028,7 @@ pub(super) fn build_conv3d_half_program(
     dilations: [i32; 3],
     pads: [i32; 3],
     oc: i32,
-) -> Conv3dProgram {
+) -> Option<Conv3dProgram> {
     use nxrt_ir::DataType;
     let [id, ih, iw] = in_dhw;
     let [kd, kh, kw] = k_dhw;
@@ -987,6 +1040,7 @@ pub(super) fn build_conv3d_half_program(
     let kd_kh = kd * kh;
     let widen = |expr: &str, dtype: DataType| -> String {
         match dtype {
+            DataType::Float32 => expr.to_string(),
             DataType::BFloat16 => format!("as_type<float>(uint({expr}) << 16u)"),
             DataType::Float16 => format!("float(as_type<half>({expr}))"),
             _ => unreachable!("validated half dtype"),
@@ -1028,6 +1082,12 @@ pub(super) fn build_conv3d_half_program(
         && (1..=12).contains(&kw)
         && (0..=i32::MAX - 32).contains(&pl)
         && ow <= i32::MAX - 31;
+    // Only the tensor kernel consumes dense FP32 words. Other FP32
+    // kernels need the standard padded filter layout.
+    let float_bank = weight_dtype == DataType::Float32;
+    if float_bank && (!can_use_subgroup_tile || packed_input || half_prefix) {
+        return None;
+    }
     if !can_use_subgroup_tile {
         let bias_scalar = match bias_dtype {
             Some(DataType::Float32) => "args.bias.Read(0, c, 0, 0).x".to_string(),
@@ -1070,12 +1130,12 @@ pub(super) fn build_conv3d_half_program(
 }}
 "#
         );
-        return Conv3dProgram {
+        return Some(Conv3dProgram {
             direct: false,
             code,
             output_shape,
             workgroup: None,
-        };
+        });
     }
 
     // When width <= 16, height is even, and all vertical taps are strictly in
@@ -1120,6 +1180,9 @@ pub(super) fn build_conv3d_half_program(
         && ic % 32 == 0
         && oc % 32 == 0
         && [id, od, kd, pd] == [1, 1, 1, 0];
+    if float_bank && !direct_filter {
+        return None;
+    }
     // Each fragment covers up to eight pixels without crossing a row.
     // Four fragments form one matrix tile, including incomplete final rows.
     let fragments = (ow + 7) / 8;
@@ -1276,12 +1339,12 @@ MAIN_FUNCTION($0) {{
 }}
 "#
         );
-        return Conv3dProgram {
+        return Some(Conv3dProgram {
             direct: true,
             code,
             output_shape,
             workgroup: Some(([32, batch * tiles, oc / 16], [32, 1, 1])),
-        };
+        });
     }
     let read = |row: &str, ch: &str, sl: &str| {
         if direct {
@@ -1296,9 +1359,8 @@ MAIN_FUNCTION($0) {{
     // Padded-border IEEE-754 repair: zero-clamped `InRow` staging lets the fast
     // MMA loop run unbranched, but a padded border tap can multiply `0.0 * Inf`
     // (-> NaN) or overflow intermediate BF16/pre-bias terms (-> ±Inf) where the
-    // exact masked FP32 scalar accumulation stays finite. Guard with `!isfinite`
-    // (not just `isnan`) so finite normal borders incur only one cheap register
-    // test while non-finite border lanes recompute the exact masked FP32 sum.
+    // exact masked FP32 scalar accumulation stays finite. Recompute only
+    // non-finite border lanes and retain the narrow filter shader cache keys.
     // Pair identical coordinates across batches first. A spatial pair
     // must fit in one depth plane so both halves skip the same z taps.
     // Different rows mask padding instead of diverging around barriers.
@@ -1355,6 +1417,11 @@ MAIN_FUNCTION($0) {{
         format!("{}[ix % 4]", read("src_row", "ic_w", "ix / 4"))
     };
     let border_repair = |vec_name: &str, base_col: &str| -> String {
+        let nonfinite = if float_bank {
+            format!("(as_type<uint>({vec_name}[ln]) & 0x7f800000u) == 0x7f800000u")
+        } else {
+            format!("!isfinite({vec_name}[ln])")
+        };
         let iw = extent(iw, "image_w");
         let ih = extent(ih, "image_h");
         let ow = extent(ow, "image_w");
@@ -1366,7 +1433,7 @@ MAIN_FUNCTION($0) {{
                 r#"
       for (int ln = 0; ln < 4; ++ln) {{
         int ox = ({base_col}) + ln;
-        if (ox < {ow} && ({vertical_border}ox * {sw} < {pl} || ox * {sw} + {kw} - 1 - {pl} >= {iw}) && !isfinite({vec_name}[ln])) {{
+        if (ox < {ow} && ({vertical_border}ox * {sw} < {pl} || ox * {sw} + {kw} - 1 - {pl} >= {iw}) && {nonfinite}) {{
           float rsum = b_val;
           for (int fz = 0; fz < {kd}; ++fz) {{
             int iz = od_idx * {sd} + fz * {dd} - {pd};
@@ -1421,14 +1488,23 @@ MAIN_FUNCTION($0) {{
         // Halving the channel grid underfills the GPU on small feature maps.
         // Keep at least eight independent pixel groups per wide channel tile.
         let pixel_groups = y_groups / tiles_per_group;
-        let blocks = if oc % 64 == 0 && pixel_groups >= 8 {
+        // FP32 staging holds 144 rows per pixel. Reuse that space
+        // for 128 output rows only when the grid stays large.
+        let blocks = if float_bank && oc % 128 == 0 && pixel_groups >= 128 {
+            4
+        } else if oc % 64 == 0 && pixel_groups >= 8 {
             2
         } else {
             1
         };
         let channels = 32 * blocks;
 
-        let bank_ty = if weight_dtype == DataType::Float16 {
+        // Keep the generated comments stable for previously cached kernels.
+        let storage = if float_bank { "float" } else { "half" };
+        let ptr_ty = if float_bank { "float" } else { "ushort" };
+        let bank_ty = if float_bank {
+            "float"
+        } else if weight_dtype == DataType::Float16 {
             "half"
         } else {
             "bfloat"
@@ -1547,7 +1623,7 @@ MAIN_FUNCTION($0) {{
   int sub = tid % 4;
   int oc0 = ucl::GetGroupId<2>() * {channels};
   int od_idx = 0;
-  {coords}  device const ushort* w_ptr = reinterpret_cast<device const ushort*>({filter});
+  {coords}  device const {ptr_ty}* w_ptr = reinterpret_cast<device const {ptr_ty}*>({filter});
   device const {pixel_ty}* x_ptr = reinterpret_cast<device const {pixel_ty}*>(args.src.GetHandle());
   alignas(16) threadgroup {sram_ty}4 X[16][9][{slices}];
   using Bank = tensor<device {bank_ty}, dextents<int32_t, 2>, tensor_inline>;
@@ -1587,7 +1663,7 @@ MAIN_FUNCTION($0) {{
     ucl::SyncThreads<WorkGroup, Local>();
   }}
   // The final workgroup barrier retired all pixel reads. The FP32
-  // result uses at most 128 of the 144 half rows per pixel.
+  // result uses at most 128 of the 144 {storage} rows per pixel.
   threadgroup float4* C = reinterpret_cast<threadgroup float4*>(&X[0][0][0]);
   auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
       reinterpret_cast<threadgroup float*>(C), shape);
@@ -1611,12 +1687,12 @@ MAIN_FUNCTION($0) {{
 }}
 "#
         );
-        return Conv3dProgram {
+        return Some(Conv3dProgram {
             direct: packed_input,
             code,
             output_shape,
             workgroup: Some((grid, [128, 1, 1])),
-        };
+        });
     }
     let mut grid = [128 * tiles_per_group, y_groups / tiles_per_group, z_groups];
     let code = if (use_native_half_mma || sw == 2 || aligned_float) && !pair_rows {
@@ -2091,12 +2167,12 @@ MAIN_FUNCTION($0) {{
 "#
         )
     };
-    Conv3dProgram {
+    Some(Conv3dProgram {
         direct,
         code,
         output_shape,
         workgroup: Some((grid, [grid[0] as u32, 1, 1])),
-    }
+    })
 }
 
 impl Conv3dProgram {
@@ -2130,11 +2206,9 @@ impl Conv3dProgram {
     }
 }
 
-/// Whole-graph entry point sharing the exact same verified half-precision 3D
-/// convolution shader (`simdgroup_bfloat8x8` MMA / `simdgroup_float8x8` /
-/// masked scalar fallback) without duplicating shader source.
+/// Try a flat filter port before expanding FP32 rows for ordinary convolution.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_graph_conv3d_half(
+pub(crate) fn try_emit_flat_conv3d(
     builder: &mut crate::drift::builder::Builder,
     supports_subgroup: bool,
     input: &crate::drift::builder::Value,
@@ -2148,11 +2222,11 @@ pub(crate) fn emit_graph_conv3d_half(
     dilations: [i32; 3],
     pads: [i32; 3],
     oc: i32,
-) -> Result<crate::drift::builder::Value> {
+) -> Result<Option<crate::drift::builder::Value>> {
     use crate::drift::builder::{Scalar, Tensor};
     let [batch, ic, _, _] = input.shape();
     let supports_tensor_ops = builder.supports_tensor_ops()?;
-    let program = build_conv3d_half_program(
+    let Some(program) = flat_filter_program(
         supports_subgroup && stride_tile_fits(strides[2], builder.max_workgroup_bytes()?),
         supports_tensor_ops,
         float_filter_sharing(
@@ -2172,7 +2246,9 @@ pub(crate) fn emit_graph_conv3d_half(
         dilations,
         pads,
         oc,
-    );
+    ) else {
+        return Ok(None);
+    };
     let out_desc = Tensor::new(program.output_shape, Scalar::F32)?;
     emit_graph_program(
         builder,
@@ -2182,6 +2258,7 @@ pub(crate) fn emit_graph_conv3d_half(
         bias.map(|v| v.0),
         out_desc,
     )
+    .map(Some)
 }
 
 impl super::Conv3d {
@@ -2194,7 +2271,7 @@ impl super::Conv3d {
         dtype: nxrt_ir::DataType,
         packed: bool,
     ) -> Conv3dProgram {
-        build_conv3d_half_program(
+        flat_filter_program(
             subgroup,
             tensor_ops,
             sharing,
@@ -2212,6 +2289,7 @@ impl super::Conv3d {
             self.pads,
             self.oc,
         )
+        .expect("half filters always have a scalar fallback")
     }
 }
 
