@@ -77,21 +77,16 @@ pub struct WorkflowHandoff<'a> {
     target: &'a ManagedWorkflow,
     state: &'a mut ManagedWorkflowState,
     transfer: Transfer,
+    slot_plan: SlotTransfer<'a>,
+}
+
+struct SlotTransfer<'a> {
     host_copy_bytes: u64,
     migrations: BTreeMap<&'a str, nxrt_session::state::StateMigration<'a>>,
 }
 
-impl<'a> WorkflowHandoff<'a> {
-    /// Logical Host payload for cross-scope carries, resumed outputs and migrated slots.
-    /// Excludes staging, descriptors, allocator overhead and store packing.
-    pub fn host_copy_bytes(&self) -> u64 {
-        self.host_copy_bytes
-    }
-
-    /// Peak provisional Host KV tensor payload. Slots stage serially, so
-    /// only the largest pair is live. Excludes retained results, allocator
-    /// overhead and private store workspace such as multi-head gather rows.
-    pub fn kv_staging_bytes(&self) -> usize {
+impl SlotTransfer<'_> {
+    fn kv_staging_bytes(&self) -> usize {
         self.migrations
             .values()
             .map(|plan| plan.kv_staging_bytes())
@@ -99,9 +94,47 @@ impl<'a> WorkflowHandoff<'a> {
             .unwrap_or(0)
     }
 
+    fn stage(
+        mut self,
+        target: &ManagedWorkflow,
+        source: &Arc<StateSlots>,
+    ) -> Result<Arc<StateSlots>> {
+        Ok(if self.migrations.is_empty() {
+            source.clone()
+        } else {
+            let mut values = Vec::with_capacity(target.graphs.slots.len());
+            for id in target.graphs.slots.keys() {
+                let value = match self.migrations.remove(id.as_str()) {
+                    Some(plan) => plan.stage(&target.allocator).with_context(|| {
+                        format!("migrating slot {id:?} into the destination owner")
+                    })?,
+                    None => source.get(id)?.clone(),
+                };
+                values.push((id.as_str(), value));
+            }
+            Arc::new(StateSlots::new(&values)?)
+        })
+    }
+}
+
+impl<'a> WorkflowHandoff<'a> {
+    /// Logical Host payload for cross-scope carries, resumed outputs and migrated slots.
+    /// Excludes staging, descriptors, allocator overhead and store packing.
+    pub fn host_copy_bytes(&self) -> u64 {
+        self.slot_plan.host_copy_bytes
+    }
+
+    /// Peak provisional Host KV tensor payload. Slots stage serially, so
+    /// only the largest pair is live. Excludes retained results, allocator
+    /// overhead and private store workspace such as multi-head gather rows.
+    pub fn kv_staging_bytes(&self) -> usize {
+        self.slot_plan.kv_staging_bytes()
+    }
+
     /// Opaque slots changing owners, including empty histories.
     pub fn migrated_slots(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.migrations
+        self.slot_plan
+            .migrations
             .iter()
             .map(|(&id, plan)| (id, plan.payload_bytes()))
     }
@@ -116,7 +149,7 @@ impl<'a> WorkflowHandoff<'a> {
 
     // Consume all migration plans exactly once. A staged worker never leaves
     // this module before installation or publication of a successful turn.
-    fn stage(mut self) -> Result<(&'a mut ManagedWorkflowState, ManagedWorkflowState)> {
+    fn stage(self) -> Result<(&'a mut ManagedWorkflowState, ManagedWorkflowState)> {
         let plan = &self.target.plan;
         let runtime = match self.transfer {
             Transfer::Resume(_) => plan.fork(&self.state.runtime, SESSION)?,
@@ -124,21 +157,7 @@ impl<'a> WorkflowHandoff<'a> {
                 plan.worker_with_carries(&self.state.runtime, SESSION)?
             }
         };
-        let slots = if self.migrations.is_empty() {
-            self.state.slots.clone()
-        } else {
-            let mut values = Vec::with_capacity(self.target.graphs.slots.len());
-            for id in self.target.graphs.slots.keys() {
-                let value = match self.migrations.remove(id.as_str()) {
-                    Some(plan) => plan.stage(&self.target.allocator).with_context(|| {
-                        format!("migrating slot {id:?} into the destination owner")
-                    })?,
-                    None => self.state.slots.get(id)?.clone(),
-                };
-                values.push((id.as_str(), value));
-            }
-            Arc::new(StateSlots::new(&values)?)
-        };
+        let slots = self.slot_plan.stage(self.target, &self.state.slots)?;
         let next = ManagedWorkflowState {
             allocator: self.target.allocator.clone(),
             policy: self.target.graphs.policy.clone(),
@@ -588,12 +607,7 @@ impl ManagedWorkflow {
                 "handoff would grant branch access, use a destination that also denies branching",
             )?;
         }
-        let migration_budget = match transfer {
-            Transfer::Handoff => None,
-            Transfer::Migrate(limit) | Transfer::Resume(limit) => Some(limit),
-        };
-        let resume = matches!(transfer, Transfer::Resume(_));
-        let mut host_copy_bytes = if resume {
+        if matches!(transfer, Transfer::Resume(_)) {
             let (Some(CheckpointIdentity::Package(from)), Some(CheckpointIdentity::Package(to))) =
                 (&state.policy.checkpoint, &target.policy.checkpoint)
             else {
@@ -605,12 +619,38 @@ impl ManagedWorkflow {
                 from == to,
                 "package identity differs, resume the same workflow with its original graphs, weights and input assets"
             );
-            self.plan.resume_copy_bytes(&state.runtime, SESSION)?
+        }
+        let slot_plan = self.plan_slots(&state.runtime, SESSION, &state.slots, transfer)?;
+        Ok(WorkflowHandoff {
+            target: self,
+            state,
+            transfer,
+            slot_plan,
+        })
+    }
+
+    // Both entry points check the authority for this transfer before
+    // pricing the complete committed cut. No destination payloads yet.
+    fn plan_slots<'a>(
+        &'a self,
+        runtime: &WorkflowRuntime,
+        session: &str,
+        slots: &StateSlots,
+        transfer: Transfer,
+    ) -> Result<SlotTransfer<'a>> {
+        let target = &self.graphs;
+        let migration_budget = match transfer {
+            Transfer::Handoff => None,
+            Transfer::Migrate(limit) | Transfer::Resume(limit) => Some(limit),
+        };
+        let resume = matches!(transfer, Transfer::Resume(_));
+        let mut host_copy_bytes = if resume {
+            self.plan.resume_copy_bytes(runtime, session)?
         } else {
-            self.plan.check_carries(&state.runtime, SESSION)?
+            self.plan.check_carries(runtime, session)?
         };
         let mut migrations = BTreeMap::new();
-        let source = state.runtime.resolved_state_plan().opaque_slots();
+        let source = runtime.resolved_state_plan().opaque_slots();
         for group in source.groups().values() {
             for id in group.binding.slots.keys() {
                 ensure!(
@@ -624,7 +664,7 @@ impl ManagedWorkflow {
                 resume || *init == SlotInitializer::Required,
                 "destination slot {id:?} starts automatically, declare a required initializer for handoff"
             );
-            let value = state.slots.get(id).with_context(|| {
+            let value = slots.get(id).with_context(|| {
                 format!("missing source slot {id:?}, use matching slot names for handoff")
             })?;
             if migration_budget.is_some() {
@@ -649,10 +689,7 @@ impl ManagedWorkflow {
                 "migration requires {host_copy_bytes} Host payload bytes, budget is {limit}, share owners or raise the limit"
             );
         }
-        Ok(WorkflowHandoff {
-            target: self,
-            state,
-            transfer,
+        Ok(SlotTransfer {
             host_copy_bytes,
             migrations,
         })
@@ -999,18 +1036,42 @@ impl ManagedBackend {
         })
     }
 
+    pub(crate) fn stage_handoff(
+        &self,
+        source: &Self,
+        runtime: &WorkflowRuntime,
+        session: &str,
+        max_host_bytes: u64,
+    ) -> Result<(Arc<StateSlots>, ManagedSessionHandoff)> {
+        let slots = source.histories.get(session).with_context(|| {
+            format!(
+                "managed session {session:?} has no committed slots, complete a turn before handoff"
+            )
+        })?;
+        let plan =
+            self.program
+                .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
+        let migrated_slots = plan.migrations.len();
+        let report = ManagedSessionHandoff {
+            host_copy_bytes: plan.host_copy_bytes,
+            kv_staging_bytes: plan.kv_staging_bytes(),
+            migrated_slots,
+            shared_slots: self.program.graphs.slots.len() - migrated_slots,
+        };
+        Ok((plan.stage(&self.program, slots)?, report))
+    }
+
     /// Reserve storage before installing the interpreter maps. This final
     /// swap cannot fail and never reuses the file's version authority.
     pub(crate) fn prepare_restore<'a>(
         &'a mut self,
         target: &str,
-        slots: StateSlots,
+        slots: Arc<StateSlots>,
     ) -> Result<impl FnOnce() + 'a> {
         self.histories
             .try_reserve(1)
             .context("reserve restored slot history, release unused sessions and retry")?;
         let entry = self.histories.entry(target.to_owned());
-        let slots = Arc::new(slots);
         Ok(move || {
             entry.insert_entry(slots);
         })

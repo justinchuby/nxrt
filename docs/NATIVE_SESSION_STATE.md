@@ -514,6 +514,23 @@ cache scope. The source funds the exact encoded length on Host by default.
 Select `SessionTransferStorage::Disk` with an explicit spill budget to
 use a private file. Failure to obtain capacity never selects another tier.
 
+For two managed engines in one trusted deployment, use the same stamps
+with `source.handoff_managed_session_at_version(&from, &mut destination,
+&to, max_host_bytes)` to skip archive encoding. Both must admit the same
+checkpoint-enabled package, including weights and input assets. Complete
+a source turn first. The caller authorizes sharing allocation domains.
+An incompatible transfer returns an error without trying another route.
+
+The report counts shared and migrated slots, logical Host copy bytes and
+peak provisional KV tensor bytes. A [shared owner](genai/MODEL_PACKAGE.md)
+keeps the original immutable history and its grants. Other owners negotiate
+lossless import. The copy limit includes tensor carries and retained outputs.
+Descriptors, staging and store workspace still need their own headroom.
+The generation fixture has five KV rows but only two generated tokens.
+Sharing the owner saves all 80 KV bytes while 8 bytes of retained tensor
+payload still cross scopes. Paged import at two rows per block uses 32
+staging bytes. These are fixture payloads, independent of allocator overhead.
+
 A `SessionVersionConflict` means at least one observation is stale or
 foreign. Reconcile both owners before making a new decision. A refused
 import leaves the source open and the destination unchanged. After a

@@ -411,10 +411,7 @@ impl WorkflowRuntime {
     ) -> anyhow::Result<SessionStateFileSummary> {
         let decoded = self.decode_slot_file(backend.session_file(limits)?, reader)?;
         let (slots, _) = decoded.components;
-        let publish = backend.prepare_restore(target, slots)?;
-        let version = self.prepare_session_replacement_version(target)?;
-        decoded.maps.install(&self.worker, target, version)?;
-        publish();
+        self.install_managed_cut(backend, target, Arc::new(slots), decoded.maps)?;
         Ok(decoded.summary)
     }
 

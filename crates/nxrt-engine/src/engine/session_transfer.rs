@@ -199,11 +199,61 @@ impl Engine {
         let (transfer, _) = self.capture_session_transfer(original, limits)?;
         let summary = transfer.restore_at_version(destination, target)?;
         drop(transfer);
+        self.retire_migrated_session(original, id)?;
+        Ok(summary)
+    }
+
+    /// Move a committed managed workflow between exclusively borrowed engines
+    /// in one trusted deployment. Both must admit the same checkpoint-enabled
+    /// package. The caller authorizes sharing across their allocation domains.
+    ///
+    /// Identical slot owners retain immutable versions and their original
+    /// grants. Other slots use lossless store migration. The limit covers
+    /// logical Host copies (see [crate::managed::ManagedSessionHandoff]).
+    /// No archive is encoded and there is no implicit file fallback.
+    /// A SessionRetirementFailure means publication already succeeded.
+    pub fn handoff_managed_session_at_version(
+        &mut self,
+        source: &SessionVersion,
+        destination: &mut Engine,
+        target: &SessionVersion,
+        max_host_bytes: u64,
+    ) -> anyhow::Result<crate::managed::ManagedSessionHandoff> {
+        let original = source.session_id();
+        let id = target.session_id();
+        self.require_session_version(original, source)?;
+        destination.require_session_version(id, target)?;
+        anyhow::ensure!(
+            self.workflow_file_identity()? == destination.workflow_file_identity()?,
+            "package identity differs, hand off only between the same workflow, weights and input assets"
+        );
+        let tokens = runtime::hosted_logical_len(self, original)
+            .context("missing managed source session, create it before handoff")?;
+        let count = destination
+            .workflow_sessions
+            .get_mut(&id)
+            .context("missing managed destination session, create it before handoff")?;
+        let report = destination.workflow.handoff_managed(
+            &id.to_string(),
+            &self.workflow,
+            &original.to_string(),
+            max_host_bytes,
+        )?;
+        *count = tokens;
+        self.retire_migrated_session(original, id)?;
+        Ok(report)
+    }
+
+    fn retire_migrated_session(
+        &mut self,
+        original: SessionId,
+        destination: SessionId,
+    ) -> anyhow::Result<()> {
         self.close_session(original)
             .context(SessionRetirementFailure {
                 original,
-                destination: id,
+                destination,
             })?;
-        Ok(summary)
+        Ok(())
     }
 }

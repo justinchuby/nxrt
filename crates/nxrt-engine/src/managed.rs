@@ -27,6 +27,20 @@ pub use workflow::{
     ProvisionalTensor, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
 };
 
+/// Payload accounting for an installed in-process managed session handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedSessionHandoff {
+    /// Logical Host copies of committed tensors, retained outputs and slots.
+    /// Excludes metadata, staging, allocation overhead and store workspace.
+    pub host_copy_bytes: u64,
+    /// Largest provisional KV tensor payload across serial slot migrations.
+    pub kv_staging_bytes: usize,
+    /// Opaque slots rebound to another owner, including empty histories.
+    pub migrated_slots: usize,
+    /// Opaque slots retained under the original owner.
+    pub shared_slots: usize,
+}
+
 // Only package admission also fingerprints the actual executable assets.
 // A caller-supplied graph needs an external deployment digest for recovery.
 #[derive(Clone)]

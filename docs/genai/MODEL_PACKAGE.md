@@ -420,7 +420,7 @@ let capacity = package.generation_capacity()?;
 let engine = package.into_engine_with(capacity, authority, |bindings| {
     bindings.weights = Some(&weight_group);
     let pool = bindings.paged_kv(geometry, rows_per_page, initial_pages)?;
-    bindings.kv_stores.insert(slot_id, std::sync::Arc::new(pool));
+    bindings.bind_kv_store(slot_id, std::sync::Arc::new(pool));
     bindings.prepared.insert(component_id, preparation);
     Ok(())
 })?;
@@ -429,8 +429,12 @@ let engine = package.into_engine_with(capacity, authority, |bindings| {
 All choices are optional. Use the [component policy](#managed-workflow-components)
 for an invoked ONNX component. Bind a store once per logical KV slot.
 Prefill and decode sessions using that slot receive the same owner. Two
-slots backed by one pool still have distinct authorities. All histories
-respect the logical capacity and configured context ceiling.
+calls to `bind_kv_store` for different slots create distinct authorities
+even with the same pool. For [direct session moves](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines),
+clone `bindings.kv_owners[slot_id]` after the first binding and insert
+that owner into the second engine's `kv_owners` for the same slot.
+Only do this within a trusted sharing domain. The owner's capacity must
+equal `bindings.capacity()` after applying the configured context limit.
 
 `paged_kv` takes a host-selected `nxrt_kv::LayerTensorConfig` for one
 FP32 lane and positive sizes in rows and pages. The pool charges its

@@ -270,6 +270,50 @@ impl WorkflowRuntime {
 }
 
 impl WorkflowRuntime {
+    // The caller has checked both package identities and observed versions.
+    pub(crate) fn handoff_managed(
+        &self,
+        target: &str,
+        source: &Self,
+        from: &str,
+        max_host_bytes: u64,
+    ) -> anyhow::Result<crate::managed::ManagedSessionHandoff> {
+        self.require_session_idle(target)?;
+        let unsupported = "direct handoff requires two managed workflows, use migrate_session_at_version for portable files";
+        let from_backend = source
+            .backend
+            .managed
+            .as_ref()
+            .context(unsupported)?
+            .try_borrow()
+            .context("wait for the source workflow turn to finish")?;
+        let mut backend = self
+            .backend
+            .managed
+            .as_ref()
+            .context(unsupported)?
+            .try_borrow_mut()
+            .context("wait for the destination workflow turn to finish")?;
+        let (slots, report) = backend.stage_handoff(&from_backend, source, from, max_host_bytes)?;
+        let maps = source.capture_committed_maps(from, &self.worker.session_allocation_scope)?;
+        self.install_managed_cut(&mut backend, target, slots, maps)?;
+        Ok(report)
+    }
+
+    pub(super) fn install_managed_cut(
+        &self,
+        backend: &mut crate::managed::ManagedBackend,
+        target: &str,
+        slots: Arc<nxrt_session::state::StateSlots>,
+        maps: CommittedWorkflowSessionState,
+    ) -> anyhow::Result<()> {
+        let publish = backend.prepare_restore(target, slots)?;
+        let version = self.prepare_session_replacement_version(target)?;
+        maps.install(&self.worker, target, version)?;
+        publish();
+        Ok(())
+    }
+
     pub(crate) fn bind_managed_backend(&mut self, backend: crate::managed::ManagedBackend) {
         self.backend.managed = Some(Box::new(std::cell::RefCell::new(backend)));
     }

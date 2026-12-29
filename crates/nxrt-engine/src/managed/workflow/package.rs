@@ -156,25 +156,37 @@ impl ManagedLoadOptions {
 
 /// Explicit Host execution choices for one pinned workflow. Borrowed IDs
 /// need only outlive configuration. No provider or executable is selected by
-/// the package. Every slot gets its own authority even if it shares a pool.
+/// the package. Only explicitly cloned owners share authority.
 pub struct ManagedEngineBindings<'a> {
     /// Share immutable weights and compatible compiled artifacts across stages.
     pub weights: Option<&'a nxrt_session::SharedWeightGroup>,
     /// Opt in to the selected manifest for individual ONNX components.
     pub prepared: BTreeMap<&'a str, ManagedPreparation>,
-    /// Keyed by logical KV slot, never by component or graph port. External
-    /// stores retain their own memory grants. Unbound slots use `EngineConfig::managed_kv`.
-    pub kv_stores: BTreeMap<&'a str, Arc<dyn nxrt_session::state::KvRowStore>>,
+    /// Bind a cloned owner for the same logical slot across trusted engines.
+    /// External owners retain their grants. Unbound slots use `EngineConfig::managed_kv`.
+    pub kv_owners: BTreeMap<&'a str, nxrt_session::state::KvOwner>,
     capacity: NonZeroUsize,
     memory: crate::memory_authority::EngineMemoryGovernor,
 }
 
-impl ManagedEngineBindings<'_> {
+impl<'a> ManagedEngineBindings<'a> {
+    /// Bind a fresh authority, even when another slot uses the same pool.
+    pub fn bind_kv_store(
+        &mut self,
+        slot: &'a str,
+        store: Arc<dyn nxrt_session::state::KvRowStore>,
+    ) {
+        self.kv_owners.insert(
+            slot,
+            nxrt_session::state::KvOwner::with_store(self.capacity, store),
+        );
+    }
+
     fn new(options: &ManagedLoadOptions, governor: &crate::EngineResourceGovernor) -> Self {
         Self {
             weights: None,
             prepared: BTreeMap::new(),
-            kv_stores: BTreeMap::new(),
+            kv_owners: BTreeMap::new(),
             capacity: options.capacity,
             memory: governor.memory().clone(),
         }
@@ -203,7 +215,7 @@ impl ManagedEngineBindings<'_> {
     /// Allocate an FP32 Host pool against this engine's authority. Initial
     /// pages are shared by all histories. Growth, migration and private
     /// writes can require additional grants. Use a separately governed
-    /// store in `kv_stores` for an isolated budget.
+    /// store with `bind_kv_store` for an isolated budget.
     pub fn paged_kv(
         &self,
         geometry: nxrt_kv::LayerTensorConfig,
@@ -530,8 +542,13 @@ impl PreparedWorkflowPackage {
             options.resources = options.resources.weight_sharing_group(group);
         }
         let kv = bindings.default_kv(&self.config)?;
-        for (slot, store) in bindings.kv_stores {
-            let owner = nxrt_session::state::KvOwner::with_store(options.capacity, store);
+        for (slot, owner) in bindings.kv_owners {
+            ensure!(
+                owner.capacity() == options.capacity,
+                "KV owner for slot {slot:?} has capacity {}, bind an owner matching the effective capacity {}",
+                owner.capacity(),
+                options.capacity
+            );
             options.owners.insert(slot.to_owned(), owner.into());
         }
         let entry = ManagedEntrypoint {

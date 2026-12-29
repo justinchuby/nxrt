@@ -88,7 +88,7 @@ fn routed(root: &Path, policy: impl HostPlacement) -> anyhow::Result<Engine> {
             2.try_into()?,
             16.try_into()?,
         )?;
-        bindings.kv_stores.insert("left", Arc::new(pool));
+        bindings.bind_kv_store("left", Arc::new(pool));
         Ok(())
     })?;
     assert!(group.active_session_count() >= 3);
