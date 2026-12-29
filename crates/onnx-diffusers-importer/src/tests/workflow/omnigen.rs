@@ -171,9 +171,7 @@ fn interleaved_omnigen_reference_spans() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 6]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{count} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, &reference, 5e-5, format_args!("{count}"));
         cfg["rope_scaling"]["long_factor"] = json!([1., 2.]);
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(&refs[..count]).is_err());

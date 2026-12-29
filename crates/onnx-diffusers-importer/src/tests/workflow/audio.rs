@@ -116,12 +116,7 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                (a - b).abs() < 2e-5,
-                "length {frames} index {i}: {a} vs {b}"
-            );
-        }
+        assert_reference(&actual, expected, 2e-5, format_args!("length {frames}"));
     }
     let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
     for (key, bad) in [
@@ -314,12 +309,12 @@ fn stable_audio_three_modes_share_original_weights() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(actual.len(), reference.len());
-            for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
-                assert!(
-                    (a - b).abs() < 2e-5,
-                    "diff={diff} local={local} index {i}: {a} vs {b}"
-                );
-            }
+            assert_reference(
+                &actual,
+                &reference,
+                2e-5,
+                format_args!("diff={diff} local={local}"),
+            );
             drop(engine);
             if !local {
                 fs::rename(root.path().join("bundle"), root.path().join("generation"))?;

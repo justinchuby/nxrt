@@ -168,12 +168,12 @@ fn embedding_prior_visibility_and_normalization() -> Result<()> {
         {
             let y = outputs.aggregate(name).unwrap();
             assert_eq!(y.shape(), &[2, 12]);
-            for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - e).abs() < 5e-6,
-                    "{masked} {normalized} {name} {i}: {a} vs {e}"
-                );
-            }
+            assert_reference(
+                &y.to_vec_f32()?,
+                &expected,
+                5e-6,
+                format_args!("{masked} {normalized} {name}"),
+            );
         }
         cfg["clip_embed_dim"] = json!(13);
         write(root.path(), "transformer/config.json", cfg.clone());

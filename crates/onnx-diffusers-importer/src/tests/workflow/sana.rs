@@ -233,9 +233,7 @@ fn check(batch: usize, video: bool, reference: &[f32]) -> Result<()> {
         .unwrap()
         .to_vec_f32()?;
     assert_eq!(y.len(), reference.len());
-    for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-        assert!((a - b).abs() < 4e-5, "batch {batch} index {i}: {a} vs {b}");
-    }
+    assert_reference(&y, reference, 4e-5, format_args!("batch {batch}"));
     for (key, value) in [
         ("qk_norm", json!("rms_norm")),
         ("mlp_ratio", json!(3)),

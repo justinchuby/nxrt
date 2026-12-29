@@ -146,12 +146,12 @@ fn native_auraflow_registers_and_patch_orientation() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(y.len(), 24 * batch);
-            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                assert!(
-                    (a - b).abs() < 2e-5,
-                    "{dtype} height {h} index {i}: {a} vs {b}"
-                );
-            }
+            assert_reference(
+                &y,
+                &reference[..y.len()],
+                2e-5,
+                format_args!("{dtype} height {h}"),
+            );
             assert!(build(5).is_err());
             let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
             for (k, v) in [

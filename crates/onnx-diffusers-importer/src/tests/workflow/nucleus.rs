@@ -144,9 +144,12 @@ fn expert_choice_across_batches_and_attention_groups() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[2, 6, 3]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{kv} {mixed} {i}: {a} vs {e}");
-        }
+        assert_reference(
+            &y.to_vec_f32()?,
+            &expected,
+            5e-5,
+            format_args!("{kv} {mixed}"),
+        );
 
         for (key, v) in [
             ("num_key_value_heads", json!(3)),

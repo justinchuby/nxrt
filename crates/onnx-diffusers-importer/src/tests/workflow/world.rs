@@ -194,9 +194,7 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 5e-5, "index {i}: {a} vs {b}");
-        }
+        assert_reference(&y, reference, 5e-5, format_args!("prediction"));
     }
     for (key, v) in [
         ("conv_kernel_size", json!(2)),

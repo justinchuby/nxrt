@@ -138,9 +138,7 @@ fn native_flux2_shared_modulation_and_packed_gate() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 3e-5, "{dtype} index {i}: {a} vs {b}");
-        }
+        assert_reference(&y, &reference, 3e-5, format_args!("{dtype}"));
         for (k, v) in [
             ("axes_dims_rope", json!([2, 4, 3, 1])),
             ("mlp_ratio", json!(2)),

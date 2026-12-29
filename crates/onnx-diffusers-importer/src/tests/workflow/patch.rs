@@ -203,9 +203,7 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-            assert!((a - b).abs() < 2e-5, "caption={caption} {i}: {a} vs {b}");
-        }
+        assert_reference(&actual, &expected, 2e-5, format_args!("caption={caption}"));
         let mut cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
         if caption {
             cfg["use_additional_conditions"] = json!(true);
@@ -306,9 +304,7 @@ fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
         -0.024296, -0.40522,
     ];
     assert_eq!(baseline.len(), expected.len());
-    for (i, (a, b)) in baseline.iter().zip(expected).enumerate() {
-        assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
-    }
+    assert_reference(&baseline, &expected, 2e-5, format_args!("prediction"));
     for channel in x[..96].chunks_exact_mut(48) {
         for pixel in &mut channel[32..] {
             *pixel += 0.25;
@@ -398,9 +394,7 @@ fn native_allegro_rotates_rectangular_clips_and_masks_padding() -> Result<()> {
         -0.62877, 0.227776, 0.931937, 1.529424, 1.067382, 1.562056, 0.947566, 1.5045,
     ];
     assert_eq!(actual.len(), expected.len());
-    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-        assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
-    }
+    assert_reference(&actual, &expected, 2e-5, format_args!("prediction"));
     text[24..].fill(1.);
     assert_eq!(run(&text)?, actual);
     text[..12].fill(1.);

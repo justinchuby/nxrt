@@ -140,9 +140,7 @@ fn native_fibo2_resampling_and_editing() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 4e-5, "{dtype} index {i}: {a} vs {b}");
-        }
+        assert_reference(&y, reference, 4e-5, format_args!("{dtype}"));
         assert!(build(&[[0, 1]]).is_err());
         for (k, v) in [
             ("axes_lens", json!([4, 8, 8])),

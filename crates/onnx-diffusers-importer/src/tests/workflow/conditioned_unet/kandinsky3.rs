@@ -176,9 +176,7 @@ fn pooled_condition_and_paired_sampling() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 8, 8]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(7).is_err());
         for (key, value) in [
             ("groups", 3),

@@ -347,9 +347,12 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
-            for (i, (a, b)) in y.to_vec_f32()?.iter().zip(references[case]).enumerate() {
-                assert!((a - b).abs() < 5e-5, "case {case} at {i}: {a} vs {b}");
-            }
+            assert_reference(
+                &y.to_vec_f32()?,
+                &references[case],
+                5e-5,
+                format_args!("case {case}"),
+            );
         }
         cfg["text_embed_dim"] = json!(11);
         write(root.path(), "transformer/config.json", cfg.clone());
@@ -453,13 +456,12 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), shape.as_slice());
-        for (i, (actual, expected)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
-            assert!(
-                (actual - expected).abs() < 5e-5,
-                "rank {} at {i}: {actual} vs {expected}",
-                shape.len()
-            );
-        }
+        assert_reference(
+            &y.to_vec_f32()?,
+            reference,
+            5e-5,
+            format_args!("rank {}", shape.len()),
+        );
         cfg["patch_size"] = if volume {
             json!([1, 4])
         } else {
@@ -658,12 +660,12 @@ fn motif_video_text_attention_and_decoder() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
-        for (i, (a, b)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
-            assert!(
-                (a - b).abs() < 5e-5,
-                "{dual} {single} {decoder} at {i}: {a} vs {b}"
-            );
-        }
+        assert_reference(
+            &y.to_vec_f32()?,
+            &reference,
+            5e-5,
+            format_args!("{dual} {single} {decoder}"),
+        );
         cfg["num_decoder_layers"] = json!(3);
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(vision.then_some(2)).is_err());

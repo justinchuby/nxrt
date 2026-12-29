@@ -184,9 +184,7 @@ fn layered_captions_and_sparse_routing() -> Result<()> {
         assert_eq!(y.shape(), &[1, 3, 2 * rows as i64, 4]);
         let actual = y.to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        assert_reference(&actual, expected, 5e-5, format_args!("{case}"));
         for (key, v) in [
             ("llama_layers", json!([3, 0])),
             ("num_routed_experts", json!(1)),

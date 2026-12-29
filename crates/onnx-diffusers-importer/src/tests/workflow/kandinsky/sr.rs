@@ -202,12 +202,12 @@ fn nabla_selects_distinct_tiles_per_head_and_combines_the_window() -> Result<()>
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 1, 8, 24, 1]);
-        for (i, (a, b)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
-            assert!(
-                (a - b).abs() < 4e-5,
-                "threshold {threshold} window {window} at {i}: {a} vs {b}"
-            );
-        }
+        assert_reference(
+            &y.to_vec_f32()?,
+            &reference,
+            4e-5,
+            format_args!("threshold {threshold} window {window}"),
+        );
         assert!(build([1, 8, 23]).is_err());
         for (key, v) in [
             ("nabla_threshold", json!(1.1)),

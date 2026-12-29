@@ -143,9 +143,7 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-            assert!((a - b).abs() < 2e-5, "length {n} index {i}: {a} vs {b}");
-        }
+        assert_reference(&actual, expected, 2e-5, format_args!("length {n}"));
     }
     let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
     for (key, bad) in [

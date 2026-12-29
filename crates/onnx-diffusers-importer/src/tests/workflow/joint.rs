@@ -268,12 +268,12 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 );
                 continue;
             }
-            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                assert!(
-                    (a - b).abs() < 4e-5,
-                    "easy {easy}, temporal {temporal}, {i}: {a} vs {b}"
-                );
-            }
+            assert_reference(
+                &y,
+                &reference,
+                4e-5,
+                format_args!("easy {easy}, temporal {temporal},"),
+            );
         }
         if face {
             for key in ["cross_attn_interval", "LFE_num_scale", "LFE_output_dim"] {

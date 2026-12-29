@@ -145,9 +145,7 @@ fn dual_caption_long_skip_and_optional_style() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, if styled { 4 } else { 2 }, 4, 6]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(reference).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{styled} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, reference, 5e-5, format_args!("{styled}"));
         cfg["learn_sigma"] = json!(!styled);
         write(root.path(), "transformer/config.json", cfg);
         assert!(build([1, 4, 6]).is_err());
