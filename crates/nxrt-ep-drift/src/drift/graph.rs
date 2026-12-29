@@ -20267,7 +20267,13 @@ fn metal_packed_group_retains_small_variance_at_large_offsets() -> anyhow::Resul
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
-    for shape in [[1, 32, 8, 8], [2, 32, 5, 64], [4, 32, 3, 96]] {
+    for shape in [
+        [1, 32, 8, 8],
+        [1, 64, 4, 64],
+        [1, 128, 3, 65],
+        [2, 32, 5, 64],
+        [4, 32, 3, 96],
+    ] {
         check_bfloat_filter(shape)?;
     }
     Ok(())
@@ -20280,7 +20286,9 @@ fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
     let strides = nxrt_ir::compute_contiguous_strides(&shape)?;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let filter = [32, 32, 3, 3];
+    let channels = shape[1];
+    let filter = [channels, channels, 3, 3];
+    let filter_strides = nxrt_ir::compute_contiguous_strides(&filter)?;
     let x = g.create_value(DataType::Float32, static_shape(shape));
     let raw = g.create_value(DataType::BFloat16, static_shape(filter));
     let w = g.create_value(DataType::Float32, static_shape(filter));
@@ -20307,9 +20315,9 @@ fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
     let input = (0..shape.iter().product::<usize>())
         .map(|i| 1.0f32 + (i % 503) as f32 / 512.0)
         .collect::<Vec<_>>();
-    let mut weights = vec![0u16; 32 * 32 * 9];
-    for c in 0..32 {
-        weights[(c * 32 + c) * 9 + 4] = 0x3f80;
+    let mut weights = vec![0u16; channels * channels * 9];
+    for c in 0..channels {
+        weights[(c * channels + c) * 9 + 4] = 0x3f80;
     }
     let mut out = vec![0f32; input.len()];
     kernel.execute(
@@ -20324,8 +20332,8 @@ fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
             TensorView::new(
                 DevicePtr(weights.as_ptr().cast()),
                 DataType::BFloat16,
-                &[32, 32, 3, 3],
-                &[288, 9, 3, 1],
+                &filter,
+                &filter_strides,
                 DeviceId::cpu(),
             ),
         ],

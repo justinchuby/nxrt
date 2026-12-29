@@ -392,6 +392,45 @@ fn fp32_paired_windows_require_complete_vectors_and_shared_storage() {
 }
 
 #[test]
+fn fp32_window_sharing_requires_complete_output_tile_pairs() {
+    for (batch, width, oc, sharing, paired) in [
+        (1, 32, 64, true, true),
+        (1, 65, 128, true, true),
+        (1, 64, 96, true, false),
+        (1, 31, 64, true, false),
+        (1, 64, 64, false, false),
+        (3, 65, 64, true, false),
+    ] {
+        let p = build_conv3d_half_program(
+            true,
+            true,
+            sharing,
+            batch,
+            35,
+            None,
+            nxrt_ir::DataType::BFloat16,
+            false,
+            [1, 5, width],
+            [1, 3, 3],
+            [1, 5, width],
+            [1; 3],
+            [1; 3],
+            [0, 1, 1],
+            oc,
+        );
+        let channels = if paired { 64 } else { 32 };
+        let (grid, group) = p.workgroup.unwrap();
+        assert_eq!(
+            grid,
+            [4 * channels, oc / channels, batch * 5 * ((width + 31) / 32)]
+        );
+        assert_eq!(group, [(4 * channels) as u32, 1, 1]);
+        assert_eq!(p.code.contains("if (tid < 128)"), paired);
+        assert_eq!(p.code.contains("float Ws[64][36]"), paired);
+    }
+}
+
+#[test]
 fn fp32_staging_reads_complete_padded_tiles_only() {
     for (iw, ow, pad, aligned) in [
         (32, 32, 1, true),
@@ -1713,6 +1752,24 @@ MAIN_FUNCTION($0) {{
         // Run adjacent output-channel tiles over the same FP32 input
         // window before advancing through the spatial plane. This improves
         // cache reuse without changing the reduction order or storage.
+        // A single batch cannot share filters across items. Instead, let
+        // eight SIMD groups consume the same 32-channel input window.
+        // InRow and Ws need (32*44 + 64*36)*4 bytes, within the FP32
+        // sharing budget. Only use complete pairs of output tiles.
+        let channels = if sharing
+            && !packed_input
+            && batch == 1
+            && kw == 3
+            && ic >= 32
+            && ow >= 32
+            && oc % 64 == 0
+        {
+            grid[0] *= 2;
+            grid[2] /= 2;
+            64
+        } else {
+            32
+        };
         grid.swap(1, 2);
         // Stage the 32 interior pixels with two vector reads per thread.
         // Only the outside lanes fetch the two neighboring pixels.
@@ -1737,9 +1794,16 @@ MAIN_FUNCTION($0) {{
 "#
             )
         };
+        // Only the first four SIMD groups populate InRow. All groups
+        // reach the existing workgroup barriers at the first and last tap.
+        let stage = if channels == 64 {
+            format!("        if (tid < 128) {{\n{stage}        }}")
+        } else {
+            stage
+        };
         shader_template!(
             y_per_batch, x_tiles, pl, oh, oc, kd, sd, dd, pd, id, ih, kh, sh, dh, pt, ic,
-            stage, kw, kd_kh, w_load_fx, bias_epilogue, repair_v0,
+            channels, stage, kw, kd_kh, w_load_fx, bias_epilogue, repair_v0,
             repair_v1;
             r#"
 MAIN_FUNCTION($0) {{
@@ -1754,7 +1818,7 @@ MAIN_FUNCTION($0) {{
   int ox0 = x_tile * 32;
   int ix_start = ox0 - {pl};
   int s_first = (ix_start >= 0) ? (ix_start / 4) : -(((-ix_start) + 3) / 4);
-  int oc0 = ucl::GetGroupId<1>() * 32;
+  int oc0 = ucl::GetGroupId<1>() * {channels};
   int od_idx = y / {oh};
   int oy = y % {oh};
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
@@ -1764,7 +1828,7 @@ MAIN_FUNCTION($0) {{
   simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
   simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
   threadgroup float InRow[32][44];
-  threadgroup float Ws[32][36];
+  threadgroup float Ws[{channels}][36];
 
   int ch_local = tid >> 2;
   int sub = tid & 3;
@@ -1855,7 +1919,7 @@ MAIN_FUNCTION($0) {{
         direct,
         code,
         output_shape,
-        workgroup: Some((grid, [128 * tiles_per_group as u32, 1, 1])),
+        workgroup: Some((grid, [grid[0] as u32, 1, 1])),
     }
 }
 
