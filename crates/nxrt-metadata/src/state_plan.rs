@@ -130,14 +130,21 @@ pub struct ResolvedStatePort {
     pub aliasing: StateAliasing,
 }
 
-impl ResolvedStatePort {
+impl StatePortAlias {
     /// An artifact output on a read-only port is never a successor.
     pub fn successor(&self) -> Option<&str> {
-        if self.port.access.is_read_write() {
-            self.port.output.as_deref()
+        if self.access.is_read_write() {
+            self.output.as_deref()
         } else {
             None
         }
+    }
+}
+
+impl ResolvedStatePort {
+    /// The output that can advance this member, if any.
+    pub fn successor(&self) -> Option<&str> {
+        self.port.successor()
     }
 }
 
@@ -727,7 +734,7 @@ pub fn validate_state_plan(workflow: &WorkflowSpec, plan: &ResolvedStatePlan) ->
                     alias.input
                 ));
             }
-            if let Some(output) = &alias.output
+            if let Some(output) = alias.successor()
                 && !cell.writers.iter().any(|writer| {
                     writer.component.as_deref() == Some(component)
                         && writer.port.as_deref() == Some(output)
@@ -819,7 +826,7 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
             else {
                 continue;
             };
-            let Some(port) = aliases.output.as_deref() else {
+            let Some(port) = aliases.successor() else {
                 continue;
             };
             let Some(binding) = outputs.get(port) else {
@@ -905,7 +912,7 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
                 component,
                 cell,
                 &alias.input,
-                alias.output.as_deref(),
+                alias.successor(),
                 inputs,
                 outputs,
                 Some(&live_in_flow),
@@ -936,7 +943,7 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
                 }
             }
 
-            let Some(output_port) = alias.output.as_deref() else {
+            let Some(output_port) = alias.successor() else {
                 continue;
             };
             if !outputs.contains_key(output_port) {
@@ -1294,7 +1301,7 @@ fn invocation_matches_cell(
                 continue;
             }
             let same_input = other_alias.input == input_port;
-            let same_output = output_port.is_some() && other_alias.output.as_deref() == output_port;
+            let same_output = output_port.is_some() && other_alias.successor() == output_port;
             if same_input || same_output {
                 competitors.push(other_cell.as_str());
             }
@@ -1662,6 +1669,40 @@ serving:
 "#,
         )
         .expect("split representation workflow")
+    }
+
+    #[test]
+    fn read_only_artifact_output_cannot_displace_the_final_writer() {
+        let mut workflow = split_representation_workflow();
+        workflow.steps.truncate(2);
+        let ports = &mut workflow
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .get_mut("memory")
+            .unwrap()
+            .binding
+            .ports;
+        ports.retain(|name, _| name == "first" || name == "convert");
+        ports
+            .get_mut("convert")
+            .unwrap()
+            .get_mut("memory")
+            .unwrap()
+            .access = crate::StatePortAccess::ReadOnly;
+        // The reader produces a different representation. It is neither
+        // a conversion of the stored value nor an alternative writer.
+        let plan = resolve_state_plan(&workflow);
+        let cell = plan.cell("memory").unwrap();
+        assert!(matches!(&cell.final_writer,
+            Some(StateFinalWriter::Writer(writer)) if writer.binding == "first.next"));
+        assert_eq!(cell.writers.len(), 1);
+        assert!(cell.readers.iter().any(|r| matches!(r,
+            StateReader::ComponentPort { component, .. } if component == "convert")));
+        let errors = validate_state_plan(&workflow, &plan);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

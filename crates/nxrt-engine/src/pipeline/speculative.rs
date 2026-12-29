@@ -1416,7 +1416,7 @@ struct ChainedPlan<'a> {
     proposer_bindings: BTreeMap<String, String>,
     /// Proposer port -> SSA value for its outputs, from the same invocation.
     proposer_outputs: BTreeMap<String, String>,
-    /// Proposer port -> SSA value the state cell it borrows currently holds.
+    /// Proposer port -> cell whose final value it borrows from the retained pass.
     ///
     /// Overrides `proposer_bindings` for exactly those ports: see
     /// [`borrowed_state_bindings`].
@@ -1654,13 +1654,11 @@ impl<'a> DFlashPlan<'a> {
 /// silent, too: the proposal is well formed, the tally is plausible, and the
 /// only symptom is an acceptance rate of zero.
 ///
-/// The owner's alias names the `output` port its current contents leave by, and
-/// the workflow's own invocation binds that port to an SSA value. That value is
-/// what the cell holds now, so that is what the borrowing port binds.
+/// Resolve only the cell here. The state plan selects its final writer,
+/// including the terminal carry of a loop or the output of a branch.
 fn borrowed_state_bindings(
     workflow: &WorkflowSpec,
     proposer: &str,
-    target: &str,
 ) -> anyhow::Result<BTreeMap<String, String>> {
     let Some(serving) = workflow.serving.as_ref() else {
         return Ok(BTreeMap::new());
@@ -1675,55 +1673,22 @@ fn borrowed_state_bindings(
                 continue;
             }
             let port = &alias.input;
-            // Only the cell's read-write owner publishes its contents. A
-            // read-only alias may name a present output the artifact emits for
-            // kernel-ABI reasons, and the schema is explicit that such a value
-            // is not a state transition — binding a drafter to another
-            // drafter's discarded output would be the same silent wrong answer
-            // this function exists to remove.
-            let mut owners = group
-                .binding
-                .ports
-                .iter()
-                .filter_map(|(component, aliases)| {
-                    if component == proposer {
-                        return None;
-                    }
-                    let alias = aliases.get(cell)?;
-                    if alias.access != StatePortAccess::ReadWrite {
-                        return None;
-                    }
-                    Some((component.as_str(), alias.output.as_ref()?.as_str()))
-                });
-            // The speculative target is the owner a proposer borrows from when
-            // more than one component advances the cell; picking whichever
-            // component sorted first would reintroduce a stale borrow by a
-            // different route.
-            let owner = owners
-                .clone()
-                .find(|(component, _)| *component == target)
-                .or_else(|| owners.next());
-            let Some((owner, output)) = owner else {
-                anyhow::bail!(
-                    "component '{proposer}' borrows state cell '{cell}' read-only, but no other \
-                     component in its service group owns that cell read-write and publishes it; \
-                     a borrowed cache with no owner would be read as the seed the pass began \
-                     with, which is not what the package declared"
+            anyhow::ensure!(
+                group.binding.ports.iter().any(|(component, ports)| {
+                    component != proposer
+                        && ports
+                            .get(cell)
+                            .and_then(|alias| alias.successor())
+                            .is_some()
+                }),
+                "component '{proposer}' borrows state cell '{cell}' without a writer, declare its read-write owner"
+            );
+            if let Some(other) = bound.insert(port.clone(), cell.clone()) {
+                anyhow::ensure!(
+                    other == *cell,
+                    "proposer '{proposer}' input '{port}' borrows both '{other}' and '{cell}', give each state a distinct input"
                 );
-            };
-            let (_, outputs) = component_invocation(workflow, owner).with_context(|| {
-                format!(
-                    "state cell '{cell}' is owned by component '{owner}', which the workflow \
-                     never invokes, so '{proposer}' has nothing to borrow"
-                )
-            })?;
-            let value = outputs.get(output).with_context(|| {
-                format!(
-                    "component '{owner}' owns state cell '{cell}' through output port \
-                     '{output}', which its invocation does not bind to a value"
-                )
-            })?;
-            bound.insert(port.clone(), value.clone());
+            }
         }
     }
     Ok(bound)
@@ -4285,13 +4250,10 @@ impl WorkflowRuntime {
     /// Drive a chained speculative proposal through the interpreter's own
     /// component seam.
     ///
-    /// `run` holds the SSA values of the completed verification pass — the same
-    /// map [`WorkflowRuntime::run_workflow`] produces. Every proposer port is
-    /// bound from the workflow's own invocation of that component, so the
-    /// borrowed read-only shared KV, position ids, and masks are exactly the
-    /// tensors the package declared; only `token_embedding_input` is overridden,
-    /// because the fused `concat(embed(last_token), carry)` is what the chain
-    /// recomputes each step.
+    /// Supply the complete [retained verification pass](Self::run_pipeline_retained).
+    /// Borrowed KV and recurrent seeds come from each cell's final writer
+    /// in that pass. Each step then advances its private recurrence and
+    /// recomputes the fused `concat(embed(last_token), carry)` input.
     pub fn propose_chained(
         &self,
         run: &PipelineTensors,
@@ -4338,17 +4300,18 @@ impl WorkflowRuntime {
             if plan.recurrent.iter().any(|binding| &binding.input == port) {
                 continue;
             }
-            // A port declared as a read-only view of another component's state
-            // binds what that cell holds *now*, not the seed the pass began
-            // with.
-            let value_name = plan.borrowed_state.get(port).unwrap_or(value_name);
-            let value = run.get(value_name).with_context(|| {
-                format!(
-                    "chained proposer '{}' input '{port}' references unavailable workflow value \
-                     '{value_name}'",
-                    plan.proposer
-                )
-            })?;
+            // A read-only view borrows the owner's result at the end of this pass.
+            let value = if let Some(cell) = plan.borrowed_state.get(port) {
+                self.retained_state_value(run, cell)?
+            } else {
+                run.get(value_name).with_context(|| {
+                    format!(
+                        "chained proposer '{}' input '{port}' references unavailable workflow value \
+                         '{value_name}'",
+                        plan.proposer
+                    )
+                })?
+            };
             // Narrow first, and where the value already is. Copying the wide
             // tensor down to keep one position of it was the largest transfer
             // in this loop, and every byte of it was discarded on the next
@@ -4380,15 +4343,8 @@ impl WorkflowRuntime {
         // cell, threaded input -> output every step.
         let mut recurrent_state: BTreeMap<&str, Value> = BTreeMap::new();
         for binding in plan.recurrent {
-            let seed = self
-                .workflow_session_state_value(&binding.state)
-                .or_else(|| run.get(&binding.state).and_then(|v| clone_value(v).ok()))
-                .with_context(|| {
-                    format!(
-                        "chained proposer recurrence '{}' has no value for state cell '{}'",
-                        binding.input, binding.state
-                    )
-                })?;
+            let seed = clone_value(self.retained_state_value(run, &binding.state)?)
+                .with_context(|| format!("binding proposer recurrence '{}'", binding.input))?;
             recurrent_state.insert(binding.input.as_str(), seed);
         }
 
@@ -4718,13 +4674,32 @@ impl WorkflowRuntime {
         })
     }
 
-    /// Collect the declared `rollback_state` cells out of a completed pass.
-    ///
-    /// Each cell is resolved through the serving state contract to the target
-    /// output the pass wrote it from, so the caller never has to know which port
-    /// backs which cell. Values are aliased where the backend allows it, keeping
-    /// a device-resident cell on the device instead of forcing a host round-trip
-    /// just to be checkpointed.
+    // A retained pass can outlive a session and can be inspected after
+    // other turns have run. Only its own final bindings describe that cut.
+    fn retained_state_value<'a>(
+        &self,
+        run: &'a PipelineTensors,
+        cell: &str,
+    ) -> anyhow::Result<&'a Value> {
+        use nxrt_metadata::state_plan::StateFinalWriter;
+        let Some(StateFinalWriter::Writer(writer)) = self
+            .resolved_state_plan()
+            .cell(cell)
+            .and_then(|state| state.final_writer.as_ref())
+        else {
+            anyhow::bail!(
+                "state cell '{cell}' has no unique final tensor writer, declare a writer or an explicit loop or branch result"
+            );
+        };
+        run.get(&writer.binding).with_context(|| format!(
+            "state cell '{cell}' needs final value '{}' from this pass, supply the complete run_pipeline_retained result",
+            writer.binding
+        ))
+    }
+
+    /// Collect the declared rollback cells from one completed pass.
+    /// The state plan resolves both target and proposer writes. Values
+    /// remain on the device when the backend supports aliasing.
     pub fn speculative_rollback_state(
         &self,
         run: &PipelineTensors,
@@ -4736,22 +4711,7 @@ impl WorkflowRuntime {
             .context("package declares no speculative contract")?;
         let mut state = PipelineTensors::new();
         for cell in &contract.rollback_state {
-            let port = target_state_output(&self.plan.workflow, &contract.target, cell)
-                .with_context(|| {
-                    format!(
-                        "rollback_state cell '{cell}' names no output port on the speculative \
-                         target '{}'",
-                        contract.target
-                    )
-                })?;
-            let value_name = component_invocation(&self.plan.workflow, &contract.target)
-                .and_then(|(_, outputs)| outputs.get(&port).cloned())
-                .with_context(|| {
-                    format!("the workflow binds no value to target output '{port}'")
-                })?;
-            let value = run.get(&value_name).with_context(|| {
-                format!("rollback_state cell '{cell}' has no value '{value_name}' in this pass")
-            })?;
+            let value = self.retained_state_value(run, cell)?;
             state.insert(cell.clone(), clone_value(value)?);
         }
         Ok(state)
@@ -4875,15 +4835,6 @@ impl WorkflowRuntime {
             );
         }
         Ok(id)
-    }
-
-    fn workflow_session_state_value(&self, cell: &str) -> Option<Value> {
-        self.worker
-            .session_state
-            .borrow()
-            .iter()
-            .find(|((_, name), _)| name == cell)
-            .and_then(|(_, value)| clone_value(value).ok())
     }
 
     fn proposer_output_bindings(&self, plan: &ChainedPlan<'_>) -> BTreeMap<String, String> {
@@ -5640,26 +5591,9 @@ impl<'a> ChainedPlan<'a> {
             token_embedding: token_embedding.as_ref(),
             proposer_bindings,
             proposer_outputs,
-            borrowed_state: borrowed_state_bindings(
-                workflow,
-                &contract.proposer,
-                &contract.target,
-            )?,
+            borrowed_state: borrowed_state_bindings(workflow, &contract.proposer)?,
         })
     }
-}
-
-/// The component output port a serving state group writes `cell` from.
-fn target_state_output(workflow: &WorkflowSpec, component: &str, cell: &str) -> Option<String> {
-    let service = &workflow.serving.as_ref()?.state_service;
-    service.groups.values().find_map(|group| {
-        group
-            .binding
-            .ports
-            .get(component)
-            .and_then(|ports| ports.get(cell))
-            .and_then(|port| port.output.clone())
-    })
 }
 
 /// One component's `invoke` bindings: input ports then output ports, each

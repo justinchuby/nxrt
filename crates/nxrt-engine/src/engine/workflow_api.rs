@@ -489,6 +489,10 @@ impl Engine {
             .consume_committed_output_publications(consume)
     }
 
+    /// Execute one workflow request and keep its intermediate values for
+    /// [chained proposals](Self::propose_chained). Normal session updates
+    /// still apply. Drop the map when finished to release its tensor handles.
+    /// Candidate-tree and DFlash packages require their managed entry points.
     pub fn run_pipeline_retained(
         &mut self,
         request: PipelineGenerateRequest,
@@ -1050,6 +1054,9 @@ impl Engine {
         self.workflow_runtime_mut().take_dflash_block_traces()
     }
 
+    /// Draft against one intact [retained pass](Self::run_pipeline_retained)
+    /// from this workflow. Supply both tokens from that same context. Later
+    /// turns in any session do not supply missing state for this proposal.
     pub fn propose_chained(
         &self,
         run: &PipelineTensors,
@@ -1067,6 +1074,10 @@ impl Engine {
             .accept_chained_proposal(proposal, target_tokens)
     }
 
+    /// Collect the final values of the declared rollback cells from a
+    /// [retained pass](Self::run_pipeline_retained), keyed by cell name.
+    /// This leaves the live session alone. Only complete append histories
+    /// support [dense prefix recovery](Self::rollback_speculative_state).
     pub fn speculative_rollback_state(
         &self,
         run: &PipelineTensors,

@@ -569,6 +569,13 @@ CASES = {
     "nxrt-engine-test-candidate_tree_execution": [
         "committed_outputs_are_ordered_exactly_once_and_callback_failure_is_delivery_only",
     ],
+    "nxrt-metadata-test": [
+        "state_plan::tests::read_only_artifact_output_cannot_displace_the_final_writer",
+    ],
+    "nxrt-engine-test-gemma4_chained_workflow": [
+        "chained_recurrence_belongs_to_the_retained_pass",
+        "dense_recovery_rejects_retention_and_missing_companions",
+    ],
     "nxrt-engine-test-dflash_flat_block": [
         "committed_delivery_failure_advances_only_the_named_session",
         "semantic_precommit_failure_restores_same_session_rng_and_histories",

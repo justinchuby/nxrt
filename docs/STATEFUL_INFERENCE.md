@@ -20,6 +20,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
 | A callback failed while delivering a reply | [Check what the workflow committed](#check-what-the-workflow-committed) before retrying |
+| A chained draft after another request ran | [Use one retained pass for drafting and recovery](#use-one-retained-pass-for-drafting-and-recovery) |
 | Features prepared while a session could change | [Submit tensors at the observed version](#submit-tensors-at-the-observed-version) and reject a late result |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
@@ -895,4 +896,57 @@ the next turn with uninterrupted generation. To run it on CPU, use
 bazelisk test //:nxrt-engine-test-dflash_flat_block \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=committed_delivery_failure_advances_only_the_named_session
+```
+
+### Use one retained pass for drafting and recovery
+
+Suppose you verify a prefix for A, run B, then advance A again. To draft
+from the **first** prefix, keep the result of that verification call.
+The name A alone identifies neither the prefix nor the draft state.
+
+Use this low-level API for a package with `proposal_execution.kind: chained`.
+This example follows the [greedy fixture](../crates/nxrt-engine/tests/common/chained.rs).
+Its verification request covers the nonempty committed `tokens` and the
+target emits `logits`. Use your own target's output binding and sampling
+policy. Width includes the guaranteed token and must fit `max_proposal_width`.
+
+```rust
+use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+
+let pass = engine.run_pipeline_retained(request)?;
+let seed_token = *tokens.last().expect("nonempty committed prefix");
+let guaranteed_token = i64::from(pass["logits"].argmax_last_row()?);
+// Other requests may run here. Keep both token IDs with this pass.
+let proposal = engine.propose_chained(&pass, ChainedProposalOptions {
+    seed_token,
+    guaranteed_token,
+    width: 3,
+})?;
+assert_eq!(proposal.tokens[0], guaranteed_token);
+let mut saved = engine.speculative_rollback_state(&pass)?;
+drop(pass); // Release intermediate tensors once all consumers finish.
+```
+
+The pass keeps intermediate tensors and applies normal session updates.
+Keep its map intact. It is caller-editable, so the engine cannot detect
+values you splice in from another turn. It resolves borrowed KV and
+recurrent seeds from the final writer of each cell in this pass. A missing
+writer result fails the call even if a live session holds a newer value.
+
+`saved` contains the declared `rollback_state` values keyed by cell name.
+For complete append histories starting at zero, use
+`engine.rollback_speculative_state(&mut saved, accepted_length)?`.
+The length is the **total retained prefix**,
+including the prompt. This edits only the supplied map. If even one cell
+is recurrent, retain an exact result at the desired position or recompute
+it. Dense truncation rejects the whole request and leaves the map intact.
+
+Run the [two-session example](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
+on CPU. It verifies A, B, A in order, then expects drafts `[2, 7, 8]`,
+`[2, 9, 10]` and `[2, 8, 7]` from those three results.
+
+```sh
+bazelisk test //:nxrt-engine-test-gemma4_chained_workflow \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=chained_recurrence_belongs_to_the_retained_pass
 ```
