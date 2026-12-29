@@ -50,6 +50,16 @@ tensor kernel accumulates in FP32 with a different reduction order.
 Other shapes expand each row to a four-lane vector in transient GPU
 storage before convolution. Neither path retains a padded upload.
 
+The same 3×3 tensor kernel can consume a private nearest-neighbor
+Resize directly. For an exact 2× expansion of both spatial axes with
+asymmetric coordinates, floor rounding and source width divisible by
+four, each eight-pixel fragment reads four original pixels. Its two
+neighbors come from adjacent vectors. The kernel checks padding in the
+expanded coordinates, including when recomputing non-finite borders.
+This avoids a separate expanded activation for packed FP16/BF16 and
+FP32 inputs. Other consumers, observable Resize outputs and unsupported
+tiles keep the ordinary Resize path.
+
 For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
 kernel treats the dense spatial plane as one dimension. It needs at
 least eight pixels, input channels divisible by eight and output channels

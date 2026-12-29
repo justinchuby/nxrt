@@ -3057,26 +3057,36 @@ impl Kernel for HalfConv3dKernel {
                 } else {
                     builder::WordFormat::BFloat16
                 });
-                let program = self.spec.half_program(
-                    b.supports_subgroup()
-                        && (packed
-                            || spatial::stride_tile_fits(
-                                self.spec.strides[2],
+                let program = self
+                    .spec
+                    .half_program(
+                        b.supports_subgroup()
+                            && (packed
+                                || spatial::stride_tile_fits(
+                                    self.spec.strides[2],
+                                    b.max_workgroup_bytes(),
+                                )),
+                        b.supports_tensor_ops(),
+                        if packed {
+                            spatial::filter_sharing(
+                                b.max_workgroup_x() >= 256,
                                 b.max_workgroup_bytes(),
-                            )),
-                    b.supports_tensor_ops(),
-                    if packed {
-                        spatial::filter_sharing(b.max_workgroup_x() >= 256, b.max_workgroup_bytes())
-                    } else {
-                        spatial::float_filter_sharing(
-                            b.max_workgroup_x() >= 256,
-                            b.max_workgroup_bytes(),
-                        )
-                    },
-                    bias_dtype,
-                    w_dtype,
-                    packed,
-                );
+                            )
+                        } else {
+                            spatial::float_filter_sharing(
+                                b.max_workgroup_x() >= 256,
+                                b.max_workgroup_bytes(),
+                            )
+                        },
+                        bias_dtype,
+                        w_dtype,
+                        if packed {
+                            spatial::ConvInput::Packed
+                        } else {
+                            spatial::ConvInput::Float
+                        },
+                    )
+                    .expect("ordinary half filters always have a scalar fallback");
                 let src = if program.direct {
                     b.word_input([1, 1, 1, src_shape.iter().product::<i32>() / 2])?
                 } else if format.is_some() {
