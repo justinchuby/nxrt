@@ -70,7 +70,7 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
 #[derive(Clone, Default)]
 pub struct AneExecutionProvider {
     allow_fp16_compute: bool,
-    allow_fp16_group_norm: bool,
+    group_norm: specialize::GroupNorm,
     require_cached_model: bool,
     feedback_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
 }
@@ -129,11 +129,16 @@ impl ExecutionProvider for AneExecutionProvider {
         };
         let settings = Self {
             allow_fp16_compute: flag("allow_fp16_compute")?,
-            allow_fp16_group_norm: flag("allow_fp16_group_norm")?,
+            group_norm: specialize::GroupNorm::parse(
+                config
+                    .options
+                    .get("allow_fp16_group_norm")
+                    .map(String::as_str),
+            )?,
             require_cached_model: flag("require_cached_model")?,
             feedback_funding: self.feedback_funding.clone(),
         };
-        if settings.allow_fp16_group_norm && !settings.allow_fp16_compute {
+        if settings.group_norm != specialize::GroupNorm::Strict && !settings.allow_fp16_compute {
             return Err(error(
                 "ep.ane.allow_fp16_group_norm requires ep.ane.allow_fp16_compute=1",
             ));
@@ -180,8 +185,7 @@ impl ExecutionProvider for AneExecutionProvider {
         g: &Graph,
         weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
     ) -> bool {
-        self.compute_graph(g)
-            .is_ok_and(|g| self.partition_plan(&g, weights, false).is_ok())
+        current_opset(g).is_ok_and(|g| self.partition_plan(&g, weights, false).is_ok())
             && probe().is_ok()
     }
     fn compile_claimed_partition(
@@ -190,10 +194,14 @@ impl ExecutionProvider for AneExecutionProvider {
         weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
     ) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
-        let g = &*self.compute_graph(g)?;
+        let g = &*current_opset(g)?;
         if self.borrow_partition_initializers(g) && dynamic::needed(g) {
             self.partition_plan(g, weights, false)?;
-            return Ok(Some(Box::new(dynamic::Dynamic::new(g, weights))));
+            return Ok(Some(Box::new(dynamic::Dynamic::new(
+                g,
+                weights,
+                self.group_norm,
+            ))));
         }
         let (plan, dtype) = self.partition_plan(g, weights, true)?;
         Ok(Some(Box::new(compile(
@@ -221,37 +229,6 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
-    // Apply the optional precision policy only to the private compilation
-    // graph. An explicit stash declaration always takes precedence.
-    fn compute_graph<'a>(&self, g: &'a Graph) -> Result<std::borrow::Cow<'a, Graph>> {
-        let mut graph = current_opset(g)?;
-        if self.allow_fp16_compute && self.allow_fp16_group_norm {
-            let eligible = graph
-                .nodes()
-                .iter()
-                .filter_map(|(id, n)| {
-                    (n.is_default_domain()
-                        && n.op_type == "GroupNormalization"
-                        && n.attr("stash_type").is_none()
-                        && n.inputs()
-                            .first()
-                            .copied()
-                            .flatten()
-                            .is_some_and(|v| graph.value(v).dtype() == DataType::Float32))
-                    .then_some(id)
-                })
-                .collect::<Vec<_>>();
-            for id in eligible {
-                graph
-                    .to_mut()
-                    .node_mut(id)
-                    .attributes_mut()
-                    .insert("stash_type".into(), nxrt_ir::Attribute::Int(10));
-            }
-        }
-        Ok(graph)
-    }
-
     fn partition_plan(
         &self,
         g: &Graph,
@@ -267,7 +244,7 @@ impl AneExecutionProvider {
                 g
             };
             (
-                specialize::borrowed_plan(graph, weights)?,
+                self.group_norm.borrowed_plan(graph, weights)?,
                 g.value(g.outputs()[0]).dtype(),
             )
         } else {
@@ -282,10 +259,10 @@ impl AneExecutionProvider {
     /// leading batch to one and validates that contract on every invocation.
     pub fn compile_fp32_with_fp16_compute(&self, g: &Graph) -> Result<Box<dyn Kernel>> {
         probe()?;
-        let g = &*self.compute_graph(g)?;
+        let g = &*current_opset(g)?;
         Ok(Box::new(compile(
             g,
-            &specialize::plan(g)?,
+            &self.group_norm.plan(g)?,
             DataType::Float32,
             self.require_cached_model,
         )?))

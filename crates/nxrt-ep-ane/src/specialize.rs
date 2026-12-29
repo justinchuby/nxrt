@@ -34,9 +34,11 @@ pub(super) use fourier::Fourier;
 mod linear_attention;
 mod movement;
 mod projection;
+mod range;
 mod regions;
 mod routing;
 mod vision;
+pub(super) use range::GroupNorm;
 use regions::Region;
 #[cfg(test)]
 mod tests;
@@ -309,6 +311,7 @@ fn tiled_time(logical: &[usize], physical: &[usize]) -> bool {
     matches!((logical,physical),([b,c,n],[a,d,h,w]) if b==a && c==d && h.checked_mul(*w)==Some(*n))
 }
 struct Compiler<'a> {
+    range: range::RangePlan,
     g: &'a Source<'a>,
     b: Builder,
     values: HashMap<ValueId, Tensor>,
@@ -320,7 +323,9 @@ impl Compiler<'_> {
             return Ok(v);
         }
         let shape = lower::constant_shape(self.g, id, dims(self.g, id)?);
-        let v = if self.g.value(id).dtype() == DataType::Float16 {
+        let v = if self.range.weights.contains(&id) {
+            projection::scaled_constant(self.g, &self.b, id, &shape)?
+        } else if self.g.value(id).dtype() == DataType::Float16 {
             projection::projection_constant(self.g, &self.b, id, &shape, false)?
         } else if self.g.value(id).dtype() == DataType::Bool {
             embed(
@@ -361,6 +366,9 @@ impl Compiler<'_> {
             }
         }
         if n.op_type == "Cast" && projection::widened_weight(g, out).is_some() {
+            if self.range.weights.contains(&out) {
+                return projection::scaled_constant(g, &self.b, out, &dims(g, out)?);
+            }
             return projection::projection_constant(
                 g,
                 &self.b,
@@ -885,9 +893,10 @@ impl Compiler<'_> {
                         },
                     )?);
                 }
+                let adjusted = self.range.adjust(g, n);
                 Ok(lower::op(
                     &self.b,
-                    n,
+                    adjusted.as_ref().unwrap_or(n),
                     g.effective_opset(n).unwrap_or(0),
                     &args,
                     true,
@@ -898,13 +907,18 @@ impl Compiler<'_> {
 }
 
 pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
-    if g.outputs()
-        .iter()
-        .any(|&id| g.value(id).dtype() != DataType::Float32)
-    {
-        return Err(error("expected FP32 graph outputs"));
+    GroupNorm::Strict.plan(g)
+}
+impl GroupNorm {
+    pub(crate) fn plan(self, g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
+        if g.outputs()
+            .iter()
+            .any(|&id| g.value(id).dtype() != DataType::Float32)
+        {
+            return Err(error("expected FP32 graph outputs"));
+        }
+        self.borrowed_plan(g, &HashMap::new())
     }
-    borrowed_plan(g, &HashMap::new())
 }
 // Only explicit low-precision projection chains may use FP16 compute.
 // A graph boundary or any other consumer must retain its declared type.
@@ -1187,94 +1201,108 @@ fn promoted_inputs(
     Ok(promoted)
 }
 
+#[cfg(test)]
 fn build(g: &Graph) -> Result<lower::Plan> {
-    build_source(&Source::from(g))
+    build_source(&Source::from(g), GroupNorm::Strict)
 }
+#[cfg(test)]
 pub(super) fn borrowed_plan(
     g: &Graph,
     weights: &PartitionWeights<'_>,
 ) -> nxrt_ep_api::Result<lower::Plan> {
-    let index_table = |n: &Node| {
-        if !n.is_default_domain() || n.op_type != "Gather" {
-            return None;
-        }
-        let id = n.inputs().first().copied().flatten()?;
-        let v = g.value(id);
-        (matches!(v.dtype(), DataType::Int32 | DataType::Int64)
-            && v.shape().len() == 1
-            && g.is_initializer(id))
-        .then_some(id)
-    };
-    let static_program = g
-        .outputs()
-        .iter()
-        .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
-        || g.nodes().values().any(|n| {
-            // Fold immutable integer masks before testing tensor eligibility.
-            // In particular, adjacent positions can alias after FP16 narrowing.
-            n.domain().is_empty()
-                && (index_table(n).is_some()
-                    || matches!(n.op_type.as_str(), "Shape" | "Size")
-                    || (matches!(
-                        n.op_type.as_str(),
-                        "Less" | "Greater" | "Equal" | "LessOrEqual" | "GreaterOrEqual"
-                    ) && n
-                        .input_values()
-                        .all(|v| g.value(v).dtype() == DataType::Int64)
-                        && n.input_values().any(|v| g.is_constant_initializer(v))))
-        });
-    if weights.is_empty() && !static_program {
-        return build(g).map_err(error);
-    }
-    let mut private = g.clone();
-    let mut slots = Vec::new();
-    for (slot, &id) in g.inputs().iter().enumerate() {
-        if !weights.contains_key(&id) {
-            slots.push(slot);
-        }
-    }
-    private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
-    if static_program {
-        // The folder reads owned constants. Expose only small, certified
-        // integer lookup tables, with one aggregate byte cap per partition.
-        let mut remaining = 8192;
-        for id in g.nodes().values().filter_map(index_table) {
-            if !weights.contains_key(&id)
-                || matches!(private.initializer(id), Some(WeightRef::Inline(_)))
-            {
-                continue;
+    GroupNorm::Strict.borrowed_plan(g, weights)
+}
+impl GroupNorm {
+    pub(crate) fn borrowed_plan(
+        self,
+        g: &Graph,
+        weights: &PartitionWeights<'_>,
+    ) -> nxrt_ep_api::Result<lower::Plan> {
+        let index_table = |n: &Node| {
+            if !n.is_default_domain() || n.op_type != "Gather" {
+                return None;
             }
-            let dtype = private.value(id).dtype();
-            let source = Source {
+            let id = n.inputs().first().copied().flatten()?;
+            let v = g.value(id);
+            (matches!(v.dtype(), DataType::Int32 | DataType::Int64)
+                && v.shape().len() == 1
+                && g.is_initializer(id))
+            .then_some(id)
+        };
+        let static_program = g
+            .outputs()
+            .iter()
+            .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
+            || g.nodes().values().any(|n| {
+                // Fold immutable integer masks before testing tensor eligibility.
+                // In particular, adjacent positions can alias after FP16 narrowing.
+                n.domain().is_empty()
+                    && (index_table(n).is_some()
+                        || matches!(n.op_type.as_str(), "Shape" | "Size")
+                        || (matches!(
+                            n.op_type.as_str(),
+                            "Less" | "Greater" | "Equal" | "LessOrEqual" | "GreaterOrEqual"
+                        ) && n
+                            .input_values()
+                            .all(|v| g.value(v).dtype() == DataType::Int64)
+                            && n.input_values().any(|v| g.is_constant_initializer(v))))
+            });
+        if weights.is_empty() && !static_program {
+            return build_source(&Source::from(g), self).map_err(error);
+        }
+        let mut private = g.clone();
+        let mut slots = Vec::new();
+        for (slot, &id) in g.inputs().iter().enumerate() {
+            if !weights.contains_key(&id) {
+                slots.push(slot);
+            }
+        }
+        private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
+        if static_program {
+            // The folder reads owned constants. Expose only small, certified
+            // integer lookup tables, with one aggregate byte cap per partition.
+            let mut remaining = 8192;
+            for id in g.nodes().values().filter_map(index_table) {
+                if !weights.contains_key(&id)
+                    || matches!(private.initializer(id), Some(WeightRef::Inline(_)))
+                {
+                    continue;
+                }
+                let dtype = private.value(id).dtype();
+                let source = Source {
+                    graph: &private,
+                    ports: g.inputs(),
+                    weights: Some(weights),
+                };
+                if let Ok(t) = constant(&source, id, dtype)
+                    && t.data.len() <= remaining
+                    && t.dims[0] <= 1024
+                {
+                    remaining -= t.data.len();
+                    let tensor = nxrt_ir::TensorData::from_raw(dtype, t.dims, t.data.to_vec());
+                    private.set_initializer(id, WeightRef::Inline(tensor.into()));
+                }
+            }
+            nxrt_ep_ops::optimize::fold_static_partition(&mut private, "ane").map_err(error)?;
+        }
+        let mut plan = build_source(
+            &Source {
                 graph: &private,
                 ports: g.inputs(),
                 weights: Some(weights),
-            };
-            if let Ok(t) = constant(&source, id, dtype)
-                && t.data.len() <= remaining
-                && t.dims[0] <= 1024
-            {
-                remaining -= t.data.len();
-                let tensor = nxrt_ir::TensorData::from_raw(dtype, t.dims, t.data.to_vec());
-                private.set_initializer(id, WeightRef::Inline(tensor.into()));
+            },
+            self,
+        )
+        .map_err(error)?;
+        // The ABI still supplies every original boundary slot.
+        for (slot, transform) in plan.inputs.values_mut() {
+            *slot = slots[*slot];
+            if let Some(Transform::Fourier(f)) = transform {
+                f.subtract = f.subtract.map(|rhs| slots[rhs]);
             }
         }
-        nxrt_ep_ops::optimize::fold_static_partition(&mut private, "ane").map_err(error)?;
+        Ok(plan)
     }
-    let mut plan = build_source(&Source {
-        graph: &private,
-        ports: g.inputs(),
-        weights: Some(weights),
-    })
-    .map_err(error)?;
-    // The ABI still supplies every original boundary slot.
-    for (slot, transform) in plan.inputs.values_mut() {
-        *slot = slots[*slot];
-        if let Some(Transform::Fourier(f)) = transform {
-            f.subtract = f.subtract.map(|rhs| slots[rhs]);
-        }
-    }
-    Ok(plan)
 }
 // Mixed feeds use the plugin's static specialization. Dynamic programs
 // and the explicit FP32 API still require FP32 outputs.
@@ -1310,7 +1338,7 @@ fn private_comparison(g: &Graph, n: &Node, out: ValueId) -> bool {
         })
 }
 
-fn build_source(g: &Source) -> Result<lower::Plan> {
+fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }
@@ -1469,6 +1497,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         }
     }
     let mut c = Compiler {
+        range: range::RangePlan::new(g, policy, &regions),
         g,
         b: Builder::new(),
         values: HashMap::new(),

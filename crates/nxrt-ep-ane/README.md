@@ -271,6 +271,17 @@ the second option off to require the ONNX default. Explicit stash types
 remain binding. The option changes only the private compilation graph,
 including dynamic shape specializations.
 
+For high-range FP32 residuals, `ep.ane.allow_fp16_group_norm=scaled`
+includes the same opt-in and reserves six extra bits of activation range
+in closed rank-four Conv/Add branches feeding GroupNormalization. The
+compiler folds a factor of 1/64 into private filters and biases and adjusts
+epsilon by 1/4096, with a floor at the smallest positive FP16 subnormal.
+This can increase error for small weights and low-variance groups. Compare
+against an FP32 reference before deployment. Use `1` for ordinary FP16
+statistics when activations already fit. Shared parameters, exposed residual
+outputs, external addends and explicit stash declarations prevent scaling
+of the affected component. Other operations can still overflow.
+
 For symbolic inputs, discovery checks a private graph at unit extents. Graphs
 that cannot be specialized at those extents need fixed session dimensions.
 The plugin binds actual positive input extents and validates shared symbols

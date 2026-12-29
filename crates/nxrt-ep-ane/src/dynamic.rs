@@ -123,6 +123,7 @@ struct Entry {
 }
 
 pub(super) struct Dynamic {
+    group_norm: specialize::GroupNorm,
     source: Graph,
     weights: Vec<usize>,
     constants: Vec<bool>,
@@ -130,8 +131,13 @@ pub(super) struct Dynamic {
 }
 
 impl Dynamic {
-    pub(super) fn new(graph: &Graph, weights: &PartitionWeights<'_>) -> Self {
+    pub(super) fn new(
+        graph: &Graph,
+        weights: &PartitionWeights<'_>,
+        group_norm: specialize::GroupNorm,
+    ) -> Self {
         Self {
+            group_norm,
             source: graph.clone(),
             weights: graph
                 .inputs()
@@ -242,7 +248,7 @@ impl Kernel for Dynamic {
                         .zip(&bytes)
                         .map(|(&slot, data)| (e.graph.inputs()[slot], data.as_ref()))
                         .collect();
-                    let plan = specialize::borrowed_plan(&e.graph, &weights)?;
+                    let plan = self.group_norm.borrowed_plan(&e.graph, &weights)?;
                     validate_targets(&plan)?;
                     let mut p = compile(&e.graph, &plan, DataType::Float32, false)?;
                     p.set_constant_inputs(&self.constants);
@@ -284,7 +290,7 @@ mod tests {
         assert_eq!(probe.value(x).shape(), nxrt_ir::static_shape([1, 2, 2, 3]));
         assert_eq!(probe.value(y).shape(), nxrt_ir::static_shape([1, 8, 1, 1]));
         assert!(needed(&g));
-        let kernel = Dynamic::new(&g, &Default::default());
+        let kernel = Dynamic::new(&g, &Default::default(), Default::default());
         let shapes = kernel.resolve_output_shapes(&[
             TensorMetadata::new(DataType::Float32, &[2, 2, 8, 15], true),
             TensorMetadata::new(DataType::Float32, &[8, 2, 2, 3], true),
@@ -336,7 +342,7 @@ mod tests {
             assert_eq!(probe.value(cos).shape(), nxrt_ir::static_shape([1, 2, 4]));
             specialize::borrowed_plan(&probe, &Default::default())?;
             assert_eq!(g.value(cos).shape()[1], cache);
-            let kernel = Dynamic::new(&g, &Default::default());
+            let kernel = Dynamic::new(&g, &Default::default(), Default::default());
             for length in [8, 7, 8] {
                 let input = |n| {
                     if packed {
@@ -373,7 +379,7 @@ mod tests {
         g.set_inputs(vec![x, y]);
         g.set_outputs(vec![z]);
         g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(y)], vec![z]));
-        let kernel = Dynamic::new(&g, &Default::default());
+        let kernel = Dynamic::new(&g, &Default::default(), Default::default());
         assert!(crate::has_explicit_state_ports(&kernel));
         let resolve = |a: &[usize], b: &[usize]| {
             kernel.resolve_output_shapes(&[
