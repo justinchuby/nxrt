@@ -306,6 +306,25 @@ impl FeatureSplice {
     pub fn dynamic() -> Self {
         Self { rows: None }
     }
+
+    // Two dynamic sidecars normally share an iteration edge. A caller
+    // supplying independent iterations must keep independent predicates.
+    fn prefill_bounds(&self, op: &mut OpBuilder<'_>, iteration: &Value) -> Result<(Value, Value)> {
+        let max_rows = self.rows.unwrap_or(i64::MAX);
+        op.memo_pair(
+            iteration,
+            format!("feature_splice/{max_rows}").into_bytes(),
+            |op| {
+                let first = op.onnx("Equal", &[iteration.into(), Input::I64(0)], &[])?;
+                let count = op.onnx(
+                    "Where",
+                    &[(&first).into(), Input::Ints(&[max_rows]), Input::Ints(&[0])],
+                    &[],
+                )?;
+                Ok((first, count))
+            },
+        )
+    }
 }
 impl Module for FeatureSplice {
     type Inputs = SpliceInputs;
@@ -316,26 +335,12 @@ impl Module for FeatureSplice {
         op.type_info(&input.span.insert_at)?;
         op.type_info(&input.span.iteration)?;
 
-        let first = op.onnx(
-            "Equal",
-            &[Input::Value(&input.span.iteration), Input::I64(0)],
-            &[],
-        )?;
+        let (first, count) = self.prefill_bounds(op, &input.span.iteration)?;
         let insertion = op.onnx(
             "Where",
             &[
-                Input::Value(&first),
-                Input::Value(&input.span.insert_at),
-                Input::Ints(&[0]),
-            ],
-            &[],
-        )?;
-        let max_rows = self.rows.unwrap_or(i64::MAX);
-        let count = op.onnx(
-            "Where",
-            &[
-                Input::Value(&first),
-                Input::Ints(&[max_rows]),
+                (&first).into(),
+                (&input.span.insert_at).into(),
                 Input::Ints(&[0]),
             ],
             &[],
@@ -493,34 +498,22 @@ impl Module for EmbeddingAssembler {
         let embeddings = self.lookup.forward(op, input.token_ids)?;
         let (embeddings, first_insert_and_rows) = match (&self.splice, input.span) {
             (Some(splice), Some(span)) => {
-                let f_shape = op.shape(&span.features)?;
-                let f_rows = op.onnx(
-                    "Slice",
-                    &[
-                        Input::Value(&f_shape),
-                        Input::Ints(&[0]),
-                        Input::Ints(&[1]),
-                        Input::Ints(&[0]),
-                    ],
-                    &[],
-                )?;
-                let first_iter = op.onnx(
-                    "Equal",
-                    &[Input::Value(&span.iteration), Input::I64(0)],
-                    &[],
-                )?;
-                let inserted_rows = op.onnx(
-                    "Where",
-                    &[
-                        Input::Value(&first_iter),
-                        Input::Value(&f_rows),
-                        Input::Ints(&[0]),
-                    ],
-                    &[],
-                )?;
-                let insert_at_copy = span.insert_at.clone();
+                // Only a second insertion needs to translate original token
+                // coordinates by the number of rows inserted before it.
+                let shift = if input.secondary_span.is_some() {
+                    let rows = op.shape_span(&span.features, 0..1)?;
+                    let (first, _) = splice.prefill_bounds(op, &span.iteration)?;
+                    let inserted = op.onnx(
+                        "Where",
+                        &[(&first).into(), (&rows).into(), Input::Ints(&[0])],
+                        &[],
+                    )?;
+                    Some((span.insert_at.clone(), inserted))
+                } else {
+                    None
+                };
                 let out = splice.forward(op, SpliceInputs { embeddings, span })?;
-                (out, Some((insert_at_copy, inserted_rows)))
+                (out, shift)
             }
             (None, None) => (embeddings, None),
             _ => unreachable!("assembly contract checked"),

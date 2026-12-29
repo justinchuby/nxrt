@@ -25,12 +25,17 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
         logical_shape: vec![4, 2],
         packed_format: None,
     };
-    let module = embedding::EmbeddingAssembler::new(
-        nxrt_mobius::builder::Parameter::new(table),
+    for assembly in [
         SequenceAssembly::InsertFeatures { rows: 2 },
-    )
-    .unwrap();
-    for _graph in 0..2 {
+        SequenceAssembly::InsertDynamicFeatures,
+        SequenceAssembly::InsertTwoDynamicFeatures,
+    ] {
+        let dual = matches!(assembly, SequenceAssembly::InsertTwoDynamicFeatures);
+        let module = embedding::EmbeddingAssembler::new(
+            nxrt_mobius::builder::Parameter::new(table.clone()),
+            assembly,
+        )
+        .unwrap();
         let artifact = embedding::EmbeddingTask
             .build(
                 &module,
@@ -62,7 +67,7 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
         );
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                artifact.into_parts().0,
+                crate::quality::checked(artifact.into_parts().0),
                 vec![KeyedWeightFile::safetensors(&path).rename("original", "raw.table")],
             )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
@@ -83,6 +88,14 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
             (vec![0], 0, 0, 0, vec![101., 102., 201., 202., 0., 1.]),
             (vec![0], 1, 0, 0, vec![0., 1., 101., 102., 201., 202.]),
         ] {
+            let mut expected = expected;
+            // Equal original offsets put the secondary span after the
+            // primary one, including with an empty text prefix.
+            if dual && iteration == 0 {
+                let index = (insert as usize + 2) * 2;
+                expected.splice(index..index, [301., 302.]);
+            }
+            let secondary = Tensor::from_f32(&[1, 2], &[301., 302.]).unwrap();
             let ids = Tensor::from_i64(&[1, tokens.len()], &tokens).unwrap();
             let insertion = Tensor::from_i64(&[1], &[insert]).unwrap();
             let iteration = Tensor::from_i64(&[1], &[iteration]).unwrap();
@@ -92,19 +105,22 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
                 .iter()
                 .map(|p| p.name.clone())
                 .collect::<Vec<_>>();
+            let mut feeds = vec![
+                ("token_ids", &ids),
+                ("insert_at", &insertion),
+                ("iteration", &iteration),
+                ("position_offset", &offset_tensor),
+                ("features", &features),
+            ];
+            if dual {
+                feeds.extend([
+                    ("secondary_features", &secondary),
+                    ("secondary_insert_at", &insertion),
+                ]);
+            }
             let outputs = names
                 .into_iter()
-                .zip(
-                    session
-                        .run(&[
-                            ("token_ids", &ids),
-                            ("insert_at", &insertion),
-                            ("iteration", &iteration),
-                            ("position_offset", &offset_tensor),
-                            ("features", &features),
-                        ])
-                        .unwrap(),
-                )
+                .zip(session.run(&feeds).unwrap())
                 .collect::<BTreeMap<_, _>>();
             assert_eq!(outputs["inputs_embeds"].to_vec_f32(), expected);
             let count = expected.len() / 2;

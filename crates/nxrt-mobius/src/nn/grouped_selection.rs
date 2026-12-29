@@ -124,12 +124,19 @@ impl Module for GroupedCausalSelection {
         } else {
             let starts = unsqueeze(op, &input.sequence_starts, -1)?;
             let first = op.onnx("Div", &[(&starts).into(), Input::I64(self.group_size)], &[])?;
-            let shape = op.shape(&input.scores)?;
-            let length = op.onnx(
-                "Gather",
-                &[(&shape).into(), Input::I64(2)],
-                &[("axis", Attribute::Int(0))],
-            )?;
+            // Fixed pools have a known group capacity even with a symbolic
+            // query length. Growing pools still need the runtime extent.
+            let capacity = scores.shape[2].as_const();
+            let length = if let Some(width) = capacity {
+                op.literal_value(Input::I64(width))?
+            } else {
+                let shape = op.shape(&input.scores)?;
+                op.onnx(
+                    "Gather",
+                    &[(&shape).into(), Input::I64(2)],
+                    &[("axis", Attribute::Int(0))],
+                )?
+            };
             let candidates = op.onnx(
                 "Range",
                 &[Input::I64(0), (&length).into(), Input::I64(1)],
@@ -154,9 +161,7 @@ impl Module for GroupedCausalSelection {
             // Keep TopK legal even for an empty candidate axis. With a
             // known width, retain at least one constant suffix entry so a
             // backend can recognize masked scores without padding by K.
-            let padding = scores.shape[2]
-                .as_const()
-                .map_or(group_budget, |width| (group_budget - width).max(1));
+            let padding = capacity.map_or(group_budget, |width| (group_budget - width).max(1));
             let padded = op.onnx(
                 "Pad",
                 &[

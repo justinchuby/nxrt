@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use super::*;
 use serde_json::json;
 use tempfile::{TempDir, tempdir};
