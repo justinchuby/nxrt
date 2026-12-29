@@ -5636,8 +5636,8 @@ fn compile_graph(
     let mut split_gates = math29::split::find(graph, &mut skipped_views, projection_scratch);
     let mut rotary_views = BTreeSet::new();
     let affine = affine_projection::Plan::find(graph);
-    let residuals = if projection_scratch > 0 {
-        half_projection::residuals(
+    let biased_projections = if projection_scratch > 0 {
+        half_projection::biased_projections(
             graph,
             &matcher,
             &mut skipped_views,
@@ -5647,8 +5647,8 @@ fn compile_graph(
     } else {
         HashMap::new()
     };
-    if !residuals.is_empty() && graph_timer().is_some() {
-        eprintln!("drift-half-residual count={}", residuals.len());
+    if !biased_projections.is_empty() && graph_timer().is_some() {
+        eprintln!("drift-half-biased count={}", biased_projections.len());
     }
     for id in order {
         if affine.skip.contains(&id) {
@@ -6189,7 +6189,7 @@ MAIN_FUNCTION($0) {{
         {
             continue;
         }
-        if let Some(plan) = residuals.get(&id) {
+        if let Some(plan) = biased_projections.get(&id) {
             let value = plan.emit(graph, &mut builder, &mut values)?;
             values.insert(plan.output, value);
             continue;
