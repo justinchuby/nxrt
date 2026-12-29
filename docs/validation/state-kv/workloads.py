@@ -496,6 +496,7 @@ CASES = {
         "local_tiered::tests::host_and_other_devices_never_receive_local_gpu_ids",
         "local_tiered::tests::disk_offload_forced_spill_restores_interleaved_multi_page_payloads",
         "prefix_cache::tests::radix_pressure_skips_pinned_and_foreign_snapshots_and_stops_at_budget",
+        "prefix_cache::tests::radix_split_key_matches_contiguous_lookup_across_compressed_edges",
     ],
     "nxrt-model-io-test": [
         "value::reference_owner_tests::deferred_int64_validates_the_owner_and_only_materializes_on_data_access",
@@ -620,6 +621,8 @@ CASES = {
         "engine::runtime::tests::native_delta::tiered_import_cancel_restores_live_prefix_then_retries_from_ram",
         "engine::runtime::tests::native_delta::recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit",
         "engine::runtime::tests::native_delta::recurrent_joint_prefix_retries_blocks_when_radix_undo_is_refused",
+        "engine::runtime::tests::native_delta::recurrent_auto_reuse_is_scoped_and_leaves_a_logits_row",
+        "engine::runtime::tests::native_delta::recurrent_auto_reuse_restores_the_original_turn_on_cancel",
         "engine::runtime::tests::native_delta::recurrent_joint_prefix_caches_exact_blocks_and_rejects_an_edited_suffix",
         "engine::runtime::tests::native_delta::tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing",
         "engine::runtime::tests::native_delta::tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut",

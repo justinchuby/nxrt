@@ -460,7 +460,14 @@ impl Engine {
         let mut radix = None;
         let mut evaluated_semantic_prefix = None;
         let mut semantic_end = None;
-        if let Some(boundary) = semantic_prefix_len
+        // The hint requests publication at a particular cut. Reading a
+        // committed checkpoint needs no hint, but must leave one logits row.
+        // Skip even the key lookup if no published cut could beat live state.
+        let search_end = semantic_prefix_len.or_else(|| {
+            (!preserve_inherited_state && self.prefix_cache.may_improve(resume_from))
+                .then(|| prompt_tokens.len().saturating_sub(1))
+        });
+        if let Some(boundary) = search_end
             && resume_from < boundary
             && !options.cold_start
             && prefix_reuse_permitted
@@ -473,18 +480,20 @@ impl Engine {
                 self.native_proposer.as_ref(),
             )?
         {
-            semantic_end = Some(boundary);
-            let key = native_semantic_prefix_key(native, scope, &prompt_tokens[..boundary]);
+            semantic_end = semantic_prefix_len;
+            let mut words = Default::default();
+            let header = NativePrefixSnapshot::key_header(native, scope, &mut words);
+            let tokens = &prompt_tokens[..boundary];
             self.native_recurrent_prefix_stats.lookups += 1;
             let mut saved = 0;
-            if let Some((matched, snapshot)) = self.prefix_cache.lookup(&key) {
+            if let Some((matched, snapshot)) = self.prefix_cache.lookup_parts(header, tokens) {
                 // The key begins with framed scope, artifact and conditioning IDs.
                 // A partial match must cover that header and exactly one
                 // complete checkpoint, never a slice of recurrent state.
                 let restored = snapshot.snapshot.len();
                 anyhow::ensure!(
                     (1..=boundary).contains(&restored)
-                        && matched == key.len() - boundary + restored
+                        && matched == header.len() + restored
                         && snapshot.loaded_identity == native.state_identity
                         && snapshot.snapshot.conditioning_identity()
                             == native.conditioning_identity(),
@@ -495,8 +504,8 @@ impl Engine {
                     radix = Some(snapshot);
                 }
             }
-            if saved < boundary {
-                capture = Some((boundary, Capture::Recurrent(key)));
+            if semantic_end.is_some() && saved < boundary {
+                capture = Some((boundary, Capture::Recurrent([header, tokens].concat())));
             }
         }
 

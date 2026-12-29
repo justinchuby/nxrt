@@ -84,7 +84,7 @@ use session_stores::{NativeSessions, healthy_native_identity};
 pub(crate) use super::turn_lifecycle::{
     NativeBufferedExecution, NativeCommittedTurn, NativeDecoderTurnParticipant,
     NativeSessionTarget, NativeTurnBaseline, NativeTurnOutputAuthority, NativeTurnPreparation,
-    native_semantic_prefix_key, native_state_boundary,
+    native_state_boundary,
 };
 
 fn generation_budget_cap(cap: ScheduledBudgetCap) -> GenerationBudgetCap {
