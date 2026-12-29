@@ -95,10 +95,10 @@ impl KvTail {
 
 /// One slot per caller binding, including ordinary ports. Projection
 /// borrows the proof before grouping bindings into private region order.
-pub struct KvTails(SmallVec<Option<KvTail>, 2>);
+pub(super) struct KvTails(SmallVec<Option<KvTail>, 2>);
 
 impl KvTails {
-    pub fn get(&self, binding: usize) -> Option<&KvTail> {
+    pub(super) fn get(&self, binding: usize) -> Option<&KvTail> {
         self.0.get(binding)?.as_ref()
     }
 }
@@ -112,32 +112,80 @@ pub struct KvTailRun<'a> {
 }
 
 impl KvTailRun<'_> {
-    pub fn execute(self, executor: &mut Executor) -> Result<crate::DeviceBindingOutputs> {
-        // A direct call has no projection step to check the destination.
-        for (index, port) in self.bindings.iter().enumerate() {
-            if let Some(tail) = self.tails.get(index) {
-                tail.validate(executor, port.output_name().unwrap_or_default(), port)?;
-            }
+    /// Keep proofs and their original loans together through dispatch.
+    pub fn submit<T>(self, invoke: impl FnOnce(BoundRun<'_>) -> T) -> T {
+        invoke(BoundRun {
+            inputs: BoundInputs::Compact(self.inputs, &self.tails),
+            bindings: self.bindings,
+        })
+    }
+}
+
+/// A single use of persistent ports. Ordinary calls carry only a reference
+/// slot for compact-output proofs, never their inline storage.
+pub struct BoundRun<'a> {
+    inputs: BoundInputs<'a>,
+    bindings: &'a mut [DeviceIoBinding],
+}
+
+enum BoundInputs<'a> {
+    Ordinary(RegionInputs<'a>),
+    Compact(&'a [(&'a str, crate::HostTensorRef<'a>)], &'a KvTails),
+}
+
+impl<'a> BoundRun<'a> {
+    pub fn new(inputs: RegionInputs<'a>, bindings: &'a mut [DeviceIoBinding]) -> Self {
+        Self {
+            inputs: BoundInputs::Ordinary(inputs),
+            bindings,
         }
-        executor.run_scoped_bound_outputs(
-            Some(self.inputs),
-            &[],
-            self.bindings,
-            &mut [],
-            Some(&self.tails),
-            &mut [],
-        )
     }
 
-    pub fn project<T>(
+    pub fn execute(self, executor: &mut Executor) -> Result<crate::DeviceBindingOutputs> {
+        match self.inputs {
+            BoundInputs::Compact(inputs, tails) => {
+                // Check the actual writer before entering the region, as for
+                // a projected destination with private port names.
+                for (index, port) in self.bindings.iter().enumerate() {
+                    if let Some(tail) = tails.get(index) {
+                        tail.validate(executor, port.output_name().unwrap_or_default(), port)?;
+                    }
+                }
+                executor.run_scoped_bound_outputs(
+                    Some(inputs),
+                    &[],
+                    self.bindings,
+                    &mut [],
+                    Some(tails),
+                    &mut [],
+                )
+            }
+            BoundInputs::Ordinary(RegionInputs::Tensors(feeds)) => {
+                executor.run_with_device_bindings(feeds, self.bindings)
+            }
+            BoundInputs::Ordinary(inputs) => {
+                executor.run_with_scoped_device_bindings(inputs, self.bindings)
+            }
+        }
+    }
+
+    /// Pair each destination with its own proof before reordering ports.
+    pub fn project(
         self,
-        dispatch: impl FnOnce(RegionInputs<'_>, &mut [DeviceIoBinding], &KvTails) -> T,
-    ) -> T {
-        dispatch(
-            RegionInputs::ScopedHost(self.inputs),
-            self.bindings,
-            &self.tails,
-        )
+    ) -> (
+        RegionInputs<'a>,
+        impl ExactSizeIterator<Item = (&'a mut DeviceIoBinding, Option<&'a KvTail>)>,
+    ) {
+        let (inputs, tails) = match self.inputs {
+            BoundInputs::Ordinary(inputs) => (inputs, None),
+            BoundInputs::Compact(inputs, tails) => (RegionInputs::ScopedHost(inputs), Some(tails)),
+        };
+        let ports = self
+            .bindings
+            .iter_mut()
+            .enumerate()
+            .map(move |(index, binding)| (binding, tails.and_then(|t| t.get(index))));
+        (inputs, ports)
     }
 }
 
@@ -914,7 +962,7 @@ fn compact_kv_proof_follows_the_bound_port_and_its_writer() {
         exec.allocate_device_output_binding(name.into(), DataType::Float32, shape.clone(), shape)
             .unwrap()
     };
-    let mut full = [allocate("y", 5)];
+    let full = [allocate("y", 5)];
     let mut compact = allocate("z", 2);
     let make_proof = || KvTail {
         owner: exec.instance_id(),
@@ -936,8 +984,43 @@ fn compact_kv_proof_follows_the_bound_port_and_its_writer() {
         bindings: std::slice::from_mut(&mut compact),
         tails: KvTails(SmallVec::from_iter([Some(proof)])),
     };
-    let error = direct.execute(&mut other).unwrap_err();
+    let error = direct.submit(|run| run.execute(&mut other)).unwrap_err();
     assert!(error.to_string().contains("certified writer"), "{error}");
+    // Submitting the same output through ordinary ports never inherits
+    // compact authority, even directly after a failed invocation.
+    {
+        let (feeds, mut ports) = BoundRun::new(
+            RegionInputs::ScopedHost(&[]),
+            std::slice::from_mut(&mut compact),
+        )
+        .project();
+        assert!(matches!(feeds, RegionInputs::ScopedHost([])));
+        let (port, tail) = ports.next().unwrap();
+        assert!(tail.is_none());
+        assert_eq!(port.output_name(), Some("z"));
+    }
+    // Interleaving ordinary and compact destinations cannot move a proof
+    // onto a different port, when grouped into regions.
+    let [ordinary] = full;
+    let mut ports = [ordinary, compact];
+    KvTailRun {
+        inputs: &[],
+        bindings: &mut ports,
+        tails: KvTails(SmallVec::from_iter([None, Some(make_proof())])),
+    }
+    .submit(|run| {
+        let (_, mut projected) = run.project();
+        let (first, tail) = projected.next().unwrap();
+        assert!(tail.is_none());
+        assert_eq!(first.output_name(), Some("y"));
+        let (second, tail) = projected.next().unwrap();
+        tail.unwrap()
+            .validate(&exec, second.output_name().unwrap(), second)
+            .unwrap();
+        assert!(projected.next().is_none());
+    });
+    let [ordinary, mut compact] = ports;
+    let mut full = [ordinary];
     let proof = make_proof();
     let direct = KvTails(SmallVec::from_iter([Some(make_proof())]));
     {

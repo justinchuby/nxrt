@@ -1796,8 +1796,11 @@ checkpoint rollback. An unknown dirty extent clears through capacity.
 For speculative verification, `allocate_retained_kv_tail` reserves just the
 draft rows on a certified Host writer. `run_host_inputs_with_retained_kv_tails`
 uses the same writer lookup as allocation and checks all pairs before
-dispatch. A single invocation holds the original feeds and exclusive
-destination loans from admission through execution. Each history must have
+dispatch. Ordinary bindings and compact outputs enter the same bound
+invocation. Temporary external loans use the same region selection and
+always require synchronous completion. Ordinary device tensor feeds may
+still use a persistent submission. The invocation holds the original
+feeds and exclusive destination loans from admission through execution. Each history must have
 a live aligned original owner and exactly one consuming input slot. The
 separate terminal output must match the draft width, heads, channels and
 storage dtype. The plugin sees
