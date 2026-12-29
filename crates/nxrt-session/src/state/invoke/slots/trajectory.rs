@@ -72,6 +72,12 @@ struct Outcome {
     outputs: HashMap<String, SessionOutput>,
 }
 
+enum Advance {
+    KeepTip,
+    ReplaceTip,
+    FromBase,
+}
+
 /// Exact post-invocation outcomes under one reservation. Only displaced
 /// slots need records. The outputs remain private until publication.
 #[must_use = "publish one retained boundary or drop to abort"]
@@ -135,7 +141,8 @@ impl<C> SlotTrajectory<C> {
     }
 
     /// Find a candidate shared by every slot. This never changes the
-    /// selection for `publish`. Drop the attempt to return to the base.
+    /// selection for `publish`. If no choice fits, drop the attempt or
+    /// use [Self::advance_from_base] to replace all of it.
     pub fn latest_retained_at_or_before(
         &self,
         requested: NonZeroUsize,
@@ -293,13 +300,13 @@ impl<C> SlotTrajectory<C> {
     }
 
     /// Keep the current boundary and run the next writer. Failure of
-    /// either advance method consumes the entire attempt.
+    /// any advance method consumes the entire attempt.
     pub fn advance<'a>(
         self,
         next: &mut BoundInvocation,
         tensors: impl Into<StateInputs<'a>>,
     ) -> Result<Self> {
-        self.advance_inner(next, tensors.into(), true)
+        self.advance_inner(next, tensors.into(), Advance::KeepTip)
     }
 
     /// Run the next writer on the current state but discard the current
@@ -309,14 +316,36 @@ impl<C> SlotTrajectory<C> {
         next: &mut BoundInvocation,
         tensors: impl Into<StateInputs<'a>>,
     ) -> Result<Self> {
-        self.advance_inner(next, tensors.into(), false)
+        self.advance_inner(next, tensors.into(), Advance::ReplaceTip)
+    }
+
+    /// Discard all private outcomes and run one writer on the original
+    /// committed slots. The correction gets a fresh step under the same
+    /// ticket, execution limit and snapshot limit. Failure aborts the attempt.
+    pub fn advance_from_base<'a>(
+        self,
+        next: &mut BoundInvocation,
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<Self> {
+        self.advance_inner(next, tensors.into(), Advance::FromBase)
+    }
+
+    // Only consuming operations may discard the tip. Release even slots
+    // first changed by the initial call, which have no displacement record.
+    fn discard_to_base(&mut self) -> Result<()> {
+        self.ticket.ensure_active()?;
+        self.outcomes.clear();
+        self.changes.clear();
+        self.pins = 0;
+        self.tip.0.clone_from(&self.ticket.base().get().0);
+        Ok(())
     }
 
     fn advance_inner(
         mut self,
         next: &mut BoundInvocation,
         tensors: StateInputs<'_>,
-        keep_tip: bool,
+        mode: Advance,
     ) -> Result<Self> {
         let through = self.tip_step();
         if self.issued >= self.limit {
@@ -325,12 +354,15 @@ impl<C> SlotTrajectory<C> {
                 self.limit
             )));
         }
-        if keep_tip {
-            self.outcomes
+        match mode {
+            Advance::KeepTip => self
+                .outcomes
                 .try_reserve(1)
-                .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?;
-        } else {
-            self.outcomes.pop();
+                .map_err(|e| rejected(format!("cannot retain another invocation boundary: {e}")))?,
+            Advance::ReplaceTip => {
+                self.outcomes.pop();
+            }
+            Advance::FromBase => self.discard_to_base()?,
         }
         let mut result = next.evaluate_writer(&self.ticket, &self.tip, tensors)?;
         if let Some(last) = self.outcomes.last() {
@@ -409,7 +441,7 @@ impl<C> SlotTrajectory<C> {
     /// and counts against the original limit.
     ///
     /// On failure the trajectory is unchanged. Cancellation still revokes
-    /// the writer. Drop the whole attempt to return to the committed base.
+    /// the writer. Use [Self::advance_from_base] to replace even the first call.
     pub fn rewind(&mut self, step: NonZeroUsize) -> Result<()> {
         let index = self.index(step)?;
         if step == self.tip_step() {
@@ -458,6 +490,14 @@ impl<C> SlotTrajectory<C> {
         self.changes.retain(|_, changes| !changes.is_empty());
         self.outcomes.truncate(index + 1);
         Ok(())
+    }
+
+    /// Reject every invocation and publish a new caller checkpoint with
+    /// the original slots. This advances the epoch and returns no proposal
+    /// outputs. Drop the trajectory to leave the epoch and carry unchanged.
+    pub fn publish_base_with(mut self, carry: C) -> Result<VersionPin<StateSlots<C>>> {
+        self.discard_to_base()?;
+        Ok(self.ticket.publish_pinned(self.tip.with_carry(carry))?)
     }
 
     /// Recover at most one prefix per affected slot. Recheck the writer

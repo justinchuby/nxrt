@@ -558,6 +558,15 @@ impl<C> ManagedTrajectory<C> {
         Ok(self.staged.inspect(step)?)
     }
 
+    /// Reject every invocation and commit only the caller checkpoint.
+    /// This advances the epoch. Drop the trajectory to abort instead.
+    pub fn publish_base_with(self, carry: C) -> Result<ManagedSnapshot<C>> {
+        Ok(ManagedSnapshot {
+            policy: self.policy,
+            pin: self.staged.publish_base_with(carry)?,
+        })
+    }
+
     /// The returned pin identifies exactly the outcome that was published,
     /// even if another writer advances the same head immediately afterwards.
     pub fn publish_with(
@@ -829,18 +838,15 @@ impl ManagedComponents {
     pub fn advance<'a, C>(
         &mut self,
         component: &str,
-        trajectory: ManagedTrajectory<C>,
+        mut trajectory: ManagedTrajectory<C>,
         tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedTrajectory<C>> {
         let invocation = self.invocation(component, &trajectory.policy)?;
-        let staged = trajectory
+        trajectory.staged = trajectory
             .staged
             .advance(invocation, tensors)
             .with_context(|| format!("advancing managed component {component}"))?;
-        Ok(ManagedTrajectory {
-            policy: trajectory.policy,
-            staged,
-        })
+        Ok(trajectory)
     }
 
     /// Discard only the current boundary while advancing from its state.
@@ -848,20 +854,33 @@ impl ManagedComponents {
     pub fn advance_replacing_tip<'a, C>(
         &mut self,
         component: &str,
-        trajectory: ManagedTrajectory<C>,
+        mut trajectory: ManagedTrajectory<C>,
         tensors: impl Into<StateInputs<'a>>,
     ) -> Result<ManagedTrajectory<C>> {
         let invocation = self.invocation(component, &trajectory.policy)?;
-        let staged = trajectory
+        trajectory.staged = trajectory
             .staged
             .advance_replacing_tip(invocation, tensors)
             .with_context(|| {
                 format!("advancing managed component {component} while replacing the tip")
             })?;
-        Ok(ManagedTrajectory {
-            policy: trajectory.policy,
-            staged,
-        })
+        Ok(trajectory)
+    }
+
+    /// Discard every private result and run a correction on the original
+    /// slots under the same reservation. See [SlotTrajectory::advance_from_base].
+    pub fn advance_from_base<'a, C>(
+        &mut self,
+        component: &str,
+        mut trajectory: ManagedTrajectory<C>,
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<ManagedTrajectory<C>> {
+        let invocation = self.invocation(component, &trajectory.policy)?;
+        trajectory.staged = trajectory
+            .staged
+            .advance_from_base(invocation, tensors)
+            .with_context(|| format!("restarting managed component {component} from the base"))?;
+        Ok(trajectory)
     }
 
     /// Evaluate a read-only component on an explicit pin, including when

@@ -879,3 +879,105 @@ fn rewind_failure_preserves_every_choice_and_allows_retry() -> anyhow::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn restart_matches_serial_and_preserves_limits_across_imports() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let (mut program, state) = setup(&owner, Execution::Mixed, 1)?;
+    let base = state.snapshot()?;
+    let serial = state.fork()?;
+    let x = row(99.)?;
+    let y = row(-3.)?;
+    let bad = [("x", &x)];
+    let fix = [("x", &y)];
+    let trial = program
+        .stage("populate", &state, base.version(), 4.try_into()?, &bad)?
+        .limit_snapshots(2)?;
+    let trial = program.advance("populate", trial, &bad)?;
+    assert_eq!(trial.retained_snapshots(), 2);
+    let trial = program.advance_from_base("populate", trial, &fix)?;
+    assert_eq!(trial.retained_snapshots(), 0);
+    assert!(trial.latest_retained_at_or_before(2.try_into()?)?.is_none());
+    let mut trial = program.advance("populate", trial, &bad)?;
+    assert_eq!(trial.retained_snapshots(), 2);
+    assert!(trial.rewind(1.try_into()?).is_err());
+    assert!(trial.retained_steps().map(|s| s.get()).eq([3, 4]));
+    let (committed, outputs) = trial.publish(3.try_into()?)?;
+    let expected = program.run("populate", &serial, &fix)?;
+    assert_eq!(
+        outputs["z"].as_tensor().unwrap().as_bytes(),
+        expected["z"].as_tensor().unwrap().as_bytes()
+    );
+    assert_eq!(read(&mut program, &state)?, read(&mut program, &serial)?);
+    assert_eq!(committed.version().epoch(), base.version().epoch() + 1);
+
+    let live = store.live_page_counts()?;
+    for (limit, reason) in [(2, "invocation limit"), (3, "snapshot limit")] {
+        let trial = program
+            .stage(
+                "populate",
+                &state,
+                committed.version(),
+                limit.try_into()?,
+                &bad,
+            )?
+            .limit_snapshots(0)?;
+        let trial = program.advance_from_base("populate", trial, &fix)?;
+        let err = program.advance("populate", trial, &bad).err().unwrap();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        assert_eq!(state.version()?, *committed.version());
+        assert_eq!(store.live_page_counts()?, live);
+    }
+    Ok(())
+}
+
+#[test]
+fn restart_cancellation_cannot_overwrite_a_base_only_commit() -> anyhow::Result<()> {
+    struct Cursor(u64);
+    let owner = KvOwner::dense(8.try_into()?);
+    let sessions = executors(&owner)?;
+    let seed = row(1.)?;
+    let seed = sessions["populate"].initial("b", [seed.clone(), seed])?;
+    let mut program = ManagedComponents::bind(program()?.view(), sessions)?;
+    let state = program.start_with_carry(&[("second", seed)], Cursor(2))?;
+    let base = state.snapshot()?;
+    let x = row(4.)?;
+    let feeds = [("x", &x)];
+    let limit = 2.try_into()?;
+    let stage =
+        |p: &mut ManagedComponents| p.stage("populate", &state, base.version(), limit, &feeds);
+    let mut foreign = ManagedComponents::bind(super::program()?.view(), executors(&owner)?)?;
+    let trial = stage(&mut program)?;
+    let err = foreign
+        .advance_from_base("populate", trial, &feeds)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{err:#}").contains("foreign managed state"),
+        "{err:#}"
+    );
+    let trial = stage(&mut program)?;
+    let trial = program.advance_from_base("populate", trial, &feeds)?;
+    assert!(trial.publish_with(1.try_into()?, Cursor(99)).is_err());
+    assert_eq!(state.version()?, *base.version());
+    let trial = stage(&mut program)?;
+    let cancel = trial.cancellation();
+    let late = program.advance_from_base("populate", trial, &feeds)?;
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    let retry = stage(&mut program)?;
+    let retry = program.advance("populate", retry, &feeds)?;
+    let committed = retry.publish_base_with(Cursor(3))?;
+    assert!(late.publish_base_with(Cursor(99)).is_err());
+    assert_eq!(base.carry().0, 2);
+    assert_eq!(state.snapshot()?.carry().0, 3);
+    assert_eq!(state.version()?.epoch(), base.version().epoch() + 1);
+    // The rejected writes would have initialized the empty first slot.
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    assert!(
+        program
+            .read("inspect", &committed, &[("query", &q)])
+            .is_err()
+    );
+    Ok(())
+}
