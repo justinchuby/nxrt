@@ -1,6 +1,9 @@
 //! Real original IQ4_NL GGUF table -> standard DQ29/Gather -> actual CPU fusion.
 //! The 1MiB guard covers managed numeric buffers/workspace, not process RSS or
 //! the separate retained original mapping. No huge sparse file or full model.
+#[allow(dead_code)]
+#[path = "support/quality.rs"]
+mod quality;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedWeightSource, KeyedWeightFile, OpenedWeightSource, gguf_index};
@@ -147,7 +150,7 @@ fn graph(source: &AdmittedWeightSource) -> Graph {
     g.output("embeddings", &output.embeddings).unwrap();
     g.output("indices", &output.indices).unwrap();
     g.output("present", &output.present_tokens).unwrap();
-    let graph = g.finish().unwrap();
+    let graph = quality::checked(g.finish().unwrap());
     assert_eq!(
         graph
             .nodes()

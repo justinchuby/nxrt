@@ -34,5 +34,13 @@ Inspect the authored graph before binding weights or running EP passes. Pass new
 - Keep every computation reachable from a declared output, including state successors and lexical captures. Reuse deterministic expressions with identical inputs, slots and attributes. Keep distinct draws, state versions and externally observable aliases separate.
 - Prefer `op.shape` and `op.shape_span` for dimensions. Use known literal extents and preserve unknown dimensions, zero-sized tensors and runtime validity checks. Avoid identity casts, layout changes and broadcasts.
 - Use `op.float_scalar` to emit source FP32 constants at the requested precision. Preserve intermediate activation rounding. Build position indices and mask views only when consumed, and share a masked bias only for the same mask and bias edges.
-- Prefer standard opset 29 operations for equivalent decompositions. The gate recognizes private Swish and Mish expressions. Extend it with positive and near-miss cases when adding another pattern.
+- Prefer standard opset 29 operations for equivalent decompositions. The gate recognizes private Swish, HardSwish and Mish expressions at compatible opsets. Treat lexical captures and exported intermediates as observable uses. Extend it with positive and near-miss cases when adding another pattern.
 - Preserve source weight layout and precision. Check numerical results and affected provider fusion matches after changing a canonical spelling. The test audit never rewrites production graphs.
+
+
+### Verifying graph quality
+
+- Run `cargo test --locked -p nxrt-mobius --test native_layers graph_quality` for the rule fixtures. Include a positive graph and a similar graph that must remain accepted when extending a rule. Run the affected importer and execution tests separately.
+- Audit the final authored graph in native importer fixtures with `quality::assert_clean(&graph)` or `quality::checked(graph)`. The helper is shared by GGUF, Transformers and Diffusers tests. Their offline Linux CI tests exercise the calls in those fixtures. New builders need an execution fixture that reaches the helper.
+- Check equivalent chains using exact ordered operands and attribute bits. Keep independent random draws, state operations, runtime artifacts and custom operators outside the pure-expression list. A graph input with a default initializer may change at runtime.
+- A symbolic extent can be zero. Preserve reshape divisibility and zero-axis checks unless equivalence holds across the full input contract. Resolve known axes directly with `shape_span` even if the rest of a shape is dynamic.

@@ -147,7 +147,10 @@ fn joint_predictions_match_diffusers_with_and_without_embedding() {
             )
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(model.graph, model.weights.keyed_files())
+            .model_graph_with_keyed_weights(
+                super::quality::checked(model.graph),
+                model.weights.keyed_files(),
+            )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();

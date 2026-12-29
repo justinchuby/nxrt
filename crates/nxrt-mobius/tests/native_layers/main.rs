@@ -158,12 +158,7 @@ fn terminal_noise_matches_a_stream_draw_without_building_unused_state() {
                     .unwrap()
             };
             g.output("samples", &samples).unwrap();
-            let graph = g.finish().unwrap();
-            let graph = if !advance {
-                quality::checked(graph)
-            } else {
-                graph
-            };
+            let graph = quality::checked(g.finish().unwrap());
             let mut session = InferenceSession::builder()
                 .model_graph_with_keyed_weights(graph, vec![])
                 .build()
@@ -232,5 +227,138 @@ fn diffusion_schedules_build_only_the_requested_grid_and_gains() {
             )
             .unwrap(),
         );
+    }
+}
+
+#[test]
+fn graph_quality_checks_broadcast_inference_and_partial_shape_constants() {
+    use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 29);
+    let batch = Dim::Symbolic(g.intern_symbol("batch"));
+    let dims = vec![batch, 4.into()];
+    let x = g.create_value(DataType::Float32, dims.clone());
+    g.add_input(x);
+    let shape = g.create_value(DataType::Int64, static_shape([2]));
+    g.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+    for (op, values, overridable) in [
+        ("Gather", vec![-1i64], false),
+        ("Gather", vec![0], false),
+        ("Expand", vec![1], false),
+        ("Expand", vec![4], true),
+        ("Reshape", vec![-1, 4], false),
+        // A copied dynamic batch can be zero. Inferring the other
+        // dimension is a runtime check that must not be dropped.
+        ("Reshape", vec![0, -1], false),
+    ] {
+        let arg = g.create_value(DataType::Int64, static_shape([values.len()]));
+        let data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.set_initializer(
+            arg,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![values.len()], data).into(),
+            ),
+        );
+        if overridable {
+            g.add_input(arg);
+        }
+        let (input, y) = if op == "Gather" {
+            (shape, g.create_value(DataType::Int64, static_shape([1])))
+        } else {
+            (x, g.create_value(DataType::Float32, dims.clone()))
+        };
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(input), Some(arg)],
+            vec![y],
+        ));
+        g.add_output(y);
+    }
+    g.validate().unwrap();
+    let mut issues = vec![];
+    quality::inspect(&g, &mut issues, false);
+    assert_eq!(issues.len(), 3, "{issues:?}");
+    for message in ["Gather: use a literal", "Expand: reuse", "Reshape: reuse"] {
+        assert!(issues.iter().any(|s| s.contains(message)), "{issues:?}");
+    }
+}
+
+#[test]
+fn graph_quality_respects_lexical_uses_and_independent_comparison_outputs() {
+    use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 2]));
+    g.add_input(x);
+    let emit = |g: &mut Graph, op: &str, inputs: Vec<_>| {
+        let y = g.create_value(DataType::Float32, static_shape([2, 2]));
+        let id = g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![y],
+        ));
+        (id, y)
+    };
+    let (_, s) = emit(&mut g, "Sigmoid", vec![x]);
+    g.value_mut(s).set_name(Some("shared".into()));
+    let (_, product) = emit(&mut g, "Mul", vec![s, x]);
+    g.add_output(product);
+    let condition = g.create_value(DataType::Bool, static_shape([]));
+    g.add_input(condition);
+    let (owner, branch) = emit(&mut g, "If", vec![condition]);
+    g.add_output(branch);
+    for name in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        body.set_opset_import(String::new(), 29);
+        let captured = body.create_named_value("shared", DataType::Float32, static_shape([2, 2]));
+        let (_, y) = emit(&mut body, "Relu", vec![captured]);
+        body.add_output(y);
+        g.set_subgraph(owner, name, body);
+    }
+    for _ in 0..2 {
+        let (_, a) = emit(&mut g, "Abs", vec![x]);
+        let (_, b) = emit(&mut g, "Sqrt", vec![a]);
+        g.add_output(b);
+    }
+    let mut issues = vec![];
+    quality::inspect(&g, &mut issues, true);
+    assert!(issues.is_empty(), "{issues:?}");
+    quality::inspect(&g, &mut issues, false);
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    for kind in ["Abs", "Sqrt"] {
+        assert!(
+            issues
+                .iter()
+                .any(|s| s.contains(&format!("{kind}: share common expression"))),
+            "{issues:?}"
+        );
+    }
+    let (_, a) = emit(&mut g, "Transpose", vec![x]);
+    let (_, b) = emit(&mut g, "Transpose", vec![a]);
+    g.add_output(b);
+    for alpha in [1.0 / 6.0, 0.2] {
+        let (id, h) = emit(&mut g, "HardSigmoid", vec![x]);
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(alpha));
+        let (_, y) = emit(&mut g, "Mul", vec![h, x]);
+        g.add_output(y);
+    }
+    let body = g.subgraph_mut(owner, &"then_branch".into()).unwrap();
+    let root = body.outputs()[0];
+    emit(body, "Neg", vec![root]);
+    issues.clear();
+    quality::inspect(&g, &mut issues, true);
+    assert_eq!(issues.len(), 3, "{issues:?}");
+    assert!(
+        issues
+            .iter()
+            .any(|s| s.contains("then_branch") && s.contains("Neg: no path")),
+        "{issues:?}"
+    );
+    for message in ["inverse Transpose", "with HardSwish", "Neg: no path"] {
+        assert!(issues.iter().any(|s| s.contains(message)), "{issues:?}");
     }
 }

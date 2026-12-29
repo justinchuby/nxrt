@@ -1378,7 +1378,8 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
     fixture.write(&path);
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            quality::checked(graph),
+            // Repeated unit normalization on separate outputs tests scalar interning.
+            quality::comparison(graph),
             vec![KeyedWeightFile::safetensors(&path)],
         )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())

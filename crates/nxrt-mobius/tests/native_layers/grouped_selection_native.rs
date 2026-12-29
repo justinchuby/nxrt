@@ -85,6 +85,7 @@ fn expected(
 fn static_candidate_width_only_pads_to_the_top_k_requirement() {
     for (candidates, width) in [(0, 2), (1, 2), (2, 3), (6, 7)] {
         let graph = graph(4, 8, candidates);
+        assert!(graph.nodes().values().all(|node| node.op_type != "Gather"));
         let top_k = graph
             .topological_order()
             .unwrap()

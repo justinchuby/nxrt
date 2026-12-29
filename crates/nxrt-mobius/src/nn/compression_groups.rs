@@ -44,13 +44,6 @@ fn concat(op: &mut OpBuilder<'_>, values: &[&Value]) -> Result<Value> {
     let inputs = values.iter().map(|v| Input::Value(v)).collect::<Vec<_>>();
     op.onnx("Concat", &inputs, &[("axis", Attribute::Int(0))])
 }
-fn shape_dim(op: &mut OpBuilder<'_>, shape: &Value, index: i64) -> Result<Value> {
-    op.onnx(
-        "Gather",
-        &[shape.into(), Input::Ints(&[index])],
-        &[("axis", Attribute::Int(0))],
-    )
-}
 fn slice(
     op: &mut OpBuilder<'_>,
     value: &Value,
@@ -182,8 +175,10 @@ impl CompressionGroups {
         // and all differences/products fit INT64. These are count semantics,
         // not assumptions inferred from model names or position IDs.
         let state_shape = op.shape(&input)?;
-        let batch = shape_dim(op, &state_shape, 0)?;
-        let time = shape_dim(op, &state_shape, 1)?;
+        // A fixed batch can be literal even when the token count varies.
+        // Keep the full shape for the scatter index broadcast below.
+        let batch = op.shape_span(&input, 0..1)?;
+        let time = op.shape_span(&input, 1..2)?;
         let width = op.literal_value(Input::Ints(&[self.width]))?;
         // Query-window counts already cover this block. Packed capacity,
         // in contrast, includes the prefix and uses the full mask length.

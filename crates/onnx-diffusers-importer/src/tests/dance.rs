@@ -155,7 +155,10 @@ fn stereo_prediction_matches_diffusers() -> Result<()> {
     );
     let model = inventory.import_unet(WeightLimits::default(), limits(), Arc::new(Admission))?;
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(model.graph, model.weights.keyed_files())
+        .model_graph_with_keyed_weights(
+            super::quality::checked(model.graph),
+            model.weights.keyed_files(),
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
         .build()?;
     let x = Tensor::from_f32(&[1, 2, 32], &signal(64))?;
