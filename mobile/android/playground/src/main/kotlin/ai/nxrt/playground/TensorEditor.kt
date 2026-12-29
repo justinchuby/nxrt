@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.ModelSignature
+import ai.nxrt.ModelPort
 import ai.nxrt.Tensor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -55,13 +56,54 @@ internal fun editorSymbols(signature: ModelSignature) = signature.inputs
     .filter { it.hasInitializer != true }.flatMap { it.shape.orEmpty() }
     .filter { it < 0 }.distinct().sortedDescending()
 
+internal enum class MediaInput(val description: String) {
+    RGB("Center crop · RGB 224 × 224 · NHWC UInt8"),
+    ImageNet("Center crop · ImageNet RGB 224 × 224 · NCHW Float32"),
+    Waveform("Mono 16 kHz PCM16 WAV · 0.1–10 s · Float32 [1, samples]");
+
+    companion object {
+        fun forPort(port: ModelPort): MediaInput? {
+            if (port.hasInitializer == true) return null
+            val axes = port.shape ?: return null
+            fun matches(vararg shape: Long) = axes.size == shape.size &&
+                axes.indices.all { axes[it] < 0 || axes[it] == shape[it] }
+            return when {
+                port.dtype == 2 && matches(1, 224, 224, 3) -> RGB
+                port.dtype == 1 && matches(1, 3, 224, 224) -> ImageNet
+                port.dtype == 1 && axes.size == 2 && (axes[0] < 0 || axes[0] == 1L) &&
+                    (axes[1] < 0 || axes[1] in 1600L..160000L) -> Waveform
+                else -> null
+            }
+        }
+    }
+}
+
+internal class MediaFeed(port: ModelPort, val tensor: Tensor) {
+    val name = port.name
+    val sizes = buildMap<Long, String> {
+        val axes = port.shape
+        val mismatch = "Media shape " + tensor.shape.contentToString() +
+            " does not match $name. Choose a matching file or enter values."
+        require(port.dtype == tensor.dtype && axes != null && axes.size == tensor.shape.size) { mismatch }
+        axes.forEachIndexed { i, axis ->
+            val n = tensor.shape[i]
+            if (axis < 0) {
+                require(getOrPut(axis) { n.toString() } == n.toString()) { mismatch }
+            } else require(axis == n) { mismatch }
+        }
+    }
+}
+
 // Source and prepared symbol IDs are independent. Join by port name and
 // axis position, then enforce the prepared graph's equality constraints.
 internal fun feeds(source: ModelSignature, prepared: ModelSignature, edits: Map<String, String>,
-                   dimensions: Map<Long, String>): Map<String, Tensor> {
+                   dimensions: Map<Long, String>, media: MediaFeed? = null): Map<String, Tensor> {
     var remaining = 1_000_000L
     val bound = mutableMapOf<Long, Long>()
     val ports = source.inputs.associateBy { it.name }
+    require(media == null || prepared.inputs.any { it.name == media.name }) {
+        "Prepared graph lacks the selected media input. Remove it or change placement."
+    }
     return prepared.inputs.associate { port ->
         val type = EditorType.from(port.dtype)
         val declared = ports[port.name]
@@ -86,6 +128,13 @@ internal fun feeds(source: ModelSignature, prepared: ModelSignature, edits: Map<
         }
         require(count <= remaining) { "Too many input values. Choose a smaller graph." }
         remaining -= count
-        port.name to Tensor(port.dtype, shape, type.parse(edits[port.name].orEmpty(), count.toInt(), port.name))
+        if (media != null && media.name == port.name) {
+            require(media.tensor.dtype == port.dtype && media.tensor.shape.contentEquals(shape)) {
+                "Media no longer matches " + port.name + ". Remove it or restore the input sizes."
+            }
+            port.name to media.tensor
+        } else {
+            port.name to Tensor(port.dtype, shape, type.parse(edits[port.name].orEmpty(), count.toInt(), port.name))
+        }
     }
 }

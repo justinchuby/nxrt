@@ -69,7 +69,7 @@ private class EncodedPhoto : ByteArrayOutputStream() {
     }
 }
 
-private suspend fun Context.photo(uri: Uri?): Bitmap {
+internal suspend fun Context.photo(uri: Uri?): Bitmap {
     val data = EncodedPhoto()
     val input = if (uri == null) assets.open("chelsea.png") else requireNotNull(contentResolver.openInputStream(uri))
     input.use {
@@ -85,7 +85,7 @@ private suspend fun Context.photo(uri: Uri?): Bitmap {
     return data.crop()
 }
 
-private fun Bitmap.input(): Tensor {
+internal fun Bitmap.input(): Tensor {
     val rgb = IntArray(area)
     getPixels(rgb, 0, edge, 0, 0, edge, edge)
     val pixels = ByteArray(3 * area)
@@ -99,7 +99,7 @@ private fun Bitmap.input(): Tensor {
 
 private data class Prediction(val labels: String, val subject: String)
 
-private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): Prediction {
+internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.HostAdmission): Tensor {
     val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
     val inputs = try {
         assets.open("mobilenet_input.onnx.textproto").use { src -> graph.outputStream().use { src.copyTo(it) } }
@@ -110,6 +110,11 @@ private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.
         graph.delete()
     }
     currentCoroutineContext().ensureActive()
+    return inputs.getValue("input")
+}
+
+private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): Prediction {
+    val inputs = mapOf("input" to normalized(bitmap, host))
     val scores = Session.open(model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use {
         it.run(inputs, listOf("output")).getValue("output").toFloatArray()
     }

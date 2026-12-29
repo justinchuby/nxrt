@@ -70,7 +70,31 @@ remain open.
    token IDs and a mask both shaped `s1 × s2`, use 1 and 3 for one sequence
    of three tokens. Enter `101, 42, 102` and `true, true, true` if the model
    expects Int64 IDs and a Bool mask. Supply the model's actual token IDs.
-   The editor does no tokenization or preprocessing.
+   Numeric fields do no tokenization or preprocessing. For compatible
+   inputs, expand **Use media input** to attach a sample or choose a file.
+   Verify the input contract against the model card before choosing this
+   option. Matching shapes alone cannot establish the intended modality.
+
+   | Input type and shape | Explicit conversion |
+   | --- | --- |
+   | UInt8 `[1,224,224,3]` | Center crop to 224 × 224, RGB in NHWC order |
+   | Float32 `[1,3,224,224]` | Same crop, divide by 255, subtract RGB means (0.485, 0.456, 0.406), divide by (0.229, 0.224, 0.225), transpose to NCHW |
+   | Float32 `[1,samples]` | Mono PCM16 WAV at 16 kHz, 0.1–10 seconds, scaled by 1/32768. No resampling or padding |
+
+   One attachment overrides that port’s numeric field and sets its symbolic
+   dimensions, including sizes shared with other ports. Other inputs keep
+   their numeric values. Check length and mask inputs explicitly. **Remove
+   media** restores the numeric field and leaves sizes editable. Switching
+   models, inspecting again or backgrounding clears the attachment. Media
+   preparation precedes inference timing and uses CPU. Placement settings
+   apply to the graph you run.
+
+   Try this offline in **Models** with **Add RGB preprocessing** or
+   **Add speech features**. Tap **Inspect model**, expand **Use media
+   input**, attach the corresponding sample, then **Run locally**. The
+   graphs return normalized pixels or audio features and a length.
+   They reuse the assets from the classification and transcription demos.
+
    Enter comma-separated values for Float32 (finite), Int32, Int64, UInt8,
    Int8 or Bool (`true`, `false`, `1`, `0`). Leave a field blank for zeros.
    Initializers keep their defaults. Unknown ranks and other types require
@@ -497,8 +521,10 @@ xcodebuild -project mobile/apple/Playground/Playground.xcodeproj \
   -parallel-testing-enabled NO test
 ```
 
-For offline checks, add both
-`-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph` and
+For offline checks, add
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph`,
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs`,
+`-only-testing:DriftTests/TensorEditorTests` and
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab`.
 Each live test skips an existing installation to preserve the user's copy.
 

@@ -25,6 +25,7 @@ import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -61,6 +62,10 @@ internal const val limit = 64L * 1024 * 1024
 
 private const val groupRecord = "group.json"
 private const val example = "relu.onnx.textproto"
+private val mediaGraphs = mapOf(
+    "mobilenet_input.onnx.textproto" to "Add RGB preprocessing",
+    "nemo_features.onnx.textproto" to "Add speech features"
+)
 
 private const val generationExample = "chat.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
@@ -68,7 +73,7 @@ private const val packagedExample = "external.nxrtpackage"
 private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else Downloads.graphCeiling
 
 private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
-private fun localFile(root: File) = listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage")
+private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage"))
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
 private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
@@ -359,6 +364,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
     var pending by remember { mutableStateOf<List<Downloads.Item>>(emptyList()) }
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
+    var media by remember { mutableStateOf<MediaFeed?>(null) }
     var selectedEntry by remember { mutableStateOf<Entry?>(null) }
     var storyPrompt by remember { mutableStateOf("Once upon a time") }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -374,6 +380,11 @@ internal fun Models(lifecycle: Lifecycle) {
             if (event == Lifecycle.Event.ON_STOP) {
                 job?.cancel()
                 storyPrompt = ""
+                if (media != null) {
+                    media = null
+                    result = null
+                    report = null
+                }
             }
         }
         lifecycle.addObserver(observer)
@@ -390,6 +401,7 @@ internal fun Models(lifecycle: Lifecycle) {
         declaration = null
         packageCheck = null
         edits.clear()
+        media = null
         message = null
         result = null
         report = null
@@ -475,12 +487,14 @@ internal fun Models(lifecycle: Lifecycle) {
                 currentCoroutineContext().ensureActive()
                 packageCheck = available to details.joinToString("\n")
             }
+            media = null
             declaration = graph
             return@useModel
         }
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
         val (requested, placement) = policy
         val inputs = edits.toMap()
+        val attachment = media
         val sizes = dimensions.toMap()
         val (text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
@@ -500,7 +514,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
                 val planning = estimate && session.enableActivationMemoryPlan()
                 val signature = source.usingDefaults(evidence.signature)
-                val tensors = feeds(source.signature, signature, inputs, sizes)
+                val tensors = feeds(source.signature, signature, inputs, sizes, attachment)
                 val names = signature.outputs.map { it.name }
                 val samples = mutableListOf<Long>()
                 var last: SessionDiagnostics? = null
@@ -562,6 +576,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         modelLimit = size * 1048576L
                         weights = null
                         declaration = null
+                        media = null
                         packageCheck = null
                         report = null
                         result = null
@@ -709,8 +724,23 @@ internal fun Models(lifecycle: Lifecycle) {
                 signature.inputs.forEach { port ->
                     Text(label(port) + if (port.hasInitializer == true) " · initializer" else "")
                     if (port.hasInitializer == true) return@forEach
-                    OutlinedTextField(edits[port.name].orEmpty(), { edits[port.name] = it; result = null; report = null },
-                        label = { Text("Comma-separated values") }, enabled = idle)
+                    val attached = media
+                    if (attached?.name == port.name) {
+                        Text("Media attached · " + attached.tensor.shape.contentToString())
+                        TextButton({ media = null; result = null; report = null }, enabled = idle) { Text("Remove media") }
+                    } else {
+                        OutlinedTextField(edits[port.name].orEmpty(), { edits[port.name] = it; result = null; report = null },
+                            label = { Text("Comma-separated values") }, enabled = idle)
+                        if (attached == null) MediaInput.forPort(port)?.let { format ->
+                            key(slot.root, port.name) {
+                                MediaPicker(format, idle, ::start) { tensor ->
+                                    val feed = MediaFeed(port, tensor)
+                                    dimensions.putAll(feed.sizes)
+                                    media = feed
+                                }
+                            }
+                        }
+                    }
                 }
                 Text("Outputs", style = MaterialTheme.typography.titleMedium)
                 signature.outputs.forEach { Text(label(it)) }
@@ -845,6 +875,11 @@ internal fun Models(lifecycle: Lifecycle) {
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
+            mediaGraphs.forEach { (graph, title) ->
+                OutlinedButton({ start { refresh(library.install(null, null, bundled = graph)) } }, enabled = idle) {
+                    Text(title)
+                }
+            }
             OutlinedButton({ start { refresh(library.install(null, null, bundled = generationExample)) } }, enabled = idle) {
                 Text("Add text generation example")
             }
@@ -934,6 +969,38 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, start: (suspend () -> Uni
                 if (reason == null && file.bytes > modelLimit) Text("Preview only")
             }
         }
+    }
+}
+
+@Composable
+private fun MediaPicker(format: MediaInput, idle: Boolean, start: (suspend () -> Unit) -> Unit, attach: (Tensor) -> Unit) {
+    val host = LocalAdmission.current
+    val context = LocalContext.current.applicationContext
+    var show by remember { mutableStateOf(false) }
+    TextButton({ show = !show }, enabled = idle) { Text("Use media input") }
+    if (!show) return
+    Text(format.description)
+    Text("Overrides typed values while attached and sets shared sizes. Check the model’s preprocessing requirements.")
+    fun load(uri: Uri?) = start {
+        val tensor = withContext(Dispatchers.IO) {
+            when (format) {
+                MediaInput.Waveform -> context.waveform(uri)
+                MediaInput.RGB -> context.photo(uri).input()
+                MediaInput.ImageNet -> context.normalized(context.photo(uri), host)
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        attach(tensor)
+    }
+    if (format == MediaInput.Waveform) {
+        val audio = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(::load) }
+        Button({ load(null) }, enabled = idle) { Text("Attach sample WAV") }
+        OutlinedButton({ audio.launch(arrayOf("audio/*")) }, enabled = idle) { Text("Attach WAV") }
+    } else {
+        val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(::load) }
+        Button({ load(null) }, enabled = idle) { Text("Attach sample photo") }
+        OutlinedButton({ photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+            enabled = idle) { Text("Attach photo") }
     }
 }
 

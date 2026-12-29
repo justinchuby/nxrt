@@ -6,6 +6,24 @@ import java.io.File
 import org.junit.Test
 
 class TensorEditorTest {
+    @Test fun imageInput() = kotlinx.coroutines.runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val bitmap = context.photo(null)
+        val rgb = bitmap.input().data
+        val tensor = ai.nxrt.HostAdmission(1).use { host -> context.normalized(bitmap, host) }
+        check(tensor.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
+        val values = tensor.toFloatArray()
+        val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
+        val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+        for (pixel in listOf(0, 25144, 50175)) {
+            for (channel in 0..2) {
+                val unit = (rgb[pixel * 3 + channel].toInt() and 255) / 255f
+                val actual = values[channel * 224 * 224 + pixel]
+                check(kotlin.math.abs(actual - (unit - mean[channel]) / std[channel]) < 1e-5f)
+            }
+        }
+    }
+
     @Test fun mixedFeeds() {
         val runner = InstrumentationRegistry.getInstrumentation()
         val file = File.createTempFile("typed", ".onnx.textproto", runner.targetContext.cacheDir)
@@ -25,6 +43,15 @@ class TensorEditorTest {
                 check(inputs.getValue("mask").shape.contentEquals(longArrayOf(1, 2)))
                 check(inputs.getValue("image").shape.contentEquals(longArrayOf(3, 2)))
                 check(inputs.getValue("gain").shape.isEmpty())
+                val port = source.inputs.single { it.name == "image" }
+                check(MediaInput.forPort(port) == null)
+                val feed = MediaFeed(port, ai.nxrt.Tensor(2, longArrayOf(3, 2), ByteArray(6) { 42 }))
+                check(feed.sizes == mapOf(-3L to "3"))
+                val mixed = feeds(source, plan, edits, sizes, feed)
+                check(mixed.getValue("ids").data.contentEquals(inputs.getValue("ids").data))
+                check(mixed.getValue("image").data.contentEquals(feed.tensor.data))
+                check(runCatching { feeds(source, plan, edits, sizes + (-3L to "2"), feed) }.isFailure)
+                check(runCatching { MediaFeed(port, ai.nxrt.Tensor(2, longArrayOf(3, 1), ByteArray(3))) }.isFailure)
                 val outputs = session.run(inputs, plan.outputs.map { it.name })
                 for ((name, input) in inputs) {
                     val output = outputs.getValue("out_$name")

@@ -24,7 +24,7 @@ import kotlinx.coroutines.*
 
 private const val formatHelp = "Choose a mono 16 kHz PCM16 WAV recording from 0.1 to 10 seconds."
 
-private suspend fun Context.waveform(uri: Uri?): Tensor {
+internal suspend fun Context.waveform(uri: Uri?): Tensor {
     val extractor = MediaExtractor()
     try {
         val source = if (uri == null) assets.openFd("brother.wav")

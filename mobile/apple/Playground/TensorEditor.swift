@@ -81,10 +81,57 @@ func editorSymbols(_ signature: ModelSignature) -> [Int64] {
   return Set(dims.filter { $0 < 0 }).sorted(by: >)
 }
 
+enum MediaFormat {
+  case rgb, imageNet, waveform
+
+  init?(_ port: ModelPort) {
+    guard port.hasInitializer != true, let axes = port.shape else { return nil }
+    func matches(_ shape: [Int64]) -> Bool {
+      axes.count == shape.count && zip(axes, shape).allSatisfy { $0 < 0 || $0 == $1 }
+    }
+    switch port.dataType {
+    case 2 where matches([1, 224, 224, 3]): self = .rgb
+    case 1 where matches([1, 3, 224, 224]): self = .imageNet
+    case 1 where axes.count == 2 && (axes[0] == 1 || axes[0] < 0)
+      && (axes[1] < 0 || (1600...160000).contains(axes[1])): self = .waveform
+    default: return nil
+    }
+  }
+
+  var description: String {
+    switch self {
+    case .rgb: "Center crop · RGB 224 × 224 · NHWC UInt8"
+    case .imageNet: "Center crop · ImageNet RGB 224 × 224 · NCHW Float32"
+    case .waveform: "Mono 16 kHz PCM16 WAV · 0.1–10 s · Float32 [1, samples]"
+    }
+  }
+}
+
+struct MediaFeed {
+  let name: String
+  let tensor: Tensor
+  let sizes: [Int64: String]
+
+  init(_ port: ModelPort, _ value: Tensor) throws {
+    let mismatch = LabError("Media shape \(value.shape) does not match \(port.name). Choose a matching file or enter values.")
+    guard port.dataType == value.dataType, let axes = port.shape, axes.count == value.shape.count else { throw mismatch }
+    var symbols: [Int64: String] = [:]
+    for (axis, n) in zip(axes, value.shape) {
+      if axis < 0 {
+        if let bound = symbols[axis], bound != String(n) { throw mismatch }
+        symbols[axis] = String(n)
+      } else if axis != n { throw mismatch }
+    }
+    name = port.name
+    tensor = value
+    sizes = symbols
+  }
+}
+
 // Symbol IDs are local to one projection. Join source and prepared axes by
 // port name and position, then enforce both sets of equality constraints.
 func feeds(_ source: ModelSignature, _ prepared: ModelSignature, _ edits: [String: String],
-           _ dimensions: [Int64: String]) throws -> [String: Tensor] {
+           _ dimensions: [Int64: String], media: MediaFeed? = nil) throws -> [String: Tensor] {
   var remaining: Int64 = 1_000_000
   var tensors: [String: Tensor] = [:]
   var bound: [Int64: Int64] = [:]
@@ -111,8 +158,18 @@ func feeds(_ source: ModelSignature, _ prepared: ModelSignature, _ edits: [Strin
     }
     guard count <= remaining else { throw LabError("Too many input values. Choose a smaller graph.") }
     remaining -= count
+    if let media, media.name == port.name {
+      guard media.tensor.shape == shape, media.tensor.dataType == port.dataType else {
+        throw LabError("Media no longer matches \(port.name). Remove it or restore the input sizes.")
+      }
+      tensors[port.name] = media.tensor
+      continue
+    }
     let data = try type.parse(edits[port.name] ?? "", count: Int(count), port: port.name)
     tensors[port.name] = Tensor(dataType: type.rawValue, shape: shape, bytes: data)
+  }
+  if let media, tensors[media.name] == nil {
+    throw LabError("Prepared graph has no input \(media.name). Remove the media or change placement.")
   }
   return tensors
 }
