@@ -235,22 +235,30 @@ private struct Replay: Encodable {
 
   init?(_ file: URL, limit: Int, inputs: [String: Tensor], names: [String]) {
     guard inputs.count == 1, let (name, tensor) = inputs.first, tensor.dataType == 1 else { return nil }
-    let size: Int
-    let digest: String
-    if name == "X", names == ["Y"], tensor.shape == [1], tensor.bytes == Data(count: 4) {
-      recipe = "external-zero-v1"
-      size = 1143
-      digest = "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf"
-    } else if name == "Input3", names == ["Plus214_Output_0"], tensor.shape == [1, 1, 28, 28],
-              tensor.bytes == Data(count: 784 * 4) {
-      recipe = "mnist-zero-v1"
-      size = 26143
-      digest = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
-    } else { return nil }
-    guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+    struct Fixture: Decodable {
+      let recipe, input, output, sha256: String
+      let shape: [Int64]
+      let bytes: Int
+    }
+    guard let url = Bundle.main.url(forResource: "replay_cases", withExtension: "json"),
+          let data = try? Data(contentsOf: url),
+          let fixtures = try? JSONDecoder().decode([Fixture].self, from: data),
+          let fixture = fixtures.first(where: { $0.input == name && names == [$0.output] && tensor.shape == $0.shape }),
+          tensor.bytes.count == 4 * Int(fixture.shape.reduce(1, *)), tensor.bytes.allSatisfy({ $0 == 0 }),
+          let handle = try? FileHandle(forReadingFrom: file) else { return nil }
     defer { try? handle.close() }
-    guard let data = try? handle.read(upToCount: size + 1), data.count == size,
-          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest else { return nil }
+    var hash = SHA256()
+    var remaining = fixture.bytes
+    while remaining > 0 {
+      guard let chunk = try? handle.read(upToCount: min(65536, remaining)), !chunk.isEmpty else { return nil }
+      hash.update(data: chunk)
+      remaining -= chunk.count
+    }
+    do {
+      guard try handle.read(upToCount: 1) == nil else { return nil }
+    } catch { return nil }
+    guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == fixture.sha256 else { return nil }
+    recipe = fixture.recipe
     maxLoadBytes = limit
   }
 }

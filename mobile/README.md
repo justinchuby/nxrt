@@ -40,7 +40,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Extend [local comparison history](#local-comparison-history) to accelerators with reliable driver and option identities. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
-| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead), [replay a public Lab report](#standalone-lab-replay) and [validate sustained runs](#sustained-lab-runs). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify additional public replay recipes beyond MNIST. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
+| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead), [replay a public Lab report](#standalone-lab-replay) and [validate sustained runs](#sustained-lab-runs). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend [MobileNetV2 replay](#standalone-lab-replay) to nonzero public inputs. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
 
 ## Try Playground
 
@@ -1114,7 +1114,7 @@ native timings and may affect subsequent runs. Normal runs skip sampling.
 
 Repeat **Compare 5 runs with CPU** under the same conditions to see the previous
 final-output comparison alongside the current run. Playground keeps one 32-byte
-record in the app cache, only for the two pinned zero-input replay recipes below,
+record in the app cache, only for the three pinned zero-input replay recipes below,
 with CPU execution and matching host samples. Another eligible comparison replaces
 it. Edited inputs, attachments, missing thermal data and accelerator runs skip
 history. The result stays out of shared diagnostics. A match never grants
@@ -1175,9 +1175,45 @@ ANDROID_SERIAL=emulator-5554 mobile/android/check-maven.sh
 The host stages only the 26,143-byte file matching the [catalog pin](catalog/mnist.json).
 The runners feed Float32 zeros to `Input3` with shape [1, 1, 28, 28] and
 check all ten `Plus214_Output_0` scores on every run against independent
-ONNX Runtime 1.32.0 CPU output (absolute tolerance 1e-5). The optional
-Android fixture adds 26 KB before compression to SDK test APKs. Leave the
-variables unset for baseline package size checks.
+ONNX Runtime 1.32.0 CPU output (absolute tolerance 1e-5). Android stages
+downloaded fixtures only in a temporary core APK after the standard package
+size and startup checks.
+
+For a larger comparison, choose **Download MobileNetV2**, **Inspect model**
+and **Compare 5 runs with CPU** with default inputs. Leave the symbolic batch
+at one and do not attach a photo. Save the diagnostics showing
+**Replay · mobilenet-zero-v1**. Supply a local copy of the
+[pinned model](https://huggingface.co/onnxmodelzoo/mobilenetv2-12/blob/23a2a25eaaa6fcd61865414c8a1acf13dda66b7a/mobilenetv2-12.onnx).
+
+```bash
+export NXRT_REPLAY_REPORT="$PWD/report.json" NXRT_REPLAY_MOBILENET="$PWD/mobilenetv2-12.onnx"
+mobile/apple/check-ios.sh --simulator
+ANDROID_SERIAL=emulator-5554 mobile/android/check-maven.sh
+```
+
+Both Playgrounds and the staging script use [the same catalog](catalog/replay_cases.json).
+Only the recipe ID and load limit go in the replay field. A report cannot
+choose a path, tensor, tolerance or expected value. Each standalone runner
+checks all 1,000 logits for Float32 zeros of shape [1, 3, 224, 224] on
+every call, including sustained windows. The absolute tolerance is 1e-4.
+The temporary core replay APK includes about 14 MB of extra assets before compression.
+To reproduce the [reference vector](native/replay_outputs.json) independently
+with NumPy and the ONNX Python package, run the following from the repo root.
+
+```python
+import hashlib, json, os
+from pathlib import Path
+
+import numpy as np
+from onnx.reference import ReferenceEvaluator
+
+model = Path(os.environ["NXRT_REPLAY_MOBILENET"]).read_bytes()
+pin = json.loads(Path("mobile/catalog/mobilenet.json").read_text())
+assert hashlib.sha256(model).hexdigest() == pin["sha256"]
+scores, = ReferenceEvaluator(model).run(None, {"input": np.zeros((1, 3, 224, 224), np.float32)})
+expected = json.loads(Path("mobile/native/replay_outputs.json").read_text())["mobilenet-zero-v1"]
+np.testing.assert_allclose(scores[0], expected, atol=1e-4, rtol=0)
+```
 
 Reports for edited inputs, media or other models omit the recipe. Unsupported
 configurations fail before the build. No report content supplies a model path,
@@ -1189,7 +1225,7 @@ Set `NXRT_SUSTAIN_WINDOW_SECONDS` locally to run ten consecutive windows
 after a [standalone Lab replay](#standalone-lab-replay). The default is 0
 (disabled). Acceptable window lengths are 1 through 30 whole seconds. A
 shared report cannot enable the extra work. For example, run a minute with
-the bundled package, or set the two MNIST variables above to use MNIST.
+the bundled package, or set the report and corresponding local model variable above.
 
 ```bash
 NXRT_SUSTAIN_WINDOW_SECONDS=6 mobile/apple/check-ios.sh --simulator

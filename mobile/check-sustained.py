@@ -4,6 +4,8 @@ import json
 import math
 import sys
 
+from replay import recipe_for
+
 
 def endpoint(sample):
     thermal = sample["thermal"]
@@ -17,7 +19,7 @@ def endpoint(sample):
 
 
 def summarize(record, seconds, config):
-    recipe = "mnist-zero-v1" if config.endswith("-mnist") else "external-zero-v1"
+    recipe = recipe_for(config)
     if (record["schema"] != "nxrt.sustained.v1" or record["recipe"] != recipe or record["config"] != config
             or record["environment"] not in ("simulator", "emulator", "unknown")
             or type(record["windowSeconds"]) is not int or record["windowSeconds"] != seconds

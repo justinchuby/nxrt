@@ -186,6 +186,15 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun mobileNetReplay() {
+        openEmptyCatalog("Download MobileNetV2")
+        tap("Download MobileNetV2")
+        tap("Inspect model")
+        tap("Compare 5 runs with CPU")
+        waitForText("Replay · mobilenet-zero-v1", 120000, substring = true)
+        removeExample("Download MobileNetV2")
+    }
+
     @Test fun multilingualCaptions() {
         openEmptyCatalog("Download Starling")
         ui.onNodeWithText("Download Starling").assertIsNotEnabled()

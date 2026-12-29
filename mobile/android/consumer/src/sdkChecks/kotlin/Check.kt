@@ -92,7 +92,7 @@ class Check : Instrumentation() {
         return sample
     }
 
-    private fun sustain(config: String, route: String, checkedRun: () -> Long): String {
+    private fun sustain(config: String, recipe: String, route: String, checkedRun: () -> Long): String {
         val windows = JSONArray()
         val before = conditions()
         var endpoint = before
@@ -119,7 +119,7 @@ class Check : Instrumentation() {
             Build.PRODUCT.startsWith("sdk_gphone") || Build.PRODUCT.startsWith("aosp_cf_")
         return JSONObject().put("schema", "nxrt.sustained.v1").put("os", Build.VERSION.RELEASE)
             .put("environment", if (emulator) "emulator" else "unknown")
-            .put("recipe", if (config.endsWith("-mnist")) "mnist-zero-v1" else "external-zero-v1")
+            .put("recipe", recipe)
             .put("windowSeconds", seconds).put("before", before).put("windows", windows).put("config", config)
             .put("runtime", Session.runtimeVersion).put("route", route).toString()
     }
@@ -127,21 +127,26 @@ class Check : Instrumentation() {
     private fun compare(config: String, result: Bundle) {
         val fields = config.split("-")
         val (policy, limit, calls) = fields
-        val mnist = fields.size == 4 && fields.last() == "mnist"
-        require(fields.size == 3 || mnist)
-        require(policy == "auto" || policy == "cpu")
-        val file = File(targetContext.cacheDir, if (mnist) "mnist-12.onnx" else "external.nxrtpackage")
+        require(fields.size in 3..4 && policy in listOf("auto", "cpu"))
+        val fixture = JSONObject(targetContext.assets.open("replay-case.json").bufferedReader().use { it.readText() })
+        val recipe = fixture.getString("recipe")
+        require(recipe == (fields.getOrNull(3) ?: "external") + "-zero-v1")
+        val file = File(targetContext.cacheDir, if (fields.size == 4) "replay.onnx" else "external.nxrtpackage")
         targetContext.assets.open(file.name).use { input ->
             file.outputStream().use { input.copyTo(it) }
         }
-        val inputs = if (mnist) mapOf("Input3" to Tensor.floats(longArrayOf(1, 1, 28, 28), FloatArray(784)))
-            else mapOf("X" to Tensor.floats(longArrayOf(1), floatArrayOf(0f)))
-        val output = if (mnist) "Plus214_Output_0" else "Y"
-        // Independent ONNX Runtime CPU reference for the pinned model and zero input.
-        val expected = if (mnist) floatArrayOf(
-            -0.04485603f, 0.00779166f, 0.06810082f, 0.02999374f, -0.12640963f,
-            0.14021875f, -0.05528490f, -0.04938382f, 0.08432205f, -0.05454041f
-        ) else floatArrayOf(2f)
+        fun dims(name: String) = fixture.getJSONArray(name).let { values ->
+            LongArray(values.length()) { values.getLong(it) }
+        }
+        val shape = dims("shape")
+        val zeros = FloatArray(shape.fold(1) { n, d -> Math.multiplyExact(n, d.toInt()) })
+        val inputs = mapOf(fixture.getString("input") to Tensor.floats(shape, zeros))
+        val output = fixture.getString("output")
+        val outputShape = dims("outputShape")
+        val tolerance = fixture.getDouble("tolerance").toFloat()
+        val expected = fixture.getJSONArray("expected").let { values ->
+            FloatArray(values.length()) { values.getDouble(it).toFloat() }
+        }
         val cpu = PlacementPolicy.Require(ExecutionDevice.CPU)
         val candidate = if (policy == "auto") PlacementPolicy.Automatic else cpu
         HostAdmission(calls.toInt()).use { host ->
@@ -153,16 +158,15 @@ class Check : Instrumentation() {
                     val route = session.preparationReport().routeSummary
                     fun checkedRun(): Long {
                         val y = session.run(inputs, listOf(output)).getValue(output)
-                        check(y.shape.contentEquals(if (mnist) longArrayOf(1, 10) else longArrayOf(1)))
+                        check(y.shape.contentEquals(outputShape))
                         val values = y.toFloatArray()
-                        val tolerance = if (mnist) 1e-5f else 0f
                         check(values.size == expected.size && values.indices.all {
                             kotlin.math.abs(values[it] - expected[it]) <= tolerance
                         })
                         return checkNotNull(session.diagnostics().lastRunNanoseconds)
                     }
                     val samples = List(5) { checkedRun() }
-                    if (role == "sustained") result.putString("nxrtSustained", sustain(config, route, ::checkedRun))
+                    if (role == "sustained") result.putString("nxrtSustained", sustain(config, recipe, route, ::checkedRun))
                     val warm = samples.drop(1).sorted()
                     val median = (warm[1] + warm[2]) / 2.0
                     result.putString(role, "$route ns $samples warm median $median")

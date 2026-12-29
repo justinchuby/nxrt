@@ -14,7 +14,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
 mkdir -p "$work/src/sdkChecks/assets" "$work/src/hub/assets" build/consumer
-replay=$(python3 ../replay.py "$work/src/sdkChecks/assets")
+replay=$(python3 ../replay.py "$work")
+mkdir -p "$work/src/core/assets"
+if [[ ! -f "$work/replay.onnx" ]]; then
+    cp "$work/replay-case.json" "$work/src/core/assets/"
+fi
 cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
@@ -94,6 +98,12 @@ for variant in core hub text hubText genai; do
         grep -q 'nxrt=passed' <<<"$result"
         python3 ../check-startup.py "android/$variant" <<<"$result"
         if [[ "$variant" == core ]]; then
+            # Size and startup checks above must stay independent of optional model weights.
+            if [[ -f "$work/replay.onnx" ]]; then
+                mv "$work/replay.onnx" "$work/replay-case.json" "$work/src/core/assets/"
+                gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleCoreRelease "$@"
+                adb -s "$ANDROID_SERIAL" install -r "$work/build/outputs/apk/core/release/consumer-core-release.apk"
+            fi
             result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e replay "$replay" -e window "$window" ai.nxrt.consumer/.Check)
             echo "$result"
             grep -q 'nxrtReplay=passed' <<<"$result"
