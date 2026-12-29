@@ -69,12 +69,12 @@ impl Artifact {
         limits: HubLimits,
     ) -> Result<ArtifactGroup> {
         let d = &self.0;
-        let mut info = RepositoryInfo::parse(listing, &d.repository, Some(&d.revision))?;
-        ensure!(
-            info.siblings.len() <= limits.files,
-            "Hub listing exceeds {} files; choose a smaller repository",
-            limits.files
-        );
+        let (mut info, _) = RepositoryInfo::artifact_listing(
+            listing,
+            &d.repository,
+            Some(&d.revision),
+            limits.files,
+        )?;
         ensure!(
             requirements.len() < limits.files,
             "too many Hub dependencies; select a smaller model"
@@ -331,6 +331,27 @@ mod tests {
             &BTreeMap::from([("sub/data".into(), need)]),
             LIMITS,
         )
+    }
+
+    #[test]
+    fn listing_limits_apply_before_selection_and_bytes_after_selection() -> Result<()> {
+        let data = serde_json::to_vec(&listing())?;
+        let resolve = |limits| Artifact::resolve("org/repo", "main", "dir/m.onnx", &data, limits);
+        let requirements = BTreeMap::from([("sub/data".into(), 4)]);
+        let exact = HubLimits { files: 3, bytes: 9 };
+        let tight = HubLimits { files: 2, ..exact };
+        // Two selected files fit, but the unrelated third file still counts.
+        assert!(resolve(tight).is_err());
+        assert!(resolve(exact)?.group(&data, &requirements, tight).is_err());
+        let entry = resolve(HubLimits { bytes: 5, ..exact })?;
+        let group = entry.group(&data, &requirements, exact)?;
+        assert_eq!(group.files().len(), 1);
+        assert!(
+            resolve(exact)?
+                .group(&data, &requirements, HubLimits { bytes: 8, ..exact })
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
