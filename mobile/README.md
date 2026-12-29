@@ -104,10 +104,10 @@ tensor editor still handles ordinary tensor graphs only.
    and its tokenizer together (16 MB). Review the linked model card first.
    Tap **Generate story** to continue an English prompt offline. Use **Cancel**
    to stop between steps. See the [generation recipe](catalog/README.md#story-completion).
-8. In **Models**, choose **Add text generation example** and tap **Generate up
+8. In **Models**, choose **Add text generation example**, **Inspect model**, then **Generate up
    to 128 tokens**. The [synthetic decoder](native/generation.nxrtpackage)
    replies `reply` to `user hello assistant` and ends with EOS. For other
-   installed `.nxrtpackage` files, choose **Try text generation** and enter
+   installed `.nxrtpackage` files, inspect first. If offered, choose **Try text generation** and enter
    the model’s formatted prompt. This requires a default text generation
    workflow with a tokenizer. The app streams each response locally, closes
    the decoder after each request and keeps no conversation history. Use
@@ -549,6 +549,21 @@ This check says nothing about model memory, external assets or kernel coverage.
 Only the Playground host reads available space. On Apple platforms see the
 [required reason for checking space before a write](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype).
 The host keeps this value local and excludes it from shared measurements.
+
+## Inspect a local package
+
+**Inspect model** checks two independent entry points. A standalone graph can
+run without a managed workflow. A managed workflow can reference multiple
+components without a standalone default graph. Tap the text workflow status
+for details, including a missing default graph or invalid metadata.
+
+- Use `Session.inspect` to read the default graph declarations.
+- With the GenAI SDK, call `try await GenerationModel.checkTextGeneration(url)`
+  in Swift or `GenerationModel.checkTextGeneration(file)` from a Kotlin coroutine
+  to check the default workflow, token output, context limit and tokenizer
+  declaration. This does not create a session. Load the model separately to
+  validate its assets and prepare kernels. A successful check cannot predict
+  device memory pressure or guarantee execution.
 
 ## Inspect a local ONNX model
 

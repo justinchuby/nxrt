@@ -214,6 +214,10 @@ class PlaygroundTest {
         }
         assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
         ui.onNodeWithText(add).performScrollTo().performClick()
+        waitForText("Inspect model")
+        ui.onNodeWithText("Generate up to 128 tokens").assertDoesNotExist()
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        waitForText("Text workflow declared · execution untested")
         repeat(2) {
             waitForText("Generate up to 128 tokens")
             ui.onNodeWithText("Generate up to 128 tokens").performScrollTo().performClick()
@@ -275,6 +279,8 @@ class PlaygroundTest {
         waitForText("Inspect model")
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
         waitForText("Package default graph · weights checked at load")
+        waitForText("Text workflow unavailable")
+        ui.onNodeWithText("Try text generation").assertDoesNotExist()
         if (BuildConfig.BUNDLED_DRIFT_GLES) {
             ui.onNodeWithText("Placement · Automatic").performScrollTo().performClick()
             ui.onNodeWithText("Require Drift GLES").performClick()

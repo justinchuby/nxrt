@@ -336,6 +336,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
     val dimensions = remember { mutableStateMapOf<Long, String>() }
+    var packageCheck by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
@@ -354,6 +355,7 @@ internal fun Models(lifecycle: Lifecycle) {
         dimensions.clear()
         plan = null
         declaration = null
+        packageCheck = null
         edits.clear()
         message = null
         result = null
@@ -418,8 +420,29 @@ internal fun Models(lifecycle: Lifecycle) {
         }
         val measure = count > 1
         if (mode == Inspection.Source) {
-            val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
-            declaration = source
+            val path = withContext(Dispatchers.IO) { slot.open() }
+            val details = mutableListOf<String>()
+            val graph = try {
+                withContext(Dispatchers.IO) { Session.inspect(path.absolutePath, limit) }
+            } catch (error: Exception) {
+                if (!slot.packaged || error is CancellationException) throw error
+                details += "Default graph: ${error.message}"
+                null
+            }
+            if (slot.packaged) {
+                val available = try {
+                    GenerationModel.checkTextGeneration(path)
+                    details += "The default text workflow passed declaration checks. Device support and weights are checked at load."
+                    true
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    details += error.message ?: "Text workflow check failed"
+                    false
+                }
+                currentCoroutineContext().ensureActive()
+                packageCheck = available to details.joinToString("\n")
+            }
+            declaration = graph
             return@useModel
         }
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
@@ -543,8 +566,15 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            if (slot.packaged) {
-                key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
+            packageCheck?.let { (available, details) ->
+                var showDetails by remember(slot.root, details) { mutableStateOf(false) }
+                TextButton({ showDetails = !showDetails }) {
+                    Text(if (available) "Text workflow declared · execution untested" else "Text workflow unavailable")
+                }
+                if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
+                if (available) {
+                    key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
+                }
             }
             if (slot.source == speech.url.toString()) {
                 key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, { useModel(slot, it) }) }

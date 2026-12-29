@@ -36,12 +36,24 @@ public final class GenerationModel: Sendable {
   private let gate = Gate()
   private init() {}
 
-  public static func load(_ url: URL) async throws -> GenerationModel {
+  private static func localPath(_ url: URL) throws -> String {
     try Task.checkCancellation()
     let path = url.path(percentEncoded: false)
     guard url.isFileURL, !path.isEmpty, !path.utf8.contains(0) else {
       throw NXRTError("Download the decoder or package first and pass a local URL without NUL bytes.")
     }
+    return path
+  }
+
+  /// Checks the default managed workflow without binding sessions or testing device support.
+  public static func checkTextGeneration(_ url: URL) async throws {
+    let path = try localPath(url)
+    guard oge_check_text_generation(path) == 1 else { throw failure("Checking text generation") }
+    try Task.checkCancellation()
+  }
+
+  public static func load(_ url: URL) async throws -> GenerationModel {
+    let path = try localPath(url)
     let model = GenerationModel()
     try await model.worker.start(release: { oge_engine_free($0) }) {
       guard let engine = oge_engine_load(path) else { throw failure("Loading " + path) }

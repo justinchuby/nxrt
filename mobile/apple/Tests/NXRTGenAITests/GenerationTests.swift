@@ -68,6 +68,10 @@ func invalidRequestAndTaskCancellationKeepModelUsable() async throws {
 func managedArchiveCancellationAndEOS() async throws {
   let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .appendingPathComponent("../../../native/generation.nxrtpackage")
+  try await GenerationModel.checkTextGeneration(package)
+  await #expect(throws: NXRTError.self) {
+    try await GenerationModel.checkTextGeneration(package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"))
+  }
   let model = try await GenerationModel.load(package)
   let sequence = model.generate("user hello assistant", maxNewTokens: 3)
   let turn = sequence.makeAsyncIterator()
