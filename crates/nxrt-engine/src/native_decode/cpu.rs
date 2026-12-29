@@ -776,6 +776,69 @@ impl DecodeCpuKvState {
             .zip(&self.bindings)
             .map(|(pair, binding)| (pair, binding.physical_shape(), binding.dtype))
     }
+
+    /// Borrow the live logical tensors. The codec copies directly into its
+    /// admitted frame, skipping unused capacity between heads.
+    pub(super) fn prefix_bindings(&mut self) -> impl Iterator<Item = (&str, &mut DeviceIoBinding)> {
+        self.pairs
+            .iter()
+            .zip(&mut self.bindings)
+            .map(|((_, past), binding)| (past.as_str(), binding))
+    }
+
+    /// Build an independent set of bindings before exchanging any live state.
+    /// A failed write or a refused allocation only discards private backing.
+    pub(super) fn stage_prefix<'a>(
+        &mut self,
+        session: &InferenceSession,
+        len: usize,
+        mut payload: impl FnMut(&str, DataType, &[usize]) -> anyhow::Result<&'a [u8]>,
+    ) -> anyhow::Result<Self> {
+        // A cached cut always leaves a prompt row to evaluate. Reserve at
+        // least that row so the restored bindings need no immediate regrow.
+        let capacity = self.max_len.max(
+            len.checked_add(1)
+                .context("CPU prefix cannot include the next prompt row. Use a shorter prefix")?,
+        );
+        let mut next = Self {
+            bindings: Vec::with_capacity(self.bindings.len()),
+            pairs: self.pairs.clone(),
+            max_len: capacity,
+            logical_len: len,
+            binding_metadata: Vec::with_capacity(self.bindings.len()),
+            state_metadata: None,
+            metadata_scope: self.metadata_scope.clone(),
+        };
+        next.state_metadata = admit_cpu_metadata(
+            next.metadata_scope.as_ref(),
+            Self::container_descriptor_bytes(&next.bindings, &next.pairs, &next.binding_metadata)?,
+        )?;
+        for (binding, pair) in self.bindings.iter_mut().zip(&self.pairs) {
+            let (mut new, metadata) = Self::regrow(
+                session,
+                binding,
+                pair,
+                capacity,
+                0,
+                self.metadata_scope.as_ref(),
+            )?;
+            new.set_logical_axis(2, len)?;
+            let bytes = payload(&pair.1, new.dtype, new.logical_shape())?;
+            let (blocks, stride, row_bytes) = live_kv_geometry(&new, len)?;
+            let span = len * row_bytes;
+            anyhow::ensure!(
+                span > 0 && bytes.len() == blocks * span,
+                "invalid live CPU prefix length for '{}'. Recompute the prefix",
+                pair.1
+            );
+            for (block, rows) in bytes.chunks_exact(span).enumerate() {
+                new.write_bytes(block_offset(block, stride, row_bytes), rows)?;
+            }
+            next.bindings.push(new);
+            next.binding_metadata.push(metadata);
+        }
+        Ok(next)
+    }
     pub(super) fn snapshot_bytes(&self) -> anyhow::Result<u64> {
         self.bindings.iter().try_fold(0u64, |total, binding| {
             let (blocks, _, row_bytes) = live_kv_geometry(binding, self.logical_len)?;
@@ -1286,7 +1349,7 @@ impl DecodeCpuKvState {
     }
 }
 
-fn live_kv_geometry(
+pub(super) fn live_kv_geometry(
     binding: &DeviceIoBinding,
     live: usize,
 ) -> anyhow::Result<(usize, usize, usize)> {

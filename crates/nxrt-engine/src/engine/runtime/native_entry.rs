@@ -404,15 +404,11 @@ impl Engine {
             && !(semantic_end.is_some() && preserve_inherited_state)
             && let Some(store) = self.reusable_tiered_prefix_store()?
             && limit / store.block_tokens() > best / store.block_tokens()
-            && self
-                .native_session
-                .as_mut()
-                .is_some_and(|n| n.supports_tiered_prefix_blocks())
         {
             let (chain, sidecar_sig) = {
                 let native = self
                     .native_session
-                    .as_ref()
+                    .as_mut()
                     .context("native decoder session is unavailable")?;
                 native.tiered_prefix_block_chain(
                     self.tiered_prefix_identity,
@@ -434,7 +430,7 @@ impl Engine {
                         NativeTurnBaseline::PreservedPrefix { host_past, .. } => host_past.as_mut(),
                         _ => None,
                     };
-                    match native.import_tiered_prefix_block(&block, append_undo) {
+                    match native.import_tiered_prefix_block(&block, scope, append_undo) {
                         Ok(()) => {
                             native.bind_logical_state(identity)?;
                             resume_from = matched;
@@ -550,6 +546,7 @@ impl Engine {
                 } => StagedPrefixBlock::capture(
                     native,
                     store,
+                    scope,
                     hash,
                     sidecar.as_deref(),
                     self.governor.memory(),

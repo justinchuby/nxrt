@@ -57,6 +57,32 @@ matching rows. The second case writes a prefix from a named session and
 reads it in a batch slot with state files disabled. Its RAM-only control
 starts cold and then reuses six rows within that engine.
 
+## Check conditioned prefix reuse
+
+Run from the repository root with ORT unavailable. The tests build a tiny
+GGUF adapter and use local CPU fixtures. See [the Rust example](../../NATIVE_SESSION_STATE.md#share-conditioned-prefixes).
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=scoped_conditioned_prefix \
+  --test_arg=tiered_import_cancel_restores_original_cpu_bindings \
+  --test_arg=tiered_prefix_round_trips_between_cpu_bindings_and_tensor_rows \
+  --test_output=all --nocache_test_results
+```
+
+Expect four passes.
+
+- A matching adapter reuses two rows in RAM and after reopening SSD.
+  Check all vocabulary log probabilities and KV against the scalar model.
+  Changing scope, changing the scale or disabling the adapter starts cold.
+- A different frozen input or scope fails before replacing the live state.
+- Cancellation after a six-row restore returns to the original three rows.
+  Retrying hits RAM and matches the successful generation.
+- Switch from CPU bindings to tensors at six rows and back at nine. Check
+  tokens against a cold forward and all KV bytes against cache-free replay
+  with the same forward widths (6, 3, 1) to control for FP32 rounding.
+
 ## Check workflow input identity
 
 From the repository root, run this Native CPU test with ORT unavailable.

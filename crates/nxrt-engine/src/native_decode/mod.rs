@@ -4886,6 +4886,9 @@ enum HostPastCheckpointState {
 /// pressure. Dense in-place CPU buffers preserve prefix rows independently.
 pub(crate) struct NativeHostPastCheckpoint {
     state: HostPastCheckpointState,
+    // Ordinary appends preserve the old rows. A tiered restore swaps banks
+    // and retains the original bindings here until the turn commits.
+    replaced_cpu: Option<Box<DecodeCpuKvState>>,
     origin: Arc<()>,
     len: usize,
 }
@@ -4934,6 +4937,7 @@ impl NativeDecodeSession {
         };
         Some(NativeHostPastCheckpoint {
             state,
+            replaced_cpu: None,
             origin: Arc::clone(&self.physical_output_origin),
             len: self.current_len,
         })
@@ -4958,7 +4962,9 @@ impl NativeDecodeSession {
                     self.current_len,
                     checkpoint.len
                 );
-                if let Some(cpu) = &mut self.cpu_kv {
+                if let Some(original) = checkpoint.replaced_cpu {
+                    self.cpu_kv = Some(*original);
+                } else if let Some(cpu) = &mut self.cpu_kv {
                     cpu.set_logical_len(checkpoint.len)?;
                 }
                 self.past = past;

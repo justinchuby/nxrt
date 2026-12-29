@@ -175,6 +175,55 @@ state checks still apply. The host remains responsible for authenticating
 callers, authorizing session and file access, and protecting the cache
 directory. Workflow sessions do not accept Native prefix scopes.
 
+#### Share conditioned prefixes
+
+Use this when two Native sessions may share prompt computation under the
+same adapter or other frozen request inputs. First [enable the block
+cache](#reuse-a-checkpoint-after-a-prompt-edit) before loading the engine.
+For sensitive inputs, start with a positive `kv_cache_ram_bytes` and
+`kv_cache_disk_bytes = Some(0)`. With disk storage enabled, **derived KV
+and recurrent state can survive the request and process**. Protect the
+cache directory as you would protect session files.
+
+Assign a scope in the trusted host. For example, given a loaded engine, a
+registered adapter name and two requests with a shared token prefix, run
+the following helper twice with the same host-assigned ID.
+
+```rust
+use nxrt_engine::{AdapterActivation, AdapterSelection, Engine, GenerateRequest,
+                  GenerateResult, PrefixCacheScope};
+
+fn run_scoped(
+    engine: &mut Engine,
+    domain: [u8; 32],
+    adapter: &str,
+    mut request: GenerateRequest,
+) -> anyhow::Result<GenerateResult> {
+    let id = engine.create_native_session_in_scope(PrefixCacheScope::new(domain))?;
+    request.options.adapter_selection = Some(
+        AdapterSelection::default().with_row([AdapterActivation::new(adapter, 1.0)])
+    );
+    let result = engine.generate_in_session(id, request);
+    engine.close_session(id)?;
+    result
+}
+```
+
+Check `result.prefix_cache_hit_len` on the second call. For example, with
+two-token blocks and the same three-token prompt, a hit reuses two rows
+and runs the last row for logits. Change the scope or the effective factor
+bytes and the previous block cannot match. A scale change that alters the
+bound tensors also changes the key. When using
+`engine.with_native_request_inputs(&values, |engine| ...)`, bind the same
+inputs again on the receiving worker. The cache compares the frozen names,
+types, shapes and bytes. The caller still supplies the actual tensors.
+
+If you see zero hits, confirm that the package allows prefix reuse, both
+sessions have the same explicit scope, and the prompt has a complete block
+before the last token. The ordinary `create_session()` and anonymous paths
+skip tiered caching of conditioned requests. A scope never overrides a state
+group's reuse policy. [Run the isolation checks](validation/state-kv/README.md#check-conditioned-prefix-reuse).
+
 ### Replacing or restoring a history
 
 Full replacement runs inside the generation transaction. Failure or cancellation
@@ -309,11 +358,19 @@ capacity again before granting the claim. Eviction can increase replay
 work on the next prompt but leaves committed sessions unchanged.
 
 The optional RAM/SSD store also requires every state group to permit prefix
-reuse. A recurrent sidecar supplies missing tensor data only. The store skips
-conditioned execution, including active adapter factors, and proposers that
-require private state. Buffered and streaming requests keep a candidate
+reuse. A recurrent sidecar supplies missing tensor data only. Conditioned
+requests require an [explicit scope and matching inputs](#share-conditioned-prefixes).
+The store skips proposers that require private state and decoders with hidden
+kernel state. Buffered and streaming requests keep a candidate
 private until successful completion. A suspended response holds its Host
 reservation. Abandoning it releases the candidate without queueing a write.
+
+CPU workers with in-place bindings save only the live rows of each head.
+Another worker can load those rows into ordinary tensors and vice versa.
+Restore stages replacement bindings before publication, so allow Host
+headroom for both the old and new banks during a turn. If the new bank
+cannot be allocated, the worker can try a shorter prefix or recompute.
+Cancellation before commit restores the original bank and cursor.
 
 Publication transfers the provisional Host grant with the two encoded
 frames. A RAM entry, an asynchronous writer and readers can pin the
