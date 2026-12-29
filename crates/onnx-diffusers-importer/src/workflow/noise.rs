@@ -136,7 +136,7 @@ pub(super) fn spatial_requests(
     stages.push(Stage::policy("draw_noise", profile.draw(limits)?));
     Ok(ImageRequests {
         primary: request,
-        text: sibling,
+        generation: sibling,
         latent: latent_request,
     })
 }

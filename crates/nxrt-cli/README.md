@@ -89,12 +89,13 @@ nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
 nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --batch 2 --output sunsets
 ```
 
-An RGB editing package also includes `text2image` and `latent2image`.
+An RGB editing package also includes `latent2image` and a source-free
+workflow named `text2image` for prompts or `class2image` for DiT.
 All three workflows share the text encoders, denoiser and VAE decoder.
 RGB editing remains the default. To skip VAE encoding, select `latent2image`
 and supply `--source-latent` with an FP32 NCHW SafeTensors tensor named
 `source_latent` after applying the model's latent shift and scale.
-Select `text2image` to generate without a source or strength.
+Select the source-free workflow to generate without a source or strength.
 
 ```sh
 nxrt import ./pipeline --edit-strength 0.6 --steps 20 --package-dir edit
@@ -111,7 +112,7 @@ corresponding import default. Each override applies only to that request.
 
 `--steps` specifies the full schedule before editing. For example, the SDXL
 edit above retains 12 of 24 steps. Discrete schedulers round down the number
-of retained steps. FLUX, SD3 and SD3.5 round down the number of skipped steps. Skipped-PRK
+of retained steps. FLUX, SD3, SD3.5 and AuraFlow round down the number of skipped steps. Skipped-PRK
 PNDM adds one startup evaluation. The full schedule must fit the training
 table even when an edit skips the first timestep. With 1000 training entries
 and a leading schedule offset of 1, request at most 999 steps.

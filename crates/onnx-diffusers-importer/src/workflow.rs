@@ -28,10 +28,10 @@ pub enum NoiseInput {
     FrameWalk,
     /// Frame walk with first-frame self-attention within each independent CFG group.
     AnchoredFrameWalk,
-    /// Also exposes the source-free `text2image` workflow.
+    /// Also exposes `text2image` or `class2image` for source-free generation.
     /// Seed or supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
-    /// Also exposes the source-free `text2image` workflow.
+    /// Also exposes `text2image` or `class2image` for source-free generation.
     /// Also exposes latent editing through `latent2image`.
     /// FP32 source_image in [0,1] and a seed or supplied noise. Use the VAE posterior mode.
     ImageEdit { strength: f64 },
@@ -691,7 +691,7 @@ fn assemble(
         stages.push(noise);
         ImageRequests {
             primary: wf,
-            text: None,
+            generation: None,
             latent: None,
         }
     };
@@ -709,8 +709,8 @@ fn assemble(
         requests = requests.map_primary_and_latent(|request| guidance_control(request, scale))?;
     }
     if let Some(scale) = text_guidance {
-        requests.text = requests
-            .text
+        requests.generation = requests
+            .generation
             .map(|text| guidance_control(text, scale))
             .transpose()?;
     }
@@ -811,7 +811,7 @@ fn assemble(
     }
     // Append the common prompt steps after validation and before VAE encoding.
     for step in conditioned.steps {
-        requests.text = requests.text.map(|wf| wf.step(step.clone()));
+        requests.generation = requests.generation.map(|wf| wf.step(step.clone()));
         requests = requests.step_primary_and_latent(step);
     }
     if edit.is_some() {
@@ -841,7 +841,7 @@ fn assemble(
         } else {
             "initial_noise"
         }));
-        requests.text = requests.text.map(|wf| wf.step(pack("initial_noise")));
+        requests.generation = requests.generation.map(|wf| wf.step(pack("initial_noise")));
     } else {
         stages.push(Stage::policy(
             "initialize",
@@ -852,8 +852,8 @@ fn assemble(
             [("noise", "initial_noise"), ("noise_gain", "sigma")],
             [("mixed", "initial")],
         );
-        if let Some(text) = requests.text {
-            requests.text = Some(text.step(init));
+        if let Some(text) = requests.generation {
+            requests.generation = Some(text.step(init));
         } else {
             requests.primary = requests.primary.step(init);
         }
@@ -925,7 +925,7 @@ fn assemble(
     }
     let mut shared = workflow.build()?;
     shared.inputs = conditioned.inputs;
-    let builder = image_programs(shared, requests)?;
+    let builder = image_programs(shared, requests, "text2image")?;
     let assets = assets.map(|files| PromptAssets {
         files,
         copies: if dynamic_rows { 1 } else { prompt_batch },
@@ -1086,11 +1086,11 @@ fn finish_image(
 }
 
 /// RGB and latent editing share the schedule and the entire denoising loop.
-/// Only the RGB prefix runs the encoder. Text generation has its own grid.
+/// Only the RGB prefix runs the encoder. Source-free generation has its own grid.
 struct ImageRequests {
     primary: WorkflowBuilder,
     latent: Option<WorkflowBuilder>,
-    text: Option<WorkflowBuilder>,
+    generation: Option<WorkflowBuilder>,
 }
 
 impl ImageRequests {
@@ -1110,7 +1110,11 @@ impl ImageRequests {
     }
 }
 
-fn image_programs(mut shared: WorkflowSpec, requests: ImageRequests) -> Result<MetadataBuilder> {
+fn image_programs(
+    mut shared: WorkflowSpec,
+    requests: ImageRequests,
+    generation_name: &str,
+) -> Result<MetadataBuilder> {
     fn prepend(request: WorkflowBuilder, mut tail: WorkflowSpec) -> Result<WorkflowSpec> {
         let mut prefix = request.build()?;
         for (name, input) in prefix.inputs {
@@ -1125,7 +1129,7 @@ fn image_programs(mut shared: WorkflowSpec, requests: ImageRequests) -> Result<M
     }
     let mut builder = MetadataBuilder::new();
     for (name, request) in [
-        ("text2image", requests.text),
+        (generation_name, requests.generation),
         ("latent2image", requests.latent),
     ] {
         let Some(request) = request else { continue };

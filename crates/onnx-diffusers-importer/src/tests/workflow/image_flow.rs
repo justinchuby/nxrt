@@ -437,7 +437,7 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             );
         }
         let mode = NoiseInput::ImageEdit { strength: 0.25 };
-        if sd3 {
+        {
             let dst = tempdir()?;
             let artifact = build_mode(None, mode)?;
             let pipeline = artifact.metadata().unwrap().pipeline.as_ref().unwrap();
@@ -492,8 +492,6 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
             );
             assert_eq!(rgb(&mut edit, source()?)?, edited);
             assert_eq!(latent.component_invocations()["transformer"], 1);
-        } else {
-            assert!(build_mode(None, mode).is_err());
         }
         index[if sd3 { "tokenizer_3" } else { "tokenizer" }] =
             json!(["transformers", "CLIPTokenizer"]);
@@ -525,6 +523,52 @@ fn patch_pipeline(root: &Path, name: &str, class: &str) -> Result<(TempDir, Inve
     Ok((decoder, inventory))
 }
 
+fn check_patch_edit(
+    root: &Path,
+    generation: &str,
+    request: impl Fn() -> Result<PipelineGenerateRequest>,
+    expected: &[f32],
+) -> Result<()> {
+    let mut o = media_options(NoiseInput::ImageEdit { strength: 0.5 }, 1, 2);
+    o.latent_height = Some(4);
+    o.latent_width = Some(6);
+    o.max_output_pixels = 192;
+    if generation == "text2image" {
+        o.t5_tokens = std::num::NonZeroUsize::new(7);
+    }
+    let dir = tempdir()?;
+    let mut engine = package(dir.path(), import_diffusers(root, Arc::new(Admission), o)?)?;
+    let text = engine.run_named_pipeline_outputs(Some(generation), request()?)?;
+    assert_eq!(text.aggregate("image").unwrap().to_vec_f32()?, expected);
+    let source = || -> Result<_> {
+        Ok(request()?.with_input(
+            "source_image",
+            Tensor::from_slice_f32(&[0.5; 288], &[1, 3, 8, 12])?,
+        ))
+    };
+    let image = engine.run_pipeline_outputs(source()?)?;
+    assert_eq!(image.aggregate("image").unwrap().shape(), [1, 3, 8, 12]);
+    assert_eq!(engine.component_invocations()["encoder"], 1);
+    assert_eq!(engine.component_invocations()["transformer"], 1);
+    let longer = source()?.with_input("steps", Tensor::from_slice_i64(&[5], &[])?);
+    engine.run_pipeline_outputs(longer)?;
+    assert_eq!(engine.component_invocations()["transformer"], 2);
+    let latent = request()?.with_input(
+        "source_latent",
+        Tensor::from_slice_f32(&[0.; 48], &[1, 2, 4, 6])?,
+    );
+    let result = engine.run_named_pipeline_outputs(Some("latent2image"), latent)?;
+    assert_eq!(result.aggregate("image").unwrap().shape(), [1, 3, 8, 12]);
+    assert!(
+        engine
+            .run_pipeline_outputs(
+                source()?.with_input("strength", Tensor::from_slice_f32(&[0.1], &[])?)
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn dit_labels_control_batch_and_guidance() -> Result<()> {
     let dir = patch::snapshot(PatchImageModel::DiT);
@@ -553,6 +597,15 @@ fn dit_labels_control_batch_and_guidance() -> Result<()> {
                 ),
         )
     };
+    let wide = engine.run_pipeline_outputs(
+        request(&[2])?.with_input("width", Tensor::from_slice_i64(&[12], &[])?),
+    )?;
+    check_patch_edit(
+        root,
+        "class2image",
+        || request(&[2]),
+        &wide.aggregate("image").unwrap().to_vec_f32()?,
+    )?;
     let first = engine.run_pipeline_outputs(request(&[0, 9])?)?;
     let rgb = first.aggregate("image").unwrap();
     assert_eq!(rgb.shape(), [2, 3, 8, 8]);
@@ -827,6 +880,15 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         );
 
         let first = out.aggregate("image").unwrap().to_vec_f32()?;
+        if frames == 1 {
+            check_patch_edit(root, "text2image", request, &first)?;
+        } else {
+            let mut o = media_options(NoiseInput::ImageEdit { strength: 0.5 }, 1, 2);
+            o.latent_height = None;
+            o.latent_width = None;
+            o.max_output_pixels = frames * 64;
+            assert!(import_diffusers(root, Arc::new(Admission), o).is_err());
+        }
         assert_eq!(engine.component_invocations()["prepare_positive"], 2);
         let guided = request()?
             .with_negative_prompt("b")
