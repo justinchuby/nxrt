@@ -5,6 +5,7 @@ use super::*;
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
     Experts(experts::Experts),
+    DenseView(ValueId),
     SortedMass(ValueId),
     MaskedSoftmax([ValueId; 2]),
     PrefixAttention([ValueId; 3], usize),
@@ -85,6 +86,27 @@ pub(super) struct Band {
     view: [usize; 4],
 }
 
+// The physical input is already converted to FP16. A private graph Cast
+// to the reduced compute type does not change the dense video layout.
+fn video_feed(g: &Graph, id: ValueId) -> Option<ValueId> {
+    let extents = g.value(id).tensor_shape()?;
+    if extents.len() != 5 {
+        return None;
+    }
+    if g.inputs().contains(&id) {
+        return Some(id);
+    }
+    let cast = producer(g, id, "Cast").ok()?;
+    let src = input(cast, 0).ok()?;
+    let dtype = g.value(id).dtype();
+    (reduced(dtype)
+        && casts_to(cast, dtype)
+        && g.inputs().contains(&src)
+        && g.value(src).dtype() == DataType::Float32
+        && g.value(src).tensor_shape()? == extents)
+        .then_some(src)
+}
+
 impl Region {
     pub(super) fn sources(&self) -> &[ValueId] {
         std::slice::from_ref(match self {
@@ -94,6 +116,7 @@ impl Region {
             Self::MaskedSoftmax(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::BiasedProjection { source, .. }
+            | Self::DenseView(source)
             | Self::SortedMass(source)
             | Self::OverlapAdd(source)
             | Self::WidthUpsample(source)
@@ -504,6 +527,17 @@ impl Region {
                 Ok(Some(Self::UnitVector(id)))
             }
             "Reshape"
+                if let Some(src) = video_feed(g, id)
+                    && id != src
+                    && n.inputs().len() == 2
+                    && n.attributes.keys().all(|k| k == "allowzero")
+                    && let [Some(out)] = n.outputs()
+                    && g.value(*out).dtype() == g.value(id).dtype()
+                    && dims(g, *out)?.len() <= 4 =>
+            {
+                Ok(Some(Self::DenseView(src)))
+            }
+            "Reshape"
                 if let Ok(tr) = prev(id, "Transpose")
                     && dims(g, id)?.len() > 4 =>
             {
@@ -512,18 +546,7 @@ impl Region {
                 let view = prev(raw_input, "Reshape").ok();
                 let source = match view {
                     Some(view) => input(view, 0)?,
-                    None if extents.len() == 5
-                        && let Ok(cast) = prev(raw_input, "Cast")
-                        && reduced(g.value(raw_input).dtype())
-                        && casts_to(cast, g.value(raw_input).dtype())
-                        && let src = input(cast, 0)?
-                        && g.inputs().contains(&src)
-                        && g.value(src).dtype() == DataType::Float32
-                        && dims(g, src)? == extents =>
-                    {
-                        src
-                    }
-                    None if extents.len() == 5 && g.inputs().contains(&raw_input) => raw_input,
+                    None if let Some(src) = video_feed(g, raw_input) => src,
                     None => return Ok(None),
                 };
                 if std::iter::once(n)
@@ -878,6 +901,7 @@ impl Compiler<'_> {
         let shape = dims(g, out)?;
         match r {
             Region::Experts(e) => e.lower(g, b, &x, &others[0]),
+            Region::DenseView(_) => reshape(b, &x, &shape),
             Region::SortedMass(_) => routing::mass(b, &x, &shape),
             Region::PrefixAttention(inputs, offset) => {
                 for (id, tensor) in inputs.into_iter().zip(std::iter::once(&x).chain(&others)) {

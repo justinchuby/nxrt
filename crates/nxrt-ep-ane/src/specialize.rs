@@ -446,17 +446,8 @@ impl Compiler<'_> {
                 false,
             );
         }
-        if matches!(n.op_type.as_str(), "Reshape" | "Slice")
-            && g.value(id).dtype() == DataType::BFloat16
-            && g.value(out).dtype() == DataType::BFloat16
-            && !self.values.contains_key(&id)
-        {
-            let table = projection::projection_constant(g, &self.b, id, &dims(g, id)?, false)?;
-            self.values.insert(id, table);
-        }
         if (n.op_type == "Attention" && n.inputs().len() == 3)
-            || (n.op_type == "Add"
-                && matches!(g.value(out).dtype(), DataType::Float16 | DataType::BFloat16))
+            || (reduced_binary(n) && reduced(g.value(out).dtype()))
         {
             let dtype = g.value(out).dtype();
 
@@ -467,12 +458,6 @@ impl Compiler<'_> {
                         n.op_type
                     )
                     .into());
-                }
-                if matches!(dtype, DataType::Float16 | DataType::BFloat16)
-                    && !self.values.contains_key(&v)
-                {
-                    let t = projection::projection_constant(g, &self.b, v, &dims(g, v)?, false)?;
-                    self.values.insert(v, t);
                 }
             }
         }
@@ -1021,14 +1006,13 @@ impl Compiler<'_> {
                         },
                     )?);
                 }
-                let adjusted = self.range.adjust(g, n);
-                Ok(lower::op(
-                    &self.b,
-                    adjusted.as_ref().unwrap_or(n),
-                    g.effective_opset(n).unwrap_or(0),
-                    &args,
-                    true,
-                )?)
+                let version = g.effective_opset(n).unwrap_or(0);
+                if let Some(adjusted) = self.range.adjust(g, n) {
+                    // Only opt-in reduced statistics replace a wider stash.
+                    // Explicit half statistics follow the ordinary lowering.
+                    return Ok(lower::group_norm(&self.b, &adjusted, version, &args, true)?);
+                }
+                Ok(lower::op(&self.b, n, version, &args, true)?)
             }
         }
     }
@@ -1057,6 +1041,10 @@ fn reduced_view(n: &Node) -> bool {
         "Transpose" | "Reshape" | "Slice" | "Resize" | "Unsqueeze" | "Expand"
     )
 }
+fn reduced_binary(n: &Node) -> bool {
+    matches!(n.op_type.as_str(), "Add" | "Sub" | "Mul")
+}
+
 fn reduced_activation(n: &Node, slot: u32) -> bool {
     n.op_type == "Concat"
         || (n.op_type == "GeGLU" && slot < 2)
@@ -1084,11 +1072,9 @@ fn reduced_result(g: &Graph, n: &Node, v: ValueId) -> bool {
     reduced(dtype)
         && !g.value(v).is_graph_output()
         && (n.op_type == "Gemm"
-            || matches!(
-                n.op_type.as_str(),
-                "CausalConvWithState" | "Attention" | "Add"
-            )
-            || (reduced_activation(n, 0) && n.input_values().all(|v| g.value(v).dtype() == dtype))
+            || matches!(n.op_type.as_str(), "CausalConvWithState" | "Attention")
+            || ((reduced_binary(n) || reduced_activation(n, 0))
+                && n.input_values().all(|v| g.value(v).dtype() == dtype))
             || (reduced_view(n)
                 && n.input_values()
                     .next()
@@ -1103,7 +1089,12 @@ fn reduced_result(g: &Graph, n: &Node, v: ValueId) -> bool {
             (next.op_type == "Attention" && slot < 3)
                 || (reduced_activation(next, slot)
                     && next.output_values().all(|v| g.value(v).dtype() == dtype))
-                || (next.op_type == "Add"
+                || (slot == 1
+                    && next.op_type == "Conv"
+                    && n.op_type == "Reshape"
+                    && projection::reduced_filter(g, v).is_some()
+                    && next.output_values().all(|y| g.value(y).dtype() == dtype))
+                || (reduced_binary(next)
                     && slot < 2
                     && next
                         .input_values()

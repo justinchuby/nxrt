@@ -47,7 +47,7 @@ fn pack_projection(
 }
 
 // build_source validates the target of every Reshape, including folded views.
-pub(super) fn filter_source(g: &Source, view: ValueId) -> Option<ValueId> {
+pub(super) fn filter_source(g: &Graph, view: ValueId) -> Option<ValueId> {
     let Ok(n) = producer(g, view, "Reshape") else {
         return Some(view);
     };
@@ -60,6 +60,17 @@ pub(super) fn filter_source(g: &Source, view: ValueId) -> Option<ValueId> {
         return None;
     }
     input(n, 0).ok()
+}
+
+// Bind a reduced filter in its final rank. Materializing the original
+// five-axis temporal kernel first would exceed the MIL tensor rank.
+pub(super) fn reduced_filter(g: &Graph, out: ValueId) -> Option<ValueId> {
+    let raw = filter_source(g, out)?;
+    (raw != out
+        && g.value(raw).dtype() == g.value(out).dtype()
+        && g.is_constant_initializer(raw)
+        && g.value(out).tensor_shape()?.len() == 4)
+        .then_some(raw)
 }
 
 // A filter-only view can be packed directly from its checkpoint rows.
@@ -84,8 +95,18 @@ impl FilterView {
             || !uses.iter().all(|&(id, slot)| {
                 slot == 1 && matches!(g.node(id).op_type.as_str(), "Conv" | "ConvTranspose")
             })
-            || g.value(out).dtype() != DataType::Float32
         {
+            return None;
+        }
+        let dtype = g.value(out).dtype();
+        if reduced(dtype) {
+            let raw = reduced_filter(g, out)?;
+            return Some(Self::View {
+                raw,
+                channels_last: None,
+            });
+        }
+        if dtype != DataType::Float32 {
             return None;
         }
         if Normalization::detect(g, out).is_some() {
