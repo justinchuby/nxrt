@@ -27,7 +27,7 @@ private struct Entry: Identifiable, Sendable {
     return Library.localFile(in: id)
   }
 
-  func delete() async throws { try FileManager.default.removeItem(at: id) }
+  func delete() async throws { try await ModelFiles.shared.remove(id) }
 }
 
 private enum Library {
@@ -55,17 +55,13 @@ private enum Library {
   }
 
   // Only committed directories appear here. ModelLab is the original single install.
-  static func entries() async throws -> [Entry] {
+  // Serialize descriptor reads and pending group recovery with deletion.
+  static func entries(_ files: isolated ModelFiles = .shared) throws -> [Entry] {
     let fm = FileManager.default
     try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
     var entries: [Entry] = []
-    for root in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) {
+    for root in try files.roots(in: directory) {
       let name = root.lastPathComponent
-      guard name == "ModelLab" || (name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil)
-      else { continue }
-      let values = try root.resourceValues(forKeys: keys)
-      guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
       let suffix = name.suffix(6)
       do {
         let plan = try storedPlan(in: root)
@@ -618,7 +614,7 @@ struct Models: View {
           }
           if weights.files.count > 8 { Text("Plus \(weights.files.count - 8) more files") }
           Button("Install weights") {
-            start {
+            useModel(entry) {
               let progress = Progress(totalUnitCount: Int64(weights.downloadBytes))
               transfer = progress
               defer { transfer = nil }
@@ -629,7 +625,7 @@ struct Models: View {
         }
       } else {
         Button("Check Hub weights") {
-          start {
+          useModel(entry) {
             guard let graph = try Library.storedPlan(in: entry.id) else { throw LabError("Reinstall the Hub graph.") }
             let group = try await HubGroup.plan(graph: graph, in: entry.id, maxBytes: Library.limit)
             try Task.checkCancellation()
@@ -644,13 +640,13 @@ struct Models: View {
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
     if let stories = Stories.pins, entry.source == stories.model.url {
-      StoryLab(stories: stories, root: entry.id, admission: admission, start: start)
+      StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) })
     }
     Section("On this device") {
       Text(entry.label)
       if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }
       if entry.assembled && declaration == nil { Text("External weights installed") }
-      Button("Inspect model") { start { try await inspect(.source) } }
+      Button("Inspect model") { useModel(entry) { try await inspect(entry, .source) } }
       Button("Delete from Models", role: .destructive) {
         start {
           try await entry.delete()
@@ -659,13 +655,13 @@ struct Models: View {
       }
     }
     if entry.packaged {
-      PackageGeneration(entry: entry, admission: admission, start: start)
+      PackageGeneration(entry: entry, admission: admission, start: { useModel(entry, $0) })
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
-      SpeechLab(pin: pin, root: entry.id, admission: admission, start: start)
+      SpeechLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
-      PhotoLab(pin: pin, root: entry.id, admission: admission, start: start)
+      PhotoLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
     }
     if let declaration {
       Section("Source declarations") {
@@ -711,13 +707,13 @@ struct Models: View {
         }
         let missing = !entry.packaged && !entry.assembled && ((declaration?.externalInitializerTensors ?? 0) > 0
           || !(weights?.files.isEmpty ?? true))
-        Button("Check placement") { start { try await inspect(.placement) } }
+        Button("Check placement") { useModel(entry) { try await inspect(entry, .placement) } }
           .disabled(missing)
-        Button("Run locally") { start { try await inspect(.run) } }
+        Button("Run locally") { useModel(entry) { try await inspect(entry, .run) } }
           .disabled(missing)
-        Button("Measure 5 runs") { start { try await inspect(.measure) } }
+        Button("Measure 5 runs") { useModel(entry) { try await inspect(entry, .measure) } }
           .disabled(missing)
-        Button("Measure 51 runs") { start { try await inspect(.extended) } }
+        Button("Measure 51 runs") { useModel(entry) { try await inspect(entry, .extended) } }
           .disabled(missing)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
@@ -736,10 +732,9 @@ struct Models: View {
 
   private enum Inspection { case source, placement, run, measure, extended }
 
-  private func inspect(_ mode: Inspection) async throws {
+  private func inspect(_ selected: Entry, _ mode: Inspection) async throws {
     let count = mode == .extended ? 51 : (mode == .measure ? 5 : 1)
     let measure = count > 1
-    guard let selected else { throw LabError("Select a saved model.") }
     let path = try await selected.open()
     if mode == .source {
       let source = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
@@ -799,6 +794,14 @@ struct Models: View {
       throw error
     }
     await session.close()
+  }
+
+  private func useModel(_ entry: Entry, _ operation: @escaping @MainActor () async throws -> Void) {
+    let root = entry.id
+    start {
+      guard root == selected?.id else { throw LabError("Select a saved model.") }
+      try await ModelFiles.shared.withLease(root, operation)
+    }
   }
 
   private func start(_ operation: @escaping @MainActor () async throws -> Void) {

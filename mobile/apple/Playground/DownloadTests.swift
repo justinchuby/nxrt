@@ -1,9 +1,63 @@
 #if DEBUG
+import NXRT
 import NXRTHub
 @testable import Playground
 import XCTest
 
 final class DownloadTests: XCTestCase {
+  @MainActor
+  func testRemovalDrainsReaders() async throws {
+    let fm = FileManager.default
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let root = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: directory) }
+    let source = try XCTUnwrap(Bundle.main.url(forResource: "relu", withExtension: "onnx.textproto"))
+    let model = root.appendingPathComponent("relu.onnx.textproto")
+    try fm.copyItem(at: source, to: model)
+    let files = ModelFiles()
+    try await files.withLease(root) {
+      try await files.withLease(root) {
+        try await files.remove(root)
+        let visible = try await files.roots(in: directory)
+        XCTAssertTrue(visible.isEmpty)
+        do {
+          try await files.withLease(root) { XCTFail("Admitted a new request after deletion") }
+          XCTFail("Missing removal error")
+        } catch is LabError {}
+      }
+      // The first reader can still open the graph after the second reader drains.
+      let session = try await Session.load(model)
+      let inputs = ["X": Tensor([-1, 0, 2, 3], shape: [1, 4])]
+      let outputs = try await session.run(inputs, outputs: ["Y"])
+      await session.close()
+      XCTAssertEqual(try outputs["Y"]?.floats(), [0, 0, 2, 3])
+    }
+    XCTAssertTrue(try fm.contentsOfDirectory(atPath: directory.path).isEmpty)
+  }
+
+  @MainActor
+  func testDeletionRecoveryAndCancellation() async throws {
+    let fm = FileManager.default
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let root = directory.appendingPathComponent("ModelLab", isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: directory) }
+    let files = ModelFiles()
+    do {
+      try await files.withLease(root) {
+        try await files.remove(root)
+        throw CancellationError()
+      }
+    } catch is CancellationError {}
+    XCTAssertFalse(fm.fileExists(atPath: root.path))
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    try Data().write(to: directory.appendingPathComponent(".delete-ModelLab"))
+    let visible = try await ModelFiles().roots(in: directory)
+    XCTAssertTrue(visible.isEmpty)
+    XCTAssertTrue(try fm.contentsOfDirectory(atPath: directory.path).isEmpty)
+  }
+
   func testResumeOffline() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
