@@ -10,6 +10,7 @@ dated performance evidence.
 |---|---|
 | What the project is and how it is put together | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
+| How to pass, branch and save model state | [Stateful inference quickstart](STATEFUL_INFERENCE.md) |
 | What sessions promise about threads, and why | [`architecture/SESSION_CONCURRENCY.md`](architecture/SESSION_CONCURRENCY.md) |
 | How to choose native CUDA, a plugin, or ORT CUDA | [Build features](build-features.md) |
 | Why memory is arranged the way it is | [`memory/MEMORY_ARCHITECTURE.md`](memory/MEMORY_ARCHITECTURE.md) |
