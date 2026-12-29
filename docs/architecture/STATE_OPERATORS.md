@@ -2089,6 +2089,22 @@ component then writes both A and B. To select the invocation before the
 append, fork 3 rows from the retained 4-row version of A and take the
 retained B. The new tensor values cannot prove that the old rows survived.
 
+For a [private rewind](../STATEFUL_INFERENCE.md#rewind-a-private-trajectory),
+resolve every affected slot from the original history before changing the
+tip. Retained snapshots share storage. Exact prefix forks can fail or
+produce a readable child that cannot itself supply earlier prefixes. If
+an earlier retained choice needs that capability, decline the rewind
+and leave all choices in place. The caller can release older choices
+explicitly or publish the desired boundary directly.
+
+After rechecking the ticket, install the prepared values, discard the
+rejected outputs and release displaced pins whose history ends at or
+after the selected call. The recovered tip now supplies that version.
+Keep earlier changes, including anchors for retained prefixes. The
+invocation counter only increases. A replacement receives a new ID even
+when it occupies the same logical position. No rewind publishes a version
+or releases the writer.
+
 `limit_snapshots(n)` bounds the additional displaced versions.
 `retained_snapshots()` counts these pins. With only a rolling tip,
 a recurrent writer can run with zero extra pins. With an earlier choice,

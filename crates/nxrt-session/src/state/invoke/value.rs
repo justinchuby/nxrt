@@ -1137,6 +1137,12 @@ impl StateValue {
         })
     }
 
+    // Segmented field appends preserve their proven earlier boundaries.
+    // KV versions must independently opt in, even after a successful fork.
+    pub(super) fn can_anchor_prefixes(&self) -> bool {
+        matches!(self.0.as_ref(), Snapshot::Segments(_)) || self.has_exact_prefixes()
+    }
+
     pub(super) fn has_exact_prefixes(&self) -> bool {
         let Snapshot::Kv(kv) = self.0.as_ref() else {
             return false;

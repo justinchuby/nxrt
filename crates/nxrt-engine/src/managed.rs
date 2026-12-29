@@ -460,6 +460,18 @@ impl ManagedTrajectory {
         self.staged.steps()
     }
 
+    /// Current private outcome. [Self::steps] still counts discarded calls.
+    pub fn tip_step(&self) -> NonZeroUsize {
+        self.staged.tip_step()
+    }
+
+    /// Restore an earlier joint outcome under the existing writer. No
+    /// publication occurs. A failed recovery leaves the choices intact.
+    /// See [SlotTrajectory::rewind] for limits and cancellation.
+    pub fn rewind(&mut self, step: NonZeroUsize) -> Result<()> {
+        Ok(self.staged.rewind(step)?)
+    }
+
     /// Original one-based invocation numbers, in ascending order.
     pub fn retained_steps(
         &self,

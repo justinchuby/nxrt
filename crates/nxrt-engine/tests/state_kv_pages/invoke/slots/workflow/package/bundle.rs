@@ -1475,3 +1475,64 @@ fn parked_fixed_invocation_rechecks_capacity_and_keeps_a_retryable_factory() -> 
     assert_eq!(pool.rebinds.load(Relaxed), 2);
     Ok(())
 }
+
+#[test]
+fn rewind_and_continue_keeps_paged_kv_recurrence_and_rng_on_one_writer() -> anyhow::Result<()> {
+    let bytes = source("example.step.v1")?;
+    let session = open(&bytes, &BundleOwner::new())?;
+    let start = session.initial_fields("prior", seed()?)?;
+    let mut fixed = session.bind_slots(&[binding("carry", "prior", Some("next"))])?;
+    let store = pool(16)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let mut kv = pair(&owner)?.bind_slots(&PAIR)?;
+    let head = StateSlots::start(&[
+        ("carry", start),
+        ("first", kv.session().empty("a")?),
+        ("second", kv.session().empty("b")?),
+    ])?;
+    let x = Tensor::from_f32(&[1], &[3.])?;
+    let correction = Tensor::from_f32(&[1], &[-2.])?;
+    let row = Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?;
+    let discarded = Tensor::from_f32(&[1, 1, 1, 2], &[-7., -8.])?;
+    let base = head.pin()?;
+    let mut attempt = fixed
+        .stage(head.reserve(base.version())?, &[("x", &x)])?
+        .retain(5.try_into()?)
+        .limit_snapshots(1)?
+        .advance(&mut kv, &[("x", &row)])?
+        .advance(&mut fixed, &[("x", &x)])?
+        .advance(&mut kv, &[("x", &discarded)])?;
+    let selected = 2.try_into()?;
+    let discarded_draw = attempt.inspect(3.try_into()?)?["random"]
+        .as_tensor()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    assert_eq!(attempt.retained_snapshots(), 1);
+    assert_eq!(
+        attempt.recovery(selected, "first")?,
+        SlotRecovery::ExactPrefix { rows: 1 }
+    );
+    attempt.rewind(selected)?;
+    assert_eq!(attempt.retained_snapshots(), 0);
+    assert_eq!(attempt.tip_step(), selected);
+    assert_eq!(head.version()?, *base.version());
+    assert!(head.reserve(base.version()).is_err());
+    let attempt = attempt.advance_replacing_tip(&mut fixed, &[("x", &correction)])?;
+    assert!(attempt.retained_steps().map(|s| s.get()).eq([1, 5]));
+    assert_eq!(attempt.retained_snapshots(), 1);
+    let cut = attempt.publish(5.try_into()?)?;
+    assert_eq!(
+        cut.outputs["random"].as_tensor().unwrap().as_bytes(),
+        discarded_draw
+    );
+    assert_eq!(cut.outputs["score"].as_tensor().unwrap().to_vec_f32(), [3.]);
+    verify(cut.state.get().get("carry")?.export_fields()?, 3., -2., 2);
+    for name in ["first", "second"] {
+        assert_eq!(cut.state.get().get(name)?.history()?.length, 1);
+        assert_eq!(base.get().get(name)?.history()?.length, 0);
+    }
+    verify(base.get().get("carry")?.export_fields()?, 2., 1., 0);
+    assert_eq!(head.version()?.epoch(), base.version().epoch() + 1);
+    Ok(())
+}
