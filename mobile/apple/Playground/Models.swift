@@ -118,20 +118,22 @@ private enum Library {
     if let free = availableBytes(), free < required {
       throw LabError("Free at least \(required - free) more bytes to install weights.")
     }
-    progress.totalUnitCount = Int64(total)
-    let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
-    var completed: Int64 = 0
-    for file in missing {
-      try Task.checkCancellation()
-      let base = completed
-      try await file.download(to: root, cache: cache) { received, _ in
-        progress.completedUnitCount = base + Int64(received)
+    try await ModelFiles.shared.reserving(root, adding: total) { [missing] in
+      progress.totalUnitCount = Int64(total)
+      let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
+      var completed: Int64 = 0
+      for file in missing {
+        try Task.checkCancellation()
+        let base = completed
+        try await file.download(to: root, cache: cache) { received, _ in
+          progress.completedUnitCount = base + Int64(received)
+        }
+        completed += Int64(file.bytes)
       }
-      completed += Int64(file.bytes)
+      try Task.checkCancellation()
+      _ = try group.publish(in: root)
+      try FileManager.default.moveItem(at: pending, to: saved)
     }
-    try Task.checkCancellation()
-    _ = try group.publish(in: root)
-    try FileManager.default.moveItem(at: pending, to: saved)
   }
 
   static func inspect(_ plan: HubArtifact) async throws -> InstallReport {
@@ -190,7 +192,11 @@ private enum Library {
       }
     } else { throw LabError("Select a local file or resolve a Hub file first.") }
     try Task.checkCancellation()
-    try fm.moveItem(at: stage, to: root)
+    let bytes = try await ModelFiles.shared.payload(stage)
+    try await ModelFiles.shared.reserving(root, adding: bytes) {
+      try Task.checkCancellation()
+      try FileManager.default.moveItem(at: stage, to: root)
+    }
     return root
   }
 
@@ -304,6 +310,7 @@ struct Models: View {
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
   @State private var storage = ""
+  @State private var budget: ModelFiles.Budget?
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
   @State private var selected: Entry?
@@ -324,6 +331,16 @@ struct Models: View {
       Form {
         Section {
           Text("Offline library · 64 MiB per model")
+          Menu {
+            Button("No limit") { changeQuota(nil) }
+            ForEach([64, 128, 256, 512, 1024], id: \.self) { size in
+              Button("\(size) MiB") { changeQuota(UInt64(size) * 1_048_576) }
+            }
+          } label: {
+            let used = budget.map { String(format: "%.2f MiB", Double($0.charged) / 1_048_576) } ?? "unknown"
+            let cap = budget?.limit.map { "\($0 / 1_048_576) MiB" } ?? "No limit"
+            Text("Library quota · \(used) / \(cap)")
+          }.disabled(job != nil || entries == nil)
           Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
           if job != nil && transfer == nil { Button("Cancel") { job?.cancel() } }
@@ -590,10 +607,15 @@ struct Models: View {
     plan = nil
   }
 
+  private func changeQuota(_ limit: UInt64?) {
+    start { try await ModelFiles.shared.setLimit(limit, in: Library.directory) }
+  }
+
   private func refresh(preferred: URL? = nil) async throws {
     let items = try await Library.entries()
     pending = try await Downloads.shared.list()
     entries = items
+    budget = try? await ModelFiles.shared.budget(Library.directory)
     select(items.first { $0.id == preferred } ?? items.first)
   }
 
@@ -814,6 +836,7 @@ struct Models: View {
       catch is CancellationError {}
       catch { message = error.localizedDescription }
       if let items = try? await Downloads.shared.list() { pending = items }
+      budget = try? await ModelFiles.shared.budget(Library.directory)
     }
   }
 }

@@ -56,13 +56,22 @@ actor Downloads {
   }
 
   func install(_ pin: HubArtifact, companions: [HubArtifact], progress: Progress?) async throws -> URL {
-    var root = stage(pin)
+    let root = stage(pin)
     guard busy.insert(root.lastPathComponent).inserted else { throw LabError("This download is already active.") }
     defer { busy.remove(root.lastPathComponent) }
-    let fm = FileManager.default
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let files = [pin] + companions
     guard files.count <= 2 else { throw LabError("Choose a model and at most one companion.") }
     let destination = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
+    try await ModelFiles.shared.reserving(destination, adding: files.reduce(0) { $0 + $1.bytes }) {
+      try await self.transfer(files, into: root, destination: destination, progress: progress)
+    }
+    return destination
+  }
+
+  private func transfer(_ files: [HubArtifact], into stage: URL, destination: URL, progress: Progress?) async throws {
+    let fm = FileManager.default
+    var root = stage
     if fm.fileExists(atPath: root.path) {
       let flags = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
       guard flags.isDirectory == true, flags.isSymbolicLink != true,
@@ -92,10 +101,9 @@ actor Downloads {
       progress?.completedUnitCount = completed
     }
     try Task.checkCancellation()
-    try pin.descriptor.write(to: root.appendingPathComponent("hub.json"), options: .atomic)
+    try files[0].descriptor.write(to: root.appendingPathComponent("hub.json"), options: .atomic)
     try fm.moveItem(at: root, to: destination)
     try? fm.removeItem(at: destination.appendingPathComponent(record))
-    return destination
   }
 }
 
@@ -104,6 +112,7 @@ actor Downloads {
 actor ModelFiles {
   static let shared = ModelFiles()
   private var users: [String: Int] = [:]
+  private var reservations: [URL: UInt64] = [:]
   private let fm = FileManager.default
   private let retired = ".delete-"
 
@@ -162,6 +171,78 @@ actor ModelFiles {
       }
     }
     try Task.checkCancellation()
+    try await operation()
+  }
+}
+
+extension ModelFiles {
+  struct Budget: Sendable {
+    let charged: UInt64
+    let limit: UInt64?
+  }
+
+  // One logical copy of each top-level payload. The assembly can be hard
+  // links or verified copies. Filesystem headroom is checked independently.
+  func payload(_ root: URL) throws -> UInt64 {
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+    let files = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+    var total: UInt64 = 0
+    for file in files where !["title", "hub.json", "group.json", "pending.json", "download.json"].contains(file.lastPathComponent) {
+      let info = try file.resourceValues(forKeys: keys)
+      guard info.isRegularFile == true, info.isSymbolicLink != true else { continue }
+      guard let size = info.fileSize, size >= 0, UInt64(size) <= UInt64.max - total else {
+        throw LabError("Cannot measure model size. Check local files.")
+      }
+      total += UInt64(size)
+    }
+    return total
+  }
+
+  private func charged(_ directory: URL) throws -> UInt64 {
+    var totals: [String: UInt64] = [:]
+    for (root, bytes) in reservations where root.deletingLastPathComponent().path == directory.path {
+      totals[root.path] = bytes
+    }
+    for root in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where installed(root) {
+      if totals[root.path] == nil { totals[root.path] = try payload(root) }
+    }
+    return try totals.values.reduce(0) { total, size in
+      guard size <= UInt64.max - total else { throw LabError("Library is too large. Remove unused models.") }
+      return total + size
+    }
+  }
+
+  func budget(_ directory: URL) throws -> Budget {
+    let file = directory.appendingPathComponent(".model-quota")
+    var limit: UInt64?
+    if fm.fileExists(atPath: file.path) {
+      limit = try JSONDecoder().decode(UInt64.self, from: Data(contentsOf: file))
+    }
+    return Budget(charged: try charged(directory), limit: limit)
+  }
+
+  func setLimit(_ limit: UInt64?, in directory: URL) throws {
+    let file = directory.appendingPathComponent(".model-quota")
+    if let limit {
+      guard try charged(directory) <= limit else {
+        throw LabError("Library usage exceeds that quota. Remove models or choose a higher limit.")
+      }
+      try JSONEncoder().encode(limit).write(to: file, options: .atomic)
+    } else if fm.fileExists(atPath: file.path) {
+      try fm.removeItem(at: file)
+    }
+  }
+
+  func reserving(_ root: URL, adding bytes: UInt64, _ operation: @Sendable () async throws -> Void) async throws {
+    guard reservations[root] == nil else { throw LabError("Model installation already active. Wait and retry.") }
+    let current = try budget(root.deletingLastPathComponent())
+    if let limit = current.limit, current.charged > limit || bytes > limit - current.charged {
+      throw LabError("Library quota exceeded. Remove unused models or raise the quota and retry.")
+    }
+    let base = installed(root) ? try payload(root) : 0
+    guard bytes <= UInt64.max - base else { throw LabError("Choose a smaller model.") }
+    reservations[root] = base + bytes
+    defer { reservations.removeValue(forKey: root) }
     try await operation()
   }
 }

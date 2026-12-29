@@ -67,8 +67,19 @@ tensor editor still handles ordinary tensor graphs only.
    A separate deletion marker lets the next scan retry interrupted cleanup.
    This coordination covers windows in one Playground process. SDK callers
    managing their own files must coordinate their own readers and writers.
-   Each installation has a private directory. This library has no overall
-   quota or background eviction. Review free space before adding large files.
+   **Library quota** shows logical usage and lets you choose 64, 128, 256,
+   512 or 1024 MiB, or **No limit** (default). The choice persists across
+   launches. New installs reserve their model and companion bytes before Hub
+   transfer or local publication. External weights reserve the missing blobs.
+   The charge includes in-flight reservations and files pending deletion
+   until the last reader closes. Interrupted weight installs retain charges
+   for completed blobs. Limits below usage are rejected. Nothing is evicted
+   automatically.
+
+   Each installation has a private directory. The quota counts top-level
+   payloads once per installation. Metadata, partial downloads, temporary
+   staging, and duplicate assembly files are outside the quota. Check device
+   free space separately. Cancelled Hub downloads can be discarded manually.
 5. In **Models**, select **Add model** if needed, then **Download MobileNetV2**
    (14 MB). Tap **Try sample photo** or **Choose photo** for local CPU inference.
    The app reads a single image up to 32 MiB and 50 megapixels, applies orientation

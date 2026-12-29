@@ -134,19 +134,21 @@ private class Library(private val context: Context) {
             check(available == null || available >= required) {
                 "Free at least ${required - (available ?: 0)} more bytes to install weights."
             }
-            var completed = 0L
-            try {
-                for (file in missing) {
+            ModelFiles.reserving(root, total) {
+                var completed = 0L
+                try {
+                    for (file in missing) {
+                        task.ensureActive()
+                        file.download(root, File(context.cacheDir, "HubTransfers"), progress = { received, _ ->
+                            transfer.value = (completed + received) to total
+                        }) { task.ensureActive() }
+                        completed += file.bytes
+                    }
                     task.ensureActive()
-                    file.download(root, File(context.cacheDir, "HubTransfers"), progress = { received, _ ->
-                        transfer.value = (completed + received) to total
-                    }) { task.ensureActive() }
-                    completed += file.bytes
+                    group.publish(root)
+                } finally {
+                    transfer.value = null
                 }
-                task.ensureActive()
-                group.publish(root)
-            } finally {
-                transfer.value = null
             }
         }
         Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
@@ -204,7 +206,10 @@ private class Library(private val context: Context) {
                 }
             }
             task.ensureActive()
-            Files.move(stage.toPath(), root.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            ModelFiles.reserving(root, ModelFiles.payload(stage)) {
+                task.ensureActive()
+                Files.move(stage.toPath(), root.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            }
             root
         } finally {
             transfer.value = null
@@ -318,6 +323,10 @@ internal fun Models(lifecycle: Lifecycle) {
     var revision by remember { mutableStateOf("main") }
     var filename by remember { mutableStateOf("mnist-12.onnx") }
     var policy by remember { mutableStateOf(devicePolicies.first()) }
+    var budget by remember { mutableStateOf<ModelFiles.Budget?>(null) }
+    suspend fun updateBudget() {
+        budget = withContext(Dispatchers.IO) { runCatching { ModelFiles.budget(context.noBackupFilesDir) }.getOrNull() }
+    }
     var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
     var pending by remember { mutableStateOf<List<Downloads.Item>>(emptyList()) }
@@ -355,6 +364,7 @@ internal fun Models(lifecycle: Lifecycle) {
         val items = withContext(Dispatchers.IO) { library.entries() }
         pending = withContext(Dispatchers.IO) { library.downloads.list() }
         entries = items
+        updateBudget()
         select(items.find { it.root == preferred } ?: items.firstOrNull())
     }
 
@@ -383,6 +393,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     } catch (error: Exception) {
                         message = error.message
                     }
+                    updateBudget()
                     job = null
                 }
             }
@@ -465,6 +476,26 @@ internal fun Models(lifecycle: Lifecycle) {
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
         Text("Offline library · 64 MiB per model")
+        var quotaMenu by remember { mutableStateOf(false) }
+        Box {
+            val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
+            val cap = budget?.limit?.let { "${it / 1048576} MiB" } ?: "No limit"
+            TextButton({ quotaMenu = true }, enabled = idle && entries != null) {
+                Text("Library quota · $used / $cap")
+            }
+            DropdownMenu(expanded = quotaMenu, onDismissRequest = { quotaMenu = false }) {
+                for (size in listOf(null, 64, 128, 256, 512, 1024)) {
+                    DropdownMenuItem(text = { Text(size?.let { "$it MiB" } ?: "No limit") }, onClick = {
+                        quotaMenu = false
+                        start {
+                            withContext(Dispatchers.IO) {
+                                ModelFiles.setLimit(context.noBackupFilesDir, size?.times(1048576L))
+                            }
+                        }
+                    })
+                }
+            }
+        }
         Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
