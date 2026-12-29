@@ -574,6 +574,39 @@ include bridge overhead. The OS file cache may already be warm. Use these
 samples to check the instrumentation only. Platform comparisons, app launch
 latency and device performance require separate controlled measurements.
 
+### Diagnostics overhead
+
+The same standalone commands run a paired CPU ReLU check after startup.
+Two fresh sessions share the one-slot host. One uses SDK defaults and must
+reject diagnostics reads. The other opts into timing and must report exactly
+416 successful calls. The native timing payload holds four saturating or
+bounded 64-bit values (32 bytes) and keeps no per-run history.
+
+Each session warms up for 32 calls. The consumer then measures 12 pairs of
+32-call batches, alternating which session runs first. The host clock includes
+SDK dispatch, output conversion and an exact result check on every call.
+Session creation, warmup and reading diagnostics are outside these batches.
+The startup JSON keeps the 12 batch durations per mode under `diagnostics`.
+The shared checker reports nanoseconds per call.
+
+- `off` and `on` are the median batch durations divided by 32.
+- `pairedDelta` is the median of (on − off) / 32 computed within each pair.
+- `deltaMAD` is the median absolute deviation of those paired differences.
+
+One local smoke run using the core artifacts yielded the following values.
+Both simulator checks were active on the same host.
+
+| Target | Off | On | Paired delta | Delta MAD |
+| --- | ---: | ---: | ---: | ---: |
+| iOS arm64 simulator | 28,184 | 59,253 | +12,204 | 14,680 |
+| Android arm64 emulator, 16 KiB | 8,609 | 8,701 | −141 | 1,343 |
+
+Both deltas were smaller in magnitude than their MAD. Scheduling and JIT
+noise can even reverse the sign. CI checks the record and correctness only.
+This measures default call latency and the incremental cost of enabling
+timing. Isolating any residual cost of the disabled branch would require a
+separate build with that code removed.
+
 ### Device UI checks
 
 Use clean simulators or dedicated test devices. The live tests download the

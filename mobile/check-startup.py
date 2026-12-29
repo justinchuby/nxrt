@@ -5,6 +5,26 @@ import statistics
 import sys
 
 
+def diagnostics(record):
+    batch = record.get("batchSize")
+    if type(batch) is not int or batch != 32:
+        raise ValueError("expected 32 calls per diagnostics batch")
+    off, on = record.get("offNs"), record.get("onNs")
+    for series in (off, on):
+        if not isinstance(series, list) or len(series) != 12:
+            raise ValueError("expected 12 paired diagnostics batches")
+        if any(type(ns) is not int or ns <= 0 for ns in series):
+            raise ValueError("diagnostics batches require positive integer nanoseconds")
+    deltas = [(active - default) / batch for default, active in zip(off, on)]
+    median = statistics.median(deltas)
+    return {
+        "off": statistics.median(off) / batch,
+        "on": statistics.median(on) / batch,
+        "pairedDelta": median,
+        "deltaMAD": statistics.median(abs(delta - median) for delta in deltas),
+    }
+
+
 def summarize(record):
     keys = ("initNs", "loadNs", "firstResultNs", "reloadNs", "rerunNs")
     runs = record.get("runsNs")
@@ -32,7 +52,10 @@ if __name__ == "__main__":
     if len(rows) != 1:
         sys.exit(f"{label}: expected one nxrtStartup record, got {len(rows)}. Check consumer logs.")
     try:
-        summary = summarize(json.loads(rows[0]))
+        record = json.loads(rows[0])
+        summary = summarize(record)
+        comparison = diagnostics(record.get("diagnostics", {}))
     except (ValueError, AttributeError) as error:
         sys.exit(f"{label}: invalid nxrtStartup record. {error}")
     print(label, "startup (ms)", *(f"{key}={ns / 1e6:.3f}" for key, ns in summary.items()))
+    print(label, "diagnostics (ns/call)", *(f"{key}={ns:.1f}" for key, ns in comparison.items()))

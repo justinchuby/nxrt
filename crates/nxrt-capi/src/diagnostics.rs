@@ -199,6 +199,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timing_is_opt_in_fixed_size_and_saturating() {
+        assert!(!OrtSessionOptions::default().diagnostics);
+        // Keep one optional allocation per enabled session and no owned history.
+        assert_eq!(size_of::<Option<Box<Timing>>>(), size_of::<usize>());
+        assert_eq!(size_of::<Timing>(), 4 * size_of::<i64>());
+        assert!(!std::mem::needs_drop::<Timing>());
+        let mut timing = Timing::loaded(Instant::now());
+        assert_eq!((timing.runs, timing.total_ns, timing.last_ns), (0, 0, -1));
+        for ns in 1..=10_000 {
+            timing.record(ns);
+        }
+        assert_eq!(
+            (timing.runs, timing.total_ns, timing.last_ns),
+            (10_000, 50_005_000, 10_000)
+        );
+        timing.runs = i64::MAX;
+        timing.record(i64::MAX);
+        timing.record(17);
+        assert_eq!(
+            (timing.runs, timing.total_ns, timing.last_ns),
+            (i64::MAX, i64::MAX, 17)
+        );
+    }
+
+    #[test]
     fn limits_tighten_and_reject_zero() {
         let mut options = OrtSessionOptions::default();
         // SAFETY: exclusive options and owned status.
