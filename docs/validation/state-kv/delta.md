@@ -54,7 +54,8 @@ engine identity, aborted publication and a peer's intervening commit.
 The figures exclude allocator initialization, request descriptors, rendering,
 tokenization, processor scratch and validation exports. The fixture writes
 dense present tensors separately. This trace measures neither total Host
-traffic nor interactive latency or model quality. Workflow setup is measured separately from logical
+traffic nor model quality. The [latency measurement](#measure-time-to-first-token-after-a-tool)
+uses separate caller clocks. Workflow setup is measured separately from logical
 history staging. All four arms bind 3,322,250 IDs across the 100 turns.
 [Previously](https://github.com/justinchuby/nxrt/commit/6a11d4dd7),
 setup copied the decoder prompt into a request (13,289,000 bytes), then
@@ -77,6 +78,79 @@ with the NgramMap proposer. Both buffered and streamed appends bind 12
 IDs and convert zero. Each matches fresh greedy output and publishes the
 same full history. This measures workflow binding only. The proposer can
 still inspect the original token IDs.
+
+## Measure time to first token after a tool
+
+Run the [four routes](agent_turns.py) from the repository root with
+Python 3.10+ and Bazelisk. Choose a new path for the raw samples.
+
+```sh
+python3 docs/validation/state-kv/agent_turns.py --pairs 2 \
+  --samples /tmp/nxrt-tool-turns.jsonl > /tmp/nxrt-tool-summary.csv
+```
+
+Each pair runs the same test in forward and reverse order in separate
+processes with ORT unavailable. Expect 16 summary rows for two pairs and
+100 observations per row in the JSONL file. The runner checks test selection,
+route order, prompt accounting and monotonic intervals. The Rust test
+checks every token, cursor and KV row before exporting any samples.
+
+### What the caller sees
+
+On this fixture, Full and Delta did the same amount of model work.
+Their median prompt times were 0.097 and 0.093 ms. The larger difference
+appeared outside the forward pass. Constructing the request alone took
+about 0.002 and 0.001 ms respectively. These clocks cannot apportion
+the remaining time among history checks, workflow setup and publication.
+Use [versioned appends](../../NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
+when the rendered token history is known to be an exact extension.
+
+|Route|First return, ms|Warm p50, ms|Warm p95, ms|Warm p99, ms|API TTFT p50, ms|100 returns, responses/s|
+|---|---:|---:|---:|---:|---:|---:|
+|Fresh|8.537|8.667|9.629|10.041|8.649|114|
+|Full|2.484|1.077|1.327|1.429|1.075|890|
+|Delta|2.505|0.254|0.372|0.664|0.253|3,414|
+|Stream|2.639|0.395|0.522|1.116|0.395|2,233|
+
+[Per-run measurements](agent_turns.csv) use Native CPU on Apple M5 Ultra,
+96 GiB, Bazel fastbuild, a 256 MiB Host limit, greedy sampling and seed 0.
+Each route opens a new engine. OS caches may already be warm. Each cell
+is the median of four run statistics. Warm percentiles use nearest ranks
+over returns 2–100 in each run. The p99 is sensitive to individual stalls.
+For example, Stream p99 ranged from 0.458 to 1.241 ms. Use these as
+fixture observations on a shared machine. The tiny decoder has constant
+logits and a one-token response. It cannot predict production agent speed.
+
+### Clock boundaries
+
+```text
+tool ready → journal → prepare → API entry → token visible → version captured
+|                             |             |                |
+|                             └── TTFT ─────┘                |
+└────────────── after_tool ─────────────────┘                |
+└──────────────────────── completed ─────────────────────────┘
+```
+
+- `journal` appends a byte to an in-memory log. `prepare` renders its
+  eight token IDs, updates caller history, resets Fresh if needed and
+  builds the request. There is one local caller, no scheduler queue,
+  transport, persistent journal, disk reload or external tool service.
+- `after_tool` ends at the first [committed callback](../../NATIVE_SESSION_STATE.md#stream-a-tool-result)
+  for Stream and at API return for the buffered routes. Both delta paths
+  check the version. `ttft` starts at API entry. `prompt` and `generation`
+  are the engine's own intervals through first logits and token selection.
+  They overlap the caller clocks.
+- `turns_ns` sums 100 completed intervals. Throughput counts one response
+  per interval. `task_ns` adds load, session creation and initial generation.
+  `task_with_tools_ns` also adds the mock tool calls. They return immediately.
+  Both totals exclude fixture setup and validation between turns. See the
+  [separate waiting case](#waiting-while-another-conversation-uses-the-decoder)
+  for idle resource behavior.
+- `host_bytes` samples Host grants after dropping each response and before
+  exporting KV for validation. The CSV reports the largest and last samples.
+  Transient peaks and process RSS are outside this measurement. History
+  writes count logical token copies only. All routes materialize dense
+  present tensors in this fixture.
 
 ## Streaming one response after a 32K prompt
 

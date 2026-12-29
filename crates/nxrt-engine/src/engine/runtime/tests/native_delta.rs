@@ -150,7 +150,7 @@ const INITIAL: usize = 32 * 1024;
 const TURNS: usize = 100;
 const WIDTH: usize = 8;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 enum Route {
     Fresh,
     Full,
@@ -177,14 +177,61 @@ fn cpu_engine_with_files(
     )
 }
 
-fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
-    let mut engine = cpu_engine(dir)?;
-    let id = engine.create_session()?;
+// Caller-side measurements stay in the test. In particular, the engine
+// cannot know when a tool finished or when the application saw its output.
+#[derive(serde::Serialize)]
+struct ToolTurn {
+    turn: usize,
+    tool_ns: u128,
+    journal_ns: u128,
+    prepare_ns: u128,
+    ttft_ns: u128,
+    after_tool_ns: u128,
+    completed_ns: u128,
+    prompt_ns: u128,
+    generation_ns: u128,
+    evaluated: usize,
+    reused: usize,
+    host_bytes: u64,
+}
+
+#[derive(serde::Serialize)]
+struct ToolTrace {
+    route: Route,
+    load_ns: u128,
+    initial_ns: u128,
+    input_bytes: usize,
+    history_bytes: usize,
+    turns: Vec<ToolTurn>,
+}
+
+fn trace(dir: &Path, route: Route) -> anyhow::Result<ToolTrace> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    use std::time::Instant;
+
     let mut history: Vec<TokenId> = (0..INITIAL).map(|i| (i % 2) as TokenId).collect();
-    let initial =
-        engine.generate_in_session(id, request(history.clone(), SessionPromptMode::Full))?;
+    let mut config = EngineConfig {
+        native_state_files: crate::NativeStateFilePolicy::Disabled,
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        ..Default::default()
+    };
+    config.limits.host_ram_limit = crate::ResourceLimit::Bytes(256 << 20);
+    let mut journal = Vec::with_capacity(TURNS);
+    let mut turns = Vec::with_capacity(TURNS);
+    let start = Instant::now();
+    let mut engine = Engine::from_dir(dir, config)?;
+    let id = engine.create_session()?;
+    let load_ns = start.elapsed().as_nanos();
+    let mut first = request(history.clone(), SessionPromptMode::Full);
+    first.options.seed = Some(0);
+    let start = Instant::now();
+    let initial = engine.generate_in_session(id, first)?;
+    let initial_ns = start.elapsed().as_nanos();
     assert_eq!(initial.token_ids.as_slice(), [1]);
     assert_eq!(initial.retained_cache_tokens, INITIAL);
+    drop(initial);
     history.push(1);
     let mut base = engine.native_session_version(id)?;
     let mut input_bytes = 0;
@@ -197,36 +244,57 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
     crate::generation_payload::history::HISTORY_WRITES.set(0);
     crate::generation_payload::history::STREAM_HISTORY_CHECKS.set(0);
     for turn in 0..TURNS {
-        let delta: Vec<TokenId> = (0..WIDTH).map(|i| ((turn >> i) & 1) as TokenId).collect();
+        let started = Instant::now();
+        let raw = u8::try_from(turn)?;
+        let ready = Instant::now();
+        journal.push(raw);
+        let recorded = Instant::now();
+        let delta: Vec<TokenId> = (0..WIDTH)
+            .map(|i| TokenId::from((journal[turn] >> i) & 1))
+            .collect();
         let prior = history.len() - 1;
         history.extend_from_slice(&delta);
+        if matches!(route, Route::Fresh) {
+            engine.reset_session(id)?;
+        }
+        let (ids, mode) = match route {
+            Route::Fresh | Route::Full => (history.clone(), SessionPromptMode::Full),
+            Route::Delta | Route::Stream => (delta, SessionPromptMode::Append),
+        };
+        input_bytes += std::mem::size_of_val(ids.as_slice());
+        let mut req = request(ids, mode);
+        req.options.seed = Some(0);
+        let mut delivery = None;
+        let submitted = Instant::now();
         let result = match route {
-            Route::Fresh | Route::Full => {
-                if matches!(route, Route::Fresh) {
-                    engine.reset_session(id)?;
-                }
-                input_bytes += std::mem::size_of_val(history.as_slice());
-                engine.generate_in_session(id, request(history.clone(), SessionPromptMode::Full))?
-            }
+            Route::Fresh | Route::Full => engine.generate_in_session(id, req)?,
             Route::Stream => {
-                input_bytes += std::mem::size_of_val(delta.as_slice());
+                engine.require_session_version(id, &crate::SessionVersion::Native(base))?;
                 engine.generate_committed_stream_with_tool_policy_callbacks(
                     Some(id),
-                    request(delta, SessionPromptMode::Append),
+                    req,
                     ToolCallPolicy::Disabled,
                     crate::pipeline::StreamingGenerationControl::new(),
                     None,
-                    None,
+                    Some(&mut |event| {
+                        let first = Instant::now();
+                        assert!(delivery.replace((first, event.token_id)).is_none());
+                        Ok(())
+                    }),
                 )?
             }
-            Route::Delta => {
-                input_bytes += std::mem::size_of_val(delta.as_slice());
-                engine.generate_native_at_version(
-                    base,
-                    request(delta, SessionPromptMode::Append),
-                    None,
-                )?
-            }
+            Route::Delta => engine.generate_native_at_version(base, req, None)?,
+        };
+        let returned = Instant::now();
+        let next = engine.native_session_version(id)?;
+        let completed = Instant::now();
+        let visible = if matches!(route, Route::Stream) {
+            let (first, token) = delivery.context("expected a committed token callback")?;
+            assert_eq!(result.token_ids.as_slice(), [token]);
+            assert!(first <= returned);
+            first
+        } else {
+            returned
         };
         let hit = if matches!(route, Route::Fresh) {
             0
@@ -240,6 +308,22 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
         assert_eq!(timing.cached_prompt_tokens, hit);
         assert_eq!(timing.prompt_tokens, history.len() - hit);
         assert_eq!(result.retained_cache_tokens, history.len());
+        assert_eq!(result.token_ids.as_slice(), [1]);
+        drop(result);
+        turns.push(ToolTurn {
+            turn,
+            tool_ns: (ready - started).as_nanos(),
+            journal_ns: (recorded - ready).as_nanos(),
+            prepare_ns: (submitted - recorded).as_nanos(),
+            ttft_ns: (visible - submitted).as_nanos(),
+            after_tool_ns: (visible - ready).as_nanos(),
+            completed_ns: (completed - ready).as_nanos(),
+            prompt_ns: timing.prompt_elapsed.as_nanos(),
+            generation_ns: timing.generation_elapsed.as_nanos(),
+            evaluated: timing.prompt_tokens,
+            reused: timing.cached_prompt_tokens,
+            host_bytes: engine.governor.memory().used(Tier::Host),
+        });
         evaluated += timing.prompt_tokens;
         reused += timing.cached_prompt_tokens;
         // Logits are constant. Check both real Concat outputs, including every
@@ -253,11 +337,9 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
                 "{route:?} turn {turn} {port}"
             );
         }
-        assert_eq!(result.token_ids.as_slice(), [1]);
         history.push(1);
         assert_eq!(engine.native_sessions[&id].tokens.as_slice(), history);
         assert_eq!(engine.session_token_count(id)?, history.len());
-        let next = engine.native_session_version(id)?;
         assert_ne!(base, next);
         base = next;
     }
@@ -306,7 +388,14 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
         Route::Delta | Route::Stream => assert_eq!(writes, INITIAL + 1 + TURNS * (WIDTH + 1)),
         Route::Fresh | Route::Full => assert_eq!(writes, all + TURNS),
     }
-    Ok(())
+    Ok(ToolTrace {
+        route,
+        load_ns,
+        initial_ns,
+        input_bytes,
+        history_bytes: writes * size_of::<TokenId>(),
+        turns,
+    })
 }
 
 fn long_fixture(
@@ -502,8 +591,24 @@ fn migration_checks_both_live_versions_and_scope_before_funding() -> anyhow::Res
 #[test]
 fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<()> {
     let dir = long_fixture(content_dependent_kv_fixture)?;
-    for route in [Route::Fresh, Route::Full, Route::Delta, Route::Stream] {
-        trace(dir.path(), route)?;
+    let mut routes = [Route::Fresh, Route::Full, Route::Delta, Route::Stream];
+    let order = std::env::var("NXRT_TEST_AGENT_TRACE").ok();
+    match order.as_deref() {
+        None | Some("forward") => {}
+        Some("reverse") => routes.reverse(),
+        Some(value) => {
+            anyhow::bail!("unknown NXRT_TEST_AGENT_TRACE={value}, use forward or reverse")
+        }
+    }
+    let mut traces = Vec::new();
+    for route in routes {
+        traces.push(trace(dir.path(), route)?);
+    }
+    // Do not interleave formatting or output with any measured turn.
+    if order.is_some() {
+        for record in traces {
+            eprintln!("NXRT_AGENT_TRACE {}", serde_json::to_string(&record)?);
+        }
     }
     Ok(())
 }
