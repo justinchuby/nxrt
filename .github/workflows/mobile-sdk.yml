@@ -64,7 +64,8 @@ jobs:
               raise SystemExit("Resolve Playground and NXRTHuggingFace with the same SwiftPM pins")
           PYTHON
           swift test --package-path mobile/apple/HuggingFace --force-resolved-versions
-          mobile/apple/check-ios.sh --simulator --playground
+          NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-genai" \
+            mobile/apple/check-ios.sh --simulator --playground
           cd mobile/apple
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
             -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath DerivedData build
@@ -124,6 +125,9 @@ jobs:
           python3 mobile/test_replay.py
           python3 mobile/test_startup.py
           python3 mobile/test_drift_attention.py
+          python3 mobile/test_sdk_inventory.py
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 mobile/sdk_inventory.py android mobile/android/build/maven "$version" --symbols mobile/android/build/symbols
           mobile/android/check-maven.sh
       - name: Record Android snapshot toolchain
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots

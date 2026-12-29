@@ -236,6 +236,15 @@ Tokenizer(jsonBytes).use { tokenizer ->
 
 ## Use a locally staged SDK
 
+See [snapshot setup](../README.md#open-playground-from-a-development-snapshot)
+to open the bundled Compose project. From a checkout matching the snapshot,
+set `NXRT_MAVEN_REPOSITORY` to the absolute Maven root before invoking
+`./check-maven.sh` to check the download in a temporary consumer project.
+It also unpacks and builds the standalone demo using only the GenAI coordinate,
+checks the APK and all bundled ELF files for 16 KiB alignment and matches the
+packaged JNI library against the Maven inventory.
+With dependencies already cached, pass `--offline` to Gradle through the script.
+
 From this directory, maintainers with the build prerequisites above and Python
 3.11+ can run `./stage-maven.sh` followed by `./check-maven.sh`. The first
 command publishes to `build/maven` only. Keep `build/symbols` separately for
@@ -263,11 +272,11 @@ Play Store downloads and installed storage can differ from both columns.
 
 | Maven suffix | AAR (bytes) | APK delta (bytes) | CI ceiling on delta |
 | --- | ---: | ---: | ---: |
-| core | 11,919,650 | 29,498,117 | 38 MiB |
-| hub | 12,093,401 | 29,849,392 | 38 MiB |
-| text | 12,586,849 | 31,074,357 | 38 MiB |
-| hub-text | 12,754,197 | 31,413,456 | 38 MiB |
-| genai | 27,836,168 | 68,837,547 | 84 MiB |
+| core | 12,014,299 | 29,622,186 | 38 MiB |
+| hub | 12,214,473 | 29,997,291 | 38 MiB |
+| text | 12,680,743 | 31,198,410 | 38 MiB |
+| hub-text | 12,880,462 | 31,555,895 | 38 MiB |
+| genai | 28,045,040 | 69,241,707 | 84 MiB |
 
 The ceilings leave room for toolchain variance while catching an accidental
 generation dependency in a smaller variant. Run `./check-maven.sh` to refresh
