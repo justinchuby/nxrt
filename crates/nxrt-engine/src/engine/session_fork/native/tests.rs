@@ -574,7 +574,7 @@ fn native_promotion_rejects_stale_and_foreign_cuts_before_installing_the_winner(
     let err = host
         .promote_native_session_checkpoint(original.version(), &stale)
         .unwrap_err();
-    assert!(err.is::<NativeSessionConflict>());
+    assert!(err.is::<SessionVersionConflict>());
     for bad in [&stale, &unrelated, &original] {
         assert!(
             host.promote_native_session_checkpoint(current, bad)
@@ -700,7 +700,7 @@ fn native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut
         .unwrap_err();
     assert_eq!(
         error
-            .downcast_ref::<NativeSessionConflict>()
+            .downcast_ref::<SessionVersionConflict>()
             .unwrap()
             .session,
         child
@@ -736,7 +736,7 @@ fn native_promotion_checks_live_versions_before_capture_and_shares_a_dormant_cut
         .unwrap_err();
     assert_eq!(
         stale_parent
-            .downcast_ref::<NativeSessionConflict>()
+            .downcast_ref::<SessionVersionConflict>()
             .unwrap()
             .session,
         parent

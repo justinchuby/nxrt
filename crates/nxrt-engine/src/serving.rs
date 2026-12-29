@@ -170,6 +170,12 @@ impl Engine {
                     )?
                     .with_generation_control(control);
                 if let Some(id) = session_id {
+                    // A named workflow owns both the interpreted state and
+                    // the logical position observed by fork and checkpoint.
+                    // Whole-turn publication uses the token callback.
+                    if !self.has_native_decode_session() {
+                        return self.generate_in_workflow_session(id, bound, admitted, token);
+                    }
                     bound = bound.with_session_id(id.to_string());
                 }
                 if let Some(sink) = stream {

@@ -861,6 +861,56 @@ mod media_binding_tests {
 
     use super::{derive_specs, image_placeholder_token_id};
 
+    #[test]
+    fn versioned_tensor_turns_advance_the_named_workflow_position() -> anyhow::Result<()> {
+        use crate::test_support::workflow_package::{fixture, save};
+        use crate::{Engine, GeneratePrompt, GenerateRequest, GenerationMedia, ServingRequest};
+        let package = tempfile::tempdir()?;
+        let mut doc = fixture(package.path())?;
+        let query = doc["pipeline"]["workflow"]["inputs"]["query"]
+            .as_object_mut()
+            .unwrap();
+        query.insert("source".into(), serde_json::json!({"kind":"request"}));
+        query.insert(
+            "role".into(),
+            serde_json::json!({"kind":"runtime","version":"1.0","role":"media"}),
+        );
+        query.insert("required".into(), true.into());
+        query.remove("default");
+        save(package.path(), &doc)?;
+        let config = crate::EngineConfig {
+            decode_backend: crate::EngineDecodeBackend::Native,
+            ..Default::default()
+        };
+        let mut engine =
+            Engine::from_workflow_package(package.path(), None, &config, 32.try_into()?, None)?;
+        let id = engine.create_session()?;
+        let mut position = 0;
+        for expected in [[4, 5], [0, 0]] {
+            let base = engine.session_version(id)?;
+            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2, 3]));
+            request.options.max_new_tokens = 2;
+            request.options.stop_on_eos = false;
+            let mut turn = ServingRequest::from(request);
+            turn.session_id = Some(id);
+            // Inject the prepared floating-point query at the media binding
+            // boundary. The two turns read different committed KV histories.
+            turn.media = Some(GenerationMedia::Tensors(super::MultimodalInput {
+                tensors: vec![super::PreparedTensor::Audio {
+                    name: "query".into(),
+                    data: vec![0., 0.],
+                    shape: vec![1, 1, 1, 2],
+                }],
+            }));
+            let result = engine.serve_at_version(&base, turn, Default::default())?;
+            assert_eq!(result.token_ids.as_slice(), expected);
+            assert_ne!(base, engine.session_version(id)?);
+            position += result.token_ids.len();
+            assert_eq!(engine.session_token_count(id)?, position);
+        }
+        Ok(())
+    }
+
     /// A workflow declaring exactly the given `media` runtime inputs.
     fn workflow(inputs: serde_json::Value) -> WorkflowSpec {
         serde_json::from_value(serde_json::json!({

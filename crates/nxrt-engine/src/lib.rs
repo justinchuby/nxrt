@@ -108,9 +108,9 @@ mod tool_catalog;
 pub mod transcription;
 
 pub use engine::{
-    InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionConflict, NativeSessionLimit,
-    NativeSessionSnapshot, NativeSessionVersion, NativeSlotState, NativeStateFileReadError,
-    NativeStateFileSummary,
+    InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionLimit, NativeSessionSnapshot,
+    NativeSessionVersion, NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
+    SessionVersion, SessionVersionConflict, WorkflowSessionVersion,
 };
 pub use native_decode::NativeStateFileLimits;
 
@@ -322,7 +322,7 @@ pub use token_batch::{
 ))]
 #[doc(hidden)]
 pub mod test_support {
-    #[cfg(feature = "workflow-test-support")]
+    #[cfg(any(test, feature = "workflow-test-support"))]
     pub mod workflow_package;
 
     #[cfg(any(test, feature = "test-output-staging"))]

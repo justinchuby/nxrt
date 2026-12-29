@@ -36,7 +36,7 @@ use types::*;
 pub use types::{
     BatchingReport, DriverEvent, DriverEventReceiver, DriverEventSender, DriverFailure,
     DriverFailureKind, DriverGeneration, GenerateSubmitError, GenerationDelivery, GenerationMedia,
-    NativeTurnReceipt, PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
+    PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, TurnReceipt, WorkerPermit,
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 #[cfg(feature = "test-support")]
@@ -1129,7 +1129,7 @@ impl EngineDriver {
             self.validate_session_binding(lease.binding())?;
             let session = lease.placement().engine_session_id;
             if version.session_id() != session {
-                return Err(nxrt_engine::NativeSessionConflict { session }.into());
+                return Err(nxrt_engine::SessionVersionConflict { session }.into());
             }
         }
         anyhow::ensure!(
@@ -1640,17 +1640,17 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))?
     }
 
-    /// Observe a named Native decoder while holding its lease. This
-    /// engine-local stamp carries no KV and cannot authorize another owner.
-    pub async fn native_session_version(
+    /// Observe the named decoder or workflow under its exclusive lease.
+    /// The stamp retains no model buffers and cannot authorize another owner.
+    pub async fn session_version(
         &self,
         lease: &SessionLeaseGuard,
-    ) -> anyhow::Result<nxrt_engine::NativeSessionVersion> {
+    ) -> anyhow::Result<nxrt_engine::SessionVersion> {
         self.validate_session_binding(lease.binding())?;
         let placement = lease.placement();
         let (response, rx) = oneshot::channel();
         self.session_commands(placement)?
-            .send(DriverCommand::NativeSessionVersion {
+            .send(DriverCommand::SessionVersion {
                 session_id: placement.engine_session_id,
                 response,
             })
@@ -1677,9 +1677,8 @@ impl EngineDriver {
     ///
     /// The runtime resolves how to execute it, so a route no longer chooses
     /// between a text command and a pipeline command: it passes the session it
-    /// has (ignored by a workflow package, which owns no engine sessions) and
-    /// the multimodal attachments it has (ignored by a decoder package, which
-    /// takes its prompt from the request).
+    /// has and any multimodal attachments. The engine resolves the named
+    /// decoder or workflow state and binds the declared inputs.
     ///
     /// A session-bound turn arrives holding its exclusive lease, taken by the
     /// routing layer before this call. Nothing here can take it: by the time a
@@ -1731,20 +1730,22 @@ impl EngineDriver {
         .await
     }
 
-    /// Submit an explicit version-checked Native decoder turn. Use Append
-    /// only for exact token extensions, or Full to reconcile an edited prompt.
+    /// Submit a turn against an observed version. Workflows use their
+    /// declared inputs. For a Native decoder use Append only for exact
+    /// token extensions, or Full to reconcile an edited prompt.
     /// The worker checks the stamp before admission even for streaming turns.
     /// Pair the receipt with Finished. After a conflict or stream error, read
     /// the current state under a new lease before deciding what to retry.
-    pub async fn generate_native_at_version(
+    pub async fn generate_at_version(
         &self,
         lease: SessionLeaseGuard,
-        expected: nxrt_engine::NativeSessionVersion,
+        expected: nxrt_engine::SessionVersion,
         request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
+        input: Option<GenerationMedia>,
         delivery_mode: GenerationDelivery,
-    ) -> Result<(DriverGeneration, NativeTurnReceipt), GenerateSubmitError> {
-        let receipt = NativeTurnReceipt::new(expected);
+    ) -> Result<(DriverGeneration, TurnReceipt), GenerateSubmitError> {
+        let receipt = TurnReceipt::new(expected);
         let generation = self
             .enqueue_generation(
                 Some(GenerationSession {
@@ -1753,7 +1754,7 @@ impl EngineDriver {
                 }),
                 request,
                 tool_call_policy,
-                None,
+                input,
                 delivery_mode,
                 None,
             )

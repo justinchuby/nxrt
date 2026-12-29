@@ -201,40 +201,40 @@ pub enum SpeculativeControlOp {
 /// Use it only with the matching Finished result. Dropping this handle
 /// never cancels execution or pins any conversation data.
 #[derive(Clone)]
-pub struct NativeTurnReceipt(Arc<CheckedTurn>);
+pub struct TurnReceipt(Arc<CheckedTurn>);
 
 struct CheckedTurn {
-    expected: nxrt_engine::NativeSessionVersion,
-    committed: std::sync::OnceLock<nxrt_engine::NativeSessionVersion>,
+    expected: nxrt_engine::SessionVersion,
+    committed: std::sync::OnceLock<nxrt_engine::SessionVersion>,
 }
 
-impl NativeTurnReceipt {
-    pub(super) fn new(expected: nxrt_engine::NativeSessionVersion) -> Self {
+impl TurnReceipt {
+    pub(super) fn new(expected: nxrt_engine::SessionVersion) -> Self {
         Self(Arc::new(CheckedTurn {
             expected,
             committed: Default::default(),
         }))
     }
 
-    pub(super) fn expected(&self) -> nxrt_engine::NativeSessionVersion {
-        self.0.expected
+    pub(super) fn expected(&self) -> &nxrt_engine::SessionVersion {
+        &self.0.expected
     }
 
-    pub(super) fn record(&self, version: nxrt_engine::NativeSessionVersion) {
+    pub(super) fn record(&self, version: nxrt_engine::SessionVersion) {
         let _ = self.0.committed.set(version);
     }
 
     /// None before completion or when no reusable version was captured.
     /// Reconcile with the current owner before sending another delta.
-    pub fn committed_version(&self) -> Option<nxrt_engine::NativeSessionVersion> {
-        self.0.committed.get().copied()
+    pub fn committed_version(&self) -> Option<nxrt_engine::SessionVersion> {
+        self.0.committed.get().cloned()
     }
 }
 
 /// The lease is the sole authority for routing and session identity.
 pub struct GenerationSession {
     pub(super) lease: SessionLeaseGuard,
-    pub(super) receipt: Option<NativeTurnReceipt>,
+    pub(super) receipt: Option<TurnReceipt>,
 }
 
 /// Publication intent for a private, restored session.
@@ -295,9 +295,9 @@ pub enum DriverCommand {
         reservation: SessionPlacementReservation,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
     },
-    NativeSessionVersion {
+    SessionVersion {
         session_id: SessionId,
-        response: oneshot::Sender<anyhow::Result<nxrt_engine::NativeSessionVersion>>,
+        response: oneshot::Sender<anyhow::Result<nxrt_engine::SessionVersion>>,
     },
     SessionTokenCount {
         session_id: SessionId,
@@ -773,7 +773,7 @@ impl DriverFailure {
     }
 
     pub fn from_engine_error(error: &anyhow::Error) -> Self {
-        if error.is::<nxrt_engine::NativeSessionConflict>() {
+        if error.is::<nxrt_engine::SessionVersionConflict>() {
             return Self {
                 message: error.to_string(),
                 kind: DriverFailureKind::SessionConflict,
