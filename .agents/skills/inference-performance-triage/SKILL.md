@@ -1,6 +1,6 @@
 ---
 name: inference-performance-triage
-description: Prioritize inference optimizations when a model misses a latency or throughput target, trails a reference implementation, or shows little end-to-end gain after tuning. Use for choosing experiments and deciding whether to ship, pivot, or run a full benchmark across CPU, GPU and accelerator backends.
+description: Prioritize inference optimizations when a model misses a latency or throughput target, trails a reference implementation, or shows little end-to-end gain after tuning. Use for paired A/B timing, Diffusers comparisons, choosing experiments and deciding whether to ship, pivot, or run a full benchmark across CPU, GPU and accelerator backends.
 ---
 
 # Close an inference performance gap
@@ -25,7 +25,19 @@ Start with the user's unit of success. For a three-minute song in under three mi
 
 Start with a short representative replay. Include different prompt lengths and an additional architecture for a shared optimization where available. For long-context problems, replay a late window or prefill a long prefix. A tiny empty-cache test can miss the bottleneck.
 
-Warm both paths, alternate run order, isolate competing workloads and report variability. Separate prefill from steady decode. Compare equal work and hold quality settings fixed. Validate outputs, cache state and stopping behavior. For stochastic paths check the sampling distribution and quality even when seeds match.
+### Balance alternating runs
+
+- Warm both paths separately. For two resident sessions, record complete A–B–B–A blocks after warmup. Each path runs first and second once per block. Save the ordered samples, compare the two means within each block and report variation across blocks. Repeat with B–A–A–B if the result depends on order. Keep interrupted runs visible and repeat incomplete blocks.
+- Inspect first and second positions separately when latency alternates. Seven measured rounds of A–B then B–A give one path four first positions and the other only three. With identical paths taking 620 ms first and 700 ms second, pooled medians falsely suggest a 13% regression. Complete the eighth round before drawing conclusions.
+- Isolate competing workloads. If a benchmark hangs before its first sample, inspect the blocked stack and open lock descriptors. Let one harness own the host lock. Check for a local script shadowing a standard library module (for example, `queue.py` during a PyTorch import). Use `python -I` for standalone probes that need no local imports. Keep host serialization enabled.
+
+### Match the work and the clock
+
+Separate prefill from steady decode. Validate outputs, cache state and stopping behavior. For stochastic paths check the sampling distribution and quality even when seeds match.
+
+For diffusion, replay the same saved initial noise across runtimes and verify its values, dtype and scaling. Match resolution, frames, conditioning, guidance, scheduler, sigma sequence and denoiser evaluations. Compare decoded pixels or frames at multiple sizes. Label checks on tiny fixtures separately from real checkpoint measurements.
+
+Report process wall time, model loading and warm workflow time separately. Check for lazy weight reads inside sampling, synchronize asynchronous devices before stopping the clock, and include decoding and file encoding consistently. Compare speed ratios only across equivalent boundaries. A warm OS file cache can still leave weight loading inside a fresh CLI run.
 
 If repeated gains are within noise, or a proxy improves while the user's metric regresses, revisit the trace before adding more optimizations. Preserve a useful independent memory win under its own metric. Avoid changing defaults on an incomplete control.
 
