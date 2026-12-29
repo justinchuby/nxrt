@@ -1512,13 +1512,18 @@ first kernel specialization that exposes the incompatibility:
 - control-flow bodies split across regions and sequence operators/values;
 - view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
-- persistent external bindings and aliases that span regions;
-- mixed-provider CUDA graph capture, replay, or reset;
+- external writes without an exclusive terminal owner and aliases that
+  mutate values shared across regions;
 - attribute-parameterized model-local functions that still need overload-safe
   identity and call-site attribute binding.
 
-These are explicit unsupported states, not deferred validation inside a
-partially executed request.
+A routed plan cannot install a single session graph across providers.
+The session capture API declines before submission. A retained execution
+lane can record, replay and reset eligible Device sequences within the
+same plan. Host regions stay in the regular schedule. The trusted CUDA
+tests `selected_mixed_cuda_lane_replays_with_host_consumers` and
+`selected_mixed_cuda_lane_retires_and_recaptures_one_sequence` check
+these guarantees with a separately built plugin on NVIDIA hardware.
 
 ## Ownership and transfer semantics
 
@@ -2216,7 +2221,8 @@ The remaining work is explicit:
 4. Materialization of strided/view boundaries instead of pre-execution refusal.
 5. Overload-safe function identity and correct call-site/`ref_attr_name`
    attribute binding.
-6. Mixed-partition capture/cache re-keying, counters, and copy/compute overlap.
+6. Extend recording reuse beyond certified fixed sequences when safe.
+   Measure invalidations, transfer overlap and retained bytes on each device.
 7. Cost-aware region selection, pinned D2H staging, peer/multi-GPU copies, and
    end-to-end measurements of split versus homogeneous execution.
 
