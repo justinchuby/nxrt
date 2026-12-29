@@ -213,7 +213,7 @@ impl SavedSession {
     fn require_portable(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.transfer.storage() != SessionTransferStorage::SharedSlots,
-            "shared slots cannot follow model eviction or reload, take a Host or Disk checkpoint before parking or recovering across instances"
+            "shared slots cannot follow model eviction or reload, capture MigratableSlots, Host or Disk before parking or recovering across instances"
         );
         Ok(())
     }
@@ -1320,7 +1320,7 @@ impl EngineDriver {
             .context("source worker did not acknowledge session export")?
     }
 
-    /// Save an idle portable session without moving its owner. Refresh the
+    /// Save an idle session without moving its owner. Refresh the
     /// point after every committed turn that must survive a worker failure.
     pub async fn checkpoint_session(
         &self,
@@ -1471,7 +1471,7 @@ impl EngineDriver {
 
     /// Restore a current checkpoint as an independent session on a live peer.
     /// The parent retains its placement and recovery point. No local child,
-    /// new capture, or promotion edge is created. SharedSlots retains the
+    /// new capture, or promotion edge is created. A pinned point retains the
     /// immutable frame on sibling workers. For local forks use [Self::fork_session].
     ///
     /// Only a fresh child ID can be published. A disconnect before publication
@@ -1551,7 +1551,7 @@ impl EngineDriver {
         .await
     }
 
-    /// Transfer an idle session under one lease. Select SharedSlots for managed peers.
+    /// Transfer an idle session under one lease. Both pinned modes share slots among managed peers.
     /// Once queued, the relocation owns its lease even if the caller disconnects.
     /// Use [`Self::migrate_checkpoint`] to retain an existing recovery point.
     pub async fn migrate_session(

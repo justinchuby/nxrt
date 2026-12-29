@@ -483,7 +483,7 @@ impl WorkflowRuntime {
             )?
             .try_borrow()
             .context("wait for the managed turn before pinning slots")?;
-        let domain = Arc::downgrade(backend.peer_domain()?);
+        let domain = Arc::downgrade(backend.peer_domain());
         let frame = backend.committed_slots(session);
         let SlotCut {
             layout,
@@ -524,6 +524,7 @@ impl WorkflowRuntime {
         &self,
         target: &str,
         pin: &SharedSlotPin,
+        allow_rebind: bool,
         reader: &mut impl Read,
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<SessionStateFileSummary> {
@@ -532,12 +533,13 @@ impl WorkflowRuntime {
             .backend
             .managed
             .as_ref()
-            .context("shared slots require a managed destination from the source worker factory")?
+            .context("pinned slots require a compatible managed destination")?
             .try_borrow_mut()
             .context("wait for the managed turn before restoring slots")?;
+        let same_domain = pin.domain.ptr_eq(&Arc::downgrade(backend.peer_domain()));
         ensure!(
-            pin.domain.ptr_eq(&Arc::downgrade(backend.peer_domain()?)),
-            "shared slots belong to a different worker factory, use Host or Disk before reloading"
+            same_domain || allow_rebind,
+            "shared slots belong to a different worker factory, capture MigratableSlots, Host or Disk before reloading"
         );
         let file = backend.session_file(limits)?;
         let decoded = self.decode_file(
@@ -554,6 +556,10 @@ impl WorkflowRuntime {
                 let Some(frame) = &pin.frame else {
                     return Ok(());
                 };
+                if !same_domain {
+                    // Validate and stage all foreign owners after checksum verification.
+                    return Ok(());
+                }
                 for (name, (_, input)) in file.slots {
                     input.validate(frame.get(name)?).with_context(|| {
                         format!(
@@ -565,7 +571,11 @@ impl WorkflowRuntime {
             },
             |_, _, _| Ok(()),
         )?;
-        self.install_managed_cut(&mut backend, target, pin.frame.clone(), decoded.maps)?;
+        let slots = match &pin.frame {
+            Some(frame) if !same_domain => Some(backend.rebind_pinned_slots(frame, pin.bytes)?),
+            _ => pin.frame.clone(),
+        };
+        self.install_managed_cut(&mut backend, target, slots, decoded.maps)?;
         Ok(decoded.summary)
     }
 

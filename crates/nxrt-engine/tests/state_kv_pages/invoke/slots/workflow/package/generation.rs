@@ -488,8 +488,23 @@ fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow:
             "{err:#}"
         );
         foreign.require_session_version(other, &unchanged)?;
+        let (mobile, _) = first.capture_session_transfer(
+            from,
+            SessionTransferLimits {
+                storage: SessionTransferStorage::MigratableSlots,
+                ..limits
+            },
+        )?;
+        let err = mobile
+            .restore_at_version(&mut foreign, &unchanged)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("memory authority"), "{err:#}");
+        foreign.require_session_version(other, &unchanged)?;
         let mut sibling = factory.build_worker()?;
         let id = sibling.create_session()?;
+        let version = sibling.session_version(id)?;
+        mobile.restore_at_version(&mut sibling, &version)?;
+        drop(mobile);
         let version = sibling.session_version(id)?;
         cut.restore_at_version(&mut sibling, &version)?;
         assert_eq!(history(&sibling, id.to_string())?, expected);
@@ -551,6 +566,7 @@ fn initial_transfer_clears_a_live_destination_without_materializing_slots() -> a
         SessionTransferStorage::Host,
         SessionTransferStorage::Disk,
         SessionTransferStorage::SharedSlots,
+        SessionTransferStorage::MigratableSlots,
     ] {
         let (cut, stamp) = source.capture_session_transfer(
             from,

@@ -679,17 +679,12 @@ impl ManagedWorkflow {
         transfer: Transfer,
     ) -> Result<SlotTransfer<'a>> {
         let target = &self.graphs;
-        let migration_budget = match transfer {
-            Transfer::Handoff => None,
-            Transfer::Migrate(limit) | Transfer::Resume(limit) => Some(limit),
-        };
         let resume = matches!(transfer, Transfer::Resume(_));
-        let mut host_copy_bytes = if resume {
+        let host_copy_bytes = if resume {
             self.plan.resume_copy_bytes(runtime, session)?
         } else {
             self.plan.check_carries(runtime, session)?
         };
-        let mut migrations = BTreeMap::new();
         let source = runtime.resolved_state_plan().opaque_slots();
         for group in source.groups().values() {
             for id in group.binding.slots.keys() {
@@ -699,7 +694,22 @@ impl ManagedWorkflow {
                 );
             }
         }
-        for (id, (init, input)) in &target.slots {
+        self.plan_slot_payloads(slots, transfer, host_copy_bytes)
+    }
+
+    fn plan_slot_payloads(
+        &self,
+        slots: &StateSlots,
+        transfer: Transfer,
+        mut host_copy_bytes: u64,
+    ) -> Result<SlotTransfer<'_>> {
+        let migration_budget = match transfer {
+            Transfer::Handoff => None,
+            Transfer::Migrate(limit) | Transfer::Resume(limit) => Some(limit),
+        };
+        let resume = matches!(transfer, Transfer::Resume(_));
+        let mut migrations = BTreeMap::new();
+        for (id, (init, input)) in &self.graphs.slots {
             ensure!(
                 resume || *init == SlotInitializer::Required,
                 "destination slot {id:?} starts automatically, declare a required initializer for handoff"
@@ -1050,7 +1060,7 @@ enum Publication<'a> {
 /// Session storage for the ordinary interpreter. The host borrows a reserved
 /// entry for one turn. Only commit installs a new head, including on first use.
 pub(crate) struct ManagedBackend {
-    peer_domain: Option<Arc<()>>,
+    peer_domain: Arc<()>,
     program: ManagedWorkflow,
     histories: std::collections::HashMap<String, Arc<StateSlots>>,
 }
@@ -1072,10 +1082,26 @@ impl ManagedBackend {
             .slot_file(pipeline::SlotFileSource::Generation, limits)
     }
 
-    pub(crate) fn peer_domain(&self) -> Result<&Arc<()>> {
-        self.peer_domain.as_ref().context(
-            "shared slots require one ManagedWorkerFactory, use Host or Disk for independent engines",
-        )
+    pub(crate) fn peer_domain(&self) -> &Arc<()> {
+        &self.peer_domain
+    }
+
+    // A new factory must install its own values. Plan all exact imports
+    // before staging any of them, including for zero-byte histories.
+    pub(crate) fn rebind_pinned_slots(
+        &self,
+        frame: &Arc<StateSlots>,
+        pinned_bytes: u64,
+    ) -> Result<Arc<StateSlots>> {
+        let plan = self
+            .program
+            .plan_slot_payloads(frame, Transfer::Resume(pinned_bytes), 0)?;
+        ensure!(
+            plan.migrations.len() == self.program.graphs.slots.len()
+                && plan.host_copy_bytes == pinned_bytes,
+            "pinned frame requires a complete import into new owners, use a matching workflow"
+        );
+        plan.stage(&self.program, frame)
     }
 
     /// Absence is the lazy initial state, including after a reset. An

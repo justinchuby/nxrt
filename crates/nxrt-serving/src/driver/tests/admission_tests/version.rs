@@ -154,6 +154,15 @@ async fn workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input()
 
 #[tokio::test]
 async fn shared_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<()> {
+    exercise_pinned_peers(SessionTransferStorage::SharedSlots).await
+}
+
+#[tokio::test]
+async fn migratable_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<()> {
+    exercise_pinned_peers(SessionTransferStorage::MigratableSlots).await
+}
+
+async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Result<()> {
     use nxrt_engine::test_support::workflow_package::{fixture, pack, save};
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("src");
@@ -181,7 +190,7 @@ async fn shared_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<()> {
         .await?
         .binding;
     let limits = SessionTransferLimits {
-        storage: SessionTransferStorage::SharedSlots,
+        storage,
         ..Default::default()
     };
     let start = driver
@@ -211,13 +220,15 @@ async fn shared_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<()> {
         driver.checkpoint_session_at_version(sessions.clone(), "parent".into(), old.clone(), limits)
     };
     let point = capture().await?;
-    assert_eq!(point.storage(), SessionTransferStorage::SharedSlots);
+    assert_eq!(point.storage(), storage);
     assert_eq!(point.pinned_slot_bytes(), 80);
-    let refusal = driver.park_checkpoint(&point).await.unwrap_err();
-    assert!(
-        format!("{refusal:#}").contains("Host or Disk"),
-        "{refusal:#}"
-    );
+    if storage == SessionTransferStorage::SharedSlots {
+        let refusal = driver.park_checkpoint(&point).await.unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("Host or Disk"),
+            "{refusal:#}"
+        );
+    }
     assert!(!point.is_parked()?);
     assert_eq!(sessions.inspect_placement("parent")?, Some(before));
     let mut damaged = capture().await?;

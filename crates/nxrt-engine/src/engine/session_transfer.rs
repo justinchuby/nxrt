@@ -17,10 +17,11 @@ pub struct SessionTransferLimits {
 
 enum Archive {
     Workflow(crate::WorkflowStateFileLimits),
-    Shared(
-        crate::WorkflowStateFileLimits,
-        crate::pipeline::SharedSlotPin,
-    ),
+    Shared {
+        limits: crate::WorkflowStateFileLimits,
+        pin: crate::pipeline::SharedSlotPin,
+        allow_rebind: bool,
+    },
     Native {
         limits: crate::NativeStateFileLimits,
         scope: Option<crate::PrefixCacheScope>,
@@ -28,7 +29,8 @@ enum Archive {
 }
 
 /// One immutable committed cut. Host and Disk are portable. SharedSlots
-/// requires the live factory domain. No cut proves the source is current
+/// stays in its owner domain. MigratableSlots also permits exact rebind
+/// under the original funding authority. No cut proves the source is current
 /// or grants authority to branch, retire or publish a session.
 pub struct SessionTransfer {
     payload: CheckpointPayload,
@@ -45,14 +47,17 @@ impl SessionTransfer {
     /// may retain the same physical allocation under its original grant.
     pub fn pinned_slot_bytes(&self) -> u64 {
         match &self.archive {
-            Archive::Shared(_, pin) => pin.logical_bytes(),
+            Archive::Shared { pin, .. } => pin.logical_bytes(),
             _ => 0,
         }
     }
 
     pub fn storage(&self) -> SessionTransferStorage {
         match self.archive {
-            Archive::Shared(..) => SessionTransferStorage::SharedSlots,
+            Archive::Shared {
+                allow_rebind: true, ..
+            } => SessionTransferStorage::MigratableSlots,
+            Archive::Shared { .. } => SessionTransferStorage::SharedSlots,
             _ => self.payload.storage(),
         }
     }
@@ -60,7 +65,7 @@ impl SessionTransfer {
     pub fn prefix_scope(&self) -> Option<crate::PrefixCacheScope> {
         match self.archive {
             Archive::Native { scope, .. } => scope,
-            Archive::Workflow(_) | Archive::Shared(..) => None,
+            Archive::Workflow(_) | Archive::Shared { .. } => None,
         }
     }
 
@@ -74,7 +79,7 @@ impl SessionTransfer {
     pub fn create_destination(&self, engine: &mut Engine) -> anyhow::Result<SessionId> {
         match self.archive {
             Archive::Native { scope, .. } => engine.create_native_session_for_restore(scope),
-            Archive::Workflow(_) | Archive::Shared(..) => {
+            Archive::Workflow(_) | Archive::Shared { .. } => {
                 anyhow::ensure!(
                     !engine.holds_decode_core(),
                     "workflow checkpoint requires a workflow worker. Choose a matching destination"
@@ -97,14 +102,22 @@ impl SessionTransfer {
             require_scope(engine, id, scope)?;
         }
         self.payload.read_with(|mut reader| match self.archive {
-            Archive::Shared(limits, ref pin) => {
+            Archive::Shared {
+                limits,
+                ref pin,
+                allow_rebind,
+            } => {
+                if allow_rebind {
+                    self.check_funding(engine)?;
+                }
                 engine.workflow_file_identity()?;
                 let count = engine.workflow_sessions.get_mut(&id).context(
-                    "missing shared slot destination, create a session on a sibling worker",
+                    "missing pinned slot destination, create a managed session before restoring",
                 )?;
                 let summary = engine.workflow.restore_shared_slots(
                     &id.to_string(),
                     pin,
+                    allow_rebind,
                     &mut reader,
                     limits,
                 )?;
@@ -169,8 +182,10 @@ impl Engine {
     ) -> anyhow::Result<(SessionTransfer, SessionRevision)> {
         let scope = self.external_host_allocation_scope()?;
         let prepare = |bytes| CheckpointPayload::new(&scope, limits.storage, bytes);
-        let (payload, archive, revision) = if limits.storage == SessionTransferStorage::SharedSlots
-        {
+        let (payload, archive, revision) = if matches!(
+            limits.storage,
+            SessionTransferStorage::SharedSlots | SessionTransferStorage::MigratableSlots
+        ) {
             anyhow::ensure!(
                 !self.holds_decode_core(),
                 "shared slots require a managed workflow, use Host or Disk for Native decoder sessions"
@@ -187,7 +202,11 @@ impl Engine {
             )?;
             (
                 payload,
-                Archive::Shared(limits.workflow, pin),
+                Archive::Shared {
+                    limits: limits.workflow,
+                    pin,
+                    allow_rebind: limits.storage == SessionTransferStorage::MigratableSlots,
+                },
                 self.observe_workflow_session_revision(id)?,
             )
         } else if self.holds_decode_core() {
