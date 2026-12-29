@@ -9,23 +9,28 @@ import NXRTText
 #endif
 
 let arguments = CommandLine.arguments
-if [4, 5].contains(arguments.count) && arguments[1] == "--replay" {
-  let seconds = arguments.count == 5 ? Int(arguments[4]) : 0
+if arguments.count == 6 && arguments[1] == "--replay" {
+  let seconds = Int(arguments[4])
   guard let seconds, (0...30).contains(seconds) else { fatalError("Invalid sustained window") }
   let config = arguments[2].split(separator: "-")
-  let mnist = config.count == 4 && config.last == "mnist"
-  precondition((config.count == 3 || mnist) && ["auto", "cpu"].contains(String(config[0])))
+  struct ReplayCase: Decodable {
+    let recipe, input, output: String
+    let shape, outputShape: [Int64]
+    let expected: [Float]
+    let tolerance: Float
+  }
+  let data = try Data(contentsOf: URL(fileURLWithPath: arguments[5]))
+  let fixture = try JSONDecoder().decode(ReplayCase.self, from: data)
+  precondition([3, 4].contains(config.count) && ["auto", "cpu"].contains(String(config[0])))
+  let key = config.count == 4 ? String(config[3]) : "external"
+  precondition(fixture.recipe == key + "-zero-v1")
   let limit = Int(config[1])!
   let admission = try HostAdmission(limit: UInt32(config[2])!)
   let file = URL(fileURLWithPath: arguments[3])
-  let inputs = mnist ? ["Input3": Tensor([Float](repeating: 0, count: 784), shape: [1, 1, 28, 28])]
-                     : ["X": Tensor([0], shape: [1])]
-  let output = mnist ? "Plus214_Output_0" : "Y"
-  // Independent ONNX Runtime CPU reference for the pinned model and zero input.
-  let expected: [Float] = mnist ? [
-    -0.04485603, 0.00779166, 0.06810082, 0.02999374, -0.12640963,
-    0.14021875, -0.05528490, -0.04938382, 0.08432205, -0.05454041
-  ] : [2]
+  let zeros = [Float](repeating: 0, count: Int(fixture.shape.reduce(1, *)))
+  let inputs = [fixture.input: Tensor(zeros, shape: fixture.shape)]
+  let output = fixture.output
+  let expected = fixture.expected
   let cpu = PlacementPolicy.require(.cpu)
   let candidate: PlacementPolicy = config[0] == "auto" ? .automatic : cpu
   var runs = [("candidate", candidate), ("reference", cpu)]
@@ -37,8 +42,8 @@ if [4, 5].contains(arguments.count) && arguments[1] == "--replay" {
     @MainActor func checkedRun() async throws -> Int64 {
       let y = try await session.run(inputs, outputs: [output])[output]!
       let values = try y.floats()
-      precondition(y.shape == (mnist ? [1, 10] : [1]) && values.count == expected.count)
-      precondition(zip(values, expected).allSatisfy { abs($0 - $1) <= (mnist ? 1e-5 : 0) })
+      precondition(y.shape == fixture.outputShape && values.count == expected.count)
+      precondition(zip(values, expected).allSatisfy { abs($0 - $1) <= fixture.tolerance })
       let stats = try await session.diagnostics()
       return stats.lastRunNanoseconds!
     }
@@ -98,7 +103,7 @@ if [4, 5].contains(arguments.count) && arguments[1] == "--replay" {
       let record: [String: Any] = [
         "schema": "nxrt.sustained.v1", "environment": environment, "os": process.operatingSystemVersionString,
         "before": before, "windows": windows, "config": arguments[2], "windowSeconds": seconds,
-        "recipe": mnist ? "mnist-zero-v1" : "external-zero-v1",
+        "recipe": fixture.recipe,
         "runtime": Session.runtimeVersion, "route": evidence.routeSummary,
       ]
       let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])

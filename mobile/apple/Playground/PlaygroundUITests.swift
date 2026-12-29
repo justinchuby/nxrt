@@ -806,6 +806,18 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testMobileNetReplay() throws {
+    try catalogExample("Download MobileNetV2") { app, tap in
+      try tap("Inspect model", true)
+      try tap("Compare 5 runs with CPU", true)
+      let timings = app.staticTexts["runMeasurements"]
+      if !timings.waitForExistence(timeout: 5) { app.swipeUp() }
+      XCTAssertTrue(timings.waitForExistence(timeout: 120), app.debugDescription)
+      XCTAssertTrue(timings.label.contains("Replay · mobilenet-zero-v1"), timings.label)
+    }
+  }
+
+  @MainActor
   func testMultilingualCaptions() throws {
     try catalogExample("Download Starling", ready: "Stream three languages", deleteBelow: true, limit: 1024) { app, tap in
       try tap("Stream three languages", false)

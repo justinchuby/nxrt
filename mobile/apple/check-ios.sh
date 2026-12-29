@@ -30,7 +30,7 @@ if [[ -n "${NXRT_SWIFT_DISTRIBUTION:-}" ]]; then
     cmp mobile/native/external.nxrtpackage "$distribution/native/external.nxrtpackage"
 fi
 model="$distribution/native/external.nxrtpackage"
-if [[ "$replay" == *-mnist ]]; then model="$work/mnist-12.onnx"; fi
+if [[ -f "$work/replay.onnx" ]]; then model="$work/replay.onnx"; fi
 if [[ "$simulator" == --simulator ]]; then
     xcrun simctl list devices available -j > "$work/devices.json"
     selection=$(python3 - "$work/devices.json" <<'PYTHON'
@@ -115,7 +115,7 @@ for platform in iphoneos iphonesimulator; do
                 "$distribution/native/relu.onnx.textproto" "$distribution/catalog/mnist.json" | tee "$dir/result"
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
             if [[ "$variant" == core ]]; then
-                xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" "$window" | tee "$dir/replay"
+                xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" "$window" "$work/replay-case.json" | tee "$dir/replay"
                 grep -qx 'NXRT replay passed' "$dir/replay"
                 python3 mobile/check-sustained.py "$window" "$replay" < "$dir/replay"
             fi

@@ -1,12 +1,16 @@
 """Exercise the allowlist shared by both standalone consumer checks."""
 
+import hashlib
 import json
+import math
+import os
 import runpy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from replay import FIXTURES, arguments, stage_mnist, window_seconds
+from replay import CASES, FIXTURES, arguments, recipe_for, stage_case, window_seconds
 
 
 summarize = runpy.run_path(str(Path(__file__).with_name("check-sustained.py")))["summarize"]
@@ -18,7 +22,7 @@ class SustainedTests(unittest.TestCase):
         self.window = {"after": sample, "meanNs": 12.5, "stdDevNs": 0.5, "checked": 4, "elapsedNs": 1_000_000_000}
         self.record = {
             "schema": "nxrt.sustained.v1", "recipe": "external-zero-v1", "environment": "unknown", "os": "test",
-            "before": sample, "windows": [self.window] * 10, "config": "cpu", "route": "cpu:0", "runtime": "1",
+            "before": sample, "windows": [self.window] * 10, "config": "cpu-67108864-1", "route": "cpu:0", "runtime": "1",
             "windowSeconds": 1,
         }
 
@@ -32,20 +36,27 @@ class SustainedTests(unittest.TestCase):
         self.assertEqual(arguments(report | {"window": 30}), arguments(report))
 
     def test_honest_unavailable_and_complete(self):
-        self.assertIn("40 checked calls", summarize(self.record, 1, "cpu"))
+        self.assertIn("40 checked calls", summarize(self.record, 1, "cpu-67108864-1"))
         with self.assertRaises(ValueError):
-            summarize(self.record, 2, "cpu")
+            summarize(self.record, 2, "cpu-67108864-1")
         with self.assertRaises(ValueError):
             summarize(self.record, 1, "auto")
+
+    def test_reject_sustained_results_for_a_different_model(self):
+        config = "cpu-67108864-1-mobilenet"
+        record = self.record | {"config": config}
+        with self.assertRaises(ValueError):
+            summarize(record, 1, config)
+        self.assertIn("40 checked calls", summarize(record | {"recipe": "mobilenet-zero-v1"}, 1, config))
 
     def test_reject_short_or_invalid_results(self):
         for patch in ({"checked": False}, {"checked": 0}, {"stdDevNs": -1}, {"meanNs": float("nan")},
                       {"elapsedNs": 999999999}, {"after": {"thermal": "critical", "lowPower": False}}):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
-                summarize(self.record | {"windows": [self.window | patch] * 10}, 1, "cpu")
+                summarize(self.record | {"windows": [self.window | patch] * 10}, 1, "cpu-67108864-1")
         for count in (0, 9, 11):
             with self.subTest(count=count), self.assertRaises(ValueError):
-                summarize(self.record | {"windows": [self.window] * count}, 1, "cpu")
+                summarize(self.record | {"windows": [self.window] * count}, 1, "cpu-67108864-1")
 
 
 class ReplayTests(unittest.TestCase):
@@ -81,6 +92,45 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             arguments(self.report)
 
+    def test_catalog_and_expected_values_match(self):
+        expected = json.loads((FIXTURES / "replay_outputs.json").read_text())
+        self.assertEqual(set(CASES), set(expected))
+        for name, case in CASES.items():
+            self.report["replay"]["recipe"] = name
+            self.assertEqual(recipe_for(arguments(self.report)), name)
+            self.assertEqual(len(expected[name]), math.prod(case["outputShape"]))
+            self.assertTrue(all(math.isfinite(v) for v in expected[name]))
+            if name == "external-zero-v1":
+                with tempfile.TemporaryDirectory() as folder:
+                    stage_case(name, Path(folder))
+                    staged = json.loads((Path(folder) / "replay-case.json").read_text())
+                    self.assertEqual(staged["expected"], [2])
+                continue
+            pin = json.loads((FIXTURES.parent / "catalog" / (name.split("-")[0] + ".json")).read_text())
+            for field in ["bytes", "sha256", "input", "output"]:
+                self.assertEqual(case[field], pin[field])
+
+    def test_mobilenet_identity_and_staging(self):
+        self.report["replay"]["recipe"] = "mobilenet-zero-v1"
+        config = arguments(self.report)
+        self.assertEqual(config, "auto-268435456-2-mobilenet")
+        with self.assertRaises(ValueError):
+            recipe_for(config + "-extra")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "local.onnx"
+            source.write_bytes(b"wrong")
+            with patch.dict(os.environ, NXRT_REPLAY_MOBILENET=str(source)):
+                with self.assertRaises(ValueError):
+                    stage_case(recipe_for(config), root)
+                self.assertFalse((root / "replay.onnx").exists())
+                self.assertFalse((root / "replay-case.json").exists())
+                with patch.dict(CASES[recipe_for(config)], bytes=5, sha256=hashlib.sha256(b"wrong").hexdigest()):
+                    stage_case(recipe_for(config), root)
+                self.assertEqual((root / "replay.onnx").read_bytes(), source.read_bytes())
+                case = json.loads((root / "replay-case.json").read_text())
+                self.assertEqual(len(case["expected"]), 1000)
+
     def test_only_copy_verified_mnist_bytes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -89,8 +139,9 @@ class ReplayTests(unittest.TestCase):
                 with self.subTest(size=size):
                     source.write_bytes(bytes(size))
                     with self.assertRaises(ValueError):
-                        stage_mnist(source, root)
-                    self.assertFalse((root / "mnist-12.onnx").exists())
+                        with patch.dict(os.environ, NXRT_REPLAY_MNIST=str(source)):
+                            stage_case("mnist-zero-v1", root)
+                    self.assertFalse((root / "replay.onnx").exists())
 
     def test_reject_unsupported_options(self):
         for patch in (

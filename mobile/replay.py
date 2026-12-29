@@ -9,15 +9,39 @@ from pathlib import Path
 FIXTURES = Path(__file__).parent / "native"
 
 
-def stage_mnist(source, directory):
-    # Read a bounded snapshot once so the copy is exactly what was verified.
-    with Path(source).open("rb") as stream:
-        data = stream.read(26144)
-    if len(data) != 26143 or hashlib.sha256(data).hexdigest() != (
-        "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
-    ):
-        raise ValueError
-    (directory / "mnist-12.onnx").write_bytes(data)
+CASES = {item["recipe"]: item for item in json.loads((FIXTURES.parent / "catalog/replay_cases.json").read_text())}
+SUFFIX = {name: "" if name == "external-zero-v1" else "-" + name.split("-")[0] for name in CASES}
+
+
+def recipe_for(config):
+    fields = config.split("-")
+    if len(fields) == 3:
+        return "external-zero-v1"
+    if len(fields) == 4:
+        for recipe, suffix in SUFFIX.items():
+            if suffix == "-" + fields[3]:
+                return recipe
+    raise ReplayError("Unknown Lab recipe.")
+
+
+def stage_case(recipe, directory):
+    # Neither the model path nor the golden outputs may come from a report.
+    case = CASES[recipe]
+    if SUFFIX[recipe]:
+        variable = "NXRT_REPLAY_" + SUFFIX[recipe][1:].upper()
+        if not os.environ.get(variable):
+            raise ReplayError(f"Provide the pinned local model via {variable}.")
+        source = Path(os.environ[variable])
+    else:
+        source = FIXTURES / "external.nxrtpackage"
+    with source.open("rb") as stream:
+        data = stream.read(case["bytes"] + 1)
+    if len(data) != case["bytes"] or hashlib.sha256(data).hexdigest() != case["sha256"]:
+        raise ReplayError("Unexpected replay model revision. Check the catalog pin.")
+    if SUFFIX[recipe]:
+        (directory / "replay.onnx").write_bytes(data)
+    expected = json.loads((FIXTURES / "replay_outputs.json").read_text())[recipe]
+    (directory / "replay-case.json").write_text(json.dumps(case | {"expected": expected}))
 
 
 class ReplayError(ValueError):
@@ -30,7 +54,7 @@ def arguments(report):
     recipe = report["replay"]
     if set(recipe) != {"recipe", "maxLoadBytes"}:
         raise ValueError
-    suffix = {"external-zero-v1": "", "mnist-zero-v1": "-mnist"}[recipe["recipe"]]
+    suffix = SUFFIX[recipe["recipe"]]
     policy = {"Automatic": "auto", "CPU only": "cpu"}[report["requestedPlacement"]]
     size = recipe["maxLoadBytes"]
     # A standalone comparison has one fixed grant. Recheck all four samples,
@@ -61,19 +85,15 @@ if __name__ == "__main__":
         except ReplayError as error:
             sys.exit(str(error))
         sys.exit(0)
-    fixture = FIXTURES / "external.nxrtpackage"
-    if hashlib.sha256(fixture.read_bytes()).hexdigest() != "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf":
-        sys.exit("Unexpected replay fixture revision")
     try:
         with open(os.environ.get("NXRT_REPLAY_REPORT", FIXTURES / "replay.json"), "rb") as stream:
             data = stream.read(65537)
         if len(data) > 65536:
             raise ValueError
         config = arguments(json.loads(data))
-        if config.endswith("-mnist"):
-            if not os.environ.get("NXRT_REPLAY_MNIST") or len(sys.argv) != 2:
-                sys.exit("Provide the pinned local MNIST file via NXRT_REPLAY_MNIST and a staging directory")
-            stage_mnist(os.environ["NXRT_REPLAY_MNIST"], Path(sys.argv[1]))
+        if len(sys.argv) != 2:
+            raise ReplayError("Provide a staging directory.")
+        stage_case(recipe_for(config), Path(sys.argv[1]))
         print(config)
     except ReplayError as error:
         sys.exit(str(error))

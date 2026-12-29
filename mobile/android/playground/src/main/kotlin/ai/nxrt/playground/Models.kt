@@ -312,29 +312,36 @@ private object ValidationHistory {
 // Identify only pinned public models. Never export a digest of user content.
 private data class Replay(val recipe: String, val maxLoadBytes: Long)
 
-private fun replayFor(file: File, limit: Long, inputs: Map<String, Tensor>, names: List<String>): Replay? {
+private fun Context.replayFor(file: File, limit: Long, inputs: Map<String, Tensor>, names: List<String>): Replay? {
     val (name, tensor) = inputs.entries.singleOrNull() ?: return null
     if (tensor.dtype != 1) return null
-    val (recipe, size, digest) = when {
-        name == "X" && names == listOf("Y") && tensor.shape.contentEquals(longArrayOf(1)) &&
-            tensor.data.contentEquals(ByteArray(4)) -> Triple("external-zero-v1", 1143,
-                "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf")
-        name == "Input3" && names == listOf("Plus214_Output_0") &&
-            tensor.shape.contentEquals(longArrayOf(1, 1, 28, 28)) &&
-            tensor.data.contentEquals(ByteArray(784 * 4)) -> Triple("mnist-zero-v1", 26143,
-                "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd")
-        else -> return null
-    }
-    if (file.length() != size.toLong()) return null
     return try {
-        val bytes = ByteArray(size)
+        val fixtures = JSONArray(assets.open("replay_cases.json").bufferedReader().use { it.readText() })
+        val fixture = (0 until fixtures.length()).map { fixtures.getJSONObject(it) }.firstOrNull {
+            val shape = it.getJSONArray("shape")
+            it.getString("input") == name && names == listOf(it.getString("output")) &&
+                tensor.shape.contentEquals(LongArray(shape.length()) { i -> shape.getLong(i) })
+        } ?: return null
+        val size = fixture.getInt("bytes")
+        val bytes = tensor.data
+        if (file.length() != size.toLong() || bytes.size.toLong() != tensor.shape.fold(4L, Long::times) ||
+            bytes.any { it != 0.toByte() }) return null
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
         java.io.DataInputStream(file.inputStream()).use {
-            it.readFully(bytes)
+            val buffer = ByteArray(minOf(size, 65536))
+            var remaining = size
+            while (remaining > 0) {
+                val n = minOf(remaining, buffer.size)
+                it.readFully(buffer, 0, n)
+                hash.update(buffer, 0, n)
+                remaining -= n
+            }
             if (it.read() != -1) return null
         }
-        val actual = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-            .joinToString("") { "%02x".format(it) }
-        if (actual == digest) Replay(recipe, limit) else null
+        val actual = hash.digest().joinToString("") { "%02x".format(it) }
+        if (actual == fixture.getString("sha256")) Replay(fixture.getString("recipe"), limit) else null
+    } catch (_: org.json.JSONException) {
+        null
     } catch (_: java.io.IOException) {
         null
     }
@@ -652,7 +659,7 @@ internal fun Models(lifecycle: Lifecycle) {
                             { conditions(context, host) }) { ensureActive() }
                     }
                     val replay = if (reference != null && inputs.isEmpty() && sizes.isEmpty() && attachment == null &&
-                        requested in listOf("Automatic", "CPU only")) replayFor(File(path), graphLimit, tensors, names)
+                        requested in listOf("Automatic", "CPU only")) context.replayFor(File(path), graphLimit, tensors, names)
                         else null
                     checkNotNull(before)
                     if (replay != null && reference != null &&
