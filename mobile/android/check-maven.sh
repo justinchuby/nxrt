@@ -36,5 +36,6 @@ for variant in core hub text hubText genai; do
         result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w ai.nxrt.consumer/.Check)
         echo "$result"
         grep -q 'nxrt=passed' <<<"$result"
+        python3 ../check-startup.py "android/$variant" <<<"$result"
     fi
 done

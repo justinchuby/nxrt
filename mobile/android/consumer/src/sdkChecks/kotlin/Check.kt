@@ -1,6 +1,8 @@
 package ai.nxrt.consumer
 
+import ai.nxrt.HostAdmission
 import ai.nxrt.Session
+import ai.nxrt.Tensor
 import ai.nxrt.smoke
 import ai.nxrt.packagedGraphsSmoke
 import ai.nxrt.historySmoke
@@ -9,6 +11,8 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
 import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Keep real calls in the minified APK so R8 has to preserve the JNI contract. */
 class Check : Instrumentation() {
@@ -20,10 +24,10 @@ class Check : Instrumentation() {
         val result = Bundle()
         val model = File(targetContext.cacheDir, "relu.onnx.textproto")
         val code = try {
-            check(Session.runtimeVersion == BuildConfig.SDK_VERSION)
             targetContext.assets.open(model.name).use { input ->
                 model.outputStream().use { input.copyTo(it) }
             }
+            result.putString("nxrtStartup", startup(model.absolutePath))
             smoke(model.absolutePath)
             targetContext.assets.open("history.onnx.textproto").use { input ->
                 model.outputStream().use { input.copyTo(it) }
@@ -44,5 +48,42 @@ class Check : Instrumentation() {
             model.delete()
         }
         finish(code, result)
+    }
+}
+
+private fun startup(path: String): String {
+    val start = System.nanoTime()
+    check(Session.runtimeVersion == BuildConfig.SDK_VERSION)
+    return HostAdmission(1).use { host ->
+        val initialized = System.nanoTime()
+        val session = Session.open(path, diagnostics = true, admission = host)
+        val loaded = System.nanoTime()
+        val samples = LongArray(12)
+        val feeds = mapOf("X" to Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f)))
+        val fetches = listOf("Y")
+        val expected = floatArrayOf(0f, 0f, 2f, 3f)
+        var firstResult = 0L
+        session.use { model ->
+            for (index in samples.indices) {
+                val before = System.nanoTime()
+                val values = model.run(feeds, fetches).getValue("Y").toFloatArray()
+                val after = System.nanoTime()
+                check(values.contentEquals(expected)) { "Unexpected ReLU result at run $index" }
+                if (index == 0) firstResult = after - start
+                samples[index] = after - before
+            }
+            check(model.executionRegion(0).device == "cpu")
+            check(model.diagnostics().successfulRuns == samples.size.toLong())
+        }
+        val reopen = System.nanoTime()
+        Session.open(path, diagnostics = true, admission = host).use { second ->
+            val reloaded = System.nanoTime()
+            val again = second.run(feeds, fetches).getValue("Y").toFloatArray()
+            val completed = System.nanoTime()
+            check(again.contentEquals(expected)) { "Unexpected reopened ReLU result" }
+            JSONObject().put("initNs", initialized - start).put("loadNs", loaded - initialized)
+                .put("firstResultNs", firstResult).put("runsNs", JSONArray(samples))
+                .put("reloadNs", reloaded - reopen).put("rerunNs", completed - reloaded).toString()
+        }
     }
 }

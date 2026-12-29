@@ -93,7 +93,8 @@ for platform in iphoneos iphonesimulator; do
         fi
         if [[ "$platform" == iphonesimulator && -n "$simulator" ]]; then
             xcrun simctl spawn "$simulator" "$binary" "$version" \
-                "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json"
+                "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json" | tee "$dir/result"
+            python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
         fi
     done
 done

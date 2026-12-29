@@ -9,24 +9,35 @@ import NXRTText
 
 let arguments = CommandLine.arguments
 precondition(arguments.count == 4, "Provide SDK version, model file and pinned Hub descriptor")
-precondition(Session.runtimeVersion == arguments[1], "Wrapper and native SDK versions differ")
 let file = URL(fileURLWithPath: arguments[2])
+func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+let start = now()
+precondition(Session.runtimeVersion == arguments[1], "Wrapper and native SDK versions differ")
 let host = try HostAdmission(limit: 1)
+let initialized = now()
 let model = try await Session.load(file, diagnostics: true, admission: host)
+let loaded = now()
+let feeds = ["X": Tensor([-1, 0, 2, 3], shape: [1, 4])]
+let fetches = ["Y"]
+var samples: [UInt64] = []
+var firstResult: UInt64 = 0
+for index in 0..<12 {
+  let before = now()
+  let outputs = try await model.run(feeds, outputs: fetches)
+  let values = try outputs["Y"]?.floats()
+  let after = now()
+  precondition(values == [0, 0, 2, 3], "Unexpected ReLU result")
+  if index == 0 { firstResult = after - start }
+  samples.append(after - before)
+}
 let assignment = try await model.executionRegion(at: 0)
 precondition(!assignment.provider.isEmpty && assignment.device == "cpu")
 let signature = try await model.signature()
 precondition(signature.inputs.map(\.name) == ["X"])
 precondition(signature.outputs.map(\.name) == ["Y"])
-let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
-for _ in 0..<2 {
-  let outputs = try await model.run(["X": input], outputs: ["Y"])
-  let values = try outputs["Y"]?.floats()
-  precondition(values == [0, 0, 2, 3], "Unexpected ReLU result")
-}
 try host.setLimit(0)
 do {
-  _ = try await model.run(["X": input], outputs: ["Y"])
+  _ = try await model.run(feeds, outputs: fetches)
   fatalError("A suspended host accepted another call")
 } catch let error as NXRTError {
   precondition(error.message.contains("admission denied"))
@@ -36,7 +47,21 @@ precondition(paused.active == 0 && paused.limit == 0)
 try host.setLimit(1)
 let stats = try await model.diagnostics()
 await model.close()
-precondition(stats.successfulRuns == 2)
+precondition(stats.successfulRuns == 12)
+let reopen = now()
+let second = try await Session.load(file, diagnostics: true, admission: host)
+let reloaded = now()
+let again = try await second.run(feeds, outputs: fetches)["Y"]?.floats()
+let completed = now()
+await second.close()
+precondition(again == [0, 0, 2, 3], "Unexpected reopened ReLU result")
+let report: [String: Any] = [
+  "initNs": initialized - start, "loadNs": loaded - initialized,
+  "firstResultNs": firstResult, "runsNs": samples,
+  "reloadNs": reloaded - reopen, "rerunNs": completed - reloaded,
+]
+let jsonReport = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+print("nxrtStartup=" + String(decoding: jsonReport, as: UTF8.self))
 print("NXRT standalone inference passed")
 #if CHECK_HUB
 let descriptor = try Data(contentsOf: URL(fileURLWithPath: arguments[3]))
