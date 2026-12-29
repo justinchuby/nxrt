@@ -329,11 +329,7 @@ fn append_proof_rejects_unrelated_replacements() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn features_session(
-    owner: &BundleOwner,
-    dynamic: bool,
-    append: bool,
-) -> anyhow::Result<InvocationSession> {
+pub(super) fn features_graph(dynamic: bool, append: bool) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 64,
@@ -374,8 +370,16 @@ fn features_session(
         g.bundle_output("next", &unchanged)?;
     }
     g.output("also_visible", &all)?;
+    Ok(g.finish()?)
+}
+
+fn features_session(
+    owner: &BundleOwner,
+    dynamic: bool,
+    append: bool,
+) -> anyhow::Result<InvocationSession> {
     Ok(InvocationSession::new(
-        g.finish()?,
+        features_graph(dynamic, append)?,
         Arc::new(nxrt_loader::WeightStore::new()),
         cpu()?,
         &[("prior", owner.clone())],

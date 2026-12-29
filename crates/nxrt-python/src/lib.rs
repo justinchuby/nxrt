@@ -1454,13 +1454,15 @@ fn device_to_providers(device: Option<&str>) -> PyResult<Vec<String>> {
 }
 
 /// Open a model package with logical inputs, or a loose graph as an InferenceSession.
+/// For packages, context_limit bounds KV history in rows per invocation.
 #[pyfunction]
-#[pyo3(signature = (path, *, device=None, providers=None))]
+#[pyo3(signature = (path, *, device=None, providers=None, context_limit=None))]
 fn load(
     py: Python<'_>,
     path: &Bound<'_, PyAny>,
     device: Option<String>,
     providers: Option<Vec<String>>,
+    context_limit: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let providers = match providers {
         Some(p) => p,
@@ -1482,7 +1484,13 @@ fn load(
                 "Python model packages currently require the CPU provider",
             ));
         }
-        return Ok(Py::new(py, application::ModelPackage::open(py, root)?)?.into_any());
+        let model = application::ModelPackage::open(py, root, context_limit)?;
+        return Ok(Py::new(py, model)?.into_any());
+    }
+    if context_limit.is_some() {
+        return Err(PyValueError::new_err(
+            "context_limit requires a workflow package and the genai feature, omit it for loose graphs",
+        ));
     }
     Ok(Py::new(
         py,

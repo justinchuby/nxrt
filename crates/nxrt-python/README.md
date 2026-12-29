@@ -78,8 +78,10 @@ Native CPU generation requires no installed ORT or MLX Python package.
 so drop-in code and conformance suites are unchanged. For everyday use nxrt adds
 a friendlier surface layered on the same zero-copy core.
 
-**`nxrt.load(path, *, device=None, providers=None)`** — a friendly loader that
-returns a **callable** `InferenceSession`. `device` is sugar for provider
+**`nxrt.load(path, *, device=None, providers=None, context_limit=None)`** opens
+a loose graph as a **callable** `InferenceSession`. For a
+[workflow package](#model-packages-and-application-inputs), it returns a
+`ModelPackage` and accepts an optional KV row limit. `device` is sugar for provider
 selection (`"cpu"` default, `"cuda"`/`"cuda:N"`, `"metal"`); pass `providers=[…]`
 for full control (it wins over `device`).
 
@@ -334,6 +336,48 @@ controls in the same dictionary. Its bindings name each input and determine
 its use, bounds and omission rules. Inspect `model.describe()` for alternate
 input groups and preprocessing geometry. See the [grid example](../../examples/weathernext2/)
 for an iterative program that publishes selected physical fields.
+
+### Run a workflow with private KV history
+
+For a package with `slot_groups`, pass only the public application inputs.
+The package binds the opaque state ports and keeps the history across
+steps **inside one call**. Each new `run` starts from the declared initial
+state. The loader accepts the unpacked directory and its archive.
+
+The [two-row example](tests/test_package.py) builds a graph that appends
+two rows to an empty cache. A zero query gives each row equal weight.
+
+```python
+import numpy as np
+import nxrt
+
+reader = nxrt.load("reader.nxrtpackage", context_limit=2)
+print(reader.inputs.keys())  # rows and query
+feeds = {
+    "rows": np.array([2, 6], dtype=np.float32).reshape(1, 1, 2, 1),
+    "query": np.zeros((1, 1, 1, 1), dtype=np.float32),
+}
+print(reader.run(feeds)["mean"].item())  # 4.0
+print(reader.run(feeds)["mean"].item())  # 4.0 again
+```
+
+Choose a positive `context_limit` large enough for the history accumulated
+across all writes in one call. If the package declares
+`model.max_sequence_length`, you can omit the argument. The smaller of
+the two bounds wins. A package with an empty KV slot and neither bound
+fails to open and names the slot. Tensor-only workflows and empty or
+zero-initialized `TensorBundle` fields need no KV bound. Loose ONNX
+graphs reject this package-only argument.
+
+To build and exercise the example with an installed `genai` wheel,
+NumPy, ONNX and pytest, run from the repository root.
+
+```sh
+python -m pytest -q crates/nxrt-python/tests/test_package.py
+```
+
+To seed a required slot or continue across calls, see the
+[managed workflow API](../../docs/STATEFUL_INFERENCE.md#run-a-workflow).
 
 ## Local generation
 

@@ -92,6 +92,15 @@ for an invocation-scoped accumulator, an optional scalar operand and a dynamic
 loop bound. An omitted operand uses its literal default. The next request
 starts from its own initial value.
 
+For a tensor-driven root workflow with private opaque state, declare the
+component ports in `slot_groups`. Use `initializer: empty` for a KV history
+and publish `model.max_sequence_length` if the package supplies the bound.
+Size it for every append in one invocation, including loop iterations.
+The host can tighten that bound at load. Leave tensor bundle shapes in
+the graph. The [Python reader](../../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history)
+shows which inputs the caller sees. Slots with `initializer: required`
+need explicit values through `ManagedWorkflow::start`.
+
 When logical inputs need conversion into several workflow tensors,
 `preprocessing.application` declares the external input names and a typed
 `transform`. Its `inputs` map uses a tagged binding for each name, for example

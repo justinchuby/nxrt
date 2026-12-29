@@ -597,7 +597,32 @@ impl PreparedWorkflowPackage {
             .and_then(|m| m.model.as_ref()?.max_sequence_length);
         let ceiling = self.config.context_limit.map(NonZeroUsize::get);
         declared.into_iter().chain(ceiling).min().and_then(NonZeroUsize::new)
-            .context("managed generation needs a positive model.max_sequence_length or a configured context limit")
+            .context("managed workflow needs a positive model.max_sequence_length or a configured context limit")
+    }
+
+    /// Empty TensorBundles can grow along their own axes. Only KVCache
+    /// owners use the logical row limit shared with serving.
+    pub(crate) fn into_application_engine(self) -> Result<crate::Engine> {
+        let slots = &self.assets.directory.spec.workflow.slot_groups;
+        let history = slots
+            .values()
+            .flat_map(|group| &group.binding.slots)
+            .find(|(_, slot)| {
+                let ty = &slot.value_type;
+                ty.domain == nxrt_ir::state::DOMAIN
+                    && ty.name == "KVCache"
+                    && matches!(slot.initializer, SlotInitializer::Empty)
+            });
+        let capacity = if let Some((name, _)) = history {
+            self.generation_capacity().with_context(|| {
+                format!("size KVCache slot {name:?}, set context_limit when opening this package")
+            })?
+        } else {
+            // Unused by tensor stages and bundles. Required slots are
+            // rejected during admission before owners are created.
+            NonZeroUsize::MIN
+        };
+        self.into_engine(capacity, None)
     }
 
     /// Bind graph sessions on the execution thread without reopening the archive.

@@ -14,6 +14,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
+| A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
 | A tool result ready after a wait | [Check the session version and append](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work) or [stream committed tokens](NATIVE_SESSION_STATE.md#stream-a-tool-result) |
 | A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
@@ -454,8 +455,32 @@ If the parent advanced while you were scoring a candidate,
 [recover the candidate](genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
 and continue independently.
 
-For a tensor-driven application, start with [workflow authoring](genai/AUTHORING_GUIDE.md)
-and [binding a managed engine](genai/MODEL_PACKAGE.md#binding-a-managed-engine-in-rust).
+For a tensor-driven application with private state, use
+[`nxrt.load`](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history)
+or Rust's `nxrt_engine::application::ApplicationSession::open`. The same
+root workflow runs from a directory or a `.nxrtpackage` archive. Bind
+only the [application inputs](genai/AUTHORING_GUIDE.md#application-inputs).
+In Rust, set `EngineConfig::context_limit` to a positive row count if the
+package leaves KV capacity to the host. The
+[Rust loop example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+appends twice to two histories, reads the mean and starts fresh on the next call.
+To retain a turn, open a [managed workflow](genai/MODEL_PACKAGE.md#binding-a-managed-engine-in-rust)
+once and keep its state. For example, if the package declares a required
+KV slot named `left`, supply its initial key and value tensors in that order.
+
+```rust
+let mut workflow = ManagedWorkflow::open_package(path, None, options)?;
+let initial = workflow.initial_kv("left", [keys, values])?;
+let mut state = workflow.start(&[("left", initial)])?;
+let first = workflow.run_tensors(&mut state, first_inputs)?;
+let second = workflow.run_tensors(&mut state, second_inputs)?;
+```
+
+Use `workflow.start(&[])?` when all slots initialize themselves. Pass the
+same state to continue or start another state for an independent request.
+The [required-slot test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+shows how an invalid seed is rejected before any turn runs.
+
 For a self-contained text generation package with a tokenizer and a
 context bound, inspect the declared components before running it.
 
