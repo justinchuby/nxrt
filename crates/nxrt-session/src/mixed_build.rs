@@ -80,23 +80,17 @@ fn audit_flat_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -
         && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
-)]
 pub(super) fn try_build_ordered_host_cover(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
+    source: &OrderedHostSource<'_>,
     slots: &[ProviderPlacement],
     cpu: &Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
     selected: &BuildEnvironment,
     full_order: bool,
-    portable_audit: &std::cell::OnceCell<bool>,
 ) -> Result<ControlFlow<SessionPlan, Option<Box<HeterogeneousPlan>>>> {
     let limits = &selected.load_limits;
-    let model_path = selected.model_path.as_deref();
+    let (graph, weights) = (source.graph, source.weights);
     let Some((completion, requested)) = slots.split_last() else {
         return Ok(ControlFlow::Continue(None));
     };
@@ -126,7 +120,9 @@ pub(super) fn try_build_ordered_host_cover(
     if (!ordinary_discovery && !full_host_order)
         || (live_functions
             && ordinary_discovery
-            && !*portable_audit.get_or_init(|| audit_flat_host_source(graph, limits)))
+            && !*source
+                .portable
+                .get_or_init(|| audit_flat_host_source(graph, limits)))
     {
         return Ok(ControlFlow::Continue(None));
     }
@@ -152,13 +148,11 @@ pub(super) fn try_build_ordered_host_cover(
     providers.push(completion.clone());
     let fork_plan = if full_host_order {
         plan_ordered_with_host_compiler_forks(
-            graph,
-            weights,
+            source,
             &providers,
             preparation,
             selected,
             live_functions,
-            portable_audit,
         )?
     } else {
         None
@@ -173,12 +167,8 @@ pub(super) fn try_build_ordered_host_cover(
             }
             Ok(compiler)
         };
-        match crate::hetero::plan_ordered_host_cover(
-            graph,
+        match source.plan(
             &mut providers,
-            weights,
-            limits,
-            model_path,
             preparation,
             Some((HostTerminal::for_session(selected), &compile_fallback)),
         ) {
@@ -226,14 +216,13 @@ impl HostTerminal {
 }
 
 fn plan_ordered_with_host_compiler_forks(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
+    source: &OrderedHostSource<'_>,
     providers: &[ProviderPlacement],
     preparation: crate::PreparationOptions,
     selected: &BuildEnvironment,
     live_functions: bool,
-    portable_audit: &std::cell::OnceCell<bool>,
 ) -> Result<Option<HeterogeneousPlan>> {
+    let (graph, weights) = (source.graph, source.weights);
     let (terminal, requested) = providers
         .split_last()
         .expect("ordered Host cover includes a completion slot");
@@ -268,7 +257,9 @@ fn plan_ordered_with_host_compiler_forks(
     // without requiring those providers to disable their standalone path.
     let source_eligible = || {
         if live_functions {
-            *portable_audit.get_or_init(|| audit_flat_host_source(graph, &selected.load_limits))
+            *source
+                .portable
+                .get_or_init(|| audit_flat_host_source(graph, &selected.load_limits))
         } else {
             crate::hetero::is_unprepared_region_source(graph)
         }
@@ -318,16 +309,7 @@ fn plan_ordered_with_host_compiler_forks(
             provider: compiler,
         })))
     };
-    let regions = match crate::hetero::discover_ordered_host_cover_with_compilers(
-        graph,
-        providers,
-        weights,
-        &selected.load_limits,
-        selected.model_path.as_deref(),
-        index,
-        terminal_kind,
-        &prepare,
-    ) {
+    let regions = match source.discover_with_compilers(providers, index, terminal_kind, &prepare) {
         Ok(Some(regions)) => regions,
         Ok(None)
         | Err(
@@ -385,49 +367,20 @@ fn plan_ordered_with_host_compiler_forks(
     }
 }
 
-pub(super) fn try_build_ordered_homogeneous_host_cover(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
-    providers: impl IntoIterator<Item = ProviderPlacement>,
-    mode: BuildPlacement,
-    selected: &BuildEnvironment,
-) -> Result<Option<SessionPlan>> {
-    // Neither the source nor the caller's expansion limits change between providers.
-    let audit = std::cell::OnceCell::new();
-    for provider in providers {
-        let mode = BuildPlacement {
-            selection: Selection::Ordered(provider.ep),
-            hetero_enabled: false,
-            ..mode
-        };
-        if let Some(session) = try_build_homogeneous_host_cover(
-            graph,
-            weights,
-            provider,
-            mode,
-            selected,
-            HomogeneousHostSearch::PreferWhole(&audit),
-        )? {
-            return Ok(Some(session));
-        }
-    }
-    Ok(None)
-}
-
-fn try_build_homogeneous_host_cover(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
+pub(super) fn try_build_homogeneous_host_cover(
+    source: &OrderedHostSource<'_>,
     provider: ProviderPlacement,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
     search: HomogeneousHostSearch<'_>,
 ) -> Result<Option<SessionPlan>> {
-    let prefer_whole = matches!(search, HomogeneousHostSearch::PreferWhole(_));
+    let (graph, weights) = (source.graph, source.weights);
+    let prefer_whole = matches!(search, HomogeneousHostSearch::PreferWhole);
     let Some(compiler) = provider.provider.host_region_compiler() else {
         return Ok(None);
     };
     if !allows_host_region_selection(mode, selected)
-        || !provider.provider.device_id().is_host_accessible()
+        || !crate::placement::allows_implicit_host_compiler(provider.provider.as_ref())
         || (!prefer_whole && compiler.automatic_host_fallback().is_none())
         || graph
             .nodes()
@@ -439,11 +392,11 @@ fn try_build_homogeneous_host_cover(
 
     let limits = &selected.load_limits;
     if nxrt_executor::contains_model_function_calls(graph) {
-        let HomogeneousHostSearch::PreferWhole(audit) = &search else {
+        let HomogeneousHostSearch::PreferWhole = &search else {
             return Ok(None);
         };
         if !crate::placement::compile_only_host_compiler(provider.provider.as_ref())
-            || !*audit.get_or_init(|| {
+            || !*source.portable.get_or_init(|| {
                 if graph.subgraphs().is_empty() {
                     audit_flat_host_source(graph, limits)
                 } else {
@@ -461,15 +414,7 @@ fn try_build_homogeneous_host_cover(
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
     let plan = if prefer_whole {
-        crate::hetero::plan_ordered_host_cover(
-            graph,
-            &mut providers,
-            weights,
-            limits,
-            path,
-            mode.preparation,
-            None,
-        )
+        source.plan(&mut providers, mode.preparation, None)
     } else {
         crate::hetero::plan_automatic_host_cover(
             graph,
@@ -502,8 +447,8 @@ fn try_build_homogeneous_host_cover(
     }
 }
 
-enum HomogeneousHostSearch<'a> {
-    PreferWhole(&'a std::cell::OnceCell<bool>),
+pub(super) enum HomogeneousHostSearch<'a> {
+    PreferWhole,
     Automatic(&'a mut bool),
 }
 
@@ -706,16 +651,19 @@ fn build_explicit_host_pair(
     // legalized for standalone kernels to enforce accelerator input limits.
     let check_limits = provider.device_type() != DeviceType::Cpu
         && crate::hetero::validate_execution_subset(&graph).is_ok();
-    let audit = if check_limits && has_live_functions {
+    let source = OrderedHostSource::new(
+        &graph,
+        &weights,
+        &selected.load_limits,
+        selected.model_path.as_deref(),
+    );
+    if check_limits && has_live_functions {
         crate::hetero::validate_portable_host_calls(&graph, &selected.load_limits)?;
-        std::cell::OnceCell::from(true)
-    } else {
-        if check_limits {
-            nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
-                .graph(&graph, 0)?;
-        }
-        std::cell::OnceCell::new()
-    };
+        source.portable.get_or_init(|| true);
+    } else if check_limits {
+        nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
+            .graph(&graph, 0)?;
+    }
     selected.execution_resources = crate::executor::bind_execution_resources(
         provider.as_ref(),
         &weights,
@@ -732,15 +680,13 @@ fn build_explicit_host_pair(
         },
     ];
     if let ControlFlow::Break(plan) = try_build_ordered_host_cover(
-        &graph,
-        &weights,
+        &source,
         &slots,
         &fallback,
         mode.preparation,
         mode.log_growing_symbols,
         &selected,
         false,
-        &audit,
     )? {
         return Ok(plan);
     }
@@ -765,12 +711,17 @@ pub(super) fn build_terminal_candidate(
         slot.provider.as_ref(),
         environment.placement_mode,
         &environment.selected,
-    ) && let Some(plan) = try_build_ordered_homogeneous_host_cover(
-        &graph,
-        &weights,
-        [slot.clone()],
+    ) && let Some(plan) = try_build_homogeneous_host_cover(
+        &OrderedHostSource::new(
+            &graph,
+            &weights,
+            &environment.selected.load_limits,
+            environment.selected.model_path.as_deref(),
+        ),
+        slot.clone(),
         environment.placement_mode,
         &environment.selected,
+        HomogeneousHostSearch::PreferWhole,
     )? {
         return Ok(plan);
     }
@@ -797,12 +748,17 @@ pub(super) fn build_with_placement(
         return build_whole_candidate(Arc::new(graph), weights, ep, environment, None);
     }
     let graph = Arc::new(graph);
+    let source = OrderedHostSource::new(
+        &graph,
+        &weights,
+        &environment.selected.load_limits,
+        environment.selected.model_path.as_deref(),
+    );
     let mut homogeneous_host_discovery_attempted = false;
     if !exclusive
         && !environment.placement_mode.hetero_enabled
         && let Some(exec) = try_build_homogeneous_host_cover(
-            &graph,
-            &weights,
+            &source,
             ProviderPlacement {
                 ep: EpId(0),
                 provider: ep.clone(),
@@ -860,15 +816,20 @@ pub(super) fn build_with_placement(
     } = environment;
     if single_host
         && may_plan_host_cover
-        && let Some(plan) = try_build_ordered_homogeneous_host_cover(
-            &graph,
-            &weights,
-            [ProviderPlacement {
+        && let Some(plan) = try_build_homogeneous_host_cover(
+            &OrderedHostSource::new(
+                &graph,
+                &weights,
+                &selected.load_limits,
+                selected.model_path.as_deref(),
+            ),
+            ProviderPlacement {
                 ep: EpId(0),
                 provider: ep.clone(),
-            }],
+            },
             placement_mode,
             &selected,
+            HomogeneousHostSearch::PreferWhole,
         )?
     {
         return Ok(plan);
@@ -1156,14 +1117,14 @@ impl CertifiedDevice<'_> {
 }
 
 pub(super) fn try_build_ordered_device_host_cover(
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
+    source: &OrderedHostSource<'_>,
     slots: &[ProviderPlacement],
     mode: BuildPlacement,
     selected: &BuildEnvironment,
     audit_function_cuts: bool,
     whole_declines: &[WholeProbe],
 ) -> Result<Option<SessionPlan>> {
+    let (graph, weights) = (source.graph, source.weights);
     if !mode.hetero_enabled || mode.require_cuda {
         return Ok(None);
     }
@@ -1185,10 +1146,9 @@ pub(super) fn try_build_ordered_device_host_cover(
     if audit_function_cuts
         && (!crate::hetero::is_unprepared_region_source(graph)
             || !crate::hetero::is_flat_host_region_source(graph)
-            || !crate::hetero::host_source_fits_function_expansion_budget(
-                graph,
-                &selected.load_limits,
-            ))
+            || !*source
+                .portable
+                .get_or_init(|| audit_flat_host_source(graph, &selected.load_limits)))
     {
         return Ok(None);
     }

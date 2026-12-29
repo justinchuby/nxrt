@@ -325,13 +325,19 @@ accounting, even when a Host compiler supplies a private executor. Verify and
 decode-inline contexts retain that allocation authority while preparing their
 own workspaces. This also applies when the terminal fallback compiles the root.
 
-A root decline keeps that candidate's existing coverage check; an accepted
-root that fails compilation is terminal. If no whole-provider probe wins,
-ordered placement can also accept a single closed Host offer covering the
-entire graph without a legacy whole-graph or standalone kernel. When no
-higher-priority region has been selected, a valid whole offer takes
-precedence over that provider's overlapping partial offers. With mixed
-placement enabled, the cover can also span configured EPs and the CPU
+After a root decline, check the same registration's closed Host offers.
+A complete cover can consist of one or several compatible regions, including
+when mixed placement is disabled. An exact whole offer takes priority over
+overlapping fragments. For private control-flow bodies only an exact whole
+offer qualifies. A complete cover wins before ordinary graph preparation or
+a later registration. If the offers are incomplete, the same provider can
+still prepare a private graph. An invalid claim or a failure to compile an
+accepted region ends selection.
+
+For a later mixed search the session retains incomplete offers from the
+original source by slot and provider identity. A compiler fork must supply
+its own offers. After another region has been retained, the session asks the
+provider about that precise cut. With mixed placement enabled, the cover can also span configured EPs and the CPU
 fallback. By default a provider must offer ordinary source work as a
 closed region. Only providers that explicitly return an independent kernel
 registry from `independent_regions` can also offer standalone source nodes.
@@ -542,13 +548,11 @@ Explicit node-ID pins can constrain these Host covers in the original source
 coordinates. Pins based on structure retain their compatibility path because
 they may match nodes introduced by expansion. With mixed placement disabled,
 one effective compile-only Host pin can select a complete cover on that owner.
-Ordinary ordered placement can also use those closed Host offers after
-whole-provider probes decline, when all requested providers are compile-only
-Host compilers and mixed placement is enabled.
-With mixed placement disabled, the ordered retry can still select multiple
-closed offers from one compile-only Host provider. The same cumulative
-expansion proof is reused across provider trials on that source, but offers
-from different providers never combine.
+Ordered placement checks each eligible compiler's complete cover in its
+own turn. It shares the cumulative expansion proof across trials on the
+same source. With mixed placement enabled, eligible compile-only Host
+compilers can also combine closed offers after all single-owner attempts
+decline.
 A sole compile-only Host provider with no configured fallback can offer
 a complete cover directly on the original source, including custom domains
 and audited live calls. This works with or without mixed placement. An
@@ -1420,11 +1424,9 @@ CPU fallback needs no quota. A compiled plugin region rejects missing or
 replacement resources, even in the same memory domain. To change arenas,
 build a new plan from the source graph.
 
-For an ordered list of explicitly configured Host compilers, the session
-tries the normal whole-provider candidates first. If they decline, eligible
-graphs with fixed ports can use a complete compiled Host cover in the caller's provider
-order before the legacy leaf planner is considered. This explicit order does
-not use the automatic Host-offer cost cutoff. Compile failures are not retried.
+Explicitly ordered Host compilers can cover the source on their own or
+contribute regions to an eligible mixed plan before standalone placement.
+Explicit order bypasses the automatic Host-offer cost cutoff.
 In both automatic and explicit Host covers, a crossing borrows the producer's
 immutable buffer when either Host compiler certifies sharing with the exact
 peer. The planner excludes those edges from transfer cost and rechecks the

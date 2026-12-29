@@ -1114,82 +1114,120 @@ pub(crate) fn plan_automatic_host_cover(
 pub(crate) type PrepareHostFallback<'a> =
     dyn Fn() -> Result<Option<Arc<dyn ExecutionProvider>>> + 'a;
 
-pub(crate) fn plan_ordered_host_cover(
-    graph: &Arc<Graph>,
-    providers: &mut [ProviderPlacement],
-    weights: &Arc<WeightStore>,
-    limits: &OnnxLoadLimits,
-    model_path: Option<&Path>,
-    preparation: crate::PreparationOptions,
-    compile_fallback: Option<(HostTerminal, &PrepareHostFallback<'_>)>,
-) -> Result<Option<HeterogeneousPlan>> {
-    if !graph.subgraphs().is_empty()
-        && compile_fallback.is_none()
-        && let [provider] = providers
-    {
-        validate_source_for_whole_host_region(graph, std::slice::from_ref(provider), limits)?;
-        require_host_region_compiler(provider)?;
-        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let offers =
-            SourceRegionClaim::query(provider.provider.as_ref(), graph, &resolver, model_path)?;
-        let cache = source_view_cache(graph)?;
-        let view = nxrt_ir::GraphView::new(graph, &cache);
-        let ports = OrtGraphView::new(&view);
-        if let Some(offer) = offers
-            .into_iter()
-            .find(|offer| ports.classify_boundary(offer) == SourceBoundary::ExactWhole)
-        {
-            let region = compiled_host_partition(provider, offer, None);
-            return bind_discovered_host_cover(
-                graph,
-                vec![region],
-                providers,
-                weights,
-                model_path,
-                Some(preparation),
-            )
-            .map(Some);
+/// One selection owns one immutable source, initializer resolver and model
+/// path. Reuse only the original, unseeded offers of each registration.
+pub(crate) struct OrderedHostSource<'g> {
+    pub(super) graph: &'g Arc<Graph>,
+    pub(super) weights: &'g Arc<WeightStore>,
+    limits: &'g OnnxLoadLimits,
+    model_path: Option<&'g Path>,
+    pub(super) portable: std::cell::OnceCell<bool>,
+    batches: Vec<std::cell::OnceCell<HostBatch>>,
+}
+
+struct HostBatch {
+    owner: Arc<dyn ExecutionProvider>,
+    offers: ClosedHostOffers,
+}
+
+impl<'g> OrderedHostSource<'g> {
+    pub(crate) fn new(
+        graph: &'g Arc<Graph>,
+        weights: &'g Arc<WeightStore>,
+        limits: &'g OnnxLoadLimits,
+        model_path: Option<&'g Path>,
+    ) -> Self {
+        Self {
+            graph,
+            weights,
+            limits,
+            model_path,
+            portable: Default::default(),
+            batches: Vec::new(),
         }
-        return Ok(None);
     }
-    let Some(regions) = discover_host_cover_with_fallback(
-        graph,
-        providers,
-        weights,
-        limits,
-        model_path,
-        HostOfferMode::PreferWhole,
-        compile_fallback,
-    )?
-    else {
-        return Ok(None);
-    };
-    if !regions.iter().any(Partition::is_compiled_host) {
-        // A standalone split can be authoritative only if this search
-        // considered the same source and every earlier provider's leaves.
-        // A compiler decline does not rule out that provider's kernels.
-        let Some((_, requested)) = providers.split_last() else {
+
+    pub(super) fn with_requested_slots(mut self, count: usize) -> Self {
+        self.batches.resize_with(count, Default::default);
+        self
+    }
+
+    pub(crate) fn plan(
+        &self,
+        providers: &mut [ProviderPlacement],
+        preparation: crate::PreparationOptions,
+        compile_fallback: Option<(HostTerminal, &PrepareHostFallback<'_>)>,
+    ) -> Result<Option<HeterogeneousPlan>> {
+        let (graph, weights, limits, model_path) =
+            (self.graph, self.weights, self.limits, self.model_path);
+        if !graph.subgraphs().is_empty()
+            && compile_fallback.is_none()
+            && let [provider] = providers
+        {
+            validate_source_for_whole_host_region(graph, std::slice::from_ref(provider), limits)?;
+            require_host_region_compiler(provider)?;
+            let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+            let offers =
+                SourceRegionClaim::query(provider.provider.as_ref(), graph, &resolver, model_path)?;
+            let cache = source_view_cache(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let ports = OrtGraphView::new(&view);
+            if let Some(offer) = offers
+                .into_iter()
+                .find(|offer| ports.classify_boundary(offer) == SourceBoundary::ExactWhole)
+            {
+                let region = compiled_host_partition(provider, offer, None);
+                return bind_discovered_host_cover(
+                    graph,
+                    vec![region],
+                    providers,
+                    weights,
+                    model_path,
+                    Some(preparation),
+                )
+                .map(Some);
+            }
+            return Ok(None);
+        }
+        let Some(regions) = discover_host_cover_with_fallback(
+            graph,
+            providers,
+            weights,
+            limits,
+            model_path,
+            HostOfferMode::PreferWhole(&self.batches),
+            compile_fallback,
+        )?
+        else {
             return Ok(None);
         };
-        if compile_fallback.is_none()
-            || !spans_providers(&regions)
-            || nxrt_executor::contains_model_function_calls(graph)
-            || !preserves_standalone_order(requested)
-        {
-            return Ok(None);
+        if !regions.iter().any(Partition::is_compiled_host) {
+            // A standalone split can be authoritative only if this search
+            // considered the same source and every earlier provider's leaves.
+            // A compiler decline does not rule out that provider's kernels.
+            let Some((_, requested)) = providers.split_last() else {
+                return Ok(None);
+            };
+            if compile_fallback.is_none()
+                || !spans_providers(&regions)
+                || nxrt_executor::contains_model_function_calls(graph)
+                || !preserves_standalone_order(requested)
+            {
+                return Ok(None);
+            }
+            validate_execution_subset(graph)?;
+            return select_placement_regions(graph, regions, providers).map(Some);
         }
-        validate_execution_subset(graph)?;
-        return select_placement_regions(graph, regions, providers).map(Some);
+        bind_discovered_host_cover(
+            graph,
+            regions,
+            providers,
+            weights,
+            model_path,
+            Some(preparation),
+        )
+        .map(Some)
     }
-    bind_discovered_host_cover(
-        graph,
-        regions,
-        providers,
-        weights,
-        model_path,
-        Some(preparation),
-    )
-    .map(Some)
 }
 
 pub(super) fn bind_discovered_host_cover(
@@ -1216,7 +1254,7 @@ fn discover_host_cover_with_fallback(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
-    mode: HostOfferMode,
+    mode: HostOfferMode<'_>,
     compile_fallback: Option<(HostTerminal, &PrepareHostFallback<'_>)>,
 ) -> Result<Option<Vec<Partition>>> {
     let prepared = std::cell::OnceCell::new();
@@ -1300,33 +1338,28 @@ enum HostCandidatePreparation<'a, 'b> {
     },
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Ordered discovery binds source, limits, and the lazy compiler boundary"
-)]
-pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
-    graph: &Graph,
-    providers: &'a [ProviderPlacement],
-    weights: &WeightStore,
-    limits: &OnnxLoadLimits,
-    model_path: Option<&Path>,
-    first_fork: usize,
-    terminal: Option<HostTerminal>,
-    prepare: &PrepareRequestedHost<'a>,
-) -> Result<Option<Vec<Partition>>> {
-    discover_host_region_cover(
-        graph,
-        providers,
-        weights,
-        limits,
-        model_path,
-        HostOfferMode::PreferWhole,
-        Some(HostCandidatePreparation::Requested {
-            first_fork,
-            terminal,
-            prepare,
-        }),
-    )
+impl OrderedHostSource<'_> {
+    pub(super) fn discover_with_compilers<'a>(
+        &self,
+        providers: &'a [ProviderPlacement],
+        first_fork: usize,
+        terminal: Option<HostTerminal>,
+        prepare: &PrepareRequestedHost<'a>,
+    ) -> Result<Option<Vec<Partition>>> {
+        discover_host_region_cover(
+            self.graph,
+            providers,
+            self.weights,
+            self.limits,
+            self.model_path,
+            HostOfferMode::PreferWhole(&self.batches),
+            Some(HostCandidatePreparation::Requested {
+                first_fork,
+                terminal,
+                prepare,
+            }),
+        )
+    }
 }
 
 fn discover_host_region_cover<'a>(
@@ -1335,7 +1368,7 @@ fn discover_host_region_cover<'a>(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
-    mode: HostOfferMode,
+    mode: HostOfferMode<'_>,
     prepare: Option<HostCandidatePreparation<'a, '_>>,
 ) -> Result<Option<Vec<Partition>>> {
     validate_source_for_host_regions(graph, providers, limits)?;
@@ -2356,15 +2389,9 @@ impl SessionPlan {
             // An all-Host assignment does not depend on any Device's
             // negotiation for independent Compile batches.
             let mut candidates = [host.clone()];
-            return match plan_ordered_host_cover(
-                graph,
-                &mut candidates,
-                weights,
-                build.limits,
-                build.model_path,
-                build.preparation,
-                None,
-            ) {
+            return match OrderedHostSource::new(graph, weights, build.limits, build.model_path)
+                .plan(&mut candidates, build.preparation, None)
+            {
                 Ok(Some(plan)) if plan.is_compiled_host_cover() => {
                     Ok(visit(plan)?.keep_searching())
                 }
@@ -5260,16 +5287,42 @@ impl PriorityRegionSelection<'_> {
 }
 
 #[derive(Clone, Copy)]
-enum HostOfferMode {
+enum HostOfferMode<'a> {
     All,
     Automatic,
-    PreferWhole,
+    PreferWhole(&'a [std::cell::OnceCell<HostBatch>]),
 }
 
 struct HostOfferDiscovery<'a> {
     initializers: &'a dyn nxrt_ir::graph_rewrite::InitializerResolver,
     model_path: Option<&'a Path>,
-    mode: HostOfferMode,
+    mode: HostOfferMode<'a>,
+}
+
+impl HostOfferDiscovery<'_> {
+    fn query(
+        &self,
+        graph: &Graph,
+        slot: &ProviderPlacement,
+        retained: &[&[NodeId]],
+    ) -> Result<Vec<SourceRegionClaim>> {
+        if let HostOfferMode::PreferWhole(batches) = self.mode
+            && retained.is_empty()
+            && let Some(saved) = batches
+                .get(slot.ep.0 as usize)
+                .and_then(std::cell::OnceCell::get)
+            && Arc::ptr_eq(&saved.owner, &slot.provider)
+        {
+            return Ok(saved.offers.0.clone());
+        }
+        Ok(SourceRegionClaim::query_with_retained_regions(
+            slot.provider.as_ref(),
+            graph,
+            self.initializers,
+            self.model_path,
+            retained,
+        )?)
+    }
 }
 
 /// Validate the ordered offers once before greedy selection and recovery.
@@ -5434,12 +5487,7 @@ fn recover_priority_host_cover(
             continue;
         }
         let compiler = require_host_region_compiler(batch.slot)?;
-        let mut claims = SourceRegionClaim::query(
-            batch.slot.provider.as_ref(),
-            graph,
-            discovery.initializers,
-            discovery.model_path,
-        )?;
+        let mut claims = discovery.query(graph, batch.slot, &[])?;
         if matches!(discovery.mode, HostOfferMode::Automatic) {
             claims.retain(|offer| compiler.prefers_automatic_host_offer(graph, offer));
         }
@@ -5648,7 +5696,7 @@ fn select_priority_regions<'a>(
     .then(Vec::new);
     let ordered_host_discovery = host_discovery
         .as_ref()
-        .is_some_and(|discovery| matches!(discovery.mode, HostOfferMode::PreferWhole));
+        .is_some_and(|discovery| matches!(discovery.mode, HostOfferMode::PreferWhole(_)));
     let mut retained_requested_fork = false;
     let mut standalone_completion = None;
     for (index, slot) in providers.iter().enumerate() {
@@ -5761,13 +5809,7 @@ fn select_priority_regions<'a>(
             let mut offers = if skip_exclusive {
                 Vec::new()
             } else {
-                SourceRegionClaim::query_with_retained_regions(
-                    slot.provider.as_ref(),
-                    graph,
-                    discovery.initializers,
-                    discovery.model_path,
-                    &retained,
-                )?
+                discovery.query(graph, slot, &retained)?
             };
             if matches!(discovery.mode, HostOfferMode::Automatic)
                 && let Some(compiler) = slot.provider.host_region_compiler()
@@ -5855,7 +5897,20 @@ fn select_priority_regions<'a>(
             if covered.len() < graph.num_nodes()
                 && let Some(batches) = &mut recovery_batches
             {
-                if !skip_exclusive && !require_complete {
+                // Retain only incomplete single-provider answers for a later
+                // mixed search. Move the batch, leaving whole winners and
+                // residual queries free of any cache copy.
+                if providers.len() == 1
+                    && unseeded
+                    && !skip_exclusive
+                    && let HostOfferMode::PreferWhole(saved) = discovery.mode
+                    && let Some(batch) = saved.get(slot.ep.0 as usize)
+                {
+                    batch.get_or_init(|| HostBatch {
+                        owner: slot.provider.clone(),
+                        offers,
+                    });
+                } else if !skip_exclusive && !require_complete {
                     batches.push(HostRecoveryBatch {
                         slot,
                         unseeded_offers: unseeded.then_some(offers),
