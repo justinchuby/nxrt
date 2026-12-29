@@ -263,6 +263,14 @@ declared types, and the output stays in FP16. This mode still enforces
 operator precision requirements, including the GroupNormalization stash.
 Mixed output types are unsupported.
 
+For FP32 GroupNormalization inputs with no explicit `stash_type`, setting
+both `ep.ane.allow_fp16_compute=1` and `ep.ane.allow_fp16_group_norm=1`
+opts into FP16 group statistics and affine arithmetic. This reduces the
+default FP32 statistics precision and can change generated outputs. Leave
+the second option off to require the ONNX default. Explicit stash types
+remain binding. The option changes only the private compilation graph,
+including dynamic shape specializations.
+
 For symbolic inputs, discovery checks a private graph at unit extents. Graphs
 that cannot be specialized at those extents need fixed session dimensions.
 The plugin binds actual positive input extents and validates shared symbols
