@@ -1,0 +1,81 @@
+# Playground showcase
+
+Under [Mobile #6381](https://github.com/justinchuby/nxrt/issues/6381) and
+[Playground #6386](https://github.com/justinchuby/nxrt/issues/6386), the
+question for each demo is what someone can do locally after one download.
+Use the [working examples](README.md#try-playground) today. Only expose a
+new example after both apps can actually run its pinned model.
+
+## What to show next
+
+| Experience | Interaction and visible result | Acceptance beyond successful loading |
+| --- | --- | --- |
+| Decisions | Edit one support ticket. Route it to a team, estimate urgency and check whether it asks for a refund. | Compare distributions, expected score and yes probability with the reference. Change a detail and rerun. |
+| Text to speech | Type a sentence, choose a bundled licensed voice and hear the first audio while later chunks run. | Compare phoneme IDs and PCM against reference fixtures. Check sample rate, clipping, interruption, headphone changes and replay. |
+| Multimodal chat | Pick a photo, ask about an object, then ask about its color without attaching again. | Include a counterexample with the same class label and a different color. Reuse image features for follow-ups. Clear them when the image or conversation changes. |
+| Music generation | Pick a seed, duration and musical description. Generate a short original instrumental loop locally. | Validate codec frame count, waveform duration and a deterministic short reference. Stop mid-generation and verify no further PCM is queued. |
+| Text to image | Change a prompt while holding the seed fixed. Show denoising progress and the final picture. | Compare the initial latent, one scheduler step and decoded output with reference tolerances. Verify memory admission before loading the largest stage. |
+| Segmentation | U²-Net already highlights the main subject. Next let the user point at one of two objects. | Use a promptable model for point selection. Reuse its image embedding when the point moves. |
+| Speech recognition | NeMo already transcribes English. Next feed the final transcript into the decision example with explicit user confirmation. | Keep interim transcripts separate from the final input. Test silence and cancellation as well as the sample. |
+
+The current Kolam example generates unconditioned patterns. The photo-to-story
+example sends a label to TinyStories. Neither exercises an image-conditioned
+language decoder or a diffusion pipeline.
+
+## Decision example first
+
+[Tiny-Jev](https://huggingface.co/lostargon/Tiny-Jev/tree/62449fb3272d68fb8c8fe8a33082566643a76d0b)
+has a Qwen3 backbone and a scalar head. Its publisher provides safetensors and
+[custom Python](https://huggingface.co/lostargon/Tiny-Jev/blob/62449fb3272d68fb8c8fe8a33082566643a76d0b/modeling_tiny_jev.py).
+Convert the weights on a trusted build host. Ship a data-only
+`.nxrtpackage` with the graph, tokenizer, ordered criteria, template,
+temperature convention, licenses and reference cases. Never execute downloaded
+Python on a phone. Test a smaller weight format against the original distribution
+before promoting it. A matching winning label alone can hide calibration drift.
+
+```text
+ticket + question + ordered options
+     ↓ tokenizer and per-option cue positions
+input_ids, attention_mask, opt_positions, opt_mask
+     ↓ one forward pass over the complete input
+Qwen3 hidden states → gather → layer norm → scalar head
+     ↓ apply temperature once → mask padding → softmax over valid options
+probabilities → Choice | Score | Noul
+```
+
+- Preserve option order and the exact template. The reference indexes the last
+  cue token immediately before each option marker. Compare IDs and positions
+  before comparing logits. Reject an empty option set or a question whose
+  fixed text exceeds the context. When necessary trim the state only, retaining
+  the reference head and tail split. Never drop a criterion silently.
+- **Choice** shows the highest probability and every alternative. **Score**
+  computes the expected zero-based ordinal index. **Noul** evaluates the
+  ordered pair no, yes and returns the second probability. Show uncertainty
+  and let users decide whether to act. Never route a real ticket automatically.
+- Start with one question. Add batched questions over one state and check that
+  padding cannot win or alter the answer. Include a negated claim, reordered
+  options and an overlong state. Measure peak memory and complete decision
+  latency including tokenization. No token generation loop is required.
+
+## Shared boundaries
+
+```text
+SwiftUI / Compose      input, previews, follow-ups, stop, playback
+         ↓
+Example or add-on      tokenizer, transforms, workflow, output interpretation
+         ↓
+SDK                    ModelSource → verified install → lease
+                       admission → sessions and state → release
+         ↓
+Execution provider     local kernels and device storage
+```
+
+Keep task names out of the core runtime. Share a bounded PCM sink between
+speech and music. Keep their tokenizers, synthesis and codecs independent.
+For large multi-stage models, measure coexistence before keeping sessions
+resident. Allow stage-by-stage loading and release when the device is tight.
+The host owns cancellation and discards stale callbacks on backgrounding.
+Report time to first playable audio or visible result, complete time, peak
+memory, downloaded bytes and actual provider. Qualify physical devices
+separately from simulators. A failed admission should identify the limiting
+resource before asking for another download.

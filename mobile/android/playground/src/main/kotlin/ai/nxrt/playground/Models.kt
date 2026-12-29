@@ -422,6 +422,12 @@ internal fun Models(lifecycle: Lifecycle) {
     val speech = remember {
         HubArtifact(context.assets.open("nemo.json").bufferedReader().use { it.readText() }, 30_000_000)
     }
+    val kolam = remember {
+        HubArtifact(context.assets.open("kolam.json").bufferedReader().use { it.readText() }, 3_000_000)
+    }
+    val segment = remember {
+        HubArtifact(context.assets.open("u2netp.json").bufferedReader().use { it.readText() }, 5_000_000)
+    }
     val vision = remember {
         HubArtifact(context.assets.open("mobilenet.json").bufferedReader().use { it.readText() }, 16_000_000)
     }
@@ -782,6 +788,12 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot.source == speech.url.toString()) {
                 key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
+            if (slot.source == kolam.url.toString()) {
+                key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
+            }
+            if (slot.source == segment.url.toString()) {
+                key(slot.root) { SegmentLab(segment, slot.root, lifecycle, idle) { useModel(slot, it) } }
+            }
             if (slot.source == vision.url.toString()) {
                 key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
@@ -966,6 +978,12 @@ internal fun Models(lifecycle: Lifecycle) {
             Text("Photo classification", style = MaterialTheme.typography.titleMedium)
             Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
             Button({ start { refresh(library.install(vision, null)) } }, enabled = idle) { Text("Download MobileNetV2") }
+            Text("Image generation", style = MaterialTheme.typography.titleMedium)
+            Text("ai-journey-india/kolam-kala-dcgan · 2.2 MB · MIT")
+            Button({ start { refresh(library.install(kolam, null)) } }, enabled = idle) { Text("Download Kolam Kala") }
+            Text("Foreground segmentation", style = MaterialTheme.typography.titleMedium)
+            Text("nfa04/u2netp-onnx · 4.6 MB · Apache-2.0")
+            Button({ start { refresh(library.install(segment, null)) } }, enabled = idle) { Text("Download U²-Net") }
             Text("English transcription", style = MaterialTheme.typography.titleMedium)
             Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
             Button({ start { refresh(library.install(speech, null)) } }, enabled = idle) { Text("Download NeMo") }

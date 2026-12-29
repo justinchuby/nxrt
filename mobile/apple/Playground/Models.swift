@@ -752,6 +752,18 @@ struct Models: View {
         }
       }
     }
+    if let pin = KolamLab.pin {
+      Section("Image generation") {
+        Text("ai-journey-india/kolam-kala-dcgan · 2.2 MB · MIT")
+        Button("Download Kolam Kala") { start { try await download(pin) } }
+      }
+    }
+    if let pin = SegmentLab.pin {
+      Section("Foreground segmentation") {
+        Text("nfa04/u2netp-onnx · 4.6 MB · Apache-2.0")
+        Button("Download U²-Net") { start { try await download(pin) } }
+      }
+    }
     if let pin = SpeechLab.pin {
       Section("English transcription") {
         Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
@@ -925,6 +937,14 @@ struct Models: View {
     if let pin = SpeechLab.pin, entry.source == pin.url {
       SpeechLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
                 start: { useModel(entry, $0) }, control: $speechControl)
+    }
+    if let pin = KolamLab.pin, entry.source == pin.url {
+      KolamLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+        .id(entry.id)
+    }
+    if let pin = SegmentLab.pin, entry.source == pin.url {
+      SegmentLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+        .id(entry.id)
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
       PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
