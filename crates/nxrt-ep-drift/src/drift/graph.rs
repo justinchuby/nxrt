@@ -18751,6 +18751,50 @@ fn metal_bool_feed_updates_an_odd_byte_view() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let (n, m, d, v) = (1026, 1030, 132, 156);
+    let [q, k, value, y] = [[1, 4, n, d], [1, 2, m, d], [1, 2, m, v], [1, 4, n, v]]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    g.set_inputs(vec![q, k, value]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(value)],
+        vec![y],
+    ));
+    // The final Q/K channel sets the logit. Each value lane carries
+    // the key sign scaled by a distinct factor within its own KV head.
+    let sign = |row: usize| if row.is_multiple_of(2) { 1.0f32 } else { -1.0 };
+    let mut q = vec![0.; 4 * n * d];
+    let mut k = vec![0.; 2 * m * d];
+    for (i, row) in q.chunks_exact_mut(d).enumerate() {
+        row[d - 1] = sign(i) * (d as f32).sqrt();
+    }
+    for (i, row) in k.chunks_exact_mut(d).enumerate() {
+        row[d - 1] = sign(i) * sign(i / m);
+    }
+    let factor = |h: usize, c: usize| (h * v + c + 1) as f32 / (2 * v) as f32;
+    let values = (0..2 * m * v)
+        .map(|i| sign(i / v) * factor(i / v / m, i % v))
+        .collect::<Vec<_>>();
+    let out = run_static_metal(&g, &[&q, &k, &values])?;
+    for (i, actual) in out.into_iter().enumerate() {
+        let h = i / v / n / 2;
+        let expected = sign(i / v) * sign(h) * factor(h, i % v) * 1.0f32.tanh();
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "lane {i}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn run_static_metal(g: &Graph, data: &[&[f32]]) -> anyhow::Result<Vec<f32>> {
     run_typed_metal(g, data, DataType::Float32, f32::NAN)

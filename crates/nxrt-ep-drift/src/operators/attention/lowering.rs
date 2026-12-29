@@ -1812,10 +1812,40 @@ MAIN_FUNCTION($0) {{
     Ok(reduced[0].clone())
 }
 
-/// Single-dispatch FlashAttention-2 prefill kernel for multi-query Metal
+// A dense BHWC port normally strides over every key between consecutive
+// channel slices. For paired queries spanning at least one full SIMD stripe,
+// put the four FP32 lanes read together on the last axis. Neighboring lanes
+// then read adjacent vectors. The logical order stays [kv_head, key, channel].
+fn dense_prefill_layout(
+    rows: u32,
+    heads: i32,
+    keys: i32,
+    depth: i32,
+    vd: i32,
+) -> Option<[[i32; 4]; 2]> {
+    if rows != 2 || depth.min(vd) < 32 * 4 || depth % 4 != 0 || vd % 4 != 0 {
+        return None;
+    }
+    let tokens = heads.checked_mul(keys)?;
+    Some([depth, vd].map(|width| [1, tokens, width / 4, 4]))
+}
+
+#[test]
+fn dense_prefill_vectors_keep_key_and_value_widths_independent() {
+    assert_eq!(
+        dense_prefill_layout(2, 3, 1024, 132, 512),
+        Some([[1, 3072, 33, 4], [1, 3072, 128, 4]])
+    );
+    assert!(dense_prefill_layout(1, 1, 1024, 512, 512).is_none());
+    assert!(dense_prefill_layout(2, 1, 1024, 124, 128).is_none());
+    assert!(dense_prefill_layout(2, 1, 1024, 128, 129).is_none());
+    assert!(dense_prefill_layout(2, 2, i32::MAX, 512, 512).is_none());
+}
+
+/// FlashAttention-2 prefill kernel for multi-query Metal
 /// attention (`queries >= 4`, `depth <= 512`, `vd <= 512`).
 ///
-/// Each 128-thread workgroup runs 4 simdgroups (1 simdgroup = 1 query row,
+/// Each 128-thread workgroup runs 4 simdgroups (one or two rows per group,
 /// sharing L1 K/V cache across adjacent queries) with online softmax in
 /// registers, zero threadgroup memory, zero workgroup barriers, zero O(S*K)
 /// score matrix DRAM traffic, and 16-key tile skipping on bool/causal masks.
@@ -1892,18 +1922,35 @@ pub(crate) fn score_softmax_value_prefill(
     // FP32 overflow on large finite Q/K magnitudes with small scale.
     let half_scale_lit = literal(scale.sqrt());
 
-    let read_key = match flat_key {
-        Some((_, storage)) => {
-            flat_cache_read("key", &format!("kh * {keys} + t"), "s", depth, storage)
-        }
-        None => "args.key.Read(t, kh, s, 0)".into(),
+    // Adjacent dense queries visit identical K/V rows. Unroll them together
+    // so each SIMD group can reuse both loads without changing reduction order.
+    let rows = if mask.is_none()
+        && !causal
+        && flat_key.is_none()
+        && flat_value.is_none()
+        && queries >= 1024
+        && queries % 2 == 0
+        && keys >= 1024
+    {
+        2
+    } else {
+        1
     };
-    let read_value = match flat_value {
-        Some((_, storage)) => {
-            flat_cache_read("value", &format!("kh * {keys} + t"), "s", vd, storage)
-        }
-        None => "args.value.Read(t, kh, s, 0)".into(),
+    let layout = dense_prefill_layout(rows, kv_heads, keys, depth, vd);
+    let (key, value) = if let Some([k, v]) = layout {
+        (builder.reshape(&key, k)?, builder.reshape(&value, v)?)
+    } else {
+        (key, value)
     };
+    let read = |name: &str, width, cache: Option<([i32; 4], super::FlatCache)>| match cache {
+        Some((_, storage)) => {
+            flat_cache_read(name, &format!("kh * {keys} + t"), "s", width, storage)
+        }
+        None if layout.is_some() => format!("args.{name}.Read(s, kh * {keys} + t, 0, 0)"),
+        None => format!("args.{name}.Read(t, kh, s, 0)"),
+    };
+    let read_key = read("key", depth, flat_key);
+    let read_value = read("value", vd, flat_value);
 
     let (tile_loop_bound, tile_mask_build) = if let Some((_, mh, mq)) = mask {
         let mh_expr = if mh == 1 { "0" } else { "head" };
@@ -1948,20 +1995,6 @@ pub(crate) fn score_softmax_value_prefill(
         )
     };
 
-    // Adjacent dense queries visit identical K/V rows. Unroll them together
-    // so each SIMD group can reuse both loads without changing reduction order.
-    let rows = if mask.is_none()
-        && !causal
-        && flat_key.is_none()
-        && flat_value.is_none()
-        && queries >= 1024
-        && queries % 2 == 0
-        && keys >= 1024
-    {
-        2
-    } else {
-        1
-    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
