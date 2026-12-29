@@ -36,7 +36,137 @@ impl PendingNativePrefix {
     }
 }
 
+type BlockKeys = (Vec<(usize, nxrt_kv::PrefixBlockHash)>, Option<String>);
+
+/// Hash the prompt at most once, and only if a block could improve on
+/// the preferred checkpoint or the turn needs a publication key.
+pub(super) struct PromptBlocks<'a> {
+    store: Arc<nxrt_kv::TieredPrefixStore>,
+    scope: Option<crate::PrefixCacheScope>,
+    tokens: &'a [TokenId],
+    keys: std::cell::OnceCell<BlockKeys>,
+}
+
+impl<'a> PromptBlocks<'a> {
+    pub(super) fn new(
+        store: Arc<nxrt_kv::TieredPrefixStore>,
+        scope: Option<crate::PrefixCacheScope>,
+        tokens: &'a [TokenId],
+    ) -> Self {
+        Self {
+            store,
+            scope,
+            tokens,
+            keys: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn keys(
+        &self,
+        native: &mut crate::native_decode::NativeDecodeSession,
+        model: crate::native_decode::TieredPrefixIdentity,
+    ) -> &BlockKeys {
+        self.keys.get_or_init(|| {
+            native.tiered_prefix_block_chain(
+                model,
+                self.scope,
+                self.tokens,
+                self.store.block_tokens(),
+            )
+        })
+    }
+
+    /// Search only (floor, ceiling]. The two searches around a radix
+    /// candidate must never read a block twice, even on rejection.
+    fn restore(
+        &self,
+        engine: &mut Engine,
+        turn: &mut NativeDecoderTurnParticipant,
+        floor: usize,
+        ceiling: usize,
+    ) -> anyhow::Result<Option<usize>> {
+        let store = &self.store;
+        let width = store.block_tokens();
+        if ceiling / width <= floor / width {
+            return Ok(None);
+        }
+        let native = engine
+            .native_session
+            .as_mut()
+            .context("Native prefix search lost the decoder, reload the model")?;
+        let (chain, sidecar_sig) = self.keys(native, engine.tiered_prefix_identity);
+        let end = chain.partition_point(|(len, _)| *len <= ceiling);
+        for (block, tier) in store.prefix_candidates(&chain[..end], floor, sidecar_sig.as_deref()) {
+            let matched = block.token_len;
+            let append_undo = match &mut turn.baseline {
+                NativeTurnBaseline::PreservedPrefix { host_past, .. } => host_past.as_mut(),
+                _ => None,
+            };
+            match native.import_tiered_prefix_block(&block, self.scope, append_undo) {
+                Ok(()) => {
+                    native.bind_logical_state(turn.identity)?;
+                    store.record_restored_tokens(matched);
+                    tracing::info!(
+                        matched_tokens = matched,
+                        search_tokens = self.tokens.len(),
+                        ?tier,
+                        "restored tiered RAM/SSD prefix checkpoint"
+                    );
+                    return Ok(Some(matched));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        matched_tokens = matched,
+                        error = %err,
+                        "tiered prefix rejected, trying a shorter cut"
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl Engine {
+    pub(super) fn restore_prompt_prefix(
+        &mut self,
+        turn: &mut NativeDecoderTurnParticipant,
+        live: usize,
+        radix: Option<Arc<NativePrefixSnapshot>>,
+        blocks: Option<&PromptBlocks<'_>>,
+    ) -> anyhow::Result<usize> {
+        let radix = radix.filter(|hit| hit.snapshot.len() > live);
+        let best = radix.as_ref().map_or(live, |hit| hit.snapshot.len());
+        if let Some(search) = blocks
+            && let Some(len) =
+                search.restore(self, turn, best, search.tokens.len().saturating_sub(1))?
+        {
+            return Ok(len);
+        }
+        if let Some(snapshot) = radix {
+            if !turn.admit_prefix_restore(self)? {
+                // The index match could not be installed. Release its pin
+                // before a RAM/SSD reader asks for Host space. A block at
+                // the same length can have a cheaper rollback strategy.
+                drop(snapshot);
+                if let Some(search) = blocks {
+                    return Ok(search.restore(self, turn, live, best)?.unwrap_or(live));
+                }
+                return Ok(live);
+            }
+            let native = self
+                .native_session
+                .as_mut()
+                .context("Native prefix restore lost the decoder, reload the model")?;
+            native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
+                .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
+            self.native_recurrent_prefix_stats.hits += 1;
+            self.native_recurrent_prefix_stats.restored_tokens += best as u64;
+            return Ok(best);
+        }
+        Ok(live)
+    }
+
     pub(super) fn publish_connector(&mut self, id: SessionId) {
         if !self.connector.is_active()
             || !self.prefix_reuse_permitted()
@@ -361,7 +491,7 @@ impl Engine {
                     "Native semantic prefix snapshot differs in length, loaded artifact or conditioning source; discard the cache before retrying"
                 );
                 saved = restored;
-                if !preserve_inherited_state && restored > resume_from {
+                if !preserve_inherited_state {
                     radix = Some(snapshot);
                 }
             }
@@ -395,92 +525,41 @@ impl Engine {
             resume_from = native.restore_connector(model, fetch)?;
         }
 
-        // A semantic cut must still be reachable by forward evaluation.
-        // Block chains leave their last input row for logits, so include
-        // exactly one row past that cut. Skip hashing for a guaranteed miss.
-        let best = radix.as_ref().map_or(resume_from, |hit| hit.snapshot.len());
+        // Leave one prompt row after the search boundary for logits.
         let limit = semantic_end.unwrap_or(prompt_tokens.len().saturating_sub(1));
-        if !options.cold_start
-            && !(semantic_end.is_some() && preserve_inherited_state)
-            && let Some(store) = self.reusable_tiered_prefix_store()?
-            && limit / store.block_tokens() > best / store.block_tokens()
+        let store = if !options.cold_start && !(semantic_end.is_some() && preserve_inherited_state)
         {
-            let (chain, sidecar_sig) = {
-                let native = self
-                    .native_session
-                    .as_mut()
-                    .context("native decoder session is unavailable")?;
-                native.tiered_prefix_block_chain(
-                    self.tiered_prefix_identity,
-                    scope,
-                    &prompt_tokens[..=limit],
-                    store.block_tokens(),
-                )
-            };
-            // A protected fork can still publish a new cut derived from
-            // its own execution. Avoid fetching an unusable SSD block.
-            if !preserve_inherited_state {
-                let native = self
-                    .native_session
-                    .as_mut()
-                    .context("native decoder session is unavailable")?;
-                for (block, tier) in store.prefix_candidates(&chain, best, sidecar_sig.as_deref()) {
-                    let matched = block.token_len;
-                    let append_undo = match &mut turn.baseline {
-                        NativeTurnBaseline::PreservedPrefix { host_past, .. } => host_past.as_mut(),
-                        _ => None,
-                    };
-                    match native.import_tiered_prefix_block(&block, scope, append_undo) {
-                        Ok(()) => {
-                            native.bind_logical_state(identity)?;
-                            resume_from = matched;
-                            store.record_restored_tokens(matched);
-                            tracing::info!(
-                                matched_tokens = matched,
-                                prompt_tokens = prompt_tokens.len(),
-                                ?tier,
-                                "restored tiered RAM/SSD prefix checkpoint"
-                            );
-                            break;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                matched_tokens = matched,
-                                error = %err,
-                                "tiered prefix rejected, trying a shorter cut"
-                            );
-                        }
-                    }
-                }
-            }
-            if semantic_end.is_none()
-                && let Some(&(boundary, hash)) = chain.last()
+            self.reusable_tiered_prefix_store()?
+                .filter(|store| limit / store.block_tokens() > resume_from / store.block_tokens())
+        } else {
+            None
+        };
+        let blocks = store.map(|store| PromptBlocks::new(store, scope, &prompt_tokens[..=limit]));
+        // A promotable fork can publish a cut from its own execution but
+        // cannot replace inherited state with a peer's checkpoint.
+        if !preserve_inherited_state {
+            resume_from = self.restore_prompt_prefix(turn, resume_from, radix, blocks.as_ref())?;
+        }
+        if semantic_end.is_none()
+            && let Some(blocks) = blocks
+        {
+            let native = self
+                .native_session
+                .as_mut()
+                .context("Native prefix capture lost the decoder, reload the model")?;
+            if let Some(&(boundary, hash)) =
+                blocks.keys(native, self.tiered_prefix_identity).0.last()
                 && boundary > resume_from
             {
                 capture = Some((
                     boundary,
                     Capture::Tiered {
-                        store,
+                        store: blocks.store,
                         hash,
-                        sidecar: sidecar_sig,
+                        sidecar: blocks.keys.into_inner().and_then(|(_, sig)| sig),
                     },
                 ));
             }
-        }
-
-        if let Some(snapshot) = radix
-            && best > resume_from
-            && turn.admit_prefix_restore(self)?
-        {
-            let native = self
-                .native_session
-                .as_mut()
-                .context("Native prefix restore lost the decoder, reload the model")?;
-            native.restore_affine_host_snapshot(&snapshot.snapshot, &snapshot.origin)
-                .context("restore an already funded Native semantic prefix; discard the cache if its origin or state is invalid")?;
-            self.native_recurrent_prefix_stats.hits += 1;
-            self.native_recurrent_prefix_stats.restored_tokens += best as u64;
-            resume_from = best;
         }
 
         if let Some((boundary, target)) = capture {

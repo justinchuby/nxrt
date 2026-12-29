@@ -1764,6 +1764,95 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
 }
 
 #[test]
+fn recurrent_joint_prefix_retries_blocks_when_radix_undo_is_refused() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    let dir = tempfile::tempdir()?;
+    let mut engine = cpu_prefix_engine()?;
+    let memory = engine.governor.memory().clone();
+    let store = tiered_store(&engine, dir.path())?;
+    let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(tokens[..3].to_vec(), SessionPromptMode::Full))?;
+    let version = engine.native_session_version(id)?;
+    let native = engine.native_session.as_mut().unwrap();
+    let original = native.snapshot_past()?;
+    assert!(original.cpu_kv_snapshot().is_some());
+    // Seed both representations from the same forward history. A radix
+    // restore overwrites the CPU bank. The block can append to its free tail.
+    let (chain, sig) = native.tiered_prefix_block_chain(
+        engine.tiered_prefix_identity,
+        None,
+        &tokens,
+        store.block_tokens(),
+    );
+    native.prefill_prefix(&tokens[3..6])?;
+    let expected = native.snapshot_past()?;
+    let (block, lease) = native.export_tiered_prefix_block(None, sig.as_deref(), &memory)?;
+    let hash = chain.iter().find(|(n, _)| *n == 6).unwrap().1;
+    store.put(hash, block, lease)?;
+    store.flush();
+    // Another reader pins the block. Without it the governor can evict
+    // these rows to fund a complete rollback snapshot for the radix hit.
+    let _reader = store.get(hash, sig.as_deref()).unwrap();
+    let key = native_semantic_prefix_key(native, None, &tokens[..6]);
+    let six = Arc::new(NativePrefixSnapshot::capture(native, &memory, &key)?);
+    native.prefill_prefix(&tokens[6..7])?;
+    let key = native_semantic_prefix_key(native, None, &tokens[..7]);
+    let seven = Arc::new(NativePrefixSnapshot::capture(native, &memory, &key)?);
+    native.rewind(3)?;
+    let payload =
+        native.snapshot_reservation_for(crate::native_decode::NativeSnapshotPurpose::Retained)?;
+    assert!(payload > 0);
+    let target = NativeSessionTarget::Conversation(id);
+    // First miss a longer block at nine. Then test an equal-length block
+    // when the snapshot payload fits but its descriptors cannot be admitted.
+    // Finally let the radix hit win the tie without looking at the store.
+    for (peer, prompt, budget, reads) in [
+        (&seven, &tokens[..], Some(0), 2),
+        (&six, &tokens[..7], Some(payload), 1),
+        (&six, &tokens[..7], None, 0),
+    ] {
+        let before = store.stats();
+        let hits = engine.native_recurrent_prefix_stats.hits;
+        let mut turn = NativeDecoderTurnParticipant::admit(&mut engine, target, prompt)?;
+        let search = native_entry::PromptBlocks::new(store.clone(), None, prompt);
+        let pressure = if let Some(free) = budget {
+            memory
+                .pressure_registry(Tier::Host)
+                .unwrap()
+                .reclaim(u64::MAX)?;
+            Some(crate::engine::native_session_snapshot::reserve(
+                &memory,
+                memory.available(Tier::Host).checked_sub(free).unwrap(),
+            )?)
+        } else {
+            None
+        };
+        let restored =
+            engine.restore_prompt_prefix(&mut turn, 3, Some(peer.clone()), Some(&search))?;
+        drop(pressure);
+        assert_eq!(restored, 6);
+        assert_eq!(store.stats().lookups - before.lookups, reads);
+        assert_eq!(
+            store.stats().restored_tokens - before.restored_tokens,
+            if reads == 0 { 0 } else { 6 }
+        );
+        assert_eq!(
+            engine.native_recurrent_prefix_stats.hits - hits,
+            u64::from(reads == 0)
+        );
+        let restored = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(restored.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
+        turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
+        assert_eq!(engine.native_session_version(id)?, version);
+        let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(after.cpu_kv_snapshot(), original.cpu_kv_snapshot());
+    }
+    Ok(())
+}
+
+#[test]
 fn recurrent_joint_prefix_chooses_one_cut_and_publishes_only_on_commit() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;
@@ -1969,16 +2058,19 @@ fn tiered_prefix_round_trips_between_cpu_bindings_and_tensor_rows() -> anyhow::R
 
 #[test]
 fn tiered_import_cancel_restores_original_cpu_bindings() -> anyhow::Result<()> {
+    verify_cancelled_tiered_import(cpu_prefix_engine()?, true)
+}
+
+fn cpu_prefix_engine() -> anyhow::Result<Engine> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    let engine = Engine::from_dir(
+    Engine::from_dir(
         &source,
         EngineConfig {
             native_device: Some(crate::NativeDecodeDevice::Cpu),
             native_decode_batch: Some(1),
             ..Default::default()
         },
-    )?;
-    verify_cancelled_tiered_import(engine, true)
+    )
 }
 
 fn verify_cancelled_tiered_import(mut engine: Engine, cpu: bool) -> anyhow::Result<()> {
@@ -2297,15 +2389,7 @@ fn recurrent_live_prefix_requires_the_exact_map_and_no_mutable_bank() -> anyhow:
     );
 
     // A Host map alone cannot roll back an independent writable CPU bank.
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
-    let mut engine = Engine::from_dir(
-        &source,
-        EngineConfig {
-            native_device: Some(crate::NativeDecodeDevice::Cpu),
-            native_decode_batch: Some(1),
-            ..EngineConfig::default()
-        },
-    )?;
+    let mut engine = cpu_prefix_engine()?;
     let id = engine.create_session()?;
     engine.generate_in_session(id, request(vec![1, 2, 3], SessionPromptMode::Full))?;
     let native = engine.native_session.as_mut().unwrap();

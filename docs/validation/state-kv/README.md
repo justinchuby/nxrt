@@ -40,6 +40,16 @@ longest blocks. Both a named turn and a continuous batch slot must read
 three blocks, restore six rows and produce the cold reference tokens.
 The KV case checks lazy lookup, length, signature and the exclusive floor.
 
+For [mixed in-memory and tiered selection](../../NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit),
+run the `recurrent_joint_prefix_` command in the walkthrough. Expect three
+passes. Two use a hybrid decoder to check edits, commit, cancellation and
+ties. The third supplies the selector with checkpoints from one CPU bank.
+It pins a six-row block as a concurrent reader would. After a miss at nine
+and a refused rollback reservation at seven, the decoder restores six rows
+and can roll back to three. The test also checks equal-length candidates
+with and without enough rollback space. A usable in-memory checkpoint wins
+the tie without a block read.
+
 ## Check recurrent checkpoint ownership
 
 Run [the two-session example](../../NATIVE_SESSION_STATE.md#reuse-a-recurrent-checkpoint-under-memory-pressure)
