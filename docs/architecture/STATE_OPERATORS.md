@@ -1854,6 +1854,39 @@ See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 for rollback on a second-slot allocation failure, read-only access,
 cross-session forks and explicit branch selection with a one-page budget.
 
+### Version application data with graph slots
+
+A sampling cursor and a graph RNG port can both describe randomness.
+The owner of the update determines where the value belongs. A graph
+operator advances its state port. An application that chooses draws or
+tracks input offsets can [attach its checkpoint](../STATEFUL_INFERENCE.md#commit-application-data-with-slots)
+to the same committed version.
+
+```text
+pin n     [slots, application checkpoint]
+              │             │
+              │             └──► caller prepares checkpoint for chosen cut
+              ▼                                      │
+          stage → select → optional correction       │
+                                │                    │
+                                └── publish_with ────┘
+                                         ▼
+pin n+1   [selected slots, matching checkpoint]
+```
+
+`StateSlots<C>` defaults to a zero-sized unit carry. Staging copies the
+slot handles only. The original ticket pins the old carry even when
+`C` cannot be cloned. The slot recovery plan accounts for graph values.
+Application checkpoints remain with the decision maker until it supplies
+one at publication. A retained step number, KV length and application
+cursor need not agree. In particular, a sampled token may still be
+pending after the last materialized KV row.
+
+For a non-unit carry the caller must use `publish_with`. The same ticket
+guards recovery, cancellation and the single commit. Restoring a pin
+restores the application checkpoint under a new epoch. The API cannot
+validate the meaning of the checkpoint or undo an external action.
+
 ### Publish a chain of calls once
 
 Use [`PendingInvocation::then`](../../crates/nxrt-session/src/state/invoke/slots.rs)

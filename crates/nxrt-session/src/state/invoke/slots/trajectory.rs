@@ -75,8 +75,8 @@ struct Outcome {
 /// Exact post-invocation outcomes under one reservation. Only displaced
 /// slots need records. The outputs remain private until publication.
 #[must_use = "publish one retained boundary or drop to abort"]
-pub struct SlotTrajectory {
-    ticket: WriteTicket<StateSlots>,
+pub struct SlotTrajectory<C = ()> {
+    ticket: WriteTicket<StateSlots<C>>,
     limit: NonZeroUsize,
     // Invocation IDs name the original outputs. Rewind cannot refund the
     // work or allow a stale selection to name a replacement invocation.
@@ -89,9 +89,9 @@ pub struct SlotTrajectory {
     max_pins: usize,
 }
 
-impl SlotTrajectory {
+impl<C> SlotTrajectory<C> {
     pub(super) fn new(
-        ticket: WriteTicket<StateSlots>,
+        ticket: WriteTicket<StateSlots<C>>,
         limit: NonZeroUsize,
         first: Candidate,
     ) -> Self {
@@ -462,7 +462,13 @@ impl SlotTrajectory {
 
     /// Recover at most one prefix per affected slot. Recheck the writer
     /// before store work and again at the single atomic publication.
-    pub fn publish(mut self, step: NonZeroUsize) -> Result<SlotResults> {
+    /// Supply the application data for this exact step. Slot retention
+    /// and rewind never capture or interpolate application checkpoints.
+    pub fn publish_with(
+        mut self,
+        step: NonZeroUsize,
+        carry: C,
+    ) -> Result<SlotResults<StateSlots<C>>> {
         let index = self.index(step)?;
         if step < self.tip_step() {
             for (slot, changes) in &self.changes {
@@ -477,6 +483,17 @@ impl SlotTrajectory {
             outputs: self.outcomes.swap_remove(index).outputs,
         };
         drop((self.changes, self.outcomes));
-        point.publish(self.ticket)
+        PendingInvocation {
+            ticket: self.ticket,
+            point,
+        }
+        .publish_with(carry)
+    }
+}
+
+impl SlotTrajectory {
+    /// Recover and publish one complete invocation boundary.
+    pub fn publish(self, step: NonZeroUsize) -> Result<SlotResults> {
+        self.publish_with(step, ())
     }
 }

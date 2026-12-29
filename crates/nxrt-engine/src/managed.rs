@@ -299,18 +299,18 @@ pub struct ManagedComponents {
 
 /// A caller-owned publication scope. Dropping the last owner releases the
 /// bundle. An independent branch shares immutable values at one committed cut.
-pub struct ManagedState {
+pub struct ManagedState<C = ()> {
     policy: Arc<BundlePolicy>,
-    head: StateHandle<StateSlots>,
+    head: StateHandle<StateSlots<C>>,
 }
 
-impl ManagedState {
+impl<C> ManagedState<C> {
     pub fn version(&self) -> Result<StateVersion> {
         Ok(self.head.version()?)
     }
 
     /// Retain one complete, immutable cut. Pins own their storage grants.
-    pub fn snapshot(&self) -> Result<ManagedSnapshot> {
+    pub fn snapshot(&self) -> Result<ManagedSnapshot<C>> {
         Ok(ManagedSnapshot {
             policy: self.policy.clone(),
             pin: self.head.pin()?,
@@ -322,7 +322,7 @@ impl ManagedState {
     pub fn restore(
         &self,
         expected: &StateVersion,
-        snapshot: &ManagedSnapshot,
+        snapshot: &ManagedSnapshot<C>,
     ) -> Result<StateVersion> {
         Ok(self.head.reserve(expected)?.restore(&snapshot.pin)?)
     }
@@ -333,7 +333,7 @@ impl ManagedState {
     pub fn fork_for_replay(
         &self,
         expected: &StateVersion,
-        checkpoint: &ManagedSnapshot,
+        checkpoint: &ManagedSnapshot<C>,
     ) -> Result<(Self, ForkPoint)> {
         self.policy.require_branch()?;
         let (head, point) = self.head.fork_for_replay(expected, &checkpoint.pin)?;
@@ -351,8 +351,8 @@ impl ManagedState {
     pub fn promote(
         &self,
         point: &ForkPoint,
-        selected: &ManagedSnapshot,
-    ) -> Result<ManagedSnapshot> {
+        selected: &ManagedSnapshot<C>,
+    ) -> Result<ManagedSnapshot<C>> {
         self.promote_path(point, &[], selected)
     }
 
@@ -362,9 +362,9 @@ impl ManagedState {
     pub fn promote_path(
         &self,
         point: &ForkPoint,
-        intermediates: &[(&ManagedState, &ForkPoint)],
-        selected: &ManagedSnapshot,
-    ) -> Result<ManagedSnapshot> {
+        intermediates: &[(&ManagedState<C>, &ForkPoint)],
+        selected: &ManagedSnapshot<C>,
+    ) -> Result<ManagedSnapshot<C>> {
         self.policy.require_branch()?;
         let ticket = self.head.reserve(point.parent())?;
         let path: Vec<_> = intermediates
@@ -385,18 +385,23 @@ impl ManagedState {
 
 /// An in-process committed version. It exposes neither raw publication
 /// authority nor a portable checkpoint format.
-pub struct ManagedSnapshot {
+pub struct ManagedSnapshot<C = ()> {
     policy: Arc<BundlePolicy>,
-    pin: VersionPin<StateSlots>,
+    pin: VersionPin<StateSlots<C>>,
 }
 
-impl ManagedSnapshot {
+impl<C> ManagedSnapshot<C> {
+    /// The application checkpoint belonging to this exact version.
+    pub fn carry(&self) -> &C {
+        self.pin.get().carry()
+    }
+
     pub fn version(&self) -> &StateVersion {
         self.pin.version()
     }
 
     /// Keep the direct parent identity for a later [ManagedState::promote].
-    pub fn fork_for_promotion(&self) -> Result<(ManagedState, ForkPoint)> {
+    pub fn fork_for_promotion(&self) -> Result<(ManagedState<C>, ForkPoint)> {
         self.policy.require_branch()?;
         let (head, point) = self.pin.fork_for_promotion();
         Ok((
@@ -408,7 +413,7 @@ impl ManagedSnapshot {
         ))
     }
 
-    pub fn fork(&self) -> Result<ManagedState> {
+    pub fn fork(&self) -> Result<ManagedState<C>> {
         self.policy.require_branch()?;
         Ok(ManagedState {
             policy: self.policy.clone(),
@@ -420,12 +425,12 @@ impl ManagedSnapshot {
 /// One provisional chunk of synchronized appends. Its outputs belong to the full invocation.
 /// Publishing an interior cut returns only a pin on the selected state.
 #[must_use = "select or publish a nonempty row prefix, or drop to reject the chunk"]
-pub struct ManagedAppendChunk {
+pub struct ManagedAppendChunk<C = ()> {
     policy: Arc<BundlePolicy>,
-    staged: PendingAppendChunk,
+    staged: PendingAppendChunk<C>,
 }
 
-impl ManagedAppendChunk {
+impl<C> ManagedAppendChunk<C> {
     pub fn rows(&self) -> NonZeroUsize {
         self.staged.rows()
     }
@@ -438,10 +443,15 @@ impl ManagedAppendChunk {
         Ok(self.staged.inspect()?)
     }
 
-    pub fn publish(self, accepted: NonZeroUsize) -> Result<ManagedSnapshot> {
+    /// Commit a nonempty prefix together with its application checkpoint.
+    pub fn publish_with(self, accepted: NonZeroUsize, carry: C) -> Result<ManagedSnapshot<C>> {
         Ok(ManagedSnapshot {
             policy: self.policy,
-            pin: self.staged.publish(accepted)?,
+            pin: self
+                .staged
+                .select_prefix(accepted)?
+                .publish_with(carry)?
+                .state,
         })
     }
 
@@ -452,7 +462,7 @@ impl ManagedAppendChunk {
         self,
         accepted: NonZeroUsize,
         limit: NonZeroUsize,
-    ) -> Result<ManagedTrajectory> {
+    ) -> Result<ManagedTrajectory<C>> {
         Ok(ManagedTrajectory {
             policy: self.policy,
             staged: self.staged.select_prefix(accepted)?.retain(limit),
@@ -463,12 +473,12 @@ impl ManagedAppendChunk {
 /// An opt-in set of exact outcomes under one exclusive writer. Each step
 /// is one completed invocation, independent of the number of rows it wrote.
 #[must_use = "publish one boundary or drop to reject every step"]
-pub struct ManagedTrajectory {
+pub struct ManagedTrajectory<C = ()> {
     policy: Arc<BundlePolicy>,
-    staged: SlotTrajectory,
+    staged: SlotTrajectory<C>,
 }
 
-impl ManagedTrajectory {
+impl<C> ManagedTrajectory<C> {
     /// Total completed invocations, including discarded boundaries.
     pub fn steps(&self) -> NonZeroUsize {
         self.staged.steps()
@@ -548,11 +558,12 @@ impl ManagedTrajectory {
 
     /// The returned pin identifies exactly the outcome that was published,
     /// even if another writer advances the same head immediately afterwards.
-    pub fn publish(
+    pub fn publish_with(
         self,
         step: NonZeroUsize,
-    ) -> Result<(ManagedSnapshot, HashMap<String, SessionOutput>)> {
-        let result = self.staged.publish(step)?;
+        carry: C,
+    ) -> Result<(ManagedSnapshot<C>, HashMap<String, SessionOutput>)> {
+        let result = self.staged.publish_with(step, carry)?;
         Ok((
             ManagedSnapshot {
                 policy: self.policy,
@@ -560,6 +571,21 @@ impl ManagedTrajectory {
             },
             result.outputs,
         ))
+    }
+}
+
+impl ManagedAppendChunk {
+    pub fn publish(self, accepted: NonZeroUsize) -> Result<ManagedSnapshot> {
+        self.publish_with(accepted, ())
+    }
+}
+
+impl ManagedTrajectory {
+    pub fn publish(
+        self,
+        step: NonZeroUsize,
+    ) -> Result<(ManagedSnapshot, HashMap<String, SessionOutput>)> {
+        self.publish_with(step, ())
     }
 }
 
@@ -694,10 +720,22 @@ impl ManagedComponents {
     /// Supply precisely the declared required values. Nothing is published
     /// if even one initializer fails.
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedState> {
+        self.start_with_carry(initial, ())
+    }
+
+    /// Keep an immutable application checkpoint on each committed version.
+    /// Stage writes and supply the next checkpoint at publication. No graph
+    /// input or package declaration is required for this in-process value.
+    pub fn start_with_carry<C>(
+        &self,
+        initial: &[(&str, StateValue)],
+        carry: C,
+    ) -> Result<ManagedState<C>> {
         Ok(ManagedState {
             policy: self.policy.clone(),
             head: StateHandle::new(
-                self.initial_slots(initial, &HostTensorAllocator::standalone())?,
+                self.initial_slots(initial, &HostTensorAllocator::standalone())?
+                    .with_carry(carry),
             ),
         })
     }
@@ -745,13 +783,13 @@ impl ManagedComponents {
 
     /// Select a synchronized row prefix inside one invocation. The caller
     /// determines row correspondence across all selected appends.
-    pub fn stage_append_chunk<'a>(
+    pub fn stage_append_chunk<'a, C>(
         &mut self,
         component: &str,
-        state: &ManagedState,
+        state: &ManagedState<C>,
         expected: &StateVersion,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<ManagedAppendChunk> {
+    ) -> Result<ManagedAppendChunk<C>> {
         let invocation = self.invocation(component, &state.policy)?;
         let staged = invocation
             .stage_append_chunk(state.head.reserve(expected)?, tensors)
@@ -764,14 +802,14 @@ impl ManagedComponents {
 
     /// Begin an optional bounded trajectory. Dropping it selects the
     /// unchanged base without creating a new epoch.
-    pub fn stage<'a>(
+    pub fn stage<'a, C>(
         &mut self,
         component: &str,
-        state: &ManagedState,
+        state: &ManagedState<C>,
         expected: &StateVersion,
         limit: NonZeroUsize,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<ManagedTrajectory> {
+    ) -> Result<ManagedTrajectory<C>> {
         let invocation = self.invocation(component, &state.policy)?;
         let ticket = state.head.reserve(expected)?;
         let staged = invocation
@@ -786,12 +824,12 @@ impl ManagedComponents {
 
     /// Run another writer against the previous private outcome. On any error
     /// the entire attempt retires and the committed head remains unchanged.
-    pub fn advance<'a>(
+    pub fn advance<'a, C>(
         &mut self,
         component: &str,
-        trajectory: ManagedTrajectory,
+        trajectory: ManagedTrajectory<C>,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<ManagedTrajectory> {
+    ) -> Result<ManagedTrajectory<C>> {
         let invocation = self.invocation(component, &trajectory.policy)?;
         let staged = trajectory
             .staged
@@ -805,12 +843,12 @@ impl ManagedComponents {
 
     /// Discard only the current boundary while advancing from its state.
     /// A failure consumes the attempt, just as with advance.
-    pub fn advance_replacing_tip<'a>(
+    pub fn advance_replacing_tip<'a, C>(
         &mut self,
         component: &str,
-        trajectory: ManagedTrajectory,
+        trajectory: ManagedTrajectory<C>,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<ManagedTrajectory> {
+    ) -> Result<ManagedTrajectory<C>> {
         let invocation = self.invocation(component, &trajectory.policy)?;
         let staged = trajectory
             .staged
@@ -822,6 +860,21 @@ impl ManagedComponents {
             policy: trajectory.policy,
             staged,
         })
+    }
+
+    /// Evaluate a read-only component on an explicit pin, including when
+    /// the live head has advanced. No write authority passes to the reader.
+    pub fn read<'a, C>(
+        &mut self,
+        component: &str,
+        snapshot: &ManagedSnapshot<C>,
+        tensors: impl Into<StateInputs<'a>>,
+    ) -> Result<HashMap<String, SessionOutput>> {
+        let call = self.invocation(component, &snapshot.policy)?;
+        let result = call
+            .read(&snapshot.pin, tensors)
+            .with_context(|| format!("reading managed component {component} from a snapshot"))?;
+        Ok(result.outputs)
     }
 
     fn invocation(

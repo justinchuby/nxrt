@@ -28,7 +28,7 @@ impl<'a> RowReplacement<'a> {
         self.count
     }
 
-    /// K and V in [batch,heads,row_count,width] order with independent widths.
+    /// K and V in `[batch,heads,row_count,width]` order with independent widths.
     pub fn updates(&self) -> [&'a [f32]; 2] {
         self.updates
     }

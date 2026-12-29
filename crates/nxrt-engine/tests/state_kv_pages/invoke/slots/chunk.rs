@@ -400,3 +400,139 @@ fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
     assert_eq!(full.state.get().get("second")?.history()?.length, 4);
     Ok(())
 }
+
+#[test]
+fn carry_and_corrected_slots_survive_cancellation_retry_and_promotion() -> anyhow::Result<()> {
+    use nxrt_session::state::StateHandle;
+
+    // A checkpoint need not implement Clone. Only its pin is shared.
+    #[derive(Debug, PartialEq)]
+    struct Cursor {
+        next_draw: usize,
+        pending: u8,
+    }
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut verify = two_writers(&owner, &owner, false, None)?.bind_slots(&PAIR)?;
+    let mut correct = two_writers(&owner, &owner, false, None)?.bind_slots(&PAIR)?;
+    let initial = StateSlots::new(&[
+        ("first", verify.session().empty("a")?),
+        ("second", verify.session().empty("b")?),
+    ])?;
+    let head = StateHandle::new(initial.with_carry(Cursor {
+        next_draw: 0,
+        pending: 1,
+    }));
+    let base = head.pin()?;
+    let (branch, point) = base.fork_for_promotion();
+    let x = batch(&[1., 2., 3., 4.])?;
+    let y = batch(&[5., 6., 7., 8.])?;
+    let replacement = batch(&[9.])?;
+    let feeds = [("x", &x), ("y", &y)];
+    let fix = [("x", &replacement), ("y", &replacement)];
+    let start = branch.version()?;
+    let before = store.live_page_counts()?;
+    let mut attempt = || -> anyhow::Result<_> {
+        let ticket = branch.reserve(&start)?;
+        let cancel = ticket.cancellation();
+        let cursor = ticket.base().get().carry();
+        assert_eq!(cursor.pending, 1);
+        let draws = [2, 9, 11, 13];
+        let next = Cursor {
+            pending: draws[cursor.next_draw + 2],
+            next_draw: cursor.next_draw + 3,
+        };
+        let pending = verify
+            .stage_append_chunk(ticket, &feeds)?
+            .select_prefix(2.try_into()?)?
+            .then(&mut correct, &[], &fix)?;
+        Ok((pending, next, cancel))
+    };
+    let (late, next, cancel) = attempt()?;
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    // Retry can finish before the cancelled writer returns.
+    let (retry, repeated, _) = attempt()?;
+    assert_eq!(next, repeated);
+    let selected = retry.publish_with(repeated)?;
+    assert!(late.publish_with(next).is_err());
+    assert_eq!(selected.state.version().epoch(), 1);
+    assert_eq!(head.version()?, *base.version());
+    assert_eq!(head.pin()?.get().carry().next_draw, 0);
+    let promoted = head
+        .reserve(point.parent())?
+        .promote(&point, &selected.state)?;
+    assert_eq!(
+        promoted.get().carry(),
+        &Cursor {
+            next_draw: 3,
+            pending: 11
+        }
+    );
+    for (slot, expected) in [("first", [1., 2., 9.]), ("second", [5., 6., 9.])] {
+        for tensor in promoted.get().get(slot)?.export()? {
+            assert_eq!(tensor.to_vec_f32(), batch(&expected)?.to_vec_f32());
+        }
+    }
+    head.reserve(promoted.version())?.restore(&base)?;
+    let restored = head.pin()?;
+    assert_eq!(restored.get().carry(), base.get().carry());
+    assert_eq!(restored.get().get("first")?.history()?.length, 0);
+    assert_eq!(restored.get().get("second")?.history()?.length, 0);
+    // A read of an older pin must return its cursor even after restore.
+    let mut reader = reader_session(owner)?.bind_slots(&[binding("first", "bank", None)])?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let read = reader.read(&promoted, &[("query", &q)])?;
+    assert_eq!(read.state.get().carry().pending, 11);
+    assert_eq!(read.state.version(), promoted.version());
+    assert_eq!(
+        read.outputs["result"].as_tensor().unwrap().to_vec_f32(),
+        [4.; 4]
+    );
+    drop((branch, selected, promoted, read));
+    assert_eq!(store.live_page_counts()?, before);
+    Ok(())
+}
+
+#[test]
+fn carry_with_managed_groups_follows_the_pinned_version() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(12.try_into()?);
+    let open = || -> anyhow::Result<_> {
+        let mut sessions = executors(&owner)?;
+        sessions.insert("populate".into(), two_writers(&owner, &owner, false, None)?);
+        ManagedComponents::bind(program()?.view(), sessions)
+    };
+    let seed = batch(&[0.])?;
+    let second = two_writers(&owner, &owner, false, None)?.initial("b", [seed.clone(), seed])?;
+    let mut program = open()?;
+    let state = program.start_with_carry(&[("second", second)], 0_u64)?;
+    let x = batch(&[1., 3., 13., 15.])?;
+    let feeds = [("x", &x), ("y", &x)];
+    let two = NonZeroUsize::new(2).unwrap();
+    let saved = program
+        .stage_append_chunk("populate", &state, &state.version()?, &feeds)?
+        .publish_with(two, 2)?;
+    let (child, point) = saved.fork_for_promotion()?;
+    let trial = program.stage("populate", &child, &child.version()?, two, &feeds)?;
+    let replacement = batch(&[2.])?;
+    let trial = program.advance(
+        "populate",
+        trial,
+        &[("x", &replacement), ("y", &replacement)],
+    )?;
+    let (chosen, _) = trial.publish_with(NonZeroUsize::MIN, 6)?;
+    let current = state.promote(&point, &chosen)?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let query = [("query", &q)];
+    for (snapshot, cursor, mean) in [(&saved, 2, 2.), (&current, 6, 6.)] {
+        assert_eq!(*snapshot.carry(), cursor);
+        let output = program.read("inspect", snapshot, &query)?;
+        for x in output["result"].as_tensor().unwrap().to_vec_f32() {
+            assert!((x - mean).abs() < 1e-5);
+        }
+    }
+    assert!(program.read("populate", &saved, &feeds).is_err());
+    assert!(open()?.read("inspect", &saved, &query).is_err());
+    state.restore(current.version(), &saved)?;
+    assert_eq!(*state.snapshot()?.carry(), 2);
+    Ok(())
+}

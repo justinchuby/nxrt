@@ -50,8 +50,11 @@ impl TensorLink<'_> {
 }
 
 /// One immutable version of a caller-defined atomic bundle.
+/// Optional application data travels with the same pin, fork and restore.
+/// Keep it immutable, including through shared references. It never enters
+/// the graph or the provider. Only the caller knows the value at a cut.
 #[derive(Clone)]
-pub struct StateSlots(HashMap<Arc<str>, StateValue>);
+pub struct StateSlots<C = ()>(HashMap<Arc<str>, StateValue>, C);
 
 impl StateSlots {
     pub(in crate::state) fn slot_count(&self) -> usize {
@@ -75,7 +78,21 @@ impl StateSlots {
         if slots.is_empty() {
             return Err(rejected("provide at least one initial state slot".into()));
         }
-        Ok(Self(slots))
+        Ok(Self(slots, ()))
+    }
+
+    /// Attach application data before creating a [StateHandle]. Each
+    /// subsequent write requires an explicit successor via
+    /// [PendingInvocation::publish_with] or [SlotTrajectory::publish_with].
+    pub fn with_carry<C>(self, carry: C) -> StateSlots<C> {
+        StateSlots(self.0, carry)
+    }
+}
+
+impl<C> StateSlots<C> {
+    /// Application data committed at exactly this version.
+    pub fn carry(&self) -> &C {
+        &self.1
     }
 
     pub(in crate::state) fn lookup(&self, slot: &str) -> Option<&StateValue> {
@@ -227,24 +244,29 @@ impl PendingInvocation<FixedBundleVersion> {
 
 impl PendingInvocation {
     pub fn publish(self) -> Result<SlotResults> {
-        self.point.publish(self.ticket)
+        self.publish_with(())
+    }
+}
+
+impl<C> PendingInvocation<StateSlots<C>> {
+    /// Publish both the private graph results and the caller's successor
+    /// in one epoch. Prepare the carry privately. Cancellation can still
+    /// win until publication, so defer external effects until success.
+    pub fn publish_with(self, carry: C) -> Result<SlotResults<StateSlots<C>>> {
+        let state = self
+            .ticket
+            .publish_pinned(self.point.state.with_carry(carry))?;
+        Ok(SlotResults {
+            state,
+            outputs: self.point.outputs,
+        })
     }
 
     /// Opt into retaining exact invocation boundaries under this reservation.
     /// The current result counts as one cut, including all preceding
     /// [Self::then] calls. Earlier intermediate results cannot be selected.
-    pub fn retain(self, limit: NonZeroUsize) -> SlotTrajectory {
+    pub fn retain(self, limit: NonZeroUsize) -> SlotTrajectory<C> {
         SlotTrajectory::new(self.ticket, limit, self.point)
-    }
-}
-
-impl Candidate {
-    fn publish(self, ticket: WriteTicket<StateSlots>) -> Result<SlotResults> {
-        let state = ticket.publish_pinned(self.state)?;
-        Ok(SlotResults {
-            state,
-            outputs: self.outputs,
-        })
     }
 }
 
@@ -353,9 +375,9 @@ impl BoundInvocation {
         self.session.park_fixed_feedback()
     }
 
-    fn evaluate(
+    fn evaluate<C>(
         &mut self,
-        base: &StateSlots,
+        base: &StateSlots<C>,
         tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         let values = self
@@ -385,11 +407,11 @@ impl BoundInvocation {
     }
 
     /// A read observes the supplied pin, even while a writer is active.
-    pub fn read<'a>(
+    pub fn read<'a, C>(
         &mut self,
-        base: &VersionPin<StateSlots>,
+        base: &VersionPin<StateSlots<C>>,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<SlotResults> {
+    ) -> Result<SlotResults<StateSlots<C>>> {
         if !self.selected.is_empty() {
             return Err(rejected(
                 "this entrypoint updates state, reserve a write ticket and call run".into(),
@@ -412,11 +434,11 @@ impl BoundInvocation {
 
     /// Evaluate against one immutable base and retain all results privately.
     /// Unselected sibling outputs are dropped. Untouched slots keep their pins.
-    pub fn stage<'a>(
+    pub fn stage<'a, C>(
         &mut self,
-        ticket: WriteTicket<StateSlots>,
+        ticket: WriteTicket<StateSlots<C>>,
         tensors: impl Into<StateInputs<'a>>,
-    ) -> Result<PendingInvocation> {
+    ) -> Result<PendingInvocation<StateSlots<C>>> {
         let point = self.stage_candidate(&ticket, ticket.base().get(), tensors.into())?;
         Ok(PendingInvocation { ticket, point })
     }
@@ -435,14 +457,16 @@ impl BoundInvocation {
         Ok(PendingInvocation { ticket, point })
     }
 
-    fn stage_candidate<T>(
+    fn stage_candidate<T, C>(
         &mut self,
         ticket: &WriteTicket<T>,
-        base: &StateSlots,
+        base: &StateSlots<C>,
         tensors: StateInputs<'_>,
     ) -> Result<Candidate> {
         let mut result = self.evaluate_writer(ticket, base, tensors)?;
-        let mut state = base.clone();
+        // Only graph slots advance during execution. Never duplicate or
+        // implicitly reuse the application data from an earlier cut.
+        let mut state = StateSlots(base.0.clone(), ());
         self.replace(&mut state, &mut result);
         Ok(Candidate {
             state,
@@ -450,10 +474,10 @@ impl BoundInvocation {
         })
     }
 
-    fn evaluate_writer<T>(
+    fn evaluate_writer<T, C>(
         &mut self,
         ticket: &WriteTicket<T>,
-        base: &StateSlots,
+        base: &StateSlots<C>,
         tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         if self.selected.is_empty() {
@@ -466,10 +490,10 @@ impl BoundInvocation {
 
     // A chain can end in a read of private state. Only the first call
     // needs a successor to justify the original write reservation.
-    fn evaluate_checked<T>(
+    fn evaluate_checked<T, C>(
         &mut self,
         ticket: &WriteTicket<T>,
-        base: &StateSlots,
+        base: &StateSlots<C>,
         tensors: StateInputs<'_>,
     ) -> Result<InvocationOutputs> {
         ticket.ensure_active()?;
