@@ -13,7 +13,9 @@ pub(super) struct RegionInput {
 #[derive(Clone, Copy)]
 pub(super) enum InputSource {
     External,
-    Resident,
+    // Only a prior Device output can be forwarded within a submission.
+    // All other residents, including repeated uploads, use the bound slot.
+    Resident(Option<ProducerPort>),
     // The only fresh cross-provider input to an opaque Device call.
     Upload(EpId, RegionSlot),
     Materialize {
@@ -88,7 +90,7 @@ impl RegionInput {
         };
         let (slot, fresh) = slots.bind(value, owner);
         let source = if producer == owner || !fresh {
-            InputSource::Resident
+            InputSource::Resident(None)
         } else {
             let (transfer, route) = transfers.get(value, producer, owner)?;
             let source = slots.bind(value, producer).0;
@@ -140,7 +142,7 @@ pub(super) fn synchronous_device_cut_resident_input(
                 value,
                 subgraph_value_name(value),
             )?;
-            if matches!(input.source, InputSource::Resident) {
+            if matches!(input.source, InputSource::Resident(_)) {
                 return Ok(Some(value));
             }
         }
@@ -246,10 +248,45 @@ pub(super) struct InlineDestination {
     pub(super) owner: EpId,
 }
 
-pub(super) struct DevicePorts {
-    pub(super) inline: Box<[Option<InlineDestination>]>,
-    pub(super) producers: Box<[Option<ProducerPort>]>,
+pub(super) enum DevicePorts {
+    Inline(Box<[Option<InlineDestination>]>),
+    Streamed(StreamPorts),
+}
+
+pub(super) struct StreamPorts {
     pub(super) fixed: Option<FixedSpan>,
+    pub(super) refills: std::ops::Range<usize>,
+    pub(super) readbacks: std::ops::Range<usize>,
+}
+
+impl DevicePorts {
+    pub(super) fn new(region: usize, disposition: PluginOutputDisposition) -> Self {
+        match disposition {
+            PluginOutputDisposition::Host => Self::Inline(Box::default()),
+            PluginOutputDisposition::Resident => Self::Streamed(StreamPorts {
+                fixed: Some(FixedSpan {
+                    first: region,
+                    last: region,
+                }),
+                refills: 0..0,
+                readbacks: 0..0,
+            }),
+        }
+    }
+
+    pub(super) fn streamed(&self) -> &StreamPorts {
+        let Self::Streamed(ports) = self else {
+            unreachable!("only streamed Device regions have sequence ports")
+        };
+        ports
+    }
+
+    pub(super) fn streamed_mut(&mut self) -> &mut StreamPorts {
+        let Self::Streamed(ports) = self else {
+            unreachable!("only streamed Device regions plan fixed spans")
+        };
+        ports
+    }
 }
 
 // Synchronous kernels download all outputs during Compute. Bind a private
@@ -278,56 +315,28 @@ pub(super) fn plan_inline_destinations(steps: &mut [RegionStep]) {
         let RegionTarget::Device(call) = &mut step.runner else {
             continue;
         };
-        call.ports.inline = step
-            .output_slots
-            .iter()
-            .map(|source| {
-                let (consumer, feed) = destinations.remove(&source.0)??;
-                let input = &mut later[consumer - index - 1].input_feeds[feed];
-                input.source = InputSource::Resident;
-                Some(InlineDestination {
-                    slot: input.slot,
-                    owner: input.owner,
+        call.ports = DevicePorts::Inline(
+            step.output_slots
+                .iter()
+                .map(|source| {
+                    let (consumer, feed) = destinations.remove(&source.0)??;
+                    let input = &mut later[consumer - index - 1].input_feeds[feed];
+                    input.source = InputSource::Resident(None);
+                    Some(InlineDestination {
+                        slot: input.slot,
+                        owner: input.owner,
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+        );
     }
 }
 
-impl DevicePorts {
-    pub(super) fn plan(
-        region: usize,
-        ep: EpId,
-        inputs: &[ValueId],
-        outputs: &[ValueId],
-        produced: &mut HashMap<ValueId, (EpId, ProducerPort)>,
-    ) -> Self {
-        let producers = inputs
-            .iter()
-            .map(|id| {
-                produced
-                    .get(id)
-                    .filter(|(owner, _)| *owner == ep)
-                    .map(|(_, port)| *port)
-            })
-            .collect();
-        for (output, &value) in outputs.iter().enumerate() {
-            produced.insert(value, (ep, ProducerPort { region, output }));
-        }
-        Self {
-            producers,
-            inline: Box::default(),
-            fixed: Some(FixedSpan {
-                first: region,
-                last: region,
-            }),
-        }
-    }
-
-    // A previously submitted producer is already resident. Only outputs in
-    // this actual stream submission can be addressed by relative call index.
-    pub(super) fn forwarded(&self, slot: usize, first: usize) -> Option<(usize, usize)> {
-        let producer = self.producers[slot]?;
+impl InputSource {
+    pub(super) fn forwarded(self, first: usize) -> Option<(usize, usize)> {
+        let Self::Resident(Some(producer)) = self else {
+            return None;
+        };
         Some((producer.region.checked_sub(first)?, producer.output))
     }
 }
@@ -407,25 +416,23 @@ pub(super) struct FixedPorts {
     pub(super) readbacks: Vec<(usize, usize)>,
 }
 
-impl FixedPorts {
-    pub(super) fn select(&self, first: usize, calls: usize) -> FixedSequencePlan {
-        let range = |ports: &[(usize, usize)]| {
-            let start = ports.partition_point(|&(region, _)| region < first);
-            let end = ports.partition_point(|&(region, _)| region < first + calls);
-            start..end
-        };
-        FixedSequencePlan {
-            calls,
-            refills: range(&self.refills),
-            readbacks: range(&self.readbacks),
-        }
+impl RegionProgram {
+    // The selected sequence is contiguous. The endpoints bound its ports
+    // even when a boundary call has no ingress or no readback.
+    fn fixed_bounds(&self, first: usize, calls: usize) -> (&StreamPorts, &StreamPorts) {
+        let at = |index: usize| self.steps[index].device_call().ports.streamed();
+        (at(first), at(first + calls - 1))
     }
-}
 
-pub(super) struct FixedSequencePlan {
-    pub(super) calls: usize,
-    pub(super) refills: std::ops::Range<usize>,
-    pub(super) readbacks: std::ops::Range<usize>,
+    pub(super) fn fixed_refills(&self, first: usize, calls: usize) -> &[(usize, usize)] {
+        let (start, end) = self.fixed_bounds(first, calls);
+        &self.fixed_ports.refills[start.refills.start..end.refills.end]
+    }
+
+    pub(super) fn fixed_readbacks(&self, first: usize, calls: usize) -> &[(usize, usize)] {
+        let (start, end) = self.fixed_bounds(first, calls);
+        &self.fixed_ports.readbacks[start.readbacks.start..end.readbacks.end]
+    }
 }
 
 pub(super) enum FixedSequence {
@@ -434,7 +441,7 @@ pub(super) enum FixedSequence {
     ReleasedAfterAttempt,
     Prepared {
         sequence: nxrt_ep_api::abi::FixedDeviceSequence,
-        plan: FixedSequencePlan,
+        calls: usize,
         recording: FixedRecording,
     },
 }
@@ -457,7 +464,8 @@ pub(super) fn can_share_fence(
     !release_after.iter().any(|release| release.key().1 == ep)
         && next.iter().all(|input| {
             input.owner == ep
-                && (matches!(input.source, InputSource::Resident) || input.can_refill_from_host())
+                && (matches!(input.source, InputSource::Resident(_))
+                    || input.can_refill_from_host())
         })
 }
 

@@ -181,7 +181,7 @@ fn fixed_sequence_keeps_device_readers_across_a_host_cut_eager() {
         let spans: Vec<_> = steps
             .iter()
             .map(|step| match &step.runner {
-                RegionTarget::Device(call) => call.ports.fixed,
+                RegionTarget::Device(call) => call.ports.streamed().fixed,
                 RegionTarget::Native(_) => None,
             })
             .collect();
@@ -271,12 +271,17 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
     assert_eq!(ports.readbacks, [(0, 0), (2, 0)]);
     // A shortened first sequence must not refill the second input or
     // publish the third output. A later start uses the same immutable table.
-    let head = ports.select(0, 1);
-    let tail = ports.select(1, 2);
-    assert_eq!(ports.refills[head.refills], [(0, 0)]);
-    assert_eq!(ports.readbacks[head.readbacks], [(0, 0)]);
-    assert_eq!(ports.refills[tail.refills], [(1, 0)]);
-    assert_eq!(ports.readbacks[tail.readbacks], [(2, 0)]);
+    assert_eq!(program.fixed_refills(0, 1), [(0, 0)]);
+    assert_eq!(program.fixed_readbacks(0, 1), [(0, 0)]);
+    assert_eq!(program.fixed_refills(1, 2), [(1, 0)]);
+    assert_eq!(program.fixed_readbacks(1, 2), [(2, 0)]);
+    assert!(program.fixed_refills(2, 1).is_empty());
+    assert!(program.fixed_readbacks(1, 1).is_empty());
+    assert_eq!(
+        program.steps[2].input_feeds[0].source.forwarded(1),
+        Some((0, 0))
+    );
+    assert_eq!(program.steps[2].input_feeds[0].source.forwarded(2), None);
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
     let baseline = stats();
@@ -290,10 +295,7 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
         assert_eq!(lane.captured_device_sequence_count(), 1);
         assert!(matches!(
             lane.fixed_sequence_at(0).unwrap(),
-            Some(FixedSequence::Prepared {
-                plan: FixedSequencePlan { calls: 3, .. },
-                ..
-            })
+            Some(FixedSequence::Prepared { calls: 3, .. })
         ));
         let after = stats();
         assert_eq!(after[0] - baseline[0], 5);

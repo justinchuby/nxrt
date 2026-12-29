@@ -478,7 +478,7 @@ mod tests {
                     slot: RegionSlot(value.0 as usize),
                     value,
                     owner: peers[&value].0,
-                    source: InputSource::Resident,
+                    source: InputSource::Resident(None),
                     name: String::new(),
                 })
                 .collect(),

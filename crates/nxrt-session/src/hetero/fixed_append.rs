@@ -92,7 +92,7 @@ impl<'a> SessionExecutionLane<'a> {
                 if feed.can_refill_from_host() && !graph.is_initializer(feed.value) {
                     continue;
                 }
-                if matches!(feed.source, InputSource::Resident)
+                if matches!(feed.source, InputSource::Resident(_))
                     && shared.is_none()
                     && let Some(&(source, source_input)) = uploads.get(&key)
                 {
@@ -228,7 +228,8 @@ impl Submission<'_, '_> {
         self.next += 1;
         let mut payloads = [None; 6];
         for (feed, payload) in feeds.iter().zip(&mut payloads) {
-            if !route.past.contains(&feed.value) && !matches!(feed.source, InputSource::Resident) {
+            if !route.past.contains(&feed.value) && !matches!(feed.source, InputSource::Resident(_))
+            {
                 *payload = Some(read(feed)?);
             }
         }

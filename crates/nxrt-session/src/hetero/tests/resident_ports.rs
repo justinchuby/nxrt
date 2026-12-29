@@ -258,10 +258,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
             assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
             assert!(matches!(
                 lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
-                Some(FixedSequence::Prepared {
-                    plan: FixedSequencePlan { calls: 1, .. },
-                    ..
-                })
+                Some(FixedSequence::Prepared { calls: 1, .. })
             ));
             assert_eq!(
                 lane.captured_device_sequence_count(),
@@ -312,10 +309,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         assert_eq!(snapshot[0].device_ptr().addr(), address(0));
         assert!(matches!(
             lane.device.fixed_sequences.as_ref().unwrap().starts.get(&0),
-            Some(FixedSequence::Prepared {
-                plan: FixedSequencePlan { calls: 1, .. },
-                ..
-            })
+            Some(FixedSequence::Prepared { calls: 1, .. })
         ));
         assert_eq!(lane.captured_device_sequence_count(), 1);
         let outputs = lane

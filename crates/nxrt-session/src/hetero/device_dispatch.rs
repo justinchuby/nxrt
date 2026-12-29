@@ -26,7 +26,7 @@ impl RegionRouting {
             ..
         } = input;
         match source {
-            InputSource::Resident => Err(SessionError::Internal(format!(
+            InputSource::Resident(_) => Err(SessionError::Internal(format!(
                 "Device input '{name}' requires a resident binding. Rebuild the region with a stream-aware plugin"
             ))),
             InputSource::External => {
@@ -77,7 +77,6 @@ impl RegionRouting {
         bindings: &mut DeviceBindings,
         bind: impl FnOnce(
             &nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>,
-            &DevicePorts,
             &[RegionInput],
             &RegionValues,
             &mut Vec<PluginDeviceAllocation>,
@@ -92,7 +91,7 @@ impl RegionRouting {
         )?;
         let mut transfers = 0;
         for (slot, input) in part.input_feeds.iter().enumerate() {
-            if matches!(input.source, InputSource::Resident) {
+            if matches!(input.source, InputSource::Resident(_)) {
                 continue;
             }
             let bytes =
@@ -113,13 +112,7 @@ impl RegionRouting {
                 None => stream.allocate(bytes)?,
             });
         }
-        let dispatch = bind(
-            &resolved,
-            &call.ports,
-            &part.input_feeds,
-            run.residents,
-            &mut outputs,
-        )?;
+        let dispatch = bind(&resolved, &part.input_feeds, run.residents, &mut outputs)?;
         debug_assert!(outputs.is_empty());
         bindings.output_slots = outputs;
         self.last_transfer_count += transfers;
@@ -161,6 +154,9 @@ impl RegionRouting {
                         .map(PluginDeviceInput::Host)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let DevicePorts::Inline(destinations) = &call.ports else {
+                unreachable!("synchronous dispatch requires inline ports")
+            };
             let invocation = &call.invocation;
             let mut temporary = PluginDevicePorts::default();
             let ports = lane
@@ -174,7 +170,7 @@ impl RegionRouting {
                     .then_some(self.inputs.extents()),
                 self.host_output_allocator.provider(),
                 ports,
-                |slot| call.ports.inline[slot].map(|dest| &self.program.providers[&dest.owner]),
+                |slot| destinations[slot].map(|dest| &self.program.providers[&dest.owner]),
             )?;
             if outputs.len() != part.output_values.len() {
                 return Err(SessionError::Internal(format!(
@@ -184,7 +180,7 @@ impl RegionRouting {
                 )));
             }
             for (slot, output) in outputs.into_iter().enumerate() {
-                if let Some(dest) = call.ports.inline[slot] {
+                if let Some(dest) = destinations[slot] {
                     let mirror =
                         ResidentValue::mirror(output, self.program.layouts.get(dest.slot)?, true)?;
                     run.residents
@@ -288,7 +284,7 @@ impl RegionRouting {
                     run,
                     stream,
                     bindings,
-                    |resolved, _, feeds, residents, outputs| {
+                    |resolved, feeds, residents, outputs| {
                         let inputs = feeds.iter().map(|input| input.device_tensor(residents));
                         Ok(resolved
                             .prepare_budgeted_dispatch(stream, inputs, outputs, loans, limit)?)
@@ -349,9 +345,9 @@ impl RegionRouting {
             run,
             stream,
             bindings,
-            |resolved, ports, feeds, residents, outputs| {
-                let inputs = feeds.iter().enumerate().map(|(slot, input)| {
-                    if let Some((call, output)) = ports.forwarded(slot, first) {
+            |resolved, feeds, residents, outputs| {
+                let inputs = feeds.iter().map(|input| {
+                    if let Some((call, output)) = input.source.forwarded(first) {
                         return Ok(DeviceDispatchInput::EarlierOutput { call, output });
                     }
                     input
@@ -368,7 +364,7 @@ impl RegionRouting {
         first: usize,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         automatic: bool,
-    ) -> Option<FixedSequencePlan> {
+    ) -> Option<usize> {
         let front = &self.program.steps[first];
         let RegionTarget::Device(front_call) = &front.runner else {
             return None;
@@ -392,7 +388,9 @@ impl RegionRouting {
             let RegionTarget::Device(call) = &part.runner else {
                 break;
             };
-            let Some(span) = call.ports.fixed else { break };
+            let Some(span) = call.ports.streamed().fixed else {
+                break;
+            };
             if part.ep != front.ep
                 || span.first < first
                 || !call.invocation.supports_ordered_dispatch_on(stream)
@@ -408,7 +406,7 @@ impl RegionRouting {
         if automatic && calls != front_call.max_calls {
             return None;
         }
-        Some(self.program.fixed_ports.select(first, calls))
+        Some(calls)
     }
 
     fn try_run_fixed_sequence(
@@ -421,15 +419,14 @@ impl RegionRouting {
     ) -> Result<usize> {
         let automatic = sequences.policy == FixedSequencePolicy::Automatic;
         let mut prepared = None;
-        let (sequence, plan, recording) = match sequences.starts.get_mut(&first) {
+        let (sequence, count, recording) = match sequences.starts.get_mut(&first) {
             Some(FixedSequence::Declined | FixedSequence::Failed) => return Ok(0),
             entry @ (None | Some(FixedSequence::ReleasedAfterAttempt)) => {
                 let already_attempted = entry.is_some();
-                let Some(plan) = self.plan_fixed_sequence(first, stream, automatic) else {
+                let Some(count) = self.plan_fixed_sequence(first, stream, automatic) else {
                     sequences.starts.insert(first, FixedSequence::Declined);
                     return Ok(0);
                 };
-                let count = plan.calls;
                 let mut cold = DeviceBindings::default();
                 let bindings = workspace
                     .filter(|_| automatic)
@@ -439,7 +436,7 @@ impl RegionRouting {
                 let sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 // The sequence owns the uploaded ports. Host sources keep their
                 // normal last uses, including publication.
-                for &(region, slot) in &self.program.fixed_ports.refills[plan.refills.clone()] {
+                for &(region, slot) in self.program.fixed_refills(first, count) {
                     run.residents
                         .remove(self.program.steps[region].input_feeds[slot].slot);
                 }
@@ -448,16 +445,16 @@ impl RegionRouting {
                     (FixedSequencePolicy::Capture, false) => FixedRecording::Initial,
                     _ => FixedRecording::Unrequested,
                 };
-                let (sequence, plan, recording) = prepared.insert((sequence, plan, recording));
-                (sequence, plan, recording)
+                let (sequence, _, recording) = prepared.insert((sequence, count, recording));
+                (sequence, count, recording)
             }
             Some(FixedSequence::Prepared {
                 sequence,
-                plan,
+                calls,
                 recording,
             }) => {
                 let mut transfers = 0;
-                for &(region, slot) in &self.program.fixed_ports.refills[plan.refills.clone()] {
+                for &(region, slot) in self.program.fixed_refills(first, *calls) {
                     let input = &self.program.steps[region].input_feeds[slot];
                     let bytes =
                         self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)?;
@@ -471,14 +468,13 @@ impl RegionRouting {
                 {
                     *recording = FixedRecording::Initial;
                 }
-                (sequence, plan, recording)
+                (sequence, *calls, recording)
             }
         };
-        let count = plan.calls;
         Self::dispatch_fixed_sequence(sequence, count, recording, || {
             run.advance(self, first + count);
         })?;
-        for &(region, output) in &self.program.fixed_ports.readbacks[plan.readbacks.clone()] {
+        for &(region, output) in self.program.fixed_readbacks(first, count) {
             run.residents.insert(
                 self.program.steps[region].output_slots[output],
                 RegionValue::FixedOutput {
@@ -488,12 +484,12 @@ impl RegionRouting {
                 },
             )?;
         }
-        if let Some((sequence, plan, recording)) = prepared {
+        if let Some((sequence, calls, recording)) = prepared {
             sequences.starts.insert(
                 first,
                 FixedSequence::Prepared {
                     sequence,
-                    plan,
+                    calls,
                     recording,
                 },
             );

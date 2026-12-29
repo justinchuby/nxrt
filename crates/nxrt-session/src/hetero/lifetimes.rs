@@ -76,20 +76,18 @@ pub(super) fn plan_outputs(
 
 /// Use the eager port map to bound fixed submissions once per program.
 /// A later stream decline can shorten the submission only at a closed cut.
-pub(super) fn plan_fixed_spans(
-    parts: &mut [RegionStep],
-    produced: &HashMap<ValueId, (EpId, ProducerPort)>,
-) {
+pub(super) fn plan_fixed_spans(parts: &mut [RegionStep]) {
+    let mut produced = HashMap::<ValueId, (EpId, ProducerPort)>::new();
     let mut uploads = HashMap::new();
     for index in 0..parts.len() {
         let (prior, rest) = parts.split_at_mut(index);
         let step = &mut rest[0];
-        for input in &step.input_feeds {
+        for input in &mut step.input_feeds {
             let origin = if let Some(&(ep, port)) = produced.get(&input.value) {
                 if matches!(step.runner, RegionTarget::Native(_)) && input.owner != ep {
                     continue;
                 }
-                Some((ep, port.region))
+                Some((ep, port.region, Some(port)))
             } else {
                 let RegionTarget::Device(_) = &step.runner else {
                     continue;
@@ -102,12 +100,12 @@ pub(super) fn plan_fixed_spans(
                 // Duplicate slots can read the first upload of this call.
                 match uploads.get(&key) {
                     Some(&region) if region == index => continue,
-                    region => region.map(|&region| (input.owner, region)),
+                    region => region.map(|&region| (input.owner, region, None)),
                 }
             };
-            let Some((ep, region)) = origin.filter(|&(_, region)| region < index) else {
+            let Some((ep, region, port)) = origin.filter(|&(_, region, _)| region < index) else {
                 if let RegionTarget::Device(reader) = &mut step.runner {
-                    reader.ports.fixed = None;
+                    reader.ports.streamed_mut().fixed = None;
                 }
                 continue;
             };
@@ -117,19 +115,34 @@ pub(super) fn plan_fixed_spans(
             if let RegionTarget::Device(reader) = &mut step.runner
                 && step.ep == ep
                 && input.owner == ep
-                && matches!(input.source, InputSource::Resident)
+                && let InputSource::Resident(producer) = &mut input.source
             {
-                if let Some(span) = &mut writer.ports.fixed {
+                *producer = port;
+                if let Some(span) = &mut writer.ports.streamed_mut().fixed {
                     span.last = index;
                 }
-                if let Some(span) = &mut reader.ports.fixed {
+                if let Some(span) = &mut reader.ports.streamed_mut().fixed {
                     span.first = span.first.min(region);
                 }
             } else {
-                writer.ports.fixed = None;
+                writer.ports.streamed_mut().fixed = None;
                 if let RegionTarget::Device(reader) = &mut step.runner {
-                    reader.ports.fixed = None;
+                    reader.ports.streamed_mut().fixed = None;
                 }
+            }
+        }
+        if matches!(step.runner, RegionTarget::Device(_)) {
+            for (output, &value) in step.output_values.iter().enumerate() {
+                produced.insert(
+                    value,
+                    (
+                        step.ep,
+                        ProducerPort {
+                            region: index,
+                            output,
+                        },
+                    ),
+                );
             }
         }
     }
@@ -163,7 +176,10 @@ pub(super) fn plan_device_submissions(
                     && source.device.is_host_accessible()
                     && part.input_feeds.iter().all(|input| {
                         input.owner == part.ep
-                            && matches!(input.source, InputSource::External | InputSource::Resident)
+                            && matches!(
+                                input.source,
+                                InputSource::External | InputSource::Resident(_)
+                            )
                     })
                     && native[index.0].require_stateless_inventory().is_ok()
             })
@@ -182,8 +198,9 @@ pub(super) fn plan_device_submissions(
 pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) -> FixedPorts {
     let mut ports = FixedPorts::default();
     let mut last = HashMap::new();
-    for (index, part) in parts.iter().enumerate() {
-        let staged = matches!(&part.runner, RegionTarget::Device(call) if !call.invocation.kernel().supports_device_stream());
+    for (index, part) in parts.iter_mut().enumerate() {
+        let first_refill = ports.refills.len();
+        let staged = matches!(&part.runner, RegionTarget::Device(call) if matches!(call.ports, DevicePorts::Inline(_)));
         for (port, input) in part.input_feeds.iter().enumerate() {
             match input.source {
                 // External Host inputs are borrowed. Device uploads have
@@ -199,7 +216,7 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) ->
                 | InputSource::Upload(from_ep, source_slot) => {
                     last.insert((input.value, from_ep), (index, false, source_slot));
                 }
-                InputSource::External | InputSource::Resident => {}
+                InputSource::External | InputSource::Resident(_) => {}
             }
             // A synchronous upload lives inside Compute. Its Host source
             // still retires above, but there is no separate Device loan.
@@ -211,6 +228,11 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) ->
                 }
                 last.insert((input.value, input.owner), (index, device_port, input.slot));
             }
+        }
+        if let RegionTarget::Device(call) = &mut part.runner
+            && let DevicePorts::Streamed(stream) = &mut call.ports
+        {
+            stream.refills = first_refill..ports.refills.len();
         }
     }
     for &slot in outputs {
@@ -235,14 +257,16 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) ->
                     .is_some_and(|&(reader, _, _)| reader == index);
             }
         }
-        if let RegionTarget::Device(call) = &part.runner
-            && call.invocation.kernel().supports_device_stream()
+        if let RegionTarget::Device(call) = &mut part.runner
+            && let DevicePorts::Streamed(stream) = &mut call.ports
         {
+            let start = ports.readbacks.len();
             for (slot, &value) in part.output_values.iter().enumerate() {
                 if !matches!(last.get(&(value, part.ep)), Some((_, true, _))) {
                     ports.readbacks.push((index, slot));
                 }
             }
+            stream.readbacks = start..ports.readbacks.len();
         }
     }
     for ((value, ep), (index, device_port, slot)) in last {
