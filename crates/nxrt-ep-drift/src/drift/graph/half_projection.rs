@@ -359,9 +359,22 @@ MAIN_FUNCTION($0) {{
 "#
         );
         if let Some(tile) = tile {
-            // Tiled K is a nonzero multiple of eight. Each flat port
-            // holds exactly K/2 words per row of X or column of B.
-            let words = k / 2;
+            // Tiled N and K are multiples of eight. The bias port therefore
+            // holds exactly N/2 words and the weights hold N*K/2 in either
+            // orientation. Recover K without specializing each input width.
+            let (dimensions, k) = if self.epilogue == Epilogue::None {
+                let words = k / 2;
+                let dims = format!(
+                    r#"int rows = args.x.Channels() / {words};
+  int cols = args.weights.Channels() / {words};"#
+                );
+                (dims, k.to_string())
+            } else {
+                let dims = r#"int cols = args.bias.Channels() * 2;
+  int depth = args.weights.Channels() / args.bias.Channels();
+  int rows = args.x.Channels() / (depth / 2);"#;
+                (dims.to_owned(), "depth".to_owned())
+            };
             let area = tile * tile;
             let rhs = if self.trans_b {
                 format!(
@@ -413,8 +426,7 @@ MAIN_FUNCTION($0) {{
             let trans = self.trans_b;
             let src = format!(
                 r#"{prefix}
-  int rows = args.x.Channels() / {words};
-  int cols = args.weights.Channels() / {words};
+  {dimensions}
   int row0 = ucl::GetGroupId<1>() * {tile};
   int col0 = ucl::GetGroupId<2>() * {tile};
   auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
@@ -627,24 +639,40 @@ mod tests {
     }
 
     #[test]
-    fn tiled_projection_reuses_source_across_outer_dimensions() {
+    fn tiled_projection_reuses_source_across_dimensions() {
         for trans_b in [false, true] {
-            let projection = Projection {
-                dtype: DataType::Float16,
-                trans_b,
-                epilogue: Epilogue::GemmBias,
-            };
-            let shader = |rows, k, n| {
-                let b = if trans_b { [n, k] } else { [k, n] };
-                let geo = GemmGeometry::new(&[rows, k], &b, false, trans_b, true).unwrap();
-                projection.shader(geo, projection_tile(rows, k, n, 16384), false)
-            };
-            let (source, grid, _) = shader(129, 128, 136);
-            let (other, larger, _) = shader(256, 128, 320);
-            assert_eq!(source, other);
-            assert_ne!(grid, larger);
-            assert_ne!(source, shader(129, 256, 136).0);
-            assert_ne!(source, shader(37, 128, 136).0);
+            for epilogue in [
+                Epilogue::None,
+                Epilogue::GemmBias,
+                Epilogue::RoundedBiasResidual,
+            ] {
+                let projection = Projection {
+                    dtype: DataType::Float16,
+                    trans_b,
+                    epilogue,
+                };
+                let shader = |rows, k, n| {
+                    let b = if trans_b { [n, k] } else { [k, n] };
+                    let geo = GemmGeometry::new(
+                        &[rows, k],
+                        &b,
+                        false,
+                        trans_b,
+                        epilogue == Epilogue::GemmBias,
+                    )
+                    .unwrap();
+                    projection.shader(geo, projection_tile(rows, k, n, 16384), false)
+                };
+                let (source, grid, _) = shader(129, 128, 136);
+                let (other, larger, _) = shader(256, 128, 320);
+                assert_eq!(source, other);
+                assert_ne!(grid, larger);
+                assert_eq!(
+                    source == shader(129, 256, 136).0,
+                    epilogue != Epilogue::None
+                );
+                assert_ne!(source, shader(37, 128, 136).0);
+            }
         }
     }
 
@@ -747,6 +775,7 @@ mod tests {
                 (8, 32, 24, false, true),
                 (129, 128, 136, true, true),
                 (191, 136, 184, false, true),
+                (137, 192, 152, true, true),
                 (65, 72, 56, true, false),
                 (135, 136, 128, false, false),
             ] {
