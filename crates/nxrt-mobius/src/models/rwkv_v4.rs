@@ -8,8 +8,8 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
-    functional::{self, WeightOrientation},
-    nn::{Activation, LayerNorm, read_parameter, read_parameter_rows},
+    functional::WeightOrientation,
+    nn::{self, Activation, LayerNorm, read_parameter, read_parameter_rows},
     state::coalesce_group,
 };
 use nxrt_ir::DataType;
@@ -105,7 +105,8 @@ impl Definition {
                 spec.weight
             )));
         }
-        let mut weight = self.compute_parameter(op, &spec.weight)?;
+        let source = self.parameter(&spec.weight)?;
+        let mut weight = read_parameter(op, &source, DataType::Float32)?;
         if scale != 1. {
             weight = op.onnx("Mul", &[(&weight).into(), Input::F32(scale)], &[])?;
         }
@@ -114,12 +115,13 @@ impl Definition {
             .as_ref()
             .map(|name| self.compute_parameter(op, name))
             .transpose()?;
-        functional::linear(
+        nn::project(
             op,
             x,
             &weight,
             bias.as_ref(),
             WeightOrientation::OutputInput,
+            &source,
         )
     }
 

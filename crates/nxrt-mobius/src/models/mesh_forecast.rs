@@ -98,7 +98,7 @@ impl Norm {
             &[(&x).into(), (&ones).into()],
             &[("epsilon", A::Float(self.epsilon))],
         )?;
-        let s = self.projection.affine(op, c.clone())?;
+        let s = self.projection.forward(op, c.clone())?;
         let s = op.reshape_to(&s, &[0, 1, -1])?;
         let parts = op.onnx_multi(
             "Split",
@@ -114,9 +114,9 @@ impl Norm {
 }
 impl Mlp {
     fn run(&self, op: &mut OpBuilder<'_>, x: Value, act: Activation) -> Result<Value> {
-        let x = self.0.affine(op, x)?;
+        let x = self.0.forward(op, x)?;
         let x = act.forward(op, x)?;
-        self.1.affine(op, x)
+        self.1.forward(op, x)
     }
 }
 impl Encoder {
@@ -137,9 +137,9 @@ impl Transfer {
         let features = op.parameter(&self.features)?;
         let features = op.onnx("Unsqueeze", &[(&features).into(), Input::Ints(&[0])], &[])?;
         let e = self.encode.run(op, features, c)?;
-        let edge = self.edge.affine(op, e)?;
+        let edge = self.edge.forward(op, e)?;
         let senders = op.parameter(&self.senders)?;
-        let src = self.sender.affine(op, src.clone())?;
+        let src = self.sender.forward(op, src.clone())?;
         let src = op.onnx(
             "Gather",
             &[(&src).into(), (&senders).into()],
@@ -149,14 +149,14 @@ impl Transfer {
         let h = self.out.output_width() as i64;
         if let Receivers::GridTriangles(receiver) = &self.receivers {
             // Broadcast each receiver across its three incident edges.
-            let r = receiver.affine(op, dst.clone())?;
+            let r = receiver.forward(op, dst.clone())?;
             let r = op.reshape_to(&r, &[0, 0, 1, h])?;
             let grouped = op.reshape_to(&x, &[0, -1, 3, h])?;
             let grouped = op.add(&grouped, &r)?;
             x = op.reshape_to(&grouped, &[0, -1, h])?;
         }
         let x = Activation::Silu.forward(op, x)?;
-        let x = self.out.affine(op, x)?;
+        let x = self.out.forward(op, x)?;
         let x = self.norm.run(op, x, c)?;
         let mut sum = match &self.receivers {
             Receivers::GridTriangles(_) => {
@@ -258,7 +258,7 @@ impl MeshForecast {
             h as i64,
         );
         let op = &mut g.ops();
-        let c = self.noise.affine(op, noise)?;
+        let c = self.noise.forward(op, noise)?;
         let batch = op.onnx("Shape", &[(&c).into()], &[("end", A::Int(1))])?;
         let grid = op.reshape_to(&grid, &[0, self.grid_channels as i64, -1])?;
         let grid = op.transpose(&grid, &[0, 2, 1])?;
@@ -313,7 +313,7 @@ impl MeshForecast {
         for layer in &self.layers {
             let y = layer.pre.run(op, x.clone(), &c)?;
             let mut project = |linear: &Linear, neighbors: bool| -> Result<Value> {
-                let z = linear.affine(op, y.clone())?;
+                let z = linear.forward(op, y.clone())?;
                 let z = if neighbors {
                     let z = op.reshape_to(&z, &[0, n, w, h])?;
                     let padded = op.onnx(
@@ -342,7 +342,7 @@ impl MeshForecast {
             )?;
             let y = op.transpose(&y, &[0, 2, 1, 3])?;
             let y = op.reshape_to(&y, &[-1, n * w, h])?;
-            let y = layer.out.affine(op, y)?;
+            let y = layer.out.forward(op, y)?;
             x = op.add(&x, &y)?;
             let y = layer.post.run(op, x.clone(), &c)?;
             let y = layer.mlp.run(op, y, Activation::GeluTanh)?;

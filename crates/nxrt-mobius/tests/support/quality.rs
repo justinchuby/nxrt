@@ -220,11 +220,38 @@ fn permutation(n: &Node, rank: usize) -> Option<Vec<i64>> {
     }
 }
 
+// Match source parameters, not arbitrary broadcast operands. Follow only
+// dtype conversion, never packed decoding or a scaled projection.
+fn dense_parameter(g: &Graph, mut id: ValueId) -> Option<&str> {
+    if let Some(producer) = g.value(id).producer() {
+        let cast = g.node(producer);
+        if !plain(cast) || cast.op_type != "Cast" {
+            return None;
+        }
+        id = (*cast.inputs().first()?)?;
+    }
+    g.is_constant_initializer(id).then_some(())?;
+    g.value(id).name.as_deref()
+}
+
 fn redundant(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<&'static str> {
     let x = (*n.inputs().first()?)?;
     let input = g.value(x);
     let private = |v| g.num_uses(v) == 1 && !exposed.contains(&v);
     match n.op_type.as_str() {
+        "Add" => {
+            let y = (*n.inputs().get(1)?)?;
+            [(x, y), (y, x)].into_iter().find_map(|(product, bias)| {
+                if !private(product) || g.value(bias).rank()? != 1 {
+                    return None;
+                }
+                let gemm = g.node(g.value(product).producer()?);
+                nxrt_ir::gemm::projection_trans_b(g, gemm)?;
+                let layer = dense_parameter(g, gemm.inputs()[1]?)?.strip_suffix(".weight")?;
+                (dense_parameter(g, bias)?.strip_suffix(".bias")? == layer)
+                    .then_some("pass the Linear bias as Gemm input C")
+            })
+        }
         "Cast" if n.attr("to")?.as_int()? == i64::from(input.tensor_dtype()?.to_onnx()) => {
             Some("reuse the same dtype instead of Cast")
         }

@@ -5,7 +5,7 @@ mod hidden;
 mod rotary;
 mod score;
 use super::*;
-use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
+use crate::{WeightRef, gemm::linear_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
 pub(super) use score::{
     BroadcastTarget, CoordinateSource, Coordinates, ScoreRule, ScoreTerm, broadcast, coordinates,
@@ -268,11 +268,17 @@ fn reshape(g: &Graph, id: ValueId, rank: usize) -> Option<(ValueId, Vec<i64>)> {
     Some((*z, read_vec_le::<i64>(&dims.data).ok()?))
 }
 
-/// Prove [B,T,I] x W -> [B,T,N] with a constant matrix.
+/// Prove [B,T,I] x W -> [B,T,N] with a constant matrix. An immutable
+/// channel bias cannot change batch or time. Keep the original Gemm intact.
 fn gemm_input(g: &Graph, linear: ValueId, n: usize) -> Option<(ValueId, [Dim; 3])> {
     let gemm = node(g, linear, "Gemm")?;
-    let transposed = projection_trans_b(g, gemm)?;
-    let [Some(input), Some(w)] = gemm.inputs() else {
+    let transposed = linear_trans_b(g, gemm)?;
+    if let Some(c) = gemm.inputs().get(2).copied().flatten()
+        && parameter_dims(g, c)? != [n]
+    {
+        return None;
+    }
+    let [Some(input), Some(w), ..] = gemm.inputs() else {
         return None;
     };
     let dims = parameter_dims(g, *w)?;
@@ -431,6 +437,37 @@ fn bias_cannot_introduce_or_expand_rows() {
             Dim::Static(4)
         ]
     ));
+}
+
+#[test]
+fn gemm_bias_must_be_an_immutable_channel_vector() {
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 29);
+    let dt = DataType::Float32;
+    let x = g.create_value(dt, crate::static_shape([1, 1, 2]));
+    g.add_input(x);
+    let w = g.create_value(dt, crate::static_shape([2, 3]));
+    g.set_initializer(
+        w,
+        WeightRef::Unresolved {
+            dtype: dt,
+            dims: vec![2, 3],
+        },
+    );
+    for (dims, accepted) in [(vec![3], true), (vec![2, 3], false), (vec![4], false)] {
+        let c = g.create_value(dt, dims.iter().copied().map(Dim::Static).collect());
+        g.set_initializer(c, WeightRef::Unresolved { dtype: dt, dims });
+        let y = g.create_value(dt, crate::static_shape([1, 1, 3]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(x), Some(w), Some(c)],
+            vec![y],
+        ));
+        assert_eq!(gemm_input(&g, y, 3).is_some(), accepted);
+        g.add_input(c);
+        assert!(gemm_input(&g, y, 3).is_none());
+    }
 }
 
 #[test]

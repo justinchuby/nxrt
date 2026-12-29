@@ -54,6 +54,16 @@ fn graph_quality_flags_redundancy_without_conflating_equal_shapes_and_values() {
             }
             y
         };
+    let w = g.create_named_value("proj.weight", DataType::Float32, static_shape([2, 2]));
+    let b = g.create_named_value("proj.bias", DataType::Float32, static_shape([2]));
+    for (id, dims, size) in [(w, vec![2, 2], 16), (b, vec![2], 8)] {
+        g.set_initializer(
+            id,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, vec![0; size]).into()),
+        );
+    }
+    let affine = emit(&mut g, "Gemm", vec![x, w, b], None, false);
+    emit(&mut g, "Add", vec![affine, x], None, true);
     // Square matrices still need a real transpose. An exported sigmoid is
     // observable, and two random draws must remain independent.
     emit(
@@ -72,6 +82,8 @@ fn graph_quality_flags_redundancy_without_conflating_equal_shapes_and_values() {
     quality::inspect(&g, &mut issues, false);
     assert!(issues.is_empty(), "{issues:?}");
 
+    let product = emit(&mut g, "Gemm", vec![x, w], None, false);
+    emit(&mut g, "Add", vec![b, product], None, true);
     emit(&mut g, "Neg", vec![x], None, false);
     emit(
         &mut g,
@@ -108,6 +120,7 @@ fn graph_quality_flags_redundancy_without_conflating_equal_shapes_and_values() {
         "static Shape",
         "with Swish",
         "with Mish",
+        "Gemm input C",
     ] {
         assert!(
             issues.iter().any(|s| s.contains(message)),
