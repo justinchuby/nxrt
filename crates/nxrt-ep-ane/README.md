@@ -368,7 +368,9 @@ squeeze. It validates the complete layout and leaves any other live
 consumers intact. Private rank-five views with a leading unit batch can
 also use rank-four surfaces through elementwise arithmetic and MatMul.
 Transpose must preserve that batch axis. Split and Concat can address
-the remaining axes using positive or negative logical indices.
+the remaining axes using positive or negative logical indices. A singleton
+batch video input can be transposed into frame groups for separate patch
+projections, or concatenated with a mask expanded across frames.
 Dense video feeds with extra batch axes can enter through Reshape and
 exit through a terminal Reshape. The physical surface combines leading
 batch axes and stacks frames along height while the ABI retains all axes.

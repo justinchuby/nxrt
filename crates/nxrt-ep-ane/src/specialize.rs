@@ -171,20 +171,25 @@ fn terminal(g: &Graph, id: ValueId) -> bool {
 // axes unchanged. Only omit it on private edges with rank-independent math
 // or operations that explicitly remap the logical axes below.
 fn implicit_batch(g: &Graph, id: ValueId, shape: &[usize]) -> bool {
+    // Feed shapes stay logical at the ABI. Only expose their trailing
+    // axes to operations that explicitly remap the batch dimension.
+    let feed = g.value(id).producer().is_none();
     matches!(shape, [1, _, _, _, _])
         && !g.value(id).is_graph_output()
-        && g.value(id).producer().is_some()
+        && (!feed || (g.inputs().contains(&id) && !g.is_constant_initializer(id)))
         && g.uses(id)
             .iter()
             .all(|&(user, slot)| match g.node(user).op_type.as_str() {
-                "Reshape" | "Split" => slot == 0,
+                "Reshape" | "Split" | "Expand" => !feed && slot == 0,
+                "Conv" => slot == 0 && producer(g, id, "Split").is_ok(),
                 "Transpose" => {
                     slot == 0
                         && g.node(user)
                             .output_values()
                             .all(|y| !g.value(y).is_graph_output())
                 }
-                "Add" | "Mul" | "Sub" | "Div" | "MatMul" | "Concat" => true,
+                "Concat" => true,
+                "Add" | "Mul" | "Sub" | "Div" | "MatMul" => !feed,
                 _ => false,
             })
 }
@@ -544,7 +549,7 @@ impl Compiler<'_> {
                         .b
                         .concat(&args.iter().collect::<Vec<_>>(), axis, false)?);
                 }
-                "Reshape" | "Add" | "Sub" | "Div" | "Mul" | "MatMul" => {}
+                "Reshape" | "Expand" | "Add" | "Sub" | "Div" | "Mul" | "MatMul" => {}
                 _ => return Err("unsupported implicit batch operator".into()),
             }
         }
@@ -779,9 +784,13 @@ impl Compiler<'_> {
                     .map(usize::try_from)
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let source = dims(g, id)?;
+                let implicit = op == "Expand" && implicit_batch(g, out, &target);
                 if requested.contains(&0)
                     || dims(g, input(n, 1)?)? != [requested.len()]
                     || (source != x.shape()
+                        && !(implicit
+                            && implicit_batch(g, id, &source)
+                            && source[1..] == *x.shape())
                         && !(op == "Expand" && source.is_empty() && x.shape() == [1]))
                 {
                     return Err(format!(
@@ -795,14 +804,16 @@ impl Compiler<'_> {
                     }
                     let mut padded = vec![1; target.len() - source.len()];
                     padded.extend_from_slice(&source);
-                    let x = if padded == source {
+                    let skip = usize::from(implicit);
+                    let padded = &padded[skip..];
+                    let x = if padded == x.shape() {
                         x
                     } else {
-                        reshape(b, &x, &padded)?
+                        reshape(b, &x, padded)?
                     };
-                    let repeats = target
+                    let repeats = target[skip..]
                         .iter()
-                        .zip(&padded)
+                        .zip(padded)
                         .map(|(a, b)| a / b)
                         .collect::<Vec<_>>();
                     (x, repeats)
@@ -1635,6 +1646,9 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
                     dense_video_shape(shape).ok_or("dense input view exceeds MIL extent")?,
                     Float32,
                 )?
+            }
+            [1, a, b, h, w] if implicit_batch(g, id, &[1, a, b, h, w]) => {
+                c.b.placeholder([a, b, h, w], Float32)?
             }
             _ => {
                 return Err(

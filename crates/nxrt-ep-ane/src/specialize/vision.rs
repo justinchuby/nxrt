@@ -617,7 +617,7 @@ pub(super) fn video_patch(
         }
         b.transpose(&b.reshape(x, [n, d, c, h * w])?, [0, 2, 1, 3])?
     } else {
-        if x.shape() != [n, c, d * h, w] {
+        if x.shape() != [n, c, d * h, w] && !(n == 1 && x.shape() == [c, d, h, w]) {
             return Err("video patch input layout mismatch".into());
         }
         *x
