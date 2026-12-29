@@ -2026,6 +2026,7 @@ pub(crate) fn score_softmax_value_prefill(
     mask: Option<(crate::drift::builder::Value, i32, i32)>,
     causal: bool,
     causal_offset: i32,
+    window: i32,
     scale: f32,
     flat_key: Option<([i32; 4], super::FlatCache)>,
     flat_value: Option<([i32; 4], super::FlatCache)>,
@@ -2064,7 +2065,8 @@ pub(crate) fn score_softmax_value_prefill(
         (None, None) if allow_m4_dense_f32 => Some(M4KvSource::DenseF32),
         _ => None,
     };
-    if let Some(m4_source) = m4_source
+    if window <= 0
+        && let Some(m4_source) = m4_source
         && builder.supports_tensor_ops()?
         && m4_source.supports_prefill(queries, keys, depth, vd)
     {
@@ -2092,7 +2094,8 @@ pub(crate) fn score_softmax_value_prefill(
 
     // Adjacent dense queries visit identical K/V rows. Unroll them together
     // so each SIMD group can reuse both loads without changing reduction order.
-    let rows = if mask.is_none()
+    let rows = if window <= 0
+        && mask.is_none()
         && !causal
         && flat_key.is_none()
         && flat_value.is_none()
@@ -2195,25 +2198,25 @@ MAIN_FUNCTION($0) {{
 "#
             ),
         )
-    } else if causal {
-        (
-            format!("min({keys}, {causal_offset} + q + 1)"),
-            r#"
-    int t_lim = min(16, k_end - t0);
-    uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
-"#
-            .to_owned(),
-        )
     } else {
-        // Full bidirectional unmasked attention (DiT / MoT generation / ViT).
+        let end = if causal {
+            format!("min({keys}, {causal_offset} + q + 1)")
+        } else {
+            keys.to_string()
+        };
         (
-            format!("{keys}"),
+            end,
             r#"
     int t_lim = min(16, k_end - t0);
     uint valid_mask = (t_lim >= 16) ? 0xffffu : ((1u << t_lim) - 1u);
 "#
             .to_owned(),
         )
+    };
+    let start = if window > 0 {
+        format!("max(0, q - {})", window - 1)
+    } else {
+        "0".to_owned()
     };
 
     let source = format!(
@@ -2244,7 +2247,7 @@ MAIN_FUNCTION($0) {{
     l_i[r] = 0.0f;
   }}
   int k_end = {tile_loop_bound};
-  for (int t0 = 0; t0 < k_end; t0 += 16) {{
+  for (int t0 = {start}; t0 < k_end; t0 += 16) {{
 {tile_mask_build}
     while (valid_mask != 0u) {{
       int dt = int(ctz(valid_mask));
@@ -3502,6 +3505,7 @@ pub(super) fn compile_with_pages(
                 None,
                 right.is_some(),
                 past + lookahead,
+                window,
                 f32::from_bits(scale as u32),
                 None,
                 None,

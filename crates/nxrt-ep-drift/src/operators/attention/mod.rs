@@ -312,7 +312,14 @@ impl AttentionSpec {
         let flash_prefill = metal_subgroup
             && batch == 1
             && queries >= 4
-            && window <= 0
+            && supports_prefill_window(
+                window,
+                queries,
+                keys,
+                past,
+                mask.is_some(),
+                flat_key.is_some() || flat_value.is_some(),
+            )
             && f32::from_bits(softcap as u32) == 0.0
             && scalar == 0
             && depth % 4 == 0
@@ -423,6 +430,7 @@ impl AttentionSpec {
                 mask_info,
                 right.is_some(),
                 past + lookahead,
+                window,
                 f32::from_bits(scale as u32),
                 key_layout,
                 value_layout,
@@ -824,6 +832,33 @@ impl AttentionSpec {
         })
     }
 }
+// The local shader uses the query row as its absolute position. A cache
+// or separate mask needs the general path to align the two frontiers.
+fn supports_prefill_window(
+    window: i32,
+    queries: i32,
+    keys: i32,
+    past: i32,
+    masked: bool,
+    flat: bool,
+) -> bool {
+    window <= 0 || (!masked && past == 0 && queries == keys && !flat)
+}
+
+#[test]
+fn local_prefill_requires_an_aligned_unmasked_bank() {
+    assert!(supports_prefill_window(1, 39, 39, 0, false, false));
+    for (keys, past, masked, flat) in [
+        (38, 0, false, false),
+        (39, 1, false, false),
+        (39, 0, true, false),
+        (39, 0, false, true),
+    ] {
+        assert!(!supports_prefill_window(17, 39, keys, past, masked, flat));
+        assert!(supports_prefill_window(-1, 39, keys, past, masked, flat));
+    }
+}
+
 impl Attention<'_> {
     fn compile(self, backend: Arc<Backend>) -> Result<AttentionKernel> {
         let handle = lowering::compile(&backend.builder_api, self.geometry, self.mask)?;

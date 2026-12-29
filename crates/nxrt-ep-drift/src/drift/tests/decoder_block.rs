@@ -14977,3 +14977,59 @@ fn metal_dense_attention_keeps_last_query_and_key() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_local_prefill_clips_asymmetric_window_at_both_ends() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    let device = metal_device()?;
+    let n = 39usize;
+    let dim = 8;
+    for (left, right) in [(0, 0), (16, 3), (2, 17), (5, 0), (7, 55)] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [2, 1, 1, 2]
+            .map(|heads| graph.create_value(DataType::Float32, static_shape([1, heads, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        );
+        node.attributes
+            .insert("left_window_size".into(), Attribute::Int(left as i64));
+        node.attributes
+            .insert("right_window_size".into(), Attribute::Int(right as i64));
+        graph.insert_node(node);
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        // Equal logits average the visible absolute key positions.
+        let q = shared(&device, &vec![0.; 2 * n * dim])?;
+        let k = shared(&device, &vec![0.; n * dim])?;
+        let v = shared(
+            &device,
+            &(0..n * dim).map(|i| (i / dim) as f32).collect::<Vec<_>>(),
+        )?;
+        let bytes = n * dim * 4;
+        let mut out = device.allocate(2 * bytes, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[q.span(0..2 * bytes)?, k.span(0..bytes)?, v.span(0..bytes)?],
+            outputs: &[out.span(0..2 * bytes)?],
+        }])?;
+        let expected = (0..2 * n * dim)
+            .map(|i| {
+                let row = i / dim % n;
+                (row.saturating_sub(left) + (row + right).min(n - 1)) as f32 * 0.5
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            max_abs_difference(out.host_bytes()?, &expected) < 1e-4,
+            "left={left}, right={right}"
+        );
+    }
+    Ok(())
+}
