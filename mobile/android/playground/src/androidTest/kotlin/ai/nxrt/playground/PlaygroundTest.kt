@@ -327,6 +327,8 @@ class PlaygroundTest {
             ui.onAllNodesWithText("Placement prepared", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("Execution and peak memory unverified", substring = true).assertExists()
+        ui.onNodeWithText("Native load · ", substring = true).assertExists()
+        ui.onNodeWithText("Process RSS · before", substring = true).assertExists()
         ui.onNodeWithText("Y · [1]", substring = true).assertDoesNotExist()
         ui.onNodeWithText("Run locally").performScrollTo().performClick()
         ui.waitUntil(10000) {

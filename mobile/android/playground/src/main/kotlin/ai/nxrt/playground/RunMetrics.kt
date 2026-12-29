@@ -49,10 +49,13 @@ internal class RunMemory(val beforeLoad: ProcessMemory, val afterLoad: ProcessMe
     fun json() = JSONObject().put("beforeLoad", beforeLoad.json()).put("afterLoad", afterLoad.json())
         .put("afterRuns", JSONArray(afterRuns.map { it.json() }))
 
+    private fun size(bytes: Long?) = bytes?.let { "$it B" } ?: "unavailable"
+
+    fun loadSummary() = "Process RSS · before ${size(beforeLoad.residentBytes)} · loaded ${size(afterLoad.residentBytes)}"
+
     fun summary(): String {
-        fun size(bytes: Long?) = bytes?.let { "$it B" } ?: "unavailable"
         val largest = afterRuns.mapNotNull { it.residentBytes }.maxOrNull()
-        return "Process RSS · before ${size(beforeLoad.residentBytes)} · loaded ${size(afterLoad.residentBytes)}" +
+        return loadSummary() +
             "\nLargest post-run RSS · ${size(largest)}" +
             "\nProcess lifetime peak RSS · ${size(beforeLoad.lifetimePeakResidentBytes)} → " +
             size(afterRuns.lastOrNull()?.lifetimePeakResidentBytes)

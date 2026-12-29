@@ -479,14 +479,16 @@ internal fun Models(lifecycle: Lifecycle) {
             val path = slot.open().absolutePath
             ensureActive()
             val before = if (measure) HostConditions(context, host) else null
-            val baseline = if (measure) ProcessMemory.read() else null
-            Session.open(path, diagnostics = measure, maxLoadBytes = graphLimit, placement = placement, admission = host).use { session ->
+            val sampleLoad = measure || mode == Inspection.Placement
+            val baseline = if (sampleLoad) ProcessMemory.read() else null
+            Session.open(path, diagnostics = sampleLoad, maxLoadBytes = graphLimit, placement = placement, admission = host).use { session ->
                 ensureActive()
-                val loaded = if (measure) ProcessMemory.read() else null
+                val loaded = if (sampleLoad) ProcessMemory.read() else null
                 val memorySamples = if (measure) ArrayList<ProcessMemory>(count) else null
                 val evidence = session.preparationReport()
                 if (mode == Inspection.Placement) {
-                    return@use Pair(evidence.summary, null)
+                    val rss = RunMemory(checkNotNull(baseline), checkNotNull(loaded), emptyList())
+                    return@use Pair(evidence.summary + "\n" + rss.loadSummary(), null)
                 }
                 val signature = source.usingDefaults(evidence.signature)
                 val tensors = feeds(source.signature, signature, inputs, sizes)
