@@ -89,7 +89,7 @@ nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
 nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --batch 2 --output sunsets
 ```
 
-An RGB editing package also includes `latent2image` and a source-free
+For still images, an RGB editing package also includes `latent2image` and a source-free
 workflow named `text2image` for prompts or `class2image` for DiT.
 All three workflows share the text encoders, denoiser and VAE decoder.
 RGB editing remains the default. To skip VAE encoding, select `latent2image`
@@ -102,6 +102,19 @@ nxrt import ./pipeline --edit-strength 0.6 --steps 20 --package-dir edit
 nxrt generate ./edit "A mountain at sunset" --workflow text2image --steps 30 --seed 42 --output mountain.png
 nxrt generate ./edit "A snowy mountain" --source-image mountain.png --steps 24 --strength 0.5 --seed 42 --output snow.png
 nxrt generate ./edit "A snowy mountain" --workflow latent2image --source-latent clean.safetensors --strength 0.5 --seed 42 --output snow-latent.png
+```
+
+For Latte and AnimateDiff (SD or SDXL), import with `--edit-strength` to
+include three video workflows. The default edits a clip. Pass one
+`--source-image` per frame in playback order. The `latent2video` workflow
+accepts the same scaled `source_latent` format with frames on axis zero.
+The `text2video` workflow generates a clip from scratch. Use
+`--output-frames` to decode a subset after temporal denoising.
+
+```sh
+nxrt import ./sd --motion-dir ./adapter --frames 4 --edit-strength 0.6 --package-dir video
+nxrt generate ./video "A snowy mountain" --source-image first.png --source-image second.png --strength 0.5 --steps 20 --seed 42 --output snow.mp4 --fps 8
+nxrt generate ./video "A forest" --workflow text2video --frames 4 --seed 42 --output forest.mp4 --fps 8
 ```
 
 Repeat `--source-image` to edit a batch of equal-sized images (128 MiB total

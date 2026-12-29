@@ -28,11 +28,11 @@ pub enum NoiseInput {
     FrameWalk,
     /// Frame walk with first-frame self-attention within each independent CFG group.
     AnchoredFrameWalk,
-    /// Also exposes `text2image` or `class2image` for source-free generation.
+    /// Also exposes source-free generation via `text2image`, `class2image` or `text2video`.
     /// Seed or supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
-    /// Also exposes `text2image` or `class2image` for source-free generation.
-    /// Also exposes latent editing through `latent2image`.
+    /// Also exposes source-free generation via `text2image`, `class2image` or `text2video`.
+    /// Also exposes latent editing through `latent2image` or `latent2video`.
     /// FP32 source_image in [0,1] and a seed or supplied noise. Use the VAE posterior mode.
     ImageEdit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
@@ -344,7 +344,8 @@ fn assemble(
             matches!(
                 i.pipeline,
                 Pipeline::StableDiffusionPipeline | Pipeline::StableDiffusionXLPipeline
-            ) && matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
+            ) && (matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
+                || o.noise.edit().is_some())
                 && (2..=4096).contains(&o.batch),
             "AnimateDiff requires an SD or SDXL base and supplied or Philox noise for 2 to 4096 frames"
         );
@@ -714,7 +715,12 @@ fn assemble(
             .map(|text| guidance_control(text, scale))
             .transpose()?;
     }
+    let mut prefix = WorkflowBuilder::new();
+    if let Some(capacity) = frame_limit.filter(|_| dynamic_rows) {
+        prefix = select_output_frames(prefix, &mut stages, limits, capacity)?;
+    }
     let (conditioned, clip, prediction) = conditioning(
+        prefix,
         root,
         &i,
         &o,
@@ -806,9 +812,6 @@ fn assemble(
         ("state", estimate)
     };
     body.push(solve(base, estimate));
-    if let Some(capacity) = frame_limit.filter(|_| dynamic_rows) {
-        requests.primary = select_output_frames(requests.primary, &mut stages, limits, capacity)?;
-    }
     // Append the common prompt steps after validation and before VAE encoding.
     for step in conditioned.steps {
         requests.generation = requests.generation.map(|wf| wf.step(step.clone()));
@@ -820,6 +823,7 @@ fn assemble(
             &mut stages,
             limits,
             latent,
+            batch,
             if flow { "noised" } else { "initial" },
             encoder,
         )?;
@@ -925,7 +929,15 @@ fn assemble(
     }
     let mut shared = workflow.build()?;
     shared.inputs = conditioned.inputs;
-    let builder = image_programs(shared, requests, "text2image")?;
+    let builder = image_programs(
+        shared,
+        requests,
+        if motion.is_some() {
+            Generation::Video
+        } else {
+            Generation::Text
+        },
+    )?;
     let assets = assets.map(|files| PromptAssets {
         files,
         copies: if dynamic_rows { 1 } else { prompt_batch },
@@ -965,12 +977,18 @@ fn edit_initialization(
     stages: &mut Vec<Stage>,
     limits: GraphLimits,
     latent: [usize; 4],
+    batch: ImageBatch,
     output: &str,
     encoder: Option<EditEncoder>,
 ) -> Result<ImageRequests> {
+    use nxrt_mobius::models::diffusion::policy::schedule;
     stages.push(Stage::policy(
         "add_noise",
-        nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, true)?,
+        if matches!(batch, ImageBatch::ClipFrames(_)) {
+            schedule::initialize_clip(limits, latent)?
+        } else {
+            schedule::initialize(limits, latent, true)?
+        },
     ));
     if let Some(EditEncoder {
         stage: encoder,
@@ -1110,10 +1128,16 @@ impl ImageRequests {
     }
 }
 
+enum Generation {
+    Text,
+    Class,
+    Video,
+}
+
 fn image_programs(
     mut shared: WorkflowSpec,
     requests: ImageRequests,
-    generation_name: &str,
+    generation: Generation,
 ) -> Result<MetadataBuilder> {
     fn prepend(request: WorkflowBuilder, mut tail: WorkflowSpec) -> Result<WorkflowSpec> {
         let mut prefix = request.build()?;
@@ -1128,10 +1152,12 @@ fn image_programs(
         Ok(tail)
     }
     let mut builder = MetadataBuilder::new();
-    for (name, request) in [
-        (generation_name, requests.generation),
-        ("latent2image", requests.latent),
-    ] {
+    let (generate, edit) = match generation {
+        Generation::Video => ("text2video", "latent2video"),
+        Generation::Text => ("text2image", "latent2image"),
+        Generation::Class => ("class2image", "latent2image"),
+    };
+    for (name, request) in [(generate, requests.generation), (edit, requests.latent)] {
         let Some(request) = request else { continue };
         let mut sibling = shared.clone();
         sibling.components = Default::default();
@@ -1231,6 +1257,7 @@ fn gather_rows(g: &mut GraphBuilder, data: &GraphValue, rows: &GraphValue) -> Re
 
 /// Build the request-local encoders once and return the invocation used in each iteration.
 fn conditioning(
+    prefix: WorkflowBuilder,
     root: &Path,
     i: &Inventory,
     o: &TokenPipelineOptions,
@@ -1293,8 +1320,7 @@ fn conditioning(
     if layout.is_some() {
         ids_contract.shape[0] = TensorDimension::Symbol("prompt_rows".into());
     }
-    let mut workflow =
-        WorkflowBuilder::new().application_input("input_ids", "input_ids", ids_contract.clone());
+    let mut workflow = prefix.application_input("input_ids", "input_ids", ids_contract.clone());
     if layout.is_none() {
         workflow = workflow.literal_input(
             "mask",
