@@ -151,6 +151,12 @@ the pool after staging private data. A four-row retry fits while the
 parent stays pinned. Both heads and unequal K/V widths match dense
 execution, and dropping both branches releases every page.
 
+The [imported Attention tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/extents.rs)
+read three keys with one causal query. Signed Shape slices and Gather indices
+must produce the same end-aligned result on pages. The length and mask may
+share a private extent. An overridable index, a different source or a public
+intermediate prevents this whole-region optimization.
+
 The [32K tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
 keeps the parent pinned during each append. With 16 rows per page the
 pool records one page allocation at each length. This counts physical

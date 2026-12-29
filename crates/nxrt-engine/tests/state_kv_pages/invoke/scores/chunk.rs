@@ -316,3 +316,50 @@ fn prefix_boundary_uses_a_padding_row_without_allocating_a_32k_grid() -> anyhow:
     }
     Ok(())
 }
+
+#[test]
+fn scalar_gathers_preserve_compact_chunk_indices() -> anyhow::Result<()> {
+    use nxrt_ir::{TensorData, WeightRef, static_shape};
+    let rule = KvIndexRule::SameChunk {
+        size: 3.try_into()?,
+    };
+    let mut g = model(Visibility::All, true, rule)?;
+    let root = NativeKvInput {
+        input: g.inputs()[0],
+        capacity: 16.try_into()?,
+    };
+    // Select the sole element of each Shape slice as a scalar Range bound.
+    let index = g.create_named_value("last", DataType::Int32, static_shape([]));
+    g.set_initializer(
+        index,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int32,
+            vec![],
+            (-1i32).to_le_bytes().to_vec(),
+        ))),
+    );
+    let limits = g
+        .nodes()
+        .iter()
+        .filter_map(|(id, n)| (n.op_type == "Squeeze").then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(limits.len(), 2);
+    for id in limits {
+        let axis = g.replace_input(id, 1, Some(index)).unwrap();
+        g.node_mut(id).set_op_type("Gather");
+        if g.num_uses(axis) == 0 {
+            g.remove_initializer(axis);
+        }
+    }
+    let plan = NativeStateGraph::new(g.clone(), &[root]).map_err(anyhow::Error::msg)?;
+    let part = plan.partition_kv_rows().expect("compact chunk rule");
+    assert!(
+        part.regions[0]
+            .0
+            .reader_options()
+            .any(|r| matches!(r.score, Some(KvScoreKind::Indices {rule: got, ..}) if got == rule))
+    );
+    g.add_input(index);
+    assert!(NativeStateGraph::new(g, &[root]).is_err());
+    Ok(())
+}

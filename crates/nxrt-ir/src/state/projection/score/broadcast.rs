@@ -132,18 +132,8 @@ fn live_grid(g: &Graph, id: ValueId, query: ValueId, state: KvSource) -> Option<
     }
     let (keys, leading) = concat.inputs().split_last()?;
     let slice = |id| {
-        let shape = derived(g, id, "Shape", DataType::Int64)?;
-        let [Some(src)] = shape.inputs() else {
-            return None;
-        };
-        let start = match shape.attr("start") {
-            Some(attr) => attr.as_int()?,
-            None => 0,
-        };
-        if shape.attributes.len() != 1 + usize::from(shape.attr("start").is_some()) {
-            return None;
-        }
-        Some((*src, start, shape.attr("end")?.as_int()?))
+        let e = extent::vector(g, id)?;
+        Some((e.source, e.start, e.end))
     };
     let mut next = 0;
     for piece in leading {
