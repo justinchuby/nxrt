@@ -5986,9 +5986,7 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         for error in [
-            OrderedRegionSource::Original
-                .classify(&graph, &slots, &limits)
-                .unwrap_err(),
+            classify_placement(&graph, &slots, &limits).unwrap_err(),
             planner.plan(&graph, None, &limits).unwrap_err(),
         ] {
             assert!(
@@ -15700,7 +15698,7 @@ fn ordered_host_cover_keeps_the_first_standalone_selection() {
             .then(accel_slot(1, vec!["Abs"]).provider);
         let cpu = (!implicit)
             .then(|| Arc::new(CpuExecutionProvider::new().unwrap()) as Arc<dyn ExecutionProvider>);
-        let passes = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let passes = ORDERED_REGION_DISCOVERY_CALLS.get();
         let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
@@ -15733,7 +15731,7 @@ fn ordered_host_cover_keeps_the_first_standalone_selection() {
             let feeds = [("x", &input)];
             assert_byte_identical(&session.run(&feeds).unwrap(), &direct.run(&feeds).unwrap());
         }
-        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get() - passes, 0);
+        assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get() - passes, 0);
         assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - probes, ops.len());
     }
 }
@@ -15747,7 +15745,7 @@ fn ordered_host_cover_reconsiders_the_standalone_kernels_of_a_declining_compiler
     let order = crate::ExecutionProviderOrder::new(Arc::new(primary))
         .then(accel_slot(1, vec!["Neg", "Abs"]).provider)
         .then(accel_slot(2, vec!["Relu"]).provider);
-    let passes = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let passes = ORDERED_REGION_DISCOVERY_CALLS.get();
     let mut session = crate::session_build::build_ordered_with_mode(
         graph.clone(),
         weights(),
@@ -15759,7 +15757,7 @@ fn ordered_host_cover_reconsiders_the_standalone_kernels_of_a_declining_compiler
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get() - passes, 1);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get() - passes, 1);
     let regions = &session.routing().unwrap().program.plan.partitions;
     assert_eq!(
         regions.iter().map(|part| part.ep).collect::<Vec<_>>(),
@@ -18118,8 +18116,13 @@ fn classify_mixed_graph_is_heterogeneous() {
     // Relu/Neg on the accelerator, Abs on CPU: a genuine per-op split.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    match classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap() {
+    let limits = OnnxLoadLimits::default();
+    let explicit = plan(&graph, &providers, &limits).unwrap();
+    match classify_placement(&graph, &providers, &limits).unwrap() {
         PlacementDecision::Heterogeneous(plan) => {
+            assert_eq!(plan.node_placement, explicit.node_placement);
+            assert_eq!(plan.partitions, explicit.partitions);
+            assert_eq!(plan.transfers, explicit.transfers);
             assert!(!plan.transfers.is_empty(), "a split needs transfers");
             let eps: std::collections::HashSet<_> = plan.node_placement.values().copied().collect();
             assert_eq!(eps.len(), 2, "nodes must span both providers");
@@ -19913,7 +19916,7 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
         } else {
             Arc::new(CpuExecutionProvider::new().unwrap())
         };
-        let passes = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let passes = ORDERED_REGION_DISCOVERY_CALLS.get();
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
@@ -19935,7 +19938,7 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
             usize::from(compiled && mixed)
         );
         if !compiled {
-            assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), passes);
+            assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), passes);
         }
         let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
         assert_eq!(
@@ -22027,7 +22030,7 @@ fn ordered_host_cover_retains_compilers_when_the_cpu_tail_needs_session_state() 
             cpu.must_not_probe = vec!["Neg", "Abs"];
             Arc::new(cpu) as Arc<dyn ExecutionProvider>
         });
-        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let before = ORDERED_REGION_DISCOVERY_CALLS.get();
         let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let mut plan = crate::session_build::build_ordered_with_mode(
             graph.clone(),
@@ -22045,7 +22048,7 @@ fn ordered_host_cover_retains_compilers_when_the_cpu_tail_needs_session_state() 
             )
         });
         let route = plan.routing().expect("keep both requested regions");
-        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+        assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
         assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - probes, 1);
         let selected = &route.program.plan;
         assert_eq!(selected.partitions.len(), 3);
@@ -22789,7 +22792,7 @@ fn ordered_host_covers_keep_live_calls_beside_independently_offered_custom_ops()
         assert_eq!(compiles.load(Ordering::SeqCst), index);
         assert_eq!(forks.load(Ordering::SeqCst), 0);
         assert_eq!(custom_queries(&custom), queries);
-        let legacy = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let legacy = ORDERED_REGION_DISCOVERY_CALLS.get();
         let mut session = build(peer, true, &limits).unwrap_or_else(|error| {
             panic!(
                 "ordered Host source with compiler fork={}: {error}",
@@ -22811,7 +22814,7 @@ fn ordered_host_covers_keep_live_calls_beside_independently_offered_custom_ops()
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [-0., -1., -5., -80.]
         );
-        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), legacy);
+        assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), legacy);
     }
     assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 4);
     assert!(matches!(
@@ -22856,7 +22859,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     };
     let order = crate::ExecutionProviderOrder::new(provider("OuterFusedAddRelu", &compiles[0]))
         .then(provider("Neg", &compiles[1]));
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let mut session = crate::session_build::build_ordered_with_mode(
         graph.clone(),
         weights.clone(),
@@ -22881,7 +22884,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         ),
         1
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert!(
         compiles
             .iter()
@@ -22972,7 +22975,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     };
     assert!(build_ordered_fork(&limits, false).is_err());
     assert_eq!(forks.load(Ordering::SeqCst), 0);
-    let legacy = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let legacy = ORDERED_REGION_DISCOVERY_CALLS.get();
     let mut forked = build_ordered_fork(&limits, true)
         .expect("the CPU fork can finish an audited live-function cover");
     let plan = &forked.routing().unwrap().program.plan;
@@ -22988,7 +22991,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         ),
         1
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), legacy);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), legacy);
     assert_eq!(forks.load(Ordering::SeqCst), 1);
     assert_eq!(
         forked.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
@@ -23023,14 +23026,14 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
             limits,
         )
     };
-    let legacy = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let legacy = ORDERED_REGION_DISCOVERY_CALLS.get();
     let device_attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
     assert!(matches!(
         no_cover(&graph, &limits),
         Err(SessionError::OrderedProviderDeclined { .. })
     ));
     assert_eq!(
-        ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+        ORDERED_REGION_DISCOVERY_CALLS.get(),
         legacy,
         "the implicit CPU cannot win alone after the audited Host cover declines",
     );
@@ -23067,7 +23070,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         body.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         body.node_mut(last).set_domain(nxrt_ir::RUNTIME_DOMAIN);
     });
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let error = no_cover(&compatibility, &limits)
         .err()
         .expect("the implicit CPU still cannot take the whole graph");
@@ -23075,7 +23078,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         matches!(&error, SessionError::OrderedProviderDeclined { .. }),
         "{error}"
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before + 1);
     assert_eq!(no_cover_compiles.load(Ordering::SeqCst), 0);
 
     let with_fallback = |source: &Graph, cpu: Arc<dyn ExecutionProvider>, limits| {
@@ -23106,7 +23109,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
             .err()
             .expect("malformed legalization must fail before terminal preparation");
         assert!(error.to_string().contains("Cast"), "{error}");
-        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let before = ORDERED_REGION_DISCOVERY_CALLS.get();
         let device_attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
         let result = with_fallback(&graph, fallback.clone(), &limits);
         if expected_to_compile {
@@ -23122,16 +23125,16 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
                 matches!(result, Err(SessionError::UnsupportedOp { op_type, .. }) if op_type == "OuterFusedAddRelu")
             );
         }
-        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+        assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
         assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), device_attempts);
     }
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let mut session = with_fallback(&compatibility, compiling, &limits).unwrap();
     assert_eq!(
         session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         [-0., -1., -5., -80.]
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before + 1);
     assert_eq!(no_cover_compiles.load(Ordering::SeqCst), 0);
 
     let primary = provider("OuterFusedAddRelu", &compiles[0]);
@@ -23252,7 +23255,7 @@ fn ordered_compile_only_hosts_keep_the_configured_fallback_without_leaf_discover
         } else {
             cpu_slot(2).provider
         };
-        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let before = ORDERED_REGION_DISCOVERY_CALLS.get();
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights.clone(),
@@ -23265,7 +23268,7 @@ fn ordered_compile_only_hosts_keep_the_configured_fallback_without_leaf_discover
         )
         .unwrap();
         assert_eq!(
-            ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+            ORDERED_REGION_DISCOVERY_CALLS.get(),
             before,
             "a fallback-only standalone assignment cannot produce a split"
         );
@@ -23326,7 +23329,7 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
         )
     };
     let x = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let compiling_fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
     for fallback in [cpu_slot(2).provider, compiling_fallback] {
         let mut session = build(fallback.clone(), &limits).unwrap();
@@ -23339,7 +23342,7 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             [-0.5, 0., 0., -0.25]
         );
-        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+        assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     }
     let limited = OnnxLoadLimits {
         expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
@@ -23352,14 +23355,14 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
             ..
         }))
     ));
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
 
     let mut symbolic = graph.clone();
     let rows = symbolic.intern_symbol("unused_rows");
     let unused = symbolic.create_named_value("unused", DataType::Float32, vec![rows.into()]);
     symbolic.add_input(unused);
-    assert!(ordered_legacy_shape_refusal(&symbolic).unwrap().is_some());
+    assert!(standalone_shape_refusal(&symbolic).unwrap().is_some());
     let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
     for graph in [graph, symbolic] {
         let Err(error) = crate::session_build::build_ordered_with_mode(
@@ -23380,7 +23383,7 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
             "{error}"
         );
         assert_eq!(
-            ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+            ORDERED_REGION_DISCOVERY_CALLS.get(),
             before,
             "the implicit CPU cannot form a split after all compile-only Host offers decline",
         );
@@ -24716,7 +24719,10 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
     assert!(error.contains("tensor(string) 'joined'"), "{error}");
     assert!(error.contains("crosses EpId(1) -> EpId(0)"), "{error}");
     assert!(matches!(
-        OrderedRegionSource::Original.classify(&graph, &providers, &OnnxLoadLimits::default()),
+        place_regions(
+            placement_source(&graph, &providers, &OnnxLoadLimits::default(), executor_owns_node).unwrap(),
+            &providers,
+        ),
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
             if placement_summary.contains("tensor(string) 'joined'")
     ));
@@ -28247,7 +28253,7 @@ fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
             limits,
         )
     };
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
     let mut session = build(graph.clone(), &limits)
         .expect("ordered recovery should keep the portable call on Host, not decline the Device");
@@ -28268,7 +28274,7 @@ fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
         (edge.value, edge.from_ep, edge.to_ep),
         (projected, device.ep, host.ep)
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
     assert_eq!(stats()[3], 1);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
@@ -28283,7 +28289,7 @@ fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
         if reason.contains("cpu_ep") && reason.contains("MulMat") && reason.contains("not covered")),
         "{error}"
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     let source_nodes = graph.num_nodes()
         + graph
             .model_functions
@@ -28307,7 +28313,7 @@ fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
         ),
         "{error:?}"
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(stats()[3], 1);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
 }
@@ -38031,11 +38037,10 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
             device_peer
         );
         if graph_claim {
-            let discovery = OrderedRegionSource::Original
-                .classify(&graph, &slots, &limits)
-                .unwrap();
+            let source = placement_source(&graph, &slots, &limits, executor_owns_node).unwrap();
+            let discovery = place_regions(source, &slots).unwrap();
             assert!(
-                matches!(discovery, OrderedMixedPlacement::GraphClaimConflict { placement_summary }
+                matches!(discovery, ControlFlow::Break(placement_summary)
                     if placement_summary.contains("graph-backed claim")),
                 "{label}: a standalone kernel cannot execute the selected graph claim"
             );
@@ -38246,7 +38251,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
             &limits,
         )
     };
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
     let before_capability = capability_calls();
     let source = graph.clone();
@@ -38284,7 +38289,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     assert_eq!(stats()[3], 1);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 1);
 
     let mut uncovered = graph;
@@ -38296,7 +38301,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
                 && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
     ));
     assert_eq!(stats()[3], 1, "an unclaimed source must not reach Compile");
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 2);
 
     let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
@@ -38348,7 +38353,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     drop(session);
     assert_eq!(stats()[3], 2);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 3);
 
     let mut container = symbolic.clone();
@@ -38373,7 +38378,7 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
         2,
         "a symbolic cut must not reach Device Compile"
     );
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 4);
 
     let Err(error) = build(container) else {
@@ -38385,10 +38390,10 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
         "{error}"
     );
     assert_eq!(stats()[3], 2);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before + 1);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 5);
     assert_eq!(
-        ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT.get(),
+        ORDERED_REGION_DISCOVERY_AT_DEVICE_ATTEMPT.get(),
         before + 1,
         "a declared container must keep legacy discovery before its Device retry"
     );
@@ -38450,7 +38455,7 @@ fn ordered_symbolic_terminal_cover_recovers_after_device_decline() {
         first.host_model_paths = Some(ModelPathLog::default());
         first.legacy_optimizer_decline = Some("first fixture cannot prepare this source");
         let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
-        let discovery = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let discovery = ORDERED_REGION_DISCOVERY_CALLS.get();
         let result = crate::session_build::build_ordered_with_mode(
             graph,
             weights,
@@ -38462,7 +38467,7 @@ fn ordered_symbolic_terminal_cover_recovers_after_device_decline() {
             &limits,
         );
         assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 1);
-        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), discovery);
+        assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), discovery);
         assert_eq!(stats()[3], usize::from(fail_after_device_compile));
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
         assert_eq!(
@@ -38551,7 +38556,7 @@ fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_disc
             &limits,
         )
     };
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let mut session = build(graph).unwrap();
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
     let plan = &session.routing().unwrap().program.plan;
@@ -38576,7 +38581,7 @@ fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_disc
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     assert_eq!(stats()[3], 1);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
 
     // The Device/Host cut is fixed; only the Host's NonZero output is symbolic.
     let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
@@ -38636,7 +38641,7 @@ fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_disc
     drop(session);
     assert_eq!(stats()[3], 2);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -38686,7 +38691,7 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
             &limits,
         )
     };
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let (private, _) = private_symbolic_host_graph_with_negation();
     let mut session = build(private).unwrap();
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
@@ -38716,7 +38721,7 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
     assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -38757,7 +38762,7 @@ fn ordered_compile_only_retry_checks_source_budget_after_whole_only_probes() {
         )
     };
 
-    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let before = ORDERED_REGION_DISCOVERY_CALLS.get();
     let limited = OnnxLoadLimits {
         expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
         ..limits
@@ -38788,7 +38793,7 @@ fn ordered_compile_only_retry_checks_source_budget_after_whole_only_probes() {
         }))
     ));
     assert_eq!(stats()[3], 0);
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -38833,7 +38838,7 @@ fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery()
         if legacy_candidate {
             order = order.then(Arc::new(AcceleratorEp::new(vec![])));
         }
-        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let before = ORDERED_REGION_DISCOVERY_CALLS.get();
         let built = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights.clone(),
@@ -38846,7 +38851,7 @@ fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery()
         );
         let complete_cover = host_op == "Relu";
         assert_eq!(
-            ORDERED_LEGACY_DISCOVERY_CALLS.get() - before,
+            ORDERED_REGION_DISCOVERY_CALLS.get() - before,
             usize::from(legacy_candidate),
             "{label}: compile-only cohorts must not run legacy discovery, even after a decline"
         );
@@ -38924,10 +38929,8 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     ];
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
     assert!(matches!(
-        OrderedRegionSource::Original.classify(&graph, &slots, &limits),
-        Ok(OrderedMixedPlacement::Admitted(
-            PlacementDecision::SingleProvider(EpId(0))
-        ))
+        classify_placement(&graph, &slots, &limits),
+        Ok(PlacementDecision::SingleProvider(EpId(0)))
     ));
     assert_eq!(
         SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
@@ -38938,9 +38941,7 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     for (available, uncovered) in [(vec![], "Neg"), (vec!["Neg"], "Relu")] {
         slots[2].provider = Arc::new(AcceleratorEp::new(available));
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
-        let error = OrderedRegionSource::Original
-            .classify(&graph, &slots, &limits)
-            .unwrap_err();
+        let error = classify_placement(&graph, &slots, &limits).unwrap_err();
         let SessionError::UnsupportedOp {
             op_type,
             execution_providers,
@@ -38983,7 +38984,7 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
     let (custom_source, _) = deferred_device_graph();
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
     assert!(matches!(
-        OrderedRegionSource::Original.classify(&custom_source, &slots, &limits),
+        classify_placement(&custom_source, &slots, &limits),
         Err(SessionError::UnsupportedOp { .. })
     ));
     assert_eq!(
@@ -39092,10 +39093,8 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
                 cpu_slot(2),
             ];
             assert!(matches!(
-                OrderedRegionSource::Original.classify(&graph, &slots, &OnnxLoadLimits::default()),
-                Ok(OrderedMixedPlacement::Admitted(
-                    PlacementDecision::SingleProvider(EpId(2))
-                ))
+                classify_placement(&graph, &slots, &OnnxLoadLimits::default()),
+                Ok(PlacementDecision::SingleProvider(EpId(2)))
             ));
         }
         let built = crate::session_build::build_ordered_with_mode(
