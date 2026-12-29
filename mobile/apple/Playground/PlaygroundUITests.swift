@@ -61,9 +61,19 @@ extension PlaygroundUITests {
     install.tap()
     let inspect = app.buttons["Inspect model"]
     XCTAssertTrue(inspect.waitForExistence(timeout: 40), app.debugDescription)
+    app.buttons["Add model"].tap()
+    app.buttons["Add bundled ReLU"].tap()
+    let library = app.buttons["Library (2)"]
+    XCTAssertTrue(library.waitForExistence(timeout: 5), app.debugDescription)
+    inspect.tap()
+    XCTAssertTrue(app.staticTexts["IR 11 · opset 29"].waitForExistence(timeout: 5), app.debugDescription)
     app.terminate()
     app.launch()
     app.tabBars.buttons["Models"].tap()
+    XCTAssertTrue(library.waitForExistence(timeout: 5))
+    library.tap()
+    XCTAssertTrue(app.navigationBars["Saved models"].waitForExistence(timeout: 5), app.debugDescription)
+    app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "mnist-12.onnx ·")).firstMatch.tap()
     inspect.tap()
     XCTAssertTrue(app.staticTexts["IR 7 · opset 12"].waitForExistence(timeout: 10), app.debugDescription)
     let run = app.buttons["Run locally"]
@@ -82,6 +92,20 @@ extension PlaygroundUITests {
     if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
     XCTAssertTrue(timings.waitForExistence(timeout: 10), app.debugDescription)
     XCTAssertTrue(timings.label.contains("cpu · 5 runs"))
+    if !library.isHittable { app.swipeDown() }
+    library.tap()
+    XCTAssertTrue(app.navigationBars["Saved models"].waitForExistence(timeout: 5), app.debugDescription)
+    app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "relu.onnx.textproto ·")).firstMatch.tap()
+    XCTAssertFalse(timings.exists)
+    XCTAssertFalse(run.exists)
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Library (1)"].waitForExistence(timeout: 5))
+    inspect.tap()
+    XCTAssertTrue(app.staticTexts["IR 7 · opset 12"].waitForExistence(timeout: 5))
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    XCTAssertTrue(output.waitForExistence(timeout: 15))
+    XCTAssertTrue(output.label.contains("Plus214_Output_0 · [1, 10] · 40 bytes"))
     if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(resolve.waitForExistence(timeout: 5))

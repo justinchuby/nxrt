@@ -20,8 +20,9 @@ SDK has no network dependency.
 2. Tap **Recognize**. A three-pixel-wide vertical stroke centered in the
    28 × 28 grid should give 1. Restart in airplane mode and try another digit.
    Delete the model to return to the download screen.
-3. **Models** has a separate offline slot for one trusted, self-contained
-   binary ONNX model up to 64 MiB. Use **Choose local ONNX** with the system
+3. **Models** keeps an offline library of trusted, self-contained binary
+   ONNX models up to 64 MiB each. Start offline with **Add bundled ReLU**,
+   use **Choose local ONNX** with the system
    file picker or enter a public HF repository, revision and exact file path.
    **Check Hub file** fetches metadata only. Review the resolved commit URL
    and size, check the license with the publisher and tap **Install model**.
@@ -32,8 +33,13 @@ SDK has no network dependency.
    counts and up to eight Float32 values per output. The editor admits up to
    one million input elements in total. Use the SDK for dynamic or non-Float32
    inputs. All requested outputs are materialized before preview. The file
-   limit does not bound model memory. Use small trusted graphs only. Delete
-   the installed copy to switch models. The original local file is untouched.
+   limit does not bound model memory. Use small trusted graphs only.
+   **Add model** keeps earlier installations. Open **Library** to switch
+   files. Each entry shows the payload size and a short local identifier.
+   Switching clears inputs, results and measurements. **Delete from Models**
+   removes only the selected copy. The original local file is untouched.
+   Each installation has a private directory. This library has no overall
+   quota or background eviction. Review free space before adding large files.
 5. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
    without a download. Verify X = [-1, 0, 2, 3] produces Y = [0, 0, 2, 3].
    Change a slider and run again.

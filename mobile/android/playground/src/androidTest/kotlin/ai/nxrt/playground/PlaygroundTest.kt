@@ -50,13 +50,27 @@ class PlaygroundTest {
             ui.onNodeWithText(text).performScrollTo().performClick()
         }
         ui.onNodeWithText("Models").performClick()
-        ui.waitForIdle()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Check Hub file").fetchSemanticsNodes().isNotEmpty()
+        }
         assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
         click("Check Hub file")
         click("Install model")
         waitForText("Inspect model", 45000)
+        click("Add model")
+        click("Add bundled ReLU")
+        waitForText("Library (2)")
+        click("Inspect model")
+        waitForText("Source IR 11 · opset 29")
+        click("Run locally")
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Y · [1, 4] · 16 bytes", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
         ui.activityRule.scenario.recreate()
         ui.onNodeWithText("Models").performClick()
+        click("Library (2)")
+        ui.onAllNodesWithText("mnist-12.onnx ·", substring = true).onLast().performClick()
         click("Inspect model")
         waitForText("Source IR 7 · opset 12")
         click("Placement · Automatic")
@@ -71,6 +85,19 @@ class PlaygroundTest {
         click("Measure 5 runs")
         ui.waitUntil(15000) {
             ui.onAllNodesWithText("cpu · fallback · 5 runs", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        click("Library (2)")
+        ui.onNodeWithText("relu.onnx.textproto ·", substring = true).performClick()
+        ui.onNodeWithText("Share diagnostics").assertDoesNotExist()
+        ui.onNodeWithText("Run locally").assertDoesNotExist()
+        click("Delete from Models")
+        waitForText("Library (1)")
+        click("Inspect model")
+        waitForText("Source IR 7 · opset 12")
+        click("Run locally")
+        ui.waitUntil(15000) {
+            ui.onAllNodesWithText("Plus214_Output_0 · [1, 10] · 40 bytes", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
         }
         click("Delete from Models")
         waitForText("Check Hub file")
