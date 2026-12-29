@@ -237,7 +237,16 @@ pub(crate) fn attention(
                 &b.constant(&[f32::NEG_INFINITY], [1])?,
             )?,
         };
-        let weights = b.soft_max(&scores, -1)?;
+        // The device compiler can lose width-axis Softmax attributes for a
+        // two-key score matrix. Duplicate the domain and restore its mass.
+        let weights = if t == 2 {
+            let wide = b.concat(&[&scores, &scores], 3, false)?;
+            let probabilities = b.soft_max(&wide, -1)?;
+            let pair = b.slice(&probabilities, [0; 4], [batch, h, s, 2])?;
+            b.addition(&pair, &pair)?
+        } else {
+            b.soft_max(&scores, -1)?
+        };
         // Softmax of a fully hidden row can be NaN. Select rather than
         // multiply by zero so it contributes exactly zero to the result.
         let weights = if let Mask::Boolean(m) | Mask::Additive(m) = mask {
