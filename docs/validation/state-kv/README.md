@@ -794,6 +794,13 @@ different histories under identical session names. Drop the peer and factory,
 run again and check that releasing the last owner and its response returns
 the Host ledger to zero.
 
+Check the [restore estimate](../../genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
+before creating a receiving session. For Host and Disk, repeat the
+estimate on the same point, then restore two groups at the 128 B limit.
+For an explicit workflow verify that only the header and inventory have
+been read and no page has been allocated. A bad payload checksum must
+still fail at restore, leaving the previous version current.
+
 Run the [worker reload example](../../genai/WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload).
 After source exit, restore the same pinned history with one shared KV
 owner and one fresh page. Check refusal at 47 bytes, success at 48,

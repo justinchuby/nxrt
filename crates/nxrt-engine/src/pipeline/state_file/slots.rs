@@ -1,5 +1,6 @@
 //! Logical state only. Rebind each field to the receiving program's owner.
 use super::*;
+use crate::managed::{SlotRestoreEstimate, SlotRestoreGroup};
 use anyhow::ensure;
 use nxrt_ir::{DataType as Dtype, state::KvHistory};
 use nxrt_session::{
@@ -75,6 +76,24 @@ impl Field {
 impl Slot {
     fn shapes(&self) -> Vec<&[usize]> {
         self.fields.iter().map(|f| f.shape.as_slice()).collect()
+    }
+
+    fn logical_bytes(&self) -> anyhow::Result<u64> {
+        self.fields
+            .iter()
+            .try_fold(0, |n, field| add(n, field.bytes()?))
+    }
+
+    fn import_cost(&self, input: &SharedStateInput) -> anyhow::Result<HostTransferFootprint> {
+        if self.schema.is_some() {
+            return Ok(HostTransferFootprint {
+                retained_bytes: self.logical_bytes()?,
+                scratch_bytes: 0,
+            });
+        }
+        input
+            .kv_row_import_footprint(self.history()?)
+            .with_context(|| format!("price checkpoint slot {:?} before restoring", self.name))
     }
 
     fn history(&self) -> anyhow::Result<KvHistory> {
@@ -171,6 +190,46 @@ pub(crate) struct SharedSlotPin {
 }
 
 impl SharedSlotPin {
+    fn check_domain(
+        &self,
+        backend: &crate::managed::ManagedBackend,
+        allow_rebind: bool,
+    ) -> anyhow::Result<bool> {
+        let same_domain = self.domain.ptr_eq(&Arc::downgrade(backend.peer_domain()));
+        ensure!(
+            same_domain || allow_rebind,
+            "shared slots belong to a different worker factory, capture MigratableSlots, Host or Disk before reloading"
+        );
+        Ok(same_domain)
+    }
+
+    fn validate(
+        &self,
+        file: &SlotFile<'_>,
+        manifest: &Manifest<PeerLayout>,
+        same_domain: bool,
+    ) -> anyhow::Result<()> {
+        let layout = &manifest.components.0;
+        file.validate(layout, manifest)?;
+        ensure!(
+            self.frame.is_some() == matches!(layout, Layout::Committed { .. }),
+            "shared slot pin disagrees with its checkpoint, restore the original cut"
+        );
+        let Some(frame) = &self.frame else {
+            return Ok(());
+        };
+        if !same_domain {
+            // Foreign owners need migration negotiation instead.
+            return Ok(());
+        }
+        for (name, (_, input)) in file.slots {
+            input.validate(frame.get(name)?).with_context(|| {
+                format!("cannot share slot {name:?}, restore on a compatible sibling worker")
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn logical_bytes(&self) -> u64 {
         self.bytes
     }
@@ -338,6 +397,16 @@ impl SlotFile<'_> {
         Ok(())
     }
 
+    fn validate_serialized(&self, manifest: &Manifest<Layout>) -> anyhow::Result<()> {
+        if matches!(self.source, SlotFileSource::Explicit(_)) {
+            ensure!(
+                manifest.logical_tokens == 0,
+                "unexpected generation accounting, restore an explicit workflow cut"
+            );
+        }
+        self.validate(&manifest.components, manifest)
+    }
+
     // Only a serialized restore needs block/pair staging. A peer envelope
     // prices the actual pin after checksum and authority verification.
     fn restore_bounds(&self, layout: &Layout) -> anyhow::Result<Vec<HostTransferFootprint>> {
@@ -351,17 +420,11 @@ impl SlotFile<'_> {
         bounds
             .try_reserve_exact(slots.iter().filter(|slot| slot.schema.is_none()).count())
             .context("reserve KV restore bounds, release Host memory or reduce slot count")?;
-        for ((name, (_, input)), slot) in self.slots.iter().zip(slots) {
+        for ((_, input), slot) in self.slots.values().zip(slots) {
+            let bound = slot.import_cost(input)?;
+            total.include_serial(bound)?;
             if slot.schema.is_none() {
-                let bound = input
-                    .kv_row_import_footprint(slot.history()?)
-                    .with_context(|| format!("price checkpoint slot {name:?} before restoring"))?;
-                total.include_serial(bound)?;
                 bounds.push(bound);
-            } else {
-                for field in &slot.fields {
-                    total.retained_bytes = add(total.retained_bytes, field.bytes()?)?;
-                }
             }
         }
         self.limits.check_slot_restore(total)?;
@@ -528,6 +591,70 @@ impl WorkflowRuntime {
         ))
     }
 
+    pub(crate) fn estimate_managed_restore(
+        &self,
+        reader: &mut impl Read,
+        limits: WorkflowStateFileLimits,
+        shared: Option<(&SharedSlotPin, bool)>,
+    ) -> anyhow::Result<SlotRestoreEstimate> {
+        let backend = self
+            .backend
+            .managed
+            .as_ref()
+            .context(
+                "slot estimates require a managed workflow, choose a worker with opaque slots",
+            )?
+            .try_borrow()
+            .context("wait for the managed turn before estimating slot storage")?;
+        let file = backend.session_file(limits)?;
+        let Some((pin, allow_rebind)) = shared else {
+            return self.estimate_slot_file(file, reader);
+        };
+        let same_domain = pin.check_domain(&backend, allow_rebind)?;
+        let inventory = self.read_inventory::<PeerLayout>(
+            reader,
+            file.contract(self)?,
+            &self.worker.session_allocation_scope,
+        )?;
+        pin.validate(&file, &inventory.manifest, same_domain)?;
+        match &pin.frame {
+            Some(frame) => backend.estimate_pinned_slots(self, frame, pin.bytes, limits),
+            None => SlotRestoreEstimate::new(limits, BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn estimate_slot_file(
+        &self,
+        file: SlotFile<'_>,
+        reader: &mut impl Read,
+    ) -> anyhow::Result<SlotRestoreEstimate> {
+        let inventory = self.read_inventory::<Layout>(
+            reader,
+            file.contract(self)?,
+            &self.worker.session_allocation_scope,
+        )?;
+        file.validate_serialized(&inventory.manifest)?;
+        let mut groups = BTreeMap::new();
+        if let Layout::Committed { slots, .. } = &inventory.manifest.components {
+            // validate_serialized proved canonical order and complete coverage.
+            for (name, group) in self.resolved_state_plan().opaque_slots().groups() {
+                let mut cost = SlotRestoreGroup::default();
+                for id in group.binding.slots.keys() {
+                    let index = slots.binary_search_by(|s| s.name.cmp(id)).map_err(|_| {
+                        anyhow::anyhow!("missing slot {id:?}, restore a complete checkpoint")
+                    })?;
+                    let slot = &slots[index];
+                    cost.imported_slots += 1;
+                    cost.import_bytes = add(cost.import_bytes, slot.logical_bytes()?)?;
+                    cost.host
+                        .include_serial(slot.import_cost(&file.slots[id].1)?)?;
+                }
+                groups.insert(name.clone(), cost);
+            }
+        }
+        SlotRestoreEstimate::new(file.limits, groups)
+    }
+
     pub(crate) fn restore_shared_slots(
         &self,
         target: &str,
@@ -544,39 +671,13 @@ impl WorkflowRuntime {
             .context("pinned slots require a compatible managed destination")?
             .try_borrow_mut()
             .context("wait for the managed turn before restoring slots")?;
-        let same_domain = pin.domain.ptr_eq(&Arc::downgrade(backend.peer_domain()));
-        ensure!(
-            same_domain || allow_rebind,
-            "shared slots belong to a different worker factory, capture MigratableSlots, Host or Disk before reloading"
-        );
+        let same_domain = pin.check_domain(&backend, allow_rebind)?;
         let file = backend.session_file(limits)?;
         let decoded = self.decode_file(
             reader,
             file.contract(self)?,
             &self.worker.session_allocation_scope,
-            |manifest: &Manifest<PeerLayout>| {
-                let layout = &manifest.components.0;
-                file.validate(layout, manifest)?;
-                ensure!(
-                    pin.frame.is_some() == matches!(layout, Layout::Committed { .. }),
-                    "shared slot pin disagrees with its checkpoint, restore the original cut"
-                );
-                let Some(frame) = &pin.frame else {
-                    return Ok(());
-                };
-                if !same_domain {
-                    // Negotiate each owner after checksum verification.
-                    return Ok(());
-                }
-                for (name, (_, input)) in file.slots {
-                    input.validate(frame.get(name)?).with_context(|| {
-                        format!(
-                            "cannot share slot {name:?}, restore on a compatible sibling worker"
-                        )
-                    })?;
-                }
-                Ok(())
-            },
+            |manifest: &Manifest<PeerLayout>| pin.validate(&file, manifest, same_domain),
             |_, (), _, _| Ok(()),
         )?;
         let slots = match &pin.frame {
@@ -600,13 +701,7 @@ impl WorkflowRuntime {
             contract,
             &self.worker.session_allocation_scope,
             |manifest: &Manifest<Layout>| {
-                if matches!(file.source, SlotFileSource::Explicit(_)) {
-                    ensure!(
-                        manifest.logical_tokens == 0,
-                        "unexpected generation accounting, restore an explicit workflow cut"
-                    );
-                }
-                file.validate(&manifest.components, manifest)?;
+                file.validate_serialized(manifest)?;
                 file.restore_bounds(&manifest.components)
             },
             |layout, bounds, source, _| file.read(layout, bounds, source),

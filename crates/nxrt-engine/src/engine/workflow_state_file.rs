@@ -12,6 +12,18 @@ impl Engine {
         );
         self.workflow.portable_identity()
     }
+    /// Price opaque slots from a managed generation file before creating
+    /// a session. Rewind before [Self::restore_workflow_session_state].
+    /// This reads the bounded manifest only, without checking payload integrity.
+    pub fn estimate_workflow_slot_restore(
+        &self,
+        reader: &mut impl std::io::Read,
+        limits: WorkflowStateFileLimits,
+    ) -> anyhow::Result<crate::managed::SlotRestoreEstimate> {
+        self.workflow_file_identity()?;
+        self.workflow.estimate_managed_restore(reader, limits, None)
+    }
+
     /// Write one finite checksummed workflow file. A caller must stage the
     /// writer and atomically publish it; an I/O failure can leave partial bytes.
     /// Logical tokens are observed Engine accounting, never a guessed KV cursor.

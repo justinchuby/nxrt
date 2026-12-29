@@ -34,6 +34,7 @@ prints the following token IDs. A restart from empty state would repeat
 
 ```text
 first [4, 5], saved 2 logical tokens
+destination slot peak 512 bytes
 restored 2 logical tokens, next [0, 0, 0]
 uninterrupted next [0, 0, 0]
 ```

@@ -1141,6 +1141,20 @@ impl ManagedWorkflow {
         Ok(bytes)
     }
 
+    /// Read the bounded inventory only. Rewind before [Self::read_checkpoint].
+    /// The payload and checksum remain unread. No slots are allocated.
+    pub fn estimate_checkpoint_restore(
+        &self,
+        artifacts: [u8; 32],
+        reader: &mut impl std::io::Read,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<SlotRestoreEstimate> {
+        self.plan.worker().estimate_slot_file(
+            self.slot_file(pipeline::SlotFileSource::Explicit(artifacts), limits)?,
+            reader,
+        )
+    }
+
     /// Start an independent run from a complete authenticated file. Use
     /// the deployment digest described in [Self::write_checkpoint]. Owners,
     /// storage and lineage come from this workflow and are never serialized.
@@ -1368,12 +1382,7 @@ impl ManagedBackend {
 
     // A new factory may bind the very same owner for a subset of slots.
     // Plan every slot before staging, including zero-byte foreign histories.
-    pub(crate) fn rebind_pinned_slots(
-        &self,
-        frame: &Arc<StateSlots>,
-        pinned_bytes: u64,
-        limits: crate::WorkflowStateFileLimits,
-    ) -> Result<Arc<StateSlots>> {
+    fn plan_pinned_slots(&self, frame: &StateSlots, pinned_bytes: u64) -> Result<SlotTransfer<'_>> {
         let plan = self
             .program
             .plan_slot_payloads(frame, Transfer::Resume(pinned_bytes), 0)?;
@@ -1391,6 +1400,41 @@ impl ManagedBackend {
             accounted == pinned_bytes,
             "shared and migrated slots account for {accounted} of {pinned_bytes} pinned bytes, restore the complete matching workflow"
         );
+        Ok(plan)
+    }
+
+    pub(crate) fn estimate_pinned_slots(
+        &self,
+        runtime: &WorkflowRuntime,
+        frame: &StateSlots,
+        pinned_bytes: u64,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<SlotRestoreEstimate> {
+        let plan = self.plan_pinned_slots(frame, pinned_bytes)?;
+        let mut groups = BTreeMap::new();
+        for entry in plan.group_estimates(runtime, frame) {
+            let (name, group) = entry?;
+            groups.insert(
+                name.to_owned(),
+                SlotRestoreGroup {
+                    shared_slots: group.transfer.shared_slots,
+                    shared_bytes: group.transfer.shared_bytes,
+                    imported_slots: group.transfer.migrated_slots,
+                    import_bytes: group.transfer.host_copy_bytes,
+                    host: group.host,
+                },
+            );
+        }
+        SlotRestoreEstimate::new(limits, groups)
+    }
+
+    pub(crate) fn rebind_pinned_slots(
+        &self,
+        frame: &Arc<StateSlots>,
+        pinned_bytes: u64,
+        limits: crate::WorkflowStateFileLimits,
+    ) -> Result<Arc<StateSlots>> {
+        let plan = self.plan_pinned_slots(frame, pinned_bytes)?;
         if limits.max_restore_slot_host_bytes.is_some() {
             limits.check_slot_restore(plan.host_footprint()?)?;
         }

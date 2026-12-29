@@ -467,6 +467,12 @@ fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow:
         assert_eq!(pin.pinned_slot_bytes(), 80);
         let total = pin.retained_bytes() + pin.pinned_slot_bytes();
         assert_eq!(file.retained_bytes(), total);
+        let cost = file.estimate_slot_restore(&first)?;
+        assert_eq!(cost.groups["history"].import_bytes, 80);
+        assert!(cost.host.retained_bytes >= 80 && cost.fits_limit());
+        let cost = pin.estimate_slot_restore(&first)?;
+        assert_eq!(cost.host, Default::default());
+        assert_eq!(cost.groups["history"].shared_bytes, 80);
         drop((pin, file));
         limits.workflow.max_bytes = total - 1;
         let refusal = first.capture_session_transfer(from, limits).err().unwrap();
@@ -482,6 +488,8 @@ fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow:
         let mut foreign = build()?.build_worker()?;
         let other = foreign.create_session()?;
         let unchanged = foreign.session_version(other)?;
+        let denial = cut.estimate_slot_restore(&foreign).unwrap_err();
+        assert!(format!("{denial:#}").contains("different worker factory"));
         let err = cut
             .restore_at_version(&mut foreign, &unchanged)
             .unwrap_err();
@@ -497,6 +505,8 @@ fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow:
                 ..limits
             },
         )?;
+        let denial = mobile.estimate_slot_restore(&foreign).unwrap_err();
+        assert!(format!("{denial:#}").contains("memory authority"));
         let err = mobile
             .restore_at_version(&mut foreign, &unchanged)
             .unwrap_err();
@@ -580,6 +590,10 @@ fn initial_transfer_clears_a_live_destination_without_materializing_slots() -> a
         assert_eq!(cut.pinned_slot_bytes(), 0);
         assert_eq!(cut.storage(), storage);
         let old = peer.observe_session_revision(to)?;
+        let estimate = cut.estimate_slot_restore(&peer)?;
+        assert!(estimate.groups.is_empty());
+        assert_eq!(estimate.host, Default::default());
+        assert!(old.is_current());
         assert!(
             cut.restore_at_version(&mut peer, &stale)
                 .unwrap_err()
@@ -1240,6 +1254,13 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
             max_restore_slot_host_bytes: Some(needed - 1),
             ..Default::default()
         };
+        let mut inventory = file.as_slice();
+        let cost = dest.estimate_workflow_slot_restore(&mut inventory, limits)?;
+        assert_eq!(inventory.len() as u64, payload + 32);
+        assert_eq!(cost.groups["history"].import_bytes, 80);
+        assert_eq!(cost.host.peak_bytes(), u128::from(needed));
+        assert!(!cost.fits_limit());
+        dest.require_session_version(id, &revision)?;
         let mut reader = file.as_slice();
         let err = dest
             .restore_workflow_session_state(id, &mut reader, limits)
@@ -1267,6 +1288,13 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     invalid.extend_from_slice(&(json.len() as u64).to_le_bytes());
     invalid.extend_from_slice(&payload.to_le_bytes());
     invalid.extend_from_slice(&json);
+    let denial = source
+        .estimate_workflow_slot_restore(&mut invalid.as_slice(), Default::default())
+        .unwrap_err();
+    assert!(
+        format!("{denial:#}").contains("initial checkpoint"),
+        "{denial:#}"
+    );
     let err = source
         .restore_workflow_session_state(from, &mut invalid.as_slice(), Default::default())
         .unwrap_err();
@@ -1276,6 +1304,11 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     let archive = temp.path().join("moved.nxrtpackage");
     pack(&root, &archive)?;
     let mut short = required(&archive, ManagedKvStorage::Contiguous, 4)?;
+    assert!(
+        short
+            .estimate_workflow_slot_restore(&mut file.as_slice(), Default::default())
+            .is_err()
+    );
     let small = short.create_session()?;
     let live = source.session_version(from)?;
     let empty = short.session_version(small)?;
@@ -1321,6 +1354,9 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     let mut damaged = file.clone();
     *damaged.last_mut().unwrap() ^= 1;
     for mut bad in [damaged.as_slice(), &file[..file.len() - 1]] {
+        // Pricing only reads the inventory. It cannot authorize a restore.
+        let estimate = peer.estimate_workflow_slot_restore(&mut &bad[..], Default::default())?;
+        assert_eq!(estimate.host.peak_bytes(), 512);
         assert!(
             peer.restore_workflow_session_state(to, &mut bad, Default::default())
                 .is_err()
@@ -1367,7 +1403,7 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     Ok(())
 }
 
-fn checkpointed_mixed_package(root: &Path) -> anyhow::Result<()> {
+fn checkpointed_mixed_package(root: &Path) -> anyhow::Result<serde_json::Value> {
     let mut doc = write_package(root)?;
     let workflow = &mut doc["pipeline"]["workflow"];
     workflow["slot_groups"]["history"]["checkpoint"] =
@@ -1376,6 +1412,78 @@ fn checkpointed_mixed_package(root: &Path) -> anyhow::Result<()> {
     cell["management"] = json!("workflow");
     cell.as_object_mut().unwrap().remove("release_boundary");
     save(root, &doc)?;
+    Ok(doc)
+}
+
+#[test]
+fn estimate_slot_restore_prices_serial_groups_without_importing() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        NativeStateFilePolicy, ResourceLimit, SessionTransferLimits, SessionTransferStorage,
+        WorkflowStateFileLimits, managed::ManagedKvStorage,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("groups");
+    let mut doc = checkpointed_mixed_package(&root)?;
+    split_history_groups(&mut doc["pipeline"]["workflow"]["slot_groups"]);
+    save(&root, &doc)?;
+    let mut config = EngineConfig {
+        native_state_files: NativeStateFilePolicy::Required,
+        managed_kv: ManagedKvStorage::Paged,
+        page_size: 3,
+        ..Default::default()
+    };
+    config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(1024 * 1024));
+    let load = || Engine::from_workflow_package(&root, None, &config, 32.try_into()?, None);
+    let mut source = load()?;
+    let from = source.create_session()?;
+    let mut first = request(1.)?.with_session_id(from.to_string());
+    first.inputs.remove("seed");
+    source.run_pipeline(first)?;
+    let expected = source
+        .export_workflow_kv(&from.to_string(), "left")?
+        .map(|v| v.to_vec_f32());
+    for storage in [SessionTransferStorage::Host, SessionTransferStorage::Disk] {
+        let (cut, stamp) = source.capture_session_transfer(
+            from,
+            SessionTransferLimits {
+                storage,
+                workflow: WorkflowStateFileLimits {
+                    max_restore_slot_host_bytes: Some(128),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        let mut peer = load()?;
+        // No target session yet. The Disk reader must rewind on every use.
+        let quote = cut.estimate_slot_restore(&peer)?;
+        assert_eq!(quote.groups.len(), 2);
+        for name in ["history", "peer"] {
+            let group = quote.groups[name];
+            assert_eq!(
+                (group.shared_slots, group.imported_slots, group.import_bytes),
+                (0, 1, 32)
+            );
+            assert_eq!(
+                (group.host.retained_bytes, group.host.scratch_bytes),
+                (48, 32)
+            );
+        }
+        assert_eq!(quote.host.peak_bytes(), 128);
+        assert!(quote.fits_limit());
+        assert_eq!(cut.estimate_slot_restore(&peer)?.groups, quote.groups);
+        let id = cut.create_destination(&mut peer)?;
+        let base = peer.session_version(id)?;
+        cut.restore_at_version(&mut peer, &base)?;
+        for slot in ["left", "right"] {
+            assert_eq!(
+                peer.export_workflow_kv(&id.to_string(), slot)?
+                    .map(|v| v.to_vec_f32()),
+                expected
+            );
+        }
+        assert!(stamp.is_current());
+    }
     Ok(())
 }
 
@@ -1466,6 +1574,15 @@ fn migratable_pin_reuses_only_explicit_owners_across_factories() -> anyhow::Resu
 
     // One two-row KV value needs one three-row page. Fail before
     // replacing either slot or the carried tensor, even after source exit.
+    let cost = short.estimate_slot_restore(&peer)?;
+    assert!(!cost.fits_limit());
+    let history = cost.groups["history"];
+    assert_eq!((history.shared_slots, history.imported_slots), (1, 1));
+    assert_eq!((history.shared_bytes, history.import_bytes), (32, 32));
+    assert_eq!(cost.host, history.host);
+    assert_eq!((cost.host.retained_bytes, cost.host.scratch_bytes), (48, 0));
+    assert!(mixed.estimate_slot_restore(&peer)?.fits_limit());
+    peer.require_session_version(to, &base)?;
     for (point, reason) in [
         (&local, "different worker factory"),
         (&short, "requires 48 Host bytes"),
@@ -1479,6 +1596,11 @@ fn migratable_pin_reuses_only_explicit_owners_across_factories() -> anyhow::Resu
     }
     mixed.restore_at_version(&mut peer, &base)?;
     let mut all = make(&[("left", &left), ("right", &right)])?.build_worker()?;
+    let cost = reuse.estimate_slot_restore(&all)?;
+    assert_eq!(cost.groups["history"].shared_slots, 2);
+    assert_eq!(cost.host, Default::default());
+    assert_eq!(cost.max_host_bytes, Some(0));
+    assert!(cost.fits_limit());
     let id = all.create_session()?;
     let empty = all.session_version(id)?;
     assert!(local.restore_at_version(&mut all, &empty).is_err());
@@ -1564,6 +1686,11 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
     );
     foreign.require_session_version(other, &wrong)?;
     let (cut, live) = source.capture_session_transfer(from, Default::default())?;
+    let denial = cut.estimate_slot_restore(&foreign).unwrap_err();
+    assert!(
+        format!("{denial:#}").contains("package identity differs"),
+        "{denial:#}"
+    );
     let old = peer.observe_session_revision(target)?;
     // Both sessions have zero logical tokens even after another opaque write.
     peer.run_pipeline(turn(target.to_string(), 3.)?)?;

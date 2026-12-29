@@ -61,6 +61,50 @@ pub struct SlotGroupEstimate {
     pub kv_row_loans: usize,
 }
 
+/// Destination costs for one committed group. Bytes describe logical
+/// state once per slot. The Host footprint includes physical capacity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotRestoreGroup {
+    pub shared_slots: usize,
+    pub shared_bytes: u64,
+    pub imported_slots: usize,
+    pub import_bytes: u64,
+    pub host: nxrt_session::state::HostTransferFootprint,
+}
+
+/// Forecast only. Restore rechecks admission and payload integrity.
+/// Empty before the first committed frame. Excludes ordinary tensors,
+/// metadata, existing pins and I/O buffers, just like the restore limit.
+#[derive(Debug)]
+pub struct SlotRestoreEstimate {
+    pub groups: BTreeMap<String, SlotRestoreGroup>,
+    pub host: nxrt_session::state::HostTransferFootprint,
+    pub max_host_bytes: Option<u64>,
+}
+
+impl SlotRestoreEstimate {
+    pub(crate) fn new(
+        limits: crate::WorkflowStateFileLimits,
+        groups: BTreeMap<String, SlotRestoreGroup>,
+    ) -> Result<Self> {
+        let mut host = nxrt_session::state::HostTransferFootprint::default();
+        for group in groups.values() {
+            host.include_serial(group.host)?;
+        }
+        Ok(Self {
+            groups,
+            host,
+            max_host_bytes: limits.max_restore_slot_host_bytes,
+        })
+    }
+
+    /// Check the configured slot cap only. The allocator can still refuse.
+    pub fn fits_limit(&self) -> bool {
+        self.max_host_bytes
+            .is_none_or(|max| self.host.peak_bytes() <= u128::from(max))
+    }
+}
+
 /// Optional workload for placement. Each named slot appends one block to
 /// a committed KV history. All results are priced as live together.
 /// A plain SwitchBudget leaves all execution costs with the caller.

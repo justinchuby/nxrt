@@ -179,6 +179,39 @@ impl SessionTransfer {
         self.payload.check_funding(engine)
     }
 
+    /// Compare destination storage before creating a session. Only for
+    /// managed workflows with opaque slots. Reads the bounded inventory
+    /// without restoring state, validating the payload or reserving slots.
+    /// [Self::restore_at_version] still verifies the complete cut and cap.
+    pub fn estimate_slot_restore(
+        &self,
+        engine: &Engine,
+    ) -> anyhow::Result<crate::managed::SlotRestoreEstimate> {
+        self.payload.read_with(|mut reader| match &self.archive {
+            Archive::Workflow(limits) => {
+                engine.estimate_workflow_slot_restore(&mut reader, *limits)
+            }
+            Archive::Shared {
+                limits,
+                pin,
+                allow_rebind,
+            } => {
+                if *allow_rebind {
+                    self.check_funding(engine)?;
+                }
+                engine.workflow_file_identity()?;
+                engine.workflow.estimate_managed_restore(
+                    &mut reader,
+                    *limits,
+                    Some((pin, *allow_rebind)),
+                )
+            }
+            Archive::Native { .. } => anyhow::bail!(
+                "slot estimates require a managed workflow, use a managed workflow transfer"
+            ),
+        })
+    }
+
     /// Create an unpublished, non-evicting destination. The caller owns
     /// cleanup if import or subsequent registry publication fails.
     pub fn create_destination(&self, engine: &mut Engine) -> anyhow::Result<SessionId> {
