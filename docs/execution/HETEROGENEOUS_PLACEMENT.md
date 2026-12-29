@@ -1626,6 +1626,12 @@ the private Device ports can enter a recording, and a failed transfer can
 quarantine its staging without keeping a caller pointer. These uploads
 still count as transfers.
 
+Device calls acquire the runtime reservation before allocating readback
+destinations or staging Host inputs. A busy or quarantined runtime cannot
+consume a new Host allocation through these calls. The reservation does
+not hold the transaction mutex across allocator callbacks. A preparation
+failure releases the reservation without submitting work.
+
 A caller can loan a dense external allocation with
 `run_with_external_tensor_bindings`. Both single and routed Host ports
 require explicit CPU access through `ExternalDeviceAllocation::is_host_accessible`.
