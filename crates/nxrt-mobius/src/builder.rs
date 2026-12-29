@@ -145,7 +145,7 @@ pub struct GraphBuilder {
     parameters: BTreeMap<String, (TensorBinding, ValueId)>,
     constants: HashMap<u64, Vec<ValueId>>,
     shapes: HashMap<(ValueId, usize, usize), ValueId>,
-    position_casts: HashMap<ValueId, ValueId>,
+    position_casts: HashMap<(ValueId, DataType), ValueId>,
     memo_pairs: HashMap<(ValueId, Vec<u8>), (ValueId, ValueId)>,
     names: HashSet<String>,
     scope: Vec<String>,
@@ -1653,11 +1653,15 @@ impl OpBuilder<'_> {
     /// Layers with different frequency tables can still share the position
     /// conversion. Do not share weight casts across independent EP regions.
     pub(crate) fn float_positions(&mut self, x: &Value) -> Result<Value> {
-        let key = self.builder.check(x)?;
+        self.position_cast(x, DataType::Float32)
+    }
+
+    pub(crate) fn position_cast(&mut self, x: &Value, dtype: DataType) -> Result<Value> {
+        let key = (self.builder.check(x)?, dtype);
         if let Some(&id) = self.builder.position_casts.get(&key) {
             return Ok(self.builder.handle(id));
         }
-        let output = self.cast(x, DataType::Float32)?;
+        let output = self.cast(x, dtype)?;
         self.builder.position_casts.insert(key, output.id);
         Ok(output)
     }

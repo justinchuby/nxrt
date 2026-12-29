@@ -1,4 +1,7 @@
 //! Original MPT sources and independent scalar arrays, including exact I32 history.
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use nxrt_ir::{Attribute, DataType};
 use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
@@ -107,6 +110,7 @@ fn cold(
     let index = source.gguf_index().unwrap();
     let built = gguf::build(&group, options(embeds))
         .unwrap_or_else(|e| panic!("{} embeds={embeds} cold build: {e}", authored.label));
+    quality::assert_clean(&built.graph);
     assert_eq!(built.max_sequence_length, 6);
     let original = index.tensors.keys().cloned().collect::<BTreeSet<_>>();
     assert_eq!(

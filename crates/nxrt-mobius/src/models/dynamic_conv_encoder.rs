@@ -36,7 +36,7 @@ impl NonCausalEncoder {
         layer: &DynamicConvEncoderLayer,
         hidden_rows: &Value,
         positions: &Value,
-        key_mask: Option<&Value>,
+        attention_bias: Option<&Value>,
     ) -> Result<Value> {
         let hidden = self.def.hidden;
         let DynamicConvEncoderLayer {
@@ -91,32 +91,18 @@ impl NonCausalEncoder {
         let k_attn = op.reshape_to(&key, &[0, 0, h, d])?;
         let v = op.reshape_to(&value, &[0, 0, h, d])?;
         let q = op.transpose(&q, &[0, 2, 1, 3])?;
-        let k_attn = op.transpose(&k_attn, &[0, 2, 3, 1])?;
+        let k_heads = op.transpose(&k_attn, &[0, 2, 1, 3])?;
         let v = op.transpose(&v, &[0, 2, 1, 3])?;
-        let scores = op.matmul(&q, &k_attn)?;
-        let mut scores = op.onnx(
-            "Div",
+        let attended = op.onnx(
+            "Attention",
             &[
-                (&scores).into(),
-                Input::F32((head_width as f64).sqrt() as f32),
+                (&q).into(),
+                (&k_heads).into(),
+                (&v).into(),
+                attention_bias.map_or(Input::Missing, Input::Value),
             ],
             &[],
         )?;
-        if let Some(mask) = key_mask {
-            // A finite additive penalty preserves eager softmax on all-masked rows.
-            let bias = op.onnx(
-                "Where",
-                &[mask.into(), Input::F32(0.), Input::F32(f32::MIN)],
-                &[],
-            )?;
-            scores = op.add(&scores, &bias)?;
-        }
-        let probs = op.onnx(
-            "Softmax",
-            &[(&scores).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let attended = op.matmul(&probs, &v)?;
         let attended = op.transpose(&attended, &[0, 2, 1, 3])?;
 
         let depthwise = read_parameter(op, &depthwise, DataType::Float32)?;
@@ -155,9 +141,17 @@ impl NonCausalEncoder {
             &[(&values).into(), Input::Ints(&[0, radius, 0, 0, radius, 0])],
             &[],
         )?;
-        let offsets = op.onnx("Range", &[Input::I64(0), Input::I64(k), Input::I64(1)], &[])?;
-        let starts = op.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1])], &[])?;
-        let indices = op.add(&starts, &offsets)?;
+        let (_, indices) = op.memo_pair(
+            positions,
+            format!("dynamic_conv/window/{k}").into_bytes(),
+            |op| {
+                let offsets =
+                    op.onnx("Range", &[Input::I64(0), Input::I64(k), Input::I64(1)], &[])?;
+                let starts = op.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1])], &[])?;
+                let indices = op.add(&starts, &offsets)?;
+                Ok((starts, indices))
+            },
+        )?;
         let windows = op.onnx(
             "Gather",
             &[(&padded).into(), (&indices).into()],

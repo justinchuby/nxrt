@@ -206,6 +206,15 @@ fn squeezebert_native_preserves_grouped_convs_embedding_order_and_key_mask() {
             import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
                 .unwrap_or_else(|e| panic!("{e:#}"));
         let graph = &model.model.graph;
+        super::quality::assert_clean(graph);
+        assert_eq!(
+            graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "Attention")
+                .count(),
+            LAYERS
+        );
         assert_eq!(graph.opset_import(""), Some(29));
         assert!(graph.nodes().values().all(|node| node.is_default_domain()));
         let mut groups: Vec<_> = graph

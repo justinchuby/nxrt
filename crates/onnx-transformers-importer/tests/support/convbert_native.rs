@@ -245,6 +245,15 @@ fn convbert_mixed_encoder_matches_scalar_at_padding_and_window_edges() {
         import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
             .unwrap_or_else(|e| panic!("{e:#}"));
     let graph = &imported.model.graph;
+    super::quality::assert_clean(graph);
+    assert_eq!(
+        graph
+            .nodes()
+            .values()
+            .filter(|node| node.op_type == "Attention")
+            .count(),
+        LAYERS
+    );
     assert_eq!(graph.opset_import(""), Some(29));
     assert!(graph.nodes().values().all(|n| n.is_default_domain()));
     assert_eq!(imported.model.output_name, "hidden_states");
