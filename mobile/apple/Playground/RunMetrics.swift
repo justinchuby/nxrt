@@ -1,3 +1,4 @@
+import NXRT
 import Foundation
 import Darwin
 
@@ -94,5 +95,75 @@ struct StreamTiming {
       lines.append("Token gap median \(ms(median))\(tail)")
     }
     return lines.joined(separator: "\n")
+  }
+}
+
+/// Only the final invocation is compared. Neither names nor values enter the report.
+struct CPUReference: Encodable {
+  let samplesNanoseconds: [Int64]
+  let warm: WarmLatency
+  let loadNanoseconds: Int64
+  let comparedBytes: Int
+  let agrees: Bool
+
+  var summary: String {
+    let median = String(format: "%.3f", warm.medianNanoseconds / 1e6)
+    return "CPU warm median \(median) ms · " +
+      (agrees ? "Final outputs agree" : "Final outputs differ") + " · \(comparedBytes) B"
+  }
+
+  static func matches(_ candidate: Tensor, _ reference: Tensor) -> Bool {
+    guard candidate.dataType == reference.dataType, candidate.shape == reference.shape,
+          candidate.bytes.count == reference.bytes.count else { return false }
+    guard reference.dataType == 1 else { return candidate.bytes == reference.bytes }
+    guard reference.bytes.count.isMultiple(of: 4) else { return false }
+    return candidate.bytes.withUnsafeBytes { actual in
+      reference.bytes.withUnsafeBytes { expected in
+        for index in stride(from: 0, to: expected.count, by: 4) {
+          let a = Double(actual.loadUnaligned(fromByteOffset: index, as: Float.self))
+          let b = Double(expected.loadUnaligned(fromByteOffset: index, as: Float.self))
+          if !a.isFinite || !b.isFinite || abs(a - b) > 1e-5 + 1e-4 * abs(b) { return false }
+        }
+        return true
+      }
+    }
+  }
+
+  static func measure(path: URL, limit: Int, host: HostAdmission, inputs: [String: Tensor],
+                      names: [String], candidate: [String: Tensor], count: Int) async throws -> Self {
+    let bytes = candidate.values.reduce(0) { $0 + $1.bytes.count }
+    guard bytes <= 16 * 1024 * 1024 else {
+      throw LabError("Comparison retains up to 16 MiB of outputs. Try a smaller input or measure one session.")
+    }
+    let cpu = try await Session.load(path, diagnostics: true, maxLoadBytes: limit,
+                                     placement: .require(.cpu), admission: host)
+    do {
+      var samples: [Int64] = []
+      var load: Int64 = 0
+      var agrees = false
+      for index in 0..<count {
+        try Task.checkCancellation()
+        let outputs = try await cpu.run(inputs, outputs: names)
+        let stats = try await cpu.diagnostics()
+        guard let ns = stats.lastRunNanoseconds, stats.device == "cpu", !stats.mixedPlacement, !stats.fallback else {
+          throw LabError("Could not confirm a timed CPU-only reference. Check placement.")
+        }
+        samples.append(ns)
+        load = stats.loadNanoseconds
+        if index == count - 1 {
+          agrees = !outputs.isEmpty && outputs.count == candidate.count && outputs.allSatisfy { name, tensor in
+            guard let value = candidate[name] else { return false }
+            return matches(value, tensor)
+          }
+        }
+      }
+      await cpu.close()
+      try Task.checkCancellation()
+      return Self(samplesNanoseconds: samples, warm: WarmLatency(samples: samples), loadNanoseconds: load,
+                  comparedBytes: bytes, agrees: agrees)
+    } catch {
+      await cpu.close()
+      throw error
+    }
   }
 }

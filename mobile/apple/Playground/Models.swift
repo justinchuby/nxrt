@@ -248,7 +248,9 @@ private struct HostConditions: Encodable {
 }
 
 private struct Measurement: Encodable {
-  let schema = "nxrt.mobile.run.v4"
+  let schema = "nxrt.mobile.run.v5"
+  let requestedPlacement: String
+  let cpuReference: CPUReference?
   let platform = "iOS"
   let osVersion: String
   let runtime: String
@@ -275,7 +277,7 @@ private struct Measurement: Encodable {
     \(memory.summary)
     Before · \(before.summary)
     After · \(after.summary)
-    """
+    """ + (cpuReference.map { "\n" + $0.summary } ?? "")
   }
 }
 
@@ -776,12 +778,16 @@ struct Models: View {
           .disabled(missing)
         Button("Measure 51 runs") { useModel(entry) { try await inspect(entry, .extended) } }
           .disabled(missing)
+        Button("Compare 5 runs with CPU") { useModel(entry) { try await inspect(entry, .compare) } }
+          .disabled(missing)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
       if let report {
         Section("Local measurements") {
           Text(report.summary).monospacedDigit().accessibilityIdentifier("runMeasurements")
-          Text("One session, same inputs. Native times exclude transfer to the app. Only the final output is shown.")
+          Text(report.cpuReference == nil
+            ? "One session, same inputs. Native times exclude transfer to the app. Only the final output is shown."
+            : "Selected session first, then CPU. Same inputs. Float32 tolerance 1e-5 + 1e-4 × |CPU|. Other outputs must match exactly. Random or stateful results may differ.")
             .font(.footnote)
           if let payload = try? JSONEncoder().encode(report) {
             ShareLink("Share diagnostics", item: String(decoding: payload, as: UTF8.self))
@@ -791,10 +797,10 @@ struct Models: View {
     }
   }
 
-  private enum Inspection { case source, placement, run, measure, extended }
+  private enum Inspection { case source, placement, run, measure, extended, compare }
 
   private func inspect(_ selected: Entry, _ mode: Inspection) async throws {
-    let count = mode == .extended ? 51 : (mode == .measure ? 5 : 1)
+    let count = mode == .extended ? 51 : (mode == .measure || mode == .compare ? 5 : 1)
     let measure = count > 1
     let path = try await selected.open()
     if mode == .source {
@@ -866,10 +872,20 @@ struct Models: View {
         return text
       }.joined(separator: "\n")
       if let last, let before, let baseline, let loaded {
-        report = try Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
-                                 samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,
-                                 before: before, after: HostConditions(admission),
-                                 memory: RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples))
+        let after = try HostConditions(admission)
+        let reference: CPUReference?
+        if mode == .compare {
+          await session.close()
+          reference = try await CPUReference.measure(path: path, limit: Int(Library.limit), host: admission,
+                                                     inputs: inputs, names: names, candidate: outputs, count: count)
+        } else { reference = nil }
+        try Task.checkCancellation()
+        report = Measurement(
+          requestedPlacement: choice.rawValue, cpuReference: reference,
+          osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
+          samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,
+          before: before, after: after,
+          memory: RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples))
       }
       result = "\(evidence.routeSummary)\n\(previewText)"
     } catch {

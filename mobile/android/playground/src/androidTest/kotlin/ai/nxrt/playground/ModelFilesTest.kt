@@ -12,6 +12,15 @@ import org.junit.Test
 class ModelFilesTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun compareOutputs() {
+        fun value(x: Float) = Tensor.floats(longArrayOf(1), floatArrayOf(x))
+        assertTrue(CpuReference.matches(value(1.00005f), value(1f)))
+        assertFalse(CpuReference.matches(value(1.001f), value(1f)))
+        assertFalse(CpuReference.matches(value(Float.NaN), value(Float.NaN)))
+        assertFalse(CpuReference.matches(value(1f), Tensor.floats(longArrayOf(), floatArrayOf(1f))))
+        assertFalse(CpuReference.matches(Tensor(2, longArrayOf(1), byteArrayOf(1)), Tensor(2, longArrayOf(1), byteArrayOf(0))))
+    }
+
     @Test fun removalDrainsReaders() = runBlocking {
         val directory = File(context.cacheDir, UUID.randomUUID().toString())
         val root = File(directory, "ModelLab-${UUID.randomUUID()}")

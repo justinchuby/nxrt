@@ -431,7 +431,16 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.label.contains("Provider · "))
     #endif
     XCTAssertTrue(result.label.contains("Y · [1] · 4 bytes\n2.0"))
+    let compare = app.buttons["Compare 5 runs with CPU"]
+    if !compare.isHittable { app.swipeUp() }
+    compare.tap()
+    let timings = app.staticTexts["runMeasurements"]
+    if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(timings.waitForExistence(timeout: 10))
+    XCTAssertTrue(timings.label.contains("CPU warm median"), timings.label)
+    XCTAssertTrue(timings.label.contains("Final outputs agree · 4 B"), timings.label)
     app.swipeDown()
+    if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(add.waitForExistence(timeout: 5) || app.buttons["Add bundled ReLU"].exists)
   }
