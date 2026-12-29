@@ -106,3 +106,37 @@ maintainers. Adding it alongside the SDK would duplicate the runtime.
 Replace the entire extracted SDK on upgrade so headers, Swift sources and native
 code stay in sync. For a missing slice check that Xcode targets arm64 and the
 correct platform. This process does not publish a public package.
+
+## Carry state across calls
+
+Use a local copy of [history.onnx.textproto](../native/history.onnx.textproto).
+This CPU example appends a row, then asks a zero query to attend to both rows.
+
+```swift
+func history(_ model: URL) async throws -> [Float] {
+  let owner = try StateOwner(.kvCache(capacity: 2))
+  let session = try await InvocationSession.load(model, owners: ["history": owner])
+  do {
+    let empty = try await session.empty("history")
+    let first = try await session.invoke(
+      ["x": Tensor([2, 4], shape: [1, 1, 1, 2])], states: ["history": empty],
+      outputs: [], successors: ["next"])
+    let next = try await session.invoke(
+      ["x": Tensor([0, 0], shape: [1, 1, 1, 2])], states: ["history": first.states["next"]!],
+      outputs: ["y"], successors: [])
+    await session.close()
+    return try next.tensors["y"]!.floats() // [1, 2]
+  } catch {
+    await session.close()
+    throw error
+  }
+}
+```
+
+ARC retains immutable versions independently of sessions. Reuse a pin to
+branch and supply the same owner to authorize another compatible session.
+Cancellation is checked before submission and after execution. Discard
+candidates to preserve the previous version. No in-flight kernel interruption
+is promised. For non-KV models use `StateOwner(.tensorBundle)` and
+`session.initial("prior", fields: ["total": seed])`. See the
+[accumulator and handoff tests](Tests/NXRTTests/InvocationTests.swift).

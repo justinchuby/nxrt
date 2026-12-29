@@ -28,7 +28,7 @@ public struct Tensor: Sendable {
     return values
   }
 
-  fileprivate func makeValue(_ name: String) throws -> OpaquePointer {
+  func makeValue(_ name: String) throws -> OpaquePointer {
     var value: OpaquePointer?
     try bytes.withUnsafeBytes { data in
       try check(
@@ -39,7 +39,7 @@ public struct Tensor: Sendable {
     return value
   }
 
-  fileprivate init(copying value: OpaquePointer, name: String) throws {
+  init(copying value: OpaquePointer, name: String) throws {
     var type: Int32 = 0
     var rank = 0
     var data: UnsafeRawPointer?

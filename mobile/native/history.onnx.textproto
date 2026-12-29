@@ -1,0 +1,34 @@
+ir_version: 14
+opset_import { version: 29 }
+opset_import { domain: "pkg.nxrt.state" version: 2 }
+graph {
+  name: "mobile_history"
+  input {
+    name: "history"
+    type { opaque_type { domain: "pkg.nxrt.state" name: "KVCache" } }
+  }
+  input {
+    name: "x"
+    type { tensor_type { elem_type: 1 shape {
+      dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 2 }
+    } } }
+  }
+  node {
+    domain: "pkg.nxrt.state" op_type: "KVAppend"
+    input: "history" input: "x" input: "x" output: "next"
+  }
+  node {
+    domain: "pkg.nxrt.state" op_type: "KVAttention"
+    input: "x" input: "next" output: "y"
+  }
+  output {
+    name: "next"
+    type { opaque_type { domain: "pkg.nxrt.state" name: "KVCache" } }
+  }
+  output {
+    name: "y"
+    type { tensor_type { elem_type: 1 shape {
+      dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 2 }
+    } } }
+  }
+}

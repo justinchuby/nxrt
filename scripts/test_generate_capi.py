@@ -26,6 +26,7 @@ class NativeHeaders(unittest.TestCase):
             ):
                 for path, old, new in [
                     ("src/hub.rs", b"max_bytes: u64", b"max_bytes: u32"),
+                    ("src/state.rs", b"pub state: *const NxrtState", b"pub state: *mut NxrtState"),
                     ("src/ports.rs", b"pub rank: i64", b"pub rank: i32"),
                     ("include/nxrt.h", b"NXRT_OK = 0", b"NXRT_OK = 9"),
                     ("include/nxrt_hub.h", b"nxrt_hub_open(", b"nxrt_hub_wrong("),

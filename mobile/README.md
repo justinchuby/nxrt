@@ -10,6 +10,13 @@ SDK has no network dependency.
 | Swift | [Build the XCFramework, test Swift and open the SwiftUI app](apple/README.md) |
 | Kotlin | [Check JNI on a host JVM, build the AAR and install the Compose app](android/README.md) |
 
+For a graph with opaque state ports, use the SDK's `InvocationSession`.
+The [Swift](apple/README.md#carry-state-across-calls) and
+[Kotlin](android/README.md#carry-state-across-calls) examples pass a KV
+history explicitly. The [native guide](native/README.md#explicit-state)
+covers shared owners, immutable versions and retries. The Playground
+tensor editor still handles ordinary tensor graphs only.
+
 ## Try Playground
 
 1. **Digits** uses a [pinned MNIST model](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5)

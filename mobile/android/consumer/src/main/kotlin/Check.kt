@@ -2,6 +2,8 @@ package ai.nxrt.consumer
 
 import ai.nxrt.Session
 import ai.nxrt.smoke
+import ai.nxrt.historySmoke
+import ai.nxrt.accumulatorSmoke
 import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
@@ -22,6 +24,14 @@ class Check : Instrumentation() {
                 model.outputStream().use { input.copyTo(it) }
             }
             smoke(model.absolutePath)
+            targetContext.assets.open("history.onnx.textproto").use { input ->
+                model.outputStream().use { input.copyTo(it) }
+            }
+            historySmoke(model.absolutePath)
+            targetContext.assets.open("accumulator.onnx.textproto").use { input ->
+                model.outputStream().use { input.copyTo(it) }
+            }
+            accumulatorSmoke(model.absolutePath)
             checkVariant(targetContext)
             result.putString("nxrt", "passed")
             Activity.RESULT_OK

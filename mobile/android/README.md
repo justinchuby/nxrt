@@ -155,3 +155,37 @@ on devices with an OpenCL driver. A missing driver fails the check.
 These tests exercise a separate native plugin. The Core and Hub AARs still
 use their built-in providers. Software GLES on an emulator tests correctness
 only. Check hardware support and performance separately on physical devices.
+
+## Carry state across calls
+
+Run this CPU example on one worker thread with a local copy of
+[history.onnx.textproto](../native/history.onnx.textproto). The zero query
+returns the mean of two rows.
+
+```kotlin
+fun history(path: String): FloatArray = StateOwner.kvCache(2).use { owner ->
+    InvocationSession.open(path, mapOf("history" to owner)).use { session ->
+        val dims = longArrayOf(1, 1, 1, 2)
+        val first = session.empty("history").use { empty ->
+            val row = Tensor.floats(dims, floatArrayOf(2f, 4f))
+            session.invoke(mapOf("x" to row), mapOf("history" to empty), emptyList()).use {
+                it.takeState("next")
+            }
+        }
+        first.use { pin ->
+            val zero = Tensor.floats(dims, FloatArray(2))
+            session.invoke(mapOf("x" to zero), mapOf("history" to pin), listOf("y")).use {
+                it.tensors.getValue("y").toFloatArray() // [1f, 2f]
+            }
+        }
+    }
+}
+```
+
+Use and close all handles on the same thread. Closing the result releases
+untaken outputs. Each taken pin needs its own `use` or `close`. Retain a pin
+to branch or retry. Share a state owner between compatible sessions to
+authorize handoff. On cancellation after a synchronous call, close the
+candidate before publishing anything. For a recurrent model use
+`StateOwner.tensorBundle()` and `session.initial("prior", mapOf("total" to seed))`.
+See the [shared host and device checks](src/check/kotlin/ai/nxrt/Smoke.kt).

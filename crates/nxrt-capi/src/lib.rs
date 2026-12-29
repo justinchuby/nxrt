@@ -40,6 +40,7 @@ pub mod diagnostics;
 pub mod hub;
 pub mod placement;
 pub mod ports;
+pub mod state;
 
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
 

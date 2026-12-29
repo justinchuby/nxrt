@@ -11,6 +11,7 @@ dir="$PWD/Artifacts/release"
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-swift.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 ditto -x -k "$dir/nxrt-swift-$version.zip" "$work"
+swift test --package-path "$work/sdk/apple" -c release
 mkdir "$work/client"
 cp -R consumer/Package.swift consumer/Sources "$work/client/"
 cd "$work/client"

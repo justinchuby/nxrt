@@ -332,7 +332,7 @@ jobs:
           fi
           python3 scripts/generate_capi.py --check
           python3 -m unittest discover -s scripts -p test_generate_capi.py
-          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Icrates/nxrt-capi/include mobile/native/smoke.c
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Icrates/nxrt-capi/include mobile/native/smoke.c mobile/native/history.c
           for header in nxrt.h nxrt_hub.h; do
             cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "crates/nxrt-capi/include/$header"
             c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ "crates/nxrt-capi/include/$header"
@@ -409,6 +409,8 @@ jobs:
           -p onnx-std-python
       - name: Match the core and Hub shared library exports to the generated headers
         run: python3 scripts/generate_capi.py --check --verify-exports
+      - name: Run native CPU and opaque state C consumers
+        run: mobile/native/smoke.sh
       # `profile_native` is the tool every decode benchmark in docs/benchmarks
       # is produced with, and nothing else in CI compiles it: the `-p` list
       # above does not reach a bin that needs `--features bench-native`, and

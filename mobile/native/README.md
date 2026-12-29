@@ -61,3 +61,31 @@ older client binaries separately.
 For Hub support build with `--features hub` and include
 [`nxrt_hub.h`](../../crates/nxrt-capi/include/nxrt_hub.h), which includes
 the core declarations. The core header alone exposes no Hub calls.
+
+## Explicit state
+
+The same smoke command runs [history.c](history.c) with a two-row
+[metadata-free graph](history.onnx.textproto). Pass one owner per opaque
+input when opening an invocation. Two sessions need the same authority and
+compatible graph constraints to exchange values. Equal type and capacity
+alone grant no access. Creating a new owner isolates a new request.
+
+```text
+owner ──┬── session A   (x, empty)  → prefix
+        └── session B   (0, prefix) → y, next
+                        (x, prefix) → y′, sibling
+```
+
+Each call returns a group of candidates. Take named tensors and state pins
+once and release the group to drop the remaining outputs. The app chooses
+which pin to retain. Release a discarded candidate to abort, or keep the
+parent to retry or branch. Keep the model files immutable and serialize
+invocation and result access on their owner thread. Owners and pins are
+immutable. A caller must retain them through every borrow. Use the matching
+release function for each handle.
+
+The first bridge uses Native CPU, opaque KV with graph-proven empty geometry
+and named Host fields for [tensor bundles](accumulator.onnx.textproto).
+It exposes ordinary dense tensor outputs and opaque successors. It does
+not manage slots, choose a feedback mapping, export checkpoints or execute
+a package workflow. See [state semantics](../../docs/STATEFUL_INFERENCE.md).

@@ -32,6 +32,14 @@ typedef enum NxrtErrorCode {
 
 typedef struct NxrtDeclarations NxrtDeclarations;
 
+typedef struct NxrtInvocation NxrtInvocation;
+
+typedef struct NxrtResults NxrtResults;
+
+typedef struct NxrtState NxrtState;
+
+typedef struct NxrtStateOwner NxrtStateOwner;
+
 /*
  Opaque session handle wrapping an [`InferenceSession`].
  */
@@ -168,6 +176,21 @@ typedef struct NxrtSessionPlacement {
   const uint8_t *fallback_reason;
   size_t fallback_reason_len;
 } NxrtSessionPlacement;
+
+typedef struct NxrtOwnerInput {
+  const char *name;
+  const struct NxrtStateOwner *owner;
+} NxrtOwnerInput;
+
+typedef struct NxrtTensorInput {
+  const char *name;
+  const struct NxrtValue *tensor;
+} NxrtTensorInput;
+
+typedef struct NxrtStateInput {
+  const char *name;
+  const struct NxrtState *state;
+} NxrtStateInput;
 
 /*
  Return the runtime version as a C string (`ORT`'s `GetVersionString`).
@@ -518,6 +541,112 @@ struct NxrtStatus *nxrt_session_port(const struct NxrtSession *session,
                                      struct NxrtPort *port,
                                      int64_t *dimensions,
                                      size_t capacity);
+
+/*
+ Create an independent Host sharing authority for a qualified opaque type.
+ Use pkg.nxrt.state and KVCache or TensorBundle. Provide a positive row
+ capacity (ignored for bundles). Reuse the owner to authorize handoff.
+ # Safety
+ Provide live strings and a separate writable output. Release with nxrt_release_state_owner.
+ */
+struct NxrtStatus *nxrt_create_state_owner(const char *domain,
+                                           const char *name,
+                                           size_t capacity,
+                                           struct NxrtStateOwner **out);
+
+/*
+ Open a Native CPU graph with explicit bindings, one per opaque input.
+ The invocation retains its own owner references. Zero max_bytes uses
+ loader defaults. Keep mapped model files immutable through last use.
+ # Safety
+ Provide a live path, count borrowed bindings with live names and owners,
+ and an independent writable output. Release with nxrt_release_invocation.
+ */
+struct NxrtStatus *nxrt_create_invocation(const char *path,
+                                          size_t max_bytes,
+                                          const struct NxrtOwnerInput *owners,
+                                          size_t count,
+                                          struct NxrtInvocation **out);
+
+/*
+ Initialize a version when the graph proves an empty state is valid.
+ # Safety
+ Provide a live invocation, input name and separate writable output.
+ Release the independent pin with nxrt_release_state.
+ */
+struct NxrtStatus *nxrt_empty_state(const struct NxrtInvocation *session,
+                                    const char *name,
+                                    struct NxrtState **out);
+
+/*
+ Copy named Host fields into a new fixed bundle. The input tensors remain caller-owned.
+ # Safety
+ Provide a live invocation, name, count borrowed named tensors and separate
+ writable output. Release the independent pin with nxrt_release_state.
+ */
+struct NxrtStatus *nxrt_initial_fields(const struct NxrtInvocation *session,
+                                       const char *name,
+                                       const struct NxrtTensorInput *fields,
+                                       size_t count,
+                                       struct NxrtState **out);
+
+/*
+ Execute synchronously without implicit feedback. Reuse the same input
+ version for independent branches. Discard results to abort publication.
+ # Safety
+ Borrow the invocation exclusively. Provide live named input arrays of the
+ stated lengths (nullable if empty) and an independent writable output.
+ Release the returned group with nxrt_release_results.
+ */
+struct NxrtStatus *nxrt_invoke(struct NxrtInvocation *session,
+                               const struct NxrtTensorInput *tensors,
+                               size_t n_tensors,
+                               const struct NxrtStateInput *states,
+                               size_t n_states,
+                               struct NxrtResults **out);
+
+/*
+ Take an ordinary tensor once. The tensor can outlive the group and invocation.
+ # Safety
+ Provide exclusive results, live name and separate writable output. Release with nxrt_release_value.
+ */
+struct NxrtStatus *nxrt_take_tensor(struct NxrtResults *results,
+                                    const char *name,
+                                    struct NxrtValue **out);
+
+/*
+ Take an immutable successor once. The pin can outlive the group and invocation.
+ # Safety
+ Provide exclusive results, live name and separate writable output. Release with nxrt_release_state.
+ */
+struct NxrtStatus *nxrt_take_state(struct NxrtResults *results,
+                                   const char *name,
+                                   struct NxrtState **out);
+
+/*
+ Release all untaken outputs. Null is a no-op.
+ # Safety
+ Pass an exclusively owned live group or null.
+ */
+void nxrt_release_results(struct NxrtResults *p);
+
+/*
+ # Safety
+ Pass an exclusively owned live state or null.
+ */
+void nxrt_release_state(struct NxrtState *p);
+
+/*
+ # Safety
+ Pass an exclusively owned live owner or null.
+ */
+void nxrt_release_state_owner(struct NxrtStateOwner *p);
+
+/*
+ # Safety
+ Pass an exclusively owned live invocation or null on its owner thread.
+ */
+void nxrt_release_invocation(struct NxrtInvocation *p);
 
 #ifdef __cplusplus
 }
