@@ -53,9 +53,12 @@ private const val limit = 64L * 1024 * 1024
 private const val groupRecord = "group.json"
 private const val example = "relu.onnx.textproto"
 
-private fun localFile(root: File) = File(root, example).takeIf { it.isFile } ?: File(root, "local.onnx")
+private const val packagedExample = "external.nxrtpackage"
+private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
+private fun localFile(root: File) = listOf(example, packagedExample, "local.nxrtpackage")
+    .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
-private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false) {
+private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
     fun storedPlan(): HubArtifact? {
         val pin = File(root, "hub.json")
         return if (pin.isFile) HubArtifact(pin.readText(), limit) else null
@@ -95,7 +98,8 @@ private class Library(private val context: Context) {
                     runCatching { HubGroup.open(pending.readText(), root, limit) }.isSuccess) {
                     Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
                 }
-                Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile)
+                Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile,
+                    payload.extension.equals("nxrtpackage", true))
             }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
         }
         .sortedBy { it.label }
@@ -147,9 +151,9 @@ private class Library(private val context: Context) {
         Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
     }
 
-    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: Boolean = false, companions: List<HubArtifact> = emptyList()) = withContext(Dispatchers.IO) {
-        if (bundled) check(entries().none { File(it.root, example).exists() }) {
-            "ReLU is already installed. Select it from the library."
+    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: String? = null, companions: List<HubArtifact> = emptyList()) = withContext(Dispatchers.IO) {
+        if (bundled != null) check(entries().none { File(it.root, bundled).exists() }) {
+            "This example is already installed. Select it from the library."
         }
         if (plan != null) {
             check(entries().none { it.source == plan.url.toString() }) {
@@ -174,11 +178,11 @@ private class Library(private val context: Context) {
                     completed += artifact.bytes
                 }
                 File(stage, "hub.json").writeText(plan.descriptor)
-            } else if (bundled) {
-                context.assets.open(example).use { input ->
-                    File(stage, example).outputStream().use { output -> input.copyTo(output) }
+            } else if (bundled != null) {
+                context.assets.open(bundled).use { input ->
+                    File(stage, bundled).outputStream().use { output -> input.copyTo(output) }
                 }
-                File(stage, "title").writeText(example)
+                File(stage, "title").writeText(bundled)
             } else {
                 val source = requireNotNull(uri)
                 val input = context.contentResolver.openInputStream(source)
@@ -191,7 +195,8 @@ private class Library(private val context: Context) {
                         }
                     }.getOrNull()
                     File(stage, "title").writeText(title?.take(128) ?: "Local ONNX")
-                    File(stage, "local.onnx").outputStream().use { output ->
+                    val file = if (title?.endsWith(".nxrtpackage", true) == true) "local.nxrtpackage" else "local.onnx"
+                    File(stage, file).outputStream().use { output ->
                         val buffer = ByteArray(65536)
                         var total = 0L
                         while (true) {
@@ -199,10 +204,10 @@ private class Library(private val context: Context) {
                             val n = input.read(buffer)
                             if (n < 0) break
                             total += n
-                            require(total <= limit) { "Choose an ONNX file up to 64 MiB." }
+                            require(total <= limit) { "Choose a model up to 64 MiB." }
                             output.write(buffer, 0, n)
                         }
-                        require(total > 0) { "Empty file. Choose a binary ONNX model." }
+                        require(total > 0) { "Empty file. Choose a .nxrtpackage or binary ONNX model." }
                     }
                 }
             }
@@ -477,7 +482,7 @@ internal fun Models(lifecycle: Lifecycle) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
-        Text("Offline library · 64 MiB per ONNX group")
+        Text("Offline library · 64 MiB per model")
         Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
@@ -518,7 +523,9 @@ internal fun Models(lifecycle: Lifecycle) {
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {
                 Text("Source IR ${it.irVersion} · opset ${it.defaultOpset.takeIf { v -> v > 0 } ?: "unknown"}")
-                if (slot.assembled) {
+                if (slot.packaged) {
+                    Text("Package default graph · weights checked at load")
+                } else if (slot.assembled) {
                     Text("External weights verified")
                 } else if (slot.source != null) {
                     if (external > 0) Text("External weights required · $external tensors")
@@ -580,8 +587,8 @@ internal fun Models(lifecycle: Lifecycle) {
                 if (policy.second.device == ExecutionDevice.QNN) {
                     Text("This build has no QNN provider. Prefer allows CPU fallback. Require rejects the run.")
                 }
-                Button({ inspect(true) }, enabled = idle && (slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Run locally") }
-                OutlinedButton({ inspect(true, measure = true) }, enabled = idle && (slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Measure 5 runs") }
+                Button({ inspect(true) }, enabled = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Run locally") }
+                OutlinedButton({ inspect(true, measure = true) }, enabled = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Measure 5 runs") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)
@@ -597,7 +604,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }
         } else {
-            OutlinedButton({ start { refresh(library.install(null, null, bundled = true)) } }, enabled = idle) {
+            OutlinedButton({ start { refresh(library.install(null, null, bundled = example)) } }, enabled = idle) {
                 Text("Add bundled ReLU")
             }
             val selected = plan
@@ -624,7 +631,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 if (source != Source.Search) Button({
                     start {
                         val file = if (source == Source.Link) HubFileLink.parse(link) else HubFileLink(repo, revision, filename)
-                        require(file.filename.endsWith(".onnx", true)) { "Select a binary .onnx file." }
+                        require(supported(file.filename)) { "Select a .nxrtpackage or binary .onnx file." }
                         val checked = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
                             val pin = HubArtifact.resolve(file.repository, file.filename, limit, file.revision) { task.ensureActive() }
@@ -656,7 +663,10 @@ internal fun Models(lifecycle: Lifecycle) {
             Button({
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
-            OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX") }
+            OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
+            OutlinedButton({ start { refresh(library.install(null, null, bundled = packagedExample)) } }, enabled = idle) {
+                Text("Add bundled .nxrtpackage")
+            }
         }
     }
 
@@ -717,11 +727,11 @@ private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose
     Text(snapshot.repository, style = MaterialTheme.typography.titleMedium)
     Text("Revision ${snapshot.revision}", style = MaterialTheme.typography.bodySmall)
     TextButton({ browser = null }, enabled = idle) { Text("Back to results") }
-    OutlinedTextField(filter, { filter = it }, label = { Text("Filter ONNX files") }, enabled = idle, singleLine = true)
+    OutlinedTextField(filter, { filter = it }, label = { Text("Filter ONNX files and packages") }, enabled = idle, singleLine = true)
     val files = remember(snapshot, filter) {
-        snapshot.files.filter { it.name.endsWith(".onnx", true) && it.name.contains(filter, true) }
+        snapshot.files.filter { supported(it.name) && it.name.contains(filter, true) }
     }
-    if (files.isEmpty()) Text("No matching ONNX files. Try a different filter or repository.")
+    if (files.isEmpty()) Text("No matching ONNX files or packages. Try a different filter or repository.")
     if (files.size > 20) Text("Showing 20 of ${files.size}. Narrow the filter to see more.")
     files.take(20).forEach { file ->
         val reason = when {

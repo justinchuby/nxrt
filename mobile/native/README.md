@@ -19,6 +19,29 @@ after session teardown. Swift and Android tests can use the same
 `[-1, 0, 2, 3]`. Output `Y` has the same type and shape and contains
 `[0, 0, 2, 3]`.
 
+## Packaged graphs
+
+Build `nxrt-capi` with `--features package` to enable the archive reader.
+The mobile build scripts include it. This adds no new ABI symbols or Hub,
+template or tokenizer dependencies. A path ending in `.nxrtpackage`
+selects a ZIP archive with a root `manifest.json`. The package selector
+uses the `model` component, or the sole component, with the default variant
+request in manifest order. Device placement applies to the selected graph.
+Use a portable default. This path does not execute workflow metadata or
+load prepared programs.
+
+Keep files immutable through the last session or state use. Declaration
+inspection reads the manifest and selected graph without mapping external
+weights. Source limits apply to selected JSON documents and the graph,
+not total runtime memory. Store external ONNX data in uncompressed members
+for verified range mapping. ZIP CRC detects corruption. Obtain packages
+from trusted sources and authenticate downloads separately.
+
+The smoke test regenerates [external](external.nxrtpackage) and
+[history](history.nxrtpackage) with [the fixture writer](package_fixture.py)
+and compares them byte for byte. It also exercises a deflated graph and
+rejects an archive with corrupted weights during session creation.
+
 ## Hub groups for ONNX external data
 
 The optional Hub API in [nxrt_hub.h](../../crates/nxrt-capi/include/nxrt_hub.h)
@@ -89,7 +112,7 @@ python3 scripts/generate_capi.py --check --verify-exports
 Commit all headers with any ABI changes. `--check` compares bytes without
 writing. `--verify-exports` additionally builds host shared libraries on
 Linux or macOS and uses `nm` to compare the exported `nxrt_*` names to the
-Core, Hub, Text and combined declarations. CI also compiles the headers as C11 and C++17.
+Core, Hub, Text and combined declarations with and without archive support. CI also compiles the headers as C11 and C++17.
 These checks enforce agreement at one revision. Review compatibility with
 older client binaries separately.
 

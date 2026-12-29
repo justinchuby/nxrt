@@ -627,9 +627,7 @@ impl crate::PipelineAssets {
     /// Preserve an explicitly named archive when routing model arguments.
     /// The suffix selects the loader. It does not validate the package.
     pub fn is_archive_path(path: &Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("nxrtpackage"))
+        nxrt_loader::archive::is_archive_path(path)
     }
 
     /// Recognize explicit single-file packages and ordinary directories whose
@@ -678,7 +676,7 @@ impl crate::PipelineAssets {
         let mut declared = Vec::new();
         for name in nxrt_metadata::METADATA_FILE_NAMES {
             if match archive {
-                Some(source) => source.contains(name)?,
+                Some(source) => source.contains(name).map_err(|e| invalid(e.to_string()))?,
                 None => root.join(name).is_file(),
             } {
                 declared.push(name);
@@ -703,7 +701,10 @@ impl crate::PipelineAssets {
                 )));
             }
             if let Some(source) = archive {
-                if !source.contains(location)? {
+                if !source
+                    .contains(location)
+                    .map_err(|e| invalid(e.to_string()))?
+                {
                     return Err(invalid(format!(
                         "missing {field} member {location:?}, include it in the package"
                     )));

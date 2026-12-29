@@ -32,6 +32,9 @@ C status code and original message in `NxrtException`. A session can run many
 times. Calls block until completion. Cancellation of a Kotlin coroutine cannot
 interrupt native execution in this version.
 
+Use the same session APIs with a local [packaged graph](../README.md#run-a-packaged-graph)
+to access external weights inside a `.nxrtpackage` archive.
+
 ## Build the library
 
 The initial target is arm64-v8a on API 26+. Use JDK 17, Gradle 8.11.1, Android

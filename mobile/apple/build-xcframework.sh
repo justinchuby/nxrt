@@ -31,7 +31,7 @@ case "${1:-}" in
 esac
 args=()
 for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim; do
-    cargo rustc "${cargo_args[@]}" -p nxrt-capi --features hub,text --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
+    cargo rustc "${cargo_args[@]}" -p nxrt-capi --features package,hub,text --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
     args+=(-library "$target_dir/$target/$profile/libnxrt_capi.a" -headers "$work/Headers")
 done
 xcodebuild -create-xcframework "${args[@]}" -output "$work/CNXRT.xcframework"

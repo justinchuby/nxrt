@@ -2,6 +2,7 @@ package ai.nxrt.consumer
 
 import ai.nxrt.Session
 import ai.nxrt.smoke
+import ai.nxrt.packagedGraphsSmoke
 import ai.nxrt.historySmoke
 import ai.nxrt.accumulatorSmoke
 import android.app.Activity
@@ -32,6 +33,7 @@ class Check : Instrumentation() {
                 model.outputStream().use { input.copyTo(it) }
             }
             accumulatorSmoke(model.absolutePath)
+            packagedGraphsSmoke(targetContext.cacheDir) { targetContext.assets.open(it) }
             checkVariant(targetContext)
             result.putString("nxrt", "passed")
             Activity.RESULT_OK

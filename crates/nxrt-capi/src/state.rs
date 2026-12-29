@@ -40,6 +40,18 @@ pub struct NxrtTensorInput {
 }
 
 type Error = (OrtErrorCode, String);
+fn load_source(
+    path: &std::path::Path,
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<(nxrt_ir::Graph, std::sync::Arc<nxrt_loader::WeightStore>), nxrt_loader::LoaderError> {
+    #[cfg(feature = "package")]
+    if nxrt_loader::archive::is_archive_path(path) {
+        let (mut package, model) = nxrt_loader::archive::default_graph(path, limits)?;
+        return package.source(&model, &[], limits);
+    }
+    nxrt_loader::load_model_ir_with_weights(path, limits)
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     (OrtErrorCode::InvalidArgument, message.into())
 }
@@ -131,8 +143,8 @@ pub unsafe extern "C" fn nxrt_create_invocation(
                     .ok_or_else(|| invalid("missing state owner"))?;
                 bindings.push((text(binding.name)?, owner.0.clone()));
             }
-            let (graph, weights) = nxrt_loader::load_model_ir_with_weights(
-                text(path)?,
+            let (graph, weights) = load_source(
+                text(path)?.as_ref(),
                 &super::declarations::limits(max_bytes),
             )
             .map_err(|e| (map_loader_error(&e), e.to_string()))?;

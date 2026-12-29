@@ -12,6 +12,7 @@ categories = ["science", "api-bindings"]
 crate-type = ["lib"]
 
 [features]
+package = ["nxrt-loader/package"]
 text = ["dep:tokenizers"]
 hub = ["dep:nxrt-hub"]
 

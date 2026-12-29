@@ -52,8 +52,17 @@ class NativeHeaders(unittest.TestCase):
             "nxrt_text.h": "void nxrt_tokenizer_create(void);",
             "nxrt_hub.h": "void nxrt_hub_open(void);",
         }
+
+        def exports(features):
+            names = {"nxrt_run"}
+            if "text" in features:
+                names.add("nxrt_tokenizer_create")
+            if "hub" in features:
+                names.add("nxrt_extra")
+            return names
+
         with (
-            patch.object(abi, "exports", side_effect=[{"nxrt_run"}, {"nxrt_run", "nxrt_extra"}]),
+            patch.object(abi, "exports", side_effect=exports),
             self.assertRaisesRegex(SystemExit, "hub ABI mismatch.*nxrt_hub_open.*nxrt_extra"),
         ):
             abi.check_exports(headers)

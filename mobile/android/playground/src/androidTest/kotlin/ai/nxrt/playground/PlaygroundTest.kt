@@ -179,6 +179,25 @@ class PlaygroundTest {
         ui.onNodeWithText("Inspect model").assertDoesNotExist()
     }
 
+    @Test fun packagedGraph() {
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Add bundled .nxrtpackage").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText("Add bundled .nxrtpackage").performScrollTo().performClick()
+        waitForText("Inspect model")
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        waitForText("Package default graph · weights checked at load")
+        ui.onNodeWithText("Run locally").performScrollTo().performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Y · [1] · 4 bytes\n2.0", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
+        waitForText("Add bundled .nxrtpackage")
+    }
+
     @Test fun externalWeights() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         fun tap(title: String) {

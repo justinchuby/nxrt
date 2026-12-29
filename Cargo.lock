@@ -3270,6 +3270,7 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-shape-inference",
  "nxrt-tracer",
+ "onnx-model-package",
  "prost",
  "prost-reflect",
  "serde",

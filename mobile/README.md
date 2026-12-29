@@ -29,11 +29,12 @@ tensor editor still handles ordinary tensor graphs only.
    Delete the model to return to the download screen.
 3. **Models** keeps an offline library of trusted ONNX models up to
    64 MiB each including external weights. Local files must be self-contained.
-   Start offline with **Add bundled ReLU**, use **Choose local ONNX** with the system
-   file picker or paste a public Hugging Face file link. Select **Repository**
+   Start offline with **Add bundled ReLU** or **Add bundled .nxrtpackage**.
+   Use **Choose local ONNX or package** with the system file picker or paste
+   a public Hugging Face file link. Select **Repository**
    to enter the repository, revision and exact path separately. Or select
    **Search**, enter a name or owner and tap **Search Hugging Face**. Choose
-   a public repository and filter its ONNX files by path. The screen explains
+   a public repository and filter its ONNX files and packages by path. The screen explains
    restricted access, missing SHA-256 evidence and files over the size limit.
    **Check Hub file** fetches metadata only. Review the resolved commit URL
    and size, check the license with the publisher and tap **Install model**.
@@ -163,6 +164,37 @@ matches.firstOrNull { !it.restricted && it.repository == "onnxmodelzoo/mnist-12"
 }
 ```
 
+### Run a packaged graph
+
+Both SDKs and Playgrounds accept a trusted, immutable, local
+`.nxrtpackage` ZIP anywhere the tensor session accepts a model path. In
+Playground choose **Add bundled .nxrtpackage**, tap **Inspect model**,
+then **Run locally**. Blank input gives 2. Enter 3 to get 5. The weight
+comes from a separate member inside the package. No extraction or second
+download is needed. On Android the file picker must provide a display
+name ending in `.nxrtpackage`.
+
+Swift
+
+```swift
+let session = try await Session.load(url)
+let result = try await session.run(["X": Tensor([3], shape: [1])], outputs: ["Y"])
+await session.close()
+```
+
+Kotlin, on a worker thread
+
+```kotlin
+Session.open(file.absolutePath).use { session ->
+    val input = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
+    session.run(mapOf("X" to input), listOf("Y")).getValue("Y").toFloatArray()
+}
+```
+
+`InvocationSession` accepts the same package path for graphs with explicit
+state. See [graph selection and storage constraints](native/README.md#packaged-graphs).
+Opening a graph does not run an enclosing workflow or generation loop.
+
 ### Install an ONNX graph with external weights
 
 In Playground, tap **Inspect model**, then **Check Hub weights**. This
@@ -267,7 +299,7 @@ Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
 settings. The external weights test downloads a pinned
 [MNIST graph and sidecar](https://huggingface.co/wenyun/cnn-mnist-digit-recognition/tree/70e94ef5c4153fc0490cb0d424c35c435b46a65c)
-and checks the output shape after reopening the library. Verify all ten
+and checks the output shape after reopening the library. Verify all eleven
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -404,8 +436,10 @@ IDs can change across inspections and session creation.
 Inspection admits the full source against loader limits and skips binary tensor
 payloads when decoding declarations. It never opens external weights.
 `source.externalInitializerTensors` counts root dense and sparse initializer
-tensors stored externally. Models cannot install their sidecars. Zero leaves
-other dependencies unresolved, including tensors in nested graphs and attributes.
+tensors stored externally. For a standalone Hub graph, use **Check Hub
+weights** to discover sidecars, including tensors inside nested graphs and
+attributes that this count omits. For a packaged graph the selected members
+are verified when the session opens them.
 Only an actual session can report the prepared signature. Always bind against
 that signature before execution. For automatic inputs, use
 `source.usingDefaults(preparedSignature)` on the same immutable file to omit

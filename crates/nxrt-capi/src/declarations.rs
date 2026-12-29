@@ -104,6 +104,18 @@ impl Symbols {
     }
 }
 
+fn inspect(
+    path: &std::path::Path,
+    limits: &OnnxLoadLimits,
+) -> Result<nxrt_loader::DeclaredGraphPorts, nxrt_loader::LoaderError> {
+    #[cfg(feature = "package")]
+    if nxrt_loader::archive::is_archive_path(path) {
+        let (package, model) = nxrt_loader::archive::default_graph(path, limits)?;
+        return package.declarations(&model, limits);
+    }
+    nxrt_loader::read_declared_graph_ports(path, limits)
+}
+
 /// Inspect the immutable local ONNX source without opening external tensor data.
 /// A positive max_bytes tightens source and inline payload limits. Use zero for defaults.
 /// Release the owned result with nxrt_release_declarations.
@@ -132,8 +144,8 @@ pub unsafe extern "C" fn nxrt_inspect_model(
             .to_str()
             .map_err(|_| invalid("provide a UTF-8 ONNX path"))?;
         let limits = limits(max_bytes);
-        let source = nxrt_loader::read_declared_graph_ports(path, &limits)
-            .map_err(|e| (map_loader_error(&e), e.to_string()))?;
+        let source =
+            inspect(path.as_ref(), &limits).map_err(|e| (map_loader_error(&e), e.to_string()))?;
         let mut imports = source
             .opset_imports
             .iter()

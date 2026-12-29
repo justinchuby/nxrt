@@ -45,6 +45,8 @@ use nxrt_tracer::{Args, SpanGuard};
 
 use crate::graph_builder::{BuiltGraph, FunctionLoading};
 
+#[cfg(feature = "package")]
+pub mod archive;
 mod package_graphs;
 pub use package_graphs::{PackageGraphs, PackageMembers, PackageRoot};
 mod graph_keyed_weights;

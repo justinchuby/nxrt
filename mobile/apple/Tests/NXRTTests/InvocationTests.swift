@@ -2,9 +2,10 @@ import Foundation
 import NXRT
 import Testing
 
-@Test func immutableHandoff() async throws {
+@Test(arguments: ["history.onnx.textproto", "history.nxrtpackage"])
+func immutableHandoff(_ filename: String) async throws {
   let model = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    .appendingPathComponent("../../../native/history.onnx.textproto").standardizedFileURL
+    .appendingPathComponent("../../../native/").appendingPathComponent(filename).standardizedFileURL
   let owner = try StateOwner(.kvCache(capacity: 2))
   let a = try await InvocationSession.load(model, owners: ["history": owner])
   let empty = try await a.empty("history")

@@ -4,6 +4,9 @@ This source build packages the native CPU session as a static XCFramework and wr
 It targets Apple Silicon Macs (macOS 13+), arm64 iPhones and iPads (iOS 16+) and the arm64 iOS Simulator.
 The SwiftUI Playground runs the [same ONNX model](../native/relu.onnx.textproto) as the native smoke test.
 
+Use the same session APIs with a local [packaged graph](../README.md#run-a-packaged-graph)
+to access external weights inside a `.nxrtpackage` archive.
+
 ## Build and run
 
 Install Xcode with its iOS SDK, select it with `xcode-select`, and use the repository Rust toolchain.

@@ -131,7 +131,12 @@ def check_exports(headers):
     text = declarations(headers["nxrt_text.h"])
     if not all([required, hub, text]) or required & (hub | text) or hub & text:
         sys.exit("Expected distinct, nonempty core, Hub and Text declarations.")
-    for features, extra in [("", set()), ("hub", hub), ("text", text), ("hub,text", hub | text)]:
+    # The archive reader adds no ABI symbols. Check both the lean package
+    # configuration and the combined static library used by both mobile SDKs.
+    for features, extra in [
+        ("", set()), ("package", set()), ("hub", hub), ("text", text),
+        ("hub,text", hub | text), ("package,hub,text", hub | text),
+    ]:
         expected = required | extra
         actual = exports(features)
         name = features or "core"
