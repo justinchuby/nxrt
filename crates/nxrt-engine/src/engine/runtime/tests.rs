@@ -4681,30 +4681,7 @@ fn native_generate_in_workflow_session_rejects_over_kv_byte_budget() -> anyhow::
     Ok(())
 }
 
-/// A continuing turn is admitted for the conversation it carries, not just
-/// for the tokens the request states.
-///
-/// `generate_with_pipeline_callbacks` reuses the session's own scheduler id
-/// when the request names a live workflow session, and mints a fresh one
-/// otherwise. That choice is not bookkeeping: it is the whole input to the
-/// carry lookup in `admit_interpreted_generate_request`, which adds
-/// `session_prepended_prompt_len` only when the id it was handed is a
-/// session it knows. Under a fresh id the carry silently reads 0 and turn N
-/// of a conversation is admitted as though it were turn 1 -- verbatim the
-/// under-reservation that function's own comment warns about, on exactly
-/// the turns that need the most.
-///
-/// Nothing caught that. Making the reuse arm unreachable
-/// (`Some(id) if false && ...`) left the whole lib suite green, because the
-/// only other test reaching this branch asserts a *refusal* -- and a
-/// refusal arrives identically under a reused id and a fresh one.
-///
-/// Both arms open a real session on one engine and differ **only** by
-/// whether that session has heard anything. Not "session vs no session":
-/// that would also change which branch runs, and a refusal could then be
-/// blamed on the path rather than on the prefix. Holding the path fixed is
-/// what makes the carried conversation the sole explanation for the
-/// difference between them.
+/// Two engine sessions differ only in whether they carry a declared prefix.
 #[test]
 fn a_continuing_turn_is_admitted_for_the_conversation_it_carries() -> anyhow::Result<()> {
     // 10 B/token, so this budget holds 3 tokens. A turn stating 1 prompt
@@ -4786,28 +4763,40 @@ fn a_continuing_turn_is_admitted_for_the_conversation_it_carries() -> anyhow::Re
     Ok(())
 }
 
-/// #2251: the carried prefix is charged from the map that holds it, not
-/// gated on a second map that merely agrees today.
-///
-/// `admit_interpreted_generate_request` used to gate the carry on
-/// `workflow_sessions` (engine-side, keyed by `SessionId`) while reading
-/// its value from `workflow.worker.session_state` (pipeline-side, keyed by
-/// `(String, cell)`). `session_prepended_prompt_len` is already total --
-/// it returns 0 for a session it does not know -- so when the two maps
-/// agree the gate is redundant, and when they diverge it can only discard
-/// a real prefix and under-reserve. No input exists for which it helps.
-///
-/// A redundant gate cannot be tested through the agreeing case, which is
-/// why deleting it left the rest of the suite green. This builds the
-/// divergence the gate purported to handle: a conversation still live in
-/// the pipeline while the engine map has forgotten it, which is what any
-/// future close/reset/eviction path that skips `forget_session` leaves
-/// behind. The failure mode is silent -- an admission that should have
-/// been a refusal -- so no existing assertion reaches it.
-///
-/// Each arm gets its own engine. Sharing one would let the admitted arm's
-/// reservation, which `admit_*` takes and only `complete()` returns, pay
-/// for the other arm's refusal and let this pass with the carry ignored.
+#[test]
+fn raw_workflow_admission_uses_the_exact_session_name() -> anyhow::Result<()> {
+    let mut engine = interpreted_conversation_engine_with_byte_budget(30)?;
+    let owner = engine.create_session()?;
+    engine
+        .workflow
+        .seed_session_conversation(&owner.to_string(), &[1, 2, 3])?;
+    engine
+        .workflow
+        .seed_session_conversation("slides", &[4, 5, 6])?;
+    for (key, over_budget) in [
+        ("slides".to_string(), true),
+        (format!("0{owner}"), false),
+        (format!("+{owner}"), false),
+        (owner.to_string(), true),
+    ] {
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1]));
+        request.options.max_new_tokens = 1;
+        let result = engine.generate_with_pipeline_request(
+            PipelineGenerateRequest::new(request).with_session_id(&key),
+        );
+        // The incomplete fixture can fail after scheduler admission.
+        let reason = result.err().map(|err| err.to_string()).unwrap_or_default();
+        assert_eq!(
+            reason.contains("scheduler admission failed: KV byte budget"),
+            over_budget,
+            "session {key:?} got {reason}"
+        );
+    }
+    Ok(())
+}
+
+/// #2251. A pipeline name can have real state without a matching Engine
+/// handle. Exercise the public route, including scheduler ID selection.
 #[test]
 fn a_carried_conversation_is_charged_even_when_the_engine_map_forgot_the_session()
 -> anyhow::Result<()> {
@@ -4846,9 +4835,12 @@ fn a_carried_conversation_is_charged_even_when_the_engine_map_forgot_the_session
              from, or this arm is not testing the carry"
         );
 
-        let prompt = GeneratePrompt::TokenIds(vec![1]);
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1]));
+        request.options.max_new_tokens = 1;
         let error = engine
-            .admit_interpreted_generate_request(session_id, &prompt, 1)
+            .generate_with_pipeline_request(
+                PipelineGenerateRequest::new(request).with_session_id(session_id.to_string()),
+            )
             .map(|_| String::from("<admitted>"))
             .unwrap_or_else(|error| error.to_string());
         // Matching the budget refusal specifically keeps "was refused"

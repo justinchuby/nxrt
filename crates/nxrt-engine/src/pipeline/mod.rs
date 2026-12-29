@@ -2709,19 +2709,12 @@ impl WorkflowRuntime {
         self.session_continuation_cell().is_some()
     }
 
-    /// Tokens this runtime will put in front of the next turn's prompt.
-    ///
-    /// Only a `prompt_prefix` continuation prepends anything: it is the one
-    /// carrier whose mechanism *is* the prompt binding, so the tokens it holds
-    /// are prefilled again on every turn and are part of what the next request
-    /// costs. A loop carry or a state service group hands its lease back inside
-    /// the graph — the tokens it represents live in a cache the package bounds
-    /// itself, not in front of a prompt — so nothing is prepended and this is
-    /// zero.
-    ///
-    /// Answered from the typed classification rather than from "does this
-    /// session hold a conversation", because those are different questions and
-    /// only this one is a length a caller's request will be charged for.
+    /// Only a declared prompt continuation is re-prefilled on the next turn.
+    /// Admission needs the extent, so leave the token storage in place.
+    pub(crate) fn session_prepended_prompt_len(&self, session_id: &str) -> usize {
+        self.session_conversation_len(session_id).unwrap_or(0)
+    }
+
     /// Put a conversation into a session's continuation cell.
     ///
     /// Production fills this cell by completing a turn. The interpreted test
@@ -2769,19 +2762,6 @@ impl WorkflowRuntime {
             .prepare(writes)?
             .publish();
         Ok(())
-    }
-
-    pub(crate) fn session_prepended_prompt_len(&self, session_id: &str) -> usize {
-        let Some(cell) = self.session_continuation_cell() else {
-            return 0;
-        };
-        self.worker
-            .session_state
-            .borrow()
-            .get_cell(session_id, cell)
-            .and_then(|value| value.to_vec_i64().ok())
-            .map(|tokens| tokens.len())
-            .unwrap_or(0)
     }
 
     /// The tokens a session's declared conversation holds, oldest first.

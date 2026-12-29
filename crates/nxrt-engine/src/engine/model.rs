@@ -66,8 +66,9 @@ pub struct Engine {
     /// A package whose components the interpreter invokes has no decode core to
     /// hold a paged KV sequence, but it still has sessions: its workflow may
     /// declare `scope: session` state, and the runtime keys that state by the
-    /// id handed out here. The value is the logical token count so far, which
-    /// is what a caller asking about a session wants to know.
+    /// id handed out here. The value counts committed generated tokens for
+    /// workflows without a declared conversation. Read positions through
+    /// hosted_logical_len so a declared history remains authoritative.
     pub(crate) workflow_sessions: HashMap<SessionId, usize>,
     /// Mints worker-local interpreter session ids. The server qualifies these
     /// with `WorkerId`, so different workers may intentionally mint the same

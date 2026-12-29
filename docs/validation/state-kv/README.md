@@ -386,6 +386,15 @@ on consecutive turns. Its first receipt must stay unchanged. The
 binds a prepared query to the same opaque workflow and checks both the
 committed version and the generated-token position after each turn.
 
+[Direct generation](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+uses the same position for callbacks, forks and portable files. A callback
+failure after commit counts the whole turn once. Returning that error again
+from a later pre-commit hook must leave the position unchanged. For declared
+prompt continuations, check admission against the exact workflow name and
+the tensor extent. Export after restoring an earlier conversation and verify
+the destination's history and position. A refused checkpoint import must
+release the worker's payload reference before replying to the caller.
+
 The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
 use two Native CPU workers with colliding local session IDs. Compare a
 buffered turn followed by a streamed delta against fresh full input. Reject

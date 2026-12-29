@@ -1183,7 +1183,10 @@ pub(super) fn handle_driver_command(
                 committed.persist();
                 Ok((source, placement))
             })();
-            complete_driver_reply(engine, completion, response, result, ());
+            // Release this command's checkpoint reference before waking
+            // the caller. Its last handle can then refund the entire grant
+            // immediately, including after a refused restore.
+            complete_driver_reply(engine, completion, response, result, point);
         }
         DriverCommand::SessionVersion {
             session_id,

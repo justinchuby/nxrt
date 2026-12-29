@@ -170,9 +170,8 @@ impl Engine {
                     )?
                     .with_generation_control(control);
                 if let Some(id) = session_id {
-                    // A named workflow owns both the interpreted state and
-                    // the logical position observed by fork and checkpoint.
-                    // Whole-turn publication uses the token callback.
+                    // Require a registered owner for typed serving requests.
+                    // Interpreted workflows publish whole turns via the token callback.
                     if !self.has_native_decode_session() {
                         return self.generate_in_workflow_session(id, bound, admitted, token);
                     }

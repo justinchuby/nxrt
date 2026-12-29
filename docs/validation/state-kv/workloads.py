@@ -294,6 +294,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::placement::generation_keeps_component_reservations_until_drop",
         "invoke::slots::workflow::package::generation::placement::generation_rejects_invalid_routes_before_publication",
         "invoke::slots::workflow::package::generation::generation_storage_policy_charges_on_use_and_honors_slot_overrides",
+        "invoke::slots::workflow::package::generation::pipeline_generation_counts_only_the_owners_committed_tokens",
         "invoke::slots::workflow::package::generation::managed_session_file_rebinds_history_without_publishing_failed_imports",
         "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",
@@ -380,7 +381,13 @@ CASES = {
         "policy::tests::admission_bounds_bypass_under_continuous_priority_arrivals",
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
+    "nxrt-engine-test-workflow_session_continuation": [
+        "workflow_file_uses_the_restored_conversation_position",
+        "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
+    ],
     "nxrt-engine-test": [
+        "engine::runtime::tests::raw_workflow_admission_uses_the_exact_session_name",
+        "engine::runtime::tests::a_carried_conversation_is_charged_even_when_the_engine_map_forgot_the_session",
         "multimodal::media_binding_tests::versioned_tensor_turns_advance_the_named_workflow_position",
         "batched::tests::prefill_trace_long_log_progresses_during_short_backfill",
         "batched::tests::prefill_trace_four_resumes_share_each_round",

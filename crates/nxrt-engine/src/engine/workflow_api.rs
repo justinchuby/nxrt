@@ -571,41 +571,24 @@ impl Engine {
                 .unwrap_or(&self.speculative_mode),
             false,
         )?;
-        // Everything that reaches here runs the declared workflow: a
-        // no-decode-core prompt, and any request carrying tensors or component
-        // overrides. All of it still shares this runtime's scheduler, and —
-        // when the process configured one — its KV byte budget: components own
-        // their own caches, but the byte accounting a shared budget protects is
-        // shared regardless of which executor a step names. Admitting here,
-        // under whichever id already names this request's conversation (a
-        // continuing workflow session) or a fresh one minted for a cold call,
-        // gives this branch the same "reject at the door" guarantee the
-        // decode-core branch above already has instead of letting the request
-        // fail deep inside node execution once a value the loop needed never
-        // arrives.
-        //
-        // Binding a tensor used to skip all of it: the `!prompt_only` case
-        // returned above this block, so the budget was enforced for
-        // `generate("hello")` and not for the same prompt plus an image, and
-        // `on_admitted()` fired on a path that had made no admission decision
-        // to report. That callback is a promise to whoever holds the other end
-        // — in the server driver it is a oneshot telling a waiting client it is
-        // in — so it must be sent by a request that was admitted, not by one
-        // that was never asked about.
-        let scheduler_session_id = match request
-            .session_id
-            .as_deref()
-            .and_then(|id| id.parse::<crate::config::SessionId>().ok())
-        {
-            Some(session_id) if self.workflow_sessions.contains_key(&session_id) => session_id,
-            _ => self.workflow_session_ids.mint(),
-        };
+        // Raw names share the interpreter namespace with Engine sessions.
+        // Only the exact spelling minted by create_session owns the cursor.
+        // Numeric aliases such as "01" and "+1" have independent state.
+        let owner = request.session_id.as_deref().and_then(|name| {
+            let id = name.parse::<crate::config::SessionId>().ok()?;
+            (self.workflow_sessions.contains_key(&id) && id.to_string() == name).then_some(id)
+        });
+        let scheduler_session_id = owner.unwrap_or_else(|| self.workflow_session_ids.mint());
         let request = self.apply_interpreted_context_limit(self.workflow_runtime(), request)?;
-        let (budget_cap, max_new_tokens) = self.admit_interpreted_generate_request(
-            scheduler_session_id,
-            &request.request.prompt,
-            request.request.options.max_new_tokens,
-        )?;
+        let (budget_cap, max_new_tokens) =
+            self.admit_interpreted_generate_request(scheduler_session_id, &request)?;
+        // Declared conversations already carry their position. For other
+        // registered owners, remember which turn can advance the counter.
+        let counted = owner.and_then(|id| {
+            let name = request.session_id.as_deref()?;
+            (!self.workflow.prepends_session_conversation())
+                .then(|| (id, self.workflow.session_turn_version(name)))
+        });
         let mut request = request;
         request.request.options.max_new_tokens = max_new_tokens;
         let result = (|| {
@@ -617,6 +600,23 @@ impl Engine {
             self.run_declared_workflow_generation(prepared, callback)
         })();
         self.scheduler.complete(scheduler_session_id);
+        // A callback can fail after the whole turn commits. A pre-commit
+        // hook can also forward an earlier delivery error, so only trust its
+        // count if this invocation actually advanced the owning workflow.
+        if let Some((id, before)) = counted {
+            let committed = match &result {
+                Ok(output) => output.token_ids.len(),
+                Err(error) => error
+                    .downcast_ref::<crate::pipeline::generation::CommittedOutputDeliveryError>()
+                    .filter(|_| self.workflow.session_turn_version(&id.to_string()) != before)
+                    .map_or(0, |error| error.committed_tokens),
+            };
+            let count = self
+                .workflow_sessions
+                .get_mut(&id)
+                .expect("the exclusive generation borrow retains the registered workflow session");
+            *count = count.saturating_add(committed);
+        }
         let mut result = result?;
         result.budget_cap = budget_cap;
         Ok(result)

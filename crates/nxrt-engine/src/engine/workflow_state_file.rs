@@ -32,7 +32,7 @@ impl Engine {
         limits: WorkflowStateFileLimits,
     ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
         self.workflow_file_identity()?;
-        let tokens = *self.workflow_sessions.get(&session).with_context(|| format!(
+        let tokens = super::runtime::hosted_logical_len(self, session).with_context(|| format!(
             "cannot write workflow session {session}: source is absent; create the session first"))?;
         self.workflow.write_session_file(
             &session.to_string(),

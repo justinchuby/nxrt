@@ -193,6 +193,10 @@ async fn workflow_reload_keeps_the_failed_binding_leased_after_disconnect() -> a
         driver.recover_session(&damaged, worker).await,
         Err(SessionMigrationError::Refused(_))
     ));
+    assert!(
+        Arc::get_mut(&mut damaged.0).is_some(),
+        "the failed import must release its checkpoint before replying"
+    );
     drop(damaged);
     assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
     assert_eq!(
