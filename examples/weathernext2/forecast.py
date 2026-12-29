@@ -59,22 +59,24 @@ def main():
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("--steps must be positive")
-    session = nxrt.ForecastSession(args.package)
-    spec = session.describe()
+    session = nxrt.load(args.package)
+    spec = session.describe()["transform"]
     state, first, lat, lon = initial_state(spec, args.sample)
     if len(first) != 1:
         parser.error("The video example takes a single initial condition")
     fields = session.run(
-        state,
-        seconds_since_epoch=first.tolist(),
-        steps=args.steps,
-        members=1,
-        seed=args.seed,
-        outputs=[
-            "mean_sea_level_pressure",
-            "10m_u_component_of_wind",
-            "10m_v_component_of_wind",
-        ],
+        {
+            "state": state,
+            "seconds_since_epoch": first,
+            "steps": args.steps,
+            "seed": args.seed,
+            "members": 1,
+            "outputs": [
+                "mean_sea_level_pressure",
+                "10m_u_component_of_wind",
+                "10m_v_component_of_wind",
+            ],
+        }
     )
     valid = first[0] + np.arange(args.steps) * spec["step_seconds"]
     np.savez(

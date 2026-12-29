@@ -43,18 +43,20 @@ python examples/weathernext2/render.py fields.npz land.json milton.mp4
 import nxrt
 from examples.weathernext2.forecast import initial_state
 
-session = nxrt.ForecastSession("forecast")
-spec = session.describe()
-print(spec["application"]["inputs"]["state"]["temperature"])
-print(spec["application"]["parameters"])
+session = nxrt.load("forecast")
+print(session.inputs["state"]["fields"]["temperature"])
+print(session.inputs["steps"])
+spec = session.describe()["transform"]
 state, first, lat, lon = initial_state(spec, "hres.nc")
-result = session.run(
-    state, seconds_since_epoch=first.tolist(), steps=2, members=2, seed=42,
-    outputs=["2m_temperature", "mean_sea_level_pressure"], last_only=True,
-)
+result = session.run({
+    "state": state, "seconds_since_epoch": first,
+    "steps": 2, "members": 2, "seed": 42,
+    "outputs": ["2m_temperature", "mean_sea_level_pressure"], "last_only": True,
+})
 print(result["2m_temperature"].shape)  # (1, 1, 2, 181, 360)
 ```
 
+Reimport older step packages to obtain the application input declarations.
 Use FP32 arrays in the checkpoint's physical units (temperature in K, pressure
 in Pa, wind in m/s). Supply every `state` field listed by `describe()`. The
 regular grid runs south to north, then east from 0° without duplicating 360°.
@@ -69,7 +71,7 @@ Pressure levels follow `pressure_levels_hpa` in order.
 | `steps`, `members` | Positive runtime counts. Both public checkpoints default to one step and one member |
 | `noise` | Optional [steps, batch, members, noise_channels] standard normal draws. Omit `seed` when supplying them |
 | `seed` | Defaults to zero. Use explicit noise for cross-framework comparison because generators differ |
-| `outputs` | Unique names from `spec["application"]["outputs"]`. Omit for all variables |
+| `outputs` | Unique names from `session.outputs`. Omit for all variables |
 | `last_only` | Retain just the final prediction, keeping the leading time axis at length one |
 
 Results have axes [published steps, batch, members, (pressure levels), height,

@@ -64,6 +64,52 @@ version are unchanged.
 
 ---
 
+## Application inputs
+
+A package exposes one dictionary for each call to `nxrt.load(path).run(inputs)`.
+Inspect `inputs`, `outputs` and `describe()` on the loaded package before
+constructing a request. The Python package surface supports tensor workflows
+and the regular grid program on Native CPU. Request-driven generation and
+media adapters retain their own entry points.
+
+For tensor workflows the public key comes from `source.name`. Only application
+sources are supplied by the caller. The workflow binds defaults and carries
+state between invocations of its components. For example, a loop can refer to
+`limit` internally while the caller supplies `{"cycles": 4}` along with the
+required tensors.
+
+```yaml
+limit:
+  source: {kind: application, name: cycles}
+  role: {kind: runtime, version: "1.0", role: max_iterations}
+  contract: {dtype: int64, shape: []}
+  required: false
+  default: 3
+```
+
+See the [executable loop example](../../crates/nxrt-python/tests/test_package.py)
+for an invocation-scoped accumulator, an optional scalar operand and a dynamic
+loop bound. An omitted operand uses its literal default. The next request
+starts from its own initial value.
+
+When logical inputs need conversion into several workflow tensors,
+`preprocessing.application` declares the external input names and a typed
+`transform`. Its `inputs` map uses a tagged binding for each name, for example
+`"cycles": {"usage": "iterations", "minimum": 1, "maximum": 24, "default": 3}`.
+Each usage determines the value type. The transform supplies field geometry,
+normalization and the mapping to workflow sources. The loader checks that
+every binding occurs once, count defaults are in range, and the resulting
+ports agree with the workflow. Rename a public key by changing the binding
+map and keep the workflow and graph unchanged.
+
+The first transform, `regular_grid`, packs history and static fields, generates
+or accepts time features, and consumes random samples or a seed. The input
+description reports the corresponding `exactly_one` and `at_most_one` groups.
+Each iteration executes the declared workflow. Only requested results are
+published, while any intermediate fields required by the next iteration are
+still computed. See the [input and output shapes](../../examples/weathernext2/README.md#application-io).
+Use `nxrt.InferenceSession` for direct access to a component's ONNX tensors.
+
 ## 1. Single-Component Model (Encoder / Embedding / Classifier / Reranker)
 
 ```yaml

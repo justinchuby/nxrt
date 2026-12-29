@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -180,26 +181,29 @@ def check_package(directory, cfg, cli, mask, model):
     )
     for f in directory.glob("*.safetensors"):
         f.rename(f.with_suffix(".hidden"))
-    s = nxrt.ForecastSession(package)
+    s = nxrt.load(package)
     for f in directory.glob("*.hidden"):
         f.rename(f.with_suffix(".safetensors"))
-    spec = s.describe()
-    assert spec["step_seconds"] == 21600
-    io = spec["application"]
-    assert io["inputs"]["noise"]["axes"] == [
+    io = s.describe()
+    assert "parameters" not in io and io["transform"]["step_seconds"] == 21600
+    assert s.inputs["noise"]["shape"] == [
         "steps",
         "batch",
         "members",
-        "noise_channels",
+        cfg.noise_channels,
     ]
-    assert io["parameters"]["members"]["default"] == 2
-    assert io["outputs"]["temperature"]["axes"] == [
+    assert s.inputs["state"]["required"]
+    assert s.inputs["members"]["default"] == 2
+    assert s.inputs["members"]["dtype"] == "uint64"
+    assert io["exactly_one"] == [["seconds_since_epoch", "forcings"]]
+    assert io["at_most_one"] == [["seed", "noise"]]
+    assert s.outputs["temperature"]["shape"] == [
         "published_steps",
         "batch",
         "members",
-        "pressure_levels_hpa",
-        "height",
-        "width",
+        len(cfg.pressure_levels),
+        3,
+        4,
     ]
     proc = WeatherNext2FeatureExtractor(**config, attention_mask=mask)
     state = {}
@@ -216,7 +220,7 @@ def check_package(directory, cfg, cli, mask, model):
     clocks = proc.compute_forcings(times)
     noise = torch.randn(2, 2, 2, cfg.noise_channels)
     args = {"seconds_since_epoch": first.tolist(), "noise": noise.numpy()}
-    actual = s.run(state, **args)
+    actual = s.run({"state": state, **args})
     assert actual.keys() == set(cfg.target_variables)
     assert actual["temperature"].shape == (2, 2, 2, len(cfg.pressure_levels), 3, 4)
     expanded = {
@@ -243,11 +247,13 @@ def check_package(directory, cfg, cli, mask, model):
                 )
             expanded = proc.advance_state(expanded, expected, valid)
     selected = s.run(
-        state,
-        forcings={k: v.numpy() for k, v in clocks.items()},
-        noise=noise.numpy(),
-        last_only=True,
-        outputs=["2m_temperature"],
+        {
+            "state": state,
+            "forcings": {k: v.numpy() for k, v in clocks.items()},
+            "noise": noise.numpy(),
+            "last_only": True,
+            "outputs": ["2m_temperature"],
+        }
     )
     assert list(selected) == ["2m_temperature"]
     np.testing.assert_allclose(
@@ -260,9 +266,20 @@ def check_package(directory, cfg, cli, mask, model):
         "outputs": ["temperature"],
         "seed": 23,
     }
-    one = s.run(state, **options)["temperature"]
+    one = s.run({"state": state, **options})["temperature"]
     assert one.shape[:3] == (1, 2, 1)
-    np.testing.assert_array_equal(one, s.run(state, **options)["temperature"])
+    archive = directory / "portable.nxrtpackage"
+    with zipfile.ZipFile(archive, "w") as z:
+        for path in (package / "portable").iterdir():
+            z.write(path, path.name)
+    packed = nxrt.load(archive)
+    assert packed.describe() == io
+    np.testing.assert_array_equal(
+        packed.run({"state": state, **options})["temperature"], one
+    )
+    np.testing.assert_array_equal(
+        one, s.run({"state": state, **options})["temperature"]
+    )
     for bad in (
         {"steps": 0},
         {"members": 0},
@@ -273,4 +290,32 @@ def check_package(directory, cfg, cli, mask, model):
         {"seconds_since_epoch": [0]},
     ):
         with pytest.raises(ValueError):
-            s.run(state, **(args | bad))
+            s.run({"state": state, **args, **bad})
+
+    # Change the external names without rebuilding the graph. Only the
+    # package's application bindings determine how requests are interpreted.
+    sidecar = package / "portable/inference_metadata.json"
+    metadata = json.loads(sidecar.read_text())
+    ports = metadata["preprocessing"]["application"]["inputs"]
+    ports["cycles"] = ports.pop("steps") | {"default": 1, "maximum": 1}
+    ports["samples"] = ports.pop("members") | {"default": 1}
+    ports["initial"] = ports.pop("state")
+    ports["first"] = ports.pop("seconds_since_epoch")
+    sidecar.write_text(json.dumps(metadata))
+    renamed = nxrt.load(package)
+    assert renamed.inputs["cycles"]["maximum"] == 1
+    req = {"initial": state, "first": first, "seed": 23, "outputs": ["temperature"]}
+    np.testing.assert_array_equal(renamed.run(req)["temperature"], one)
+    for bad in ({"cycles": 2}, {"steps": 1}, {"samples": False}):
+        with pytest.raises(ValueError):
+            renamed.run(req | bad)
+
+    for invalid in (
+        {"cycles": ports["cycles"] | {"default": 2}},
+        {"duplicate": ports["cycles"]},
+        {"cycles": ports["cycles"] | {"minimum": 0}},
+    ):
+        metadata["preprocessing"]["application"]["inputs"] = ports | invalid
+        sidecar.write_text(json.dumps(metadata))
+        with pytest.raises(ValueError):
+            nxrt.load(package)

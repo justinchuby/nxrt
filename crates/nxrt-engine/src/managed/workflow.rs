@@ -690,6 +690,15 @@ impl ManagedWorkflow {
         scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         let plan = Self::prepare(view, Driver::Explicit)?;
+        ensure!(
+            !plan
+                .compiled
+                .state_plan()
+                .opaque_slots()
+                .groups()
+                .is_empty(),
+            "declare slot_groups before binding managed components"
+        );
         for (id, input) in &plan.workflow.inputs {
             ensure!(
                 !matches!(input.source, WorkflowInputSource::Artifact { .. }),
@@ -1809,7 +1818,21 @@ impl ManagedBackend {
         self.program.allocator.clone()
     }
 
+    pub(crate) fn has_opaque_slots(&self) -> bool {
+        !self.program.graphs.slots.is_empty()
+    }
+
     pub(crate) fn turn(&mut self, id: Option<&str>) -> Result<impl WorkflowNodeHost + '_> {
+        // Tensor carries are committed by the interpreter. There is no
+        // opaque participant to initialize, version or publish in this case.
+        if !self.has_opaque_slots() {
+            return Ok(Host {
+                frame: TurnFrame::TensorOnly,
+                tensors: &mut self.program.tensors,
+                allocator: &self.program.allocator,
+                committed: Publication::Session(None),
+            });
+        }
         let frame = match id.and_then(|id| self.histories.get(id)) {
             Some(head) => head.clone(),
             None => Arc::new(
@@ -1848,6 +1871,7 @@ impl ManagedBackend {
 
 // Consuming a failed step leaves no frame that could later be published.
 enum TurnFrame<'a> {
+    TensorOnly,
     Active(SlotFrame<'a>),
     Prepared(Arc<StateSlots>),
     Aborted,
@@ -1963,6 +1987,9 @@ impl WorkflowNodeHost for Host<'_> {
     }
 
     fn before_turn_commit(&mut self, _: &pipeline::TurnTransaction) -> Result<()> {
+        if matches!(self.frame, TurnFrame::TensorOnly) {
+            return Ok(());
+        }
         let slots = self
             .frame
             .take()?
@@ -1973,6 +2000,9 @@ impl WorkflowNodeHost for Host<'_> {
     }
 
     fn commit_participants(&mut self) {
+        if matches!(self.frame, TurnFrame::TensorOnly) {
+            return;
+        }
         let TurnFrame::Prepared(ready) = &mut self.frame else {
             unreachable!("commit follows successful turn preparation");
         };

@@ -203,15 +203,15 @@ pub(super) fn validate_preprocessing_workflow(
     errors: &mut Vec<String>,
 ) {
     validate_text_inputs(metadata, errors);
-    if let Some(forecast) = metadata
+    if let Some(application) = metadata
         .preprocessing
         .as_ref()
-        .and_then(|s| s.forecast.as_ref())
+        .and_then(|s| s.application.as_ref())
         && let Err(e) = metadata
             .pipeline
             .as_ref()
-            .ok_or_else(|| "forecast requires a workflow".to_owned())
-            .and_then(|p| forecast.validate_workflow(&p.workflow))
+            .ok_or_else(|| "application requires a workflow".to_owned())
+            .and_then(|p| application.validate_workflow(&p.workflow))
     {
         errors.push(e)
     }

@@ -1,43 +1,34 @@
 //! Stateful physical forecasts over a package's stateless grid step.
 //! One graph row per (initial condition, member), member varying fastest.
+use super::{Fields, InputBuffer, Iteration};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
-use nxrt_metadata::schema::{FieldSource, GridForecast, GridOrigin};
+use nxrt_metadata::schema::{FieldSource, GridOrigin, GridTransform};
 use nxrt_preprocess::forecast::{clock, pack};
-use nxrt_session::{InferenceSession, SessionBuilder, Tensor};
+use nxrt_session::Tensor;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha12Rng;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub type Fields = BTreeMap<String, Tensor>;
-
-pub enum Forcings<'a> {
+enum Forcings<'a> {
     /// First target UTC second per initial condition.
-    Time(&'a [i64]),
+    Time(Vec<i64>),
     /// [batch, history + steps, (longitude)] physical clock fields.
     Values(&'a Fields),
 }
-pub enum Noise<'a> {
+enum Noise<'a> {
     Seed(u64),
     /// [steps, batch, members, channels], independent of the random generator.
     Values(&'a Tensor),
 }
-pub struct ForecastRequest<'a> {
-    pub state: &'a Fields,
-    pub forcings: Forcings<'a>,
-    pub noise: Noise<'a>,
-    pub steps: Option<usize>,
-    pub members: Option<usize>,
-    pub outputs: Option<&'a [String]>,
-    pub last_only: bool,
-}
-
-pub struct ForecastSession {
-    spec: GridForecast,
-    session: InferenceSession,
+struct GridRequest<'a> {
+    state: &'a Fields,
+    forcings: Forcings<'a>,
+    noise: Noise<'a>,
+    steps: usize,
+    members: usize,
+    outputs: Option<&'a [String]>,
+    last_only: bool,
 }
 
 fn floats<'a>(name: &str, t: &'a Tensor, shape: &[usize]) -> Result<&'a [f32]> {
@@ -58,7 +49,7 @@ fn floats<'a>(name: &str, t: &'a Tensor, shape: &[usize]) -> Result<&'a [f32]> {
     Ok(data)
 }
 
-fn field_shape(p: &GridForecast, mut axes: Vec<usize>, levels: usize) -> Vec<usize> {
+fn field_shape(p: &GridTransform, mut axes: Vec<usize>, levels: usize) -> Vec<usize> {
     if levels > 1 {
         axes.push(levels)
     }
@@ -66,90 +57,63 @@ fn field_shape(p: &GridForecast, mut axes: Vec<usize>, levels: usize) -> Vec<usi
     axes
 }
 
-impl ForecastSession {
-    pub fn open(path: &Path, builder: SessionBuilder) -> Result<Self> {
-        let (graph, weights) = nxrt_model_io::open_package_graph(
-            path,
-            None,
-            &Default::default(),
-            &Default::default(),
-            None,
+pub(super) struct Grid<'a> {
+    p: &'a GridTransform,
+    plan: Plan<'a>,
+    draws: Draws<'a>,
+    buffers: Buffers<'a>,
+    clocks: Forcings<'a>,
+}
+
+impl<'a> Grid<'a> {
+    fn new(p: &'a GridTransform, q: GridRequest<'a>) -> Result<Self> {
+        let (plan, draws) = Plan::resolve(p, &q)?;
+        let buffers = Buffers::new(p, &plan, q.state)?;
+        Ok(Self {
+            p,
+            plan,
+            draws,
+            buffers,
+            clocks: q.forcings,
+        })
+    }
+}
+
+impl Iteration for Grid<'_> {
+    fn prepare(&mut self, step: usize) -> Result<Vec<(&str, &mut InputBuffer)>> {
+        let b = &mut self.buffers;
+        prepare_clocks(
+            self.p,
+            &self.clocks,
+            step,
+            self.plan.frames,
+            self.plan.members,
+            &mut b.grid,
+            &mut b.global,
         )?;
-        let mut props = graph
-            .model_metadata_props
-            .iter()
-            .filter(|p| p.key == "nxrt.inference_metadata");
-        let json = &props
-            .next()
-            .context("missing embedded package workflow, import with --package-dir")?
-            .value;
-        ensure!(props.next().is_none(), "duplicate inference metadata");
-        let metadata = nxrt_metadata::parse_metadata(json, Some("json"))?;
-        nxrt_metadata::validate_metadata(&metadata)
-            .map_err(|e| anyhow::anyhow!("{}", e.join(", ")))?;
-        let spec = metadata
-            .preprocessing
-            .and_then(|p| p.forecast)
-            .context("package lacks a grid forecast program, import the complete checkpoint")?;
-        let session = builder.model_graph(graph, weights).build()?;
+        self.draws.fill(step, &mut b.noise)?;
+        Ok(vec![
+            (&self.p.grid_port, &mut b.grid),
+            (&self.p.global_port, &mut b.global),
+            (&self.p.noise_port, &mut b.noise),
+        ])
+    }
+    fn consume(&mut self, step: usize, outputs: crate::pipeline::PipelineTensors) -> Result<()> {
+        let p = self.p;
+        let prediction = outputs
+            .get(&p.prediction_port)
+            .context("missing grid prediction")?;
+        let expected = [self.plan.rows, self.plan.targets, p.height, p.width].map(|x| x as i64);
         ensure!(
-            session.inputs().len() == 3
-                && session.outputs().len() == 1
-                && session.outputs()[0].name == spec.prediction_port,
-            "forecast requires a single three-input step graph"
+            prediction.shape() == expected,
+            "expected prediction shape {expected:?}, got {:?}",
+            prediction.shape()
         );
-        Ok(Self { spec, session })
+        self.buffers
+            .consume(p, &self.plan, step, prediction.as_slice_f32()?)
     }
-
-    pub fn spec(&self) -> &GridForecast {
-        &self.spec
-    }
-    pub fn describe_json(&self) -> Result<String> {
-        #[derive(serde::Serialize)]
-        struct Description<'a> {
-            #[serde(flatten)]
-            program: &'a GridForecast,
-            application: nxrt_metadata::application::ApplicationIo<'a>,
-        }
-        Ok(serde_json::to_string(&Description {
-            program: &self.spec,
-            application: self.spec.application_io(),
-        })?)
-    }
-
-    /// Return only selected physical fields with [time, batch, member, ...]
-    /// axes. No per-request state survives an error or a subsequent call.
-    pub fn run(&mut self, q: ForecastRequest<'_>) -> Result<Fields> {
-        let p = &self.spec;
-        let (plan, mut draws) = Plan::resolve(p, &q)?;
-        let mut buffers = Buffers::new(p, &plan, q.state)?;
-        for step in 0..plan.steps {
-            prepare_clocks(
-                p,
-                &q.forcings,
-                step,
-                plan.frames,
-                plan.members,
-                &mut buffers.grid,
-                &mut buffers.global,
-            )?;
-            draws.fill(step, &mut buffers.noise)?;
-            let result = self
-                .session
-                .run(&[
-                    (&p.grid_port, &buffers.grid),
-                    (&p.global_port, &buffers.global),
-                    (&p.noise_port, &buffers.noise),
-                ])
-                .with_context(|| format!("forecast step {}", step + 1))?;
-            let prediction = floats(
-                &p.prediction_port,
-                result.first().context("missing grid output")?,
-                &[plan.rows, plan.targets, p.height, p.width],
-            )?;
-            buffers.consume(p, &plan, step, prediction)?;
-        }
-        Ok(buffers.published)
+    fn finish(self) -> Fields {
+        self.buffers.published
     }
 }
 
@@ -166,9 +130,9 @@ struct Plan<'a> {
     last_only: bool,
 }
 impl<'a> Plan<'a> {
-    fn resolve(p: &'a GridForecast, q: &ForecastRequest<'a>) -> Result<(Self, Draws<'a>)> {
-        let steps = q.steps.unwrap_or(p.default_steps);
-        let members = q.members.unwrap_or(p.default_members);
+    fn resolve(p: &'a GridTransform, q: &GridRequest<'a>) -> Result<(Self, Draws<'a>)> {
+        let steps = q.steps;
+        let members = q.members;
         let batch = p
             .inputs
             .iter()
@@ -179,7 +143,7 @@ impl<'a> Plan<'a> {
             .context("supply batched physical history fields")?;
         ensure!(
             steps > 0 && batch > 0 && members > 0,
-            "steps, batch and members must be positive"
+            "iteration count, batch and replica count must be positive"
         );
         let rows = batch
             .checked_mul(members)
@@ -239,7 +203,7 @@ impl<'a> Plan<'a> {
         match &q.forcings {
             Forcings::Time(times) => {
                 ensure!(times.len() == batch, "expected {batch} UTC target times");
-                for &time in *times {
+                for &time in times {
                     timestamp(p, time, 0)?;
                     timestamp(p, time, frames - 1)?;
                 }
@@ -251,7 +215,11 @@ impl<'a> Plan<'a> {
         }
         let noise = match q.noise {
             Noise::Values(t) => {
-                let data = floats("noise", t, &[steps, batch, members, p.noise_channels])?;
+                let data = floats(
+                    "random samples",
+                    t,
+                    &[steps, batch, members, p.noise_channels],
+                )?;
                 ensure!(data.iter().all(|x| x.is_finite()), "noise must be finite");
                 Draws::Explicit(data)
             }
@@ -292,9 +260,9 @@ enum Draws<'a> {
     Random(Box<ChaCha12Rng>),
 }
 impl Draws<'_> {
-    fn fill(&mut self, step: usize, noise: &mut Tensor) -> Result<()> {
+    fn fill(&mut self, step: usize, noise: &mut InputBuffer) -> Result<()> {
         let len = noise.shape[0] * noise.shape[1];
-        let dst = noise.unique_host_bytes_mut()?;
+        let dst = noise.bytes.as_mut_slice();
         match self {
             Self::Explicit(values) => {
                 for (bytes, x) in dst.chunks_exact_mut(4).zip(&values[step * len..][..len]) {
@@ -322,15 +290,15 @@ struct Feedback<'a> {
 }
 
 struct Buffers<'a> {
-    grid: Tensor,
-    global: Tensor,
-    noise: Tensor,
+    grid: InputBuffer,
+    global: InputBuffer,
+    noise: InputBuffer,
     latest: BTreeMap<&'a String, Feedback<'a>>,
     published: Fields,
 }
 
 impl<'a> Buffers<'a> {
-    fn new(p: &'a GridForecast, plan: &Plan<'_>, state: &Fields) -> Result<Self> {
+    fn new(p: &'a GridTransform, plan: &Plan<'_>, state: &Fields) -> Result<Self> {
         let Plan {
             batch,
             steps,
@@ -357,9 +325,9 @@ impl<'a> Buffers<'a> {
                 );
             }
         }
-        let mut grid = Tensor::zeros(DataType::Float32, vec![rows, channels, p.height, p.width])?;
-        let global = Tensor::zeros(DataType::Float32, vec![rows, globals])?;
-        let noise = Tensor::zeros(DataType::Float32, vec![rows, p.noise_channels])?;
+        let mut grid = InputBuffer::new(vec![rows, channels, p.height, p.width])?;
+        let global = InputBuffer::new(vec![rows, globals])?;
+        let noise = InputBuffer::new(vec![rows, p.noise_channels])?;
         let mut latest = BTreeMap::new();
         let stride = channels * plane * 4;
         let mut offset = 0;
@@ -379,7 +347,7 @@ impl<'a> Buffers<'a> {
                 if keep {
                     previous.try_reserve_exact(rows * size)?;
                 }
-                let dst = grid.unique_host_bytes_mut()?;
+                let dst = grid.bytes.as_mut_slice();
                 for b in 0..batch {
                     let start = if f.source == FieldSource::Static {
                         0
@@ -437,7 +405,7 @@ impl<'a> Buffers<'a> {
 
     fn consume(
         &mut self,
-        p: &GridForecast,
+        p: &GridTransform,
         plan: &Plan<'_>,
         step: usize,
         prediction: &[f32],
@@ -501,8 +469,8 @@ impl<'a> Buffers<'a> {
                         }
                         if feedback {
                             let base = row * stride + *offset;
-                            let history = &mut self.grid.unique_host_bytes_mut()?[base..]
-                                [..size * 4 * p.history];
+                            let history =
+                                &mut self.grid.bytes.as_mut_slice()[base..][..size * 4 * p.history];
                             history.copy_within(size * 4.., 0);
                             pack(field, last, &mut history[(p.history - 1) * size * 4..])?;
                         }
@@ -528,26 +496,26 @@ impl<'a> Buffers<'a> {
     }
 }
 
-fn timestamp(p: &GridForecast, first: i64, index: usize) -> Result<i64> {
+fn timestamp(p: &GridTransform, first: i64, index: usize) -> Result<i64> {
     let offset = (index as i128 - p.history as i128) * i128::from(p.step_seconds);
     i64::try_from(i128::from(first) + offset).context("UTC clock outside i64 seconds")
 }
 
 fn prepare_clocks(
-    p: &GridForecast,
+    p: &GridTransform,
     source: &Forcings<'_>,
     step: usize,
     frames: usize,
     members: usize,
-    grid: &mut Tensor,
-    global: &mut Tensor,
+    grid: &mut InputBuffer,
+    global: &mut InputBuffer,
 ) -> Result<()> {
     let plane = p.height * p.width * 4;
     let stride = grid.shape[1] * plane;
     let rows = grid.shape[0];
     let globals = global.shape[1] * 4;
-    let grid = grid.unique_host_bytes_mut()?;
-    let global = global.unique_host_bytes_mut()?;
+    let grid = grid.bytes.as_mut_slice();
+    let global = global.bytes.as_mut_slice();
     let mut base = 0;
     let mut scalar = 0;
     let mut future = stride - p.inputs.iter().filter(|f| f.source.forcing()).count() * plane;
@@ -628,4 +596,62 @@ fn prepare_clocks(
         }
     }
     Ok(())
+}
+
+pub(super) fn bind<'a>(
+    p: &'a GridTransform,
+    inputs: &super::BoundInputs<'a>,
+    steps: usize,
+) -> Result<Grid<'a>> {
+    use super::{Argument, Binding, Usage};
+    let get = |role| inputs.0[&role].2;
+    let Some(Argument::Fields(state)) = get(Usage::Fields) else {
+        anyhow::bail!("missing input fields")
+    };
+
+    let forcings = match get(Usage::FirstTimestamp) {
+        Some(Argument::Tensor(t)) => {
+            ensure!(
+                t.dtype == DataType::Int64 && t.shape.len() == 1,
+                "{} expects int64 [batch]",
+                inputs.0[&Usage::FirstTimestamp].0
+            );
+            Forcings::Time(t.to_vec_i64())
+        }
+        _ => {
+            let Some(Argument::Fields(values)) = get(Usage::ExternalFeatures) else {
+                anyhow::bail!("missing external fields")
+            };
+            Forcings::Values(values)
+        }
+    };
+    let noise = match get(Usage::RandomSamples) {
+        Some(Argument::Tensor(t)) => Noise::Values(t),
+        _ => match inputs.0[&Usage::Seed] {
+            (_, _, Some(Argument::Count(n))) => Noise::Seed(*n),
+            (_, Binding::Seed { default }, _) => Noise::Seed(*default),
+            _ => anyhow::bail!("invalid seed binding"),
+        },
+    };
+    let outputs = match get(Usage::OutputSelection) {
+        Some(Argument::Names(names)) => Some(names.as_slice()),
+        _ => None,
+    };
+    let last_only = match inputs.0[&Usage::FinalOnly] {
+        (_, _, Some(Argument::Flag(flag))) => *flag,
+        (_, Binding::FinalOnly { default }, _) => *default,
+        _ => anyhow::bail!("invalid publication binding"),
+    };
+    Grid::new(
+        p,
+        GridRequest {
+            state,
+            forcings,
+            noise,
+            steps,
+            members: inputs.count(Usage::Replicas)?,
+            outputs,
+            last_only,
+        },
+    )
 }

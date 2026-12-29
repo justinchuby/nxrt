@@ -752,9 +752,20 @@ impl ManagedWorkflow {
             .metadata
             .as_ref()
             .context("native workflow package requires inference metadata")?;
+        // The application layer binds its transform before each Engine
+        // invocation. The interpreter receives ordinary tensor inputs.
+        // No other preprocessing service is installed by this driver.
+        let tensor_engine =
+            matches!(driver, Driver::Engine(_)) && directory.spec.workflow.slot_groups.is_empty();
+        let preprocessing = metadata.preprocessing.as_ref();
         ensure!(
             metadata.adapters.is_none()
-                && metadata.preprocessing.is_none()
+                && preprocessing.is_none_or(|p| tensor_engine
+                    && p.application.is_some()
+                    && p.text.is_empty()
+                    && p.image.is_none()
+                    && p.audio.is_none()
+                    && p.video.is_none())
                 && metadata.speculative.is_none()
                 && metadata.hardware_requirements.is_none(),
             "this managed entrypoint cannot admit adapters, preprocessing, speculative drivers or hardware requirements, select a compatible runtime"
@@ -762,8 +773,8 @@ impl ManagedWorkflow {
         let declaration = Self::prepare(directory.spec.root_workflow(), driver)?;
         let slots = declaration.compiled.state_plan().opaque_slots();
         ensure!(
-            !slots.groups().is_empty(),
-            "managed execution requires slot_groups, use the tensor workflow runner for a tensor-only program"
+            tensor_engine || !slots.groups().is_empty(),
+            "explicit managed execution requires slot_groups, use Engine::from_workflow_package for a tensor-only program"
         );
         if matches!(driver, Driver::Engine(_)) {
             for group in slots.groups().values() {
