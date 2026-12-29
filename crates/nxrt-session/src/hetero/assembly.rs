@@ -516,12 +516,13 @@ impl RegionPlanBuilder<'_> {
         if device_disposition == Some(PluginOutputDisposition::Host) {
             plan_inline_destinations(&mut steps);
         }
-        plan_releases(&outputs, &mut steps);
+        let fixed_ports = plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
             plan_fixed_spans(&mut steps, &device_ports);
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {
+            fixed_ports,
             resident_count: slots.len(),
             #[cfg(test)]
             slots,

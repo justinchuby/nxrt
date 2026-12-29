@@ -250,7 +250,6 @@ pub(super) struct DevicePorts {
     pub(super) inline: Box<[Option<InlineDestination>]>,
     pub(super) producers: Box<[Option<ProducerPort>]>,
     pub(super) fixed: Option<FixedSpan>,
-    pub(super) fixed_readbacks: Box<[usize]>,
 }
 
 // Synchronous kernels download all outputs during Compute. Bind a private
@@ -318,7 +317,6 @@ impl DevicePorts {
         Self {
             producers,
             inline: Box::default(),
-            fixed_readbacks: Box::default(),
             fixed: Some(FixedSpan {
                 first: region,
                 last: region,
@@ -401,16 +399,33 @@ pub(super) struct DeviceBindings {
     pub(super) output_slots: Vec<PluginDeviceAllocation>,
 }
 
-/// First use of a private upload. Later readers share that allocation.
-/// Both indices are relative to the fixed sequence, independent of Host addresses.
-pub(super) struct FixedRefill {
-    pub(super) call: usize,
-    pub(super) slot: usize,
+/// Compiled once in region order. Both tables use absolute (region, port)
+/// indices so different lanes can select different closed prefixes.
+#[derive(Default)]
+pub(super) struct FixedPorts {
+    pub(super) refills: Vec<(usize, usize)>,
+    pub(super) readbacks: Vec<(usize, usize)>,
+}
+
+impl FixedPorts {
+    pub(super) fn select(&self, first: usize, calls: usize) -> FixedSequencePlan {
+        let range = |ports: &[(usize, usize)]| {
+            let start = ports.partition_point(|&(region, _)| region < first);
+            let end = ports.partition_point(|&(region, _)| region < first + calls);
+            start..end
+        };
+        FixedSequencePlan {
+            calls,
+            refills: range(&self.refills),
+            readbacks: range(&self.readbacks),
+        }
+    }
 }
 
 pub(super) struct FixedSequencePlan {
     pub(super) calls: usize,
-    pub(super) refills: Box<[FixedRefill]>,
+    pub(super) refills: std::ops::Range<usize>,
+    pub(super) readbacks: std::ops::Range<usize>,
 }
 
 pub(super) enum FixedSequence {

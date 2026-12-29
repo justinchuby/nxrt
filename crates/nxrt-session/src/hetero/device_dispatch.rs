@@ -386,7 +386,6 @@ impl RegionRouting {
         {
             return None;
         }
-        let mut refills = Vec::new();
         let mut eligible = None;
         let mut required_last = first;
         for (offset, part) in self.program.steps[first..].iter().enumerate() {
@@ -401,26 +400,15 @@ impl RegionRouting {
                 break;
             }
             required_last = required_last.max(span.last);
-            for (slot, input) in part.input_feeds.iter().enumerate() {
-                if input.can_refill_from_host() {
-                    refills.push(FixedRefill { call: offset, slot });
-                }
-            }
             if required_last <= first + offset {
-                eligible = Some((offset + 1, refills.len()));
+                eligible = Some(offset + 1);
             }
         }
-        let (calls, end) = eligible?;
+        let calls = eligible?;
         if automatic && calls != front_call.max_calls {
             return None;
         }
-        // A later candidate can fail after we scanned its ingress. Never
-        // stage that suffix or include it in a replay of the valid prefix.
-        refills.truncate(end);
-        Some(FixedSequencePlan {
-            calls,
-            refills: refills.into_boxed_slice(),
-        })
+        Some(self.program.fixed_ports.select(first, calls))
     }
 
     fn try_run_fixed_sequence(
@@ -432,7 +420,8 @@ impl RegionRouting {
         workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<usize> {
         let automatic = sequences.policy == FixedSequencePolicy::Automatic;
-        let count = match sequences.starts.get_mut(&first) {
+        let mut prepared = None;
+        let (sequence, plan, recording) = match sequences.starts.get_mut(&first) {
             Some(FixedSequence::Declined | FixedSequence::Failed) => return Ok(0),
             entry @ (None | Some(FixedSequence::ReleasedAfterAttempt)) => {
                 let already_attempted = entry.is_some();
@@ -447,31 +436,20 @@ impl RegionRouting {
                     .map_or(&mut cold, |w| &mut w.bindings);
                 let mut dispatches = Vec::new();
                 self.prepare_device_sequence(first, count, run, stream, bindings, &mut dispatches)?;
-                let parts = &self.program.steps[first..first + count];
-                let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
-                // The sequence now owns the uploaded ports. Their Host
-                // sources keep their normal last uses, including publication.
-                for refill in &plan.refills {
-                    let input = &parts[refill.call].input_feeds[refill.slot];
-                    run.residents.remove(input.slot);
+                let sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
+                // The sequence owns the uploaded ports. Host sources keep their
+                // normal last uses, including publication.
+                for &(region, slot) in &self.program.fixed_ports.refills[plan.refills.clone()] {
+                    run.residents
+                        .remove(self.program.steps[region].input_feeds[slot].slot);
                 }
-                let mut recording = match (sequences.policy, already_attempted) {
+                let recording = match (sequences.policy, already_attempted) {
                     (_, true) => FixedRecording::Attempted,
                     (FixedSequencePolicy::Capture, false) => FixedRecording::Initial,
                     _ => FixedRecording::Unrequested,
                 };
-                Self::dispatch_fixed_sequence(&mut sequence, count, &mut recording, || {
-                    run.advance(self, first + count);
-                })?;
-                sequences.starts.insert(
-                    first,
-                    FixedSequence::Prepared {
-                        sequence,
-                        plan,
-                        recording,
-                    },
-                );
-                count
+                let (sequence, plan, recording) = prepared.insert((sequence, plan, recording));
+                (sequence, plan, recording)
             }
             Some(FixedSequence::Prepared {
                 sequence,
@@ -479,11 +457,11 @@ impl RegionRouting {
                 recording,
             }) => {
                 let mut transfers = 0;
-                for refill in &plan.refills {
-                    let input = &self.program.steps[first + refill.call].input_feeds[refill.slot];
+                for &(region, slot) in &self.program.fixed_ports.refills[plan.refills.clone()] {
+                    let input = &self.program.steps[region].input_feeds[slot];
                     let bytes =
                         self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)?;
-                    sequence.refill_input(refill.call, refill.slot, bytes)?;
+                    sequence.refill_input(region - first, slot, bytes)?;
                 }
                 self.last_transfer_count += transfers;
                 // Decide on the first recording when a warmed sequence runs.
@@ -493,24 +471,32 @@ impl RegionRouting {
                 {
                     *recording = FixedRecording::Initial;
                 }
-                Self::dispatch_fixed_sequence(sequence, plan.calls, recording, || {
-                    run.advance(self, first + plan.calls);
-                })?;
-                plan.calls
+                (sequence, plan, recording)
             }
         };
-        for (call, part) in self.program.steps[first..first + count].iter().enumerate() {
-            let region = part.device_call();
-            for &output in &region.ports.fixed_readbacks {
-                run.residents.insert(
-                    part.output_slots[output],
-                    RegionValue::FixedOutput {
-                        sequence_start: first,
-                        call,
-                        output,
-                    },
-                )?;
-            }
+        let count = plan.calls;
+        Self::dispatch_fixed_sequence(sequence, count, recording, || {
+            run.advance(self, first + count);
+        })?;
+        for &(region, output) in &self.program.fixed_ports.readbacks[plan.readbacks.clone()] {
+            run.residents.insert(
+                self.program.steps[region].output_slots[output],
+                RegionValue::FixedOutput {
+                    sequence_start: first,
+                    call: region - first,
+                    output,
+                },
+            )?;
+        }
+        if let Some((sequence, plan, recording)) = prepared {
+            sequences.starts.insert(
+                first,
+                FixedSequence::Prepared {
+                    sequence,
+                    plan,
+                    recording,
+                },
+            );
         }
         Ok(count)
     }

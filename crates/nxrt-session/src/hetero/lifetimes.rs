@@ -179,11 +179,12 @@ pub(super) fn plan_device_submissions(
 
 /// Track each realization through its last consumer. Publication extends
 /// only the selected backing, which can be a Host mirror of a Device output.
-pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
+pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) -> FixedPorts {
+    let mut ports = FixedPorts::default();
     let mut last = HashMap::new();
     for (index, part) in parts.iter().enumerate() {
         let staged = matches!(&part.runner, RegionTarget::Device(call) if !call.invocation.kernel().supports_device_stream());
-        for input in &part.input_feeds {
+        for (port, input) in part.input_feeds.iter().enumerate() {
             match input.source {
                 // External Host inputs are borrowed. Device uploads have
                 // their own lifetime even when the Host input is returned.
@@ -205,6 +206,9 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
             if !staged {
                 let device_port =
                     matches!(part.runner, RegionTarget::Device(_)) && input.owner == part.ep;
+                if matches!(part.runner, RegionTarget::Device(_)) && input.can_refill_from_host() {
+                    ports.refills.push((index, port));
+                }
                 last.insert((input.value, input.owner), (index, device_port, input.slot));
             }
         }
@@ -231,17 +235,14 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
                     .is_some_and(|&(reader, _, _)| reader == index);
             }
         }
-        if let RegionTarget::Device(call) = &mut part.runner
+        if let RegionTarget::Device(call) = &part.runner
             && call.invocation.kernel().supports_device_stream()
         {
-            call.ports.fixed_readbacks = part
-                .output_values
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, &value)| {
-                    (!matches!(last.get(&(value, part.ep)), Some((_, true, _)))).then_some(slot)
-                })
-                .collect();
+            for (slot, &value) in part.output_values.iter().enumerate() {
+                if !matches!(last.get(&(value, part.ep)), Some((_, true, _))) {
+                    ports.readbacks.push((index, slot));
+                }
+            }
         }
     }
     for ((value, ep), (index, device_port, slot)) in last {
@@ -257,4 +258,5 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
             (value.0, ep.0)
         });
     }
+    ports
 }
