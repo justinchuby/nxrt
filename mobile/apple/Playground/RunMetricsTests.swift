@@ -67,6 +67,20 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertNil(end)
   }
 
+  func testCaptionTiming() {
+    var timing = CaptionTiming()
+    XCTAssertNil(timing.factor)
+    XCTAssertTrue(timing.summary.isEmpty)
+    timing.record(.milliseconds(160))
+    XCTAssertEqual(timing.factor, 0.5)
+    timing.record(.milliseconds(320))
+    timing.record(.milliseconds(480))
+    XCTAssertEqual(timing.factor, 1)
+    XCTAssertEqual(timing.longest, .milliseconds(480))
+    XCTAssertEqual(timing.slow, 1)
+    XCTAssertEqual(timing.steps, 3)
+  }
+
   func testMissingAudioCallbacks() async throws {
     let (blocks, writer) = SpeechStream.Blocks.makeStream()
     let watchdog = MicrophoneWatchdog()

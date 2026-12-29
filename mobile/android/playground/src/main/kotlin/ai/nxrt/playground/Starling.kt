@@ -16,8 +16,41 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.*
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+
+// Count audio advanced, never the overlapping lookahead or synthetic drain.
+internal class CaptionTiming {
+    companion object {
+        const val hopSamples = 5120
+        private val hop = (hopSamples / 16000.0).seconds
+    }
+    var steps = 0L
+        private set
+    var slow = 0L
+        private set
+    var longest = Duration.ZERO
+        private set
+    private var total = Duration.ZERO
+
+    fun record(elapsed: Duration) {
+        steps++
+        total += elapsed
+        longest = maxOf(longest, elapsed)
+        if (elapsed > hop) slow++
+    }
+
+    val factor: Double? get() = if (steps == 0L) null else (total / hop) / steps
+
+    fun summary(): String {
+        val ratio = factor ?: return ""
+        val peak = Math.round(longest.inWholeNanoseconds / 1e6)
+        return "Compute RTF ${"%.3f".format(ratio)} · $steps steps\n$slow over 320 ms · slowest $peak ms"
+    }
+}
 
 // The pinned encoder advances 32 frames per call and reads 13 more for lookahead.
 // Keep the overlap, including the 25 ms analysis window. Never conflate PCM.
@@ -39,8 +72,8 @@ internal class CaptionWindows {
                     first = false
                 }
                 consume(pcm)
-                pcm.copyInto(pcm, 0, 5120)
-                filled -= 5120
+                pcm.copyInto(pcm, 0, CaptionTiming.hopSamples)
+                filled -= CaptionTiming.hopSamples
             }
         }
     }
@@ -124,7 +157,7 @@ internal fun Flow<FloatArray>.captionQueue() = channelFlow {
 }.buffer(20).flowOn(Dispatchers.IO)
 
 private suspend fun Context.captions(selection: HubSelection, root: File, host: HostAdmission, sample: Boolean,
-                                     stop: Deferred<Unit>, ready: () -> Unit, update: (String) -> Unit) {
+                                     stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
     Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
         withContext(worker) {
             val files = selection.open(root)
@@ -135,17 +168,21 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
                 open(0).use { encoder -> open(1).use { decoder -> open(2).use { joiner ->
                     val model = Starling(features, encoder, decoder, joiner, tokens)
                     val windows = CaptionWindows()
+                    val timing = CaptionTiming()
                     var previous = ""
-                    suspend fun consume(block: FloatArray) {
+                    suspend fun consume(block: FloatArray, flushing: Boolean = false) {
+                        val start = TimeSource.Monotonic.markNow()
                         val text = model.step(block)
-                        if (text != previous) {
+                        if (!flushing) timing.record(start.elapsedNow())
+                        if (!flushing || text != previous) {
                             previous = text
-                            withContext(Dispatchers.Main.immediate) { update(text) }
+                            val summary = timing.summary()
+                            withContext(Dispatchers.Main.immediate) { update(text, summary) }
                         }
                     }
                     if (sample) {
                         withContext(Dispatchers.Main.immediate) { ready() }
-                        val clock = kotlin.time.TimeSource.Monotonic.markNow()
+                        val clock = TimeSource.Monotonic.markNow()
                         var sent = 0
                         samples@ for (file in files.drop(4)) {
                             val pcm = waveform(null, file).toFloatArray() + FloatArray(32000)
@@ -162,7 +199,7 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
                             windows.push(it, ::consume)
                         }
                     }
-                    windows.push(FloatArray(16000), ::consume)
+                    windows.push(FloatArray(16000)) { consume(it, flushing = true) }
                 } } }
             }
         }
@@ -176,12 +213,13 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
     val host = LocalAdmission.current
     var text by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
+    var metrics by remember { mutableStateOf("") }
     var stop by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) job?.cancel()
-            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = "" }
+            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = ""; metrics = "" }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); job?.cancel() }
@@ -190,6 +228,7 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
         start {
             job = currentCoroutineContext().job
             text = ""
+            metrics = ""
             status = "Preparing captions…"
             val finish = CompletableDeferred<Unit>()
             try {
@@ -197,9 +236,10 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
                 context.captions(selection, root, host, sample, finish, {
                     stop = finish
                     status = if (sample) "Streaming Chinese, English and Japanese…" else "Listening…"
-                }) { text = it }
+                }) { value, summary -> text = value; metrics = summary }
                 status = if (text.isBlank()) "No speech detected" else "Captions complete"
             } catch (error: Throwable) {
+                metrics = ""
                 status = ""
                 throw error
             } finally {
@@ -224,6 +264,7 @@ internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecyc
         Button({ signal.complete(Unit); stop = null; status = "Finishing…" }) { Text("Finish captions") }
     }
     if (status.isNotEmpty()) Text(status)
+    if (metrics.isNotEmpty()) Text(metrics, style = MaterialTheme.typography.bodySmall)
     if (text.isNotEmpty()) {
         val captions = remember { BringIntoViewRequester() }
         Text(if (job == null) text else text.takeLast(200), modifier = Modifier.bringIntoViewRequester(captions))

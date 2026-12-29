@@ -205,7 +205,9 @@ class PlaygroundTest {
         tap("Stream three languages")
         waitForText("研究", 90000, substring = true)
         ui.onNodeWithText("Finish captions").assertExists()
+        ui.onNodeWithText("Compute RTF", substring = true).assertExists()
         waitForText("Captions complete", 150000)
+        ui.onNodeWithText("100 steps", substring = true).assertExists()
         ui.onNode(hasText("研究", substring = true) and hasText("LIGHT", substring = true) and
             hasText("看板", substring = true)).assertExists()
         tap("Stream three languages")
@@ -213,6 +215,7 @@ class PlaygroundTest {
         tap("Finish captions")
         waitForText("Stream three languages", 30000)
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("100 steps", substring = true).assertDoesNotExist()
         removeExample("Download Starling")
     }
 
