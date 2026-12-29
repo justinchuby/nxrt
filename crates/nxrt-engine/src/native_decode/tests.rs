@@ -6162,6 +6162,198 @@ fn assert_kv_prefix_intact(
     }
 }
 
+fn cpu_prefix_engine() -> anyhow::Result<crate::Engine> {
+    crate::Engine::from_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
+        crate::EngineConfig {
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(1),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn tiered_cpu_prefix_reuses_capacity_and_writes_only_unpublished_rows() -> anyhow::Result<()> {
+    let mut engine = cpu_prefix_engine()?;
+    let memory = engine.governor().memory().clone();
+    let native = engine.native_decode_session_mut().unwrap();
+    native.prefill_prefix(&[1, 2, 3, 4, 5, 6])?;
+    let (block, _lease) = native.export_tiered_prefix_block(None, None, &memory)?;
+    let expected = native.snapshot_past()?;
+    let inspect = |decoder: &mut NativeDecodeSession| {
+        decoder
+            .cpu_kv
+            .as_mut()
+            .unwrap()
+            .prefix_bindings()
+            .map(|(_, b)| (b.device_ptr(), b.transfer_stats().host_upload_bytes))
+            .collect::<Vec<_>>()
+    };
+    for live in [3, 0] {
+        native.rewind(live)?;
+        let before = native.snapshot_past()?;
+        let mut undo = native.capture_host_past_checkpoint().unwrap();
+        let original = inspect(native);
+        assert!(original.len() >= 2);
+        let bytes = native.cpu_kv.as_ref().unwrap().snapshot_bytes()?;
+        native.import_tiered_prefix_block(&block, None, Some(&mut undo))?;
+        let mut uploaded = 0;
+        for ((ptr, after), (old, prior)) in inspect(native).into_iter().zip(&original) {
+            assert_eq!(
+                ptr, *old,
+                "restore with {live} matching rows replaced the bank"
+            );
+            uploaded += after - prior;
+        }
+        assert_eq!(
+            uploaded,
+            native.cpu_kv.as_ref().unwrap().snapshot_bytes()? - bytes
+        );
+        assert_eq!(
+            native.snapshot_past()?.cpu_kv_snapshot(),
+            expected.cpu_kv_snapshot()
+        );
+        native.restore_host_past_checkpoint(undo)?;
+        assert_eq!(native.current_len(), live);
+        assert_eq!(
+            native.snapshot_past()?.cpu_kv_snapshot(),
+            before.cpu_kv_snapshot()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tiered_cpu_prefix_keeps_a_shorter_cut_available_under_host_pressure() -> anyhow::Result<()> {
+    use crate::engine::Holder;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    let mut engine = cpu_prefix_engine()?;
+    let memory = engine.governor().memory().clone();
+    let native = engine.native_decode_session_mut().unwrap();
+    native.prefill_prefix(&[1, 2, 3, 4, 5, 6])?;
+    let (short, _short_lease) = native.export_tiered_prefix_block(None, None, &memory)?;
+    let six = native.snapshot_past()?;
+    native.prefill_prefix(&[7, 8, 9])?;
+    // Model a different rounding of an already committed row. Restoring
+    // this longer cut needs replacement storage even with spare capacity.
+    let binding = native.cpu_kv.as_mut().unwrap().binding_for_test(0);
+    let byte = binding.read_bytes_range(0, 1)?[0];
+    binding.write_bytes(0, &[byte ^ 1])?;
+    let (long, _long_lease) = native.export_tiered_prefix_block(None, None, &memory)?;
+    native
+        .cpu_kv
+        .as_mut()
+        .unwrap()
+        .binding_for_test(0)
+        .write_bytes(0, &[byte])?;
+    native.rewind(3)?;
+    let three = native.snapshot_past()?;
+    let mut undo = native.capture_host_past_checkpoint().unwrap();
+    let pressure = memory.reserve(
+        Tier::Host,
+        memory.available(Tier::Host),
+        Holder::NativeSessionSnapshot.role(),
+        Holder::NativeSessionSnapshot.id(),
+    )?;
+    let err = native
+        .import_tiered_prefix_block(&long, None, Some(&mut undo))
+        .unwrap_err();
+    assert!(
+        err.chain()
+            .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
+        "{err:#}"
+    );
+    assert_eq!(native.current_len(), 3);
+    native.import_tiered_prefix_block(&short, None, Some(&mut undo))?;
+    drop(pressure);
+    assert_eq!(
+        native.snapshot_past()?.cpu_kv_snapshot(),
+        six.cpu_kv_snapshot()
+    );
+    native.restore_host_past_checkpoint(undo)?;
+    assert_eq!(
+        native.snapshot_past()?.cpu_kv_snapshot(),
+        three.cpu_kv_snapshot()
+    );
+    Ok(())
+}
+
+#[test]
+fn tiered_cpu_prefix_preflights_all_heads_and_keeps_a_divergent_bank() -> anyhow::Result<()> {
+    let session = tiny_decoder(false);
+    let pairs = vec![("k_out".into(), "k".into()), ("v_out".into(), "v".into())];
+    let (heads, capacity, width, live, len) = (2, 512, 64, 80, 90);
+    let mut bindings = Vec::new();
+    let mut inputs = BTreeMap::new();
+    for (salt, pair) in pairs.iter().enumerate() {
+        let mut binding = seeded_kv_binding(&session, pair, heads, capacity, width, len, salt);
+        let bytes = binding.read_bytes()?;
+        let dense = bytes
+            .chunks_exact(capacity * width * 4)
+            .flat_map(|head| head[..len * width * 4].iter().copied())
+            .collect::<Vec<_>>();
+        inputs.insert(pair.1.clone(), dense);
+        bindings.push(binding);
+    }
+    let mut cpu = DecodeCpuKvState::from_parts_for_test(bindings, pairs, capacity, len);
+    cpu.set_logical_len(live)?;
+    let alloc = session.host_tensor_allocator()?;
+    let original = cpu.snapshot(&alloc, NativeSnapshotPurpose::Independent)?;
+    let prior = cpu.binding_for_test(0).transfer_stats().host_upload_bytes;
+    let bad = cpu.stage_prefix(&session, len, |name, _, _| {
+        if name == "v" {
+            return Ok(&[]);
+        }
+        Ok(&inputs[name])
+    });
+    let error = bad
+        .err()
+        .expect("a truncated final port cannot be installed");
+    assert!(
+        error.to_string().contains("prefix length for 'v'"),
+        "{error:#}"
+    );
+    assert_eq!(
+        cpu.binding_for_test(0).transfer_stats().host_upload_bytes,
+        prior
+    );
+
+    // Simulate a later participant refusing admission after rows were staged.
+    drop(cpu.stage_prefix(&session, len, |name, _, _| Ok(&inputs[name]))?);
+    assert_eq!(
+        cpu.snapshot(&alloc, NativeSnapshotPurpose::Independent)?,
+        original
+    );
+    assert_eq!(cpu.binding_for_test(0).logical_shape()[2], live);
+
+    // One bit in the last live row of the last head of V differs, beyond
+    // the first comparison chunk. The new bank only needs the cut and one row.
+    let last = (len + live) * width * 4 - 1;
+    inputs.get_mut("v").unwrap()[last] ^= 1;
+    let old = cpu
+        .stage_prefix(&session, len, |name, _, _| Ok(&inputs[name]))?
+        .publish()?
+        .expect("a different prefix needs independent backing");
+    assert_eq!(cpu.max_len, len + 1);
+    let mut old = *old;
+    assert_eq!(
+        old.snapshot(&alloc, NativeSnapshotPurpose::Independent)?,
+        original
+    );
+    for (name, binding) in cpu.prefix_bindings() {
+        let bytes = binding.read_bytes()?;
+        for (actual, expected) in bytes
+            .chunks_exact((len + 1) * width * 4)
+            .zip(inputs[name].chunks_exact(len * width * 4))
+        {
+            assert_eq!(&actual[..expected.len()], expected);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth() -> anyhow::Result<()> {
     let session = tiny_decoder(false);

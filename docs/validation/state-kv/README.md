@@ -40,6 +40,29 @@ longest blocks. Both a named turn and a continuous batch slot must read
 three blocks, restore six rows and produce the cold reference tokens.
 The KV case checks lazy lookup, length, signature and the exclusive floor.
 
+## Check CPU prefix storage
+
+Run the [CPU restore cases](../../NATIVE_SESSION_STATE.md#storage-and-publication)
+from the repository root. They use local fixtures and need no model download.
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=tiered_cpu_prefix_ --test_output=all --nocache_test_results
+```
+
+Expect three passes covering storage and rollback.
+
+- Restore six rows into an empty bank and a matching three-row bank.
+  The addresses stay fixed. The decoder writes six and three rows per
+  head respectively. Rollback recovers the original live bytes and length.
+- Reserve the remaining Host budget. A divergent nine-row candidate needs
+  a second bank and fails. Retry the six-row match with the same budget
+  and roll it back to three rows.
+- Reject an invalid final port before any write. Drop a valid unpublished
+  restore and check the old cursor. Change one bit late in the second
+  head and check that a 90-row restore uses a separate 91-row bank.
+
 ## Check model identity across reloads
 
 Test [persistent block identity](../../NATIVE_SESSION_STATE.md#reusing-blocks-across-model-loads)
