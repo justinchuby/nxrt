@@ -119,6 +119,7 @@ pub(crate) use cpu::NativeCpuVerifyTail;
 pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use state_bindings::fixed_slot_tests::compact_retained_verify_fixture;
+mod bound_graph;
 mod csa;
 mod cuda;
 mod cuda_policy;

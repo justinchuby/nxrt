@@ -4,24 +4,16 @@ use super::dispatch::{POOL_PORTS, ReaderPorts, Refresh, Staged};
 use super::{
     PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_rows,
 };
+use crate::native_decode::bound_graph::{GraphPhase, Target};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
-use nxrt_session::{
-    DeviceGraphCaptureResult, DeviceGraphReplayResult, DeviceIoBinding, InferenceSession, Tensor,
-};
-
-enum Phase {
-    Eager,
-    Warmup,
-    Record,
-    Replay,
-    Failed,
-}
+use nxrt_session::{DeviceIoBinding, InferenceSession, Tensor};
 
 pub(super) struct BoundPools {
     pub(super) ports: Vec<DeviceIoBinding>,
     pub(super) decline: Option<String>,
-    phase: Phase,
+    // None while in flight and after any failed launch or download.
+    phase: Option<GraphPhase>,
     layer: usize,
     resident: Option<Vec<Option<Source>>>,
     // A cold sparse hint only initializes requested pages. No consumer
@@ -93,7 +85,11 @@ impl BoundPools {
             ports,
             layer,
             decline: None,
-            phase: if capture { Phase::Warmup } else { Phase::Eager },
+            phase: Some(if capture {
+                GraphPhase::NeedsWarmup
+            } else {
+                GraphPhase::Unsupported
+            }),
             placement: Placement::default(),
             resident: None,
             complete: false,
@@ -114,7 +110,7 @@ impl BoundPools {
         max_upload_bytes: Option<usize>,
     ) -> Result<ReplicaWrites> {
         ensure!(
-            !matches!(self.phase, Phase::Failed),
+            self.phase.is_some(),
             "paged reader execution failed previously, rebuild the bound reader before retrying"
         );
         let loan = store.read()?;
@@ -232,6 +228,9 @@ impl BoundPools {
         staging: &[Staged],
         refresh: Refresh,
     ) -> Result<&[Tensor]> {
+        let mut phase = self.phase.context(
+            "paged reader execution failed previously, rebuild the bound reader before retrying",
+        )?;
         let outputs = POOL_PORTS + staging.len();
         for (port, input) in self.ports[POOL_PORTS..outputs].iter_mut().zip(staging) {
             if input.source.active(refresh) {
@@ -251,21 +250,29 @@ impl BoundPools {
         }
         // Only an explicit pre-submit decline can fall back. A failed launch
         // or download leaves no proof that these addresses are reusable.
-        let previous = std::mem::replace(&mut self.phase, Phase::Failed);
-        let result = self.execute(session, previous).and_then(|next| {
-            for (port, download) in self.ports[outputs..].iter_mut().zip(&mut self.downloads) {
-                port.read_bytes_into(download.unique_host_bytes_mut()?)
-                    .with_context(|| {
-                        format!(
-                            "complete paged reader and download output {:?}",
-                            port.output_name()
-                        )
-                    })?;
-            }
-            Ok(next)
-        });
-        self.phase = match result {
-            Ok(next) => next,
+        self.phase = None;
+        let result = phase
+            .run(
+                Target::Main,
+                session,
+                &mut self.ports,
+                Some(self.downloads.len()),
+                |report| self.decline = Some(report.to_string()),
+            )
+            .and_then(|_| {
+                for (port, download) in self.ports[outputs..].iter_mut().zip(&mut self.downloads) {
+                    port.read_bytes_into(download.unique_host_bytes_mut()?)
+                        .with_context(|| {
+                            format!(
+                                "complete paged reader and download output {:?}",
+                                port.output_name()
+                            )
+                        })?;
+                }
+                Ok(())
+            });
+        match result {
+            Ok(()) => self.phase = Some(phase),
             Err(error) => {
                 let sync = self.ports[outputs].allocator().sync();
                 let reset = session.reset_device_graph();
@@ -276,44 +283,5 @@ impl BoundPools {
             }
         };
         Ok(&self.downloads)
-    }
-
-    fn execute(&mut self, session: &mut InferenceSession, previous: Phase) -> Result<Phase> {
-        let (outputs, next) = match previous {
-            Phase::Warmup => (
-                session.run_with_device_bindings(&[], &mut self.ports)?,
-                Phase::Record,
-            ),
-            Phase::Eager => (
-                session.run_with_device_bindings(&[], &mut self.ports)?,
-                Phase::Eager,
-            ),
-            Phase::Record => {
-                match session.try_capture_with_device_bindings(&[], &mut self.ports)? {
-                    DeviceGraphCaptureResult::Captured(outputs) => (outputs.into(), Phase::Replay),
-                    DeviceGraphCaptureResult::NotCapturable(report) => {
-                        self.decline = Some(report.to_string());
-                        (
-                            session.run_with_device_bindings(&[], &mut self.ports)?,
-                            Phase::Eager,
-                        )
-                    }
-                }
-            }
-            Phase::Replay => match session.replay_device_graph(&mut self.ports)? {
-                DeviceGraphReplayResult::Replayed => return Ok(Phase::Replay),
-                DeviceGraphReplayResult::ExecutedAndRetired => return Ok(Phase::Warmup),
-                DeviceGraphReplayResult::NotExecuted => (
-                    session.run_with_device_bindings(&[], &mut self.ports)?,
-                    Phase::Record,
-                ),
-            },
-            Phase::Failed => anyhow::bail!("rebuild the bound paged reader after failed execution"),
-        };
-        ensure!(
-            outputs.len() == self.downloads.len() && outputs.iter().all(Option::is_none),
-            "executor did not bind all paged outputs, select an executor with persistent outputs"
-        );
-        Ok(next)
     }
 }

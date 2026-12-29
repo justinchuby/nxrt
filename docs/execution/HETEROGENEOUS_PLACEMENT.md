@@ -75,6 +75,20 @@ touching the graph or counters. The observer borrows the plan for
 preparation, warmup, bound execution, capture, replay and reset. It
 keeps the request exclusive until the counters are disarmed.
 
+### Persistent engine bindings
+
+Decode, the single-trip inline sibling, verification and paged readers
+use the same bound forward policy. Each keeps its own warmup and recording
+phase. A capture decline disables further recording for that owner and
+runs once with current bindings. A replay that completed and retired its
+graph consumes the step and requires warmup next time. Only a retirement
+before submission permits a new eager forward to warm the next recording.
+A submission error never permits an automatic retry.
+
+Verification retains its recapture limit. A paged reader requires every
+output to be bound, including on the eager path. Its ports remain unavailable
+after a failed launch or download. Rebuild the reader before another upload.
+
 ### Interleaved verification
 
 `execution_lanes_with_verify` returns a primary lane and a verification

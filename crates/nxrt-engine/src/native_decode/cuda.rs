@@ -1,5 +1,5 @@
+use super::bound_graph::{GraphPhase, Submission, Target};
 use super::*;
-use nxrt_session::DeviceGraphReplayResult;
 
 pub(crate) use super::cuda_policy::{
     CudaDeviceMemorySnapshot, CudaKvCapacity, GraphCaptureDecision, GraphCaptureStructuralSafety,
@@ -408,40 +408,6 @@ pub struct CudaGraphDebugStats {
     pub verify_invalidations: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DecodeCudaGraphPhase {
-    NeedsWarmup,
-    Armed,
-    Ready,
-    Unsupported,
-}
-
-/// Finish exactly one bound forward. A failed submission can have side
-/// effects, so only a confirmed pre-submit retirement can run eagerly.
-fn finish_replay(
-    replay: std::result::Result<DeviceGraphReplayResult, nxrt_session::SessionError>,
-    eager: impl FnOnce() -> anyhow::Result<nxrt_session::DeviceBindingOutputs>,
-    replays: &mut u64,
-    fallbacks: &mut u64,
-) -> anyhow::Result<DecodeCudaGraphPhase> {
-    let phase = match replay? {
-        DeviceGraphReplayResult::NotExecuted => {
-            if let Some(index) = eager()?.iter().position(Option::is_some) {
-                bail!(
-                    "CUDA replay fallback returned output {index} on the host, leaving its device binding stale. Discard this step and rebuild the bindings for the current output shapes."
-                );
-            }
-            *fallbacks += 1;
-            // This eager invocation also warms the next recording.
-            return Ok(DecodeCudaGraphPhase::Armed);
-        }
-        DeviceGraphReplayResult::Replayed => DecodeCudaGraphPhase::Ready,
-        DeviceGraphReplayResult::ExecutedAndRetired => DecodeCudaGraphPhase::NeedsWarmup,
-    };
-    *replays += 1;
-    Ok(phase)
-}
-
 /// Result of a host-logits ragged batch step (stage 3b, #750): one `[vocab]` f32
 /// row per batch slot plus the device→host transfer cost of reading them, so a
 /// caller can report the D2H price of the host-logits sampler seam instead of
@@ -561,7 +527,7 @@ pub(crate) struct DecodeCudaState {
     ///
     /// [`mask_exposes_logical`]: Self::mask_exposes_logical
     mask_decode_freeze_safe: bool,
-    graph_phase: DecodeCudaGraphPhase,
+    graph_phase: GraphPhase,
     /// Inc-1b PR-3: capture phase of the **decode-inline sibling** graph, tracked
     /// separately from `graph_phase` because the sibling executor owns its own
     /// capture schedule. Only advanced on the routed single-token decode path
@@ -569,7 +535,7 @@ pub(crate) struct DecodeCudaState {
     /// dormant otherwise.
     /// The sibling shares the main executor's EP (one graph slot + one latch), so
     /// this and `graph_phase` are never both past `NeedsWarmup` in one generation.
-    inline_graph_phase: DecodeCudaGraphPhase,
+    inline_graph_phase: GraphPhase,
     graph_captures: u64,
     graph_replays: u64,
     graph_fallbacks: u64,
@@ -683,7 +649,7 @@ pub(crate) struct DecodeCudaState {
     /// M=1 `graph_phase`/`inline_graph_phase` because it lives in a *separate* EP
     /// graph slot (Verify) on the main executor. `NeedsWarmup` and dormant until
     /// `verify_width` is configured.
-    verify_graph_phase: DecodeCudaGraphPhase,
+    verify_graph_phase: GraphPhase,
     /// Persistent padded `[1, M]` token-id binding for the verify forward. Its
     /// device pointer is stable across steps so the captured Verify graph replays
     /// against a fixed address. `None` until verify capture is configured.
@@ -1485,7 +1451,9 @@ impl NativeDecodeSession {
                 let step_profile = CudaStepProfile::begin(past_len, total_len);
                 let mut step_wall = CudaStepWallBreakdown::default();
                 let run_start = std::time::Instant::now();
-                if let Err(error) = state.run_one_token_inline(&mut self.session, &self.trace) {
+                if let Err(error) =
+                    state.run_bound_step(&mut self.session, &self.trace, Target::DecodeInline, 1)
+                {
                     let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
                     return Err(error.context(format!(
                         "native CUDA decode-inline forward pass failed{diagnosis}"
@@ -2022,7 +1990,9 @@ impl NativeDecodeSession {
             // greedy token is read with the same device-argmax kernel the captured
             // path uses, so tie-breaking is byte-identical and the full logits
             // never round-trip to the host.
-            if let Err(error) = state.run_one_token_inline(&mut self.session, &self.trace) {
+            if let Err(error) =
+                state.run_bound_step(&mut self.session, &self.trace, Target::DecodeInline, 1)
+            {
                 let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
                 return Err(error.context(format!(
                     "native CUDA decode-inline forward pass failed{diagnosis}"
@@ -2107,7 +2077,7 @@ impl NativeDecodeSession {
             state.device_token_loop_ready
                 && state.device_token_loop_k >= 2
                 && k_request >= 2
-                && state.graph_phase == DecodeCudaGraphPhase::Ready
+                && state.graph_phase == GraphPhase::Ready
         };
         if route_inline || !applies {
             return Ok(vec![self.decode_cuda_greedy(seed_token, past_len)?]);
@@ -2137,7 +2107,7 @@ impl NativeDecodeSession {
             let state = self.cuda.as_mut().unwrap();
             state.ensure_capacity(&mut self.session, total_len)?
         };
-        if grew || self.cuda.as_ref().unwrap().graph_phase != DecodeCudaGraphPhase::Ready {
+        if grew || self.cuda.as_ref().unwrap().graph_phase != GraphPhase::Ready {
             return Ok(vec![self.decode_cuda_greedy(seed_token, past_len)?]);
         }
 
@@ -2163,7 +2133,7 @@ impl NativeDecodeSession {
                     "native CUDA device-token-loop forward pass failed{diagnosis}"
                 )));
             }
-            let still_ready = state.graph_phase == DecodeCudaGraphPhase::Ready;
+            let still_ready = state.graph_phase == GraphPhase::Ready;
             state.run_device_argmax()?;
             let next_position = i64::try_from(past_len + 1 + step)
                 .context("device token loop position exceeds i64 range")?;
@@ -3757,8 +3727,8 @@ impl DecodeCudaState {
             graph_enabled,
             mask_exposes_logical,
             mask_decode_freeze_safe,
-            graph_phase: DecodeCudaGraphPhase::NeedsWarmup,
-            inline_graph_phase: DecodeCudaGraphPhase::NeedsWarmup,
+            graph_phase: GraphPhase::NeedsWarmup,
+            inline_graph_phase: GraphPhase::NeedsWarmup,
             graph_captures: 0,
             graph_replays: 0,
             graph_fallbacks: 0,
@@ -3797,7 +3767,7 @@ impl DecodeCudaState {
             device_token_loop_scratch,
             device_token_loop_steps: 0,
             verify_width: None,
-            verify_graph_phase: DecodeCudaGraphPhase::NeedsWarmup,
+            verify_graph_phase: GraphPhase::NeedsWarmup,
             verify_token_binding: None,
             verify_position_binding: None,
             verify_logits_binding: None,
@@ -5186,151 +5156,93 @@ impl DecodeCudaState {
         session: &mut InferenceSession,
         trace: &TraceContext,
     ) -> anyhow::Result<()> {
-        debug_assert!(self.auxiliary_binding_range.end <= self.base_binding_count);
-        if !self.graph_enabled {
-            session.run_with_device_bindings(&[], &mut self.bindings)?;
-            self.cuda_decode_submissions = self.cuda_decode_submissions.saturating_add(1);
-            return Ok(());
-        }
-
-        match self.graph_phase {
-            DecodeCudaGraphPhase::NeedsWarmup => {
-                session.run_with_device_bindings(&[], &mut self.bindings)?;
-                self.graph_phase = DecodeCudaGraphPhase::Armed;
-            }
-            DecodeCudaGraphPhase::Armed => {
-                match session.try_capture_with_device_bindings(&[], &mut self.bindings)? {
-                    DeviceGraphCaptureResult::Captured(outputs) => {
-                        if outputs.iter().any(Option::is_some) {
-                            bail!("captured CUDA decode unexpectedly materialized a host output");
-                        }
-                        self.graph_captures += 1;
-                        self.graph_phase = DecodeCudaGraphPhase::Ready;
-                        tracing::debug!(
-                            capacity = self.max_len,
-                            captures = self.graph_captures,
-                            "native CUDA decode graph captured"
-                        );
-                    }
-                    DeviceGraphCaptureResult::NotCapturable(report) => {
-                        self.graph_fallbacks += 1;
-                        self.graph_phase = DecodeCudaGraphPhase::Unsupported;
-                        trace_capture_declines(trace, &report);
-                        let reason = report.to_string();
-                        self.graph_decline_reason = Some(reason.clone());
-                        self.graph_fallback_reason = Some(reason.clone());
-                        self.graph_fallback_report = Some(report);
-                        tracing::warn!(
-                            "native CUDA decode graph capture disabled for this generation: {reason}"
-                        );
-                        session.run_with_device_bindings(&[], &mut self.bindings)?;
-                    }
-                }
-            }
-            DecodeCudaGraphPhase::Ready => {
-                self.graph_phase = finish_replay(
-                    session.replay_device_graph(&mut self.bindings),
-                    || {
-                        session
-                            .run_with_device_bindings(&[], &mut self.bindings)
-                            .map_err(Into::into)
-                    },
-                    &mut self.graph_replays,
-                    &mut self.graph_fallbacks,
-                )?;
-            }
-            DecodeCudaGraphPhase::Unsupported => {
-                session.run_with_device_bindings(&[], &mut self.bindings)?;
-            }
-        }
-        self.cuda_decode_submissions = self.cuda_decode_submissions.saturating_add(1);
-        Ok(())
+        self.run_bound_step(session, trace, Target::Main, 1)
     }
 
-    /// Inc-1b PR-3: run one **routed** single-token decode step through the
-    /// decode-inline sibling executor, driving the same warm-up → arm → capture →
-    /// replay CUDA-graph state machine as [`Self::run_one_token`] but on the
-    /// sibling entry points (`cohaagen-inc1b-pr3-scope.md`). The inlined body ops
-    /// fold into the captured graph via the identical segmenter/warm-seeded
-    /// machinery; body ops that sync/host-read (Transpose/Slice/Tile/ReduceSum)
-    /// stay quarantined to eager seams by the sibling executor's own
-    /// `capture_quarantine_ops`, exactly like the main path. Reached only when
-    /// `route_inline` is true (a model with an inlineable single-trip recurrent
-    /// `Scan` whose sibling was built), so capture engagement here is
-    /// graph-property-gated; with no such `Scan` this is never called and the
-    /// sibling is never even built.
-    ///
-    /// The main decode capture machine ([`Self::run_one_token`]) is NOT reached on
-    /// routed steps, so the shared EP's single graph slot + capture-error latch
-    /// are owned solely by the sibling — no double-capture, no cross-latch bleed.
-    fn run_one_token_inline(
+    // Inline decode shares the persistent KV bindings with the main plan.
+    // Each target advances only its own recording and warmup history.
+    fn run_bound_step(
         &mut self,
         session: &mut InferenceSession,
         trace: &TraceContext,
+        target: Target,
+        rows: usize,
     ) -> anyhow::Result<()> {
-        debug_assert!(self.auxiliary_binding_range.end <= self.base_binding_count);
-        if !self.graph_enabled {
-            session.run_decode_inline_with_device_bindings(&[], &mut self.bindings)?;
-            self.cuda_decode_submissions = self.cuda_decode_submissions.saturating_add(1);
-            return Ok(());
-        }
-
-        match self.inline_graph_phase {
-            DecodeCudaGraphPhase::NeedsWarmup => {
-                session.run_decode_inline_with_device_bindings(&[], &mut self.bindings)?;
-                self.inline_graph_phase = DecodeCudaGraphPhase::Armed;
+        let verify = target == Target::Verify;
+        let phase = match target {
+            Target::Main => &mut self.graph_phase,
+            Target::DecodeInline => &mut self.inline_graph_phase,
+            Target::Verify => &mut self.verify_graph_phase,
+        };
+        let (captures, replays, fallbacks) = if verify {
+            (
+                &mut self.verify_graph_captures,
+                &mut self.verify_graph_replays,
+                &mut self.verify_graph_fallbacks,
+            )
+        } else {
+            debug_assert!(self.auxiliary_binding_range.end <= self.base_binding_count);
+            (
+                &mut self.graph_captures,
+                &mut self.graph_replays,
+                &mut self.graph_fallbacks,
+            )
+        };
+        // An explicitly disabled step leaves the installed phase untouched.
+        let mut disabled = GraphPhase::Unsupported;
+        let phase = if self.graph_enabled {
+            phase
+        } else {
+            &mut disabled
+        };
+        let submission = phase.run(target, session, &mut self.bindings, None, |report| {
+            *fallbacks += 1;
+            trace_capture_declines(trace, &report);
+            let reason = report.to_string();
+            tracing::warn!(
+                ?target,
+                "native CUDA graph capture disabled for this generation: {reason}"
+            );
+            if !verify {
+                self.graph_fallback_reason = Some(reason.clone());
+                self.graph_fallback_report = Some(report);
             }
-            DecodeCudaGraphPhase::Armed => {
-                match session
-                    .try_capture_decode_inline_with_device_bindings(&[], &mut self.bindings)?
-                {
-                    DeviceGraphCaptureResult::Captured(outputs) => {
-                        if outputs.iter().any(Option::is_some) {
-                            bail!(
-                                "captured CUDA decode-inline step unexpectedly materialized a host output"
-                            );
-                        }
-                        self.graph_captures += 1;
-                        self.inline_graph_phase = DecodeCudaGraphPhase::Ready;
-                        tracing::debug!(
-                            capacity = self.max_len,
-                            captures = self.graph_captures,
-                            segments = session.decode_inline_captured_graph_segment_count(),
-                            "native CUDA decode-inline graph captured"
-                        );
-                    }
-                    DeviceGraphCaptureResult::NotCapturable(report) => {
-                        self.graph_fallbacks += 1;
-                        self.inline_graph_phase = DecodeCudaGraphPhase::Unsupported;
-                        trace_capture_declines(trace, &report);
-                        let reason = report.to_string();
-                        self.graph_decline_reason = Some(reason.clone());
-                        self.graph_fallback_reason = Some(reason.clone());
-                        self.graph_fallback_report = Some(report);
-                        tracing::warn!(
-                            "native CUDA decode-inline graph capture disabled for this generation: {reason}"
-                        );
-                        session.run_decode_inline_with_device_bindings(&[], &mut self.bindings)?;
-                    }
-                }
-            }
-            DecodeCudaGraphPhase::Ready => {
-                self.inline_graph_phase = finish_replay(
-                    session.replay_decode_inline_device_graph(&mut self.bindings),
-                    || {
-                        session
-                            .run_decode_inline_with_device_bindings(&[], &mut self.bindings)
-                            .map_err(Into::into)
+            self.graph_decline_reason = Some(reason);
+        })?;
+        match submission {
+            Submission::Captured => {
+                *captures += 1;
+                tracing::debug!(
+                    ?target,
+                    rows,
+                    capacity = self.max_len,
+                    captures = *captures,
+                    segments = if target == Target::DecodeInline {
+                        Some(session.decode_inline_captured_graph_segment_count())
+                    } else {
+                        None
                     },
-                    &mut self.graph_replays,
-                    &mut self.graph_fallbacks,
-                )?;
+                    "native CUDA graph captured"
+                );
             }
-            DecodeCudaGraphPhase::Unsupported => {
-                session.run_decode_inline_with_device_bindings(&[], &mut self.bindings)?;
-            }
+            Submission::Replayed | Submission::ExecutedAndRetired => *replays += 1,
+            Submission::Rewarmed => *fallbacks += 1,
+            Submission::Eager => {}
         }
-        self.cuda_decode_submissions = self.cuda_decode_submissions.saturating_add(1);
+        if verify {
+            if matches!(
+                submission,
+                Submission::ExecutedAndRetired | Submission::Rewarmed
+            ) {
+                self.verify_graph_invalidations += 1;
+                *phase = NativeDecodeSession::verify_phase_after_invalidation(
+                    self.verify_graph_invalidations,
+                    *phase,
+                );
+            }
+        } else {
+            self.cuda_decode_submissions = self.cuda_decode_submissions.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -5555,8 +5467,8 @@ impl DecodeCudaState {
         // replays=0. It is reset out-of-band ONLY at the generation-reset
         // boundary (`rewind` to len 0), where the recurrent/conv states are
         // re-zeroed, via `reset_verify_graph` — see `rewind`.
-        self.graph_phase = DecodeCudaGraphPhase::NeedsWarmup;
-        self.inline_graph_phase = DecodeCudaGraphPhase::NeedsWarmup;
+        self.graph_phase = GraphPhase::NeedsWarmup;
+        self.inline_graph_phase = GraphPhase::NeedsWarmup;
         self.graph_invalidations += 1;
         Ok(())
     }
@@ -5568,7 +5480,7 @@ impl DecodeCudaState {
     /// caller separately resets the sibling executor's device graph via
     /// [`InferenceSession::reset_verify_sibling_device_graph`].
     pub(crate) fn reset_verify_graph_phase(&mut self) {
-        self.verify_graph_phase = DecodeCudaGraphPhase::NeedsWarmup;
+        self.verify_graph_phase = GraphPhase::NeedsWarmup;
     }
 
     /// Swap the persistent padded verify bindings (`[1, M]` token / position,
