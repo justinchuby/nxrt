@@ -957,6 +957,10 @@ prior ─ StateRead ─ [P,D] ─ Concat(axis=0) ─ [P+U,D] ─┬─ other rea
 
 The optional integer `append_axis` on `StateReplace` authorizes one
 single-field transition from a graph input. Use a nonnegative axis.
+Resolve the ONNX `Concat` axis against the field rank before comparing
+it with `append_axis`. For example, a rank-two coordinate history can
+use `Concat(axis=-1)` with `StateReplace(append_axis=1)`. The same
+coordinate tensor may also drive the attention score rule.
 The operands of standard `Concat` must be the field read from that exact
 version followed by a public tensor input. Match the axes, dtype, rank
 and every dimension outside the append axis. The previous and successor
@@ -4653,8 +4657,9 @@ a provider permission to mutate or publish any of these results.
   successor or unproven writer declines the request. Before dispatch, each
   pair is checked against its own capacity. Other tensor computation remains
   intact. Use `nxrt_ir::state::recognize_kv` to probe without consuming the graph.
-  This recognizes chains of paired Concats, with or without a full Attention
-  reader, and Attention with both past inputs and both present outputs.
+  This recognizes chains of paired Concats on the rank-four sequence axis
+  (2 or −2 on either lane), with or without a full Attention reader, and
+  Attention with both past inputs and both present outputs.
   The latter keeps the fused source node while describing the same two logical
   operations. Fixed-bank updates can use [contiguous writes](#linear-and-circular-kv-snapshots)
   or [whole-row assignments](#noncontiguous-kv-rows). See the [alignment

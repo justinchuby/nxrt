@@ -127,10 +127,7 @@ fn unexpand(
 /// A matching annotation or a same-sized sibling is insufficient.
 fn live_grid(g: &Graph, id: ValueId, query: ValueId, state: KvSource) -> Option<()> {
     let concat = derived(g, id, "Concat", DataType::Int64)?;
-    if concat.attributes.len() != 1
-        || !matches!(concat.attr("axis")?.as_int()?, 0 | -1)
-        || !(2..=4).contains(&concat.inputs().len())
-    {
+    if concat_axis(concat, 1)? != 0 || !(2..=4).contains(&concat.inputs().len()) {
         return None;
     }
     let (keys, leading) = concat.inputs().split_last()?;

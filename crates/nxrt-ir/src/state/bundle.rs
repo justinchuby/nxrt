@@ -359,9 +359,7 @@ fn prove_append(
         return None;
     };
     let input = g.value(*step);
-    if cat.attributes.len() != 1
-        || usize::try_from(cat.attr("axis")?.as_int()?).ok()? != axis
-        || !input.is_graph_input()
+    if !input.is_graph_input()
         || input.producer().is_some()
         || g.is_initializer(*step)
         || g.value(*old).is_graph_input()
@@ -389,7 +387,8 @@ fn prove_append(
     let Dim::Symbolic(total) = after[axis] else {
         return None;
     };
-    if total == before
+    if concat_axis(cat, field.shape.len())? != axis
+        || total == before
         || delta.len() != field.shape.len()
         || input.tensor_dtype()? != field.dtype
         || delta.contains(&Dim::Symbolic(total))

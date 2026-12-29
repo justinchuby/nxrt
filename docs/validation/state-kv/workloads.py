@@ -157,6 +157,8 @@ CASES = {
         "state::publication::tests::indexed::pin_many_keeps_sparse_updates_separate_from_shared_embeddings",
     ],
     "nxrt-mobius-test": [
+        "state::tests::versions::signed_axes_preserve_sibling_versions_and_the_published_pair",
+        "state::tests::conformance::frontier::signed_axes_keep_bounded_reads_and_both_full_banks",
         "state::tests::conformance::iteration::chain_commits_solver_and_draws_together",
         "state::tests::conformance::native_if::only_selected_arm_runs_and_its_draw_commits_with_the_latent",
         "state::tests::conformance::native_loop::loop_cancellation_rolls_back_both_fields_and_the_next_draw",
@@ -228,6 +230,7 @@ CASES = {
         "semantic_session_fork_clones_token_and_convolution_histories_for_both_geometries",
     ],
     "nxrt-engine-test-state_kv_pages": [
+        "invoke::slots::coordinates::interior_cuts_keep_kv_and_positions_at_one_decision",
         "versions::exact_store_rejects_mixed_precision_before_sharing",
         "invoke::slots::workflow::attempt::promote_earlier_mixed_checkpoint_and_move_winner_under_pressure",
         "invoke::slots::workflow::attempt::checkpoint_promotion_rejects_foreign_and_independent_zero_turns",
@@ -363,6 +366,7 @@ CASES = {
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
     "nxrt-engine-test": [
+        "native_decode::state_bindings::fixed_slot_tests::fixed_slot_tensor_scatter_checks_the_actual_write_extent_and_mode",
         "processor_memory::tests::external_admission_requires_original_ledgers_and_process",
         "batched::tests::batch_admission_expires_waiters_without_touching_live_rows",
         "native_decode::shared_state_pool::tests::peer_claim_reclaims_idle_outputs_without_touching_live_state",

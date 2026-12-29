@@ -330,6 +330,34 @@ fn feedback(g: &Graph) -> nxrt_ir::state::KvBinding {
 }
 
 #[test]
+fn signed_axes_preserve_sibling_versions_and_the_published_pair() -> Result<()> {
+    use nxrt_ir::state::recognize_kv;
+    let mut g = branch_graph(true)?;
+    let binding = feedback(&g);
+    let reference = recognize_kv(&g, &[binding]).unwrap();
+    let [k, v] = binding
+        .present
+        .unwrap()
+        .map(|id| g.value(id).producer().unwrap());
+    for id in [k, v] {
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), nxrt_ir::Attribute::Int(-2));
+        let plan = recognize_kv(&g, &[binding]).expect("rank-four sequence axis");
+        assert_eq!(plan.operations(), reference.operations());
+        assert!(plan.source_operations().eq(reference.source_operations()));
+    }
+    check_branches(g.clone(), true);
+    for axis in [-1, -3, -6, i64::MIN] {
+        g.node_mut(k)
+            .attributes_mut()
+            .insert("axis".into(), nxrt_ir::Attribute::Int(axis));
+        assert!(recognize_kv(&g, &[binding]).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn portable_recognition_is_structural_and_never_rewrites_on_miss() -> Result<()> {
     use nxrt_ir::state::recognize_kv;
     let mut g = branch_graph(true)?;

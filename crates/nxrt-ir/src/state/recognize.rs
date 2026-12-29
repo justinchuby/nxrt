@@ -178,6 +178,15 @@ impl Versions {
     }
 }
 
+pub(super) fn assigns_rows(n: &Node) -> bool {
+    matches!(n.attr("axis"), Some(Attribute::Int(2 | -2)))
+        && n.attributes
+            .keys()
+            .all(|k| matches!(k.as_str(), "axis" | "reduction"))
+        && n.attr("reduction")
+            .is_none_or(|v| v.as_str() == Some("none"))
+}
+
 // One rule for author provenance and structural recognition. Both lanes
 // must write the same rows, including the exact control operand and mode.
 pub(super) fn paired_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, Pair, KvWrite)> {
@@ -193,33 +202,19 @@ pub(super) fn paired_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, 
             return None;
         }
         let id = n.id();
-        let axis = n.attr("axis");
         let write = match (n.op_type.as_str(), n.inputs()) {
-            ("Concat", [Some(past), Some(step)])
-                if n.attributes.len() == 1 && axis?.as_int() == Some(2) =>
-            {
+            ("Concat", [Some(past), Some(step)]) if concat_axis(n, 4) == Some(2) => {
                 (id, *past, *step, KvWrite::Append)
             }
-            ("TensorScatter", [Some(past), Some(step), Some(start)])
-                if n.attributes
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "mode" | "axis"))
-                    && matches!(axis, None | Some(Attribute::Int(2 | -2))) =>
-            {
-                let mode = match n.attr("mode") {
-                    None => IndexedMode::Linear,
-                    attr => IndexedMode::parse(attr)?,
-                };
-                (
-                    id,
-                    *past,
-                    *step,
-                    KvWrite::Indexed {
-                        start: *start,
-                        mode,
-                    },
-                )
-            }
+            ("TensorScatter", [Some(past), Some(step), Some(start)]) => (
+                id,
+                *past,
+                *step,
+                KvWrite::Indexed {
+                    start: *start,
+                    mode: IndexedMode::tensor_scatter(n)?,
+                },
+            ),
             _ => return None,
         };
         Some(write)
@@ -239,14 +234,7 @@ fn position_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, Pair, KvW
         let [Some(past), Some(indices), Some(step)] = n.inputs() else {
             return None;
         };
-        if !matches!(n.attr("axis"), Some(Attribute::Int(2 | -2)))
-            || !n
-                .attributes
-                .keys()
-                .all(|k| matches!(k.as_str(), "axis" | "reduction"))
-            || n.attr("reduction")
-                .is_some_and(|v| v.as_str() != Some("none"))
-        {
+        if !assigns_rows(n) {
             return None;
         }
         let expand = g.node(producer(g, *indices, "Expand").ok()?);
