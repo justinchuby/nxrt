@@ -476,16 +476,32 @@ fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> an
     let prompt = vec![1, 0, 0];
     source.generate_in_session(id, request(prompt.clone(), SessionPromptMode::Full))?;
     let mut admitted = 0;
-    let (file, revision, policy) = source.write_native_session_checkpoint(
-        id,
+    let version = source.session_version(id)?;
+    let policy = Some(scope);
+    let options = crate::SessionFileOptions {
+        prefix_scope: policy,
+        ..Default::default()
+    };
+    assert!(
+        source
+            .write_session_checkpoint_at_version(
+                &version,
+                |_| -> anyhow::Result<Vec<u8>> {
+                    panic!("missing scope must fail before admission")
+                },
+                Default::default(),
+            )
+            .is_err()
+    );
+    let (file, revision) = source.write_session_checkpoint_at_version(
+        &version,
         |bytes| {
             admitted = bytes;
             Ok(Vec::new())
         },
-        Default::default(),
+        options,
     )?;
     assert_eq!(admitted, file.len() as u64);
-    assert!(policy == Some(scope));
     drop(source);
     assert!(revision.is_current());
 
@@ -502,7 +518,17 @@ fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> an
     assert!(!live.is_current());
 
     let moved = target.create_native_session_for_restore(policy)?;
-    target.restore_native_session_state(moved, &mut file.as_slice(), Default::default())?;
+    let version = target.session_version(moved)?;
+    let mut unread = file.as_slice();
+    assert!(
+        target
+            .restore_session_checkpoint_at_version(&version, &mut unread, Default::default())
+            .is_err()
+    );
+    assert_eq!(unread.len(), file.len());
+    let summary = target.restore_session_checkpoint_at_version(&version, &mut unread, options)?;
+    assert_eq!(summary.bytes, admitted);
+    assert!(target.require_session_version(moved, &version).is_err());
     assert!(target.native_sessions[&moved].prefix_scope == Some(scope));
     assert_causal_state(&target, moved, &prompt, 0);
     let restored = target.observe_native_session_revision(moved)?;

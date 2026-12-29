@@ -768,27 +768,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Stage a named decoder file and observe the exact revision it covers.
-    /// The host-assigned prefix scope travels out of band within this process.
-    /// Treat the bytes as private until this call succeeds.
-    /// The writer factory receives the exact encoded length after the size
-    /// checks and before the first byte. Return an error to refuse storage.
-    /// Finalize the returned writer before publishing the checkpoint.
-    pub fn write_native_session_checkpoint<W: std::io::Write>(
-        &mut self,
-        session: SessionId,
-        writer: impl FnOnce(u64) -> anyhow::Result<W>,
-        limits: crate::NativeStateFileLimits,
-    ) -> anyhow::Result<(W, crate::SessionRevision, Option<crate::PrefixCacheScope>)> {
-        self.native_session_version(session)?;
-        let (_, writer) = self.encode_native_session(session, writer, limits)?;
-        let state = self
-            .native_sessions
-            .get_mut(&session)
-            .expect("export retains its owner");
-        Ok((writer, state.observed.observe(), state.prefix_scope))
-    }
-
     /// Write a bounded, checksummed Native state file from the active decoder
     /// or an exact retained Host boundary. Saving a dormant session leaves the
     /// current owner installed and never executes tokens. The writer must be
@@ -804,7 +783,7 @@ impl Engine {
             .map(|(summary, _)| summary)
     }
 
-    fn encode_native_session<W: std::io::Write>(
+    pub(super) fn encode_native_session<W: std::io::Write>(
         &mut self,
         session: SessionId,
         writer: impl FnOnce(u64) -> anyhow::Result<W>,

@@ -1,5 +1,6 @@
 //! Each transfer owns its codec bounds, backing grant and any shared pins.
 //! The caller owns routing, branch rights and publication of a new name.
+mod file;
 mod payload;
 use super::*;
 use crate::managed::{
@@ -7,6 +8,8 @@ use crate::managed::{
     SwitchQuote, SwitchWorkload,
 };
 use crate::{SessionRevision, SessionStateFileSummary};
+use file::PortableFile;
+pub use file::SessionFileOptions;
 use payload::CheckpointPayload;
 pub use payload::SessionTransferStorage;
 
@@ -121,15 +124,11 @@ impl ManagedSessionOffer {
 }
 
 enum Archive {
-    Workflow(crate::WorkflowStateFileLimits),
+    Portable(PortableFile),
     Shared {
         limits: crate::WorkflowStateFileLimits,
         pin: crate::pipeline::SharedSlotPin,
         allow_rebind: bool,
-    },
-    Native {
-        limits: crate::NativeStateFileLimits,
-        scope: Option<crate::PrefixCacheScope>,
     },
 }
 
@@ -169,8 +168,8 @@ impl SessionTransfer {
 
     pub fn prefix_scope(&self) -> Option<crate::PrefixCacheScope> {
         match self.archive {
-            Archive::Native { scope, .. } => scope,
-            Archive::Workflow(_) | Archive::Shared { .. } => None,
+            Archive::Portable(PortableFile::Native { scope, .. }) => scope,
+            Archive::Portable(PortableFile::Workflow(_)) | Archive::Shared { .. } => None,
         }
     }
 
@@ -188,7 +187,7 @@ impl SessionTransfer {
         engine: &Engine,
     ) -> anyhow::Result<crate::managed::SlotRestoreEstimate> {
         self.payload.read_with(|mut reader| match &self.archive {
-            Archive::Workflow(limits) => {
+            Archive::Portable(PortableFile::Workflow(limits)) => {
                 engine.estimate_workflow_slot_restore(&mut reader, *limits)
             }
             Archive::Shared {
@@ -206,7 +205,7 @@ impl SessionTransfer {
                     Some((pin, *allow_rebind)),
                 )
             }
-            Archive::Native { .. } => anyhow::bail!(
+            Archive::Portable(PortableFile::Native { .. }) => anyhow::bail!(
                 "slot estimates require a managed workflow, use a managed workflow transfer"
             ),
         })
@@ -216,8 +215,10 @@ impl SessionTransfer {
     /// cleanup if import or subsequent registry publication fails.
     pub fn create_destination(&self, engine: &mut Engine) -> anyhow::Result<SessionId> {
         match self.archive {
-            Archive::Native { scope, .. } => engine.create_native_session_for_restore(scope),
-            Archive::Workflow(_) | Archive::Shared { .. } => {
+            Archive::Portable(PortableFile::Native { scope, .. }) => {
+                engine.create_native_session_for_restore(scope)
+            }
+            Archive::Portable(PortableFile::Workflow(_)) | Archive::Shared { .. } => {
                 anyhow::ensure!(
                     !engine.holds_decode_core(),
                     "workflow checkpoint requires a workflow worker. Choose a matching destination"
@@ -236,8 +237,8 @@ impl SessionTransfer {
     ) -> anyhow::Result<SessionStateFileSummary> {
         let id = target.session_id();
         engine.require_session_version(id, target)?;
-        if let Archive::Native { scope, .. } = self.archive {
-            require_scope(engine, id, scope)?;
+        if let Archive::Portable(file) = self.archive {
+            file.check_destination(engine, target)?;
         }
         self.payload.read_with(|mut reader| match self.archive {
             Archive::Shared {
@@ -262,17 +263,7 @@ impl SessionTransfer {
                 *count = summary.logical_tokens;
                 Ok(summary)
             }
-            Archive::Workflow(limits) => {
-                engine.restore_workflow_session_state(id, &mut reader, limits)
-            }
-            Archive::Native { limits, .. } => {
-                let restored = engine.restore_native_session_state(id, &mut reader, limits)?;
-                Ok(SessionStateFileSummary {
-                    logical_tokens: restored.logical_tokens,
-                    materialized_tokens: Some(restored.materialized_tokens),
-                    bytes: restored.bytes,
-                })
-            }
+            Archive::Portable(file) => file.restore(engine, id, &mut reader),
         })
     }
 
@@ -293,7 +284,7 @@ fn require_scope(
             .native_sessions
             .get(&target)
             .is_some_and(|state| state.prefix_scope == scope),
-        "Native transfer requires a decoder destination in the same prefix scope as the source. Create a matching session before migrating to {target}"
+        "Native checkpoint and session {target} must use the same prefix scope. Check the host policy or create a matching session"
     );
     Ok(())
 }
@@ -347,21 +338,18 @@ impl Engine {
                 },
                 self.observe_workflow_session_revision(id)?,
             )
-        } else if self.holds_decode_core() {
-            let (payload, revision, scope) =
-                self.write_native_session_checkpoint(id, prepare, limits.native)?;
-            (
-                payload,
-                Archive::Native {
-                    limits: limits.native,
-                    scope,
-                },
-                revision,
-            )
         } else {
-            let (payload, revision) =
-                self.write_workflow_session_checkpoint(id, prepare, limits.workflow)?;
-            (payload, Archive::Workflow(limits.workflow), revision)
+            let file = if self.holds_decode_core() {
+                let version = self.native_session_version(id)?;
+                PortableFile::Native {
+                    limits: limits.native,
+                    scope: self.native_state_at_version(version)?.prefix_scope,
+                }
+            } else {
+                PortableFile::Workflow(limits.workflow)
+            };
+            let (payload, revision) = file.write(self, id, prepare)?;
+            (payload, Archive::Portable(file), revision)
         };
         Ok((
             SessionTransfer {

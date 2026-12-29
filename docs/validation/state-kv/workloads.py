@@ -340,6 +340,8 @@ CASES = {
         "invoke::slots::workflow::package::mixed::resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut",
         "invoke::slots::workflow::package::mixed::live_resume_shares_a_cut_and_retries_owner_migration",
         "invoke::slots::workflow::package::mixed::checkpoint_fork_shares_local_owners_and_retries_a_full_destination",
+        "checkpoint_reply_quickstart",
+        "checkpoint_reply::rejects_conflicts_before_io_and_keeps_the_live_version_on_damage",
         "streaming_sum_quickstart",
         "invoke::slots::workflow::package::checkpoint_example::resume_on_another_store",
         "invoke::slots::workflow::package::checkpoint_example::stream_one_value",

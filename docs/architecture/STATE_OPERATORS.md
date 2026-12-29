@@ -3289,6 +3289,11 @@ with a matching digest and a fresh state handle. Reconcile the checkpoint
 and journal before issuing new work. If the bound is unavailable or
 exhausted, close the old scope. Use `new` only for a fresh scope.
 
+For a portable Engine session, [commit the reply with its exact checkpoint](../NATIVE_SESSION_STATE.md#save-a-reply-and-its-exact-session-together).
+The application owns the operation journal. The engine checks the local
+version before export or replacement. Restoring the file creates a fresh
+local version without reopening old operation numbers.
+
 External effects belong to the workflow. The [restart fixture](../../crates/nxrt-engine/tests/state_kv_pages/layers/receipts/restart.rs)
 drops the paged model and window between completed writes. It records a
 committed tool request under a stable call ID before dispatch. If the

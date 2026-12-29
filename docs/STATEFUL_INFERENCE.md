@@ -562,6 +562,7 @@ for the command-line path.
 | --- | --- |
 | A single KV value or bundle under your own loop | [Stream a bare value](genai/WORKFLOW_CHECKPOINTS.md#stream-a-single-kv-value-from-a-bare-graph) and keep its geometry and other state yourself |
 | A running session moving to a trusted peer | [Live handoff](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines) after checking the destination and memory budget |
+| A client retries after the worker restarted | [Save the reply with the exact session version](NATIVE_SESSION_STATE.md#save-a-reply-and-its-exact-session-together) and return it without a second inference |
 | A named workflow session across process restarts | Keep the same package and a [checkpoint of the committed session](genai/WORKFLOW_CHECKPOINTS.md) |
 
 ## Choose a session name
