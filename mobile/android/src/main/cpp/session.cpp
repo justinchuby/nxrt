@@ -236,6 +236,14 @@ Java_ai_nxrt_HubNative_resolve(JNIEnv *env, jobject, jbyteArray repo, jbyteArray
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_inspect(JNIEnv *env, jobject, jbyteArray json, jlong limit, jlong available) {
+    return hubResult(env, [&](char **out) {
+        const uint64_t budget = static_cast<uint64_t>(available);
+        return nxrt_hub_inspect_install(utf8(env, json).c_str(), limit, available < 0 ? nullptr : &budget, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_ai_nxrt_HubNative_url(JNIEnv *env, jobject, jbyteArray json, jlong limit) {
     return hubResult(env, [&](char **out) {
         return nxrt_hub_file_url(utf8(env, json).c_str(), limit, out);

@@ -18,6 +18,12 @@ private enum Slot {
   static let local = "local.onnx"
   static var exists: Bool { FileManager.default.fileExists(atPath: root.path) }
 
+  static func inspect(_ plan: HubArtifact) async throws -> InstallReport {
+    let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityKey])
+    let budget = values?.volumeAvailableCapacity.flatMap { UInt64(exactly: $0) }
+    return try plan.inspectInstall(availableBytes: budget)
+  }
+
   static func install(hub: HubArtifact?, localFile: URL?) async throws {
     let fm = FileManager.default
     let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
@@ -28,6 +34,8 @@ private enum Slot {
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
     if let hub {
+      let report = try await inspect(hub)
+      guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
       try await hub.download(to: stage)
       try hub.descriptor.write(to: stage.appendingPathComponent(pin))
     } else if let source = localFile {
@@ -149,6 +157,7 @@ struct Models: View {
   @State private var repo = "onnxmodelzoo/mnist-12"
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
+  @State private var storage = ""
   @State private var plan: HubArtifact?
   @State private var installed = Slot.exists
   @State private var picker = false
@@ -189,7 +198,8 @@ struct Models: View {
     Section("Hugging Face") {
       if let plan {
         Text(plan.url.absoluteString).font(.caption).textSelection(.enabled)
-        Text("\(plan.bytes) bytes · allow twice that space during installation")
+        Text(storage)
+        Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
         Button("Install model") {
           start {
             try await Slot.install(hub: plan, localFile: nil)
@@ -207,7 +217,9 @@ struct Models: View {
         Button("Check Hub file") {
           start {
             guard filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
-            plan = try await HubArtifact.resolve(repository: repo, revision: revision, filename: filename, maxBytes: Slot.limit)
+            let pin = try await HubArtifact.resolve(repository: repo, revision: revision, filename: filename, maxBytes: Slot.limit)
+            storage = try await Slot.inspect(pin).explanation
+            plan = pin
           }
         }
       }

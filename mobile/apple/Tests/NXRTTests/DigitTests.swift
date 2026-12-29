@@ -49,3 +49,11 @@ func classifyStroke() async throws {
   try FileManager.default.removeItem(at: offline.file(in: dir))
   #expect(throws: (any Error).self) { try offline.checkLocal(in: dir) }
 }
+
+@Test func diskEstimateUsesCurrentGrant() throws {
+  let pin = try descriptor().artifact
+  #expect(try pin.inspectInstall().shortfallBytes == nil)
+  let peak = 2 * pin.bytes
+  #expect(try pin.inspectInstall(availableBytes: peak).shortfallBytes == 0)
+  #expect(try pin.inspectInstall(availableBytes: 0).shortfallBytes == peak)
+}

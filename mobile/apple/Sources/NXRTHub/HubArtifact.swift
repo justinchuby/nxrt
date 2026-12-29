@@ -12,6 +12,16 @@ public struct HubError: LocalizedError, Sendable {
   }
 }
 
+/// Storage only. A nil shortfall means the disk budget was unknown.
+public struct InstallReport: Decodable, Sendable {
+  public let downloadBytes: UInt64
+  public let installedBytes: UInt64
+  public let peakPayloadBytes: UInt64
+  public let availableBytes: UInt64?
+  public let shortfallBytes: UInt64?
+  public let explanation: String
+}
+
 /// An explicit file selection. Resolution does not download the payload or establish
 /// whether the installed model has all dependencies needed for execution.
 public struct HubArtifact: Sendable {
@@ -56,12 +66,24 @@ public struct HubArtifact: Sendable {
     return try HubArtifact(descriptor: Data(text.utf8), maxBytes: maxBytes)
   }
 
+  /// No I/O. Assumes a fresh download and verified copy on the same volume.
+  public func inspectInstall(availableBytes: UInt64? = nil) throws -> InstallReport {
+    let text = try result { out in
+      if var budget = availableBytes {
+        return nxrt_hub_inspect_install(json, limit, &budget, out)
+      }
+      return nxrt_hub_inspect_install(json, limit, nil, out)
+    }
+    return try JSONDecoder().decode(InstallReport.self, from: Data(text.utf8))
+  }
+
   /// Transfer to a temporary file and publish only after native integrity checks.
   /// Budget space for both the download and the verified copy during installation.
   @discardableResult
   public func download(to directory: URL) async throws -> URL {
     _ = try localPath(directory)
-    let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let temp = directory.appendingPathComponent(UUID().uuidString + ".part")
     try Data().write(to: temp, options: .withoutOverwriting)
     defer { try? FileManager.default.removeItem(at: temp) }
     let file = try FileHandle(forWritingTo: temp)

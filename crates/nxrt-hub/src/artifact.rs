@@ -48,7 +48,56 @@ struct Descriptor {
 /// A single pinned artifact. A digest is mandatory for autonomous installation.
 pub struct Artifact(Descriptor);
 
+/// Same-volume download followed by verified installation in an empty slot.
+/// Payload bytes exclude filesystem overhead, descriptors and other concurrent writes.
+/// This is a storage check only. It provides no execution or RSS evidence.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallReport {
+    pub download_bytes: u64,
+    pub installed_bytes: u64,
+    pub peak_payload_bytes: u64,
+    pub available_bytes: Option<u64>,
+    pub shortfall_bytes: Option<u64>,
+    pub explanation: String,
+}
+
+impl InstallReport {
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+}
+
 impl Artifact {
+    /// Recompute with a fresh host grant immediately before transfer.
+    pub fn inspect_install(&self, available_bytes: Option<u64>) -> Result<InstallReport> {
+        let bytes = self.bytes();
+        let peak = bytes.checked_mul(2).context(
+            "download and verified copy exceed the storage counter; select a smaller file",
+        )?;
+        let shortfall = available_bytes.map(|available| peak.saturating_sub(available));
+        let space = match shortfall {
+            None => "Free space unknown. Check storage before downloading.".to_owned(),
+            Some(0) => {
+                "Payload fits the current disk budget. Allow extra space for filesystem overhead."
+                    .to_owned()
+            }
+            Some(missing) => format!(
+                "Insufficient disk space. Free at least {missing} more bytes or choose a smaller file."
+            ),
+        };
+        Ok(InstallReport {
+            download_bytes: bytes,
+            installed_bytes: bytes,
+            peak_payload_bytes: peak,
+            available_bytes,
+            shortfall_bytes: shortfall,
+            explanation: format!(
+                "{bytes} bytes to download and keep. Installation needs at least {peak} bytes for the transfer and verified copy. {space}"
+            ),
+        })
+    }
+
     /// Resolve an exact case-sensitive path. Unselected weights don't consume the transfer budget.
     pub fn resolve(
         repository: &str,
