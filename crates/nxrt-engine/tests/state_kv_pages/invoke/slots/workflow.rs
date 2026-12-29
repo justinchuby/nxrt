@@ -306,7 +306,15 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
     assert!(a.fork(&state).is_err());
     assert!(a.fork_for_promotion(&state).is_err());
     assert!(a.checkpoint(&state).is_err());
-    assert!(a.start(&[])?.into_checkpoint().is_err());
+    let mut denied = a.start(&[])?;
+    a.run(&mut denied, request(1.)?)?;
+    let refusal = denied.into_checkpoint().err().unwrap();
+    let (mut denied, error) = refusal.into_parts();
+    assert!(error.to_string().contains("branch_access"), "{error:#}");
+    assert_eq!(denied.turn(), 1);
+    let next = a.run(&mut denied, request(2.)?)?;
+    assert_eq!(next["average"].to_vec_f32()?, [3.25; 4]);
+    assert!(a.fork(&denied).is_err());
     assert!(
         a.attempt(&mut state, NonZeroUsize::MIN, GenerationControl::new())
             .is_err()

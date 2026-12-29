@@ -155,6 +155,45 @@ pub struct ManagedWorkflowState {
     lineage: OnceCell<Arc<()>>,
 }
 
+/// A refused transfer still owns the original worker or checkpoint and
+/// its grants. Use [Self::into_parts] to recover it on the owning thread.
+/// Use [Self::into_error] only when discarding it is intentional.
+#[derive(thiserror::Error)]
+#[error("workflow move refused ({cause})")]
+pub struct WorkflowMoveError<T> {
+    #[source]
+    cause: anyhow::Error,
+    // Keep the return type small. Only refusals allocate this box.
+    original: Box<T>,
+}
+
+impl<T> std::fmt::Debug for WorkflowMoveError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowMoveError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> WorkflowMoveError<T> {
+    fn new(original: T, cause: anyhow::Error) -> Self {
+        Self {
+            cause,
+            original: Box::new(original),
+        }
+    }
+
+    /// Recover the unchanged input and the full reason for refusal.
+    pub fn into_parts(self) -> (T, anyhow::Error) {
+        (*self.original, self.cause)
+    }
+
+    /// Drop the original and propagate just the diagnostic.
+    pub fn into_error(self) -> anyhow::Error {
+        self.cause
+    }
+}
+
 /// An immutable in-process cut of tensor carries, cursors and opaque slots.
 /// Owns the saved worker's storage grants until dropped or promoted.
 pub struct WorkflowCheckpoint {
@@ -165,6 +204,20 @@ pub struct WorkflowCheckpoint {
 impl WorkflowCheckpoint {
     pub fn turn(&self) -> u64 {
         self.saved.turn()
+    }
+
+    /// Consume this cut to continue independently on the original program.
+    /// Reuse the saved worker and its grants without copying or replaying.
+    /// The new branch cannot promote to the original parent or replay the
+    /// original lineage. To keep the cut, use [ManagedWorkflow::plan_checkpoint_fork].
+    pub fn into_independent_state(self) -> ManagedWorkflowState {
+        // Both constructors already isolate the worker incarnation. The
+        // replay lineage lives on the checkpoint, outside the saved worker.
+        ManagedWorkflowState {
+            parent: None,
+            lineage: OnceCell::new(),
+            ..self.saved
+        }
     }
 }
 
@@ -537,9 +590,15 @@ impl ManagedWorkflowState {
     /// Surrender this worker as an exact in-process checkpoint. No tensor
     /// carries or slots are copied. A candidate retains its own parent edge,
     /// but its outstanding children cannot target the worker's next owner.
-    pub fn into_checkpoint(mut self) -> Result<WorkflowCheckpoint> {
-        self.policy.require_branch()?;
-        self.runtime.renew_session_incarnation(SESSION)?;
+    /// On refusal [WorkflowMoveError::into_parts] returns this same writer.
+    pub fn into_checkpoint(mut self) -> Result<WorkflowCheckpoint, WorkflowMoveError<Self>> {
+        if let Err(cause) = self
+            .policy
+            .require_branch()
+            .and_then(|()| self.runtime.renew_session_incarnation(SESSION))
+        {
+            return Err(WorkflowMoveError::new(self, cause));
+        }
         Ok(WorkflowCheckpoint {
             lineage: self.lineage.take().unwrap_or_else(|| Arc::new(())),
             saved: self,
@@ -1320,8 +1379,9 @@ impl ManagedWorkflow {
         Ok(())
     }
 
-    /// Select an exact committed turn of a direct candidate. This consumes
-    /// the checkpoint even on refusal. The parent changes only on success.
+    /// Select an exact committed turn of a direct candidate. A refusal
+    /// preserves the parent and returns the checkpoint in [WorkflowMoveError].
+    /// The original parent stamp still applies on retry.
     /// Use [Self::checkpoint] to keep exploring, or
     /// [ManagedWorkflowState::into_checkpoint] to move an existing worker.
     /// Publication does not fork, execute a graph or transfer slot payloads.
@@ -1329,8 +1389,10 @@ impl ManagedWorkflow {
         &self,
         parent: &mut ManagedWorkflowState,
         selected: WorkflowCheckpoint,
-    ) -> Result<()> {
-        self.check_promotion(parent, &selected.saved)?;
+    ) -> Result<(), WorkflowMoveError<WorkflowCheckpoint>> {
+        if let Err(cause) = self.check_promotion(parent, &selected.saved) {
+            return Err(WorkflowMoveError::new(selected, cause));
+        }
         parent.replace_committed(selected.saved);
         Ok(())
     }

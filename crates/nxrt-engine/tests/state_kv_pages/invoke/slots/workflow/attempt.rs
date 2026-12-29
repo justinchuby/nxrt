@@ -1,6 +1,7 @@
 //! Select complete workflow versions, including caller-defined tensor cells,
 //! LSTM (H,C), explicit Philox words, a pending draw and two opaque KV slots.
 use super::*;
+use nxrt_engine::managed::{WorkflowCheckpoint, WorkflowMoveError};
 use nxrt_engine::{PipelineTensors, managed::ManagedWorkflowState};
 use nxrt_mobius::state::{
     HiddenStateSpec, RecurrentCell, RecurrentDirection, RecurrentInputs, RecurrentLayout,
@@ -566,6 +567,12 @@ fn nested_replay_replaces_only_draws_at_the_same_turn_and_kv_length() -> anyhow:
     Ok(())
 }
 
+fn surrender_worker(state: ManagedWorkflowState) -> anyhow::Result<WorkflowCheckpoint> {
+    state
+        .into_checkpoint()
+        .map_err(WorkflowMoveError::into_error)
+}
+
 #[test]
 fn promote_earlier_mixed_checkpoint_and_move_winner_under_pressure() -> anyhow::Result<()> {
     let store = pool(64)?;
@@ -585,14 +592,16 @@ fn promote_earlier_mixed_checkpoint_and_move_winner_under_pressure() -> anyhow::
     assert_eq!((selected.turn(), leaf.turn()), (2, 3));
     let io = || (counts.calls(), counts.reads());
     let before = io();
-    p.promote_checkpoint(&mut child, selected)?;
+    p.promote_checkpoint(&mut child, selected)
+        .map_err(WorkflowMoveError::into_error)?;
     let grandchild = p.fork_for_promotion(&child)?;
-    let stale = p.fork_for_promotion(&root)?.into_checkpoint()?;
+    let stale = surrender_worker(p.fork_for_promotion(&root)?)?;
     let live = store.live_page_counts()?;
     let pressure = hold_headroom(&scope, budget);
     let error = p.promote(&mut root, &child).unwrap_err();
     assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
-    p.promote_checkpoint(&mut root, child.into_checkpoint()?)?;
+    p.promote_checkpoint(&mut root, surrender_worker(child)?)
+        .map_err(WorkflowMoveError::into_error)?;
     assert_eq!(root.turn(), 2);
     assert_eq!(io(), before);
     assert_eq!(store.live_page_counts()?, live);
@@ -626,7 +635,7 @@ fn checkpoint_forks_outlive_the_writer_without_inheriting_promotion() -> anyhow:
     p.run_tensors(&mut parent, step_inputs(Some(1.), 1)?)?;
     let mut trial = p.fork_for_promotion(&parent)?;
     p.run_tensors(&mut trial, step_inputs(Some(2.), 1)?)?;
-    let saved = trial.into_checkpoint()?;
+    let saved = surrender_worker(trial)?;
     let live = pages.live_page_counts()?;
     // Identical bindings constructed independently do not prove package identity.
     let other = program(&owner)?;
@@ -647,7 +656,8 @@ fn checkpoint_forks_outlive_the_writer_without_inheriting_promotion() -> anyhow:
     check_output(&out, &[1., 2., 4.], 3)?;
     history(&right, &[1., 3.])?;
     // Only the original checkpoint retains the right to compete.
-    p.promote_checkpoint(&mut parent, saved)?;
+    p.promote_checkpoint(&mut parent, saved)
+        .map_err(WorkflowMoveError::into_error)?;
     history(&parent, &[1., 3.])?;
     let out = p.run_tensors(&mut right, step_inputs(Some(9.), 2)?)?;
     check_output(&out, &[1., 2., 9.], 4)?;
@@ -659,6 +669,90 @@ fn checkpoint_forks_outlive_the_writer_without_inheriting_promotion() -> anyhow:
 }
 
 #[test]
+fn refused_checkpoint_keeps_both_runs_under_host_pressure() -> anyhow::Result<()> {
+    let pages = pool(48)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(pages.clone()));
+    let budget = 8_u64 * 1024 * 1024;
+    let scope = ProcessorAllocationScope::standalone(budget);
+    let mut p = bind_program(&owner, &spec()?, scope.clone())?;
+    for surrender in [false, true] {
+        let mut parent = p.start(&[])?;
+        p.run_tensors(&mut parent, step_inputs(Some(1.), 1)?)?;
+        let mut trial = p.fork_for_promotion(&parent)?;
+        p.run_tensors(&mut trial, step_inputs(Some(2.), 1)?)?;
+        let prior = p.checkpoint(&trial)?;
+        let leaf = p.fork_for_promotion(&trial)?;
+        let saved = if surrender {
+            surrender_worker(trial)?
+        } else {
+            p.checkpoint(&trial)?
+        };
+        // Different draws and KV values at the same turn number.
+        p.run_tensors(&mut parent, step_inputs(Some(9.), 2)?)?;
+        let pressure = hold_headroom(&scope, budget);
+        let error = p.plan_checkpoint_fork(&saved, 0)?.fork().err().unwrap();
+        assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
+        let io = || (counts.calls(), counts.reads());
+        let before = io();
+        let live = pages.live_page_counts()?;
+        let refusal = p.promote_checkpoint(&mut parent, saved).unwrap_err();
+        assert!(refusal.to_string().contains("stale"), "{refusal:#}");
+        let (saved, cause) = refusal.into_parts();
+        assert!(cause.to_string().contains("stale"));
+        // Retrying cannot refresh the captured parent stamp.
+        let (saved, _) = p
+            .promote_checkpoint(&mut parent, saved)
+            .unwrap_err()
+            .into_parts();
+        let mut independent = saved.into_independent_state();
+        assert_eq!(io(), before);
+        assert_eq!(pages.live_page_counts()?, live);
+        assert_eq!((parent.turn(), independent.turn()), (2, 2));
+        drop(pressure);
+
+        assert!(p.fork_for_replay(&independent, &prior).is_err());
+        assert!(p.promote(&mut independent, &leaf).is_err());
+        let err = p.promote(&mut parent, &independent).unwrap_err();
+        assert!(err.to_string().contains("no parent"), "{err:#}");
+        history(&independent, &[1., 3.])?;
+        history(&parent, &[1., 10.])?;
+        let next = p.run_tensors(&mut independent, step_inputs(Some(4.), 1)?)?;
+        check_output(&next, &[1., 2., 4.], 3)?;
+        let next = p.run_tensors(&mut parent, step_inputs(Some(6.), 1)?)?;
+        check_output(&next, &[1., 9., 6.], 4)?;
+        history(&independent, &[1., 3., 7.])?;
+        history(&parent, &[1., 10., 16.])?;
+    }
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn refused_checkpoint_can_still_promote_to_its_exact_parent() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(12.try_into()?);
+    let mut program = program(&owner)?;
+    let mut parent = program.start(&[])?;
+    let mut other = program.start(&[])?;
+    let mut trial = program.fork_for_promotion(&parent)?;
+    program.run_tensors(&mut trial, step_inputs(Some(3.), 1)?)?;
+    let selected = surrender_worker(trial)?;
+    let (selected, reason) = program
+        .promote_checkpoint(&mut other, selected)
+        .unwrap_err()
+        .into_parts();
+    assert!(reason.to_string().contains("unrelated"), "{reason:#}");
+    assert_eq!(other.turn(), 0);
+    program
+        .promote_checkpoint(&mut parent, selected)
+        .map_err(WorkflowMoveError::into_error)?;
+    history(&parent, &[3.])?;
+    let next = program.run_tensors(&mut parent, step_inputs(Some(5.), 1)?)?;
+    check_output(&next, &[3., 5.], 2)?;
+    Ok(())
+}
+
+#[test]
 fn checkpoint_promotion_rejects_foreign_and_independent_zero_turns() -> anyhow::Result<()> {
     let owner = KvOwner::dense(12.try_into()?);
     let p = program(&owner)?;
@@ -666,24 +760,33 @@ fn checkpoint_promotion_rejects_foreign_and_independent_zero_turns() -> anyhow::
     let child = p.fork_for_promotion(&parent)?;
     let sibling = p.fork_for_promotion(&parent)?;
     let foreign = program(&owner)?;
-    let unrelated = p.fork(&child)?;
+    let unrelated = surrender_worker(p.fork(&child)?)?;
+    assert!(p.promote_checkpoint(&mut parent, unrelated).is_err());
+    let saved = p.checkpoint(&child)?;
+    let (saved, error) = foreign
+        .promote_checkpoint(&mut parent, saved)
+        .unwrap_err()
+        .into_parts();
     assert!(
-        p.promote_checkpoint(&mut parent, unrelated.into_checkpoint()?)
-            .is_err()
+        error.to_string().contains("foreign workflow state"),
+        "{error:#}"
     );
-    assert!(
-        foreign
-            .promote_checkpoint(&mut parent, p.checkpoint(&child)?)
-            .is_err()
-    );
+    assert_eq!(saved.turn(), 0);
     let grandchild = p.fork_for_promotion(&child)?;
-    p.promote_checkpoint(&mut parent, child.into_checkpoint()?)?;
+    p.promote_checkpoint(&mut parent, surrender_worker(child)?)
+        .map_err(WorkflowMoveError::into_error)?;
     assert_eq!(parent.turn(), 0);
-    for stale in [grandchild, sibling] {
-        assert!(
-            p.promote_checkpoint(&mut parent, stale.into_checkpoint()?)
-                .is_err()
-        );
+    for stale in [
+        saved,
+        surrender_worker(grandchild)?,
+        surrender_worker(sibling)?,
+    ] {
+        let (stale, cause) = p
+            .promote_checkpoint(&mut parent, stale)
+            .unwrap_err()
+            .into_parts();
+        assert!(cause.to_string().contains("stale"));
+        assert_eq!(stale.turn(), 0);
     }
     Ok(())
 }
