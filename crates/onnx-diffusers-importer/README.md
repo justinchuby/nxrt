@@ -567,6 +567,38 @@ Pass raw prompt text or explicit token rows in the same order as the base pipeli
 The output key `image` carries a video of shape [frames,3,height,width]
 in [0,1]. Choose the playback rate and container in the application.
 
+### Validate a distilled video adapter
+
+For the [four-step AnimateDiff-Lightning adapter](https://huggingface.co/ByteDance/AnimateDiff-Lightning),
+use a compatible SD base with an EulerDiscreteScheduler configured for
+`timestep_spacing="trailing"` and `beta_schedule="linear"`. Set the checkpoint's
+step count and guidance at import so the packaged inference metadata carries
+the intended defaults. This example assumes an 8× spatial VAE and a local
+Diffusers MotionAdapter directory with its configuration and weights.
+
+```sh
+nxrt import ./sd-base --motion-dir ./lightning-4step --package-dir waves \
+  --frames 16 --latent-height 40 --latent-width 64 --steps 4 --guidance-scale 1
+nxrt --profile-json waves.json generate waves "ocean waves breaking on black rocks" \
+  --noise waves.safetensors --fps 8 --output waves.mp4
+```
+
+To test an EP, add `--component-plugins routes.json` to the generation command.
+For a comparison with Diffusers, save the same unscaled Gaussian draw as
+FP32 `noise` with shape `[16, 4, 40, 64]`. Given a Diffusers tensor of shape
+`[1, 4, 16, 40, 64]`, use `latents[0].transpose(0, 1).contiguous()`.
+Each pipeline applies its own initial sigma. Matching seed numbers alone
+does not guarantee matching draws. Compare all frames at the intended
+resolution before tuning. A smaller grid can change the subject or produce
+abstract shapes even in the reference pipeline.
+
+To measure decoder cost, keep the 16-frame input fixed and vary
+`--output-frames`. To measure batching, keep the output count fixed and
+vary `--decode-batch-size`. The CLI's `workflow_ms` includes the first
+workflow execution and excludes model loading and MP4 encoding.
+
+### Standalone motion prediction
+
 Use `VideoUnet { batch, frames, height, width, tokens, compute }.import_motion(...)`
 on a combined `UNetMotionModel` component directory without extra text-time conditioning. Call `into_transformer()`
 to package the prediction as a standalone workflow. Supply FP32 `sample`
