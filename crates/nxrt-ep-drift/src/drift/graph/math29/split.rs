@@ -227,21 +227,28 @@ MAIN_FUNCTION($0) {{
     mm.run(lhs, rhs, dst);
   }}
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int i = ucl::GetLocalId<0>(); i < {AREA}; i += 128) {{
+  for (int i = ucl::GetLocalId<0>() * 4; i < {AREA}; i += 128 * 4) {{
     int row = row0 + i / {TILE};
-    int col = col0 + i % {TILE};
-    float v = float(tile[i]);
-    float u = float(tile[i+{AREA}]);
-    {add}
-    {body}
-    y[row * {width} + col] = {elem}(result);
+    int column = col0 + i % {TILE};
+    {elem}4 packed;
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {{
+      int col = column + d;
+      float v = float(tile[i+d]);
+      float u = float(tile[i+{AREA}+d]);
+      {add}
+      {body}
+      packed[d] = {elem}(result);
+    }}
+    reinterpret_cast<device packed_uint2*>(y)[(row * {width} + column) / 4] = as_type<uint2>(packed);
   }}
 }}
 "#,
                 other = width - offset
             );
             // SAFETY: complete tiles on both halves, validated Gemm
-            // dimensions and packed lengths. Each output has one writer.
+            // dimensions and packed lengths. Each complete tile row is
+            // a multiple of four. Packed stores only require word alignment.
             let result = unsafe {
                 builder.shader(
                     &source,

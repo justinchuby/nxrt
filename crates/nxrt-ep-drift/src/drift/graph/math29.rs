@@ -540,6 +540,8 @@ mod tests {
                 ("SwiGLU", false, false, [128, 128, 64]),
                 ("GeGLU", false, false, [64, 136, 128]),
                 ("SwiGLU", true, true, [64, 136, 128]),
+                ("GeGLU", true, false, [192, 136, 192]),
+                ("SwiGLU", true, false, [128, 128, 192]),
             ] {
                 let [rows, k, width] = dims;
                 let x = data(rows * k, 43);
