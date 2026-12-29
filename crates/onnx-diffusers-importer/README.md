@@ -614,7 +614,8 @@ limit. The packaged tokenizer lowercases and trims like the Diffusers
 The workflow encodes each prompt once. PixArt masks the padding of each
 row independently. For one Latte clip both rows use the positive prompt
 length in cross-attention after independent T5 encoding. On paired
-exports a guidance scale at or below one selects the positive prediction.
+exports a guidance scale at or below one skips negative text encoding,
+negative denoising and the guidance combination.
 Latte keeps the configured frame count. Use a directory as `--output`
 to save individual PNG frames.
 
@@ -856,8 +857,8 @@ divide into whole patches after VAE downsampling. The workflow crops
 positions once per request, before denoising.
 
 Import with `--guidance-scale` to enable a
-paired batch and per-request guidance. Values at or below 1 select the
-positive prediction while still evaluating both rows. Omit the flag at
+paired batch and per-request guidance. Values at or below 1 encode
+and denoise only the positive prompt. Omit the flag at
 import to encode and denoise only the positive row. This workflow accepts
 a seed or explicit noise and supports runtime `steps`. It has no image
 editing input.
@@ -916,6 +917,7 @@ and shares the result across images and steps. As with SD3, each request
 can set pixel dimensions within the position bank. Import fixes the
 guidance layout and token length (`--t5-tokens`, 2 to
 512, default 256). A paired export accepts runtime `--guidance-scale`.
+At or below 1 only the positive prompt is encoded and denoised.
 The workflow expects an unshifted VAE and accepts a seed or latent noise.
 
 For a standalone denoiser call `import_auraflow` on the transformer

@@ -74,6 +74,7 @@ impl RegisterFlow {
         }
         let mut g = GraphBuilder::new(limits);
         let RasterInputs {
+            batch,
             attention,
             positions,
             x,
@@ -89,12 +90,19 @@ impl RegisterFlow {
             &self.context,
             &self.output,
         )?;
-        let t = g.input("timestep", F, vec![grid.batch.into()])?;
+        let t = g.input("timestep", F, vec![batch])?;
         let op = &mut g.ops();
         let (mut image, restore) = grid.embed_positions(op, x, positions)?;
         let text = self.context.forward(op, text)?;
         let regs = read_parameter(op, &self.registers, F)?;
-        let regs = if grid.batch == 1 {
+        let regs = if spatial {
+            let rows = op.shape(&t)?;
+            let dims = super::super::policy::concatenate_dims(
+                op,
+                &[(&rows).into(), Input::Ints(&[*n as i64, d as i64])],
+            )?;
+            op.onnx("Expand", &[(&regs).into(), (&dims).into()], &[])?
+        } else if grid.batch == 1 {
             regs
         } else {
             op.onnx(

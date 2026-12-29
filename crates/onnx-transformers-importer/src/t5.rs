@@ -65,7 +65,7 @@ pub fn import_encoder_decoder_checkpoint(
         &options,
         &source,
         admission.clone(),
-        NonZeroUsize::MIN,
+        Some(NonZeroUsize::MIN),
     )?;
     let mut decoder = module.build_t5_decoder_with_options(
         options.context_limit,
@@ -102,19 +102,19 @@ pub fn import_t5_encoder_checkpoint(
     import_t5_encoder_batch(directory, admission, options, NonZeroUsize::MIN)
 }
 
-/// Build one T5 encoder for a fixed number of independent prompts.
+/// Build a T5 encoder for independent prompts. None selects a symbolic batch.
 pub fn import_t5_encoder_batch(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    batch: NonZeroUsize,
+    batch: impl Into<Option<NonZeroUsize>>,
 ) -> Result<ImportedT5Encoder> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let resolve = prepare_family(&bytes, options.context_limit, Family::Encoder)?;
     let source = open_source(directory, admission.clone())?;
     let (definition, _) = resolve(&source)?;
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)?;
-    build_encoder(&module, &options, &source, admission, batch)
+    build_encoder(&module, &options, &source, admission, batch.into())
 }
 
 fn open_source(
@@ -134,7 +134,7 @@ fn build_encoder(
     options: &ImportOptions,
     source: &AdmittedSafeTensors,
     admission: Arc<dyn ExternalMappingAdmission>,
-    batch: NonZeroUsize,
+    batch: Option<NonZeroUsize>,
 ) -> Result<ImportedT5Encoder> {
     let mut encoder = module.build_token_batch(
         batch,

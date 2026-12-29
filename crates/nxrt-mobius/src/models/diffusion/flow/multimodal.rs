@@ -38,7 +38,7 @@ impl MultimodalFlow {
     }
     fn predict(&self, limits: Limits, spatial: bool) -> Result<Graph> {
         let grid = &self.grid;
-        let b = grid.batch;
+
         let d = grid.width;
         let bad = || invalid("invalid caption block schedule");
         if self.blocks.is_empty() {
@@ -46,6 +46,7 @@ impl MultimodalFlow {
         }
         let mut g = GraphBuilder::new(limits);
         let RasterInputs {
+            batch,
             attention,
             positions,
             x,
@@ -63,9 +64,9 @@ impl MultimodalFlow {
         let pool = g.input(
             "pooled_projections",
             F,
-            vec![b.into(), self.pooled_width.into()],
+            vec![batch, self.pooled_width.into()],
         )?;
-        let t = g.input("timestep", F, vec![b.into()])?;
+        let t = g.input("timestep", F, vec![batch])?;
         let op = &mut g.ops();
         let (mut image, restore) = grid.embed_positions(op, x, positions)?;
         let mut text = self.context.forward(op, text)?;
@@ -148,6 +149,7 @@ impl MultimodalFlow {
 }
 
 pub(super) struct RasterInputs {
+    pub batch: nxrt_ir::Dim,
     pub attention: JointAttention,
     pub x: Value,
     pub text: Value,
@@ -199,7 +201,12 @@ pub(super) fn raster_inputs(
         width: (d / heads) as i64,
     };
 
-    let mut dims = vec![b.into(), grid.channels.into(), h.into(), w.into()];
+    let batch = if spatial {
+        g.symbol("batch")?
+    } else {
+        b.into()
+    };
+    let mut dims = vec![batch, grid.channels.into(), h.into(), w.into()];
     let positions = if spatial {
         dims[2] = g.symbol("height")?;
         dims[3] = g.symbol("width")?;
@@ -212,9 +219,10 @@ pub(super) fn raster_inputs(
     let text = g.input(
         "encoder_hidden_states",
         F,
-        vec![b.into(), text_tokens.into(), context.input_width().into()],
+        vec![batch, text_tokens.into(), context.input_width().into()],
     )?;
     Ok(RasterInputs {
+        batch,
         attention,
         x,
         text,

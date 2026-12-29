@@ -92,7 +92,7 @@ pub fn import_ddim(
         [("noise_pred", "prediction")],
     );
     let wf = wf
-        .step(first_order_loop(prediction, None)?)
+        .step(first_order_loop(prediction, None, None)?)
         .step(invoke("pixels", [("x", "state")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
     Ok(model

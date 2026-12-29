@@ -802,7 +802,7 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             &[],
-            1,
+            Some(1),
         )
     }
 
@@ -818,7 +818,7 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             &[],
-            1,
+            Some(1),
         )
     }
 
@@ -836,20 +836,22 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             media,
-            1,
+            Some(1),
         )
     }
 
     /// Build independent token rows with a shared sequence extent. Restrict
     /// batching to dense attention encoders whose positions broadcast across rows.
+    /// Pass None for a symbolic batch shared by token IDs and masks.
     pub fn build_token_batch(
         &self,
-        batch: std::num::NonZeroUsize,
+        batch: impl Into<Option<std::num::NonZeroUsize>>,
         ports: EncoderRequestPorts,
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
     ) -> Result<BuiltEncoderModel> {
-        if batch.get() > 1
+        let batch = batch.into().map(std::num::NonZeroUsize::get);
+        if batch != Some(1)
             && (!matches!(self.def.head, EncoderHead::HiddenStates { .. })
                 || self.def.per_layer_input.is_some()
                 || self.def.first_layer_convolution.is_some()
@@ -868,7 +870,7 @@ impl NonCausalEncoder {
             context_limit,
             limits,
             &[],
-            batch.get(),
+            batch,
         )
     }
 
@@ -879,7 +881,7 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
         media: &[MediaPlaceholder<'_>],
-        batch: usize,
+        batch: Option<usize>,
     ) -> Result<BuiltEncoderModel> {
         let _ = self.max_inline_bytes;
         if ports.token_type_ids && self.def.token_types.is_none() {
@@ -908,8 +910,14 @@ impl NonCausalEncoder {
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
-        let token_shape = vec![batch.into(), seq_sym];
-        let batch = i64::try_from(batch).map_err(|_| bad("encoder batch exceeds int64"))?;
+        let rows = match batch {
+            Some(n) => n.into(),
+            None => graph.symbol("batch")?,
+        };
+        let token_shape = vec![rows, seq_sym];
+        // A zero reshape dimension copies axis zero from the projection.
+        let batch =
+            i64::try_from(batch.unwrap_or(0)).map_err(|_| bad("encoder batch exceeds int64"))?;
         let (seq_port, raw_embeds) = match sequence_source {
             nxrt_metadata::SequenceInputKind::TokenIds => {
                 let ids = graph.input("input_ids", DataType::Int64, token_shape.clone())?;

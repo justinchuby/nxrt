@@ -401,6 +401,40 @@ fn cfg_rows(op: &mut OpBuilder<'_>, scale: &Value, prompts: Input<'_>) -> Result
     Ok((enabled, indices))
 }
 
+/// Select one positive row or both negative-first rows before running
+/// independent encoders. Each input may use a different sequence length.
+pub fn caption_groups(limits: Limits, inputs: &[(&str, usize)]) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let scale = g.input("scale", F, vec![])?;
+    let (enabled, indices) = cfg_rows(&mut g.ops(), &scale, Input::I64(1))?;
+    g.output("enabled", &enabled)?;
+    for &(name, len) in inputs {
+        let ids = g.input(name, DataType::Int64, vec![2usize.into(), len.into()])?;
+        let active = g
+            .ops()
+            .onnx("Gather", &[(&ids).into(), (&indices).into()], &[])?;
+        g.output(&format!("active_{name}"), &active)?;
+    }
+    g.finish()
+}
+
+/// Map independent encoder rows to a consecutive group of images per row.
+pub fn conditioning_rows(
+    op: &mut OpBuilder<'_>,
+    source: &Value,
+    stride: Input<'_>,
+) -> Result<Value> {
+    let size = op.shape(source)?;
+    let count = column(op, &size, 0)?;
+    let rows = op.onnx("Mul", &[(&count).into(), stride], &[])?;
+    let positions = op.onnx(
+        "Range",
+        &[Input::I64(0), (&rows).into(), Input::I64(1)],
+        &[],
+    )?;
+    op.onnx("Div", &[(&positions).into(), stride], &[])
+}
+
 /// Select active rows from paired token and global contexts before sampling.
 pub fn select_context(limits: Limits) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
@@ -511,15 +545,7 @@ pub fn guidance_rows(
         }
     };
     let mut op = g.ops();
-    let size = op.shape(&indices)?;
-    let count = column(&mut op, &size, 0)?;
-    let rows = op.mul(&count, &stride)?;
-    let positions = op.onnx(
-        "Range",
-        &[Input::I64(0), (&rows).into(), Input::I64(1)],
-        &[],
-    )?;
-    let mapping = op.div(&positions, &stride)?;
+    let mapping = conditioning_rows(&mut op, &indices, (&stride).into())?;
     g.output("conditioning_rows", &mapping)?;
     let mut op = g.ops();
     let tokens = op.onnx("Gather", &[(&ids).into(), (&indices).into()], &[])?;
@@ -864,6 +890,23 @@ mod tests {
                 previous.copy_from_slice(&row[3..]);
             }
             assert_eq!(previous, [1., 0.]);
+        }
+    }
+
+    #[test]
+    fn caption_groups_select_the_positive_suffix_before_each_encoder() {
+        let mut graph = session(caption_groups(LIMITS, &[("short", 2), ("long", 3)]).unwrap());
+        let short = Tensor::from_i64(&[2, 2], &[0, 1, 2, 3]).unwrap();
+        let long = Tensor::from_i64(&[2, 3], &[4, 5, 6, 7, 8, 9]).unwrap();
+        for (scale, rows) in [(4., 2), (1., 1), (-1., 1), (1.01, 2)] {
+            let scale = Tensor::from_f32(&[], &[scale]).unwrap();
+            let out = graph
+                .run(&[("scale", &scale), ("short", &short), ("long", &long)])
+                .unwrap();
+            assert_eq!(out[1].shape, [rows, 2]);
+            assert_eq!(out[2].shape, [rows, 3]);
+            assert_eq!(out[1].to_vec_i64(), [0, 1, 2, 3][4 - 2 * rows..]);
+            assert_eq!(out[2].to_vec_i64(), [4, 5, 6, 7, 8, 9][6 - 3 * rows..]);
         }
     }
 
