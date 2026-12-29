@@ -10,25 +10,82 @@ for research. Do not use it for safety decisions.
 
 ## Reproduce
 
-Use the CLI and [Python extension](../../crates/nxrt-python/) built from
-the same checkout. Run from the repository root in a Python 3.12 environment.
-The optional check needs the Transformers model weights as well as its processor.
+Use the CLI and [Python extension](../../crates/nxrt-python/) from the same
+checkout, built with the default Python features. Run from the repository root.
+Fetch the source once with the Hugging Face CLI. Import runs locally in Rust.
 
 ```sh
-python -m pip install transformers==5.27.1 torch numpy "onnx>=1.24" xarray scipy h5py h5netcdf pillow matplotlib imageio-ffmpeg pytest
 hf download weathernext-community/weathernext2-mini --revision d6dc14db73874d36285b9cfd34c4e1fd8723605c --local-dir mini
+nxrt import mini --package-dir forecast
+```
+
+Move the entire `forecast` directory to the inference machine. The package
+contains the graph, weights, fixed mesh mask, field transforms and generation
+defaults. The mask is external ONNX initializer data, mapped with the weights
+once per session. Keep the default weight export for a standalone package.
+`--exclude-weights` creates references that require the original backing files.
+
+The Python runtime needs nxrt and NumPy. This example uses xarray and a NetCDF
+reader for physical observations. The last two commands render the video.
+
+```sh
+python -m pip install numpy xarray scipy h5py h5netcdf
 curl -fL 'https://storage.googleapis.com/dm_graphcast/weathernext2/dataset/source-hres_forecast_init-2024-10-07%2000%3A00%3A00_res-1.0_levels-13_steps-01.nc' -o hres.nc
+python examples/weathernext2/forecast.py forecast hres.nc fields.npz --steps 17 --seed 0
+python -m pip install pillow matplotlib imageio-ffmpeg
 curl -fL https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_land.geojson -o land.json
-nxrt import mini -o mini/model.onnx
-python examples/weathernext2/forecast.py mini hres.nc mini/model.onnx fields.npz --check
 python examples/weathernext2/render.py fields.npz land.json milton.mp4
 ```
 
-The importer reads local config and SafeTensors directly. Keep the source files
-immutable beside the loose graph. Use `--package-dir forecast` instead to copy
-the backing file once and pass `forecast/portable/model.onnx` to the script.
-Keep the matching feature extractor files, including `attention_mask.safetensors`,
-available separately for both modes.
+## Application IO
+
+```python
+import nxrt
+from examples.weathernext2.forecast import initial_state
+
+session = nxrt.ForecastSession("forecast")
+spec = session.describe()
+print(spec["application"]["inputs"]["state"]["temperature"])
+print(spec["application"]["parameters"])
+state, first, lat, lon = initial_state(spec, "hres.nc")
+result = session.run(
+    state, seconds_since_epoch=first.tolist(), steps=2, members=2, seed=42,
+    outputs=["2m_temperature", "mean_sea_level_pressure"], last_only=True,
+)
+print(result["2m_temperature"].shape)  # (1, 1, 2, 181, 360)
+```
+
+Use FP32 arrays in the checkpoint's physical units (temperature in K, pressure
+in Pa, wind in m/s). Supply every `state` field listed by `describe()`. The
+regular grid runs south to north, then east from 0° without duplicating 360°.
+Pressure levels follow `pressure_levels_hpa` in order.
+
+| Argument | Shape or meaning |
+| --- | --- |
+| Dynamic state | [batch, history, (pressure levels), height, width], oldest first |
+| Static state | [height, width] shared by all conditions and members |
+| `seconds_since_epoch` | One UTC Unix second per condition for the **first prediction**, six hours after the latest input |
+| `forcings` | Alternative to timestamps. Supply all physical clock fields for both history and forecast, [batch, history + steps] for year and [batch, history + steps, width] for local day |
+| `steps`, `members` | Positive runtime counts. Both public checkpoints default to one step and one member |
+| `noise` | Optional [steps, batch, members, noise_channels] standard normal draws. Omit `seed` when supplying them |
+| `seed` | Defaults to zero. Use explicit noise for cross-framework comparison because generators differ |
+| `outputs` | Unique names from `spec["application"]["outputs"]`. Omit for all variables |
+| `last_only` | Retain just the final prediction, keeping the leading time axis at length one |
+
+Results have axes [published steps, batch, members, (pressure levels), height,
+width]. Member varies fastest within each initial condition on the graph.
+For this sample the history is October 6 at 18 UTC and October 7 at 00 UTC.
+The first prediction is October 7 at 06 UTC. A two-step final result is
+valid at 12 UTC. Each call starts from the supplied state.
+
+nxrt fills missing sea temperatures before normalization and restores the
+missing mask in physical outputs. Each intermediate step updates the previous
+physical field with its scaled residual and shifts normalized history. Static
+planes stay in place. Selection avoids decoding unrequested diagnostics and
+retaining unrequested frames. The network still produces its joint prediction
+tensor and all fields needed for feedback. There is no feedback after the final
+step. For large ensembles, split explicit noise along the member axis to bound
+the graph batch size.
 
 ## Full-resolution inputs
 
@@ -45,21 +102,16 @@ message tensor is 9.57 GB. Peak memory depends on provider scheduling,
 temporary buffers and retained allocations. The Mini example above targets
 machines that cannot fit the full graph.
 
-## Contract
+## Low-level interface and verification
 
-The graph performs one normalized forecast step. It takes FP32 `grid_features`
-[B,C,lat,lon], FP32 `global_features` [B,G], FP32 `noise` [B,Z] and the shared
-boolean `attention_mask` [blocks,1,width,3×width]. It returns FP32 `prediction`
-[B,targets,lat,lon]. Grid, geometry, levels and channel order come from the
-checkpoint. B is symbolic. Each ensemble member needs its own draw.
-
-The feature extractor handles field ordering, time-dependent forcings, missing
-values, physical units and history updates. nxrt executes all neural network
-steps. Only `--check` also runs the Transformers network for step one.
-The check reports normalized errors including the count outside elementwise
-atol=rtol=0.001. It gates relative L2 below 0.0001 and maximum absolute
-error below 0.01 for this Mini case. These are numerical regression checks,
-not estimates of meteorological skill.
+`nxrt import mini -o step.onnx` retains the original normalized interface.
+Keep its source weights alongside the loose graph. It accepts FP32
+`grid_features` [B,C,H,W], `global_features` [B,G], `noise` [B,Z] and a
+shared boolean `attention_mask` [blocks,1,width,3×width]. The packaged graph
+binds that mask internally. Both return normalized FP32 `prediction`
+[B,targets,H,W]. Mini uses 180 grid channels and 101 target planes. The
+full checkpoint uses 184 and 103. Both have six global features and 32
+noise channels. The leading axis B is dynamic.
 
 The renderer uses the first member. Colors show 10 m wind speed. Tracers
 illustrate direction. L marks the lowest sea level pressure grid cell within
@@ -67,9 +119,15 @@ illustrate direction. L marks the lowest sea level pressure grid cell within
 tracker. The display interpolates wind fields, sampled minima and positions
 between six-hour outputs. The renderer is specific to this grid and case.
 
-For an offline parity test with a random, tiny padded mesh and batch sizes
-one and two, run `python -m pytest examples/weathernext2/test_forecast.py`.
-Set `NXRT_BIN` to the built executable if it is not on PATH.
+For a separate development check, install the reference dependencies in
+a test environment with the extension and NetCDF dependencies. Set `NXRT_BIN`
+to the built CLI if necessary. The test covers the loose graph and compares
+two steps, two initial conditions and two ensemble members to Transformers.
+
+```sh
+python -m pip install transformers==5.27.1 torch "onnx>=1.24" pytest
+python -m pytest examples/weathernext2/test_forecast.py
+```
 
 Model credit: Google DeepMind and Google Research, community Transformers
 conversion by Hugging Face, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

@@ -1,7 +1,7 @@
 //! Resolve the data-only Transformers WeatherNext 2 forecast checkpoint.
 use crate::{
-    ComponentArtifact, Roles, TensorBinding, bind_component, family_registry::FamilyRegistration,
-    open_checkpoint_weights,
+    ComponentArtifact, Roles, TensorBinding, bind_component_files,
+    family_registry::FamilyRegistration, open_checkpoint_weights,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("weathernext2").with_export(export);
+mod package;
 const F: DataType = DataType::Float32;
 
 #[derive(Deserialize)]
@@ -55,6 +56,7 @@ struct Config {
     forcing_variables: Vec<String>,
     pressure_levels: Vec<u32>,
     num_input_timesteps: usize,
+    time_step_hours: Option<u32>,
     sigmoid_shifted_outputs: Option<BTreeMap<String, f32>>,
 }
 
@@ -63,24 +65,57 @@ fn export(
     admission: Arc<dyn ExternalMappingAdmission>,
     limits: Limits,
     bytes: &[u8],
-    artifact: Option<&str>,
+    target: crate::ExportTarget<'_>,
 ) -> Result<crate::CheckpointExport> {
     let cfg: Config = serde_json::from_slice(bytes).context(
         "read WeatherNext 2 config.json, supply the original Transformers forecast config",
     )?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let network = cfg.bind(&source)?;
-    let graph = network
+    let mut graph = network
         .build(limits)
         .context("build WeatherNext 2 normalized forecast graph")?;
-    let (component, weights) = bind_component(
+    let mut files = source.keyed_files();
+    let program = if matches!(target, crate::ExportTarget::Package(_)) {
+        let program = package::program(directory, &cfg)?;
+        let mask = AdmittedSafeTensors::open(
+            directory,
+            nxrt_loader::SafeTensorsLayout::Single("attention_mask.safetensors"),
+            1,
+            admission.clone(),
+        )
+        .context("package requires attention_mask.safetensors from the same checkpoint")?;
+        let index = graph
+            .inputs()
+            .iter()
+            .position(|&id| graph.value(id).name.as_deref() == Some("attention_mask"))
+            .context("missing mesh mask port")?;
+        let id = graph.remove_input(index);
+        let dims = nxrt_ir::as_static_shape(graph.value(id).shape())
+            .context("mesh mask must have fixed geometry")?;
+        graph.set_initializer(
+            id,
+            nxrt_ir::WeightRef::Unresolved {
+                dtype: DataType::Bool,
+                dims,
+            },
+        );
+        files.extend(mask.keyed_files());
+        Some(program)
+    } else {
+        None
+    };
+    let (component, weights) = bind_component_files(
         "forecast",
         ComponentArtifact::from_graph(graph),
-        &source,
+        &files,
         admission,
     )?;
     let graph = component.into_parts().0;
-    let metadata = artifact.map(|name| metadata(&graph, name)).transpose()?;
+    let metadata = target
+        .artifact()
+        .map(|name| metadata(&graph, name, program))
+        .transpose()?;
     Ok(crate::CheckpointExport {
         graph,
         weights,
@@ -408,7 +443,11 @@ impl Config {
 }
 
 /// Declare a stateless step. The shared mesh mask has no ensemble axis.
-fn metadata(graph: &Graph, artifact: &str) -> Result<nxrt_metadata::InferenceMetadata> {
+fn metadata(
+    graph: &Graph,
+    artifact: &str,
+    program: Option<nxrt_metadata::schema::GridForecast>,
+) -> Result<nxrt_metadata::InferenceMetadata> {
     use nxrt_metadata::{
         BatchLayout, ComponentPorts, MetadataBuilder, WorkflowBuilder, WorkflowEmitMode,
         WorkflowOutputRole,
@@ -423,7 +462,15 @@ fn metadata(graph: &Graph, artifact: &str) -> Result<nxrt_metadata::InferenceMet
             .name
             .clone()
             .context("forecast graph input missing name")?;
-        let contract = tensor_contract(graph, id, BatchLayout::Shared)?;
+        let contract = tensor_contract(
+            graph,
+            id,
+            if name == "attention_mask" {
+                BatchLayout::Shared
+            } else {
+                BatchLayout::RequestAligned { axis: 0 }
+            },
+        )?;
         builder = builder.application_input(&name, &name, contract.clone());
         ports.inputs.insert(name.clone(), contract);
         inputs.insert(name.clone(), name);
@@ -432,7 +479,7 @@ fn metadata(graph: &Graph, artifact: &str) -> Result<nxrt_metadata::InferenceMet
         .outputs()
         .first()
         .context("missing forecast prediction")?;
-    let contract = tensor_contract(graph, id, BatchLayout::Shared)?;
+    let contract = tensor_contract(graph, id, BatchLayout::RequestAligned { axis: 0 })?;
     ports.outputs.insert("prediction".into(), contract.clone());
     let flow = builder
         .onnx_component("forecast", artifact, ports)
@@ -444,7 +491,14 @@ fn metadata(graph: &Graph, artifact: &str) -> Result<nxrt_metadata::InferenceMet
         )
         .emit("prediction", "result", WorkflowEmitMode::Replace)
         .build()?;
-    Ok(MetadataBuilder::new().workflow(flow).build()?)
+    let mut builder = MetadataBuilder::new().workflow(flow);
+    if let Some(forecast) = program {
+        builder = builder.preprocessing(nxrt_metadata::schema::PreprocessingSpec {
+            forecast: Some(forecast),
+            ..Default::default()
+        });
+    }
+    Ok(builder.build()?)
 }
 
 fn validate_indices(

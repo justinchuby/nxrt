@@ -43,6 +43,8 @@ mod dlpack;
 #[cfg(feature = "eager")]
 mod eager;
 #[cfg(feature = "genai")]
+mod forecast;
+#[cfg(feature = "genai")]
 mod genai;
 #[cfg(feature = "genai")]
 mod thread_owned;
@@ -1510,14 +1512,14 @@ fn node_args(py: Python<'_>, metas: &[IoMeta]) -> PyResult<Py<PyList>> {
     Ok(list.unbind())
 }
 
-/// Convert a numpy array (any feed value) into an nxrt [`Tensor`], with
-/// actionable errors for unsupported dtypes or unreadable buffers.
+/// Keep the immutable contiguous snapshot alive through tensor construction.
+/// Avoid another full-size staging vector for large physical input fields.
 fn numpy_array_parts(
-    py: Python<'_>,
+    _py: Python<'_>,
     np: &Bound<'_, PyModule>,
     input_name: &str,
     value: &Bound<'_, PyAny>,
-) -> PyResult<(DataType, Vec<usize>, Vec<u8>)> {
+) -> PyResult<(DataType, Vec<usize>, Py<PyBytes>)> {
     // Force a C-contiguous array so `tobytes()` yields row-major little-endian
     // storage regardless of the caller's array flags (copies only if needed).
     let arr = np
@@ -1550,9 +1552,7 @@ fn numpy_array_parts(
         .extract()?;
 
     let bytes_obj = arr.call_method0("tobytes")?;
-    let bytes = bytes_obj.cast::<PyBytes>()?.as_bytes().to_vec();
-
-    let _ = py;
+    let bytes = bytes_obj.cast_into::<PyBytes>()?.unbind();
     Ok((dtype, shape, bytes))
 }
 
@@ -1564,7 +1564,7 @@ fn numpy_to_tensor(
     value: &Bound<'_, PyAny>,
 ) -> PyResult<Tensor> {
     let (dtype, shape, bytes) = numpy_array_parts(py, np, input_name, value)?;
-    Tensor::from_raw(dtype, shape.clone(), &bytes).map_err(|e| {
+    Tensor::from_raw(dtype, shape.clone(), bytes.bind(py).as_bytes()).map_err(|e| {
         PyValueError::new_err(format!(
             "input {input_name:?}: failed to build a {} tensor of shape {shape:?}: {e}",
             onnx_type_string(dtype)
@@ -2008,6 +2008,8 @@ fn nxrt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     eager::register(m)?;
     #[cfg(feature = "genai")]
     genai::register(m)?;
+    #[cfg(feature = "genai")]
+    m.add_class::<forecast::ForecastSession>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(get_available_providers, m)?)?;
     m.add_function(wrap_pyfunction!(_dlpack_import_data_ptr, m)?)?;

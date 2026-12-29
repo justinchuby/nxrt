@@ -9,12 +9,11 @@ in ``test_conformance.py``.
 from __future__ import annotations
 
 import numpy as np
+import nxrt
 import onnx
 import onnx.helper as oh
 import pytest
 from onnx import TensorProto
-
-import nxrt
 
 
 def _single_op_model(op_type: str, dtype: int, shape, opset: int = 17,
@@ -130,25 +129,7 @@ DTYPES = [
     (TensorProto.BOOL, np.bool_),
 ]
 
-# The CPU EP's `Cast` kernel — the only dtype-agnostic passthrough available in
-# this iteration — implements these source dtypes. The binding itself maps every
-# dtype in DTYPES; f16/uint64 below are limited by *kernel* coverage, not the
-# binding (asserted separately in ``test_dtype_unsupported_by_cpu_ep_*``).
-CAST_SUPPORTED = [
-    (TensorProto.FLOAT, np.float32),
-    (TensorProto.DOUBLE, np.float64),
-    (TensorProto.INT8, np.int8),
-    (TensorProto.INT16, np.int16),
-    (TensorProto.INT32, np.int32),
-    (TensorProto.INT64, np.int64),
-    (TensorProto.UINT8, np.uint8),
-    (TensorProto.UINT16, np.uint16),
-    (TensorProto.UINT32, np.uint32),
-    (TensorProto.BOOL, np.bool_),
-]
-
-
-@pytest.mark.parametrize("onnx_dt,np_dt", CAST_SUPPORTED)
+@pytest.mark.parametrize("onnx_dt,np_dt", DTYPES)
 def test_dtype_roundtrip_via_identity(onnx_dt, np_dt):
     """``Cast`` to the same dtype is a supported identity that exercises the full
     numpy->tensor->numpy path for the dtypes the CPU EP's Cast kernel handles."""
@@ -161,25 +142,6 @@ def test_dtype_roundtrip_via_identity(onnx_dt, np_dt):
     (y,) = sess.run(None, {"X": x})
     assert y.dtype == np_dt
     np.testing.assert_array_equal(y, x)
-
-
-@pytest.mark.parametrize("onnx_dt,np_dt", [
-    (TensorProto.FLOAT16, np.float16),
-    (TensorProto.UINT64, np.uint64),
-])
-def test_dtype_accepted_by_binding_but_unimplemented_kernel(onnx_dt, np_dt):
-    """The binding *accepts* these numpy dtypes (numpy->Tensor succeeds); the CPU
-    EP's Cast kernel does not yet consume them, so the error names the op and the
-    dtype rather than being a binding-level TypeError. Documents a runtime gap,
-    not a binding bug."""
-    model = _single_op_model("Cast", onnx_dt, [2, 3], to=onnx_dt)
-    sess = nxrt.InferenceSession(model)
-    x = np.arange(6, dtype=np_dt).reshape(2, 3)
-    with pytest.raises(Exception) as ei:
-        sess.run(None, {"X": x})
-    # It reached the kernel (binding conversion worked) and the message is
-    # actionable: it names Cast and the offending dtype.
-    assert "Cast" in str(ei.value)
 
 
 def test_noncontiguous_input_is_handled():
@@ -254,8 +216,17 @@ def test_unsupported_numpy_dtype_is_typeerror():
     assert "complex64" in str(ei.value)
 
 
+def test_mean_variance_normalization():
+    x = np.arange(8, dtype=np.float32).reshape(1, 2, 2, 2)
+    model = _single_op_model("MeanVarianceNormalization", TensorProto.FLOAT, x.shape)
+    (result,) = nxrt.InferenceSession(model).run(None, {"X": x})
+    axes = (0, 2, 3)
+    expected = (x - x.mean(axis=axes, keepdims=True)) / x.std(axis=axes, keepdims=True)
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
 def test_unsupported_op_is_actionable():
-    op = "MeanVarianceNormalization"
+    op = "UnsupportedOperatorForBindingTest"
     model = _single_op_model(op, TensorProto.FLOAT, [1, 2, 2, 2])
     with pytest.raises(ValueError) as ei:
         sess = nxrt.InferenceSession(model)

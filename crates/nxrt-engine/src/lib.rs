@@ -32,6 +32,7 @@ pub use nxrt_ir::packed_arithmetic::ArithmeticPreference;
 mod model_load_control;
 pub use model_load_control::{ModelLoadCancelled, ModelLoadControl, ModelLoadPhase};
 pub mod fim;
+pub mod forecast;
 pub mod gbnf;
 pub mod indentation;
 mod json_prefix;

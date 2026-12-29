@@ -34,6 +34,9 @@ pub struct PipelineSpec {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreprocessingSpec {
+    /// Ordered physical fields, temporal feedback and dynamic ensemble defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<GridForecast>,
     /// Fixed token matrices keyed by workflow application input.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub text: BTreeMap<String, TextTokenization>,
