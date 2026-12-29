@@ -557,7 +557,23 @@ MAIN_FUNCTION($0) {
             assert!(result[..bytes - offset].iter().all(|&byte| byte == 18));
             assert!(result[bytes - offset..].iter().all(|&byte| byte == 22));
         }
+        // Another importer borrows a different offset in the live slab.
+        // Its binding must survive the first importer's release.
+        let peer = device.import(backing)?;
+        device.execute(&[Dispatch {
+            executable: &graph,
+            inputs: &[mapped.span(0..bytes)?, peer.span(bytes..2 * bytes)?],
+            outputs: &[output.span(0..bytes)?],
+        }])?;
+        assert!(output.host_bytes()?.iter().all(|&byte| byte == 18));
         drop(mapped);
+        device.execute(&[Dispatch {
+            executable: &graph,
+            inputs: &[peer.span(bytes..2 * bytes)?, peer.span(bytes..2 * bytes)?],
+            outputs: &[output.span(0..bytes)?],
+        }])?;
+        assert!(output.host_bytes()?.iter().all(|&byte| byte == 22));
+        drop(peer);
         let mapped = device.import(backing)?;
         device.execute(&[Dispatch {
             executable: &graph,
