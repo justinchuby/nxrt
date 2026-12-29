@@ -14,7 +14,7 @@ pub(crate) async fn fork_session(
     AxumPath(source_id): AxumPath<String>,
     ApiJson(request): ApiJson<SessionForkRequest>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let id = conversation::fork_session(
+    let (id, _) = conversation::fork_session(
         &state.runtime,
         &source_id,
         nxrt_engine::SessionPosition::new(request.position),

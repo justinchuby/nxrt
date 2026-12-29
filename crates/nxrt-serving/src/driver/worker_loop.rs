@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::image_generation::ProducedImage;
 use crate::lease::ModelSessionPlacement;
 use crate::metrics::GenerationMetrics;
-use crate::worker::SessionPlacement;
+use crate::worker::CommittedSession;
 use crate::world_model::{ProducedTensor, ProducedWorldOutput};
 
 use super::*;
@@ -772,6 +772,32 @@ pub(super) fn route_continuous_events(
     }
 }
 
+/// Both imports and local forks reserve a slot before creating a private
+/// session. Publication is the only point that makes the slot permanent.
+/// A failed close must keep its charge until the worker is unloaded.
+fn finish_publication(
+    engine: &mut Engine,
+    committed: CommittedSession,
+    session: nxrt_engine::SessionId,
+    result: anyhow::Result<SessionPublication>,
+) -> anyhow::Result<SessionPublication> {
+    match result {
+        Ok(receipt) => {
+            committed.persist();
+            Ok(receipt)
+        }
+        Err(refusal) => {
+            if let Err(close) = engine.close_session(session) {
+                committed.persist();
+                return Err(close.context(format!(
+                    "session publication refused ({refusal:#}). Could not close unpublished session {session}, reload the destination worker before retrying"
+                )));
+            }
+            Err(refusal)
+        }
+    }
+}
+
 pub(super) fn publish_slot_completion(
     engine: &Engine,
     completion: &mut Option<crate::slots::SlotExecution>,
@@ -904,7 +930,7 @@ pub(super) fn handle_driver_command(
             if response.is_closed() {
                 return;
             }
-            let result = (|| -> anyhow::Result<()> {
+            let result = (|| {
                 let owner = source.binding().placement();
                 let (committed, child) = match &source {
                     ForkSource::Live(_, boundary) => {
@@ -924,23 +950,21 @@ pub(super) fn handle_driver_command(
                         (reservation.commit()?, cut.fork(engine)?)
                     }
                 };
-                let placement = SessionPlacement::new(owner.worker, child, owner.instance());
-                let binding =
-                    ModelSessionPlacement::new(source.binding().model().clone(), placement);
-
-                // Keep the final cancellation check and publication together.
-                // A late disconnect cannot roll back a visible binding.
-                let Err(refusal) = slot.publish(binding, || response.is_closed()) else {
-                    committed.persist();
-                    return Ok(());
-                };
-                if let Err(error) = engine.close_session(child) {
-                    committed.persist();
-                    return Err(error.context(format!(
-                        "could not retire unpublished fork child {child} after {refusal:#}, reload the model before retrying"
-                    )));
-                }
-                Err(refusal)
+                let publication = (|| {
+                    let receipt = SessionPublication::new(
+                        owner.worker,
+                        owner.instance(),
+                        engine.session_version(child)?,
+                    );
+                    let binding = ModelSessionPlacement::new(
+                        source.binding().model().clone(),
+                        receipt.placement(),
+                    );
+                    // Keep the final cancellation check and publication together.
+                    slot.publish(binding, || response.is_closed())?;
+                    Ok(receipt)
+                })();
+                finish_publication(engine, committed, child, publication)
             })();
             complete_driver_reply(engine, completion, response, result, source);
         }
@@ -1103,17 +1127,22 @@ pub(super) fn handle_driver_command(
                     .transfer
                     .create_destination(engine)
                     .context("create private session on the destination worker")?;
-                let placement = SessionPlacement::new(worker, session, instance);
-                let binding = ModelSessionPlacement::new(source.model().clone(), placement);
                 let publication = (|| {
                     let target = engine.session_version(session)?;
                     point.0.transfer.restore_at_version(engine, &target)?;
+                    // The restore advances the private target. Observe that
+                    // revision before routing can admit any other writer.
+                    let receipt =
+                        SessionPublication::new(worker, instance, engine.session_version(session)?);
+                    let binding =
+                        ModelSessionPlacement::new(source.model().clone(), receipt.placement());
                     let resume = match action {
                         SessionImport::Fork(child) => {
                             // The parent lease spans import and publication.
                             let owner = point.0.live_owner(&source)?;
                             owner.branch.clone()?;
-                            return child.publish(binding, || response.is_closed());
+                            child.publish(binding, || response.is_closed())?;
+                            return Ok(receipt);
                         }
                         SessionImport::Move => None,
                         SessionImport::Resume(slot) => Some(slot),
@@ -1125,17 +1154,11 @@ pub(super) fn handle_driver_command(
                         LiveRevision::on_owner(revision)?,
                         branch,
                         resume,
-                    )
+                    )?;
+                    Ok(receipt)
                 })();
-                if let Err(error) = publication {
-                    if let Err(close) = engine.close_session(session) {
-                        committed.persist();
-                        return Err(close.context(format!("session transfer publication refused ({error:#}); could not discard unpublished destination session {session}; reload the destination worker")));
-                    }
-                    return Err(error);
-                }
-                committed.persist();
-                Ok((source, placement))
+                let receipt = finish_publication(engine, committed, session, publication)?;
+                Ok((source, receipt))
             })();
             // Release this command's checkpoint reference before waking
             // the caller. Its last handle can then refund the entire grant

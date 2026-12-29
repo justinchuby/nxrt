@@ -211,6 +211,7 @@ CASES = {
     "nxrt-serving-test-runtime": [
         "named_version_selects_closed_leaf_and_restores_without_replaying_the_branch",
         "named_version_releases_partial_paths_and_rejects_ambiguous_deltas",
+        "transfer_receipt_guards_the_first_append_on_a_peer",
         "chat_revision_fences_edits_streams_and_forks",
         "chat_revision_rejects_reused_name_on_reloaded_owner",
         "session_admission_scoped_chat_requires_a_live_name_after_eviction",
@@ -244,6 +245,7 @@ CASES = {
         "driver::tests::admission_tests::version::shared_slots_fork_move_and_survive_owner_exit",
         "driver::tests::admission_tests::version::migratable_slots_fork_move_and_survive_owner_exit",
         "driver::tests::admission_tests::reload::pinned_history_survives_parking_and_last_worker_failure",
+        "driver::tests::admission_tests::version::transfer_receipt_precedes_an_edit_during_source_retirement",
         "driver::tests::admission_tests::version::workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input",
         "driver::tests::admission_tests::version::workflow_versions_reject_colliding_owners_and_delayed_turns",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",

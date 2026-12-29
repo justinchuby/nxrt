@@ -73,7 +73,11 @@ async fn failed_single_worker_recovers_across_reloads_without_rebinding_stale_po
         Some(original.clone())
     );
     assert_eq!(sessions.leases().held(), 0);
-    let moved = next.recover_session(&point, worker).await?;
+    let claim = next.recover_session(&point, worker).await?;
+    let moved = claim.placement();
+    let lease = sessions.acquire(next.binding(moved), "moving")?;
+    assert_eq!(next.session_version(&lease).await?, *claim.version());
+    drop(lease);
     assert_eq!(
         moved.engine_session_id,
         original.placement().engine_session_id
@@ -95,6 +99,8 @@ async fn failed_single_worker_recovers_across_reloads_without_rebinding_stale_po
     let driver = &third.engine;
     assert!(driver.recover_session(&other, worker).await.is_err());
     let restored = driver.recover_session(&point, worker).await?;
+    assert_ne!(restored.version(), claim.version());
+    let restored = restored.placement();
     assert_ne!(restored.instance(), moved.instance());
     assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
     let fresh = driver
@@ -429,7 +435,11 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     assert!(sessions.inspect_placement("limited")?.is_none());
     assert_eq!(second.engine.worker_statuses()[0].worker.live_sessions, 0);
     drop(short);
-    let moved = second.engine.resume_checkpoint(&point, worker).await?;
+    let moved = second
+        .engine
+        .resume_checkpoint(&point, worker)
+        .await?
+        .placement();
     assert_eq!(second.engine.session_token_count(moved).await?, one.len());
     assert!(!point.is_parked()?);
     fail_owner(&second.engine, worker).await?;
@@ -443,7 +453,7 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
         sessions.inspect_placement("agent")?.unwrap().placement(),
         moved
     );
-    let restored = driver.recover_session(&point, worker).await?;
+    let restored = driver.recover_session(&point, worker).await?.placement();
     assert_ne!(moved.instance(), restored.instance());
     assert_eq!(driver.session_token_count(restored).await?, one.len());
     let registered = driver

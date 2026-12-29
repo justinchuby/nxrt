@@ -10,6 +10,10 @@ async fn runtime() -> anyhow::Result<Runtime> {
 }
 
 async fn build_runtime(config: EngineConfig) -> anyhow::Result<Runtime> {
+    build_workers(config, 1).await
+}
+
+async fn build_workers(config: EngineConfig, workers: usize) -> anyhow::Result<Runtime> {
     Runtime::builder()
         .model(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"))
         .config(RuntimeConfig {
@@ -21,7 +25,7 @@ async fn build_runtime(config: EngineConfig) -> anyhow::Result<Runtime> {
             max_output_tokens: 16,
             ..Default::default()
         })
-        .parallel(1)
+        .parallel(workers)
         .max_batch(2)
         .build()
         .await
@@ -365,7 +369,8 @@ async fn chat_revision_fences_edits_streams_and_forks() -> anyhow::Result<()> {
     assert_eq!(receipt.committed_token_count()?, count);
     assert_eq!(session_version(&runtime, &id).await?, base);
     assert_ne!(base, empty);
-    let child = fork_session(&runtime, &id, base.clone()).await?;
+    let (child, start) = fork_session(&runtime, &id, base.clone()).await?;
+    assert_eq!(start, session_version(&runtime, &child).await?);
     assert_stale_turn(
         chat("tok2")
             .session(&child)
@@ -471,6 +476,68 @@ async fn chat_revision_rejects_reused_name_on_reloaded_owner() -> anyhow::Result
 }
 
 #[tokio::test]
+async fn transfer_receipt_guards_the_first_append_on_a_peer() -> anyhow::Result<()> {
+    use nxrt_serving::{
+        NativeStateFilePolicy,
+        conversation::{NamedVersion, create_session, delete_session, session_version},
+        worker::WorkerId,
+    };
+    let runtime = build_workers(
+        EngineConfig {
+            native_state_files: NativeStateFilePolicy::Required,
+            ..Default::default()
+        },
+        2,
+    )
+    .await?;
+    let id = create_session(&runtime, "", None).await?;
+    let start = session_version(&runtime, &id).await?;
+    let (first, receipt) = runtime
+        .generate_at_version(NamedVersion::new(&id, &start), request(&[1, 2, 3]))
+        .await?;
+    let base = receipt.committed_version().unwrap();
+    let model = runtime.registry.resolve("")?.unwrap();
+    let owner = runtime
+        .sessions
+        .inspect_placement(&id)?
+        .unwrap()
+        .placement()
+        .worker;
+    let peer = if owner == WorkerId::PRIMARY {
+        WorkerId::new(1)
+    } else {
+        WorkerId::PRIMARY
+    };
+    let point = model
+        .engine
+        .checkpoint_session_at_version(
+            runtime.sessions.clone(),
+            id.clone(),
+            base.clone(),
+            Default::default(),
+        )
+        .await?;
+    let published = model.engine.migrate_checkpoint(&point, peer).await?;
+    assert_eq!(published.placement().worker, peer);
+    let append = |target| runtime.generate_at_version(target, request(&[4]));
+    assert_stale_turn(append(NamedVersion::new(&id, &base)).await.err().unwrap());
+    let target = NamedVersion::new(&id, published.version());
+    let (second, receipt) = append(target).await?;
+    assert_stale_turn(append(target).await.err().unwrap());
+    assert_eq!(
+        session_version(&runtime, &id).await?,
+        receipt.committed_version().unwrap()
+    );
+    let mut full = vec![1, 2, 3];
+    full.extend(first.result.token_ids);
+    full.push(4);
+    let reference = runtime.generate(request(&full)).await?;
+    assert_eq!(second.result.token_ids, reference.result.token_ids);
+    delete_session(&runtime, &id).await?;
+    runtime.shutdown().await
+}
+
+#[tokio::test]
 async fn named_version_selects_closed_leaf_and_restores_without_replaying_the_branch()
 -> anyhow::Result<()> {
     use nxrt_serving::conversation::{
@@ -488,8 +555,7 @@ async fn named_version_selects_closed_leaf_and_restores_without_replaying_the_br
     let parent = NamedVersion::new(&root, &base);
     let undo = parent.pin(&runtime).await?;
 
-    let mid = fork_session(&runtime, &root, base.clone()).await?;
-    let fork = session_version(&runtime, &mid).await?;
+    let (mid, fork) = fork_session(&runtime, &root, base.clone()).await?;
     let old = NamedVersion::new(&mid, &fork);
     let (second, next) = runtime.generate_at_version(old, request(&[4])).await?;
     ids.push(4);
@@ -497,8 +563,7 @@ async fn named_version_selects_closed_leaf_and_restores_without_replaying_the_br
     assert_eq!(next.committed_token_count()?, ids.len());
     let step = next.committed_version().unwrap();
     let intermediate = NamedVersion::new(&mid, &step);
-    let leaf = fork_session(&runtime, &mid, step.clone()).await?;
-    let origin = session_version(&runtime, &leaf).await?;
+    let (leaf, origin) = fork_session(&runtime, &mid, step.clone()).await?;
     let start = NamedVersion::new(&leaf, &origin);
     let (third, tip) = runtime.generate_at_version(start, request(&[5])).await?;
     ids.push(5);
@@ -616,8 +681,7 @@ async fn named_version_releases_partial_paths_and_rejects_ambiguous_deltas() -> 
             .unwrap_err()
             .is::<nxrt_serving::SessionVersionConflict>()
     );
-    let child = fork_session(&runtime, &id, base.clone()).await?;
-    let fork = session_version(&runtime, &child).await?;
+    let (child, fork) = fork_session(&runtime, &id, base.clone()).await?;
     let (_, next) = runtime
         .generate_at_version(NamedVersion::new(&child, &fork), request(&[3]))
         .await?;

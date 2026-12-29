@@ -216,6 +216,33 @@ the source directory, publish a live child from Rust and close the child.
 Send the same input over HTTP to the parent and a fresh conversation.
 The promoted history ends after one token. The fresh history emits two.
 
+## Session publication
+
+Run the [worker handoff example](../../NATIVE_SESSION_STATE.md#use-the-published-session-version)
+and check local and peer forks, retirement failure and reload.
+
+```sh
+bazelisk test //:nxrt-serving-test //:nxrt-serving-test-runtime //:nxrt-server-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=transfer_receipt_ \
+  --test_arg=workflow_handoff_rekeys_ \
+  --test_arg=portable_peer_branch_ \
+  --test_arg=failed_single_worker_ \
+  --test_arg=portable_native_workflow_retirement_failure_ \
+  --test_arg=portable_decoder_moves_between_ \
+  --test_arg=named_version_ \
+  --test_arg=parked_package_rejects_replacement \
+  --test_arg=driver_fork_retains_source_lease \
+  --test_arg=pinned_fork_serving_checks_ \
+  --test_output=all --nocache_test_results
+```
+
+Expect 16 tests. A Rust client appends using the version returned by
+the move and compares the output with a full replay. In a separate test,
+the peer commits another turn before the source finishes retiring. Both
+the original version and the returned version must then reject writes,
+leaving that newer turn intact. This covers Native and workflow sessions.
+
 ## Sharing committed prefixes
 
 When reuse is authorized and the Native slot supports snapshots, one

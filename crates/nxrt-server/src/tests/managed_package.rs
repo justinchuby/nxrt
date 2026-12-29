@@ -118,7 +118,8 @@ async fn exercise(
         let moved = handle
             .engine
             .migrate_session(sessions.clone(), "a".into(), target, Default::default())
-            .await?;
+            .await?
+            .placement();
         assert_eq!(moved.worker, target);
         assert_eq!(sessions.inspect_placement("a")?.unwrap().placement(), moved);
         assert_eq!(
@@ -144,7 +145,8 @@ async fn exercise(
         let remote = handle
             .engine
             .fork_checkpoint(&point, target, "peer".into())
-            .await?;
+            .await?
+            .placement();
         assert_eq!(remote.worker, target);
         assert_eq!(sessions.inspect_placement(&name)?, Some(owner));
         assert_eq!(
@@ -199,7 +201,8 @@ async fn exercise(
         let resumed = handle
             .engine
             .resume_checkpoint(&point, crate::worker::WorkerId::PRIMARY)
-            .await?;
+            .await?
+            .placement();
         assert_eq!(
             sessions.inspect_placement(&name)?.unwrap().placement(),
             resumed
@@ -218,7 +221,11 @@ async fn exercise(
             }
         })
         .await?;
-        let resumed = handle.engine.recover_session(&point, peer).await?;
+        let resumed = handle
+            .engine
+            .recover_session(&point, peer)
+            .await?
+            .placement();
         assert_eq!(resumed.worker, peer);
         let next: Value = serde_json::from_str(&post_turn(&chat, turn, Some(&name)).await?)?;
         assert_eq!(session_tokens(&next), 2);
@@ -361,7 +368,13 @@ async fn parked_package_rejects_replacement_then_resumes_after_reload() -> anyho
     fs::rename(&archive, &different)?;
     fs::rename(&backup, &archive)?;
     let reloaded = registry.load("served").await?;
-    let restored = reloaded.engine.resume_checkpoint(&point, worker).await?;
+    let publication = reloaded.engine.resume_checkpoint(&point, worker).await?;
+    let restored = publication.placement();
+    let current = || sessions.acquire(reloaded.engine.binding(restored), "idle");
+    assert_eq!(
+        reloaded.engine.session_version(&current()?).await?,
+        *publication.version()
+    );
     assert_eq!(restored.instance(), reloaded.engine.model_instance());
     assert_ne!(restored.instance(), old.placement().instance());
     assert_eq!(
@@ -370,6 +383,10 @@ async fn parked_package_rejects_replacement_then_resumes_after_reload() -> anyho
     );
     turn["messages"][0]["content"] = json!("user hello assistant");
     let next: Value = serde_json::from_str(&post_turn(&chat, turn.clone(), Some("idle")).await?)?;
+    assert_ne!(
+        reloaded.engine.session_version(&current()?).await?,
+        *publication.version()
+    );
     let fresh: Value = serde_json::from_str(&post_turn(&chat, turn, Some("fresh")).await?)?;
     server.abort();
     let _ = server.await;
@@ -559,8 +576,7 @@ async fn named_version_publishes_packaged_history_to_http() -> anyhow::Result<()
     let root = create_session(runtime, "served", None).await?;
     let base = session_version(runtime, &root).await?;
     assert!(matches!(base, nxrt_serving::SessionVersion::Workflow(_)));
-    let child = fork_session(runtime, &root, base.clone()).await?;
-    let fork = session_version(runtime, &child).await?;
+    let (child, fork) = fork_session(runtime, &root, base.clone()).await?;
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 1, 3]));
     request.options.temperature = 0.;
     request.options.max_new_tokens = 3;

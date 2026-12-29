@@ -1262,6 +1262,71 @@ failure. Drop stale handles promptly to free space for the next cut.
 Other checkpoints, including independent exports of the same turn, stay
 bound to the previous owner.
 
+#### Use the published session version
+
+Suppose worker B accepts a conversation from worker A. While A closes
+its copy, another request edits the conversation on B. A lookup by name
+now sees the edit. Using that version for an earlier tool result would
+silently apply the result to a different turn.
+
+```text
+worker A    export v1 ───────────────────── close ── return receipt for v2
+worker B              restore → publish v2 → edit v3
+caller                                                write at v2 → conflict
+```
+
+Driver forks (including pins), moves, resumes and recovery return a
+`SessionPublication`. Use `.placement()` to inspect the destination and
+`.version()` to guard work based on the published state. The receipt
+holds no lease or history. For a fork, pair the returned version with the
+**child** name. For a move or resume, keep the original name.
+
+For a Native decoder, enable checkpoint support **before loading**
+with `config.engine_config.native_state_files = nxrt_serving::NativeStateFilePolicy::Required;`.
+Use `.config(config).parallel(2)` on the single-model runtime builder.
+Supply the other worker, the committed version that
+triggered the move and a request with just the new token IDs for Native
+append. Set `request.options.max_new_tokens` within the server limit.
+
+```rust
+use anyhow::Context;
+use nxrt_serving::{
+    GenerateRequest, Runtime, SessionVersion, conversation::NamedVersion,
+    driver::SessionMigrationError, worker::WorkerId,
+};
+
+async fn move_and_append(
+    runtime: &Runtime, id: &str, base: SessionVersion, peer: WorkerId,
+    request: GenerateRequest,
+) -> anyhow::Result<SessionVersion> {
+    let model = runtime.registry.resolve("")?.context("model must be loaded")?;
+    let driver = &model.engine;
+    let point = driver.checkpoint_session_at_version(
+        runtime.sessions.clone(), id.to_owned(), base, Default::default(),
+    ).await?;
+    let published = match driver.migrate_checkpoint(&point, peer).await {
+        Ok(receipt) => receipt,
+        Err(SessionMigrationError::RetirementFailed { destination, error, .. }) => {
+            eprintln!("move committed, inspect the old worker: {error:#}");
+            *destination
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let next = NamedVersion::new(id, published.version());
+    let (_reply, receipt) = runtime.generate_at_version(next, request).await?;
+    receipt.committed_version().context("reconcile the conversation")
+}
+```
+
+The example returns only the new version. In an application, deliver the
+reply too. Refresh the checkpoint after a commit if you need recovery.
+On a conflict, decide whether the old work still applies before resubmitting.
+`Refused` leaves placement unchanged. `RetirementFailed` means the move
+committed, so never repeat it to fix cleanup. For `Uncertain` or a lost
+reply, inspect `runtime.sessions.inspect_placement(id)?` and reconcile
+the current turn before continuing. See the
+[handoff tests](validation/state-kv/fair-prefill.md#session-publication).
+
 #### Estimate restore costs on serving workers
 
 Use `EngineDriver::estimate_checkpoint_restore` for a managed workflow
@@ -1343,7 +1408,8 @@ resume. Use Host for an in-memory cut or opt into Disk at capture.
 ```rust,ignore
 driver.park_checkpoint(&point).await?;
 // The registry and worker can now serve another conversation.
-let placement = driver.resume_checkpoint(&point, worker).await?;
+let published = driver.resume_checkpoint(&point, worker).await?;
+let placement = published.placement();
 ```
 
 Parking transfers the committed cut to the point. It gives up the name,
@@ -1404,7 +1470,8 @@ drop(handle);
 models.unload("decoder")?;
 // Run another model using the same server budgets.
 let reloaded = models.load("decoder").await?;
-let placement = reloaded.engine.resume_checkpoint(&point, worker).await?;
+let published = reloaded.engine.resume_checkpoint(&point, worker).await?;
+let placement = published.placement();
 ```
 
 Both planned resume and recovery after worker failure can cross model
@@ -1431,7 +1498,8 @@ keeps its name throughout recovery. Do not close it or open a replacement.
 drop(handle);
 models.unload("decoder")?;
 let replacement = models.load("decoder").await?;
-let placement = replacement.engine.recover_session(&point, worker).await?;
+let published = replacement.engine.recover_session(&point, worker).await?;
+let placement = published.placement();
 ```
 
 The point pairs a revision with a passive observation of its owner thread.
