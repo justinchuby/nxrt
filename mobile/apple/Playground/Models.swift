@@ -334,6 +334,17 @@ struct Models: View {
         }
       }
     }
+    if let pin = PhotoLab.pin {
+      Section("Photo classification") {
+        Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
+        Button("Download MobileNetV2") {
+          start {
+            let root = try await Library.install(hub: pin, localFile: nil)
+            try await refresh(preferred: root)
+          }
+        }
+      }
+    }
     Section { Button("Choose local ONNX") { picker = true } }
   }
 
@@ -365,6 +376,9 @@ struct Models: View {
           try await refresh()
         }
       }
+    }
+    if let pin = PhotoLab.pin, entry.source == pin.url {
+      PhotoLab(pin: pin, root: entry.id, start: start)
     }
     if let declaration {
       Section("Source declarations") {

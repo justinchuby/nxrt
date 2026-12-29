@@ -151,3 +151,30 @@ extension PlaygroundUITests {
     expect("Step 0 · Empty")
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testVision() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let download = app.buttons["Download MobileNetV2"]
+    if !download.waitForExistence(timeout: 4) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+    }
+    if !download.isHittable { app.swipeUp() }
+    download.tap()
+    let sample = app.buttons["Try sample photo"]
+    XCTAssertTrue(sample.waitForExistence(timeout: 75), app.debugDescription)
+    if !sample.isHittable { app.swipeUp() }
+    sample.tap()
+    let labels = app.staticTexts["photoLabels"]
+    if !labels.waitForExistence(timeout: 5) { app.swipeUp() }
+    XCTAssertTrue(labels.waitForExistence(timeout: 30), app.debugDescription)
+    let prediction = labels.label
+    if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
+    XCTAssertTrue(prediction.contains("cat") || prediction.contains("tabby"), prediction)
+  }
+}

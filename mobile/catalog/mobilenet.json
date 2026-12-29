@@ -1,0 +1,10 @@
+{
+  "revision": "23a2a25eaaa6fcd61865414c8a1acf13dda66b7a",
+  "repository": "onnxmodelzoo/mobilenetv2-12",
+  "filename": "mobilenetv2-12.onnx",
+  "sha256": "c0c3f76d93fa3fd6580652a45618618a220fced18babf65774ed169de0432ad5",
+  "bytes": 13964571,
+  "input": "input",
+  "output": "output",
+  "license": "Apache-2.0"
+}

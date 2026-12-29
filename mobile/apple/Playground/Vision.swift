@@ -1,0 +1,134 @@
+import CoreTransferable
+import ImageIO
+import NXRT
+import NXRTHub
+import PhotosUI
+import SwiftUI
+
+private enum PhotoError: LocalizedError {
+  case image, scores
+  var errorDescription: String? {
+    switch self {
+    case .image: "Choose a readable image up to 32 MiB and 50 megapixels."
+    case .scores: "Expected 1,000 finite MobileNetV2 scores and matching labels."
+    }
+  }
+}
+
+private struct Photo: Transferable {
+  let preview: CGImage
+  let input: Tensor
+
+  static var transferRepresentation: some TransferRepresentation {
+    FileRepresentation(importedContentType: .image) { file in try Photo(file.file) }
+  }
+
+  init(_ url: URL) throws {
+    guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+          size <= 32 << 20,
+          let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let w = properties[kCGImagePropertyPixelWidth] as? Int,
+          let h = properties[kCGImagePropertyPixelHeight] as? Int,
+          w > 0, h > 0, w <= 50_000_000 / h,
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1536
+          ] as CFDictionary) else { throw PhotoError.image }
+    let edge = 224
+    let count = edge * edge
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: nil, width: edge, height: edge, bitsPerComponent: 8,
+                              bytesPerRow: edge * 4, space: space,
+                              bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+          let data = ctx.data else { throw PhotoError.image }
+    let scale = CGFloat(edge) / CGFloat(min(image.width, image.height))
+    let width = CGFloat(image.width) * scale, height = CGFloat(image.height) * scale
+    ctx.setFillColor(gray: 0, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: edge, height: edge))
+    ctx.draw(image, in: CGRect(x: (224 - width)/2, y: (224 - height)/2, width: width, height: height))
+    guard let crop = ctx.makeImage() else { throw PhotoError.image }
+    preview = crop
+    let bytes = data.assumingMemoryBound(to: UInt8.self)
+    let mean: [Float] = [0.485, 0.456, 0.406], std: [Float] = [0.229, 0.224, 0.225]
+    var values = [Float](repeating: 0, count: count * 3)
+    for c in 0..<3 {
+      for i in 0..<count {
+        values[c * count + i] = (Float(bytes[i * 4 + c]) / 255 - mean[c]) / std[c]
+      }
+    }
+    input = Tensor(values, shape: [1, 3, 224, 224])
+  }
+
+  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL) async throws -> (CGImage, String) {
+    let photo: Photo
+    if let item {
+      guard let imported = try await item.loadTransferable(type: Photo.self) else { throw PhotoError.image }
+      photo = imported
+    } else {
+      guard let url = Bundle.main.url(forResource: "chelsea", withExtension: "png") else { throw PhotoError.image }
+      photo = try Photo(url)
+    }
+    try Task.checkCancellation()
+    let session = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000)
+    let output: [String: Tensor]
+    do {
+      output = try await session.run(["input": photo.input], outputs: ["output"])
+    } catch {
+      await session.close()
+      throw error
+    }
+    await session.close()
+    guard let url = Bundle.main.url(forResource: "synset", withExtension: "txt"),
+          let scores = try output["output"]?.floats(), scores.count == 1000,
+          scores.allSatisfy(\.isFinite), let best = scores.max() else { throw PhotoError.scores }
+    let labels = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+    guard labels.count == scores.count else { throw PhotoError.scores }
+    let weights = scores.map { exp(Double($0) - Double(best)) }
+    let total = weights.reduce(0, +)
+    let top = weights.indices.sorted { weights[$0] > weights[$1] }.prefix(3)
+    return (photo.preview, top.map { i in
+      let label = labels[i].dropFirst(10).prefix { $0 != "," }
+      return "\(label) · " + String(format: "%.1f%%", 100 * weights[i] / total)
+    }.joined(separator: "\n"))
+  }
+}
+
+struct PhotoLab: View {
+  static let pin: HubArtifact? = {
+    guard let url = Bundle.main.url(forResource: "mobilenet", withExtension: "json") else { return nil }
+    return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 16_000_000)
+  }()
+  let pin: HubArtifact
+  let root: URL
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var item: PhotosPickerItem?
+  @State private var result: (CGImage, String)?
+  @Environment(\.scenePhase) private var phase
+
+  var body: some View {
+    Section("Classify a photo · CPU") {
+      Text("Only the center square is classified. Photos stay on this device.").font(.footnote)
+      Button("Try sample photo") { predict(nil) }
+      PhotosPicker("Choose photo", selection: $item, matching: .images)
+        .onChange(of: item) { selected in
+          if let selected { item = nil; predict(selected) }
+        }
+      if let (preview, labels) = result {
+        Text(labels).accessibilityIdentifier("photoLabels")
+        Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
+      }
+    }
+    .onChange(of: phase) { if $0 == .background { result = nil } }
+  }
+
+  private func predict(_ selected: PhotosPickerItem?) {
+    result = nil
+    start {
+      let prediction = try await Photo.classify(selected, pin: pin, root: root)
+      try Task.checkCancellation()
+      result = prediction
+    }
+  }
+}

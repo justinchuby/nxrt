@@ -47,7 +47,14 @@ tensor editor still handles ordinary tensor graphs only.
    removes only the selected copy. The original local file is untouched.
    Each installation has a private directory. This library has no overall
    quota or background eviction. Review free space before adding large files.
-5. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
+5. In **Models**, select **Add model** if needed, then **Download MobileNetV2**
+   (14 MB). Tap **Try sample photo** or **Choose photo** for local CPU inference.
+   The app reads a single image up to 32 MiB and 50 megapixels, applies orientation
+   and displays the 224 × 224 center crop. It feeds normalized RGB Float32
+   in NCHW order and shows the top three ImageNet labels after softmax.
+   This recipe verifies the [bundled pin](catalog/README.md) on each run.
+   Other files have no inferred photo recipe. The app does not upload photos.
+6. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
    **Add 2** to reach 5. **Save branch**, add 2 again to reach 7, then
    **Restore branch** and **Subtract 1**. The graph now returns 4. In
    **KV attention**, append [2, 4] and then [0, 0]. The second query has
@@ -94,7 +101,9 @@ unsigned device build alone does not verify device execution.
 Use clean simulators or dedicated test devices. The live tests download the
 pinned public model, draw a vertical stroke, assert the predicted digit before
 and after relaunch (iOS) or activity recreation (Android), then remove the
-download. Use English device settings for these UI assertions. Verify all four
+download. The photo test downloads MobileNetV2, checks for a cat label in the
+top three on the bundled sample, then deletes the model. Check the system picker
+separately with a portrait photo. Use English device settings. Verify all five
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
