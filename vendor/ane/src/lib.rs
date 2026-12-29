@@ -44,7 +44,7 @@ pub use error::Error;
 pub use executable::Executable;
 pub use execution_descriptor::ExecutionDescriptor;
 pub use graph::{Graph, GraphError, Operation, Tensor};
-pub use io_surface::{IOSurfaceError, IOSurfaceExt};
+pub use io_surface::{IOSurfaceError, IOSurfaceExt, SurfaceLock};
 pub use ir::{IrError, Program};
 pub use objc2_foundation::NSQualityOfService;
 pub use objc2_io_surface::IOSurface;

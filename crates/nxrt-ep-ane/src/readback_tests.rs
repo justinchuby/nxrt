@@ -71,3 +71,35 @@ fn dense_readback_accepts_uninitialized_output_and_rejects_wrong_extent() -> Res
     assert_eq!(short, [0xabab_abab; 3]);
     Ok(())
 }
+
+#[test]
+fn padded_surface_roundtrip_repartitions_strided_rows() -> Result<()> {
+    let buf = ane::TensorSpec::new("", &[2, 3], ane::DataType::Float16)
+        .and_then(|s| s.with_row_stride(5))
+        .and_then(|s| s.allocate())
+        .map_err(error)?;
+    let bits = [1u16, 2, 99, 3, 4, 99, 5, 6];
+    let input = TensorView::new(
+        nxrt_ep_api::DevicePtr(bits.as_ptr().cast()),
+        DataType::Float16,
+        &[3, 2],
+        &[-3, 1],
+        DeviceId::cpu(),
+    )
+    .with_byte_offset(12);
+    assert!(surface_strides(&buf, DataType::Bool).is_none());
+    assert!(surface_strides(&buf, DataType::Float32).is_none());
+    assert!(try_write_strided(&input, &buf)?);
+    let mut actual = [77u16; 9];
+    let mut out = TensorMut::new(
+        DevicePtrMut(actual.as_mut_ptr().cast()),
+        DataType::Float16,
+        &[3, 2],
+        &[3, 1],
+        DeviceId::cpu(),
+    );
+    validate_output(&out, DataType::Float16, &[3, 2])?;
+    read_surface(&mut out, &buf, false)?;
+    assert_eq!(actual, [5, 6, 77, 3, 4, 77, 1, 2, 77]);
+    Ok(())
+}

@@ -561,6 +561,47 @@ fn write_features(
     fill(&mut buf.as_f32_slice_mut().map_err(error)?)
 }
 
+// TensorSpec left-pads shapes to four axes and reports byte strides.
+// Keep conversion and non-element-aligned layouts on the byte path.
+fn surface_strides(buf: &ane::TensorData, dtype: DataType) -> Option<[i64; 4]> {
+    if !matches!(dtype, DataType::Float16 | DataType::Float32)
+        || surface_dtype(dtype) != buf.data_type()
+    {
+        return None;
+    }
+    let width = dtype.byte_size();
+    let mut strides = [0; 4];
+    for (dst, &step) in strides
+        .iter_mut()
+        .zip(&buf.spec().strides()[4 - buf.shape().len()..])
+    {
+        if !step.is_multiple_of(width) {
+            return None;
+        }
+        *dst = i64::try_from(step / width).ok()?;
+    }
+    Some(strides)
+}
+
+fn try_write_strided(v: &TensorView, buf: &ane::TensorData) -> Result<bool> {
+    let Some(strides) = surface_strides(buf, v.dtype) else {
+        return Ok(false);
+    };
+    let lock = ane::SurfaceLock::new(buf.surface(), true).map_err(error)?;
+    let mut dst = TensorMut::new(
+        nxrt_ep_api::DevicePtrMut(lock.base_address().cast()),
+        v.dtype,
+        buf.shape(),
+        &strides[..buf.shape().len()],
+        DeviceId::cpu(),
+    );
+    // SAFETY: the live Host feed supplies initialized elements. The exclusive
+    // surface lease covers the validated TensorSpec until copying finishes.
+    unsafe { nxrt_ep_api::tensor::host_reshape::copy_shape_only("ANE feed", v, &mut dst) }?;
+    lock.unlock().map_err(error)?;
+    Ok(true)
+}
+
 impl FeedSpec {
     fn validate(&self, present: bool, dtype: DataType, shape: &[usize]) -> Result<()> {
         if !present || dtype != self.dtype || shape != self.shape {
@@ -581,6 +622,9 @@ impl FeedSpec {
     }
 
     fn write(&self, v: &TensorView, buf: &ane::TensorData, rhs: Option<&TensorView>) -> Result<()> {
+        if self.transform.is_none() && !v.is_contiguous() && try_write_strided(v, buf)? {
+            return Ok(());
+        }
         self.write_dense(&host::dense_bytes(v)?, buf, rhs)
     }
 
@@ -993,10 +1037,19 @@ fn read_surface(out: &mut TensorMut, buffer: &ane::TensorData, restore: bool) ->
         }
         return Ok(());
     }
-    if out.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
-        let data = buffer.as_f32_slice().map_err(error)?;
-        host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
-        return Ok(());
+    if !restore && let Some(strides) = surface_strides(buffer, out.dtype) {
+        let lock = ane::SurfaceLock::new(buffer.surface(), false).map_err(error)?;
+        let src = TensorView::new(
+            nxrt_ep_api::DevicePtr(lock.base_address().cast()),
+            out.dtype,
+            buffer.shape(),
+            &strides[..buffer.shape().len()],
+            DeviceId::cpu(),
+        );
+        // SAFETY: the read lease protects the completed surface's logical
+        // elements. The preflighted Host destination is exclusively writable.
+        unsafe { nxrt_ep_api::tensor::host_reshape::copy_shape_only("ANE readback", &src, out) }?;
+        return lock.unlock().map_err(error);
     }
     let mut bytes = buffer
         .read_bytes()

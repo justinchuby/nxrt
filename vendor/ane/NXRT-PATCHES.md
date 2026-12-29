@@ -61,3 +61,6 @@ computes per-row Gather offsets as it fills a strided index surface.
 Use sampled hashes for large weight blobs during graph lowering and MIL
 weight file indexing. Preserve exact equality checks, first-use offsets
 and record alignment even when different payloads have identical samples.
+
+Re-export the existing `SurfaceLock` guard for strided Host transfers under
+the same IOSurface lease and locking rules as dense transfers.
