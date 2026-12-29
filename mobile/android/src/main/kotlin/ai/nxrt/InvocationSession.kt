@@ -28,7 +28,7 @@ private class Handle(private var raw: Long, private val release: (Long) -> Unit)
 
 /** Share the same authority only between compatible, authorized graph sessions. */
 class StateOwner private constructor(type: String, capacity: Int) : Closeable {
-    private val handle = Handle(StateNative.owner(type.encodeToByteArray(), capacity), StateNative::releaseOwner)
+    private val handle = Handle(stateNative.owner(type.encodeToByteArray(), capacity), stateNative::releaseOwner)
 
     companion object {
         fun kvCache(capacity: Int): StateOwner {
@@ -45,14 +45,14 @@ class StateOwner private constructor(type: String, capacity: Int) : Closeable {
 
 /** One immutable version. Keep it open to retry or to branch from the same prefix. */
 class StateValue private constructor(raw: Long) : Closeable {
-    private val handle = Handle(raw, StateNative::releaseState)
+    private val handle = Handle(raw, stateNative::releaseState)
 
     companion object {
         @JvmSynthetic internal fun adopt(raw: Long): StateValue {
             try {
                 return StateValue(raw)
             } catch (failure: Throwable) {
-                StateNative.releaseState(raw)
+                stateNative.releaseState(raw)
                 throw failure
             }
         }
@@ -64,23 +64,23 @@ class StateValue private constructor(raw: Long) : Closeable {
 
 /** Closing releases untaken successors. Copied tensors and taken pins outlive this group. */
 class InvocationResult private constructor(raw: Long, val tensors: Map<String, Tensor>) : Closeable {
-    private val handle = Handle(raw, StateNative::releaseResults)
+    private val handle = Handle(raw, stateNative::releaseResults)
 
     companion object {
         @JvmSynthetic internal fun adopt(raw: Long, names: List<String>): InvocationResult {
             try {
                 val keys = Array(names.size) { names[it].utf8("Tensor output") }
-                val values = StateNative.tensors(raw, keys)
+                val values = stateNative.tensors(raw, keys)
                 return InvocationResult(raw, names.zip(values).toMap())
             } catch (failure: Throwable) {
-                StateNative.releaseResults(raw)
+                stateNative.releaseResults(raw)
                 throw failure
             }
         }
     }
 
     /** Transfer one successor to the caller. Release it with use or close. */
-    fun takeState(name: String) = StateValue.adopt(StateNative.take(handle.get(), name.utf8("State output")))
+    fun takeState(name: String) = StateValue.adopt(stateNative.take(handle.get(), name.utf8("State output")))
     override fun close() = handle.close()
 }
 
@@ -99,8 +99,8 @@ class InvocationSession private constructor(path: String, owners: Map<String, St
         val keys = Array(bindings.size) { bindings[it].first.utf8("State input") }
         val pins = LongArray(bindings.size) { bindings[it].second.borrow() }
         handle = Handle(admission.withGrant { host ->
-            StateNative.open(path.utf8("Model path"), limit, keys, pins, host)
-        }, StateNative::close)
+            stateNative.open(path.utf8("Model path"), limit, keys, pins, host)
+        }, stateNative::close)
     }
 
     companion object {
@@ -111,11 +111,11 @@ class InvocationSession private constructor(path: String, owners: Map<String, St
         }
     }
 
-    fun empty(name: String) = StateValue.adopt(StateNative.initial(handle.get(), name.utf8("State input"), null, null))
+    fun empty(name: String) = StateValue.adopt(stateNative.initial(handle.get(), name.utf8("State input"), null, null))
 
     fun initial(name: String, fields: Map<String, Tensor>): StateValue {
         val feeds = Feeds(fields)
-        return StateValue.adopt(StateNative.initial(handle.get(), name.utf8("State input"), feeds.names, feeds.tensors))
+        return StateValue.adopt(stateNative.initial(handle.get(), name.utf8("State input"), feeds.names, feeds.tensors))
     }
 
     /** No implicit feedback. Choose successors with InvocationResult.takeState. */
@@ -125,15 +125,16 @@ class InvocationSession private constructor(path: String, owners: Map<String, St
         val bindings = states.toList()
         val keys = Array(bindings.size) { bindings[it].first.utf8("State input") }
         val pins = LongArray(bindings.size) { bindings[it].second.borrow() }
-        val raw = StateNative.invoke(handle.get(), feeds.names, feeds.tensors, keys, pins)
+        val raw = stateNative.invoke(handle.get(), feeds.names, feeds.tensors, keys, pins)
         return InvocationResult.adopt(raw, names)
     }
 
     override fun close() = handle.close()
 }
 
+private val stateNative get() = nativeBinding(StateNative)
+
 private object StateNative {
-    init { System.loadLibrary("nxrt_jni") }
 
     external fun owner(type: ByteArray, capacity: Int): Long
     external fun open(path: ByteArray, limit: Long, names: Array<ByteArray>, owners: LongArray, host: Long): Long

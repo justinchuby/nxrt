@@ -149,12 +149,12 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
     private val owner = Thread.currentThread()
     private var handle = admission.withGrant { host ->
         val target = if (placement === PlacementPolicy.RequireDriftGles) "ml_drift:opengl_es" else placement.device?.wire
-        Native.open(path.utf8("Model path"), diagnostics, limit, target?.encodeToByteArray(),
+        sessionNative.open(path.utf8("Model path"), diagnostics, limit, target?.encodeToByteArray(),
             placement is PlacementPolicy.Prefer, host)
     }
 
     companion object {
-        val runtimeVersion: String get() = Native.version().decodeToString()
+        val runtimeVersion: String get() = sessionNative.version().decodeToString()
 
         /** Read an immutable local ONNX source on a worker without opening a session.
          * Zero IR or default opset indicates missing or ambiguous version information.
@@ -162,7 +162,7 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
          */
         fun inspect(path: String, maxLoadBytes: Long? = null): ModelDeclaration {
             require(maxLoadBytes == null || maxLoadBytes > 0) { "Use a positive byte limit or omit maxLoadBytes" }
-            return Native.inspect(path.utf8("Model path"), maxLoadBytes ?: 0)
+            return sessionNative.inspect(path.utf8("Model path"), maxLoadBytes ?: 0)
         }
 
         /** Limits source, expanded graph and inline tensors independently.
@@ -187,7 +187,7 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
     fun placement(): SessionPlacement {
         checkOwner()
         check(handle != 0L) { "Session is closed. Read placement before closing." }
-        return Native.placement(handle)
+        return sessionNative.placement(handle)
     }
 
     /** Read in plan order. Use index zero when placement().regions is null. */
@@ -195,7 +195,7 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
         checkOwner()
         check(handle != 0L) { "Session is closed. Read regions before closing." }
         require(index >= 0) { "Use a nonnegative region index." }
-        return Native.region(handle, index)
+        return sessionNative.region(handle, index)
     }
 
     /** Read the plan without enabling diagnostics or allocating input tensors. */
@@ -209,14 +209,14 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
     fun diagnostics(): SessionDiagnostics {
         checkOwner()
         check(handle != 0L) { "Session is closed. Read diagnostics before closing." }
-        return Native.diagnostics(handle)
+        return sessionNative.diagnostics(handle)
     }
 
     /** Copies names and shapes. No inference is performed. */
     fun signature(): ModelSignature {
         checkOwner()
         check(handle != 0L) { "Session is closed. Open a new session before inspecting ports." }
-        return ModelSignature(Native.ports(handle, false).toList(), Native.ports(handle, true).toList())
+        return ModelSignature(sessionNative.ports(handle, false).toList(), sessionNative.ports(handle, true).toList())
     }
 
     /** Synchronous. Do not mutate input arrays during the call. Output tensors own their bytes. */
@@ -231,20 +231,21 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
         val tensors = Array(bindings.size) { bindings[it].second }
         val outputNames = Array(names.size) { names[it].utf8("Output name") }
         check(handle != 0L) { "Session is closed. Open a new session before running." }
-        return names.zip(Native.run(handle, inputNames, tensors, outputNames)).toMap()
+        return names.zip(sessionNative.run(handle, inputNames, tensors, outputNames)).toMap()
     }
 
     override fun close() {
         checkOwner()
         if (handle != 0L) {
-            Native.close(handle)
+            sessionNative.close(handle)
             handle = 0L
         }
     }
 }
 
+private val sessionNative get() = nativeBinding(Native)
+
 private object Native {
-    init { System.loadLibrary("nxrt_jni") }
 
     external fun version(): ByteArray
     external fun inspect(path: ByteArray, limit: Long): ModelDeclaration

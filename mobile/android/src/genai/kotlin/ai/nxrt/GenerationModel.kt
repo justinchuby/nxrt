@@ -21,7 +21,7 @@ class PackagePreview private constructor(
     companion object {
         fun fromTail(tail: ByteArray, totalBytes: Long): PackagePreview {
             require(tail.size in 1..262144 && totalBytes >= tail.size) { "Invalid package preview size" }
-            val raw = GenerationNative.previewPackage(tail, totalBytes)
+            val raw = generationNative.previewPackage(tail, totalBytes)
             return PackagePreview(raw[0], raw[1].toULong(), raw[2] != 0L, raw[3])
         }
     }
@@ -48,14 +48,14 @@ class GenerationModel private constructor() : Closeable {
     companion object {
         /** Checks the default managed workflow without binding sessions or testing device support. */
         suspend fun checkTextGeneration(file: File) = withContext(kotlinx.coroutines.Dispatchers.IO) {
-            GenerationNative.checkTextGeneration(file.absolutePath.utf8("Model path"))
+            generationNative.checkTextGeneration(file.absolutePath.utf8("Model path"))
         }
 
         suspend fun load(file: File): GenerationModel {
             val path = file.absolutePath.utf8("Model path")
             val model = GenerationModel()
             try {
-                withContext(model.dispatcher) { model.engine = GenerationNative.open(path) }
+                withContext(model.dispatcher) { model.engine = generationNative.open(path) }
                 return model
             } catch (error: Throwable) {
                 model.close()
@@ -98,7 +98,7 @@ class GenerationModel private constructor() : Closeable {
         closing = true
         active?.cancel()
         owner.execute {
-            if (engine != 0L) GenerationNative.close(engine)
+            if (engine != 0L) generationNative.close(engine)
             closed.complete(Unit)
         }
         dispatcher.close()
@@ -116,7 +116,7 @@ private class Turn {
     @Synchronized
     fun cancel() {
         stopped = true
-        if (request != 0L) GenerationNative.cancel(request)
+        if (request != 0L) generationNative.cancel(request)
         events.cancel()
         demand.cancel()
     }
@@ -137,13 +137,13 @@ private class Turn {
         try {
             val handle = synchronized(this) {
                 if (stopped) return
-                GenerationNative.request(engine).also { request = it }
+                generationNative.request(engine).also { request = it }
             }
             val result = try {
-                GenerationNative.stream(engine, handle, input, limit, this)
+                generationNative.stream(engine, handle, input, limit, this)
             } finally {
                 synchronized(this) { request = 0 }
-                GenerationNative.release(handle)
+                generationNative.release(handle)
             }
             if (result == null) throw CancellationException("Generation cancelled")
             val reason = GenerationEvent.FinishReason.valueOf(result.decodeToString())
@@ -155,8 +155,9 @@ private class Turn {
     }
 }
 
+private val generationNative get() = nativeBinding(GenerationNative)
+
 private object GenerationNative {
-    init { System.loadLibrary("nxrt_jni") }
     external fun previewPackage(tail: ByteArray, totalBytes: Long): LongArray
     external fun checkTextGeneration(path: ByteArray)
     external fun open(path: ByteArray): Long
