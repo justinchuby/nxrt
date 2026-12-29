@@ -97,11 +97,7 @@ fn linear(g: &Graph, mask: ValueId, state: KvSource) -> Option<ValueId> {
 }
 
 fn derived<'a>(g: &'a Graph, id: ValueId, name: &str, dtype: DataType) -> Option<&'a Node> {
-    let v = g.value(id);
-    if v.is_graph_input() || g.is_initializer(id) || v.tensor_dtype() != Some(dtype) {
-        return None;
-    }
-    Some(g.node(producer(g, id, name).ok()?))
+    Some(g.node(derived_producer(g, id, name, dtype)?))
 }
 
 fn interval(g: &Graph, id: ValueId) -> Option<(ValueId, ValueId)> {
@@ -113,6 +109,9 @@ fn interval(g: &Graph, id: ValueId) -> Option<(ValueId, ValueId)> {
 }
 
 fn extent_source(g: &Graph, limit: ValueId) -> Option<ValueId> {
+    if g.node(g.value(limit).producer()?).op_type == "Gather" {
+        return extent::scalar_length(g, limit);
+    }
     let squeeze = derived(g, limit, "Squeeze", DataType::Int64)?;
     let [Some(extent), Some(axis)] = squeeze.inputs() else {
         return None;
@@ -127,17 +126,8 @@ fn extent_source(g: &Graph, limit: ValueId) -> Option<ValueId> {
     {
         return None;
     }
-    let shape = derived(g, *extent, "Shape", DataType::Int64)?;
-    let [Some(key)] = shape.inputs() else {
-        return None;
-    };
-    if shape.attributes.len() != 2
-        || shape.attr("start")?.as_int()? != 2
-        || shape.attr("end")?.as_int()? != 3
-    {
-        return None;
-    }
-    Some(*key)
+    let e = extent::vector(g, *extent)?;
+    (e.start == 2 && e.end == 3).then_some(e.source)
 }
 
 fn key_length(g: &Graph, limit: ValueId, state: KvSource) -> Option<()> {

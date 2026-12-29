@@ -145,11 +145,19 @@ impl RowGroup {
         let rule_nodes = g.nodes_until(&self.rules, |id| {
             observed.ports().contains(&id) || self.inputs.contains(&id)
         });
-        let rule_count = rule_nodes.len();
-        nodes.extend(rule_nodes);
         if nodes.iter().any(|&id| !claimed.insert(id)) {
             return None;
         }
+        // Only this group's private length helpers may also serve its mask.
+        let extent_count = nodes.len();
+        for id in rule_nodes {
+            if claimed.insert(id) {
+                nodes.push(id);
+            } else if !nodes[..extent_count].contains(&id) {
+                return None;
+            }
+        }
+        let rule_count = nodes.len() - extent_count;
         let exports = self.successor.as_ref().map_or(&[][..], KvSource::ports);
         for &id in exports.iter().chain(&self.outputs) {
             let node = g.value(id).producer()?;

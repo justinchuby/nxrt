@@ -159,9 +159,6 @@ impl KvRowRegion {
                 reductions.insert(*output, z);
             }
         }
-        if axes.len() != g.initializers().len() {
-            return None;
-        }
         let mut contexts = Vec::new();
         let outputs = if reductions.is_empty() {
             g.outputs()
@@ -180,6 +177,18 @@ impl KvRowRegion {
             }
             &contexts
         };
+        if axes.len() != g.initializers().len() {
+            // Count only the immutable indices owned by proven full lengths.
+            for id in reader_extents(g, outputs) {
+                let n = g.node(id);
+                if n.op_type == "Gather" {
+                    axes.insert(n.inputs()[1]?);
+                }
+            }
+            if axes.len() != g.initializers().len() {
+                return None;
+            }
+        }
         Self::prove(
             g,
             plan,

@@ -101,7 +101,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             None => alignment(g, query, k, KvAlignment::Start)?,
             Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
             Some(_) => {
-                full_lengths(g, n)?;
+                let _ = full_lengths(g, n)?;
                 KvAlignment::End
             }
         };
@@ -329,33 +329,28 @@ fn attention(
 /// Only the exact full-length vector for this key provides bottom-right
 /// alignment without changing which keys exist. A caller-supplied length
 /// vector can describe padding and must never be silently dropped.
-pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<[NodeId; 3]> {
+pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = NodeId>> {
     let [Some(_), Some(key), Some(_), _, None, None, Some(lengths)] = n.inputs() else {
         return None;
     };
-    let expand = producer(g, *lengths, "Expand").ok()?;
+    let expand = derived_producer(g, *lengths, "Expand", DataType::Int64)?;
     let [Some(l), Some(b)] = g.node(expand).inputs() else {
         return None;
     };
-    let vector = |id: ValueId, dim: Dim| {
-        let v = g.value(id);
-        v.tensor_dtype() == Some(DataType::Int64)
-            && v.tensor_shape().is_some_and(|s| s.as_slice() == [dim])
-    };
+    let batch = *g.value(*key).tensor_shape()?.first()?;
     if !g.node(expand).attributes.is_empty()
-        || !vector(*lengths, *g.value(*key).tensor_shape()?.first()?)
+        || g.value(*lengths).tensor_shape()?.as_slice() != [batch]
     {
         return None;
     }
     let axis = |id, axis| {
-        let node = producer(g, id, "Shape").ok()?;
-        let shape = g.node(node);
-        (vector(id, Dim::Static(1))
-            && shape.inputs() == [Some(*key)]
-            && shape.attributes.len() == 2
-            && shape.attr("start")?.as_int()? == axis
-            && shape.attr("end")?.as_int()? == axis + 1)
-            .then_some(node)
+        let e = extent::vector(g, id)?;
+        (e.source == *key && e.start == axis && e.end == axis + 1).then_some(e)
     };
-    Some([axis(*l, 2)?, axis(*b, 0)?, expand])
+    Some(
+        axis(*l, 2)?
+            .nodes()
+            .chain(axis(*b, 0)?.nodes())
+            .chain([expand]),
+    )
 }

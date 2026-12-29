@@ -10,6 +10,7 @@ pub use tensor_control::{
 };
 mod conv;
 mod effects;
+mod extent;
 mod feedback;
 pub use feedback::FixedBundleFeedback;
 mod visibility;
@@ -275,6 +276,22 @@ fn standard_output(n: &Node, value: ValueId) -> bool {
         && n.overload.is_empty()
         && !n.has_runtime_artifact()
         && n.outputs() == [Some(value)]
+}
+
+fn derived_producer(g: &Graph, id: ValueId, op: &str, dtype: DataType) -> Option<NodeId> {
+    let v = g.value(id);
+    if v.is_graph_input() || g.is_initializer(id) || v.tensor_dtype() != Some(dtype) {
+        return None;
+    }
+    producer(g, id, op).ok()
+}
+
+fn immutable(g: &Graph, id: ValueId) -> Option<&crate::WeightRef> {
+    let v = g.value(id);
+    if v.is_graph_input() || v.producer().is_some() {
+        return None;
+    }
+    g.initializers().get(&id)
 }
 
 fn producer(g: &Graph, value: ValueId, op: &str) -> Result<NodeId, String> {

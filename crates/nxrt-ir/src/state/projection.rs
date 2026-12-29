@@ -140,14 +140,6 @@ pub(super) fn padding(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Project
     })
 }
 
-fn immutable(g: &Graph, id: ValueId) -> Option<&WeightRef> {
-    let v = g.value(id);
-    if v.is_graph_input() || v.producer().is_some() {
-        return None;
-    }
-    g.initializers().get(&id)
-}
-
 fn node<'a>(g: &'a Graph, id: ValueId, op: &str) -> Option<&'a Node> {
     let value = g.value(id);
     if value.is_graph_input()
