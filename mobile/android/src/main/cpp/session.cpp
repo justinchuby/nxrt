@@ -503,3 +503,56 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StateNative_releaseResults(JNIEnv
 extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StateNative_close(JNIEnv *, jobject, jlong ptr) {
     nxrt_release_invocation(reinterpret_cast<NxrtInvocation *>(ptr));
 }
+
+#ifdef NXRT_TEXT
+#include <nxrt_text.h>
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_ai_nxrt_TextNative_create(JNIEnv *env, jobject, jbyteArray json) {
+    return guarded<jlong>(env, [&] {
+        const auto data = utf8(env, json);
+        NxrtTokenizer *handle = nullptr;
+        check(env, nxrt_tokenizer_create(reinterpret_cast<const uint8_t *>(data.data()), data.size(), &handle));
+        return reinterpret_cast<jlong>(handle);
+    });
+}
+
+namespace {
+template <typename Fn> jbyteArray textResult(JNIEnv *env, Fn operation) {
+    return guarded<jbyteArray>(env, [&] {
+        Outputs result(1);
+        check(env, operation(result.values.data()));
+        const void *data;
+        size_t size;
+        check(env, nxrt_get_tensor_data(result.values[0], &data, &size));
+        return bytes(env, data, size);
+    });
+}
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_TextNative_encode(JNIEnv *env, jobject, jlong handle, jbyteArray input, jboolean add) {
+    return textResult(env, [&](NxrtValue **out) {
+        const auto text = utf8(env, input);
+        return nxrt_tokenizer_encode(reinterpret_cast<NxrtTokenizer *>(handle),
+                                     reinterpret_cast<const uint8_t *>(text.data()), text.size(), add, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_TextNative_decode(JNIEnv *env, jobject, jlong handle, jlongArray input, jboolean skip) {
+    return textResult(env, [&](NxrtValue **out) {
+        const auto count = env->GetArrayLength(required(input));
+        std::vector<jlong> raw(count);
+        if (count) env->GetLongArrayRegion(input, 0, count, raw.data());
+        checked(env);
+        const std::vector<int64_t> ids(raw.begin(), raw.end());
+        return nxrt_tokenizer_decode(reinterpret_cast<NxrtTokenizer *>(handle), ids.data(), ids.size(), skip, out);
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_ai_nxrt_TextNative_release(JNIEnv *, jobject, jlong handle) {
+    nxrt_tokenizer_release(reinterpret_cast<NxrtTokenizer *>(handle));
+}
+#endif

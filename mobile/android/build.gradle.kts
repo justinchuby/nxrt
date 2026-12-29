@@ -30,7 +30,16 @@ android {
             dimension = "capabilities"
             externalNativeBuild { cmake { arguments += "-DNXRT_HUB=ON" } }
         }
+        create("text") {
+            dimension = "capabilities"
+            externalNativeBuild { cmake { arguments += "-DNXRT_TEXT=ON" } }
+        }
+        create("hubText") {
+            dimension = "capabilities"
+            externalNativeBuild { cmake { arguments += listOf("-DNXRT_TEXT=ON", "-DNXRT_HUB=ON") } }
+        }
     }
+    sourceSets["hubText"].java.srcDirs("src/hub/kotlin", "src/text/kotlin")
     externalNativeBuild {
         cmake {
             path = file("CMakeLists.txt")
@@ -40,6 +49,8 @@ android {
     publishing {
         singleVariant("coreRelease") { withSourcesJar() }
         singleVariant("hubRelease") { withSourcesJar() }
+        singleVariant("textRelease") { withSourcesJar() }
+        singleVariant("hubTextRelease") { withSourcesJar() }
     }
     sourceSets["androidTest"].apply {
         java.srcDir("src/check/kotlin")
@@ -64,10 +75,10 @@ if (sdkVersion.isPresent) {
         }
     }
     afterEvaluate {
-        listOf("core", "hub").forEach { variant ->
+        listOf("core", "hub", "text", "hubText").forEach { variant ->
             publishing.publications.create<MavenPublication>(variant) {
                 groupId = "ai.nxrt"
-                artifactId = "nxrt-$variant"
+                artifactId = "nxrt-" + variant.replace("hubText", "hub-text")
                 version = sdkVersion.get()
                 from(components["${variant}Release"])
                 pom {

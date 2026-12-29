@@ -19,6 +19,10 @@ CORE = """#include <stddef.h>
 /* All strings passed as C strings are NUL-terminated UTF-8.
  * A NULL status means success. Release every owned handle exactly once.
  * Serialize session access and destruction on its owner thread. */"""
+TEXT = """#include "nxrt.h"
+
+/* Requires the text feature. The caller supplies tokenizer.json bytes.
+ * Release each successful tensor result with nxrt_release_value. */"""
 HUB = """#include "nxrt.h"
 
 /* Requires the hub feature. Inputs are borrowed through return.
@@ -75,22 +79,24 @@ def generate():
             raw = re.sub(rf"\b{rust}\b", c, raw)
     # cbindgen emits a guard per cfg item. Keep optional declarations in their
     # own header so consumers can include nxrt.h first, including Swift modules.
-    core, hub = [], []
+    core, hub, text = [], [], []
+    groups = {"#if defined(NXRT_HUB)": hub, "#if defined(NXRT_TEXT)": text}
     target = core
     for line in raw.splitlines():
-        if line == "#if defined(NXRT_HUB)" and target is core:
-            target = hub
-        elif line == "#endif" and target is hub:
+        if line in groups and target is core:
+            target = groups[line]
+        elif line == "#endif" and target is not core:
+            target.append("")
             target = core
-            hub.append("")
         elif line.startswith("#"):
             sys.exit(f"Unexpected cbindgen directive {line!r}. Map new feature gates explicitly.")
         elif line or (target and target[-1]):
             target.append(line)
-    if target is hub or not hub or not core:
-        sys.exit("Incomplete C ABI output. Check the hub feature mapping in cbindgen.toml.")
+    if target is not core or not all([core, hub, text]):
+        sys.exit("Incomplete C ABI output. Check the feature mappings in cbindgen.toml.")
     return {
         "nxrt.h": header("NXRT_CAPI_H", CORE, "\n".join(core)),
+        "nxrt_text.h": header("NXRT_TEXT_H", TEXT, "\n".join(text)),
         "nxrt_hub.h": header("NXRT_HUB_H", HUB, "\n".join(hub)),
     }
 
@@ -101,11 +107,11 @@ def declarations(text):
     return set(re.findall(r"\b(nxrt_\w+)\s*\(", code))
 
 
-def exports(hub):
+def exports(features):
     cmd = ["cargo", "rustc", "--locked", "-p", "nxrt-capi", "--lib",
            "--crate-type", "cdylib", "--message-format=json-render-diagnostics"]
-    if hub:
-        cmd.extend(["--features", "hub"])
+    if features:
+        cmd.extend(["--features", features])
     messages = subprocess.check_output(cmd, cwd=ROOT, text=True)
     artifacts = [json.loads(line) for line in messages.splitlines()]
     (library,) = [path for a in artifacts if a["reason"] == "compiler-artifact"
@@ -121,12 +127,14 @@ def exports(hub):
 
 def check_exports(headers):
     required = declarations(headers["nxrt.h"])
-    optional = declarations(headers["nxrt_hub.h"])
-    if not required or not optional or required & optional:
-        sys.exit("Expected distinct, nonempty core and Hub C declarations. Check generated headers.")
-    for hub, expected in [(False, required), (True, required | optional)]:
-        actual = exports(hub)
-        name = "hub" if hub else "core"
+    hub = declarations(headers["nxrt_hub.h"])
+    text = declarations(headers["nxrt_text.h"])
+    if not all([required, hub, text]) or required & (hub | text) or hub & text:
+        sys.exit("Expected distinct, nonempty core, Hub and Text declarations.")
+    for features, extra in [("", set()), ("hub", hub), ("text", text), ("hub,text", hub | text)]:
+        expected = required | extra
+        actual = exports(features)
+        name = features or "core"
         if actual != expected:
             sys.exit(f"{name} ABI mismatch. Missing exports {sorted(expected - actual)}, "
                      f"undeclared exports {sorted(actual - expected)}. Check Rust cfg and no_mangle.")
@@ -136,7 +144,7 @@ def check_exports(headers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail on stale headers without writing")
-    parser.add_argument("--verify-exports", action="store_true", help="check both host libraries on Linux/macOS")
+    parser.add_argument("--verify-exports", action="store_true", help="check all host variants on Linux/macOS")
     parser.add_argument("--tool-version", action="store_true", help="print the locked cbindgen version")
     args = parser.parse_args()
     if args.tool_version:
@@ -158,7 +166,7 @@ def main():
             INCLUDE.mkdir(exist_ok=True)
             path.write_bytes(text.encode())
     if stale:
-        sys.exit("Stale NXRT headers. Run python3 scripts/generate_capi.py and commit both headers.")
+        sys.exit("Stale NXRT headers. Run python3 scripts/generate_capi.py and commit all headers.")
     if args.verify_exports:
         check_exports(headers)
 

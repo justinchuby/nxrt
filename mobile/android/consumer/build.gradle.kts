@@ -21,6 +21,14 @@ android {
     productFlavors {
         create("core") { dimension = "sdk" }
         create("hub") { dimension = "sdk" }
+        create("text") { dimension = "sdk" }
+        create("hubText") { dimension = "sdk" }
+    }
+    sourceSets["hub"].java.srcDir("src/hubChecks/kotlin")
+    sourceSets["text"].java.srcDir("src/textChecks/kotlin")
+    sourceSets["hubText"].apply {
+        java.srcDirs("src/hubChecks/kotlin", "src/textChecks/kotlin")
+        assets.srcDir("src/hub/assets")
     }
     // The AAR is already stripped. No app-side CMake or NDK build.
     packaging.jniLibs.keepDebugSymbols += "**/libnxrt_jni.so"
@@ -36,5 +44,7 @@ android {
 dependencies {
     val version = providers.gradleProperty("sdkVersion").get()
     add("coreImplementation", "ai.nxrt:nxrt-core:$version")
+    add("textImplementation", "ai.nxrt:nxrt-text:$version")
+    add("hubTextImplementation", "ai.nxrt:nxrt-hub-text:$version")
     add("hubImplementation", "ai.nxrt:nxrt-hub:$version")
 }

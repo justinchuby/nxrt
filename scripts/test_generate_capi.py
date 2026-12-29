@@ -25,6 +25,8 @@ class NativeHeaders(unittest.TestCase):
                 patch.object(abi.sys, "argv", ["generate_capi.py", "--check"]),
             ):
                 for path, old, new in [
+                    ("src/text.rs", b"ids: *const i64", b"ids: *const i32"),
+                    ("include/nxrt_text.h", b"nxrt_tokenizer_encode(", b"nxrt_tokenizer_wrong("),
                     ("src/hub.rs", b"max_bytes: u64", b"max_bytes: u32"),
                     ("src/state.rs", b"pub state: *const NxrtState", b"pub state: *mut NxrtState"),
                     ("src/ports.rs", b"pub rank: i64", b"pub rank: i32"),
@@ -47,6 +49,7 @@ class NativeHeaders(unittest.TestCase):
     def test_export_check_reports_both_directions(self):
         headers = {
             "nxrt.h": "void nxrt_run(void); /* nxrt_ignored() */",
+            "nxrt_text.h": "void nxrt_tokenizer_create(void);",
             "nxrt_hub.h": "void nxrt_hub_open(void);",
         }
         with (

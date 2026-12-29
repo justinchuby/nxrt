@@ -16,7 +16,10 @@ def library(path, folder):
         if folder == "jni":
             with zipfile.ZipFile(io.BytesIO(archive.read("classes.jar"))) as classes:
                 has_hub = "ai/nxrt/HubNative.class" in classes.namelist()
-                if has_hub != (variant == "hub"):
+                has_text = "ai/nxrt/TextNative.class" in classes.namelist()
+                if has_text != (variant in ("text", "hubText")):
+                    sys.exit(f"{path}: unexpected Text binding inventory")
+                if has_hub != (variant in ("hub", "hubText")):
                     sys.exit(f"{path}: unexpected Hub binding inventory")
         return archive.read(name)
 

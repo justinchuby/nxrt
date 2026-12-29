@@ -7,13 +7,13 @@ public struct NXRTError: LocalizedError, Sendable {
   public let message: String
   public var errorDescription: String? { message }
 
-  init(_ message: String, code: UInt32? = nil) {
+  package init(_ message: String, code: UInt32? = nil) {
     self.message = message
     self.code = code
   }
 }
 
-func check(_ status: OpaquePointer?, _ operation: String) throws {
+package func check(_ status: OpaquePointer?, _ operation: String) throws {
   guard let status else { return }
   defer { nxrt_release_status(status) }
   let message = String(cString: nxrt_get_error_message(status))

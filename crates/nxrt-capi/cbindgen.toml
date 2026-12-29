@@ -6,6 +6,7 @@ documentation = true
 documentation_style = "c"
 line_length = 100
 [defines]
+"feature = text" = "NXRT_TEXT"
 "feature = hub" = "NXRT_HUB"
 [export.rename]
 OrtSession = "NxrtSession"

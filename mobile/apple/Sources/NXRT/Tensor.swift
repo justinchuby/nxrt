@@ -39,7 +39,7 @@ public struct Tensor: Sendable {
     return value
   }
 
-  init(copying value: OpaquePointer, name: String) throws {
+  package init(copying value: OpaquePointer, name: String) throws {
     var type: Int32 = 0
     var rank = 0
     var data: UnsafeRawPointer?
