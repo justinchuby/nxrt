@@ -57,6 +57,23 @@ matching rows. The second case writes a prefix from a named session and
 reads it in a batch slot with state files disabled. Its RAM-only control
 starts cold and then reuses six rows within that engine.
 
+## Check workflow input identity
+
+From the repository root, run this Native CPU test with ORT unavailable.
+It creates two temporary copies of the decoder workflow fixture.
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=workflow_file_binds_loaded_tensor_inputs --test_output=all --nocache_test_results
+```
+
+Expect one pass. The test changes [one packaged tensor](../../NATIVE_SESSION_STATE.md#ordinary-native-component-files)
+from 8192 to 4096 without changing its path, type, shape or length. Restore
+stops after the eight-byte marker and 32-byte identity. Failed migration
+preserves both session versions and their saved bytes. A relocated copy with
+the original input restores successfully and yields an identical checkpoint.
+
 ## What ran
 
 The benchmark tables below record historical measurements. “Explicit”

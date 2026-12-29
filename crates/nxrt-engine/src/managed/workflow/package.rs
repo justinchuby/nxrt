@@ -930,16 +930,10 @@ impl ManagedWorkflow {
         let directory = &assets.directory;
         let slots = declaration.compiled.state_plan().opaque_slots();
         if let Some(hash) = &mut declaration.checkpoint {
-            use crate::state_identity::{hash_workflow_tokenizers, part};
+            use crate::state_identity::{hash_workflow_assets, part};
             part(hash, b"nxrt.managed.package.v1");
             crate::state_identity::canonical(hash, &serde_json::to_value(entry.name)?)?;
-            hash_workflow_tokenizers(hash, &assets)?;
-            let inputs = assets.artifact_inputs();
-            hash.update((inputs.len() as u64).to_le_bytes());
-            for (id, bytes) in inputs {
-                part(hash, id.as_bytes());
-                part(hash, bytes);
-            }
+            hash_workflow_assets(hash, &assets)?;
             hash.update((directory.model_paths.len() as u64).to_le_bytes());
         }
         let mut opaque = BTreeMap::new();
