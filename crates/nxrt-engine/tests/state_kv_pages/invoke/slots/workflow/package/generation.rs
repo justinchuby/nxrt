@@ -346,6 +346,39 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
 }
 
 #[test]
+fn raw_cleanup_cannot_split_a_registered_workflow_owner() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let mut engine = open(root.path())?;
+    let id = engine.create_session()?;
+    let name = id.to_string();
+    let raw = format!("0{name}");
+    engine.generate_in_session(id, input("unused").request)?;
+    engine.generate_with_pipeline_request(input(&raw))?;
+    let base = engine.session_version(id)?;
+    let count = engine.session_token_count(id)?;
+    let rows = engine.export_workflow_kv(&name, "left")?[0].to_vec_f32();
+    let err = engine.forget_workflow_session(&name).unwrap_err();
+    assert!(err.to_string().contains("close_session"), "{err:#}");
+    engine.forget_workflow_session(&raw)?;
+    assert!(engine.export_workflow_kv(&raw, "left").is_err());
+    assert_eq!(engine.session_version(id)?, base);
+    assert_eq!(engine.session_token_count(id)?, count);
+    assert_eq!(
+        engine.export_workflow_kv(&name, "left")?[0].to_vec_f32(),
+        rows
+    );
+    engine.close_session(id)?;
+    assert!(engine.session_version(id).is_err());
+    assert!(engine.export_workflow_kv(&name, "left").is_err());
+    // Once the owner closes, the spelling is available as a raw name.
+    engine.generate_with_pipeline_request(input(&name))?;
+    engine.forget_workflow_session(&name)?;
+    assert!(engine.export_workflow_kv(&name, "left").is_err());
+    Ok(())
+}
+
+#[test]
 fn pipeline_generation_counts_only_the_owners_committed_tokens() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     fixture(root.path())?;

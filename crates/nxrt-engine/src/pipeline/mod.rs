@@ -639,7 +639,7 @@ pub struct PipelineGenerateRequest {
     pub tool_call_policy: crate::ToolCallPolicy,
     /// Application tensors keyed by a declared package input or application source name.
     pub inputs: PipelineTensors,
-    /// Identity used by session-scoped workflow state cells.
+    /// Optional session name. See [`Self::with_session_id`] for ownership and cleanup.
     pub session_id: Option<String>,
     /// Application-selected package components that replace overridable components.
     pub component_overrides: HashMap<String, String>,
@@ -672,6 +672,13 @@ impl PipelineGenerateRequest {
         self
     }
 
+    /// For a Native decoder, pass `id.to_string()` from a live named session
+    /// on this engine. Omit the name for anonymous generation. Invalid or
+    /// closed IDs fail even when the request supplies decoder tensors.
+    ///
+    /// Interpreted workflows also accept application names such as `"job/7"`.
+    /// Use [`crate::Engine::forget_workflow_session`] for those names and
+    /// [`crate::Engine::close_session`] for handles from [`crate::Engine::create_session`].
     pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
         self

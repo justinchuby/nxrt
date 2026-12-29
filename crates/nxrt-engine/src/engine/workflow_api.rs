@@ -22,14 +22,34 @@ use crate::pipeline::{
     WorkflowPerformanceDiagnostic, WorkflowRuntime,
 };
 
-// Raw workflow names are arbitrary strings. Only canonical Engine owner
-// keys address the accompanying generated-token counter.
-fn workflow_owner_id(name: &str) -> Option<crate::SessionId> {
+// Raw workflow names are arbitrary strings. Only the spelling emitted by
+// SessionId::to_string can refer to an Engine-owned conversation.
+fn canonical_session_id(name: &str) -> Option<crate::SessionId> {
     let id = name.parse::<crate::SessionId>().ok()?;
     (id.to_string() == name).then_some(id)
 }
 
 impl Engine {
+    /// Only an omitted name selects anonymous generation. Native decoding
+    /// has no raw string namespace, even when reached through a tensor request.
+    fn native_pipeline_owner(
+        &self,
+        name: Option<&str>,
+    ) -> anyhow::Result<Option<crate::SessionId>> {
+        let Some(name) = name else { return Ok(None) };
+        let id = canonical_session_id(name).with_context(|| format!(
+            "invalid Native pipeline session {name:?}, pass the exact ID returned by create_session as a decimal string or omit the session"
+        ))?;
+        self.native_session_version(id).with_context(|| format!(
+            "cannot use Native pipeline session {name:?}, supply a live named ID from create_session on this engine"
+        ))?;
+        Ok(Some(id))
+    }
+
+    fn registered_workflow_owner(&self, name: &str) -> Option<crate::SessionId> {
+        canonical_session_id(name).filter(|id| self.workflow_sessions.contains_key(id))
+    }
+
     fn take_native_pipeline_request_inputs(
         &self,
         request: &mut PipelineGenerateRequest,
@@ -112,12 +132,12 @@ impl Engine {
                 callback,
             );
         }
+        let session = self.native_pipeline_owner(request.session_id.as_deref())?;
         let authority = request
             .generation_control
             .take()
             .unwrap_or_default()
             .into_streaming()?;
-        let session = request.session_id.as_deref().and_then(|id| id.parse().ok());
         let run = |engine: &mut Engine| {
             engine.generate_committed_batches_with_tool_policy_sink(
                 session,
@@ -550,17 +570,16 @@ impl Engine {
         let prompt_only = request.inputs.is_empty() && request.component_overrides.is_empty();
         if prompt_only && self.holds_decode_core() {
             let tool_call_policy = request.tool_call_policy.clone();
-            return match request.session_id.as_deref().and_then(|id| id.parse().ok()) {
-                Some(session) if self.native_sessions.contains_key(&session) => self
-                    .generate_in_session_with_tool_policy_callbacks(
-                        session,
-                        request.request,
-                        tool_call_policy,
-                        request.generation_control,
-                        on_admitted,
-                        callback,
-                    ),
-                _ => self.generate_with_tool_policy_callbacks(
+            return match self.native_pipeline_owner(request.session_id.as_deref())? {
+                Some(session) => self.generate_in_session_with_tool_policy_callbacks(
+                    session,
+                    request.request,
+                    tool_call_policy,
+                    request.generation_control,
+                    on_admitted,
+                    callback,
+                ),
+                None => self.generate_with_tool_policy_callbacks(
                     request.request,
                     tool_call_policy,
                     request.generation_control,
@@ -581,8 +600,7 @@ impl Engine {
         let owner = request
             .session_id
             .as_deref()
-            .and_then(workflow_owner_id)
-            .filter(|id| self.workflow_sessions.contains_key(id));
+            .and_then(|name| self.registered_workflow_owner(name));
         let scheduler_session_id = owner.unwrap_or_else(|| self.workflow_session_ids.mint());
         let request = self.apply_interpreted_context_limit(self.workflow_runtime(), request)?;
         let (budget_cap, max_new_tokens) =
@@ -870,7 +888,7 @@ impl Engine {
             "a workflow checkpoint cannot restore a Native decoder session, use restore_native_session_checkpoint"
         );
         let count =
-            workflow_owner_id(session_id).and_then(|id| self.workflow_sessions.get_mut(&id));
+            canonical_session_id(session_id).and_then(|id| self.workflow_sessions.get_mut(&id));
         let turn = self
             .workflow
             .restore_session_checkpoint(session_id, checkpoint)?;
@@ -880,9 +898,14 @@ impl Engine {
         Ok(turn)
     }
 
-    /// Release state created with PipelineGenerateRequest::with_session_id.
-    /// Use close_session for a persistent session created by the engine.
+    /// Release an application-named workflow. For a registered handle use
+    /// [`Engine::reset_session`] to start over or [`Engine::close_session`] to retire it.
     pub fn forget_workflow_session(&mut self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(id) = self.registered_workflow_owner(session_id) {
+            anyhow::bail!(
+                "workflow session {session_id:?} is registered with the engine, use close_session({id}) to release its handle and state together or reset_session({id}) to keep the handle"
+            );
+        }
         self.workflow_runtime().forget_session(session_id)
     }
 
@@ -897,7 +920,7 @@ impl Engine {
         );
         let mut cut = self.workflow_runtime().checkpoint_session(session_id)?;
         if let Some(count) =
-            workflow_owner_id(session_id).and_then(|id| self.workflow_sessions.get(&id))
+            canonical_session_id(session_id).and_then(|id| self.workflow_sessions.get(&id))
         {
             cut.counted_tokens = *count;
         }
