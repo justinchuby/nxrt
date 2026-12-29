@@ -789,6 +789,190 @@ fn native_video_input_keeps_frame_order() {
     assert_eq!(run_native(video_input_view(false), &[&data])[0], data);
 }
 
+fn shuffle_view<const R: usize, const I: usize, const O: usize>(
+    input: [usize; I],
+    axes: [usize; R],
+    perm: [i64; R],
+    output: [usize; O],
+) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape(input));
+    g.add_input(x);
+    let shape = weight(&mut g, DataType::Int64, &[R], &axes.map(|n| n as i64));
+    let raw = op(&mut g, "Reshape", &[x, shape], &axes, &[]);
+    let transposed = op(
+        &mut g,
+        "Transpose",
+        &[raw],
+        &perm.map(|i| axes[i as usize]),
+        &[("perm", Attribute::Ints(perm.into()))],
+    );
+    let target = weight(&mut g, DataType::Int64, &[O], &output.map(|n| n as i64));
+    let y = op(&mut g, "Reshape", &[transposed, target], &output, &[]);
+    g.add_output(y);
+    g
+}
+
+fn spatial_shuffle(n: usize, c: usize, h: usize, w: usize, block: usize, down: bool) -> Graph {
+    let dense = [n, c, h * block, w * block];
+    let packed = [n, c * block * block, h, w];
+    if down {
+        shuffle_view(
+            dense,
+            [n, c, h, block, w, block],
+            [0, 1, 3, 5, 2, 4],
+            packed,
+        )
+    } else {
+        shuffle_view(
+            packed,
+            [n, c, block, block, h, w],
+            [0, 1, 4, 2, 5, 3],
+            dense,
+        )
+    }
+}
+
+fn spatial_tokens(n: usize, c: usize, h: usize, w: usize, b: usize, down: bool) -> Graph {
+    let image = [n, c, h * b, w * b];
+    let patches = [n, h * w, b * b * c];
+    if down {
+        shuffle_view(image, [n, c, h, b, w, b], [0, 2, 4, 3, 5, 1], patches)
+    } else {
+        shuffle_view(patches, [n, h, w, b, b, c], [0, 5, 1, 3, 2, 4], image)
+    }
+}
+
+fn video_tokens(n: usize, c: usize, h: usize, w: usize, b: usize, down: bool) -> Graph {
+    let t = 4;
+    let image = [n, c, t * h * b, w * b];
+    let patches = [n, t * h * w, b * b * c];
+    if down {
+        shuffle_view(
+            image,
+            [n, c, t, 1, h, b, w, b],
+            [0, 2, 4, 6, 3, 5, 7, 1],
+            patches,
+        )
+    } else {
+        shuffle_view(
+            patches,
+            [n, t, h, w, 1, b, b, c],
+            [0, 7, 1, 4, 2, 5, 3, 6],
+            image,
+        )
+    }
+}
+
+#[test]
+fn spatial_views_choose_shuffles_only_for_large_square_pairs() {
+    for (g, expected) in [
+        (
+            spatial_shuffle(2, 4, 32, 64, 2, false),
+            Some("pixel_shuffle"),
+        ),
+        (
+            spatial_shuffle(2, 4, 32, 64, 2, true),
+            Some("space_to_depth"),
+        ),
+        (
+            spatial_tokens(2, 4, 32, 64, 2, true),
+            Some("space_to_depth"),
+        ),
+        (
+            spatial_tokens(2, 4, 32, 64, 2, false),
+            Some("depth_to_space"),
+        ),
+        (video_tokens(2, 4, 32, 64, 2, false), Some("depth_to_space")),
+        (video_tokens(2, 4, 32, 64, 2, true), Some("space_to_depth")),
+        (spatial_tokens(1, 4, 32, 48, 2, false), None),
+        (spatial_tokens(1, 4, 64, 64, 3, false), None),
+        (
+            shuffle_view(
+                [1, 4, 128, 128],
+                [1, 4, 64, 2, 64, 2],
+                [0, 2, 4, 5, 3, 1],
+                [1, 64, 64, 16],
+            ),
+            None,
+        ),
+    ] {
+        let p = plan(&g).unwrap();
+        let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+        let ops = program.operations();
+        let shuffles = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.as_str(),
+                    "pixel_shuffle" | "space_to_depth" | "depth_to_space"
+                )
+            })
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(shuffles, expected.as_slice(), "{ops:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_spatial_shuffle_preserves_pixel_and_channel_order() {
+    for (n, c, h, w, b) in [
+        (2, 4, 32, 64, 2),
+        (1, 4, 32, 48, 2),
+        (1, 16, 33, 35, 2),
+        (1, 1, 128, 128, 2),
+        (1, 3, 64, 96, 2),
+    ] {
+        for frames in [0, 1, 4] {
+            let t = frames.max(1);
+            let image = (0..n * c * t * h * w * b * b)
+                .map(|i| (i % 2039) as f32)
+                .collect::<Vec<_>>();
+            let mut packed = vec![0.; image.len()];
+            for (i, &value) in image.iter().enumerate() {
+                let x = i % (w * b);
+                let y = i / (w * b) % (h * b);
+                let plane = i / (w * b * h * b);
+                let frame = plane % t;
+                let channel = plane / t % c;
+                let batch = plane / (t * c);
+                let tile = (y / b) * w + x / b;
+                let phase = (y % b) * b + x % b;
+                let index = if frames > 0 {
+                    (((batch * t + frame) * h * w + tile) * b * b + phase) * c + channel
+                } else {
+                    (plane * b * b + phase) * h * w + tile
+                };
+                packed[index] = value;
+            }
+            if frames == 4 {
+                let alternate = shuffle_view(
+                    [n, t * h * w, b * b * c],
+                    [n, t, h, w, b, b, 1, c],
+                    [0, 7, 1, 6, 2, 4, 3, 5],
+                    [n, c, t * h * b, w * b],
+                );
+                let out = run_native(alternate, &[&packed]);
+                assert!(out[0] == image, "temporal axis after spatial axes");
+            }
+            let graph = match frames {
+                0 => spatial_shuffle,
+                1 => spatial_tokens,
+                _ => video_tokens,
+            };
+            for (down, source, expected) in [(true, &image, &packed), (false, &packed, &image)] {
+                let out = run_native(graph(n, c, h, w, b, down), &[source]);
+                assert_eq!(out[0].len(), expected.len());
+                for (i, (a, e)) in out[0].iter().zip(expected).enumerate() {
+                    assert_eq!(a, e, "frames={frames} down={down} index={i}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn high_rank_shuffle_requires_a_valid_internal_permutation() {
     for (perm, valid) in [(vec![0, 3, 1, 4, 2], true), (vec![0, 3, 1, 1, 2], false)] {

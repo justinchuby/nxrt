@@ -827,6 +827,58 @@ pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Res
     )
 }
 
+// Square two-by-two patches. Keep phase-major tokens separate from
+// channel-major planes. The physical input and output surfaces may fold
+// several logical axes (notably time and spatial rows) into one.
+fn spatial_shuffle(
+    b: &Builder,
+    x: Tensor,
+    shape: &[usize],
+    order: &[usize],
+    target: &[usize],
+) -> Result<Option<Tensor>> {
+    // Small shuffles can cost less as ordinary swaps. Bounding the total
+    // also bounds every product of the positive extents below.
+    if nxrt_ir::checked_numel(shape).is_none_or(|n| n < 65_536 || n > i32::MAX as usize) {
+        return Ok(None);
+    }
+    let view = |t: Tensor, dims: &[usize]| {
+        if t.shape() == dims {
+            Ok(t)
+        } else {
+            reshape(b, &t, dims)
+        }
+    };
+    // Tokens store four channel groups in pixel order. A unit temporal
+    // patch lets adjacent frames share the row axis without crossing
+    // a spatial block boundary.
+    let pack = |n, c, h, w| -> Result<Tensor> {
+        let packed = b.space_to_depth(&view(x, &[n, c, h * 2, w * 2])?, 2)?;
+        Ok(b.transpose(&packed, [0, 2, 3, 1])?)
+    };
+    let unpack = |n, c, h, w| -> Result<Tensor> {
+        let tokens = view(x, &[n, h, w, 4 * c])?;
+        Ok(b.depth_to_space(&b.transpose(&tokens, [0, 3, 1, 2])?, 2)?)
+    };
+    let result = match (shape, order) {
+        // Channel-major blocks, with phase inside each channel.
+        (&[n, c, 2, 2, h, w], [0, 1, 4, 2, 5, 3]) => {
+            b.pixel_shuffle(&view(x, &[n, c * 4, h, w])?, 2)?
+        }
+        (&[n, c, h, 2, w, 2], [0, 1, 3, 5, 2, 4]) => {
+            // One channel per plane makes both channel orders identical.
+            b.space_to_depth(&view(x, &[n * c, 1, h * 2, w * 2])?, 2)?
+        }
+        (&[n, c, h, 2, w, 2], [0, 2, 4, 3, 5, 1]) => pack(n, c, h, w)?,
+        (&[n, h, w, 2, 2, c], [0, 5, 1, 3, 2, 4]) => unpack(n, c, h, w)?,
+        (&[n, c, t, 1, h, 2, w, 2], [0, 2, 4, 6, 3, 5, 7, 1]) => pack(n, c, t * h, w)?,
+        (&[n, t, h, w, 1, 2, 2, c], [0, 7, 1, 4, 2, 5, 3, 6])
+        | (&[n, t, h, w, 2, 2, 1, c], [0, 7, 1, 6, 2, 4, 3, 5]) => unpack(n, c, t * h, w)?,
+        _ => return Ok(None),
+    };
+    Ok(Some(view(result, target)?))
+}
+
 // Move each requested run in front of its intervening axes. A block swap
 // needs only [prefix, intervening, run, suffix], regardless of logical rank.
 pub(super) fn permute_view(
@@ -836,6 +888,9 @@ pub(super) fn permute_view(
     order: &[usize],
     target: &[usize],
 ) -> Result<Tensor> {
+    if let Some(y) = spatial_shuffle(b, x, shape, order, target)? {
+        return Ok(y);
+    }
     let mut axes = (0..shape.len()).collect::<Vec<_>>();
     for (i, &wanted) in order.iter().enumerate() {
         if axes[i] == wanted {
