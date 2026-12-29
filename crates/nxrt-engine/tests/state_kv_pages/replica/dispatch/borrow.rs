@@ -270,6 +270,120 @@ fn cpu_reader() -> nxrt_session::SessionBuilder {
 }
 
 #[test]
+fn partial_prefetch_defers_routing_even_when_one_history_fills_the_pool() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for x in 1..16 {
+        append(&cpu, &head, x as f32)?;
+    }
+    let prefix = append(&cpu, &head, 16.)?;
+    let full = append(&cpu, &head, 17.)?;
+    let layout = ReplicaLayout {
+        blocks: 2,
+        ..LAYOUT
+    };
+    let compile = || store.compile_bound_rows(layout, bank(false)?, cpu_reader(), 4096, false);
+    let mut reader = compile()?;
+    let range = 0..17;
+    let hint = (
+        full.get().replica_input(NonZeroUsize::MIN),
+        std::slice::from_ref(&range),
+    );
+    // Both physical pages belong to the ready request. The other lane
+    // and its position in the final batch are still unknown.
+    let bytes = 2 * 16 * 16;
+    for invalid in [&[][..], &[hint; 3]] {
+        let err = reader.prefetch(invalid, usize::MAX).unwrap_err();
+        assert!(
+            err.to_string().contains("1 to 2 ready histories"),
+            "{err:#}"
+        );
+    }
+    let err = reader.prefetch(&[hint], bytes - 1).unwrap_err();
+    assert!(err.to_string().contains("512 upload bytes"), "{err:#}");
+    assert!(
+        reader
+            .binding_transfers()
+            .all(|(_, t)| t.host_upload_calls == 0)
+    );
+    let warm = reader.prefetch(&[hint], bytes)?;
+    assert_eq!(
+        (
+            warm.pages,
+            warm.kv_bytes,
+            warm.cleared_bytes,
+            warm.index_bytes
+        ),
+        (2, 17 * 16, 15 * 16, 0)
+    );
+    assert_eq!(reader.prefetch(&[hint], 0)?, ReplicaWrites::default());
+    let q = [("q", &[0.; 4][..])];
+    let row = KvRowInputs::unmasked(&q);
+    let batch = [(prefix.get(), row), (full.get(), row)];
+    assert!(reader.read(&batch[..1]).is_err());
+    let (out, writes) = reader.read(&batch)?;
+    assert_eq!(
+        writes,
+        ReplicaWrites {
+            index_bytes: 16,
+            ..Default::default()
+        }
+    );
+    assert_eq!(out.contexts, compile()?.read(&batch)?.0.contexts);
+    Ok(())
+}
+
+#[test]
+fn partial_prefetch_survives_reorder_and_rechecks_recycled_pages() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let layout = ReplicaLayout {
+        blocks: 2,
+        blocks_per_sequence: 1,
+        ..LAYOUT
+    };
+    let mut reader = store.compile_bound_rows(layout, bank(false)?, cpu_reader(), 4096, false)?;
+    let range = 0..1;
+    let warm = |reader: &mut nxrt_engine::native_decode::ReplicaRowSession,
+                pin: &VersionPin<PagedHistory>,
+                budget| {
+        reader.prefetch(
+            &[(
+                pin.get().replica_input(NonZeroUsize::MIN),
+                std::slice::from_ref(&range),
+            )],
+            budget,
+        )
+    };
+    let first = append(&cpu, &store.start()?, 3.)?;
+    let cancelled = append(&cpu, &store.start()?, 99.)?;
+    for pin in [&first, &cancelled] {
+        assert_eq!(warm(&mut reader, pin, 256)?.kv_bytes, 16);
+    }
+    drop(cancelled);
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let replacement = append(&cpu, &store.start()?, 7.)?;
+    assert_eq!(warm(&mut reader, &first, 0)?, ReplicaWrites::default());
+    // Reuse the cancelled request's slot before evicting another live
+    // history, even though the latter is absent from the replacement hint.
+    assert_eq!(warm(&mut reader, &replacement, 16)?.kv_bytes, 16);
+    assert_eq!(warm(&mut reader, &first, 0)?, ReplicaWrites::default());
+    let q = [("q", &[0.; 4][..])];
+    let row = KvRowInputs::unmasked(&q);
+    let batch = [(replacement.get(), row), (first.get(), row)];
+    let (out, writes) = reader.read(&batch)?;
+    assert_eq!(
+        (writes.kv_bytes, writes.cleared_bytes, writes.index_bytes),
+        (0, 0, 8)
+    );
+    for (lane, x) in out.contexts.iter().zip([7., 3.]) {
+        assert_eq!(lane[0], [x, -x, x, -x]);
+    }
+    assert_eq!(warm(&mut reader, &first, 0)?, ReplicaWrites::default());
+    assert_eq!(reader.read(&batch)?.1, ReplicaWrites::default());
+    Ok(())
+}
+
+#[test]
 fn next_layer_prefetch_does_not_need_the_previous_context() -> anyhow::Result<()> {
     let (store, pin) = layered_bank()?;
     let bundle = pin.get();

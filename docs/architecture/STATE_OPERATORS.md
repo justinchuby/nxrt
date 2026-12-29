@@ -7835,7 +7835,15 @@ private forks → one placement for the batch
                          return pending steps
 ```
 
-A first bind initializes every slot and the full block table. Later binds
+For a read-only region, call `reader.prefetch(&hints, max_upload_bytes)`
+as histories become ready. Each hint pairs `history.replica_input(NonZeroUsize::MIN)`
+with absolute ranges starting on page boundaries. A partial batch can warm
+pages without deciding lane order. The replica prefers vacant or expired
+slots when admitting new hints. Hints grant no visibility or lifetime
+guarantee. Pass the full batch to `read` even if only one request changed.
+See [prefetch before the batch is ready](../validation/state-kv/README.md#prefetch-before-the-batch-is-ready).
+
+By the first read, every slot and the full block table are initialized. Later reads
 upload the changed range of each page at the corresponding K or V byte
 offset. See the [window example](../validation/state-kv/README.md#persistent-reader-bindings).
 Losing a page or table write

@@ -123,8 +123,22 @@ struct Source {
 }
 
 impl Source {
+    fn has_generation(self, generation: Option<u64>) -> bool {
+        self.generation.is_some() && self.generation == generation
+    }
+
     fn same_allocation(self, other: Self) -> bool {
-        self.page == other.page && self.generation.is_some() && self.generation == other.generation
+        self.page == other.page && self.has_generation(other.generation)
+    }
+
+    fn is_live(self, cache: &PagedKvCache) -> bool {
+        cache
+            .page_table
+            .pages()
+            .get(&self.page)
+            .is_some_and(|page| {
+                page.ref_count > 0 && self.has_generation(page.allocation_generation())
+            })
     }
 }
 
@@ -847,20 +861,25 @@ impl Placement {
                 required.get_mut(&source.page).expect("requested page").slot = Some(i);
             }
         }
-        // Hints can arrive in disjoint ranges. Use vacant slots before
-        // displacing another range that the same reader may need later.
+        // Hints can arrive in disjoint ranges or from independent lanes.
+        // A dropped or recycled page is as replaceable as an empty slot.
+        // Inspect only candidates needed for prefetch misses.
         let mut vacant = old
             .filter(|_| prefetch)
             .into_iter()
             .flatten()
             .enumerate()
-            .filter_map(|(i, prior)| prior.is_none().then_some(i));
+            .filter_map(|(i, prior)| {
+                prior
+                    .is_none_or(|source| !source.is_live(cache))
+                    .then_some(i)
+            });
         let mut free = 0..slots.len();
         for &page in order.iter() {
             let entry = required.get_mut(&page).expect("requested page");
             if entry.slot.is_none() {
                 let i = vacant
-                    .next()
+                    .find(|&i| slots[i].is_none())
                     .or_else(|| free.find(|&i| slots[i].is_none()))
                     .context("no free replica slot, increase the page capacity")?;
                 slots[i] = Some(entry.source);
