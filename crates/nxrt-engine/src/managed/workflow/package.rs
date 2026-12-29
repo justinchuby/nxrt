@@ -126,6 +126,10 @@ impl ManagedLoadOptions {
         )
     }
 
+    fn effective_capacity(config: &crate::EngineConfig, capacity: NonZeroUsize) -> NonZeroUsize {
+        config.context_limit.map_or(capacity, |n| n.min(capacity))
+    }
+
     fn native_owner(
         config: &crate::EngineConfig,
         governor: &crate::EngineResourceGovernor,
@@ -148,7 +152,7 @@ impl ManagedLoadOptions {
             scope,
             limits: config.onnx_load_limits,
             mapping_admission: Some(governor.mapping_admission()),
-            capacity: config.context_limit.map_or(capacity, |n| n.min(capacity)),
+            capacity: Self::effective_capacity(config, capacity),
             owners: Default::default(),
         })
     }
@@ -182,12 +186,12 @@ impl<'a> ManagedEngineBindings<'a> {
         );
     }
 
-    fn new(options: &ManagedLoadOptions, governor: &crate::EngineResourceGovernor) -> Self {
+    fn new(capacity: NonZeroUsize, governor: &crate::EngineResourceGovernor) -> Self {
         Self {
             weights: None,
             prepared: BTreeMap::new(),
             kv_owners: BTreeMap::new(),
-            capacity: options.capacity,
+            capacity,
             memory: governor.memory().clone(),
         }
     }
@@ -250,6 +254,8 @@ pub struct ManagedWorkerFactory {
     declaration: Declaration,
     graphs: BTreeMap<String, ComponentSource>,
     group: nxrt_session::SharedWeightGroup,
+    bindings: OwnerBindings,
+    peer_domain: Arc<()>,
     governor: Arc<crate::EngineResourceGovernor>,
     config: crate::EngineConfig,
     capacity: NonZeroUsize,
@@ -287,7 +293,17 @@ impl PreparedWorkflowPackage {
                 Ok((id.clone(), input))
             })
             .collect::<Result<_>>()?;
+        let capacity = ManagedLoadOptions::effective_capacity(&self.config, capacity);
+        let kv = ManagedEngineBindings::new(capacity, &governor).default_kv(&self.config)?;
+        let bindings = ManagedWorkflow::bind_owners(
+            std::iter::once(&declaration),
+            capacity,
+            BTreeMap::new(),
+            kv.as_ref(),
+        )?;
         Ok(ManagedWorkerFactory {
+            bindings,
+            peer_domain: Arc::new(()),
             assets: Arc::new(self.assets),
             declaration,
             graphs,
@@ -306,7 +322,9 @@ impl ManagedWorkerFactory {
     }
 
     /// Build on the execution thread. Each owner prepares its own graph
-    /// copies, placement reservations, allocator, KV stores and histories.
+    /// copies, placement reservations, allocator and histories. Slot
+    /// authorities belong to the factory. Only an explicit transfer
+    /// pins another worker's committed versions.
     pub fn build_worker(&self) -> Result<crate::Engine> {
         let mut options =
             ManagedLoadOptions::native_owner(&self.config, &self.governor, self.capacity)?;
@@ -315,21 +333,19 @@ impl ManagedWorkerFactory {
         if let Some(policy) = &self.config.host_placement {
             plan.place(policy.as_ref(), Some(&self.group), &self.assets, &options)?;
         }
-        let kv = ManagedEngineBindings::new(&options, &self.governor).default_kv(&self.config)?;
-        let bindings = ManagedWorkflow::bind_owners(
-            std::iter::once(&plan.declaration),
-            &mut options,
-            kv.as_ref(),
-        )?;
         let program = ManagedWorkflow::bind_program(
             self.assets.clone(),
             plan,
-            &bindings,
+            &self.bindings,
             GraphSource::Shared(&self.graphs),
             &options,
             &ManagedEntrypoint::default(),
         )?;
-        program.into_generation_engine(&self.config, self.governor.clone())
+        program.into_generation_engine(
+            &self.config,
+            self.governor.clone(),
+            Some(self.peer_domain.clone()),
+        )
     }
 }
 
@@ -342,9 +358,9 @@ struct EngineDefaults<'a> {
     kv: Option<Arc<dyn nxrt_session::state::KvRowStore>>,
 }
 
-struct OwnerBindings<'a> {
+struct OwnerBindings {
     owners: BTreeMap<String, StateOwner>,
-    governed: Vec<(String, &'a dyn nxrt_session::state::KvRowStore)>,
+    governed: Vec<(String, Arc<dyn nxrt_session::state::KvRowStore>)>,
 }
 
 type ComponentSource = (nxrt_ir::Graph, Arc<nxrt_loader::WeightStore>);
@@ -536,7 +552,7 @@ impl PreparedWorkflowPackage {
     ) -> Result<crate::Engine> {
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
         let mut options = ManagedLoadOptions::native_owner(&self.config, &governor, capacity)?;
-        let mut bindings = ManagedEngineBindings::new(&options, &governor);
+        let mut bindings = ManagedEngineBindings::new(options.capacity, &governor);
         configure(&mut bindings).context("configure managed workflow resources")?;
         if let Some(group) = bindings.weights {
             options.resources = options.resources.weight_sharing_group(group);
@@ -568,7 +584,7 @@ impl PreparedWorkflowPackage {
         )?
         .pop()
         .expect("one bound workflow");
-        program.into_generation_engine(&self.config, Arc::new(governor))
+        program.into_generation_engine(&self.config, Arc::new(governor), None)
     }
 }
 
@@ -577,12 +593,14 @@ impl ManagedWorkflow {
         self,
         config: &crate::EngineConfig,
         governor: Arc<crate::EngineResourceGovernor>,
+        peer_domain: Option<Arc<()>>,
     ) -> Result<crate::Engine> {
         // KV storage enforces its own capacity for every graph invocation.
         // Only an explicit generation ceiling requires a host selection clock.
         let limit = config.context_limit;
         let mut runtime = self.plan.worker();
         runtime.bind_managed_backend(ManagedBackend {
+            peer_domain,
             program: self,
             histories: Default::default(),
         });
@@ -762,7 +780,8 @@ impl ManagedWorkflow {
         let default_store = engine.and_then(|e| e.kv);
         let bindings = Self::bind_owners(
             plans.iter().map(|(_, p, _, _)| &p.declaration),
-            &mut options,
+            options.capacity,
+            std::mem::take(&mut options.owners),
             default_store.as_ref(),
         )?;
         let mut source =
@@ -782,11 +801,12 @@ impl ManagedWorkflow {
             .collect()
     }
 
-    fn bind_owners<'a, 's>(
+    fn bind_owners<'a>(
         plans: impl Iterator<Item = &'a Declaration>,
-        options: &mut ManagedLoadOptions,
-        default_store: Option<&'s Arc<dyn nxrt_session::state::KvRowStore>>,
-    ) -> Result<OwnerBindings<'s>> {
+        capacity: NonZeroUsize,
+        mut overrides: BTreeMap<String, StateOwner>,
+        default_store: Option<&Arc<dyn nxrt_session::state::KvRowStore>>,
+    ) -> Result<OwnerBindings> {
         let mut types = BTreeMap::new();
         for declaration in plans {
             for group in declaration
@@ -814,19 +834,15 @@ impl ManagedWorkflow {
         let mut owners = BTreeMap::new();
         let mut governed = Vec::new();
         for (id, ty) in types {
-            let owner = match options.owners.remove(id) {
+            let owner = match overrides.remove(id) {
                 Some(owner) => owner,
                 None => {
-                    let owner = StateOwner::host(&ty.domain, &ty.name, options.capacity)
+                    let owner = StateOwner::host(&ty.domain, &ty.name, capacity)
                         .with_context(|| format!("resolve state owner for slot {id:?}"))?;
                     match (default_store, owner) {
                         (Some(store), StateOwner::Kv(_)) => {
-                            governed.push((id.to_owned(), store.as_ref()));
-                            nxrt_session::state::KvOwner::with_store(
-                                options.capacity,
-                                store.clone(),
-                            )
-                            .into()
+                            governed.push((id.to_owned(), store.clone()));
+                            nxrt_session::state::KvOwner::with_store(capacity, store.clone()).into()
                         }
                         (_, owner) => owner,
                     }
@@ -835,9 +851,9 @@ impl ManagedWorkflow {
             owners.insert(id.to_owned(), owner);
         }
         ensure!(
-            options.owners.is_empty(),
+            overrides.is_empty(),
             "unknown owner overrides {:?}, bind only slots in the selected workflows",
-            options.owners.keys()
+            overrides.keys()
         );
         Ok(OwnerBindings { owners, governed })
     }
@@ -845,7 +861,7 @@ impl ManagedWorkflow {
     fn bind_program(
         assets: Arc<PipelineAssets>,
         plan: PackagePlan,
-        bindings: &OwnerBindings<'_>,
+        bindings: &OwnerBindings,
         mut source: GraphSource<'_>,
         options: &ManagedLoadOptions,
         entry: &ManagedEntrypoint<'_>,

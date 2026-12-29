@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 mod slots;
-pub(crate) use slots::{SlotFile, SlotFileSource};
+pub(crate) use slots::{SharedSlotPin, SlotFile, SlotFileSource};
 
 const MAGIC: &[u8; 8] = b"NXRTWF02";
 const HEADER: u64 = 56;

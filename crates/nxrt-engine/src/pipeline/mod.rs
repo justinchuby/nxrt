@@ -65,7 +65,7 @@ pub use session_state_tensor::WorkflowStateValue;
 mod session_tables;
 mod state_file;
 pub use state_file::{SessionStateFileSummary, WorkflowStateFileLimits};
-pub(crate) use state_file::{SlotFile, SlotFileSource};
+pub(crate) use state_file::{SharedSlotPin, SlotFile, SlotFileSource};
 pub mod speculative;
 mod stream_control;
 pub(crate) mod token_policy;

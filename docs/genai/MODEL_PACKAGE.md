@@ -482,8 +482,9 @@ turn and reserves its own placement resources. Size the shared memory budget
 for all active sessions. Increasing the owner count does not enable batching.
 
 For multiple owners, the loader admits the selected graphs and external
-mappings once. Owners share immutable assets, Host weights and a memory
-authority. Each builds private executable sessions, KV stores and histories.
+mappings once. Owners share immutable assets, Host weights, a memory
+authority and the storage authority for each logical slot. Executable
+sessions and mutable history heads stay private to each worker.
 In Rust, call `PreparedWorkflowPackage::into_worker_factory` once and call
 `build_worker` on each execution thread. Drop the factory after startup if
 no further workers are needed. For a single owner, `into_engine` avoids
@@ -494,7 +495,9 @@ For an idle session on a live owner, a serving host can use
 entry to another worker. Enable [managed workflow files](../NATIVE_SESSION_STATE.md#managed-packages-with-opaque-slots)
 in the deployment and authorize every slot group in the package. Migration
 uses a bounded Host buffer by default. Explicit Disk storage requires
-a spill budget. Save a
+a spill budget. Select `SessionTransferStorage::SharedSlots` to retain the
+immutable slot frame across sibling workers without copying KV payloads.
+Save a
 [workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
 after each committed turn you need to protect. With a current point,
 `migrate_checkpoint` skips the export and keeps the destination protected.
@@ -502,8 +505,9 @@ To keep the parent and start a child on a peer, Rust hosts can call
 `fork_checkpoint` with a fresh session ID. The child can use the existing
 HTTP routes. The point stays with the parent.
 After a worker fails and exits, call `recover_session` with that point on
-a healthy peer in the same process. For a planned unload, first use
-`park_checkpoint`. After loading the compatible package under the same
+a healthy peer in the same process. For a planned unload, use
+`park_checkpoint` with a Host or Disk point. Shared slots cannot cross
+a model reload. After loading the compatible package under the same
 key and server budgets, use [`resume_checkpoint`](../NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
 on the new handle. An incompatible workflow leaves the point parked.
 

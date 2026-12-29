@@ -1010,6 +1010,7 @@ enum Publication<'a> {
 /// Session storage for the ordinary interpreter. The host borrows a reserved
 /// entry for one turn. Only commit installs a new head, including on first use.
 pub(crate) struct ManagedBackend {
+    peer_domain: Option<Arc<()>>,
     program: ManagedWorkflow,
     histories: std::collections::HashMap<String, Arc<StateSlots>>,
 }
@@ -1030,8 +1031,14 @@ impl ManagedBackend {
             .slot_file(pipeline::SlotFileSource::Generation, limits)
     }
 
-    pub(crate) fn committed_slots(&self, session: &str) -> Result<&StateSlots> {
-        self.histories.get(session).map(Arc::as_ref).with_context(|| {
+    pub(crate) fn peer_domain(&self) -> Result<&Arc<()>> {
+        self.peer_domain.as_ref().context(
+            "shared slots require one ManagedWorkerFactory, use Host or Disk for independent engines",
+        )
+    }
+
+    pub(crate) fn committed_slots(&self, session: &str) -> Result<&Arc<StateSlots>> {
+        self.histories.get(session).with_context(|| {
             format!("managed session {session:?} has no committed slots, complete a turn before exporting")
         })
     }
@@ -1043,11 +1050,7 @@ impl ManagedBackend {
         session: &str,
         max_host_bytes: u64,
     ) -> Result<(Arc<StateSlots>, ManagedSessionHandoff)> {
-        let slots = source.histories.get(session).with_context(|| {
-            format!(
-                "managed session {session:?} has no committed slots, complete a turn before handoff"
-            )
-        })?;
+        let slots = source.committed_slots(session)?;
         let plan =
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;

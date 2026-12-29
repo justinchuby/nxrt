@@ -153,6 +153,96 @@ async fn workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input()
 }
 
 #[tokio::test]
+async fn shared_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<()> {
+    use nxrt_engine::test_support::workflow_package::{fixture, pack, save};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("src");
+    let archive = dir.path().join("peer.nxrtpackage");
+    let mut metadata = fixture(&root)?;
+    metadata["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        serde_json::json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(&root, &metadata)?;
+    pack(&root, &archive)?;
+    let mut config = crate::RuntimeConfig {
+        parallel: crate::ParallelWorkerCount::new(2).unwrap(),
+        ..Default::default()
+    };
+    config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+    config.engine_config.managed_kv = nxrt_engine::managed::ManagedKvStorage::Paged;
+    config.engine_config.page_size = 2;
+    let runtime = crate::Runtime::load_with_config(&archive, Some("workflow".into()), config)?;
+    let model = runtime.registry.load("workflow").await?;
+    let driver = &model.engine;
+    let sessions = &runtime.sessions;
+    let primary = WorkerId::PRIMARY;
+    let peer = WorkerId::new(1);
+    let before = driver
+        .register_session(sessions, "parent".into(), Some(primary), None)
+        .await?
+        .binding;
+    let reply = session_turn(driver, sessions, "parent", vec![1, 2, 3]).await?;
+    let old = driver
+        .session_version(&sessions.acquire(before.clone(), "parent")?)
+        .await?;
+    let limits = SessionTransferLimits {
+        storage: SessionTransferStorage::SharedSlots,
+        ..Default::default()
+    };
+    let capture = || {
+        driver.checkpoint_session_at_version(sessions.clone(), "parent".into(), old.clone(), limits)
+    };
+    let point = capture().await?;
+    assert_eq!(point.storage(), SessionTransferStorage::SharedSlots);
+    assert_eq!(point.pinned_slot_bytes(), 80);
+    let refusal = driver.park_checkpoint(&point).await.unwrap_err();
+    assert!(
+        format!("{refusal:#}").contains("Host or Disk"),
+        "{refusal:#}"
+    );
+    assert!(!point.is_parked()?);
+    assert_eq!(sessions.inspect_placement("parent")?, Some(before));
+    let mut damaged = capture().await?;
+    Arc::get_mut(&mut damaged.0)
+        .unwrap()
+        .transfer
+        .truncate_for_test(1)?;
+    assert!(
+        driver
+            .fork_checkpoint(&damaged, peer, "failed".into())
+            .await
+            .is_err()
+    );
+    assert!(sessions.inspect_placement("failed")?.is_none());
+    drop(damaged);
+    let child = driver.fork_checkpoint(&point, peer, "child".into()).await?;
+    assert_eq!(driver.session_token_count(child).await?, reply.len());
+    let control = session_turn(driver, sessions, "child", vec![1, 2, 3]).await?;
+    assert!(point.0.owner()?.is_current());
+    let moved = driver.migrate_checkpoint(&point, peer).await?;
+    assert_eq!(driver.session_token_count(moved).await?, reply.len());
+    assert_eq!(
+        sessions.inspect_placement("parent")?,
+        Some(driver.binding(moved))
+    );
+    driver
+        .close_session(sessions.take_for_close("child")?)
+        .await?;
+    fail_owner(driver, peer).await?;
+    let recovered = driver.recover_session(&point, primary).await?;
+    assert_eq!(driver.session_token_count(recovered).await?, reply.len());
+    let lease = sessions.acquire(driver.binding(recovered), "parent")?;
+    assert_ne!(driver.session_version(&lease).await?, old);
+    drop(lease);
+    let actual = session_turn(driver, sessions, "parent", vec![1, 2, 3]).await?;
+    assert_eq!(actual, control);
+    assert!(!point.0.owner()?.is_current());
+    driver
+        .close_session(sessions.take_for_close("parent")?)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyhow::Result<()> {
     use nxrt_engine::test_support::workflow_package::{fixture, pack};
     let source = tempfile::tempdir()?;

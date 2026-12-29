@@ -411,6 +411,97 @@ fn pipeline_generation_counts_only_the_owners_committed_tokens() -> anyhow::Resu
 }
 
 #[test]
+fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        NativeStateFilePolicy, SessionTransferLimits, SessionTransferStorage,
+        managed::{ManagedKvStorage, PreparedWorkflowPackage},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    let mut doc = fixture(&root)?;
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(&root, &doc)?;
+    for managed_kv in [
+        ManagedKvStorage::Dense,
+        ManagedKvStorage::Contiguous,
+        ManagedKvStorage::Paged,
+    ] {
+        let config = EngineConfig {
+            managed_kv,
+            native_state_files: NativeStateFilePolicy::Required,
+            page_size: 2,
+            ..Default::default()
+        };
+        let build = || {
+            PreparedWorkflowPackage::discover(&root, None, &config)?
+                .unwrap()
+                .into_worker_factory(32.try_into()?, None)
+        };
+        let factory = build()?;
+        let mut first = factory.build_worker()?;
+        let from = first.create_session()?;
+        first.generate_in_session(from, input("x").request)?;
+        let history = |engine: &Engine, id: String| -> anyhow::Result<_> {
+            Ok(engine
+                .export_workflow_kv(&id, "left")?
+                .map(|t| t.to_vec_f32()))
+        };
+        let expected = history(&first, from.to_string())?;
+        let mut limits = SessionTransferLimits {
+            storage: SessionTransferStorage::SharedSlots,
+            ..Default::default()
+        };
+        let (file, _) = first.capture_session_transfer(from, Default::default())?;
+        let (pin, stamp) = first.capture_session_transfer(from, limits)?;
+        assert_eq!(file.pinned_slot_bytes(), 0);
+        assert_eq!(pin.pinned_slot_bytes(), 80);
+        let total = pin.retained_bytes() + pin.pinned_slot_bytes();
+        assert_eq!(file.retained_bytes(), total);
+        drop((pin, file));
+        limits.workflow.max_bytes = total - 1;
+        let refusal = first.capture_session_transfer(from, limits).err().unwrap();
+        assert!(
+            format!("{refusal:#}").contains("80 logical slot bytes"),
+            "{refusal:#}"
+        );
+        assert!(stamp.is_current());
+        limits.workflow.max_bytes = total;
+        let (cut, _) = first.capture_session_transfer(from, limits)?;
+        let mut foreign = build()?.build_worker()?;
+        let other = foreign.create_session()?;
+        let unchanged = foreign.session_version(other)?;
+        let err = cut
+            .restore_at_version(&mut foreign, &unchanged)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("different worker factory"),
+            "{err:#}"
+        );
+        foreign.require_session_version(other, &unchanged)?;
+        let mut sibling = factory.build_worker()?;
+        let id = sibling.create_session()?;
+        let version = sibling.session_version(id)?;
+        cut.restore_at_version(&mut sibling, &version)?;
+        assert_eq!(history(&sibling, id.to_string())?, expected);
+        sibling.generate_in_session(id, input("x").request)?;
+        assert_eq!(history(&first, from.to_string())?, expected);
+        let after = history(&sibling, id.to_string())?;
+        assert_ne!(after, expected);
+        drop(first);
+        drop(factory);
+        assert!(cut.restore_at_version(&mut sibling, &version).is_err());
+        let current = sibling.session_version(id)?;
+        cut.restore_at_version(&mut sibling, &current)?;
+        drop(cut);
+        assert_eq!(history(&sibling, id.to_string())?, expected);
+        sibling.generate_in_session(id, input("x").request)?;
+        assert_eq!(history(&sibling, id.to_string())?, after);
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> {
     use nxrt_engine::{
         NativeStateFilePolicy, SessionVersionConflict,
@@ -785,18 +876,43 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
         Err(nxrt_engine::SessionForkError::StalePlan { .. })
     ));
     // Re-key both slots and the accumulator together into another live worker.
-    let mut resumed = load(&archive)?;
+    let factory = nxrt_engine::managed::PreparedWorkflowPackage::discover(
+        &archive,
+        None,
+        &EngineConfig {
+            native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+            ..Default::default()
+        },
+    )?
+    .unwrap()
+    .into_worker_factory(32.try_into()?, None)?;
+    let mut resumed = factory.build_worker()?;
     let id = resumed.create_session()?;
     let src = peer.session_version(target)?;
     let dst = resumed.session_version(id)?;
     let report = peer.handoff_managed_session_at_version(&src, &mut resumed, &dst, u64::MAX)?;
     assert_eq!(report.migrated_slots, 2);
-    resumed.run_pipeline(turn(id.to_string(), 2.)?)?;
-    for slot in ["left", "right"] {
-        assert_eq!(
-            resumed.export_workflow_kv(&id.to_string(), slot)?[1].to_vec_f32(),
-            [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
-        );
+    // The sibling receives the tensor carry through the envelope and
+    // both opaque histories through a single immutable frame.
+    let (cut, _) = resumed.capture_session_transfer(
+        id,
+        nxrt_engine::SessionTransferLimits {
+            storage: nxrt_engine::SessionTransferStorage::SharedSlots,
+            ..Default::default()
+        },
+    )?;
+    let mut sibling = factory.build_worker()?;
+    let child = sibling.create_session()?;
+    let base = sibling.session_version(child)?;
+    cut.restore_at_version(&mut sibling, &base)?;
+    for (worker, session) in [(&mut resumed, id), (&mut sibling, child)] {
+        worker.run_pipeline(turn(session.to_string(), 2.)?)?;
+        for slot in ["left", "right"] {
+            assert_eq!(
+                worker.export_workflow_kv(&session.to_string(), slot)?[1].to_vec_f32(),
+                [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
+            );
+        }
     }
     Ok(())
 }

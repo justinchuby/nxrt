@@ -1117,6 +1117,7 @@ pub(super) fn handle_driver_command(
                             "cannot transfer a live session across model instances, park it first"
                         ),
                     }
+                    point.0.require_portable()?;
                     point.0.transfer.check_funding(engine)?;
                 }
                 let worker = reservation.worker();
