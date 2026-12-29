@@ -1,0 +1,9 @@
+# JNI looks up exact names, field types and constructor descriptors.
+-keep class ai.nxrt.Native { native <methods>; }
+-keep class ai.nxrt.Tensor {
+    int dtype;
+    long[] shape;
+    byte[] data;
+    <init>(int, long[], byte[]);
+}
+-keep class ai.nxrt.NxrtException { <init>(int, byte[]); }

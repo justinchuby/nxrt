@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.22)
+project(nxrt_jni LANGUAGES CXX)
+
+if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "Use Android arm64-v8a or run smoke.sh for the host JVM")
+endif()
+
+set(root "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(archive "${root}/target/aarch64-linux-android/release/libnxrt_capi.a")
+if(NOT EXISTS "${archive}")
+    message(FATAL_ERROR "Missing ${archive}. Build with mobile/android/build-aar.sh")
+endif()
+add_library(nxrt_jni SHARED src/main/cpp/session.cpp)
+target_compile_features(nxrt_jni PRIVATE cxx_std_17)
+target_compile_options(nxrt_jni PRIVATE -Wall -Wextra -Werror)
+target_include_directories(nxrt_jni PRIVATE "${root}/crates/nxrt-capi/include")
+target_link_options(nxrt_jni PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,-z,max-page-size=16384")
+target_link_libraries(nxrt_jni PRIVATE "${archive}" android log dl m)
