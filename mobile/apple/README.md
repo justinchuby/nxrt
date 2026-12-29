@@ -143,6 +143,39 @@ verifies the installed copy. An invalid hit fails. A miss fails offline with
 Downloads populate the NXRT store only. Reopen an installed file with
 `pin.open(in:)` without consulting either the network or the Hub cache.
 
+## Manage an offline library
+
+Use one trusted app-private directory per library, owned by one process.
+Create a fresh staging directory directly inside it. After verifying the
+payload, use `publish` to admit its logical size and rename it into place.
+A rejected stage stays with the caller for retry or cleanup.
+
+Import `NXRTModelSource` and use the shared actor.
+
+```swift
+let store = ModelStore.shared
+try await store.setLimit(512 * 1024 * 1024, in: directory)
+let root = try await store.publish(stage)
+let installed = try await store.roots(in: directory)
+let result = try await store.withLease(root) {
+  try await runAndCloseSession(root)
+}
+try await store.remove(root)
+```
+
+Keep every session and file mapping inside the lease. Removal hides an
+installation immediately and rejects new leases. Files and quota remain
+until the last reader and writer exit. Listing roots retries interrupted
+deletions. For a custom installer, allocate a fresh `destination` and use
+`reserving` for the entire transfer and atomic rename. A second writer for
+the same destination fails. Never reuse a removed path.
+
+`budget` counts reservations plus visible top-level payload files, including
+files pending deletion. Hidden files, subdirectories and the store records
+`title`, `hub.json`, `group.json`, `pending.json` and `download.json` are excluded.
+Keep payloads at the top level. Check temporary space and physical capacity
+separately. The store does not validate model contents or evict automatically.
+
 ## Optional public Hub files
 
 Link the NXRTHub product for explicit downloads. The base NXRT Swift module

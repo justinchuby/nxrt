@@ -1,19 +1,20 @@
-package ai.nxrt.playground
+package ai.nxrt
 
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 
 /** Process-wide ownership for unique app-private installation paths. A sibling
  * marker survives cancellation or death during recursive removal. */
-internal object ModelFiles {
+object ModelStore {
+    /** Fresh publication path in a trusted app-private directory. Never reuse installation paths. */
+    fun destination(directory: File) = File(directory, "ModelLab-${UUID.randomUUID()}")
+
+    // Resolve parent aliases without following a symlink at the installation itself.
+    private fun key(root: File) = File(checkNotNull(root.absoluteFile.parentFile).canonicalFile, root.name)
+
     private const val retired = ".delete-"
     private val reservations = mutableMapOf<File, Long>()
     private val users = mutableMapOf<File, Int>()
@@ -29,7 +30,7 @@ internal object ModelFiles {
 
     private fun reclaim(root: File) {
         val record = marker(root)
-        if (root in users || !record.exists()) return
+        if (root in users || root in reservations || !record.exists()) return
         if (Files.exists(root.toPath(), NOFOLLOW_LINKS)) {
             check(installed(root)) { "Cannot remove an invalid model directory. Check local storage." }
             // Walk without following symbolic links inside a damaged installation.
@@ -40,7 +41,8 @@ internal object ModelFiles {
         Files.delete(record.toPath())
     }
 
-    @Synchronized fun remove(root: File) {
+    @Synchronized fun remove(installation: File) {
+        val root = key(installation)
         check(installed(root)) { "Model already removed. Reopen the library." }
         marker(root).createNewFile()
         reclaim(root)
@@ -51,7 +53,7 @@ internal object ModelFiles {
         for (file in files) {
             if (!file.name.startsWith(retired)) continue
             val name = file.name.removePrefix(retired)
-            if (valid(name)) reclaim(File(directory, name))
+            if (valid(name)) reclaim(key(File(directory, name)))
         }
         return files.filter { installed(it) && !marker(it).exists() }
     }
@@ -72,9 +74,10 @@ internal object ModelFiles {
     }
 
     private fun charged(directory: File): Long {
-        val totals = reservations.filterKeys { it.parentFile == directory }.toMutableMap()
+        val parent = directory.canonicalFile
+        val totals = reservations.filterKeys { it.parentFile == parent }.toMutableMap()
         for (root in checkNotNull(directory.listFiles()) { "Cannot read the model library." }) {
-            if (installed(root)) totals.getOrPut(root) { payload(root) }
+            if (installed(root)) totals.getOrPut(key(root)) { payload(root) }
         }
         return totals.values.fold(0L) { sum, bytes -> Math.addExact(sum, bytes) }
     }
@@ -105,9 +108,30 @@ internal object ModelFiles {
         }
     }
 
+    /** Publish a completed private sibling stage on the I/O worker. Failure leaves it caller-owned. */
+    suspend fun publish(stage: File, checkCancelled: () -> Unit = {}): File {
+        require(Files.isDirectory(stage.toPath(), NOFOLLOW_LINKS) &&
+            !valid(stage.name) && !stage.name.startsWith(retired)) {
+            "Choose a private staging directory outside the installed models."
+        }
+        val root = destination(checkNotNull(stage.absoluteFile.parentFile))
+        val bytes = payload(stage)
+        require(bytes > 0) { "Stage at least one nonempty top-level model file." }
+        return reserving(root, bytes) {
+            checkCancelled()
+            Files.move(stage.toPath(), root.toPath(), ATOMIC_MOVE)
+            root
+        }
+    }
+
     // Called on the install worker. Only admission and release take the monitor.
-    suspend fun <T> reserving(root: File, adding: Long, operation: suspend () -> T): T {
+    suspend fun <T> reserving(installation: File, adding: Long, operation: suspend () -> T): T {
+        val root = key(installation)
         synchronized(this) {
+            check(valid(root.name) && !marker(root).exists() &&
+                (!Files.exists(root.toPath(), NOFOLLOW_LINKS) || installed(root))) {
+                "Invalid or retired model path. Choose a new store destination."
+            }
             check(root !in reservations) { "Model installation already active. Wait and retry." }
             val usage = budget(checkNotNull(root.parentFile))
             require(adding >= 0)
@@ -119,33 +143,31 @@ internal object ModelFiles {
         try {
             return operation()
         } finally {
-            synchronized(this) { reservations.remove(root) }
+            synchronized(this) {
+                reservations.remove(root)
+                runCatching { reclaim(root) }
+            }
         }
     }
 
-    suspend fun withLease(root: File, operation: suspend () -> Unit) {
-        var acquired = false
-        try {
-            withContext(Dispatchers.IO) {
-                synchronized(this@ModelFiles) {
-                    check(installed(root) && !marker(root).exists()) {
-                        "Model removed. Reopen the library or install it again."
-                    }
-                    users[root] = users.getOrDefault(root, 0) + 1
-                    acquired = true
-                }
+    /** Call from an I/O worker. Keep the lease until all native readers have closed. */
+    suspend fun <T> withLease(installation: File, operation: suspend () -> T): T {
+        val root = key(installation)
+        synchronized(this) {
+            check(installed(root) && !marker(root).exists()) {
+                "Model removed. Reopen the library or install it again."
             }
-            currentCoroutineContext().ensureActive()
-            operation()
+            users[root] = users.getOrDefault(root, 0) + 1
+        }
+        try {
+            return operation()
         } finally {
-            if (acquired) withContext(NonCancellable + Dispatchers.IO) {
-                synchronized(this@ModelFiles) {
-                    val remaining = users.getValue(root) - 1
-                    if (remaining > 0) users[root] = remaining else {
-                        users.remove(root)
-                        // Preserve the operation result. A failed cleanup is retried on scan.
-                        runCatching { reclaim(root) }
-                    }
+            synchronized(this) {
+                val remaining = users.getValue(root) - 1
+                if (remaining > 0) users[root] = remaining else {
+                    users.remove(root)
+                    // Preserve the result. A failed cleanup is retried on scan.
+                    runCatching { reclaim(root) }
                 }
             }
         }
