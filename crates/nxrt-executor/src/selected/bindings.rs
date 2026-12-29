@@ -1934,14 +1934,16 @@ impl Executor {
         regional: &mut [RegionBinding<'_>],
         buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(
-            (!loans.is_empty()).then_some(loans),
-            inputs,
-            bindings,
-            regional,
-            None,
-            buffers,
-        )
+        RegionOutputs::bound(self.graph.outputs().len(), |outputs| {
+            self.execute_scoped_region(
+                scoped_bindings::ScopedFeeds::Region(inputs),
+                loans,
+                bindings,
+                regional,
+                buffers,
+                outputs,
+            )
+        })
     }
 
     pub fn arm_block_quantized_moe_traffic(&mut self, request_id: u32) -> Result<usize> {
@@ -2413,11 +2415,11 @@ impl Executor {
     /// Static axes still use their declared extent after validation. Padding
     /// affects only physical strides and backing. Execution uses the current
     /// kernel-visible prefix and never inherits the reservation's extent.
-    pub(super) fn bind_device_ports<'input>(
+    pub(super) fn bind_device_ports(
         &mut self,
-        external: &mut ExternalBindings<'input>,
-        bindings: &'input mut [DeviceIoBinding],
-        regional: &'input mut [RegionBinding<'_>],
+        external: &mut ExternalBindings<'_>,
+        bindings: &mut [DeviceIoBinding],
+        regional: &mut [RegionBinding<'_>],
         geometry: PortGeometry,
         direct_tails: Option<&KvTails>,
     ) -> Result<()> {
@@ -2560,8 +2562,6 @@ impl Executor {
                 }
             }
         }
-        external.device_bindings = bindings;
-        external.regional = regional;
         Ok(())
     }
 }

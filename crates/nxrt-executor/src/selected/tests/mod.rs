@@ -1181,6 +1181,86 @@ fn deferred_validation_bound_fixture() -> (Executor, Arc<DeferredValidationEp>, 
 }
 
 #[test]
+fn routed_bound_publication_needs_no_output_list() {
+    const COUNT: usize = 32;
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.add_input(x);
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    graph.set_outputs(vec![y; COUNT]);
+    let mut regions = [build_main_exec(graph)];
+    let lanes = RegionWorkspaces::plan(&regions);
+    let mut ports = [regions[0]
+        .allocate_device_output_binding("y".into(), DataType::Float32, vec![2], vec![2])
+        .unwrap()];
+    for value in [1., 2., 3.] {
+        let input = Tensor::from_f32(&[2], &[value, -value]).unwrap();
+        let feeds = [("x", RegionFeed::Tensor(&input))];
+        let mut run = |publish| {
+            let region = lanes.activate(&mut regions, 0).unwrap();
+            // SAFETY: no interior buffer is borrowed.
+            unsafe {
+                if publish {
+                    let outputs = region
+                        .run(&feeds, &[], &mut ports, &mut [], &mut [])
+                        .unwrap();
+                    assert_eq!(outputs.len(), COUNT);
+                    assert!(outputs.iter().all(Option::is_none));
+                } else {
+                    region
+                        .run_bound(&feeds, &[], &mut ports, &mut [], &mut [], COUNT)
+                        .unwrap();
+                }
+            }
+        };
+        run(false);
+        let ((), listed) = count_host_allocations(|| run(true));
+        let ((), bound) = count_host_allocations(|| run(false));
+        assert_eq!(
+            listed,
+            bound + 1,
+            "only the caller-visible list should allocate"
+        );
+        assert_eq!(
+            ports[0].read_bytes().unwrap(),
+            Tensor::from_f32(&[2], &[-value, value]).unwrap().as_bytes()
+        );
+    }
+}
+
+#[test]
+fn bound_region_checks_destinations_before_launch_and_waits_for_validation() {
+    let (executor, ep, mut ports) = deferred_validation_bound_fixture();
+    let mut regions = [executor];
+    let lanes = RegionWorkspaces::plan(&regions);
+    let mut run = |count, supplied| {
+        let region = lanes.activate(&mut regions, 0).unwrap();
+        // SAFETY: no interior buffer is borrowed.
+        unsafe { region.run_bound(&[], &[], &mut ports[..supplied], &mut [], &mut [], count) }
+    };
+    assert!(run(2, 2).unwrap_err().to_string().contains("output count"));
+    assert!(
+        run(1, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("unbound output")
+    );
+    assert_eq!(ep.executions.load(Ordering::Relaxed), 0);
+    assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 0);
+    let failure = run(1, 2).unwrap_err();
+    assert!(failure.to_string().contains("flags=0x40"), "{failure}");
+    assert!(ep.validation_state.lock().unwrap().active.is_none());
+    run(1, 2).unwrap();
+    assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        ports[1].read_bytes().unwrap(),
+        Tensor::from_f32(&[2], &[3., 7.]).unwrap().as_bytes()
+    );
+}
+
+#[test]
 fn independent_region_inside_kernel_owns_validation() {
     let mut provider = DeferredValidationEp::new();
     provider.fail_next.store(false, Ordering::Relaxed);

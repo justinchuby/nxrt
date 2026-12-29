@@ -8,6 +8,7 @@ pub struct OutputPositions {
     first: FastMap<ValueId, usize>,
     has_repeats: bool,
     has_consumed_constant: bool,
+    has_producerless: bool,
     first_container: Option<ValueId>,
 }
 
@@ -17,8 +18,10 @@ impl OutputPositions {
             FastMap::with_capacity_and_hasher(graph.outputs().len(), Default::default());
         let mut first_container = None;
         let mut has_consumed_constant = false;
+        let mut has_producerless = false;
         for (position, &value) in graph.outputs().iter().enumerate() {
             first.entry(value).or_insert(position);
+            has_producerless |= graph.value(value).producer().is_none();
             has_consumed_constant |=
                 graph.is_constant_initializer(value) && !graph.value(value).consumers().is_empty();
             if first_container.is_none() && is_container(value) {
@@ -29,8 +32,24 @@ impl OutputPositions {
             first_container,
             has_repeats: first.len() != graph.outputs().len(),
             has_consumed_constant,
+            has_producerless,
             first,
         }
+    }
+
+    pub(super) fn check_destinations(
+        &self,
+        outputs: &RegionOutputs<'_>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<()> {
+        // All binding sources resolve output names or slots against this graph.
+        // Count distinct destinations, since repeated positions share a writer.
+        if outputs.requires_bound_outputs() && external.outputs.len() != self.first.len() {
+            return Err(RuntimeError::Internal(
+                "region has an unbound output. Supply a destination for every distinct output before dispatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn contains(&self, value: &ValueId) -> bool {
@@ -514,14 +533,14 @@ impl Executor {
         }
 
         let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
-        let mut outputs =
-            crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
+        // Capture requires every output bound. Replay has already matched
+        // that signature and returns only execution status to the caller.
         scope.executor.run_scoped_mode::<&Tensor>(
             &[],
             &HashMap::new(),
             &scope.bindings,
             RunBoundary::Replay(validation),
-            RegionOutputs::device(&mut outputs),
+            RegionOutputs::all_bound(),
         )
     }
 
@@ -1673,7 +1692,14 @@ impl Executor {
             "run_scoped.collect_outputs.top"
         });
         let mut host_output_bytes = 0usize;
-        for output_index in 0..self.graph.outputs().len() {
+        // Kernels wrote every distinct destination. Only producerless ports
+        // can still need seeding. Keep accounting and shape memo publication.
+        let count = if results.requires_bound_outputs() && !self.output_positions.has_producerless {
+            0
+        } else {
+            self.graph.outputs().len()
+        };
+        for output_index in 0..count {
             let vid = self.graph.outputs()[output_index];
             if let Some(first) = self.output_positions.repeated_from(output_index, vid) {
                 // The original slot may already own the producer's allocation

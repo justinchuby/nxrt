@@ -262,12 +262,15 @@ impl RegionRouting {
             }
         }
 
+        let mut managed = false;
         for (slot, &value) in output_values.iter().enumerate() {
-            let metadata = self.program.graph.value(value);
-            if metadata.dtype() == DataType::String
-                || caller
-                    .as_ref()
-                    .is_some_and(|(bound, _)| bound.contains(&value))
+            if self.program.graph.value(value).dtype() == DataType::String {
+                managed = true;
+                continue;
+            }
+            if caller
+                .as_ref()
+                .is_some_and(|(bound, _)| bound.contains(&value))
             {
                 continue;
             }
@@ -341,27 +344,42 @@ impl RegionRouting {
         // each write owns a distinct resident until scoped completion. Arm
         // recovery before submission, including for unwinding provider code.
         batch.submitted = Some(input_feeds);
-        let returned =
-            unsafe { execution.run(&normal_inputs, &loans, bindings, regional, &mut buffers)? };
+        let returned = unsafe {
+            if managed {
+                Some(execution.run(&normal_inputs, &loans, bindings, regional, &mut buffers)?)
+            } else {
+                execution.run_bound(
+                    &normal_inputs,
+                    &loans,
+                    bindings,
+                    regional,
+                    &mut buffers,
+                    output_values.len(),
+                )?;
+                None
+            }
+        };
         drop(buffers);
         drop(normal_inputs);
         let output_residents = batch.completed();
-        if returned.len() != output_values.len() {
-            return Err(SessionError::Internal(
-                "heterogeneous partition returned the wrong number of outputs".into(),
-            ));
-        }
-        for (slot, (value, output)) in output_values.iter().copied().zip(returned).enumerate() {
-            match (self.program.graph.value(value).dtype(), output) {
-                (DataType::String, Some(tensor)) if tensor.dtype == DataType::String => {
-                    residents.insert(part.output_slots[slot], RegionValue::Strings(tensor))?;
-                }
-                (dtype, None) if dtype != DataType::String => {}
-                _ => {
-                    return Err(SessionError::Internal(format!(
-                        "heterogeneous partition output value#{} did not match its planned storage",
-                        value.0,
-                    )));
+        if let Some(returned) = returned {
+            if returned.len() != output_values.len() {
+                return Err(SessionError::Internal(
+                    "heterogeneous partition returned the wrong number of outputs".into(),
+                ));
+            }
+            for (slot, (value, output)) in output_values.iter().copied().zip(returned).enumerate() {
+                match (self.program.graph.value(value).dtype(), output) {
+                    (DataType::String, Some(tensor)) if tensor.dtype == DataType::String => {
+                        residents.insert(part.output_slots[slot], RegionValue::Strings(tensor))?;
+                    }
+                    (dtype, None) if dtype != DataType::String => {}
+                    _ => {
+                        return Err(SessionError::Internal(format!(
+                            "heterogeneous partition output value#{} did not match its planned storage",
+                            value.0,
+                        )));
+                    }
                 }
             }
         }
