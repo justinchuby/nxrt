@@ -133,6 +133,11 @@ fn binding(g: &Graph) -> KvBinding {
 
 fn check_pages(g: Graph, mask: Option<&Tensor>, expected: [f32; 2]) -> anyhow::Result<()> {
     let b = binding(&g);
+    let outputs = g
+        .outputs()
+        .iter()
+        .map(|&id| g.value(id).name.clone().unwrap())
+        .collect::<Vec<_>>();
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(b.capacity, counts.observe(pool(8)?));
     let mut session = open(
@@ -159,7 +164,9 @@ fn check_pages(g: Graph, mask: Option<&Tensor>, expected: [f32; 2]) -> anyhow::R
         inputs.push(("mask", mask));
     }
     let out = session.invoke(&inputs, &[("memory", &history)])?;
-    assert_eq!(out.tensor("y")?.to_vec_f32(), expected);
+    for name in outputs {
+        assert_eq!(out.tensor(&name)?.to_vec_f32(), expected);
+    }
     assert_eq!(counts.calls(), before);
     assert!(!session.has_tensor_projection());
     Ok(())
@@ -427,4 +434,151 @@ fn rank_changes_require_private_proven_axes_and_vector_targets() {
     let mut wrong_rank = g;
     wrong_rank.replace_input(expand, 1, Some(scalar));
     assert!(recognize_kv(&wrong_rank, &[b]).is_none());
+}
+
+fn forward(g: &mut Graph, reader: NodeId, slot: usize, name: &str) -> ValueId {
+    let source = g.node(reader).inputs()[slot].unwrap();
+    let shape = g.value(source).tensor_shape().unwrap().clone();
+    let alias = g.create_named_value(name, DataType::Float32, shape);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(source)],
+        vec![alias],
+    ));
+    g.replace_input(reader, slot, Some(alias));
+    alias
+}
+
+#[test]
+fn identity_readers_keep_the_original_history_and_length() -> anyhow::Result<()> {
+    let mut g = reader(Form::Slice);
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    let b = binding(&g);
+    let direct = recognize_kv(&g, &[b]).unwrap();
+    forward(&mut g, id, 1, "k_view");
+    forward(&mut g, id, 2, "v_view");
+    forward(&mut g, id, 2, "v_reader");
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g))?;
+    let loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    assert!(KvRowRegion::probe(&loaded, binding(&loaded)).is_some());
+    assert_eq!(
+        recognize_kv(&g, &[b]).unwrap().operations(),
+        direct.operations()
+    );
+    check_pages(loaded, None, [6., 1.])
+}
+
+#[test]
+fn identity_past_appends_and_reuses_the_successor() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let (mut g, b) = fused(
+        KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?)),
+        false,
+    );
+    let id = g.value(g.outputs()[1]).producer().unwrap();
+    forward(&mut g, id, 4, "past_key");
+    forward(&mut g, id, 5, "past_value");
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let binding = TensorKvBinding {
+        input: "bank",
+        past: [graph.inputs()[2], graph.inputs()[0]],
+        present: Some(("updated", [graph.outputs()[2], graph.outputs()[0]])),
+        owner: b.owner,
+    };
+    let mut session = open(graph, binding)?;
+    assert!(session.row_provider().is_some());
+    let empty = session.empty("bank")?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+    let v = Tensor::from_f32(&q.shape, &[2., 4.])?;
+    let first = session.invoke(&[("q", &q), ("k", &q), ("v", &v)], &[("bank", &empty)])?;
+    let prior = first.state("updated")?;
+    let second = session.invoke(&[("q", &q), ("k", &q), ("v", &q)], &[("bank", prior)])?;
+    assert_eq!(second.tensor("y")?.to_vec_f32(), [1., 2.]);
+    assert_eq!(prior.history()?.length, 1);
+    assert_eq!(second.state("updated")?.history()?.length, 2);
+    assert_eq!(counts.calls().1, 0);
+    assert!(!session.has_tensor_projection());
+    Ok(())
+}
+
+#[test]
+fn identity_tap_remains_an_observable_tensor() -> anyhow::Result<()> {
+    let mut g = reader(Form::Slice);
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    let v = forward(&mut g, id, 2, "values");
+    g.add_output(v);
+    let b = binding(&g);
+    assert!(KvRowRegion::probe(&g, b).is_none());
+    let mut session = open(
+        g,
+        TensorKvBinding {
+            input: "memory",
+            past: b.past,
+            present: None,
+            owner: KvOwner::with_store(b.capacity, Arc::new(pool(8)?)),
+        },
+    )?;
+    assert!(session.row_provider().is_none());
+    let q = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+    let k = Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?;
+    let v = Tensor::from_f32(&k.shape, &[2., 1., 4., 1., 12., 1.])?;
+    let history = session.initial("memory", [k, v.clone()])?;
+    let out = session.invoke(&[("q", &q)], &[("memory", &history)])?;
+    assert_eq!(out.tensor("values")?.to_vec_f32(), v.to_vec_f32());
+    assert_eq!(out.tensor("y")?.to_vec_f32(), [6., 1.]);
+    Ok(())
+}
+
+#[test]
+fn identity_requires_matching_facts_and_ordered_lanes() {
+    let mut g = reader(Form::Slice);
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    let b = binding(&g);
+    let v = forward(&mut g, id, 2, "v_view");
+    let alias = g.value(v).producer().unwrap();
+    for case in 0..5 {
+        let mut bad = g.clone();
+        match case {
+            0 => {
+                bad.replace_input(alias, 0, Some(b.past[0]));
+            }
+            1 => bad.value_mut(v).set_shape(static_shape([1, 1, 2, 2])),
+            2 => {
+                bad.node_mut(alias)
+                    .attributes_mut()
+                    .insert("axis".into(), Int(0));
+            }
+            3 => bad.value_mut(v).set_dtype(DataType::Float16),
+            _ => bad.set_node_inputs(alias, vec![Some(b.past[1]), None]),
+        }
+        assert!(recognize_kv(&bad, &[b]).is_none());
+    }
+}
+
+#[test]
+fn identity_shared_by_two_readers_is_claimed_once() -> anyhow::Result<()> {
+    let mut g = reader(Form::Slice);
+    let id = g.value(g.outputs()[0]).producer().unwrap();
+    let alias = forward(&mut g, id, 1, "shared_key");
+    for node in g.topological_order().unwrap() {
+        if g.node(node).op_type == "Shape" {
+            g.replace_input(node, 0, Some(alias));
+        }
+    }
+    let second = g.create_named_value("second", DataType::Float32, static_shape([1, 1, 1, 2]));
+    let mut n = Node::new(
+        NodeId(0),
+        "Attention",
+        g.node(id).inputs().to_vec(),
+        vec![second],
+    );
+    n.attributes.insert("is_causal".into(), Int(1));
+    g.insert_node(n);
+    g.add_output(second);
+    let region = KvRowRegion::probe(&g, binding(&g)).unwrap();
+    assert_eq!(region.readers(), 2);
+    assert_eq!(region.nodes().len(), g.num_nodes());
+    check_pages(g, None, [6., 1.])
 }

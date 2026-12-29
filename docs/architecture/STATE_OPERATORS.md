@@ -1517,6 +1517,16 @@ Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
 
+For [standard Attention with forwarded history](../STATEFUL_INFERENCE.md#append-through-onnx-attention-and-reuse-the-result),
+trace each K/V input independently back to its version. On fused append
+only the two past inputs carry history. Each traversed `Identity` must be
+standard, single-input, single-output and attribute-free, with identical
+FP32 shapes including symbols. The full-length expression can use the
+reader edge or its original field. The proof leaves the tensor graph intact.
+The row partition accounts for shared helpers once and declines when a
+public tensor tap needs their result. This rule does not rename present
+outputs or move through casts or reshapes.
+
 An explicit [ONNX softmax precision](https://onnx.ai/onnx/operators/onnx__Attention.html)
 is a computation requirement independent of K/V storage. For FP32 rows,
 `softmax_precision=1` requests FLOAT and leaves the logical plan unchanged.
