@@ -1024,6 +1024,19 @@ leaves the destination and pin usable. A hosted decoder rewind before the
 fork point breaks the live edge even if the child later regrows. A saved
 cut that still contains the inherited prefix can prove descent independently.
 
+To keep exploring the saved result, call `winner.fork(&mut engine)?`.
+The new session starts at the scored turn. It can advance independently
+even after the original child closes. This operation requires branch
+permission and room for another session. Native forks share the funded
+Host boundary and inherit the original prefix scope. Device checkpoints
+that support only same-owner rollback cannot fork. Workflow forks retain
+the complete turn, even for a tensor program with zero logical tokens.
+
+A live fork plan requires its source to remain current through publication.
+An explicit pin selects a historical version. Its new child can publish
+only into that same, still-current version. Closing the original child
+does not make a grandchild eligible to replace the root.
+
 Pins stay on their issuing worker. Use a transfer or file for another worker.
 Portable data cannot grant authority to select into a local parent.
 
@@ -1107,8 +1120,14 @@ let parent = sessions.acquire(parent_binding, parent_id)?;
 let restored = undo.restore_at_version(driver, parent, chosen).await?;
 ```
 
-The destination lease must come from the same registry, loaded model and
-worker. Engine checks the exact destination version and fork or reset
+To run a new candidate from that same pin, call
+`pin.fork(driver, sessions.clone(), new_id).await?`. The worker holds
+the pin through publication. The registry must have a vacant slot and
+an unused name. No source lookup, live lease or portable export is needed.
+After a lost reply check the requested name before retrying.
+
+For restore and promotion the destination lease must come from the same
+registry, loaded model and worker. Engine checks the exact destination version and fork or reset
 identity. Cancellation before admission skips publication. After admission
 inspect the destination if the reply is lost.
 

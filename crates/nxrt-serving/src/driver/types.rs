@@ -244,6 +244,22 @@ pub enum SessionImport {
     Fork(crate::session::PendingBinding),
 }
 
+/// The source remains alive through the final decision. A saved cut owns
+/// no lease and never requires a lookup by a potentially recycled name.
+pub enum ForkSource {
+    Live(SessionLeaseGuard, SessionForkBoundary),
+    Pinned(super::LocalSessionPin),
+}
+
+impl ForkSource {
+    pub(super) fn binding(&self) -> &crate::lease::ModelSessionPlacement {
+        match self {
+            Self::Live(lease, _) => lease.binding(),
+            Self::Pinned(pin) => pin.binding(),
+        }
+    }
+}
+
 pub enum DriverCommand {
     Shutdown,
     SpeculativeControl {
@@ -263,8 +279,7 @@ pub enum DriverCommand {
         response: tokio::sync::oneshot::Sender<anyhow::Result<SessionId>>,
     },
     ForkSession {
-        source: SessionLeaseGuard,
-        boundary: SessionForkBoundary,
+        source: ForkSource,
         reservation: SessionPlacementReservation,
         child: crate::session::PendingBinding,
         response: oneshot::Sender<anyhow::Result<()>>,

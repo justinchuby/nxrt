@@ -376,6 +376,17 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
     driver
         .close_session(sessions.take_for_close("local")?)
         .await?;
+    chosen
+        .fork(driver, sessions.clone(), "private".into())
+        .await?;
+    let private = sessions.get("private")?.unwrap();
+    assert_eq!(
+        driver.session_token_count(private.placement()).await?,
+        count
+    );
+    driver
+        .close_session(sessions.take_for_close("private")?)
+        .await?;
     let next = chosen.promote_at_version(driver, lease(), advanced).await?;
     assert_eq!(
         driver.session_token_count(binding.placement()).await?,
@@ -389,6 +400,83 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
     driver
         .close_session(sessions.take_for_close("package")?)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_fork_serving_checks_registry_reused_names_and_cancelled_publication()
+-> anyhow::Result<()> {
+    for driver in [portable_decoder(2)?, portable_driver(2)?] {
+        let sessions = SessionRegistry::new(2);
+        let open =
+            || driver.register_session(&sessions, "source".into(), Some(WorkerId::PRIMARY), None);
+        let parent = open().await?.binding;
+        let mut prompt = vec![1, 2, 3];
+        prompt.extend(session_turn(&driver, &sessions, "source", prompt.clone()).await?);
+        let lease = || sessions.acquire(parent.clone(), "source").unwrap();
+        let version = driver.session_version(&lease()).await?;
+        let saved = driver
+            .pin_session_at_version(lease(), version.clone())
+            .await?;
+        prompt.push(1);
+        let oracle = session_turn(&driver, &sessions, "source", prompt.clone()).await?;
+        driver
+            .close_session(sessions.take_for_close("source")?)
+            .await?;
+        let replacement = open().await?.binding;
+        let current = || sessions.acquire(replacement.clone(), "source").unwrap();
+        let base = driver.session_version(&current()).await?;
+        assert_ne!(base, version);
+        let foreign = SessionRegistry::new(1);
+        let err = saved
+            .fork(&driver, foreign.clone(), "cut".into())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another session registry"),
+            "{err:#}"
+        );
+        assert_eq!(foreign.len(), 0);
+        let fork = || saved.fork(&driver, sessions.clone(), "cut".into());
+        let release = block_worker(&driver).await;
+        let mut pending = Box::pin(fork());
+        tokio::select! {
+            biased;
+            done = &mut pending => panic!("blocked owner replied {done:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(pending);
+        release.send(()).unwrap();
+        wait_for_prior_commands(&driver).await;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+        fork().await?;
+        assert!(
+            saved
+                .fork(&driver, sessions.clone(), "extra".into())
+                .await
+                .is_err()
+        );
+        let child = sessions.get("cut")?.unwrap();
+        assert_eq!(child.placement().worker, parent.placement().worker);
+        assert_eq!(
+            session_turn(&driver, &sessions, "cut", prompt).await?,
+            oracle
+        );
+        let child_lease = || sessions.acquire(child.clone(), "cut").unwrap();
+        let tip = driver.session_version(&child_lease()).await?;
+        assert!(
+            driver
+                .promote_session_at_version(current(), base.clone(), child_lease(), tip)
+                .await
+                .is_err()
+        );
+        assert_eq!(driver.session_version(&current()).await?, base);
+        for id in ["cut", "source"] {
+            driver.close_session(sessions.take_for_close(id)?).await?;
+        }
+        assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+    }
     Ok(())
 }
 

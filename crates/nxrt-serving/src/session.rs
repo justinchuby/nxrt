@@ -92,6 +92,10 @@ pub struct PendingBinding {
 }
 
 impl PendingBinding {
+    pub(crate) fn local_pin_capacity(&self) -> &Arc<tokio::sync::Semaphore> {
+        self.registry.leases.local_pin_capacity()
+    }
+
     /// Consume the credit and decide publication under one lock. Only
     /// check cancellation here. Never run provider work or cleanup.
     pub(crate) fn publish(

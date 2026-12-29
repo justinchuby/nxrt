@@ -1023,6 +1023,18 @@ fn versioned_pin_managed_keeps_private_slots_after_child_close() -> anyhow::Resu
         let advanced = rows(&engine, child)?;
         assert_ne!(advanced, accepted);
         engine.close_session(child)?;
+        let historical = pin.fork(&mut engine)?;
+        assert_eq!(engine.session_token_count(historical)?, count);
+        assert_eq!(rows(&engine, historical)?, accepted);
+        let grandchild = engine.session_version(historical)?;
+        assert!(
+            engine
+                .promote_session_at_version(&base, &grandchild)
+                .is_err()
+        );
+        assert_eq!(step(&mut engine, historical)?.token_ids, next);
+        assert_eq!(rows(&engine, historical)?, advanced);
+        engine.close_session(historical)?;
         assert_eq!(rows(&engine, parent)?, prefix);
         let selected = pin.promote_at_version(&mut engine, &base)?;
         assert_eq!(engine.session_token_count(parent)?, count);
