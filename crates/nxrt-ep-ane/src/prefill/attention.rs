@@ -272,6 +272,7 @@ impl Bank {
             &v?,
             Some(f32::from_bits(key.scale)),
             lower::Mask::None,
+            false,
         )?;
         let z = g.reshape(&z, layout).map_err(error)?;
         let ports = Ports::compile(&g, ports, z)?;

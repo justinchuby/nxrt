@@ -85,6 +85,7 @@ pub(crate) fn tiled_attention(
     v: &Tensor,
     transpose_k: bool,
     tile: usize,
+    stabilize: bool,
 ) -> std::result::Result<Tensor, ane::GraphError> {
     let rows = q.shape()[2];
     let blocks = rows.div_ceil(tile);
@@ -108,11 +109,44 @@ pub(crate) fn tiled_attention(
                 &value,
                 transpose_k,
                 rows / 2,
+                stabilize,
             )?);
         }
         return b.concat(&parts.iter().collect::<Vec<_>>(), 1, false);
     }
-    query_chunks(b, q, k, v, transpose_k, tile)
+    query_chunks(b, q, k, v, transpose_k, tile, stabilize)
+}
+
+// Long, diffuse softmax rows can lose small products in the ANE value
+// reduction. Lift V by six binary exponents once per KV head, before
+// slicing it. A normalized weighted average is bounded by the peak of
+// that head. Leave one bit of headroom for rounding and keep large heads
+// on their original path. Grouped queries share the same inverse factor.
+fn attention_values(
+    b: &Builder,
+    v: &Tensor,
+    rows: usize,
+    visible: usize,
+) -> std::result::Result<(Tensor, Option<Tensor>), ane::GraphError> {
+    if rows < 1024 || visible < 1024 {
+        return Ok((*v, None));
+    }
+    let peak = b.reduction_maximum(&b.absolute(v)?, &[-2, -1])?;
+    let safe = b.less_than_or_equal_to(&peak, &b.constant(&[512.], [1])?)?;
+    let one = b.constant(&[1.], [1])?;
+    let factor = |x| b.select(&safe, &b.constant(&[x], [1])?, &one);
+    Ok((b.multiplication(v, &factor(64.)?)?, Some(factor(1. / 64.)?)))
+}
+
+fn restore_values(
+    b: &Builder,
+    output: Tensor,
+    inverse: Option<Tensor>,
+) -> std::result::Result<Tensor, ane::GraphError> {
+    match inverse {
+        Some(scale) => b.multiplication(&output, &scale),
+        None => Ok(output),
+    }
 }
 
 fn query_chunks(
@@ -122,8 +156,14 @@ fn query_chunks(
     v: &Tensor,
     transpose_k: bool,
     tile: usize,
+    stabilize: bool,
 ) -> std::result::Result<Tensor, ane::GraphError> {
     let rows = q.shape()[2];
+    let (v, inverse) = if stabilize {
+        attention_values(b, v, rows, v.shape()[2])?
+    } else {
+        (*v, None)
+    };
     let sizes = (0..rows)
         .step_by(tile)
         .map(|i| tile.min(rows - i))
@@ -131,9 +171,13 @@ fn query_chunks(
     let mut parts = Vec::with_capacity(sizes.len());
     for query in b.split(q, &sizes, 2)? {
         let scores = b.matrix_multiplication(&query, k, false, transpose_k)?;
-        parts.push(b.matrix_multiplication(&b.soft_max(&scores, -1)?, v, false, false)?);
+        parts.push(b.matrix_multiplication(&b.soft_max(&scores, -1)?, &v, false, false)?);
     }
-    b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)
+    restore_values(
+        b,
+        b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)?,
+        inverse,
+    )
 }
 
 // Compare the query index to a shifted key index. Indices outside the
@@ -165,6 +209,7 @@ pub(crate) fn attention(
     v: &Tensor,
     scale: Option<f32>,
     mask: Mask<'_>,
+    stabilize: bool,
 ) -> Result<Tensor> {
     let invalid = || {
         error(
@@ -203,9 +248,32 @@ pub(crate) fn attention(
         }
         mask => mask,
     };
-    s.checked_mul(h / kh)
+    let rows = s
+        .checked_mul(h / kh)
         .filter(|&x| x <= i32::MAX as usize)
         .ok_or_else(invalid)?;
+    let dense_tile = if matches!(mask, Mask::None) {
+        query_tile(batch, kh, rows, t)
+    } else {
+        None
+    };
+    // Dense tiling prepares each disjoint head group in query_chunks.
+    let visible = match mask {
+        Mask::Window(
+            AttentionWindow {
+                left: Some(l),
+                right: Some(r),
+            },
+            _,
+        ) => l.saturating_add(r).saturating_add(1).min(t as i64) as usize,
+        _ => t,
+    };
+    let (values, inverse) = if !stabilize || dense_tile.is_some() {
+        (*v, None)
+    } else {
+        attention_values(b, v, s, visible).map_err(error)?
+    };
+    let v = &values;
     let build = |q: &Tensor,
                  k: &Tensor,
                  v: &Tensor,
@@ -220,10 +288,8 @@ pub(crate) fn attention(
         let q_scale = 2f32.powi((0.5 * scale.log2()).round() as i32);
         let q = b.multiplication(&q, &b.constant(&[q_scale], [1])?)?;
         let k = b.multiplication(k, &b.constant(&[scale / q_scale], [1])?)?;
-        if matches!(mask, Mask::None)
-            && let Some(tile) = query_tile(batch, kh, rows, t)
-        {
-            let output = tiled_attention(b, &q, &k, v, true, tile)?;
+        if let Some(tile) = dense_tile {
+            let output = tiled_attention(b, &q, &k, v, true, tile, stabilize)?;
             return b.reshape(&output, [batch, h, s, vd]);
         }
         let scores = b.matrix_multiplication(&q, &k, false, true)?;
@@ -285,7 +351,7 @@ pub(crate) fn attention(
         };
         let weights = b.reshape(&weights, [batch, kh, rows, t])?;
         let out = b.matrix_multiplication(&weights, v, false, false)?;
-        b.reshape(&out, [batch, h, s, vd])
+        b.reshape(&restore_values(b, out, inverse)?, [batch, h, s, vd])
     };
     if let Mask::Window(window, offset) = mask {
         if s.checked_add(offset) != Some(t) {
@@ -420,6 +486,24 @@ mod tests {
     use nxrt_ir::{Attribute, NodeId};
 
     #[test]
+    fn value_scaling_is_per_kv_head_and_skips_short_reductions() {
+        let b = Builder::new();
+        let v = b.placeholder([2, 3, 4096, 16], Float16).unwrap();
+        for (rows, visible, scaled) in
+            [(1023, 4096, false), (4096, 1023, false), (1024, 1024, true)]
+        {
+            let (values, inverse) = attention_values(&b, &v, rows, visible).unwrap();
+            assert_eq!(values.shape(), v.shape());
+            assert_eq!(inverse.is_some(), scaled);
+            if let Some(scale) = inverse {
+                assert_eq!(scale.shape(), &[2, 3, 1, 1]);
+            } else {
+                assert_eq!(values, v);
+            }
+        }
+    }
+
+    #[test]
     fn window_tiles_bound_graph_size_and_query_indices() {
         let tile = |len, left, right| window_tile(AttentionWindow { left, right }, len);
         assert_eq!(tile(768, Some(64), Some(64)), Some(256));
@@ -463,7 +547,7 @@ mod tests {
         let v = b.placeholder([1, 2, 32, 64], Float16).unwrap();
         for (transpose, shape) in [(true, [1, 2, 32, 16]), (false, [1, 2, 16, 32])] {
             let k = b.placeholder(shape, Float16).unwrap();
-            let result = tiled_attention(&b, &q, &k, &v, transpose, 8).unwrap();
+            let result = tiled_attention(&b, &q, &k, &v, transpose, 8, true).unwrap();
             assert_eq!(result.shape(), &[1, 2, 17, 64]);
         }
         assert_eq!(query_tile(1, 8, 4096, 4096), Some(512));

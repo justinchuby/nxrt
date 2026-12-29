@@ -401,6 +401,16 @@ outside the query tile to two distinct sentinels. This keeps comparisons
 exact in FP16 across long key prefixes. Each tile has at most 2048 query
 rows. The key count is still subject to device shape and memory limits.
 
+With `ep.ane.allow_fp16_compute=1`, set `ep.ane.stabilize_attention=1`
+to reduce loss of small weighted values in long attention reductions.
+The compiler checks for at least 1024 query rows and a potential span of
+at least 1024 keys. Dense grouped tiles count queries per KV head.
+For each KV head whose absolute peak is at most 512, the device multiplies
+values by 64 and restores the original scale after the weighted sum.
+Larger heads keep their original scale. This adds a peak reduction and
+elementwise operations and can change rounding. It defaults to off.
+The standalone prefill kernels and native FP16-only path are unchanged.
+
 Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and
 runtime position IDs remain unsupported.
