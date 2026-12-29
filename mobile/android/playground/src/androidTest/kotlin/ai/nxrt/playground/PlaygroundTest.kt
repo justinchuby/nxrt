@@ -18,8 +18,8 @@ import org.junit.Test
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
 
-    private fun waitForText(text: String, timeout: Long = 10000) {
-        ui.waitUntil(timeout) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+    private fun waitForText(text: String, timeout: Long = 10000, substring: Boolean = false) {
+        ui.waitUntil(timeout) { ui.onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isNotEmpty() }
     }
 
     @Suppress("DEPRECATION")
@@ -132,7 +132,21 @@ class PlaygroundTest {
 
     @Test fun bundledGraph() {
         ui.onNodeWithText("Tensor Lab").performClick()
-        waitForText("Output Y\n0.0    0.0    2.0    3.0")
+        waitForText("Output Y", substring = true)
+        ui.onNodeWithContentDescription("Y1 = 0.0, Y2 = 0.0, Y3 = 2.0, Y4 = 3.0").assertExists()
+    }
+
+    @Test fun adjustableInputs() {
+        ui.onNodeWithText("Tensor Lab").performClick()
+        waitForText("Output Y", substring = true)
+        val slider = ui.onNodeWithContentDescription("Input X1").performScrollTo()
+        slider.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "-1"))
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(10f) }
+        slider.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "10"))
+        ui.onNodeWithText("Output Y", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("Run on device").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        waitForText("Output Y", substring = true)
+        ui.onNodeWithContentDescription("Y1 = 10.0, Y2 = 0.0, Y3 = 2.0, Y4 = 3.0").performScrollTo().assertIsDisplayed()
     }
 
     @Test fun downloadAndRecognize() {
@@ -148,9 +162,15 @@ class PlaygroundTest {
         repeat(2) { pass ->
             if (pass != 0) ui.activityRule.scenario.recreate()
             waitForText("Recognize")
-            ui.onNodeWithContentDescription("Handwriting area").performScrollTo().performTouchInput {
-                swipe(Offset(width * 0.515f, height * 0.16f), Offset(width * 0.515f, height * 0.84f))
+            val canvas = ui.onNodeWithContentDescription("Handwriting area")
+            if (pass == 0) {
+                canvas.performScrollTo().performTouchInput {
+                    swipe(Offset(width * 0.515f, height * 0.16f), Offset(width * 0.515f, height * 0.84f))
+                }
+            } else {
+                ui.onNodeWithText("Use sample 1").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
             }
+            canvas.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Drawing present"))
             ui.onNodeWithText("Recognize").performScrollTo().performClick()
             waitForText("Prediction  1")
         }

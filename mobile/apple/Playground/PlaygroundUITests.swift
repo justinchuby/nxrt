@@ -7,7 +7,28 @@ final class PlaygroundUITests: XCTestCase {
     app.launch()
     app.tabBars.buttons["Tensor Lab"].tap()
     XCTAssertTrue(app.staticTexts["Output Y"].waitForExistence(timeout: 10))
-    XCTAssertTrue(app.staticTexts["0     0     2     3"].exists)
+    XCTAssertEqual(app.staticTexts["tensorResult"].label, "Y1 equals 0, Y2 equals 0, Y3 equals 2, Y4 equals 3")
+  }
+
+  @MainActor
+  func testLargeTensorControls() {
+    let app = XCUIApplication()
+    app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+    app.launch()
+    app.tabBars.buttons["Tensor Lab"].tap()
+    let slider = app.sliders["Input 1"]
+    for _ in 0..<4 where !slider.exists { app.swipeUp() }
+    XCTAssertTrue(slider.waitForExistence(timeout: 8))
+    XCTAssertEqual(slider.value as? String, "-1")
+    slider.adjust(toNormalizedSliderPosition: 1)
+    XCTAssertEqual(slider.value as? String, "10")
+    let run = app.buttons["Run on device"]
+    for _ in 0..<4 where !run.exists { app.swipeUp() }
+    run.tap()
+    let last = app.staticTexts["Y4 = 3"]
+    for _ in 0..<4 where !last.exists { app.swipeUp() }
+    XCTAssertTrue(last.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Y1 = 10"].exists)
   }
 
   @MainActor
@@ -32,7 +53,12 @@ final class PlaygroundUITests: XCTestCase {
       XCTAssertTrue(board.waitForExistence(timeout: 8))
       let top = board.coordinate(withNormalizedOffset: CGVector(dx: 0.515, dy: 0.16))
       let bottom = board.coordinate(withNormalizedOffset: CGVector(dx: 0.515, dy: 0.84))
-      top.press(forDuration: 0.15, thenDragTo: bottom)
+      if pass == 0 {
+        top.press(forDuration: 0.15, thenDragTo: bottom)
+      } else {
+        app.buttons["Use sample 1"].tap()
+        XCTAssertEqual(board.value as? String, "Drawing present")
+      }
       XCTAssertTrue(recognize.isEnabled)
       recognize.tap()
       let prediction = app.staticTexts["prediction"]

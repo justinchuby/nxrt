@@ -20,11 +20,13 @@ private struct PlaygroundRoot: View {
   var body: some View {
     Group {
       if let warning {
-        VStack(spacing: 16) {
-          Text("Inference paused").font(.title.bold())
-          Text(warning)
-          Button("Start fresh") { open() }.buttonStyle(.borderedProminent).disabled(phase != .active)
-        }.padding()
+        ScrollView {
+          VStack(spacing: 16) {
+            Text("Inference paused").font(.title.bold())
+            Text(warning)
+            Button("Start fresh") { open() }.buttonStyle(.borderedProminent).disabled(phase != .active)
+          }.padding()
+        }
       } else if let admission {
         TabView {
           Handwriting(admission: admission).tabItem { Label("Digits", systemImage: "pencil.tip") }
@@ -95,6 +97,10 @@ private struct PlaygroundRoot: View {
 private struct TensorLab: View {
   let admission: HostAdmission
   @Environment(\.scenePhase) private var phase
+  @Environment(\.dynamicTypeSize) private var typeSize
+  private var controls: AnyLayout {
+    typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+  }
   @State private var input: [Float] = [-1, 0, 2, 3]
   @State private var output: [Float]?
   @State private var failure: String?
@@ -114,12 +120,14 @@ private struct TensorLab: View {
         }
         Section("Input X") {
           ForEach(input.indices, id: \.self) { i in
-            HStack {
-              Text("x\(i + 1)").foregroundStyle(.secondary)
+            controls {
+              Text("x\(i + 1)").foregroundStyle(.secondary).accessibilityHidden(true)
               Slider(value: $input[i], in: -10...10, step: 1)
                 .accessibilityLabel("Input \(i + 1)")
+                .accessibilityValue(input[i].formatted())
               Text(input[i], format: .number)
                 .monospacedDigit()
+                .accessibilityHidden(true)
                 .frame(minWidth: 32, alignment: .trailing)
             }
           }
@@ -138,8 +146,17 @@ private struct TensorLab: View {
         .disabled(running)
         if let output {
           Section("Output Y") {
-            Text(output.map { $0.formatted() }.joined(separator: "     "))
-              .font(.title2.monospaced())
+            if typeSize.isAccessibilitySize {
+              ForEach(output.indices, id: \.self) { i in
+                Text("Y\(i + 1) = \(output[i].formatted())").monospacedDigit()
+              }
+            } else {
+              Text(output.map { $0.formatted() }.joined(separator: "     "))
+                .font(.title2.monospaced())
+                .accessibilityLabel(output.enumerated().map { "Y\($0.offset + 1) equals \($0.element.formatted())" }
+                  .joined(separator: ", "))
+                .accessibilityIdentifier("tensorResult")
+            }
           }
         }
         if let failure {

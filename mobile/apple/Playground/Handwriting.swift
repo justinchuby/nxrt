@@ -6,6 +6,10 @@ import SwiftUI
 struct Handwriting: View {
   let admission: HostAdmission
   @Environment(\.scenePhase) private var phase
+  @Environment(\.dynamicTypeSize) private var typeSize
+  private var actions: AnyLayout {
+    typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+  }
   @State private var model: DigitModel?
   @State private var ready = false
   @State private var message: String?
@@ -29,11 +33,19 @@ struct Handwriting: View {
             Text("Draw one digit in the middle. Leave a little space around it.")
             board.disabled(task != nil)
             if ready {
+              Button("Use sample 1") {
+                reset()
+                for row in 4...23 {
+                  for col in 13...15 { pixels[row * 28 + col] = 1 }
+                }
+              }.disabled(task != nil || pixels.contains(1))
+                .accessibilityHint("Fills the empty drawing with a vertical stroke. Choose Recognize next.")
               if let prediction {
                 Text("Prediction  \(prediction)").font(.title.bold()).accessibilityAddTraits(.isHeader)
                   .accessibilityIdentifier("prediction")
+                  .onAppear { UIAccessibility.post(notification: .announcement, argument: "Prediction \(prediction)") }
               }
-              HStack {
+              actions {
                 Button("Clear") { reset() }.buttonStyle(.bordered)
                 Button("Recognize") {
                   start { prediction = try await model.classify(pixels, in: directory, admission: admission) }
@@ -42,7 +54,7 @@ struct Handwriting: View {
               }.disabled(task != nil)
             } else if task == nil {
               Text("Download the model once. Your drawing stays on this device.")
-              HStack {
+              actions {
                 Button("Clear") { reset() }.buttonStyle(.bordered)
                 Button("Download from Hugging Face") {
                   start {
@@ -123,6 +135,7 @@ struct Handwriting: View {
       .contentShape(Rectangle())
       .accessibilityElement(children: .ignore)
       .accessibilityLabel("Handwriting area")
+      .accessibilityValue(pixels.contains(1) ? "Drawing present" : "Empty")
       .accessibilityIdentifier("digitCanvas")
       .gesture(DragGesture(minimumDistance: 0).onChanged { value in
         let scale = 28 / max(proxy.size.width, 1)
