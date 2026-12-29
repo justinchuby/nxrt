@@ -256,7 +256,8 @@ impl AneExecutionProvider {
                 g
             };
             (
-                self.normalization.borrowed_plan(graph, weights)?,
+                self.normalization
+                    .partition_plan(graph, weights, materialize)?,
                 g.value(g.outputs()[0]).dtype(),
             )
         } else {
