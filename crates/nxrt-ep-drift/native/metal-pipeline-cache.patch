@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,721 @@
+@@ -268,9 +301,771 @@
      }
    }
  #endif
@@ -1004,7 +1004,7 @@
 +  return slot == 0 ? base : base + "." + std::to_string(slot) + ".metallib";
 +}
 +
-+// A verified, successfully opened snapshot. Never rotate the base name:
++// Identity captured under the cache lock. Never rotate the base name:
 +// it can hold a prebuilt archive supplied by the deployment.
 +struct Snapshot {
 +  dev_t device = 0;
@@ -1051,6 +1051,10 @@
 +  return r.slot == 4;
 +}(), "rotate only unchanged secondary snapshots, oldest first");
 +
++// Large multi-model archives can dominate startup even on all-hit runs.
++constexpr bool DeferArchive(off_t bytes) { return bytes > 8 * 1024 * 1024; }
++static_assert(!DeferArchive(8 << 20) && DeferArchive((8 << 20) + 1));
++
 +struct BinaryArchiveEntry {
 +  void Flush(bool closing);
 +  NSArray* lookup = nil;
@@ -1063,6 +1067,55 @@
 +  std::string path;
 +  Snapshot checkpoint;
 +  Snapshot opened[kArchiveSlots] = {};
++  Snapshot deferred[kArchiveSlots] = {};
++  bool has_deferred = false;
++
++  bool TrustedDirectory() const {
++    char cur_resolved[MAXPATHLEN] = {};
++    struct stat dir_st {};
++    return fstat(dir_fd, &dir_st) == 0 && S_ISDIR(dir_st.st_mode) &&
++           dir_st.st_uid == geteuid() && (dir_st.st_mode & 0022) == 0 &&
++           HasNoAllowAclOnFd(dir_fd) &&
++           fcntl(dir_fd, F_GETPATH, cur_resolved) == 0 &&
++           StripTrailingSlashes(std::string(cur_resolved)) == dir &&
++           HasTrustedAncestry(dir);
++  }
++
++  // Caller holds the file lock. Only successful opens qualify for rotation.
++  bool OpenSnapshot(id<MTLDevice> device, size_t i, Snapshot identity,
++                    NSMutableArray* archives) API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
++    auto file = dir + "/" + ArchiveSlot(base, i);
++    MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
++    desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:file.c_str()]];
++    auto snapshot = [device newBinaryArchiveWithDescriptor:desc error:nullptr];
++    if (!snapshot) return false;
++    opened[i] = identity;
++    [archives addObject:snapshot];
++    return true;
++  }
++
++  // Under mutex on first miss. Recheck identities since a peer may have
++  // rotated a slot since startup. Never charge a replacement to the old budget.
++  bool LoadDeferred(id<MTLDevice> device) API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
++    if (!has_deferred) return false;
++    has_deferred = false;
++    if (!TrustedDirectory()) return false;
++    ScopedFileLock file_lock(dir_fd);
++    if (!file_lock.Locked()) return false;
++    NSMutableArray* archives = [lookup mutableCopy];
++    for (size_t i = 0; i < kArchiveSlots; ++i) {
++      struct stat st {};
++      if (deferred[i].inode &&
++          ValidateExistingArchiveAt(dir_fd, ArchiveSlot(base, i).c_str(), &st) &&
++          deferred[i].Matches(Snapshot::From(st)))
++        OpenSnapshot(device, i, deferred[i], archives);
++    }
++    if (archives.count == lookup.count) return false;
++    lookup = [archives copy];
++    loaded_from_disk = true;
++    return true;
++  }
++
 +  bool loaded_from_disk = false;
 +  bool frozen = false;
 +  size_t added_count = 0;
@@ -1133,6 +1186,7 @@
 +      if (it != registry.end()) return it->second;
 +    }
 +
++    const auto started = std::chrono::steady_clock::now();
 +    std::shared_ptr<BinaryArchiveEntry> entry;
 +    const std::string requested_dir = ResolvePipelineCacheDir();
 +    std::string canonical_dir;
@@ -1164,15 +1218,13 @@
 +          struct stat st {};
 +          if (!ValidateExistingArchiveAt(dir_fd, name.c_str(), &st) ||
 +              st.st_size > remaining) continue;
-+          auto path = canonical_dir + "/" + name;
-+          MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
-+          desc.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-+          id<MTLBinaryArchive> snapshot = [device newBinaryArchiveWithDescriptor:desc error:nullptr];
-+          if (snapshot) {
-+            entry->opened[i] = Snapshot::From(st);
-+            [lookup addObject:snapshot];
-+            remaining -= st.st_size;
++          if (DeferArchive(st.st_size)) {
++            entry->deferred[i] = Snapshot::From(st);
++            entry->has_deferred = true;
++          } else if (!entry->OpenSnapshot(device, i, Snapshot::From(st), lookup)) {
++            continue;
 +          }
++          remaining -= st.st_size;
 +        }
 +        entry->lookup = [lookup copy];
 +        entry->loaded_from_disk = lookup.count > 1;
@@ -1181,6 +1233,12 @@
 +      }
 +    }
 +
++    if (std::getenv("NXRT_DRIFT_METAL_TIMING")) {
++      const double ms = std::chrono::duration<double, std::milli>(
++          std::chrono::steady_clock::now() - started).count();
++      std::fprintf(stderr, "drift-metal-archive-open snapshots=%zu ms=%.3f\n",
++                   entry ? static_cast<size_t>(entry->lookup.count) - 1 : 0, ms);
++    }
 +    std::lock_guard<std::mutex> lock(registry_mutex);
 +    auto [it, inserted] = registry.emplace(dev_id, entry);
 +    return it->second;
@@ -1198,16 +1256,18 @@
 +        std::lock_guard<std::mutex> lock(entry->mutex);
 +        if (entry->archive) {
 +          has_archive = true;
-+          pipeline_desc.binaryArchives = entry->lookup;
-+          NSError* miss_err = nil;
-+          *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
-+                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
-+                                                        reflection:nullptr
-+                                                             error:&miss_err];
-+          if (*program) {
-+            ++entry->hits;
-+            return absl::OkStatus();
-+          }
++          do {
++            pipeline_desc.binaryArchives = entry->lookup;
++            NSError* miss_err = nil;
++            *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
++                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                                          reflection:nullptr
++                                                               error:&miss_err];
++            if (*program) {
++              ++entry->hits;
++              return absl::OkStatus();
++            }
++          } while (entry->LoadDeferred(device));
 +          pipeline_desc.binaryArchives = nil;
 +        }
 +      }
@@ -1285,17 +1345,7 @@
 +    // Re-verify our retained directory fd still maps to the same trusted
 +    // canonical path (including ACL checks) before acquiring the cross-process
 +    // lock and writing via *at().
-+    char cur_resolved[MAXPATHLEN] = {};
-+    struct stat dir_st {};
-+    const bool dir_valid =
-+        fstat(entry->dir_fd, &dir_st) == 0 && S_ISDIR(dir_st.st_mode) &&
-+        dir_st.st_uid == geteuid() && (dir_st.st_mode & 0022) == 0 &&
-+        HasNoAllowAclOnFd(entry->dir_fd) &&
-+        fcntl(entry->dir_fd, F_GETPATH, cur_resolved) == 0 &&
-+        StripTrailingSlashes(std::string(cur_resolved)) == entry->dir &&
-+        HasTrustedAncestry(entry->dir);
-+
-+    if (dir_valid) {
++    if (TrustedDirectory()) {
 +      ScopedFileLock file_lock(entry->dir_fd);
 +      if (file_lock.Locked()) {
 +        if (!SelectSlot()) {
@@ -1367,7 +1417,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1023,9 @@
+@@ -278,15 +1073,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1386,7 +1436,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1041,7 @@
+@@ -302,18 +1091,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1406,7 +1456,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1063,7 @@
+@@ -335,18 +1113,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
