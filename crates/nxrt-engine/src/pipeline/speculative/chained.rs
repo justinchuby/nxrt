@@ -27,11 +27,36 @@ pub enum ChainedPrediction<'a> {
     },
 }
 
-/// A private verification result. The pending target token travels with the
-/// exact history it follows. Drop the block to discard it, or consume it in
-/// [Engine::resume_chained_block](crate::Engine::resume_chained_block).
+/// A complete prefix ready for the next prediction. The selection state
+/// precedes the draw from this pass. Borrow it to retry or branch on the
+/// original worker without prefill or a second copy of the history.
+pub struct ChainedPrefix<S> {
+    pass: RetainedWorkflowPass,
+    selection: Rc<S>,
+    position: usize,
+    seed_token: i64,
+}
+
+impl<S> ChainedPrefix<S> {
+    /// Read the exact retained bindings, including the final prefix logits.
+    pub fn pass(&self) -> &RetainedWorkflowPass {
+        &self.pass
+    }
+
+    pub fn selection_state(&self) -> &S {
+        &self.selection
+    }
+
+    pub fn materialized_len(&self) -> usize {
+        self.position
+    }
+}
+
+/// A private checkpoint after selection. The pending target token travels
+/// with the exact history it follows. Each resume returns an independent
+/// prefix. Drop the checkpoint when retries are no longer needed.
 pub struct VerifiedChainedBlock<S> {
-    selection: S,
+    selection: Rc<S>,
     origin: Rc<()>,
     history: PipelineTensors,
     position: usize,
@@ -126,13 +151,17 @@ impl WorkflowRuntime {
         Ok(prompt.clone())
     }
 
-    fn check_chained_request(&self, request: &PipelineGenerateRequest) -> Result<&str> {
-        let prompt = self
-            .plan
+    fn chained_prompt(&self) -> Result<&str> {
+        self.plan
             .chained_prompt
             .get_or_init(|| self.resolve_chained_prompt())
             .as_ref()
-            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+            .map(String::as_str)
+            .map_err(|err| anyhow::anyhow!("{err:#}"))
+    }
+
+    fn check_chained_request(&self, request: &PipelineGenerateRequest) -> Result<&str> {
+        let prompt = self.chained_prompt()?;
         ensure!(
             request.session_id.is_none()
                 && request.component_overrides.is_empty()
@@ -148,7 +177,7 @@ impl WorkflowRuntime {
                 .binding
                 .as_str()
         });
-        for name in std::iter::once(prompt.as_str()).chain(seeds) {
+        for name in std::iter::once(prompt).chain(seeds) {
             let declaration = self.plan.workflow.inputs.get(name).with_context(|| {
                 format!("chained input '{name}' must be a direct workflow input")
             })?;
@@ -167,35 +196,27 @@ impl WorkflowRuntime {
         Ok(prompt)
     }
 
-    fn bind_chained_suffix(
+    fn bind_chained_suffix<'a>(
         &self,
         prompt: &str,
         request: &mut PipelineGenerateRequest,
-        history: PipelineTensors,
+        history: impl Fn(&str) -> Result<&'a Value>,
         tokens: &[i64],
     ) -> Result<()> {
         request.inputs.insert(
             prompt.to_owned(),
             Value::from_slice_i64(tokens, &[1, i64::try_from(tokens.len())?])?,
         );
-        for (cell, value) in history {
+        for cell in &self.dense_history()?.0.rollback_state {
             let seed = &self
                 .resolved_state_plan()
-                .cell(&cell)
+                .cell(cell)
                 .expect("resolved rollback member")
                 .source
                 .binding;
-            // Retained execution keeps request bindings for replay. Share
-            // owned CPU histories so rebinding does not copy the whole past.
-            let value = if value.alias_owner().is_none()
-                && value.placement().is_none()
-                && value.foreign_storage().is_none()
-            {
-                let shape = value.shape().to_vec();
-                Value::into_alias_with_shape(value, &shape)?
-            } else {
-                value
-            };
+            let value = history(cell)?
+                .try_alias_clone()
+                .with_context(|| format!("chained history '{cell}' lost its backing owner"))??;
             request.inputs.insert(seed.clone(), value);
         }
         Ok(())
@@ -229,18 +250,14 @@ impl WorkflowRuntime {
         position.context("suffix verification needs at least one append history in rollback_state")
     }
 
-    pub(crate) fn verify_chained_block<S: Clone>(
-        &mut self,
-        prefix: RetainedWorkflowPass,
-        width: usize,
-        mut request: PipelineGenerateRequest,
-        baseline: &S,
-        select: impl Fn(&mut S, ChainedPrediction<'_>) -> Result<i64>,
-    ) -> Result<VerifiedChainedBlock<S>> {
-        Self::check_chained_width(self.dense_history()?.0, width)?;
-        let position = self.chained_position(&prefix)?;
-        let prompt = self.check_chained_request(&request)?;
-        let ids = prefix
+    pub(crate) fn chained_prefix<S>(
+        &self,
+        mut pass: RetainedWorkflowPass,
+        selection: Rc<S>,
+    ) -> Result<ChainedPrefix<S>> {
+        let position = self.chained_position(&pass)?;
+        let prompt = self.chained_prompt()?;
+        let ids = pass
             .tensors
             .get(prompt)
             .context("retained prefix lacks its prompt_tokens input")?;
@@ -256,7 +273,30 @@ impl WorkflowRuntime {
             .context("keep chained prompt token IDs host-readable")?
             .last_chunk::<8>()
             .context("empty prompt_tokens backing")?;
-        let mut selection = baseline.clone();
+        let seed_token = i64::from_le_bytes(*last);
+        for name in &self.dense_history()?.0.rollback_state {
+            pin_history(&mut pass.tensors, self.retained_binding(name)?)?;
+        }
+        Ok(ChainedPrefix {
+            pass,
+            selection,
+            position,
+            seed_token,
+        })
+    }
+
+    pub(crate) fn verify_chained_block<S: Clone>(
+        &mut self,
+        prefix: &ChainedPrefix<S>,
+        width: usize,
+        mut request: PipelineGenerateRequest,
+        select: impl Fn(&mut S, ChainedPrediction<'_>) -> Result<i64>,
+    ) -> Result<VerifiedChainedBlock<S>> {
+        prefix.pass.ensure_owner(self)?;
+        Self::check_chained_width(self.dense_history()?.0, width)?;
+        let position = prefix.position;
+        let prompt = self.check_chained_request(&request)?;
+        let mut selection = prefix.selection_state().clone();
         let mut predict = |input: ChainedPrediction<'_>| -> Result<i64> {
             let id = select(&mut selection, input)?;
             ensure!(
@@ -266,15 +306,19 @@ impl WorkflowRuntime {
             Ok(id)
         };
         let proposal = self.propose_chained(
-            &prefix,
+            &prefix.pass,
             ChainedProposalOptions {
-                seed_token: i64::from_le_bytes(*last),
-                guaranteed_token: predict(ChainedPrediction::Prefix(&prefix))?,
+                seed_token: prefix.seed_token,
+                guaranteed_token: predict(ChainedPrediction::Prefix(&prefix.pass))?,
                 width,
             },
         )?;
-        let history = self.speculative_rollback_state(prefix)?;
-        self.bind_chained_suffix(prompt, &mut request, history, &proposal.tokens)?;
+        self.bind_chained_suffix(
+            prompt,
+            &mut request,
+            |name| self.retained_state_value(&prefix.pass.tensors, name),
+            &proposal.tokens,
+        )?;
         let verified = self.run_workflow_retained(request, OutputVisibility::Private)?;
         ensure!(
             position.checked_add(proposal.tokens.len()) == Some(self.chained_position(&verified)?),
@@ -289,8 +333,11 @@ impl WorkflowRuntime {
         let mut history = self.speculative_rollback_state(verified)?;
         let position = position + decision.materialized().len();
         self.rollback_speculative_state(&mut history, position)?;
+        for name in &self.dense_history()?.0.rollback_state {
+            pin_history(&mut history, name)?;
+        }
         Ok(VerifiedChainedBlock {
-            selection,
+            selection: Rc::new(selection),
             origin: self.worker.publication_origin.clone(),
             history,
             position,
@@ -301,9 +348,9 @@ impl WorkflowRuntime {
 
     pub(crate) fn resume_chained_block<S>(
         &mut self,
-        block: VerifiedChainedBlock<S>,
+        block: &VerifiedChainedBlock<S>,
         mut request: PipelineGenerateRequest,
-    ) -> Result<(RetainedWorkflowPass, S)> {
+    ) -> Result<ChainedPrefix<S>> {
         ensure!(
             Rc::ptr_eq(&self.worker.publication_origin, &block.origin),
             "verified block belongs to a different workflow worker, resume on the original engine"
@@ -312,14 +359,90 @@ impl WorkflowRuntime {
         self.bind_chained_suffix(
             prompt,
             &mut request,
-            block.history,
+            |name| block.history.get(name).context("missing verified history"),
             &[block.decision.pending_token()],
         )?;
         let pass = self.run_workflow_retained(request, OutputVisibility::Private)?;
+        let prefix = self.chained_prefix(pass, Rc::clone(&block.selection))?;
         ensure!(
-            block.position.checked_add(1) == Some(self.chained_position(&pass)?),
+            block.position.checked_add(1) == Some(prefix.position),
             "resume did not append exactly one pending token, check the target's history bindings"
         );
-        Ok((pass, block.selection))
+        Ok(prefix)
+    }
+}
+
+// Called on a private map before exposing the checkpoint. Preserve view
+// offsets and device owners. Convert inline host storage to a shared owner
+// once so every subsequent attempt can borrow its window without copying.
+fn pin_history(values: &mut PipelineTensors, name: &str) -> Result<()> {
+    let value = values
+        .get(name)
+        .with_context(|| format!("missing history '{name}'"))?;
+    // A view over borrowed external storage cannot extend its lifetime.
+    let mut root = value;
+    while let Some(owner) = root.alias_owner() {
+        root = owner;
+    }
+    if root.placement().is_some() {
+        root.try_alias_clone().with_context(|| {
+            format!("external history '{name}' needs an owning provider allocation for retries")
+        })??;
+        return Ok(());
+    }
+    if value.alias_owner().is_some() {
+        return Ok(());
+    }
+    let (key, value) = values.remove_entry(name).expect("checked history");
+    let shape = value.shape().to_vec();
+    values.insert(key, Value::into_alias_with_shape(value, &shape)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::device_ops::tensor_ops_for;
+    use nxrt_model_io::{DataType, MemoryPlacement};
+
+    #[test]
+    fn retry_pins_preserve_nonzero_history_offsets() -> Result<()> {
+        let owner = Value::from_slice_i64(&[10, 20, 30, 40], &[4])?;
+        let owner = Value::into_alias_with_shape(owner, &[4])?;
+        let address = owner.data_ptr_addr()? + std::mem::size_of::<i64>();
+        let window = tensor_ops_for(&owner)?.slice_axis(&owner, 0, 1, 2)?;
+        drop(owner);
+        let mut values = PipelineTensors::from([("window".into(), window)]);
+        pin_history(&mut values, "window")?;
+        let retry = values["window"].try_alias_clone().unwrap()?;
+        drop(values);
+        assert_eq!(retry.data_ptr_addr()?, address);
+        assert_eq!(retry.to_vec_i64()?, [20, 30]);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_pins_reject_views_over_unowned_storage() -> Result<()> {
+        let mut buffer = [1i64, 2];
+        // SAFETY: the aligned CPU array outlives the view and its source.
+        // No other code accesses the array while the view is live.
+        let borrowed = unsafe {
+            Value::from_external_memory(
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer),
+                &[2],
+                DataType::Int64,
+                &MemoryPlacement::cpu(),
+            )?
+        };
+        let source = Value::into_alias_with_shape(borrowed, &[2])?;
+        let view = tensor_ops_for(&source)?.last_along_axis(&source, 0)?;
+        let mut values = PipelineTensors::from([("window".into(), view)]);
+        let error = pin_history(&mut values, "window").unwrap_err();
+        assert!(
+            error.to_string().contains("owning provider allocation"),
+            "{error:#}"
+        );
+        Ok(())
     }
 }

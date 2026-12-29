@@ -28,7 +28,7 @@
 //! than restored — which is why it never appears in `rollback_state`.
 
 mod chained;
-pub use chained::{ChainedPrediction, VerifiedChainedBlock};
+pub use chained::{ChainedPrediction, ChainedPrefix, VerifiedChainedBlock};
 
 use std::collections::BTreeMap;
 

@@ -284,12 +284,12 @@ fn suffix_verification_and_pending_resume_match_fresh_history() -> anyhow::Resul
     let request = |tokens: &[i64]| chained::verification_request(tokens, 0, chained::HOMOGENEOUS);
     for width in [4, 1] {
         let prefix = e.run_pipeline_retained(request(PROMPT_TOKENS)?)?;
+        let prefix = e.chained_prefix(prefix, ())?;
         let _ = e.take_committed_workflow_publications();
         let block = e.verify_chained_block(
-            prefix,
+            &prefix,
             width,
             chained::suffix_request(width, PROMPT_TOKENS.len())?,
-            &(),
             |state, prediction| {
                 if let ChainedPrediction::Verified { pass, .. } = prediction {
                     assert_eq!(pass.get("logits").unwrap().shape()[1] as usize, width);
@@ -306,28 +306,29 @@ fn suffix_verification_and_pending_resume_match_fresh_history() -> anyhow::Resul
         tokens.extend_from_slice(block.decision().committed());
         let position = block.materialized_len();
         assert_eq!(position + 1, tokens.len());
-        let (resumed, ()) = e.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+        let resumed = e.resume_chained_block(&block, chained::suffix_request(1, position)?)?;
         assert!(
             e.take_committed_workflow_publications().is_empty(),
             "private resume was published"
         );
-        assert_eq!(resumed.get("logits").unwrap().shape()[1], 1);
+        assert_eq!(resumed.pass().get("logits").unwrap().shape()[1], 1);
         let fresh = e.run_pipeline_retained(request(&tokens)?)?;
         let logits = fresh.get("logits").unwrap().to_vec_f32()?;
         assert_eq!(
-            resumed.get("logits").unwrap().to_vec_f32()?,
+            resumed.pass().get("logits").unwrap().to_vec_f32()?,
             &logits[position * chained::VOCAB..]
         );
-        let actual = e.speculative_rollback_state(resumed)?;
-        let expected = e.speculative_rollback_state(fresh)?;
-        for (name, value) in actual {
-            assert_eq!(value.shape(), expected[&name].shape());
-            assert_eq!(
-                value.as_raw_bytes()?,
-                expected[&name].as_raw_bytes()?,
+        for (name, expected) in e.speculative_rollback_state(fresh)? {
+            let value = resumed.pass().get(&format!("target.{name}")).unwrap();
+            assert_eq!(value.shape(), expected.shape());
+            let values = value.as_slice_f32()?;
+            assert!(
+                values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(expected.as_slice_f32()?.iter().map(|v| v.to_bits())),
                 "{name}"
             );
-            let values = value.to_vec_f32()?;
             for (index, token) in tokens.iter().enumerate() {
                 assert_eq!(values[index * chained::HEAD_DIM], *token as f32);
             }
@@ -371,17 +372,15 @@ fn suffix_verification_retries_exact_sampling_cut_after_cancel() -> anyhow::Resu
         let pass = reference.run(&tokens)?;
         tokens.push(sample(&mut serial, ChainedPrediction::Prefix(&pass))?);
     }
-    let prefix = |engine: &mut Engine| {
-        engine.run_pipeline_retained(chained::verification_request(
-            PROMPT_TOKENS,
-            0,
-            chained::HOMOGENEOUS,
-        )?)
-    };
+    let pass = e.run_pipeline_retained(chained::verification_request(
+        PROMPT_TOKENS,
+        0,
+        chained::HOMOGENEOUS,
+    )?)?;
+    let prefix = e.chained_prefix(pass, baseline)?;
     let request = || chained::suffix_request(4, PROMPT_TOKENS.len());
-    let pass = prefix(&mut e)?;
     let error = e
-        .verify_chained_block(pass, 4, request()?, &baseline, |rng, input| {
+        .verify_chained_block(&prefix, 4, request()?, |rng, input| {
             let token = sample(rng, input)?;
             anyhow::ensure!(rng.get_word_pos() < 3, "cancelled after correction");
             Ok(token)
@@ -389,27 +388,28 @@ fn suffix_verification_retries_exact_sampling_cut_after_cancel() -> anyhow::Resu
         .err()
         .unwrap();
     assert!(error.to_string().contains("cancelled after correction"));
-    let pass = prefix(&mut e)?;
-    let cancelled = e.verify_chained_block(pass, 4, request()?, &baseline, sample)?;
+    let cancelled = e.verify_chained_block(&prefix, 4, request()?, sample)?;
     assert_eq!(cancelled.decision().materialized(), &proposal.tokens[..2]);
     assert_eq!(cancelled.selection_state().get_word_pos(), 3);
     drop(cancelled);
-    assert_eq!(baseline.get_word_pos(), 0);
+    assert_eq!(prefix.selection_state().get_word_pos(), 0);
 
-    let pass = prefix(&mut e)?;
-    let block = e.verify_chained_block(pass, 4, request()?, &baseline, sample)?;
+    let block = e.verify_chained_block(&prefix, 4, request()?, sample)?;
     assert_eq!(block.decision().committed(), &tokens[PROMPT_TOKENS.len()..]);
     let position = block.materialized_len();
-    let (resumed, mut recovered) =
-        e.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+    let failed = e.resume_chained_block(&block, chained::suffix_request(2, position)?);
+    assert!(failed.is_err(), "mismatched auxiliary width must fail");
+    assert_eq!(block.selection_state().get_word_pos(), 3);
+    let resumed = e.resume_chained_block(&block, chained::suffix_request(1, position)?)?;
+    let mut recovered = resumed.selection_state().clone();
     let fresh = reference.run(&tokens)?;
     assert_eq!(recovered.get_word_pos(), serial.get_word_pos());
     assert_eq!(
-        chained::logits_row(ChainedPrediction::Prefix(&resumed))?,
+        chained::logits_row(ChainedPrediction::Prefix(resumed.pass()))?,
         chained::logits_row(ChainedPrediction::Prefix(&fresh))?
     );
     assert_eq!(
-        sample(&mut recovered, ChainedPrediction::Prefix(&resumed))?,
+        sample(&mut recovered, ChainedPrediction::Prefix(resumed.pass()))?,
         sample(&mut serial, ChainedPrediction::Prefix(&fresh))?
     );
     assert_eq!(recovered.random::<u64>(), serial.random::<u64>());
@@ -427,12 +427,11 @@ fn suffix_verification_full_acceptance_draws_one_bonus_and_no_resume_draw() -> a
         0,
         chained::HOMOGENEOUS,
     )?)?;
-    let baseline = Vec::new();
+    let prefix = e.chained_prefix(prefix, Vec::new())?;
     let block = e.verify_chained_block(
-        prefix,
+        &prefix,
         4,
         chained::suffix_request(4, PROMPT_TOKENS.len())?,
-        &baseline,
         |history: &mut Vec<i64>, prediction| {
             let step = match prediction {
                 ChainedPrediction::Prefix(_) => 0,
@@ -444,34 +443,97 @@ fn suffix_verification_full_acceptance_draws_one_bonus_and_no_resume_draw() -> a
             Ok(token)
         },
     )?;
-    assert!(baseline.is_empty());
+    assert!(prefix.selection_state().is_empty());
     assert!(!block.decision().requires_rollback());
     assert_eq!(block.decision().materialized(), proposal.tokens);
     assert_eq!(block.decision().pending_token(), 9);
     let committed = block.decision().committed().to_vec();
     assert_eq!(block.selection_state(), &committed);
     let request = chained::suffix_request(1, block.materialized_len())?;
-    let (next, history) = e.resume_chained_block(block, request)?;
-    assert_eq!(history, committed);
-    assert_eq!(next.get("logits").unwrap().shape()[1], 1);
+    let next = e.resume_chained_block(&block, request)?;
+    assert_eq!(next.selection_state(), &committed);
+    assert_eq!(next.pass().get("logits").unwrap().shape()[1], 1);
+    Ok(())
+}
+
+#[test]
+fn suffix_verification_branches_share_inputs_and_keep_independent_futures() -> anyhow::Result<()> {
+    use nxrt_engine::RetainedWorkflowPass;
+
+    fn history<'a>(pass: &'a RetainedWorkflowPass, binding: &str) -> anyhow::Result<&'a [f32]> {
+        Ok(pass.get(binding).unwrap().as_slice_f32()?)
+    }
+    let scratch = token_rows_fixture()?;
+    let mut e = engine(scratch.path())?;
+    let pass = e.run_pipeline_retained(chained::verification_request(
+        PROMPT_TOKENS,
+        0,
+        chained::HOMOGENEOUS,
+    )?)?;
+    let input = "request.past_key_values.0.key";
+    let output = "target.past_key_values.0.key";
+    let original = history(&pass, output)?.as_ptr();
+    let prefix = e.chained_prefix(pass, Vec::<i64>::new())?;
+    let mut branch = |first: i64| {
+        e.verify_chained_block(
+            &prefix,
+            1,
+            chained::suffix_request(1, prefix.materialized_len())?,
+            |policy, prediction| {
+                if let ChainedPrediction::Verified { pass, .. } = prediction {
+                    assert_eq!(history(pass, input)?.as_ptr(), original);
+                }
+                let token = first + policy.len() as i64;
+                policy.push(token);
+                Ok(token)
+            },
+        )
+    };
+    let left = branch(5)?;
+    let right = branch(10)?;
+    assert_eq!(left.selection_state(), &[5, 6]);
+    assert_eq!(right.selection_state(), &[10, 11]);
+    assert!(prefix.selection_state().is_empty());
+    let request = || chained::suffix_request(1, left.materialized_len());
+    let first = e.resume_chained_block(&left, request()?)?;
+    let other = e.resume_chained_block(&right, request()?)?;
+    let replay = e.resume_chained_block(&left, request()?)?;
+    assert_eq!(
+        history(first.pass(), input)?.as_ptr(),
+        history(replay.pass(), input)?.as_ptr()
+    );
+    assert_eq!(
+        history(first.pass(), output)?,
+        history(replay.pass(), output)?
+    );
+    assert_eq!(first.selection_state(), replay.selection_state());
+    drop((prefix, left, right));
+    for next in [&first, &other, &replay] {
+        let values = history(next.pass(), output)?;
+        for (index, &token) in PROMPT_TOKENS
+            .iter()
+            .chain(next.selection_state())
+            .enumerate()
+        {
+            assert_eq!(values[index * chained::HEAD_DIM], token as f32);
+        }
+    }
     Ok(())
 }
 
 #[test]
 fn suffix_verification_rejects_conflicting_owners_before_dispatch() -> anyhow::Result<()> {
     let mut e = engine(&fixture_root())?;
-    let prefix = |engine: &mut Engine| {
-        engine.run_pipeline_retained(chained::verification_request(
-            PROMPT_TOKENS,
-            0,
-            chained::HOMOGENEOUS,
-        )?)
-    };
+    let pass = e.run_pipeline_retained(chained::verification_request(
+        PROMPT_TOKENS,
+        0,
+        chained::HOMOGENEOUS,
+    )?)?;
+    let prefix = e.chained_prefix(pass, ())?;
     let request = || chained::suffix_request(2, PROMPT_TOKENS.len());
-    let pass = prefix(&mut e)?;
     let before = e.native_component_run_count();
     let error = e
-        .verify_chained_block(pass, 0, request()?, &(), |_, _| {
+        .verify_chained_block(&prefix, 0, request()?, |_, _| {
             panic!("invalid width reached sampler")
         })
         .err()
@@ -483,34 +545,30 @@ fn suffix_verification_rejects_conflicting_owners_before_dispatch() -> anyhow::R
         "request.past_key_values.0.key",
         "past_key_values.1.value",
     ] {
-        let pass = prefix(&mut e)?;
         let before = e.native_component_run_count();
         let conflict =
             request()?.with_input(name, nxrt_model_io::Value::from_slice_i64(&[1], &[1])?);
         let error = e
-            .verify_chained_block(pass, 2, conflict, &(), chained::select_greedy)
+            .verify_chained_block(&prefix, 2, conflict, chained::select_greedy)
             .err()
             .unwrap();
         assert!(error.to_string().contains("already supplied"), "{error:#}");
         assert_eq!(e.native_component_run_count(), before);
     }
-    let pass = prefix(&mut e)?;
     let before = e.native_component_run_count();
     let error = e
         .verify_chained_block(
-            pass,
+            &prefix,
             2,
             request()?.with_session_id("live"),
-            &(),
             chained::select_greedy,
         )
         .err()
         .unwrap();
     assert!(error.to_string().contains("anonymous"), "{error:#}");
     assert_eq!(e.native_component_run_count(), before);
-    let pass = prefix(&mut e)?;
     let error = e
-        .verify_chained_block(pass, 2, request()?, &(), |_, prediction| match prediction {
+        .verify_chained_block(&prefix, 2, request()?, |_, prediction| match prediction {
             ChainedPrediction::Prefix(_) => Ok(1),
             _ => Ok(-1),
         })
@@ -523,14 +581,16 @@ fn suffix_verification_rejects_conflicting_owners_before_dispatch() -> anyhow::R
             if output == "logits" && payload.shape()[1] == PROMPT_TOKENS.len() as i64
     )), "failed verification displaced the public prefix");
 
-    let pass = prefix(&mut e)?;
-    let block = e.verify_chained_block(pass, 2, request()?, &(), chained::select_greedy)?;
+    let block = e.verify_chained_block(&prefix, 2, request()?, chained::select_greedy)?;
     let next = chained::suffix_request(1, block.materialized_len())?;
     let mut foreign = engine(&fixture_root())?;
     let before = foreign.native_component_run_count();
-    let error = foreign.resume_chained_block(block, next).err().unwrap();
+    let error = foreign.resume_chained_block(&block, next).err().unwrap();
     assert!(error.to_string().contains("original engine"), "{error:#}");
     assert_eq!(foreign.native_component_run_count(), before);
+    let next = chained::suffix_request(1, block.materialized_len())?;
+    let resumed = e.resume_chained_block(&block, next)?;
+    assert_eq!(resumed.materialized_len(), block.materialized_len() + 1);
     Ok(())
 }
 

@@ -575,6 +575,7 @@ CASES = {
     "nxrt-engine-test-gemma4_chained_workflow": [
         "suffix_verification_and_pending_resume_match_fresh_history",
         "suffix_verification_rejects_conflicting_owners_before_dispatch",
+        "suffix_verification_branches_share_inputs_and_keep_independent_futures",
         "suffix_verification_retries_exact_sampling_cut_after_cancel",
         "suffix_verification_full_acceptance_draws_one_bonus_and_no_resume_draw",
         "speculative_decode_equals_greedy_decode",
@@ -602,6 +603,8 @@ CASES = {
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
     ],
     "nxrt-engine-test": [
+        "pipeline::speculative::chained::tests::retry_pins_preserve_nonzero_history_offsets",
+        "pipeline::speculative::chained::tests::retry_pins_reject_views_over_unowned_storage",
         "pipeline::speculative::tests::retained_state_requires_the_final_binding_even_if_the_seed_is_present",
         "managed::storage::tests::paged_import_footprint_matches_the_host_grant",
         "native_decode::paged_state::versions::invoke::tests::row_loan_rechecks_the_whole_cut_before_copying",
