@@ -30,30 +30,56 @@ impl AneProgramCache {
         graph: &Arc<Graph>,
         requested: NonZeroUsize,
     ) -> Result<&mut AneReplicas> {
-        if !self
-            .entry
-            .as_ref()
-            .is_some_and(|(g, n, _)| Arc::ptr_eq(g, graph) && *n == requested)
+        if let Some((cached, limit, replicas)) = &mut self.entry
+            && Arc::ptr_eq(cached, graph)
         {
-            let count = requested.min(engine_count()?).get();
+            replicas.resize(requested.min(*limit))?;
+        } else {
+            let limit = engine_count()?;
             let plan = specialize::plan(graph)?;
             let first = compile(graph, &plan, DataType::Float32, false)?;
-            let mut lanes = vec![first];
-            for _ in 1..count {
-                lanes.push(bind_partition(
-                    graph,
-                    &plan,
-                    DataType::Float32,
-                    lanes[0].program.clone(),
-                    InputStorage::Deferred,
-                )?);
-            }
-            self.entry = Some((graph.clone(), requested, AneReplicas { lanes }));
+            let mut replicas = AneReplicas { lanes: vec![first] };
+            replicas.resize(requested.min(limit))?;
+            self.entry = Some((graph.clone(), limit, replicas));
         }
         Ok(&mut self.entry.as_mut().expect("prepared entry").2)
     }
 }
 impl AneReplicas {
+    // Lane count changes the number of independent IOSurfaces, never the MIL
+    // program. Bind every additional lane before publishing the new count.
+    fn resize(&mut self, count: NonZeroUsize) -> Result<()> {
+        resize_lanes(&mut self.lanes, count, |first| {
+            let outputs = first
+                .outputs
+                .iter()
+                .map(|out| {
+                    out.spec()
+                        .allocate()
+                        .map_err(|e| error(format!("output IOSurface {:?}: {e}", out.shape())))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Partition {
+                dtype: first.dtype,
+                program: first.program.clone(),
+                feeds: first
+                    .feeds
+                    .iter()
+                    .map(|feed| Feed::new(feed.binding.clone()))
+                    .collect(),
+                restore_nan: first.restore_nan.clone(),
+                output_shapes: first.output_shapes.clone(),
+                outputs,
+                arity: first.arity,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn primary_output_address(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+        self.lanes[0].outputs[0].base_address()
+    }
+
     #[cfg(test)]
     pub(crate) fn input_surface_count(&self) -> usize {
         self.lanes
@@ -119,6 +145,26 @@ impl AneReplicas {
     }
 }
 
+// Keep the original lanes usable if any new IOSurface cannot be allocated.
+fn resize_lanes<T>(
+    lanes: &mut Vec<T>,
+    count: NonZeroUsize,
+    mut bind: impl FnMut(&T) -> Result<T>,
+) -> Result<()> {
+    let original = lanes.len();
+    lanes.truncate(count.get());
+    while lanes.len() < count.get() {
+        match bind(&lanes[0]) {
+            Ok(next) => lanes.push(next),
+            Err(e) => {
+                lanes.truncate(original);
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Stop submitting on error, but drain all accepted requests before reusing surfaces.
 fn run_wave<T>(
     submissions: impl Iterator<Item = Result<T>>,
@@ -144,6 +190,35 @@ fn run_wave<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_preserves_existing_lanes_and_rolls_back_partial_growth() {
+        let mut lanes = vec![7, 9];
+        let mut calls = 0;
+        let result = resize_lanes(&mut lanes, NonZeroUsize::new(4).unwrap(), |primary| {
+            assert_eq!(*primary, 7);
+            calls += 1;
+            if calls == 2 {
+                Err(error("allocation failed"))
+            } else {
+                Ok(11)
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(lanes, [7, 9]);
+        for count in [2, 1] {
+            resize_lanes(&mut lanes, NonZeroUsize::new(count).unwrap(), |_| {
+                panic!("unexpected bind")
+            })
+            .unwrap();
+        }
+        assert_eq!(lanes, [7]);
+        resize_lanes(&mut lanes, NonZeroUsize::new(2).unwrap(), |primary| {
+            Ok(*primary + 1)
+        })
+        .unwrap();
+        assert_eq!(lanes, [7, 8]);
+    }
 
     #[test]
     fn failed_wave_drains_every_accepted_request() {

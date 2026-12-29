@@ -307,16 +307,6 @@ fn validate_targets(plan: &lower::Plan) -> Result<()> {
     Ok(())
 }
 
-fn compile(
-    g: &Graph,
-    plan: &lower::Plan,
-    dtype: DataType,
-    require_cached_model: bool,
-) -> Result<Partition> {
-    let program = compile_program(g, plan, dtype, require_cached_model)?;
-    bind_partition(g, plan, dtype, program, InputStorage::Dedicated)
-}
-
 fn surface_dtype(dtype: DataType) -> ane::DataType {
     if dtype == DataType::Float32 {
         ane::DataType::Float32
@@ -355,29 +345,18 @@ fn compile_program(
     Ok(program)
 }
 
-enum InputStorage {
-    Dedicated,
-    Deferred,
-}
-
-fn bind_partition(
+fn compile(
     g: &Graph,
     plan: &lower::Plan,
     dtype: DataType,
-    program: ane::Executable,
-    storage: InputStorage,
+    require_cached_model: bool,
 ) -> Result<Partition> {
+    let program = compile_program(g, plan, dtype, require_cached_model)?;
     let feeds = partition_feeds(g, plan, dtype, &program)?
         .into_iter()
         .map(|binding| {
-            let feed = Feed {
-                binding,
-                buffer: Default::default(),
-                resident: None,
-            };
-            if matches!(storage, InputStorage::Dedicated) {
-                feed.surface()?;
-            }
+            let feed = Feed::new(binding.into());
+            feed.surface()?;
             Ok(feed)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -452,7 +431,7 @@ struct FeedSpec {
 }
 
 struct Feed {
-    binding: FeedSpec,
+    binding: std::sync::Arc<FeedSpec>,
     // A replica borrows the primary surface until its first distinct input.
     buffer: std::cell::OnceCell<ane::TensorData>,
     // Only trusted session constants can persist across executions.
@@ -722,6 +701,14 @@ impl FeedSpec {
 }
 
 impl Feed {
+    fn new(binding: std::sync::Arc<FeedSpec>) -> Self {
+        Self {
+            binding,
+            buffer: Default::default(),
+            resident: None,
+        }
+    }
+
     fn surface(&self) -> Result<&ane::TensorData> {
         if let Some(surface) = self.buffer.get() {
             return Ok(surface);
@@ -854,7 +841,7 @@ impl Partition {
                 && v.is_contiguous()
                 // Replicas share one executable and its feed order.
                 && let Some(src) = first.get(slot)
-                && src.binding.tensor == feed.binding.tensor && src.binding.spec == feed.binding.spec
+                && std::sync::Arc::ptr_eq(&src.binding, &feed.binding)
                 && let Some(surface) = src.buffer.get()
             {
                 v.validate()?;
