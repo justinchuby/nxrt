@@ -98,6 +98,29 @@ class Old(Base): pass
             errors = audit.check_placements(classes, audio + marker * 2 + other, routes)
             self.assertEqual(errors, ["Missing plugin placement for video::joint"])
 
+    def test_plugin_diagnostics_cannot_split_or_supply_test_evidence(self):
+        classes = {"Video": {"workflow": "video::joint"}}
+        with tempfile.TemporaryDirectory() as directory:
+            routes = Path(directory) / "routes.json"
+            routes.write_text('{"components":{"video":{"provider":"ane"}}}')
+            binary = Path(directory) / "test"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "printf 'test tests::workflow::video::joint ... '\n"
+                "echo 'native timing' >&2\n"
+                "echo ok\n"
+                "echo '---- tests::workflow::video::joint stdout ----'\n"
+                "echo 'inventory placement: native-cpu [video=ane]'\n"
+                "echo 'test result: ok. 1 passed; 0 failed'\n"
+            )
+            binary.chmod(0o700)
+            self.assertEqual(audit.run_plugins(classes, binary, routes), [])
+            binary.write_text(binary.read_text().replace("[video=ane]'", "[video=ane]' >&2"))
+            self.assertEqual(
+                audit.run_plugins(classes, binary, routes),
+                ["Missing plugin placement for video::joint"],
+            )
+
     def test_precision_summary_never_changes_a_failed_log(self):
         row = {
             "count": 6,

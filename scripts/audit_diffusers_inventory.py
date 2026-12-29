@@ -191,7 +191,8 @@ def run_plugins(classes: dict, binary: Path, routes: Path) -> list[str]:
             "NXRT_DIFFUSERS_TEST_ROUTES": str(routes.resolve(strict=True)),
         },
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        # Native EP diagnostics bypass libtest capture. Inherit stderr so they
+        # cannot split status lines or supply placement evidence on stdout.
         text=True,
         check=False,
     )
