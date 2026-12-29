@@ -1,5 +1,7 @@
 package ai.nxrt.consumer
 
+import ai.nxrt.ExecutionDevice
+import ai.nxrt.PlacementPolicy
 import ai.nxrt.HostAdmission
 import ai.nxrt.Session
 import ai.nxrt.LocalFileSource
@@ -20,7 +22,10 @@ import org.json.JSONObject
 
 /** Keep real calls in the minified APK so R8 has to preserve the JNI contract. */
 class Check : Instrumentation() {
+    private var replay: String? = null
+
     override fun onCreate(arguments: Bundle?) {
+        replay = arguments?.getString("replay")
         start()
     }
 
@@ -59,7 +64,42 @@ class Check : Instrumentation() {
         check(means.size == 3 && means.indices.all { kotlin.math.abs(means[it] - expected[it]) < 0.002f })
     }
 
+    private fun compare(config: String, result: Bundle) {
+        val (policy, limit, calls) = config.split("-")
+        require(policy == "auto" || policy == "cpu")
+        val file = File(targetContext.cacheDir, "external.nxrtpackage")
+        targetContext.assets.open(file.name).use { input ->
+            file.outputStream().use { input.copyTo(it) }
+        }
+        val inputs = mapOf("X" to Tensor.floats(longArrayOf(1), floatArrayOf(0f)))
+        val cpu = PlacementPolicy.Require(ExecutionDevice.CPU)
+        val candidate = if (policy == "auto") PlacementPolicy.Automatic else cpu
+        HostAdmission(calls.toInt()).use { host ->
+            for ((role, placement) in listOf("candidate" to candidate, "reference" to cpu)) {
+                Session.open(file.absolutePath, diagnostics = true, maxLoadBytes = limit.toLong(),
+                    placement = placement, admission = host).use { session ->
+                    val route = session.preparationReport().routeSummary
+                    val samples = List(5) {
+                        val y = session.run(inputs, listOf("Y")).getValue("Y")
+                        check(y.shape.contentEquals(longArrayOf(1)) && y.toFloatArray().single() == 2f)
+                        checkNotNull(session.diagnostics().lastRunNanoseconds)
+                    }
+                    val warm = samples.drop(1).sorted()
+                    val median = (warm[1] + warm[2]) / 2.0
+                    result.putString(role, "$route ns $samples warm median $median")
+                }
+            }
+        }
+        result.putString("nxrtReplay", "passed")
+    }
+
     override fun onStart() {
+        replay?.let {
+            val result = Bundle()
+            compare(it, result)
+            finish(Activity.RESULT_OK, result)
+            return
+        }
         val result = Bundle()
         val model = File(targetContext.cacheDir, "relu.onnx.textproto")
         val code = try {

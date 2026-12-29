@@ -121,6 +121,7 @@ jobs:
           cargo check --locked -p nxrt-genai-capi --target aarch64-linux-android
           mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest \
             :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest
+          python3 mobile/test_replay.py
           mobile/android/check-maven.sh
       - name: Record Android snapshot toolchain
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots

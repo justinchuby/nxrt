@@ -40,7 +40,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Calibrate peak estimates against observed device memory. Keep unknowns explicit. A storage fit gives no evidence of execution support. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, live camera frames, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Qualify camera and microphone capture on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
-| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Exercise [pressure handling](#playground-resource-policy), then compare [timings and memory](#load-limits-and-timing-comparisons) with a CPU reference. | [#6568](https://github.com/justinchuby/nxrt/pull/6568) · [#6597](https://github.com/justinchuby/nxrt/pull/6597) · [#6600](https://github.com/justinchuby/nxrt/pull/6600) | Reproduce a redacted report from a clean app. Measure sustained runs, thermal throttling and diagnostics overhead on hardware. |
+| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Exercise [pressure handling](#playground-resource-policy), then compare [timings and memory](#load-limits-and-timing-comparisons) with a CPU reference. | [#6568](https://github.com/justinchuby/nxrt/pull/6568) · [#6597](https://github.com/justinchuby/nxrt/pull/6597) · [#6600](https://github.com/justinchuby/nxrt/pull/6600) | Extend [standalone replay](#standalone-lab-replay) beyond the bundled package. Measure sustained runs, thermal throttling and diagnostics overhead on hardware. |
 
 ## Try Playground
 
@@ -858,6 +858,33 @@ reads Mach task info and Android reads VmRSS and VmHWM from /proc/self/status.
 The largest post-run sample can miss temporary allocations. These values
 cannot isolate model memory or determine GPU use. Sampling happens outside
 native timings and may affect subsequent runs. Normal runs skip sampling.
+
+### Standalone Lab replay
+
+In Models choose **Add bundled .nxrtpackage**, inspect it, keep the default
+input, select Automatic or CPU only and choose **Compare 5 runs with CPU**.
+When the summary shows **Replay · external-zero-v1**, use **Share diagnostics**
+and save the JSON locally. After staging the SDK artifacts as described above,
+run either standalone check from the repository root with an absolute report path.
+
+```bash
+NXRT_REPLAY_REPORT="$PWD/report.json" mobile/apple/check-ios.sh --simulator
+NXRT_REPLAY_REPORT="$PWD/report.json" ANDROID_SERIAL=emulator-5554 mobile/android/check-maven.sh
+```
+
+The checks default to the minimal configuration in `mobile/native/replay.json`.
+`mobile/replay.py` accepts up to 64 KiB and passes only the requested policy,
+`replay.maxLoadBytes` and initial `before.callLimit` to the clean core consumer.
+The recipe pins the package by SHA-256, feeds Float32 X=[0] and fetches Y.
+Each session runs five times with native diagnostics. The first sample is
+excluded from the warm median. The candidate closes before the required CPU
+reference opens. Both runners check Y=[2] on every run and print the route
+and native nanoseconds. Check the reported providers when comparing devices.
+Automatic placement, thermal conditions, SDK builds and latency can differ.
+
+Reports for edited inputs, media or other models omit the recipe. Unsupported
+configurations fail before the build. No report content supplies a model path,
+download URL, input bytes or executable code.
 
 ### Text generation timing
 

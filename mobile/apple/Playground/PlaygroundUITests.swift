@@ -725,6 +725,11 @@ extension PlaygroundUITests {
     XCTAssertTrue(timings.waitForExistence(timeout: 10))
     XCTAssertTrue(timings.label.contains("CPU warm median"), timings.label)
     XCTAssertTrue(timings.label.contains("Final outputs agree · 4 B"), timings.label)
+    #if TEST_DRIFT_METAL
+    XCTAssertFalse(timings.label.contains("Replay ·"))
+    #else
+    XCTAssertTrue(timings.label.contains("Replay · external-zero-v1"), timings.label)
+    #endif
     XCTAssertTrue(timings.label.contains("Use Estimate activations for a separate run."), timings.label)
     #if targetEnvironment(simulator)
     XCTAssertTrue(timings.label.contains("Environment simulator"), timings.label)
