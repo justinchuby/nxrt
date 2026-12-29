@@ -51,8 +51,12 @@ impl RegionOutputs<'_> {
             Destination::Values(_) => None,
             Destination::Tensors(_, operation) => Some(operation),
             Destination::Bound(_) => Some("run_with_device_bindings"),
-            Destination::AllBound => Some("synchronous Host graph execution"),
+            Destination::AllBound => Some("execution with all outputs bound"),
         }
+    }
+
+    pub(super) fn requires_bound_outputs(&self) -> bool {
+        matches!(self.0, Destination::AllBound)
     }
 
     pub(super) fn all_bound() -> Self {
@@ -65,7 +69,7 @@ impl RegionOutputs<'_> {
             Destination::Values(values) => values.push(SessionOutput::Tensor(tensor)),
             Destination::Bound(values) => values.push(Some(tensor)),
             Destination::AllBound => return Err(RuntimeError::Internal(
-                "scoped Host region returned an owned tensor while all output ports were bound. Check the compiled output bindings".into(),
+                "scoped region returned an owned tensor while all output ports were bound. Check the compiled output bindings".into(),
             )),
         }
         Ok(())

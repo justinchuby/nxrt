@@ -2038,8 +2038,16 @@ keeps the original output allocator. Exhausting its budget fails the call
 without redirecting allocations to standalone Host memory.
 
 The executor and the mixed scheduler publish directly into the requested
-tensor, typed value or externally bound result collection. A synchronous
-Host region with every output bound needs no result list. A lexical body
+tensor, typed value or externally bound result collection. Synchronous
+Host calls and routed numeric regions check that each distinct output has
+a destination before launch. Eager binding validates the port table before
+opening a device submission. A failed port check needs no recovery fence.
+Segmented replay relies on the complete output bindings verified at capture
+and the matching signature at replay. All three cases skip the result list
+and the walk over kernel outputs when every output has a producer.
+Producerless outputs still receive their values before completion. Capture
+returns the caller's ordered list on success. Managed strings keep their
+ordered ownership transfer. A lexical body
 uses its parent's submission and publishes tensors through the same writer.
 The plan records the first sequence or map output during preparation.
 Tensor calls and graph capture decline that output before kernel dispatch.

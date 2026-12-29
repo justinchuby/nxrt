@@ -151,14 +151,7 @@ impl<'a> BoundRun<'a> {
                         tail.validate(executor, port.output_name().unwrap_or_default(), port)?;
                     }
                 }
-                executor.run_scoped_bound_outputs(
-                    Some(inputs),
-                    &[],
-                    self.bindings,
-                    &mut [],
-                    Some(tails),
-                    &mut [],
-                )
+                executor.run_bound_host_inputs(inputs, self.bindings, Some(tails))
             }
             BoundInputs::Ordinary(RegionInputs::Tensors(feeds)) => {
                 executor.run_with_device_bindings(feeds, self.bindings)
@@ -346,6 +339,13 @@ pub fn bind_kv_tails<'a, 'call>(
     })
 }
 
+/// Compact tails belong to a direct Host call. Routed tails are already
+/// attached to each projected binding, never to the feed list.
+pub(super) enum ScopedFeeds<'a> {
+    Host(Option<&'a KvTails>),
+    Region(&'a [(&'a str, RegionFeed<'a>)]),
+}
+
 /// Owns the executor's one port table until the last use of its borrowed
 /// addresses. Install it before populating even the first port.
 pub(super) struct BindingScope<'exec, 'input, Source = ()> {
@@ -368,14 +368,15 @@ pub(super) enum PortMode<'a> {
 }
 
 impl<'exec, 'input> BindingScope<'exec, 'input> {
-    // Refill device ports first. Keep unused slots until any Host loans and
-    // interior buffers have been claimed, then call finish_ports.
-    pub(super) fn device(
+    // Refill the table before borrowing the owners for execution. The last
+    // mutable access installs validation receipts on the original bindings.
+    fn with_ports<T>(
         executor: &'exec mut Executor,
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
         mode: PortMode<'_>,
-    ) -> Result<Self> {
+        prepare: impl FnOnce(&mut Self, &mut [DeviceIoBinding], &mut [RegionBinding<'_>]) -> Result<T>,
+    ) -> Result<(Self, T)> {
         let (geometry, lifetime, direct_tails) = match mode {
             PortMode::Persistent(geometry) => (geometry, RunBindingLifetime::Persistent, None),
             PortMode::Scoped(tails) => (PortGeometry::Current, RunBindingLifetime::Scoped, tails),
@@ -388,7 +389,20 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
             geometry,
             direct_tails,
         )?;
-        Ok(scope)
+        let prepared = prepare(&mut scope, bindings, regional)?;
+        scope.bindings.device_bindings = bindings;
+        scope.bindings.regional = regional;
+        Ok((scope, prepared))
+    }
+
+    pub(super) fn device(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+        mode: PortMode<'_>,
+    ) -> Result<Self> {
+        Self::with_ports(executor, bindings, regional, mode, |_, _, _| Ok(()))
+            .map(|(scope, ())| scope)
     }
 
     /// Reservation, capture and segmented replay bind only persistent ports.
@@ -402,20 +416,31 @@ impl<'exec, 'input> BindingScope<'exec, 'input> {
         Ok(scope)
     }
 
-    /// Both direct and projected eager calls attach the same validation
-    /// recipients before taking the table. Interior owners stay scoped.
-    fn eager(
+    /// Invalid ports must not open a submission or force a recovery fence.
+    fn eager<T>(
         executor: &'exec mut Executor,
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
         mode: PortMode<'_>,
-    ) -> Result<(Self, DeviceValidationSubmission)> {
+        prepare: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(Self, (DeviceValidationSubmission, T))> {
         for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
             executor.validate_binding_domain(binding)?;
         }
-        let submission = executor.begin_device_validation_submission(bindings, regional)?;
-        let scope = Self::device(executor, bindings, regional, mode)?;
-        Ok((scope, submission))
+        executor.resolve_awaiting_validation()?;
+        Self::with_ports(
+            executor,
+            bindings,
+            regional,
+            mode,
+            |scope, bindings, regional| {
+                let extra = prepare(scope)?;
+                let submission = scope
+                    .executor
+                    .begin_device_validation_submission(bindings, regional)?;
+                Ok((submission, extra))
+            },
+        )
     }
 }
 
@@ -448,11 +473,10 @@ impl<'exec, 'input, Source> BindingScope<'exec, 'input, Source> {
         &mut self,
         inputs: &[(&str, I)],
         submission: DeviceValidationSubmission,
-    ) -> Result<crate::DeviceBindingOutputs> {
-        RegionOutputs::bound(self.executor.graph.outputs().len(), |outputs| {
-            self.executor
-                .execute_eager_region(inputs, &self.bindings, Some(submission), outputs)
-        })
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
+        self.executor
+            .execute_eager_region(inputs, &self.bindings, Some(submission), outputs)
     }
 
     fn bind_host_inputs(
@@ -802,6 +826,10 @@ impl Executor {
         let copied = scope.bind_host_inputs(inputs)?;
         if let Some(outputs) = outputs {
             scope.bind_host_outputs(inputs, outputs)?;
+            scope
+                .executor
+                .output_positions
+                .check_destinations(&publication, &scope.bindings)?;
         }
         scope
             .executor
@@ -816,7 +844,25 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], None, &mut [])
+        self.run_bound_host_inputs(inputs, bindings, None)
+    }
+
+    fn run_bound_host_inputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+        tails: Option<&KvTails>,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        RegionOutputs::bound(self.graph.outputs().len(), |outputs| {
+            self.execute_scoped_region(
+                ScopedFeeds::Host(tails),
+                inputs,
+                bindings,
+                &mut [],
+                &mut [],
+                outputs,
+            )
+        })
     }
 
     pub(super) fn run_device_bindings<I: RunInput>(
@@ -825,37 +871,58 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         mode: PortMode<'_>,
     ) -> Result<crate::DeviceBindingOutputs> {
-        let (mut scope, submission) = BindingScope::eager(self, bindings, &mut [], mode)?;
-        scope.bindings.finish_ports();
-        scope.execute_bound_region(inputs, submission)
+        let (mut scope, (submission, ())) =
+            BindingScope::eager(self, bindings, &mut [], mode, |scope| {
+                scope.bindings.finish_ports();
+                Ok(())
+            })?;
+        RegionOutputs::bound(scope.executor.graph.outputs().len(), |outputs| {
+            scope.execute_bound_region(inputs, submission, outputs)
+        })
     }
 
-    pub(super) fn run_scoped_bound_outputs(
+    pub(super) fn execute_scoped_region(
         &mut self,
-        host: Option<&[(&str, crate::HostTensorRef<'_>)]>,
-        feeds: &[(&str, RegionFeed<'_>)],
+        source: ScopedFeeds<'_>,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
-        direct_tails: Option<&KvTails>,
         buffers: &mut [RegionBuffer<'_>],
-    ) -> Result<crate::DeviceBindingOutputs> {
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
         // A Host invocation still requires Host access with zero supplied
         // inputs. A private executor can receive resident buffers alone.
-        if host.is_some() && !self.ep.device_id().is_host_accessible() {
+        let (feeds, direct_tails) = match source {
+            ScopedFeeds::Host(tails) => (&[][..], tails),
+            ScopedFeeds::Region(feeds) => (feeds, None),
+        };
+        if (!inputs.is_empty() || matches!(source, ScopedFeeds::Host(_)))
+            && !self.ep.device_id().is_host_accessible()
+        {
             return Err(scoped_device_binding_error());
         }
-        let inputs = host.unwrap_or_default();
-        let (mut scope, submission) =
-            BindingScope::eager(self, bindings, regional, PortMode::Scoped(direct_tails))?;
-        scope
-            .executor
-            .bind_region_buffers(&mut scope.bindings, buffers)?;
-        let copied = scope.bind_host_inputs(inputs)?;
+        let (mut scope, (submission, copied)) = BindingScope::eager(
+            self,
+            bindings,
+            regional,
+            PortMode::Scoped(direct_tails),
+            |scope| {
+                scope
+                    .executor
+                    .bind_region_buffers(&mut scope.bindings, buffers)?;
+                let copied = scope.bind_host_inputs(inputs)?;
+                scope
+                    .executor
+                    .output_positions
+                    .check_destinations(&outputs, &scope.bindings)?;
+                Ok(copied)
+            },
+        )?;
         if copied.is_empty() {
-            return scope.execute_bound_region(feeds, submission);
+            return scope.execute_bound_region(feeds, submission, outputs);
         }
         if feeds.is_empty() {
-            return scope.execute_bound_region(&copied, submission);
+            return scope.execute_bound_region(&copied, submission, outputs);
         }
         // An earlier region can also supply managed strings. Keep those
         // as tensors and stage only the Host views that could not be lent.
@@ -865,7 +932,7 @@ impl Executor {
                 .iter()
                 .map(|(name, view)| (*name, RegionFeed::Host(view))),
         );
-        scope.execute_bound_region(&staged, submission)
+        scope.execute_bound_region(&staged, submission, outputs)
     }
 
     pub(super) fn run_with_capture_scope(

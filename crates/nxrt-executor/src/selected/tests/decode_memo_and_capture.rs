@@ -1400,7 +1400,7 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
     .unwrap();
 
     let x_val = Tensor::from_f32(&[3], &[0.0, 0.0, 0.0]).unwrap();
-    for run in 0..3 {
+    for run in 0..6 {
         // A fresh, poisoned buffer each run: only a real seed-copy can make
         // this read back correctly, never a stale leftover from a prior run.
         let mut owned: Vec<f32> = vec![-1.0; 3];
@@ -1418,8 +1418,20 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
         }
         .unwrap();
 
-        exec.run_with_device_bindings(&[("x", &x_val)], std::slice::from_mut(&mut binding))
-            .unwrap_or_else(|e| panic!("run {run} must succeed: {e}"));
+        let ports = std::slice::from_mut(&mut binding);
+        if run % 2 == 0 {
+            exec.run_with_device_bindings(&[("x", &x_val)], ports)
+                .unwrap_or_else(|e| panic!("run {run} must succeed: {e}"));
+        } else {
+            let regions = std::slice::from_mut(&mut exec);
+            let lanes = RegionWorkspaces::plan(regions);
+            let region = lanes.activate(regions, 0).unwrap();
+            // SAFETY: the live binding owns the only write loan until completion.
+            unsafe {
+                region.run_bound(&[("x", RegionFeed::Tensor(&x_val))], &[], ports, &mut [], &mut [], 1)
+            }
+            .unwrap();
+        }
         drop(binding);
 
         assert_eq!(
@@ -4117,7 +4129,13 @@ fn replay_fixture(probe: ReplayProbe) {
     let v = graph.create_named_value("v", DataType::Float32, view_shape);
     let output_shape = if whole { vec![2] } else { vec![1, 2] };
     let y = graph.create_named_value("y", DataType::Float32, static_shape(output_shape.clone()));
-    graph.add_output(y);
+    if matches!(probe, ReplayProbe::Views) {
+        // One destination for many public positions. Capture returns the
+        // positional result list. Segmented replay only updates the binding.
+        graph.set_outputs(vec![y; 32]);
+    } else {
+        graph.add_output(y);
+    }
 
     if whole {
         graph.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(x)], vec![y]));
@@ -4369,7 +4387,11 @@ fn replay_fixture(probe: ReplayProbe) {
     let cap = exec
         .try_capture_with_device_bindings(&[], &mut bindings)
         .unwrap();
-    assert!(matches!(cap, DeviceGraphCaptureResult::Captured(_)));
+    let DeviceGraphCaptureResult::Captured(outputs) = cap else {
+        panic!("segmented capture must install the prepared graph");
+    };
+    assert_eq!(outputs.len(), 32);
+    assert!(outputs.iter().all(Option::is_none));
     assert_eq!(exec.captured_segment_count(), 1);
     let registration = exec.capture.device_graph.as_deref().unwrap();
     for index in 0..2 {
