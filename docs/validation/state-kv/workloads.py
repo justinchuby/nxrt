@@ -424,6 +424,8 @@ CASES = {
         "replica::dispatch::groups::mixed_reads_fit_the_pool_after_page_deduplication_and_masking",
         "replica::dispatch::lengths::compact_shared_bias_uses_the_longest_live_prefix",
         "replica::dispatch::lengths::compact_pages_cover_all_masks_heads_and_queries",
+        "replica::dispatch::lengths::visible_ranges_reject_ambiguous_or_invalid_rows",
+        "replica::dispatch::lengths::visible_ranges_intersect_windows_and_preserve_the_writer_on_error",
         "replica::dispatch::lengths::two_slots_span_a_32k_boundary",
         "replica::dispatch::groups::sparse_and_full_siblings_share_residency_but_not_table_width",
         "replica::dispatch::borrow::partial_prefetch_defers_routing_even_when_one_history_fills_the_pool",

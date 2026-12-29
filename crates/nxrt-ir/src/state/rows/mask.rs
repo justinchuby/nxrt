@@ -1,9 +1,84 @@
 //! Score operands are reader-local. Preserve strides implied by broadcast
 //! dimensions without expanding the mask to the whole score matrix.
 use super::*;
+use std::ops::Range;
 
-/// Borrowed score controls. Boolean and additive masks use contiguous
-/// [1, H or 1, U or 1, L] in chronological key order.
+/// A borrowed visibility mask in logical key coordinates. Each stored
+/// head/query row contains ordered, disjoint half-open ranges. Missing keys
+/// are false for Boolean ports or negative infinity for FP32 ports. Visible
+/// keys are true or zero respectively. No physical page size is implied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KvRangeMask<'a> {
+    dtype: DataType,
+    shape: [usize; 4],
+    rows: &'a [&'a [Range<usize>]],
+}
+
+impl<'a> KvRangeMask<'a> {
+    /// Supply H × U rows in head-major order for [1,H,U,L]. Singleton
+    /// head and query axes broadcast. An empty row hides every key.
+    pub fn new(
+        dtype: DataType,
+        shape: [usize; 4],
+        rows: &'a [&'a [Range<usize>]],
+    ) -> Result<Self, String> {
+        let [batch, heads, queries, keys] = shape;
+        if !matches!(dtype, DataType::Bool | DataType::Float32) {
+            return Err(error(format!(
+                "range mask requires Bool or Float32, got {dtype:?}"
+            )));
+        }
+        if batch != 1
+            || heads == 0
+            || queries == 0
+            || heads.checked_mul(queries) != Some(rows.len())
+        {
+            return Err(error(format!(
+                "range mask {shape:?} has {} rows, supply one list per head and query in [1,H,U,L]",
+                rows.len()
+            )));
+        }
+        for (index, ranges) in rows.iter().enumerate() {
+            let mut previous = 0;
+            for r in *ranges {
+                if r.start < previous || r.start >= r.end || r.end > keys {
+                    return Err(error(format!(
+                        "invalid range {r:?} in mask row {index}, supply nonempty ordered disjoint intervals within 0..{keys}"
+                    )));
+                }
+                previous = r.end;
+            }
+        }
+        Ok(Self { dtype, shape, rows })
+    }
+
+    /// The explicit score operand's Boolean or FP32 type.
+    pub fn dtype(self) -> DataType {
+        self.dtype
+    }
+
+    /// Logical mask axes before broadcasting or selecting pages.
+    pub fn shape(self) -> [usize; 4] {
+        self.shape
+    }
+
+    /// Stored rows in head-major order, without expanding singleton axes.
+    pub fn rows(self) -> &'a [&'a [Range<usize>]] {
+        self.rows
+    }
+
+    /// Resolve broadcast axes for a head and query of the bound reader.
+    pub fn row(self, head: usize, query: usize) -> Option<&'a [Range<usize>]> {
+        let [_, h, u, _] = self.shape;
+        let i = if h == 1 { 0 } else { head };
+        let j = if u == 1 { 0 } else { query };
+        (i < h && j < u).then(|| self.rows[i * u + j])
+    }
+}
+
+/// Borrowed score controls. Dense Boolean and additive masks use contiguous
+/// [1, H or 1, U or 1, L] in chronological key order. Range masks preserve
+/// these logical axes without requiring storage per key.
 /// Only a scalar or a reader with explicit key broadcasting permits a stored
 /// last extent of one when L exceeds one.
 /// Boolean values use canonical bytes (0 hidden, 1 visible).
@@ -14,6 +89,8 @@ pub enum KvRowMask<'a> {
     ValidLength(&'a [u8; 8]),
     Boolean([usize; 4], &'a [u8]),
     Additive([usize; 4], &'a [f32]),
+    /// Exact alternative encoding for an explicit mask over all logical keys.
+    Ranges(KvRangeMask<'a>),
     /// Little-endian INT32 [1,L] feedback borrowed as [1,1,1,L].
     Coordinates([usize; 4], &'a [[u8; 4]]),
 }
@@ -32,6 +109,16 @@ impl<'a> KvRowMask<'a> {
         may_repeat: impl FnOnce() -> bool,
     ) -> Result<(), String> {
         let (shape, len) = match self {
+            Self::Ranges(mask) => {
+                let [_, h, u, l] = mask.shape;
+                if (h == 1 || h == heads) && (u == 1 || u == count) && l == length {
+                    return Ok(());
+                }
+                return Err(error(format!(
+                    "range mask {name:?} needs [1,{heads} or 1,{count} or 1,{length}], got {:?}",
+                    mask.shape
+                )));
+            }
             // The plan checks the value against this reader's version.
             Self::ValidLength(_) => return Ok(()),
             Self::Coordinates(shape, data) => (shape, data.len()),
@@ -56,6 +143,11 @@ impl<'a> KvRowMask<'a> {
 
     pub(super) fn binding(&self) -> Binding<'_> {
         match self {
+            Self::Ranges(mask) => Binding {
+                dtype: mask.dtype,
+                shape: &mask.shape,
+                data: None,
+            },
             Self::ValidLength(data) => Binding {
                 dtype: DataType::Int64,
                 shape: &[1],

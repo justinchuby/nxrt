@@ -83,7 +83,9 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 KvScore::Positions { visible, .. }
                 | KvScore::Linear { visible, .. }
                 | KvScore::Indices { visible, .. } => visible,
-                KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..)) => None,
+                KvScore::Plain | KvScore::Mask(KvRowMask::Additive(..) | KvRowMask::Ranges(_)) => {
+                    None
+                }
                 KvScore::Mask(KvRowMask::Coordinates(..) | KvRowMask::ValidLength(_)) => {
                     return Err(EpError::KernelFailed(
                         "coordinates and lengths require a typed reader control".into(),
@@ -139,6 +141,18 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 };
                 let keys = lo..hi;
                 let bias = match reader.score {
+                    KvScore::Mask(KvRowMask::Ranges(mask)) => {
+                        let ranges = mask.row(head, token).ok_or_else(|| EpError::KernelFailed(
+                            format!("missing range mask for head {head} query {token}, check the bound mask axes")
+                        ))?;
+                        let first = ranges.partition_point(|r| r.end <= lo);
+                        let positions = ranges[first..]
+                            .iter()
+                            .take_while(|r| r.start < hi)
+                            .flat_map(|r| r.start.max(lo)..r.end.min(hi));
+                        read.attend(positions, None, &mut scores)?;
+                        continue;
+                    }
                     KvScore::Positions {
                         keys: positions,
                         rule,

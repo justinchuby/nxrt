@@ -912,8 +912,27 @@ fn sparse_bias_updates(
             masks: &[("bias", KvRowMask::Additive([1, 2, 3, n], &bias))],
         };
         let (result, writes) = reader.read(&[(pin, inputs)])?;
-        let (projected, changes) = narrow.read(&[(pin, inputs)])?;
+        // Bind the sparse reader without materializing any 32K score row.
+        let last = n - 1..n;
+        let tail = std::slice::from_ref(&last);
+        let ends = [0..1, last.clone()];
+        let mut ranges = [tail; 6];
+        if pass > 0 {
+            ranges[0] = &[];
+            ranges[2] = &[];
+            ranges[3] = &ends;
+        }
+        let mask = nxrt_ir::state::KvRangeMask::new(DataType::Float32, [1, 2, 3, n], &ranges)
+            .map_err(anyhow::Error::msg)?;
+        let sparse = KvRowInputs {
+            rows: inputs.rows,
+            masks: &[("bias", KvRowMask::Ranges(mask))],
+        };
+        let (projected, changes) = narrow.read(&[(pin, sparse)])?;
         assert_eq!(projected.contexts, result.contexts);
+        let (dense, unchanged) = narrow.read(&[(pin, inputs)])?;
+        assert_eq!(unchanged, ReplicaWrites::default());
+        assert_eq!(dense, projected);
         let bytes = narrow
             .binding_transfers()
             .find(|(name, _)| *name == "mask")

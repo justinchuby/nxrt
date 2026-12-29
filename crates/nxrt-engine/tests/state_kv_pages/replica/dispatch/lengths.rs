@@ -1,6 +1,6 @@
 //! Two flattened queries read different live prefixes of the same frozen fork.
 use super::*;
-use nxrt_ir::state::{KvAttentionOptions, KvVisibility, NativeKvInput};
+use nxrt_ir::state::{KvAttentionOptions, KvRangeMask, KvVisibility, NativeKvInput};
 
 const EDGE: usize = 32 * 1024;
 
@@ -399,6 +399,100 @@ fn paired_bank(
 }
 
 #[test]
+fn visible_ranges_reject_ambiguous_or_invalid_rows() {
+    let shape = [1, 1, 1, 8];
+    for ranges in [&[2..5, 4..7], &[3..5, 0..1], &[0..2, 3..3], &[0..2, 4..9]] {
+        let err = KvRangeMask::new(DataType::Bool, shape, &[ranges]).unwrap_err();
+        assert!(err.contains("mask row 0"), "{err}");
+    }
+    assert!(KvRangeMask::new(DataType::Int32, shape, &[&[]]).is_err());
+    assert!(KvRangeMask::new(DataType::Bool, shape, &[]).is_err());
+    assert!(KvRangeMask::new(DataType::Bool, [1, usize::MAX, 2, 8], &[]).is_err());
+    let rows: [&[std::ops::Range<usize>]; 2] = [&[], &[0..1, 1..8]];
+    let mask = KvRangeMask::new(DataType::Bool, [1, 1, 2, 8], &rows).unwrap();
+    assert_eq!(mask.row(7, 1), Some(rows[1]));
+    assert_eq!(mask.row(0, 2), None);
+}
+
+#[test]
+fn visible_ranges_intersect_windows_and_preserve_the_writer_on_error() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=18 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let base = head.pin()?;
+    let plan = || {
+        region_with(
+            [None, Some(2)],
+            [1.; 2],
+            [None; 2],
+            Scores::Explicit { shared_bias: true },
+        )
+    };
+    let direct = store.bind(
+        StateProgram::select(plan()?, &[&CpuExecutionProvider::new()?])?
+            .program
+            .unwrap(),
+    );
+    let mut replica = boundary_reader(
+        &store,
+        None,
+        ReplicaLayout {
+            blocks: 2,
+            blocks_per_sequence: 2,
+            queries: 1,
+            batch: 1,
+        },
+        plan()?,
+        4096,
+    )?;
+    let rows = [("q", &[0.; 4][..]), ("k", &[19., 1.]), ("v", &[19., -19.])];
+    let lists: [&[std::ops::Range<usize>]; 2] = [&[0..2, 17..19], &[]];
+    let bias = [&[0..1, 15..18][..]];
+    let visible =
+        KvRangeMask::new(DataType::Bool, [1, 2, 1, 19], &lists).map_err(anyhow::Error::msg)?;
+    let scores =
+        KvRangeMask::new(DataType::Float32, [1, 1, 1, 19], &bias).map_err(anyhow::Error::msg)?;
+    let masks = [
+        ("keep", KvRowMask::Ranges(visible)),
+        ("bias", KvRowMask::Ranges(scores)),
+    ];
+    let input = KvRowInputs {
+        rows: &rows,
+        masks: &masks,
+    };
+    let pages = store.live_page_counts()?;
+    for bad in [
+        KvRowMask::Ranges(scores),
+        KvRowMask::Ranges(KvRangeMask::new(DataType::Bool, [1, 1, 1, 18], &bias).unwrap()),
+        KvRowMask::Boolean([1, 1, 1, 19], &[2; 19]),
+    ] {
+        let invalid = [("keep", bad), masks[1]];
+        let input = KvRowInputs {
+            rows: &rows,
+            masks: &invalid,
+        };
+        let error = direct.stage(reserve(&head), input).err().unwrap();
+        assert!(format!("{error:#}").contains("keep"), "{error:#}");
+        assert!(replica.stage(vec![(reserve(&head), input)]).is_err());
+        assert_eq!(store.live_page_counts()?, pages);
+        assert_eq!(&head.version()?, base.version());
+    }
+    let (mut pending, _) = replica.stage(vec![(reserve(&head), input)])?;
+    let actual = pending.pop().unwrap().contexts().to_vec();
+    let outcome = direct.stage(reserve(&head), input)?.publish()?;
+    assert_eq!(outcome.contexts, actual);
+    assert_eq!(actual[0], [10., -10., 0., 0.]);
+    assert_eq!(actual[1], [17.5, -17.5, 17.5, -17.5]);
+    // Four keys on the first head, then two per head after clipping.
+    assert_eq!(outcome.bytes_read, (4 + 2 * 2) * 16);
+    assert_eq!(base.get().rows(), 18);
+    assert_eq!(outcome.state.get().rows(), 19);
+    Ok(())
+}
+
+#[test]
 fn compact_shared_bias_uses_the_longest_live_prefix() -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let head = store.start()?;
@@ -419,6 +513,9 @@ fn compact_shared_bias_uses_the_longest_live_prefix() -> anyhow::Result<()> {
     let mut bias = [f32::NEG_INFINITY; 48];
     bias[1] = 0.;
     bias[32] = 0.;
+    let runs: [&[std::ops::Range<usize>]; 1] = [&[1..2, 32..33]];
+    let shared =
+        KvRangeMask::new(DataType::Float32, [1, 1, 1, 48], &runs).map_err(anyhow::Error::msg)?;
     let rows = [("q", &[0.; 8][..])];
     for (a, b, first, second) in [
         (33i64, 2i64, 17.5, 2.),
@@ -439,6 +536,16 @@ fn compact_shared_bias_uses_the_longest_live_prefix() -> anyhow::Result<()> {
         )])?;
         assert_eq!(out.contexts[0][0], [first, -first].repeat(4));
         assert_eq!(out.contexts[0][1], [second, -second].repeat(4));
+        let sparse = [("keep", KvRowMask::Ranges(shared)), masks[1], masks[2]];
+        let (again, writes) = reader.read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &sparse,
+            },
+        )])?;
+        assert_eq!(again, out);
+        assert_eq!(writes, ReplicaWrites::default());
     }
     Ok(())
 }
@@ -524,6 +631,23 @@ fn compact_pages_cover_all_masks_heads_and_queries() -> anyhow::Result<()> {
         )];
         let (out, writes) = narrow.read(&batch)?;
         let expected = reference.read(&batch)?.0.contexts;
+        if pass == 0 {
+            let tail = 48..49;
+            let visible: [&[std::ops::Range<usize>]; 4] =
+                [&[], &[], &[], std::slice::from_ref(&tail)];
+            let keep =
+                KvRangeMask::new(DataType::Bool, shape, &visible).map_err(anyhow::Error::msg)?;
+            let mixed = [("keep", KvRowMask::Ranges(keep)), masks[1]];
+            let (again, diff) = narrow.read(&[(
+                pin.get(),
+                KvRowInputs {
+                    rows: &rows,
+                    masks: &mixed,
+                },
+            )])?;
+            assert_eq!(out, again);
+            assert_eq!(diff, ReplicaWrites::default());
+        }
         for (context, full) in out.contexts[0].iter().zip(&expected[0]) {
             assert_eq!(context.len(), full.len());
             for (&a, &b) in context.iter().zip(full) {
