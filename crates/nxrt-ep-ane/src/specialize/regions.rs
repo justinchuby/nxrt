@@ -416,6 +416,10 @@ impl Region {
                     .attr("axis")
                     .and_then(|a| a.as_int())
                     .and_then(|v| nxrt_ir::try_resolve_axis(v, 5));
+                // Leave non-stack concatenation to the ordinary axis-aware lowering.
+                if axis != Some(4) && implicit_batch(g, id, &shape) {
+                    return Ok(None);
+                }
                 if axis != Some(4)
                     || cat.attributes.len() != 1
                     || n.inputs().len() != 2

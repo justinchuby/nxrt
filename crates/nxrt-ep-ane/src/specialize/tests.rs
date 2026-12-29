@@ -5633,6 +5633,95 @@ fn native_video_results_preserve_frame_and_channel_order() {
     assert_eq!(run_native(video_output_view(true), &[&data])[0], expected);
 }
 
+fn frame_groups(batch: usize) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([batch, 4, 2, 2, 4]));
+    g.add_input(x);
+    let t = op(
+        &mut g,
+        "Transpose",
+        &[x],
+        &[batch, 2, 4, 2, 4],
+        &[("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))],
+    );
+    let sizes = weight(&mut g, DataType::Int64, &[2], &[1i64, 3]);
+    let parts = [1, 3].map(|frames| g.create_value(f, static_shape([batch, 2, frames, 2, 4])));
+    let mut split = Node::new(
+        NodeId(0),
+        "Split",
+        vec![Some(t), Some(sizes)],
+        parts.to_vec(),
+    );
+    split.attributes.insert("axis".into(), Attribute::Int(2));
+    g.insert_node(split);
+    let filter = weight(&mut g, f, &[2, 2, 1, 1, 1], &[1f32, 0., 0., 1.]);
+    for (data, frames) in parts.into_iter().zip([1, 3]) {
+        let y = op(
+            &mut g,
+            "Conv",
+            &[data, filter],
+            &[batch, 2, frames, 2, 4],
+            &[("strides", Attribute::Ints(vec![1, 1, 1]))],
+        );
+        let dims = weight(&mut g, DataType::Int64, &[3], &[batch as i64, 2, -1]);
+        let z = op(&mut g, "Reshape", &[y, dims], &[batch, 2, frames * 8], &[]);
+        g.add_output(z);
+    }
+    g
+}
+
+fn video_mask(axis: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 2, 3, 2, 4]));
+    let mask = g.create_value(f, static_shape([1, 1, 2, 4]));
+    g.set_inputs(vec![x, mask]);
+    let axes = weight(&mut g, DataType::Int64, &[1], &[2i64]);
+    let m = op(&mut g, "Unsqueeze", &[mask, axes], &[1, 1, 1, 2, 4], &[]);
+    let shape = weight(&mut g, DataType::Int64, &[5], &[1i64, 1, 3, 2, 4]);
+    let m = op(&mut g, "Expand", &[m, shape], &[1, 1, 3, 2, 4], &[]);
+    let y = op(
+        &mut g,
+        "Concat",
+        &[x, m],
+        &[1, 3, 3, 2, 4],
+        &[("axis", Attribute::Int(axis))],
+    );
+    let shape = weight(&mut g, DataType::Int64, &[3], &[3i64, 3, 8]);
+    let z = op(&mut g, "Reshape", &[y, shape], &[3, 3, 8], &[]);
+    g.add_output(z);
+    g
+}
+
+#[test]
+fn video_views_require_a_singleton_batch_and_nonbatch_concat() {
+    plan(&frame_groups(1)).unwrap();
+    assert!(plan(&frame_groups(2)).is_err());
+    plan(&video_mask(-4)).unwrap();
+    assert!(plan(&video_mask(0)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_video_views_preserve_frame_groups_and_mask_planes() {
+    let input = (0..64).map(|v| v as f32).collect::<Vec<_>>();
+    let groups = run_native(frame_groups(1), &[&input]);
+    for (output, (start, count)) in groups.iter().zip([(0, 1), (1, 3)]) {
+        for (i, &v) in output.iter().enumerate() {
+            let frame = start + (i / 8) % count;
+            let channel = i / (8 * count);
+            assert_eq!(v, input[frame * 16 + channel * 8 + i % 8]);
+        }
+    }
+    let mask = &input[48..56];
+    let y = run_native(video_mask(-4), &[&input[..48], mask]);
+    assert_eq!(&y[0][..48], &input[..48]);
+    assert_eq!(y[0][48..], mask.repeat(3));
+}
+
 fn video_patch_graph(kt: usize, frames_first: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
