@@ -53,6 +53,10 @@ fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
     (2048 / rows).clamp(1, 128).min(keys / 32)
 }
 
+// Bound the number of live 8-column fragments per SIMD group to 24.
+// The cooperative variant needs at most 24 KiB for rows plus 32 factors.
+const MAX_TILED_WIDTH: i32 = 192;
+
 // Dense, noncausal attention only. Preserve the ordered reduction for
 // decode, cache writes, masking, clipping and fewer than eight queries.
 fn can_tile(geometry: [i32; 16]) -> bool {
@@ -64,7 +68,7 @@ fn can_tile(geometry: [i32; 16]) -> bool {
         && q >= 8
         && k >= 32
         && d == v
-        && (8..=128).contains(&d)
+        && (8..=MAX_TILED_WIDTH).contains(&d)
         && d % 8 == 0
 }
 
@@ -81,11 +85,24 @@ fn reuse_scores(width: i32) -> bool {
 // key window and both paths mask the final window's overlap.
 fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
-    (40..=128).contains(&width)
+    (40..=MAX_TILED_WIDTH).contains(&width)
         && width % 8 == 0
         && (queries % 32 == 0 || queries >= 128)
         && (keys >= 512 || queries >= 256)
         && bytes >= (32 * width as u32 + 32) * 4 + if reuse_scores(width) { 0 } else { 4096 }
+}
+
+// Wide heads need the cooperative product. The independent variant
+// keeps one FP32 accumulator per eight columns live in every SIMD group,
+// increasing peak Metal memory for short, batched sequences.
+fn tile_threads(width: i32, cooperative: bool) -> Option<u32> {
+    if cooperative {
+        Some(128)
+    } else if width <= 128 {
+        Some(32)
+    } else {
+        None
+    }
 }
 
 // A SIMD group owns eight queries for one head. Reuse each K/V block
@@ -482,11 +499,17 @@ pub(super) fn emit(
         (format!("({head}) * {keys}"), 1)
     };
     let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
-    if parallel && extra.is_empty() && can_tile(geometry) && builder.supports_tensor_ops()? {
-        let cooperative = cooperative_pv(geometry, builder.max_workgroup_bytes()?)
-            && builder.supports_x_workgroup(128)?;
-        let threads = if cooperative { 128 } else { 32 };
-        let (source, tiles) = tiled_source(geometry, scale, elem, cooperative);
+    if parallel
+        && extra.is_empty()
+        && can_tile(geometry)
+        && builder.supports_tensor_ops()?
+        && let Some(threads) = tile_threads(
+            width,
+            cooperative_pv(geometry, builder.max_workgroup_bytes()?)
+                && builder.supports_x_workgroup(128)?,
+        )
+    {
+        let (source, tiles) = tiled_source(geometry, scale, elem, threads == 128);
         // SAFETY: in-bounds eight-query windows, 32-key windows and eight-column
         // aligned heads. Packed geometry bounds all offsets and output rows.
         return unsafe {
@@ -786,6 +809,27 @@ mod tests {
     }
 
     #[test]
+    fn wide_attention_tiling_requires_aligned_equal_heads() {
+        let mut shape = [1, 8, 2, 256, 77, 0, 160, 160, 4, 0, 0, 0, 0, 0, 0, 0];
+        assert!(can_tile(shape));
+        assert_eq!(tile_threads(128, false), Some(32));
+        assert_eq!(tile_threads(160, false), None);
+        assert_eq!(tile_threads(160, true), Some(128));
+        assert!(cooperative_pv(shape, 20608));
+        assert!(!cooperative_pv(shape, 20607));
+        for (d, v, tiled) in [
+            (160, 128, false),
+            (161, 161, false),
+            (192, 192, true),
+            (200, 200, false),
+        ] {
+            shape[6] = d;
+            shape[7] = v;
+            assert_eq!(can_tile(shape), tiled);
+        }
+    }
+
+    #[test]
     fn cooperative_attention_can_amortize_either_sequence_axis() {
         for (queries, keys, expected) in [
             (224, 511, false),
@@ -809,7 +853,7 @@ mod tests {
     #[test]
     fn cooperative_attention_respects_tiles_and_scratch() {
         let geom = [1, 4, 2, 32, 512, 0, 64, 64, 4, 0, 0, 0, 0, 0, 0, 0];
-        for (index, value) in [(3, 24), (3, 120), (4, 511), (6, 32), (6, 44), (6, 136)] {
+        for (index, value) in [(3, 24), (3, 120), (4, 511), (6, 32), (6, 44), (6, 200)] {
             let mut other = geom;
             other[index] = value;
             assert!(!cooperative_pv(other, 32768));
@@ -836,7 +880,7 @@ mod tests {
                 (queries as u32).div_ceil(8)
             );
         }
-        for width in (40..=128).step_by(8) {
+        for width in (40..=MAX_TILED_WIDTH).step_by(8) {
             let shared = width >= 96;
             let bytes = 128 + 128 * width as u32 + if shared { 0 } else { 4096 };
             let mut shape = geom;
@@ -941,6 +985,10 @@ mod tests {
                 // exercise more than one workgroup along the query axis.
                 ([2, 4, 2, 32, 512, 64, 64], false),
                 ([2, 4, 2, 32, 512, 128, 128], false),
+                // Wide heads with overlapping tails and the short-query fallback.
+                ([1, 2, 1, 17, 77, 160, 160], false),
+                ([1, 2, 1, 257, 77, 160, 160], false),
+                ([1, 1, 1, 32, 513, 192, 192], false),
                 ([1, 1, 1, 64, 544, 64, 64], false),
                 // One to three spare groups. Exercise overlapping key windows
                 // and head boundaries in both packed layouts.
@@ -981,7 +1029,7 @@ mod tests {
             .into_iter()
             .chain((9..16).map(|s| ([1, 1, 1, s, 33, 16, 16], false)))
             .chain(
-                (40..=128)
+                (40..=MAX_TILED_WIDTH as usize)
                     .step_by(8)
                     .map(|width| ([1, 1, 1, 32, 512, width, width], false)),
             )
@@ -1043,16 +1091,30 @@ mod tests {
                 )?;
                 assert_eq!(out.pop(), Some(0xdead));
                 if b == 1 && h == 1 && s >= 8 && t >= 32 && d == v && !causal && right.is_none() {
-                    // Eight queries force the original single-SIMD path. The
-                    // same rows must round identically across all wide tiles.
-                    let small = graph(dtype, [b, h, kv, 8, t, d, v], false, sequence_first);
-                    for start in (0..s).step_by(8) {
-                        let first = start.min(s - 8);
-                        let q = &data[0][first * d..(first + 8) * d];
-                        let y = &out[first * v..(first + 8) * v];
-                        let reference =
-                            run_typed_metal(&small, &[q, &data[1], &data[2]], dtype, 0xdead)?;
-                        assert_eq!(y, reference);
+                    if d > 128 && s == 32 && t >= 512 {
+                        // Eight queries would use the row kernel with a different
+                        // reduction order. Check the same rows in two workgroups.
+                        let twice = graph(dtype, [b, h, kv, 2 * s, t, d, v], false, sequence_first);
+                        let repeated = data[0].repeat(2);
+                        let reference = run_typed_metal(
+                            &twice,
+                            &[&repeated, &data[1], &data[2]],
+                            dtype,
+                            0xdead,
+                        )?;
+                        assert_eq!(reference, out.repeat(2));
+                    } else {
+                        // Eight queries force the original single-SIMD path. The
+                        // same rows must round identically across all wide tiles.
+                        let small = graph(dtype, [b, h, kv, 8, t, d, v], false, sequence_first);
+                        for start in (0..s).step_by(8) {
+                            let first = start.min(s - 8);
+                            let q = &data[0][first * d..(first + 8) * d];
+                            let y = &out[first * v..(first + 8) * v];
+                            let reference =
+                                run_typed_metal(&small, &[q, &data[1], &data[2]], dtype, 0xdead)?;
+                            assert_eq!(y, reference);
+                        }
                     }
                 }
                 for row in 0..b * h * s {
