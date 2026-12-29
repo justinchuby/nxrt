@@ -18,8 +18,8 @@ struct Stories: Sendable {
     return try? Stories(model: pin("tiny"), tokenizer: pin("tiny_tokenizer"))
   }()
 
-  private func ids(_ values: [Int64]) -> Tensor {
-    Tensor(dataType: 7, shape: [1, Int64(values.count)], bytes: values.withUnsafeBytes { Data($0) })
+  private func ids(_ values: [Int64]) throws -> Tensor {
+    try Tensor(int64: values, shape: [1, Int64(values.count)])
   }
 
   func generate(root: URL, admission: HostAdmission, prompt: String, update: @MainActor @Sendable (String) -> Void) async throws -> StreamTiming {
@@ -43,7 +43,7 @@ struct Stories: Sendable {
       var previous = try codec.decode(sequence, skipSpecialTokens: true)
       for step in 0..<32 {
         try Task.checkCancellation()
-        var inputs: [String: Tensor] = [
+        var inputs: [String: Tensor] = try [
           "input_ids": ids(next),
           "attention_mask": ids(Array(repeating: 1, count: offset + next.count)),
           "position_ids": ids(next.indices.map { Int64(offset + $0) }),

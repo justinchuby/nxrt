@@ -23,6 +23,17 @@ suspend fun example(path: String): FloatArray = withContext(Dispatchers.Default)
 }
 ```
 
+For token IDs and integer indices, select the type declared by the graph.
+Typed factories check element counts before allocating storage. Read back
+with `toLongArray()`, `toIntArray()` or `toFloatArray()`. These accessors
+reject incompatible types, byte lengths and dimensions.
+
+```kotlin
+val ids = Tensor.longs(longArrayOf(1, 3), longArrayOf(101, 42, 102))
+val index = Tensor.ints(longArrayOf(), intArrayOf(0)) // scalar
+val empty = Tensor.longs(longArrayOf(1, 0), longArrayOf())
+```
+
 Replace X/Y and shapes with the actual graph ports. Use `Tensor(dtype, shape,
 data)` to supply raw little-endian bytes with an ONNX dtype code supported by
 the Native C ABI. String tensors are unsupported. Kotlin owns the raw arrays.

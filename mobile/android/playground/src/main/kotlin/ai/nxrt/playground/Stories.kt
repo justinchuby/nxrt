@@ -13,8 +13,6 @@ import androidx.compose.runtime.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlinx.coroutines.*
 
 internal class Stories(context: Context) {
@@ -24,11 +22,7 @@ internal class Stories(context: Context) {
     val model = context.pin("tiny.json")
     val tokenizer = context.pin("tiny_tokenizer.json")
 
-    private fun ids(values: LongArray): Tensor {
-        val data = ByteBuffer.allocate(values.size * 8).order(ByteOrder.LITTLE_ENDIAN)
-        data.asLongBuffer().put(values)
-        return Tensor(7, longArrayOf(1, values.size.toLong()), data.array())
-    }
+    private fun ids(values: LongArray) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
 
     // Keep every native call, including close, on the same worker.
     suspend fun generate(root: File, host: ai.nxrt.HostAdmission, prompt: String, update: (String) -> Unit) = coroutineScope {

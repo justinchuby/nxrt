@@ -7,20 +7,71 @@ import java.nio.ByteOrder
 /** Dense tensor bytes are little endian. dtype is the ONNX TensorProto.DataType code. */
 class Tensor(val dtype: Int, val shape: LongArray, val data: ByteArray) {
     companion object {
+        private fun checkCount(shape: LongArray, count: Int) {
+            require(shape.all { it >= 0 }) {
+                "Use concrete nonnegative tensor dimensions. Received ${shape.contentToString()}."
+            }
+            if (count == 0 && 0L in shape) return
+            // Divide the supplied count to avoid overflowing a shape product.
+            var remaining = count.toLong()
+            for (dim in shape) {
+                if (dim == 0L || remaining % dim != 0L) {
+                    remaining = 0
+                    break
+                }
+                remaining /= dim
+            }
+            require(remaining == 1L) {
+                "Tensor shape ${shape.contentToString()} does not match $count elements. Check the dimensions."
+            }
+        }
+
+        private fun storage(shape: LongArray, count: Int, width: Int): ByteBuffer {
+            checkCount(shape, count)
+            require(count <= Int.MAX_VALUE / width) { "Tensor exceeds JVM array limits. Use fewer elements." }
+            return ByteBuffer.allocate(count * width).order(ByteOrder.LITTLE_ENDIAN)
+        }
+
         fun floats(shape: LongArray, values: FloatArray): Tensor {
-            val data = ByteBuffer.allocate(Math.multiplyExact(values.size, 4))
-                .order(ByteOrder.LITTLE_ENDIAN)
+            val data = storage(shape, values.size, 4)
             data.asFloatBuffer().put(values)
             return Tensor(1, shape, data.array())
         }
+
+        fun ints(shape: LongArray, values: IntArray): Tensor {
+            val data = storage(shape, values.size, 4)
+            data.asIntBuffer().put(values)
+            return Tensor(6, shape, data.array())
+        }
+
+        fun longs(shape: LongArray, values: LongArray): Tensor {
+            val data = storage(shape, values.size, 8)
+            data.asLongBuffer().put(values)
+            return Tensor(7, shape, data.array())
+        }
+    }
+
+    private fun view(type: Int, width: Int, name: String): ByteBuffer {
+        require(dtype == type && data.size % width == 0) {
+            "Expected $name bytes, got dtype=$dtype and ${data.size} bytes"
+        }
+        checkCount(shape, data.size / width)
+        return ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
     }
 
     fun toFloatArray(): FloatArray {
-        require(dtype == 1 && data.size % 4 == 0) {
-            "Expected FLOAT bytes, got dtype=$dtype and ${data.size} bytes"
-        }
-        val view = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+        val view = view(1, 4, "FLOAT").asFloatBuffer()
         return FloatArray(view.remaining()).also { view.get(it) }
+    }
+
+    fun toIntArray(): IntArray {
+        val view = view(6, 4, "INT32").asIntBuffer()
+        return IntArray(view.remaining()).also { view.get(it) }
+    }
+
+    fun toLongArray(): LongArray {
+        val view = view(7, 8, "INT64").asLongBuffer()
+        return LongArray(view.remaining()).also { view.get(it) }
     }
 }
 
