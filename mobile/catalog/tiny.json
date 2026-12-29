@@ -1,0 +1,7 @@
+{
+  "revision": "b873615e9ceb8f2cdb6c14a90641c99052fa4a7f",
+  "repository": "onnx-community/TinyStories-1M-ONNX",
+  "filename": "onnx/model_quantized.onnx",
+  "sha256": "3e374d5d8a24e5d5631e2bd63373f0dd7d9779da1acb766e1ff2894a39fd4012",
+  "bytes": 12444818
+}

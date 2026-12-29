@@ -85,6 +85,24 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun stories() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Download TinyStories").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText("Download TinyStories").performScrollTo().performClick()
+        waitForText("Generate story", 90000)
+        ui.onNodeWithText("Generate story").performScrollTo().performClick()
+        ui.waitUntil(45000) {
+            ui.onAllNodes(hasText("Once upon a time, there was a little girl", substring = true))
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        removeExample("Download TinyStories")
+    }
+
     @Test fun speech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

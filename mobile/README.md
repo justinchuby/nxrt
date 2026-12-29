@@ -60,13 +60,17 @@ tensor editor still handles ordinary tensor graphs only.
    It needs no microphone permission. The app reads a selected file locally and
    clears the transcript when backgrounded. See the [speech recipe](catalog/README.md#english-speech)
    for model, recording and attribution details.
-7. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
+7. **Download TinyStories** in **Models** installs a quantized language model
+   and its tokenizer together (16 MB). Review the linked model card first.
+   Tap **Generate story** to continue an English prompt offline. Use **Cancel**
+   to stop between steps. See the [generation recipe](catalog/README.md#story-completion).
+8. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
    **Add 2** to reach 5. **Save branch**, add 2 again to reach 7, then
    **Restore branch** and **Subtract 1**. The graph now returns 4. In
    **KV attention**, append [2, 4] and then [0, 0]. The second query has
    equal scores for both rows, so the output is [1, 2]. Restore a shorter
    prefix or reset when the eight-row history fills.
-6. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
+9. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
    without a download. Verify X = [-1, 0, 2, 3] produces Y = [0, 0, 2, 3].
    Change a slider and run again.
 
@@ -109,9 +113,10 @@ pinned public model, draw a vertical stroke, assert the predicted digit before
 and after relaunch (iOS) or activity recreation (Android), then remove the
 download. The photo test downloads MobileNetV2, checks for a cat label in the
 top three on the bundled sample, then deletes the model. The speech test expects
-“where is my brother now” on the bundled WAV. Check the system pickers separately
+“where is my brother now” on the bundled WAV. The story test checks the first six generated tokens.
+Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
-settings. Verify all six
+settings. Verify all seven
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -141,7 +146,7 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```
 
-Omit the liveHub property to skip the four network tests. The app and UI runner must
+Omit the liveHub property to skip the five network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 

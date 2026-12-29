@@ -90,7 +90,7 @@ private class Library(private val context: Context) {
         catch (_: IllegalArgumentException) { null }
     )
 
-    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: Boolean = false) = withContext(Dispatchers.IO) {
+    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: Boolean = false, companions: List<HubArtifact> = emptyList()) = withContext(Dispatchers.IO) {
         if (bundled) check(entries().none { File(it.root, example).exists() }) {
             "ReLU is already installed. Select it from the library."
         }
@@ -104,9 +104,12 @@ private class Library(private val context: Context) {
         try {
             val task = currentCoroutineContext()
             if (plan != null) {
-                val report = inspect(plan)
-                check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
-                plan.download(stage) { task.ensureActive() }
+                for (artifact in listOf(plan) + companions) {
+                    task.ensureActive()
+                    val report = inspect(artifact)
+                    check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
+                    artifact.download(stage) { task.ensureActive() }
+                }
                 File(stage, "hub.json").writeText(plan.descriptor)
             } else if (bundled) {
                 context.assets.open(example).use { input ->
@@ -235,6 +238,7 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
 internal fun Models(lifecycle: Lifecycle) {
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val stories = remember { Stories(context) }
     val speech = remember {
         HubArtifact(context.assets.open("nemo.json").bufferedReader().use { it.readText() }, 30_000_000)
     }
@@ -382,6 +386,9 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
+            if (slot.source == stories.model.url.toString()) {
+                key(slot.root) { StoryLab(stories, slot.root, lifecycle, idle, ::start) }
+            }
             Text(slot.label)
             slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             Button({ inspect(false) }, enabled = idle) { Text("Inspect model") }
@@ -482,6 +489,15 @@ internal fun Models(lifecycle: Lifecycle) {
             Text("English transcription", style = MaterialTheme.typography.titleMedium)
             Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
             Button({ start { refresh(library.install(speech, null)) } }, enabled = idle) { Text("Download NeMo") }
+            Text("Story completion", style = MaterialTheme.typography.titleMedium)
+            Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
+            val links = androidx.compose.ui.platform.LocalUriHandler.current
+            TextButton({ links.openUri("https://huggingface.co/onnx-community/TinyStories-1M-ONNX") }) {
+                Text("Review model card")
+            }
+            Button({
+                start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
+            }, enabled = idle) { Text("Download TinyStories") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX") }
         }
     }

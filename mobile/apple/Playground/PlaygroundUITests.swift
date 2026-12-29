@@ -205,3 +205,31 @@ extension PlaygroundUITests {
     XCTAssertEqual(text, "where is my brother now")
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testStories() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let download = app.buttons["Download TinyStories"]
+    if !download.waitForExistence(timeout: 4) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+    }
+    if !download.isHittable { app.swipeUp() }
+    download.tap()
+    let sample = app.buttons["Generate story"]
+    XCTAssertTrue(sample.waitForExistence(timeout: 90), app.debugDescription)
+    if !sample.isHittable { app.swipeUp() }
+    sample.tap()
+    let story = app.staticTexts["story"]
+    XCTAssertTrue(story.waitForExistence(timeout: 45), app.debugDescription)
+    let ready = NSPredicate(format: "enabled == true")
+    let done = XCTNSPredicateExpectation(predicate: ready, object: sample)
+    XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 45), .completed)
+    XCTAssertTrue(story.label.hasPrefix("Once upon a time, there was a little girl"), story.label)
+    if !app.buttons["Delete from Models"].isHittable { app.swipeUp() }
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
+  }
+}
