@@ -18,6 +18,9 @@ pub(crate) struct MediaArgs {
     /// Write one PNG, ordered PNGs, a video (.mp4 with --fps), or a PCM16 WAV.
     #[arg(long, value_name="PATH", conflicts_with_all=["stream","images","videos","audio","max_new_tokens","max_context","temperature","top_p","top_k","greedy","no_greedy","stop","raw"])]
     pub(super) output: Option<PathBuf>,
+    /// One shared class ID or a comma-separated ID per image.
+    #[arg(long, requires="output", value_delimiter=',', value_parser=clap::value_parser!(i64).range(0..))]
+    class_label: Vec<i64>,
     /// RGB edit input. Repeat for a batch of equal-sized images.
     #[arg(long, requires = "output", value_name = "PATH")]
     source_image: Vec<PathBuf>,
@@ -182,6 +185,24 @@ impl MediaArgs {
                 "--noise requires nonempty finite FP32 values"
             );
             request = request.with_input(name, noise);
+        }
+        if let Some(name) = control(spec, None, "class_labels")? {
+            ensure!(
+                !self.class_label.is_empty(),
+                "workflow requires --class-label with one class ID or one per image"
+            );
+            request = request.with_input(
+                name,
+                Value::from_slice_i64(
+                    &self.class_label,
+                    &[i64::try_from(self.class_label.len())?],
+                )?,
+            );
+        } else {
+            ensure!(
+                self.class_label.is_empty(),
+                "workflow does not accept --class-label"
+            );
         }
         if let Some(seed) = self.seed {
             let name =
@@ -654,6 +675,29 @@ mod tests {
         );
         image::RgbImage::new(2, 4).save(second)?;
         assert!(args.bind(&workflow, &[], text()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn class_labels_bind_by_application_alias() -> Result<()> {
+        let workflow = WorkflowBuilder::new()
+            .application_input(
+                "classes",
+                "class_labels",
+                TensorContract::new("int64", [Dim::Symbol("n".into())]),
+            )
+            .build_unexpanded();
+        let shape = [2, 3, 8, 8].map(Dim::Fixed);
+        let empty = || GeneratePrompt::TokenIds(vec![]);
+        let mut args = MediaArgs::default();
+        assert!(args.bind(&workflow, &shape, empty()).is_err());
+        args.class_label = vec![5, 3];
+        let req = args.bind(&workflow, &shape, empty())?;
+        assert_eq!(req.inputs["classes"].to_vec_i64()?, [5, 3]);
+        assert!(
+            args.bind(&WorkflowBuilder::new().build_unexpanded(), &shape, empty())
+                .is_err()
+        );
         Ok(())
     }
 

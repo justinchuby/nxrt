@@ -24,6 +24,8 @@ pub enum ImageBatch {
     ClipFrames(std::num::NonZeroUsize),
     /// Dynamic batch bounded by the pixel budget alone.
     Unconditional,
+    /// Infer the image count from a vector of per-image labels.
+    ClassLabels,
     SharedPrompt(usize),
     PromptRows {
         layout: PromptLayout,
@@ -46,7 +48,7 @@ impl ImageBatch {
 
     pub fn limit(self) -> Option<usize> {
         match self {
-            Self::Fixed | Self::Unconditional => None,
+            Self::Fixed | Self::Unconditional | Self::ClassLabels => None,
             Self::ClipFrames(n) => Some(n.get()),
             Self::SharedPrompt(n) | Self::PromptRows { limit: n, .. } => Some(n),
         }
@@ -192,6 +194,20 @@ impl ImageGeometry {
                 Some(&supplied),
             )?
             .0
+        } else if matches!(self.batch, ImageBatch::ClassLabels) {
+            let supplied = g.input("batch_present", DataType::Bool, vec![])?;
+            let n = g.symbol("label_count")?;
+            let labels = g.input("labels", DataType::Int64, vec![n])?;
+            let mut op = g.ops();
+            let shape = op.shape(&labels)?;
+            let count = column(&mut op, &shape, 0)?;
+            let shared = op.onnx("Equal", &[(&count).into(), Input::I64(1)], &[])?;
+            let keep = op.onnx("Or", &[(&shared).into(), (&supplied).into()], &[])?;
+            op.onnx(
+                "Where",
+                &[(&keep).into(), (&batch).into(), (&count).into()],
+                &[],
+            )?
         } else {
             batch
         };

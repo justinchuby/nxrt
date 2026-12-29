@@ -1,4 +1,4 @@
-//! Caption-conditioned image and video transformers with a framewise RGB codec.
+//! Class- or caption-conditioned image and video transformers with a framewise RGB codec.
 use super::*;
 mod text;
 
@@ -9,6 +9,7 @@ pub(super) enum Profile {
     PixArtAlpha,
     PixArtSigma,
     Latte,
+    DiT,
 }
 impl Profile {
     pub(super) fn parse(class: &str) -> Option<Self> {
@@ -17,12 +18,16 @@ impl Profile {
             "AuraFlowPipeline" => Self::Aura,
             "PixArtAlphaPipeline" => Self::PixArtAlpha,
             "PixArtSigmaPipeline" => Self::PixArtSigma,
+            "DiTPipeline" => Self::DiT,
             "LattePipeline" => Self::Latte,
             _ => return None,
         })
     }
     fn discrete(self) -> bool {
-        matches!(self, Self::PixArtAlpha | Self::PixArtSigma | Self::Latte)
+        matches!(
+            self,
+            Self::PixArtAlpha | Self::PixArtSigma | Self::Latte | Self::DiT
+        )
     }
 }
 
@@ -33,7 +38,7 @@ fn read_profile<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<P
 }
 
 pub(super) enum Captions {
-    Prompt,
+    Pipeline,
     Flow(usize),
     Patch(usize),
 }
@@ -85,14 +90,22 @@ pub(super) fn assemble(
     root: &Path,
     captions: Captions,
     admission: Arc<dyn ExternalMappingAdmission>,
-    o: TokenPipelineOptions,
+    mut o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
     let cfg = o.config_limits;
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
     let profile = index.profile;
+    let dit = profile == Profile::DiT;
+    if dit {
+        ensure!(
+            o.t5_tokens.is_none() && matches!(captions, Captions::Pipeline),
+            "DiT requires class labels, omit text conditioning"
+        );
+        o.guidance_scale.get_or_insert(4.);
+    }
     let discrete = profile.discrete();
     let text_tokens = match captions {
-        Captions::Prompt => None,
+        Captions::Pipeline => None,
         Captions::Patch(n) if discrete => Some(n),
         Captions::Flow(n) if !discrete => Some(n),
         _ => bail!("unexpected scheduler family"),
@@ -107,6 +120,7 @@ pub(super) fn assemble(
         "invalid flow steps or caption length"
     );
     let class = match profile {
+        Profile::DiT => "DiTTransformer2DModel",
         Profile::Sd3 => "SD3Transformer2DModel",
         Profile::Aura => "AuraFlowTransformer2DModel",
         Profile::PixArtAlpha | Profile::PixArtSigma => "PixArtTransformer2DModel",
@@ -150,7 +164,7 @@ pub(super) fn assemble(
     };
     ensure!(
         (!video && out == channels) || (discrete && Some(out) == channels.checked_mul(2)),
-        "expected prediction channels with optional learned variance for PixArt and required variance for Latte"
+        "expected prediction channels with optional learned variance for PixArt or DiT and required variance for Latte"
     );
     let size = dim("sample_size")?;
     let batch = o.batch;
@@ -206,7 +220,12 @@ pub(super) fn assemble(
     }
     // Size admission from the joint caption length before drawing noise.
     // Run the encoders only after the schedule validates the actual batch.
-    let (text_tokens, assets, caption_steps, image_batch) = if let Some(tokens) = text_tokens {
+    let (text_tokens, assets, caption_steps, image_batch) = if dit {
+        let mut port = contract("int64", &[1])?;
+        port.shape[0] = TensorDimension::Symbol("label_count".into());
+        wf = wf.application_input("class_labels", "class_labels", port);
+        (0, None, Vec::new(), ImageBatch::ClassLabels)
+    } else if let Some(tokens) = text_tokens {
         (tokens, None, Vec::new(), ImageBatch::Fixed)
     } else {
         let text = text::encode(root, &index, &model, &o, admission.clone(), wf, &mut stages)?;
@@ -252,6 +271,24 @@ pub(super) fn assemble(
             nxrt_mobius::models::diffusion::policy::latent_frames(limits, channels)?,
         ));
     }
+    if dit {
+        stages.push(Stage::policy(
+            "label_groups",
+            nxrt_mobius::models::diffusion::policy::label_groups(
+                limits,
+                dim("num_embeds_ada_norm")?,
+            )?,
+        ));
+        wf = wf.step(invoke(
+            "label_groups",
+            [
+                ("labels", "class_labels"),
+                ("batch", "actual_batch"),
+                ("scale", "guidance_scale"),
+            ],
+            [("enabled", "cfg_enabled"), ("active", "active_labels")],
+        ));
+    }
     for step in caption_steps {
         wf = wf.step(step);
     }
@@ -264,7 +301,9 @@ pub(super) fn assemble(
         columns: width / patch,
     };
     let (component, positions) = if discrete {
-        let kind = if video {
+        let kind = if dit {
+            PatchImageModel::DiT
+        } else if video {
             PatchImageModel::Latte { text_tokens }
         } else {
             PatchImageModel::PixArt { text_tokens }
@@ -317,6 +356,10 @@ pub(super) fn assemble(
     for (name, port) in primary.ports()?.inputs {
         let input = match name.as_str() {
             "sample" | "timestep" | "positions" | "temporal_positions" => continue,
+            "class_labels" if dit => {
+                feeds.push(("class_labels", "active_labels"));
+                continue;
+            }
             "encoder_hidden_states" => "encoder_hidden_states",
             "encoder_attention_mask" if assets.is_some() => "encoder_attention_mask",
             "pooled_projections" => "pooled_projections",
@@ -379,7 +422,7 @@ pub(super) fn assemble(
         normalize,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ]);
-    let positive = if guided && assets.is_some() {
+    let positive = if guided && (dit || assets.is_some()) {
         stages.push(Stage::policy(
             "prepare_positive",
             shape.prepare(limits, false, f)?,
