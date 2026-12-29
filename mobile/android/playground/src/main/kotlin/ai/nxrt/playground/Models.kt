@@ -18,6 +18,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -513,7 +514,7 @@ internal fun Models(lifecycle: Lifecycle) {
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
             if (slot.packaged) {
-                key(slot.root) { PackageGeneration(slot, idle, ::start) { job?.cancel() } }
+                key(slot.root) { PackageGeneration(slot, lifecycle, idle, ::start) { job?.cancel() } }
             }
             if (slot.source == speech.url.toString()) {
                 key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, ::start) }
@@ -759,7 +760,7 @@ private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose
 }
 
 @Composable
-private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
+private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
     val host = LocalAdmission.current
     val demo = File(slot.root, generationExample).isFile
     var expanded by remember { mutableStateOf(demo) }
@@ -767,13 +768,27 @@ private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> 
     var response by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
+    var timing by remember { mutableStateOf<StreamTiming?>(null) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                prompt = ""
+                response = ""
+                status = ""
+                timing = null
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     if (!expanded) {
         OutlinedButton({ expanded = true }, enabled = idle) { Text("Try text generation") }
         return
     }
     Text(if (demo) "Synthetic decoder · the sample prompt produces “reply”."
         else "Requires a packaged text decoder and tokenizer. Use the model’s prompt format.")
-    OutlinedTextField(prompt, { prompt = it }, enabled = idle, label = { Text("Raw prompt") })
+    OutlinedTextField(prompt, { prompt = it; response = ""; status = ""; timing = null },
+        enabled = idle, label = { Text("Raw prompt") })
     if (running) {
         OutlinedButton(stop) { Text("Stop generation") }
     } else {
@@ -781,6 +796,9 @@ private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> 
             start {
                 response = ""
                 running = true
+                timing = null
+                val started = elapsedRealtimeNanos()
+                val measured = StreamTiming()
                 status = "Loading decoder…"
                 try {
                     val file = withContext(Dispatchers.IO) { slot.open() }
@@ -792,7 +810,10 @@ private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> 
                         model.generate(prompt, maxNewTokens = 128).collect { event ->
                             check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
                             when (event) {
-                                is GenerationEvent.Token -> response += event.text
+                                is GenerationEvent.Token -> {
+                                    measured.record((elapsedRealtimeNanos() - started) / 1e9, event.text.isNotEmpty())
+                                    response += event.text
+                                }
                                 is GenerationEvent.Finished -> status = "Finished · ${event.reason}"
                             }
                         }
@@ -800,6 +821,8 @@ private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> 
                         model.close()
                         withContext(NonCancellable) { model.awaitClosed() }
                     }
+                    currentCoroutineContext().ensureActive()
+                    timing = measured
                 } catch (error: CancellationException) {
                     status = "Stopped"
                     throw error
@@ -813,4 +836,5 @@ private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> 
     }
     if (response.isNotEmpty()) Text(response, Modifier.testTag("generation-output"))
     if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
+    timing?.let { Text(it.summary(), style = MaterialTheme.typography.bodySmall) }
 }

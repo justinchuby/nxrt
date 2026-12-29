@@ -823,6 +823,8 @@ private struct PackageGeneration: View {
   @State private var prompt = ""
   @State private var response = ""
   @State private var status = ""
+  @State private var timing: StreamTiming?
+  @Environment(\.scenePhase) private var phase
 
   var body: some View {
     Section("Text generation") {
@@ -831,13 +833,17 @@ private struct PackageGeneration: View {
           : "Requires a packaged text decoder and tokenizer. Use the model’s prompt format.").font(.footnote)
         TextField("Raw prompt", text: $prompt, axis: .vertical)
           .textInputAutocapitalization(.never).autocorrectionDisabled()
+          .onChange(of: prompt) { _ in response = ""; status = ""; timing = nil }
         Button("Generate up to 128 tokens") { start { try await generate() } }
           .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         if !response.isEmpty { Text(response).textSelection(.enabled) }
         if !status.isEmpty { Text(status).font(.caption) }
+        if let timing { Text(timing.summary).font(.caption).accessibilityIdentifier("packageTiming") }
       } else {
         Button("Try text generation") { expanded = true }
       }
+    }.onChange(of: phase) {
+      if $0 == .background { prompt = ""; response = ""; status = ""; timing = nil }
     }.onAppear {
       if demo && !expanded {
         expanded = true
@@ -857,6 +863,9 @@ private struct PackageGeneration: View {
 
   @MainActor private func generate() async throws {
     response = ""
+    timing = nil
+    let started = ContinuousClock.now
+    var measured = StreamTiming()
     status = "Loading decoder…"
     do {
       let url = try await entry.open()
@@ -868,7 +877,9 @@ private struct PackageGeneration: View {
         for try await event in model.generate(prompt, maxNewTokens: 128) {
           try checkAdmission()
           switch event {
-          case .token(_, let text): response += text
+          case .token(_, let text):
+            measured.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: !text.isEmpty)
+            response += text
           case .finished(let reason): status = "Finished · " + (reason == .eos ? "EOS" : String(describing: reason))
           }
         }
@@ -877,6 +888,8 @@ private struct PackageGeneration: View {
         throw error
       }
       await model.close()
+      try Task.checkCancellation()
+      timing = measured
     } catch {
       status = Task.isCancelled ? "Stopped" : error.localizedDescription
     }

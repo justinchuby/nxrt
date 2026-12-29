@@ -478,6 +478,28 @@ The largest post-run sample can miss temporary allocations. These values
 cannot isolate model memory or determine GPU use. Sampling happens outside
 native timings and may affect subsequent runs. Normal runs skip sampling.
 
+### Text generation timing
+
+TinyStories and packaged generation show a local summary after a successful
+request. The clock starts before opening local artifacts and includes
+verification, loading and prompt processing. TTFT ends when the first token
+event reaches the app, including an empty text delta. First text ends on the
+first nonempty delta (first change to the decoded prompt for TinyStories).
+Neither measures screen refresh. The example package produces two events,
+one for `reply` and one empty EOS, followed by a separate finish notification.
+
+After-first throughput is (event count − 1) / (last arrival − first arrival).
+It includes EOS when emitted, excludes the finish notification and is
+unavailable without a positive interval. Token gaps use the median and,
+from 20 intervals, nearest-rank p95. These are app observations including
+decoding and scheduling. TinyStories also divides prompt token count by the
+duration of its first `Session.run`, including bridge overhead. The package
+stream has no separate prefill boundary, so it omits this metric.
+
+Timing retains at most 32 or 128 timestamps respectively, with no text or
+IDs. Editing the prompt or backgrounding clears the summary. The tensor
+diagnostics export does not include these results.
+
 ## Inspect an installation before downloading
 
 For a freshly resolved pin, use Swift `try pin.inspectInstall(availableBytes: budget)`

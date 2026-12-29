@@ -16,6 +16,23 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("p95Nanoseconds"))
   }
 
+  func testEmptyTokenAndFirstTextHaveDistinctTimestamps() throws {
+    var timing = StreamTiming()
+    XCTAssertNil(timing.rate)
+    timing.record(at: 1, hasText: false)
+    XCTAssertNil(timing.firstText)
+    timing.record(at: 1, hasText: true)
+    XCTAssertNil(timing.rate)
+    timing.record(at: 1.5, hasText: false)
+    XCTAssertEqual(timing.rate, 4)
+    XCTAssertFalse(timing.summary.contains("p95"))
+    var stream = StreamTiming()
+    for index in 1...21 { stream.record(at: Double(index), hasText: index > 1) }
+    XCTAssertEqual(stream.firstText, 2)
+    XCTAssertEqual(stream.rate, 1)
+    XCTAssertTrue(stream.summary.contains("p95"))
+  }
+
   func testSpeechFactorIncludesAllStages() {
     let timing = SpeechTiming(frames: 32_640, input: .milliseconds(20), features: .milliseconds(190),
                               recognition: .milliseconds(800), decoding: .milliseconds(10))

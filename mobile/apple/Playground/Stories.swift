@@ -22,7 +22,9 @@ struct Stories: Sendable {
     Tensor(dataType: 7, shape: [1, Int64(values.count)], bytes: values.withUnsafeBytes { Data($0) })
   }
 
-  func generate(root: URL, admission: HostAdmission, prompt: String, update: @MainActor @Sendable (String) -> Void) async throws {
+  func generate(root: URL, admission: HostAdmission, prompt: String, update: @MainActor @Sendable (String) -> Void) async throws -> StreamTiming {
+    let start = ContinuousClock.now
+    var timing = StreamTiming()
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 1024 else {
       throw LabError("Enter 1–1024 bytes of text.")
     }
@@ -38,6 +40,7 @@ struct Stories: Sendable {
       let names = ports.outputs.map(\.name)
       var past: [String: Tensor] = [:]
       var offset = 0
+      var previous = try codec.decode(sequence, skipSpecialTokens: true)
       for step in 0..<32 {
         try Task.checkCancellation()
         var inputs: [String: Tensor] = [
@@ -53,7 +56,12 @@ struct Stories: Sendable {
             inputs[port.name] = cached
           } else { throw LabError("Missing TinyStories cache.") }
         }
+        let runStart = ContinuousClock.now
         past = try await session.run(inputs, outputs: names)
+        if step == 0 {
+          let seconds = (ContinuousClock.now - runStart) / .seconds(1)
+          if seconds > 0 { timing.prefillRate = Double(next.count) / seconds }
+        }
         try Task.checkCancellation()
         let vocab = 50257
         guard let logits = try past["logits"]?.floats(), logits.count == next.count * vocab else {
@@ -64,14 +72,21 @@ struct Stories: Sendable {
           throw LabError("Invalid TinyStories prediction.")
         }
         let id = Int64(best - last.startIndex)
-        if id == 50256 { break }
+        if id == 50256 {
+          timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: false)
+          break
+        }
         offset += next.count
         next = [id]
         sequence.append(id)
         let text = try codec.decode(sequence, skipSpecialTokens: true)
+        timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: text != previous)
+        previous = text
         await update(text)
       }
+      try Task.checkCancellation()
       await session.close()
+      return timing
     } catch {
       await session.close()
       throw error
@@ -86,26 +101,31 @@ struct StoryLab: View {
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var prompt = "Once upon a time"
   @State private var story = ""
+  @State private var timing: StreamTiming?
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
     Section("TinyStories · CPU · up to 32 new tokens") {
       if FileManager.default.fileExists(atPath: stories.tokenizer.file(in: root).path) {
-        TextField("Story prompt", text: $prompt).onChange(of: prompt) { _ in story = "" }
+        TextField("Story prompt", text: $prompt).onChange(of: prompt) { _ in story = ""; timing = nil }
         Button("Generate story") {
           let input = prompt
           start {
             story = ""
-            try await stories.generate(root: root, admission: admission, prompt: input) { text in
+            timing = nil
+            let measured = try await stories.generate(root: root, admission: admission, prompt: input) { text in
               if !Task.isCancelled { story = text }
             }
+            try Task.checkCancellation()
+            timing = measured
           }
         }
         if !story.isEmpty { Text(story).accessibilityIdentifier("story") }
+        if let timing { Text(timing.summary).font(.caption).accessibilityIdentifier("storyTiming") }
       } else {
         Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
       }
     }
-    .onChange(of: phase) { if $0 == .background { story = ""; prompt = "" } }
+    .onChange(of: phase) { if $0 == .background { story = ""; prompt = ""; timing = nil } }
   }
 }

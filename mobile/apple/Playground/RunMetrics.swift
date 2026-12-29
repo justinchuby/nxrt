@@ -1,3 +1,4 @@
+import Foundation
 import Darwin
 
 /// Process-wide RSS at an explicit checkpoint, outside native timing.
@@ -57,5 +58,41 @@ struct WarmLatency: Encodable {
     }
     populationStdDevNanoseconds = (sum / Double(n)).squareRoot()
     p95Nanoseconds = n >= 20 ? warm[(95 * n - 1) / 100] : nil
+  }
+}
+
+/// Elapsed seconds from request start to each delivered token, including empty deltas.
+/// The callers cap generation at 32 or 128 events. Never retain text or IDs here.
+struct StreamTiming {
+  private(set) var arrivals: [Double] = []
+  private(set) var firstText: Double?
+  var prefillRate: Double?
+
+  mutating func record(at seconds: Double, hasText: Bool) {
+    arrivals.append(seconds)
+    if hasText && firstText == nil { firstText = seconds }
+  }
+
+  var rate: Double? {
+    guard let first = arrivals.first, let last = arrivals.last, last > first else { return nil }
+    return Double(arrivals.count - 1) / (last - first)
+  }
+
+  var summary: String {
+    func ms(_ value: Double?) -> String { value.map { String(format: "%.2f ms", $0 * 1000) } ?? "unavailable" }
+    func speed(_ value: Double?) -> String { value.map { String(format: "%.1f tok/s", $0) } ?? "unavailable" }
+    var lines = [
+      "\(arrivals.count) token events · includes EOS if emitted",
+      "TTFT \(ms(arrivals.first)) · first text \(ms(firstText))",
+      "After first \(speed(rate))",
+    ]
+    if let prefillRate { lines.append("Prefill run \(speed(prefillRate))") }
+    let gaps = zip(arrivals.dropFirst(), arrivals).map { $0 - $1 }.sorted()
+    if !gaps.isEmpty {
+      let median = (gaps[(gaps.count - 1) / 2] + gaps[gaps.count / 2]) / 2
+      let tail = gaps.count >= 20 ? " · p95 \(ms(gaps[(95 * gaps.count - 1) / 100]))" : ""
+      lines.append("Token gap median \(ms(median))\(tail)")
+    }
+    return lines.joined(separator: "\n")
   }
 }
