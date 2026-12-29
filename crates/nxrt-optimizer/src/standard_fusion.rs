@@ -1492,10 +1492,26 @@ static LAYERNORM_MUL_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in LayerNorm(mul, bias) rule must compile")
 });
 
-static LAYERNORM_RSQRT_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
+// Try the complete affine tail before its optional-bias prefix so a
+// separately authored bias stays inside LayerNormalization when possible.
+fn reciprocal_layer_norm(bias: bool) -> RecognitionRule {
+    let (name, parameter, tail) = if bias {
+        (
+            "StandardLayerNormRsqrtBias",
+            ", bias",
+            "scaled = Mul(norm, scale) | Mul(scale, norm)
+ out = Add(scaled, bias) | Add(bias, scaled)",
+        )
+    } else {
+        (
+            "StandardLayerNormRsqrt",
+            "",
+            "out = Mul(norm, scale) | Mul(scale, norm)",
+        )
+    };
     RecognitionRule::parse(
-        "StandardLayerNormRsqrtBias",
-        "(x, power:value | None, eps, scale, bias, axes:slots[0:*], vaxes:slots[0:*]) => {
+        name,
+        &format!("(x, power:value | None, eps, scale{parameter}, axes:slots[0:*], vaxes:slots[0:*]) => {{
             mean = ReduceMean(x, ...axes)
             diff = Sub(x, mean)
             square = Pow(diff, power) | Mul(diff, diff)
@@ -1504,14 +1520,15 @@ static LAYERNORM_RSQRT_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
             std = Sqrt(variance_eps)
             inv_std = Reciprocal(std)
             norm = Mul(diff, inv_std) | Mul(inv_std, diff)
-            scaled = Mul(norm, scale) | Mul(scale, norm)
-            out = Add(scaled, bias) | Add(bias, scaled)
+            {tail}
             return out
-        }",
+        }}"),
         "mean",
-    )
-    .expect("built-in LayerNorm(rsqrt, bias) rule must compile")
-});
+    ).expect("built-in reciprocal LayerNorm rule must compile")
+}
+static LAYERNORM_RSQRT_BIAS: LazyLock<RecognitionRule> =
+    LazyLock::new(|| reciprocal_layer_norm(true));
+static LAYERNORM_RSQRT: LazyLock<RecognitionRule> = LazyLock::new(|| reciprocal_layer_norm(false));
 
 static LAYERNORM_NO_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
@@ -1687,6 +1704,7 @@ fn fuse_layer_norm(
         (&LAYERNORM_MUL_BIAS, true, false),
         (&LAYERNORM_RSQRT_BIAS, true, false),
         (&LAYERNORM_NO_BIAS, false, false),
+        (&LAYERNORM_RSQRT, false, false),
     ];
     for &(rule, has_bias, has_cast_stash) in rules {
         let replacements = {
@@ -2011,6 +2029,23 @@ static SDPA_PRE_SCALE_Q_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in StandardAttention(pre-scale-q) rule must compile")
 });
 
+static SDPA_PRE_SCALE_K_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "StandardAttentionPreScaleK",
+        "(q, k, v, c, mask:value | None) => {
+            k_scaled = Mul(k, c) | Mul(c, k) | Div(k, c)
+            key = Transpose(k_scaled)
+            scores = MatMul(q, key)
+            masked = Add(scores, mask) | Add(mask, scores) | scores
+            softmax = Softmax(masked)
+            out = MatMul(softmax, v)
+            return out
+        }",
+        "softmax",
+    )
+    .expect("built-in StandardAttention(pre-scale-k) rule must compile")
+});
+
 static SDPA_UNSCALED_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardAttentionUnscaled",
@@ -2286,20 +2321,29 @@ fn fuse_attention(
         }
     }
 
-    // 2. Pre-MatMul Q-scaled SDPA.
-    {
+    // Consume a private scale on either operand before the unscaled
+    // fallback can leave a full-size scaled K or Q materialized.
+    for (rule, operand, scaled) in [
+        (&*SDPA_PRE_SCALE_Q_RULE, "q", "q_scaled"),
+        (&*SDPA_PRE_SCALE_K_RULE, "k", "k_scaled"),
+    ] {
         let replacements = {
             let session = MatchSession::new(graph)?;
             let mut claimed = HashSet::new();
             let mut plans = Vec::new();
-            for (_anchor, matched) in SDPA_PRE_SCALE_Q_RULE.candidates(&session)? {
+            for (_anchor, matched) in rule.candidates(&session)? {
                 let nodes = matched.nodes();
                 if nodes.iter().any(|n| claimed.contains(n)) {
                     continue;
                 }
-                let q = capture_value(&matched, "q")?;
-                let q_scaled_node = graph.node(capture_node(&matched, "q_scaled")?);
-                let Some(scale) = extract_scalar_scale(graph, q, q_scaled_node, ctx) else {
+                let input = capture_value(&matched, operand)?;
+                let operation = graph.node(capture_node(&matched, scaled)?);
+                if !operation.attributes.is_empty()
+                    || (operand == "k" && graph.value(input).dtype() != DataType::Float32)
+                {
+                    continue;
+                }
+                let Some(scale) = extract_scalar_scale(graph, input, operation, ctx) else {
                     continue;
                 };
                 let Some(fused) = validate_attention_match(graph, &matched, scale, "scores", ctx)?

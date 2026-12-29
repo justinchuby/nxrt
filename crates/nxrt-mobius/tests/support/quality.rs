@@ -69,6 +69,12 @@ fn redundant(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<&'static
             })
         }
         "Cast" | "CastLike" | "Transpose" | "Expand" | "Reshape" => {
+            if n.op_type == "Expand"
+                && private((*n.outputs().first()?)?)
+                && expression::implicit_broadcast(g, n).is_some()
+            {
+                return Some("let the consumer broadcast against its existing operand");
+            }
             let source = expression::identity(g, n, exposed)?;
             Some(match n.op_type.as_str() {
                 "Cast" => "reuse the same dtype instead of Cast",

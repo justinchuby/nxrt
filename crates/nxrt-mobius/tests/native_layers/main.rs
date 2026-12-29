@@ -301,11 +301,33 @@ fn graph_quality_checks_broadcast_inference_and_partial_shape_constants() {
         ));
         g.add_output(y);
     }
+    let bias = g.create_value(DataType::Float32, static_shape([4]));
+    g.add_input(bias);
+    let expanded = g.create_value(DataType::Float32, dims.clone());
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Expand",
+        vec![Some(bias), Some(shape)],
+        vec![expanded],
+    ));
+    let sum = g.create_value(DataType::Float32, dims);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(expanded)],
+        vec![sum],
+    ));
+    g.add_output(sum);
     g.validate().unwrap();
     let mut issues = vec![];
     quality::inspect(&g, &mut issues, false);
-    assert_eq!(issues.len(), 5, "{issues:?}");
-    for message in ["Gather: use a literal", "Expand: reuse", "Reshape: reuse"] {
+    assert_eq!(issues.len(), 6, "{issues:?}");
+    for message in [
+        "Expand: let the consumer broadcast",
+        "Gather: use a literal",
+        "Expand: reuse",
+        "Reshape: reuse",
+    ] {
         assert!(issues.iter().any(|s| s.contains(message)), "{issues:?}");
     }
 }

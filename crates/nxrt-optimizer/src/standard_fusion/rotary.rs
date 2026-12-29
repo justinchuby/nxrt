@@ -34,9 +34,9 @@ use crate::recognition::{RecognitionRule, capture_node, capture_value};
 static ROPE_ROTATE_HALF_SPLIT: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardRotaryRotateHalfSplit",
-        "(x, cos, sin, split_args:slots[0:*]) => {
+        "(x, cos, sin, minus_one:value | None, split_args:slots[0:*]) => {
             x1, x2 = Split(x, ...split_args)
-            neg_x2 = Neg(x2)
+            neg_x2 = Neg(x2) | Mul(x2, minus_one) | Mul(minus_one, x2)
             rot = Concat(neg_x2, x1)
             xc = Mul(x, cos) | Mul(cos, x)
             rs = Mul(rot, sin) | Mul(sin, rot)
@@ -51,10 +51,10 @@ static ROPE_ROTATE_HALF_SPLIT: LazyLock<RecognitionRule> = LazyLock::new(|| {
 static ROPE_ROTATE_HALF_SLICE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "StandardRotaryRotateHalfSlice",
-        "(x, cos, sin, s1:slots[1:*], s2:slots[1:*]) => {
+        "(x, cos, sin, minus_one:value | None, s1:slots[1:*], s2:slots[1:*]) => {
             x1 = Slice(x, ...s1)
             x2 = Slice(x, ...s2)
-            neg_x2 = Neg(x2)
+            neg_x2 = Neg(x2) | Mul(x2, minus_one) | Mul(minus_one, x2)
             rot = Concat(neg_x2, x1)
             xc = Mul(x, cos) | Mul(cos, x)
             rs = Mul(rot, sin) | Mul(sin, rot)
@@ -1169,6 +1169,25 @@ fn build_rotary_plan(
         return Ok(None);
     }
     let half = rot_dim / 2;
+
+    // Some exporters implement rotate-half negation with a broadcast
+    // multiplier. Only an immutable exactly -1 of the same dtype is Neg.
+    if matches!(
+        variant,
+        RopeVariant::RotateHalfSplit | RopeVariant::RotateHalfSlice
+    ) {
+        let neg = graph.node(capture_node(matched, "neg_x2")?);
+        if !neg.attributes.is_empty() {
+            return Ok(None);
+        }
+        if neg.op_type == "Mul" {
+            let x2 = capture_value(matched, "x2")?;
+            let factor = capture_value(matched, "minus_one")?;
+            if super::read_scalar_const_float(graph, factor, x2, ctx) != Some((-1.0, dtype)) {
+                return Ok(None);
+            }
+        }
+    }
 
     // Validate the variant-specific split/slice/concat/reshape geometry.
     let (interleaved, needs_dedup) = match variant {
