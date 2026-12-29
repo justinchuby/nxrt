@@ -1,0 +1,81 @@
+import Foundation
+import NXRT
+import NXRTGenAI
+import Testing
+
+private func loadDecoder() async throws -> GenerationModel {
+  let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+  let local = file.appendingPathComponent("../../../../tests/fixtures/tiny-llm")
+  let staged = file.appendingPathComponent("../../../native/tiny-llm")
+  return try await GenerationModel.load(FileManager.default.fileExists(atPath: staged.path) ? staged : local)
+}
+
+private func collect(_ sequence: Generation) async throws -> [GenerationEvent] {
+  var events: [GenerationEvent] = []
+  for try await event in sequence { events.append(event) }
+  return events
+}
+
+@Test(.timeLimit(.minutes(1)))
+func independentTurnsAndBackpressure() async throws {
+  let model = try await loadDecoder()
+  let sequence = model.generate("a", maxNewTokens: 3)
+  let first = sequence.makeAsyncIterator()
+  let initial = try await first.next()
+  try await Task.sleep(for: .milliseconds(20))
+  await #expect(throws: NXRTError.self) { try await collect(sequence) }
+  first.cancel()
+  await #expect(throws: CancellationError.self) { try await first.next() }
+  let output = try await collect(sequence)
+  #expect(output.count == 4)
+  #expect(output.first == initial)
+  #expect(output.last == .finished(.maxTokens))
+  for try await _ in sequence { break }
+  let repeated = try await collect(sequence)
+  #expect(repeated == output)
+  await model.close()
+}
+
+@Test(.timeLimit(.minutes(1)))
+func concurrentCloseUnblocksSuspendedProducer() async throws {
+  let model = try await loadDecoder()
+  let turn = model.generate("a", maxNewTokens: 3).makeAsyncIterator()
+  _ = try await turn.next()
+  async let close1: Void = model.close()
+  async let close2: Void = model.close()
+  _ = await (close1, close2)
+  await #expect(throws: CancellationError.self) { try await turn.next() }
+  await #expect(throws: NXRTError.self) { try await collect(model.generate("a")) }
+}
+
+@Test(.timeLimit(.minutes(1)))
+func invalidRequestAndTaskCancellationKeepModelUsable() async throws {
+  let model = try await loadDecoder()
+  await #expect(throws: NXRTError.self) { try await collect(model.generate("a", maxNewTokens: 0)) }
+  let task = Task {
+    let turn = model.generate("a", maxNewTokens: 3).makeAsyncIterator()
+    _ = try await turn.next()
+    withUnsafeCurrentTask { $0?.cancel() }
+    _ = try await turn.next()
+  }
+  await #expect(throws: CancellationError.self) { try await task.value }
+  let output = try await collect(model.generate("a", maxNewTokens: 1))
+  #expect(output.last == .finished(.maxTokens))
+  await model.close()
+}
+
+@Test(.timeLimit(.minutes(1)))
+func managedArchiveCancellationAndEOS() async throws {
+  let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("../../../native/generation.nxrtpackage")
+  let model = try await GenerationModel.load(package)
+  let sequence = model.generate("user hello assistant", maxNewTokens: 3)
+  let turn = sequence.makeAsyncIterator()
+  let reply = try await turn.next()
+  #expect(reply == .token(id: 4, text: "reply"))
+  turn.cancel()
+  await #expect(throws: CancellationError.self) { try await turn.next() }
+  let output = try await collect(sequence)
+  #expect(output == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
+  await model.close()
+}

@@ -11,6 +11,7 @@ PRODUCTS = (
     "nxrt-cli",
     "nxrt-capi",
     "nxrt-genai-capi",
+    "nxrt-mobile-capi",
     "nxrt-python",
 )
 CONTEXT_POLICY = "nxrt-context-compaction"
@@ -49,8 +50,30 @@ def check(label, *features):
     print(f"{label} verified {len(PRODUCTS)} product roots")
 
 
+def check_mobile():
+    for feature in ("sdk", "genai"):
+        tree = subprocess.check_output(
+            ["cargo", "tree", "--locked", "-p", "nxrt-mobile-capi", "--features", feature,
+             "--edges", "normal,build", "--prefix", "none", "--format", "{p}"],
+            text=True,
+        )
+        packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+        expected = {"nxrt-capi", "nxrt-hub", "nxrt-session", "tokenizers"}
+        generation = {"nxrt-engine", "nxrt-genai-capi"}
+        if feature == "genai":
+            expected.update(generation)
+        elif leaked := generation & packages:
+            raise SystemExit(f"Mobile SDK unexpectedly links {sorted(leaked)}. Gate generation with genai")
+        if missing := expected - packages:
+            raise SystemExit(f"Mobile {feature} missing required packages {sorted(missing)}")
+        if leaked := packages & (REFERENCE_ONLY | {CONTEXT_POLICY}):
+            raise SystemExit(f"Mobile {feature} links non-mobile dependencies {sorted(leaked)}")
+        print(f"Mobile {feature} verified {len(packages)} dependencies")
+
+
 if __name__ == "__main__":
     check_workspace_manifests()
     check("default")
+    check_mobile()
     check("minimal", "--no-default-features")
     check("CUDA", "--features", "nxrt-engine/native-cuda,nxrt-python/cuda,nxrt/cuda")

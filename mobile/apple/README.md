@@ -181,3 +181,54 @@ await session.close()
 The same grant works with `InvocationSession.load`. Omit it for standalone
 use. [Admission and lifetime](../native/README.md#optional-host-admission)
 describe what can still finish after a pause.
+
+## Optional streaming text generation
+
+Use the GenAI build when an app needs an engine-managed decoding loop.
+Build with `./build-xcframework.sh --release --genai` or distribute the
+checksummed package produced by `./stage-swift.sh --genai` in
+`Artifacts/release-genai`. Run `./check-swift.sh --genai` to test the extracted
+SDK and a separate SwiftPM consumer. Select the `NXRTGenAI` product from this
+package. It includes the same Session, Text and Hub products as the default
+distribution. Choose one distribution for the entire app so the native library
+is linked once. The default build leaves the generation engine out.
+
+```swift
+import Foundation
+import NXRTGenAI
+
+func run(_ url: URL, prompt: String) async throws {
+  let model = try await GenerationModel.load(url)
+  do {
+    for try await event in model.generate(prompt, maxNewTokens: 64) {
+      switch event {
+      case let .token(_, text): print(text, terminator: "")
+      case let .finished(reason): print(reason)
+      }
+    }
+  } catch {
+    await model.close()
+    throw error
+  }
+  await model.close()
+}
+```
+
+Pass a local decoder directory or a managed `.nxrtpackage` with a default
+generation workflow, declared tokenizer and context capacity. Pass a fully
+formatted prompt. For tensor-only packages use `Session`.
+
+Each iterator starts a fresh request on its first `next()`. Only one iterator
+can generate at a time per model. The native callback waits on its owner thread
+for the next demand, so a slow UI never builds up a queue of text. A workflow
+may commit an entire turn before the first callback. An empty token fragment
+can represent pending UTF-8 or a special token. The sequence ends with a finish
+reason or throws. Breaking a loop drops its iterator. If retaining an iterator
+manually, call `cancel()` before abandoning it. Task cancellation is observed
+while awaiting or entering `next()`. Repeated `close()` calls are safe and wait
+for teardown even when the producer is paused.
+
+After building the generation XCFramework, run `./check-ios.sh` to link the
+Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
+With an already booted simulator, `./check-ios.sh <simulator-UDID>` also runs
+the consumer there. Linking the device binary alone does not test a phone.

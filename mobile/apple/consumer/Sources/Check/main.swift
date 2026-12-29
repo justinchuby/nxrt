@@ -61,3 +61,17 @@ await session.close()
 let mean = try next.tensors["y"]?.floats()
 precondition(mean == [1, 2], "Expected attention over both rows")
 print("NXRT SwiftPM state handoff passed")
+
+#if CHECK_GENAI
+import NXRTGenAI
+
+let package = file.deletingLastPathComponent().appendingPathComponent("generation.nxrtpackage")
+let decoder = try await GenerationModel.load(package)
+var events: [GenerationEvent] = []
+for try await event in decoder.generate("user hello assistant", maxNewTokens: 3) {
+  events.append(event)
+}
+await decoder.close()
+precondition(events == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
+print("NXRT SwiftPM packaged generation passed")
+#endif

@@ -3387,6 +3387,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-mobile-capi"
+version = "0.1.0-dev.9"
+dependencies = [
+ "nxrt-capi",
+ "nxrt-genai-capi",
+]
+
+[[package]]
 name = "nxrt-mobius"
 version = "0.1.0-dev.9"
 dependencies = [

@@ -168,15 +168,16 @@ public final class Session: Sendable {
 
 // A Swift actor alone can change threads across invocations. Keep raw handles entirely
 // on the owner thread. Only this condition-protected mailbox crosses thread boundaries.
-final class Worker: @unchecked Sendable {
-  typealias Job = @Sendable (OpaquePointer) -> Void
+package final class Worker: @unchecked Sendable {
+  package init() {}
+  package typealias Job = @Sendable (OpaquePointer) -> Void
   private let condition = NSCondition()
   private var pending: Job?
   private var stopping = false
   private var stopped = false
   private var waiters: [CheckedContinuation<Void, Never>] = []
 
-  func start(release: @escaping @Sendable (OpaquePointer) -> Void,
+  package func start(release: @escaping @Sendable (OpaquePointer) -> Void,
              create: @escaping @Sendable () throws -> OpaquePointer) async throws {
     try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
       let thread = Thread { [self] in
@@ -212,7 +213,7 @@ final class Worker: @unchecked Sendable {
     return result
   }
 
-  private func submit(_ job: @escaping Job) throws {
+  package func submit(_ job: @escaping Job) throws {
     condition.lock()
     defer { condition.unlock() }
     guard !stopping else {
@@ -233,7 +234,7 @@ final class Worker: @unchecked Sendable {
     return pending
   }
 
-  func stop(_ waiter: CheckedContinuation<Void, Never>?) {
+  package func stop(_ waiter: CheckedContinuation<Void, Never>?) {
     condition.lock()
     if stopped {
       condition.unlock()

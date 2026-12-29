@@ -6,6 +6,10 @@ on:
     paths:
       - mobile/**
       - crates/nxrt-capi/**
+      - crates/nxrt-mobile-capi/**
+      - scripts/verify_mobile_archive.py
+      - scripts/test_verify_mobile_archive.py
+      - scripts/generate_capi.py
       - crates/nxrt-genai-capi/**
       - crates/nxrt-engine/src/platform_capacity.rs
       - .github/workflows/mobile-sdk.yml
@@ -36,10 +40,14 @@ jobs:
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           rustc -Vv
           xcodebuild -version
+          python3 -m unittest discover -s scripts -p test_verify_mobile_archive.py
           IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo check --locked -p nxrt-genai-capi \
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
           mobile/apple/stage-swift.sh
           mobile/apple/check-swift.sh
+          mobile/apple/stage-swift.sh --genai
+          mobile/apple/check-swift.sh --genai
+          mobile/apple/check-ios.sh
           cd mobile/apple
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
             -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build
