@@ -669,6 +669,136 @@ fn checkpoint_forks_outlive_the_writer_without_inheriting_promotion() -> anyhow:
 }
 
 #[test]
+fn checkpoint_path_publishes_only_the_root_under_pressure() -> anyhow::Result<()> {
+    let pages = pool(64)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(12.try_into()?, counts.observe(pages.clone()));
+    let budget = 8_u64 * 1024 * 1024;
+    let scope = ProcessorAllocationScope::standalone(budget);
+    let mut p = bind_program(&owner, &spec()?, scope.clone())?;
+    let mut top = p.start(&[])?;
+    p.run_tensors(&mut top, step_inputs(Some(1.), 1)?)?;
+    let mut root = p.fork_for_promotion(&top)?;
+    let old = p.checkpoint(&root)?;
+    let mut first = p.fork_for_promotion(&root)?;
+    p.run_tensors(&mut first, step_inputs(Some(2.), 1)?)?;
+    let mut second = p.fork_for_promotion(&first)?;
+    p.run_tensors(&mut second, step_inputs(Some(3.), 1)?)?;
+    let mut leaf = p.fork_for_promotion(&second)?;
+    p.run_tensors(&mut leaf, step_inputs(Some(4.), 1)?)?;
+    let winner = p.checkpoint(&leaf)?;
+    p.run_tensors(&mut leaf, step_inputs(Some(9.), 1)?)?;
+
+    let pressure = hold_headroom(&scope, budget);
+    let io = || (counts.calls(), counts.reads());
+    let before = io();
+    let live = pages.live_page_counts()?;
+    let error = p.promote(&mut second, &leaf).unwrap_err();
+    assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
+    p.promote_checkpoint_path(&mut root, &[&first, &second], winner)
+        .map_err(WorkflowMoveError::into_error)?;
+    assert_eq!(
+        (
+            top.turn(),
+            root.turn(),
+            first.turn(),
+            second.turn(),
+            leaf.turn()
+        ),
+        (1, 4, 2, 3, 5)
+    );
+    assert_eq!(io(), before);
+    assert_eq!(pages.live_page_counts()?, live);
+    drop(pressure);
+
+    assert!(p.promote(&mut root, &first).is_err());
+    assert_eq!(p.fork_for_replay(&root, &old)?.turn(), 1);
+    history(&top, &[1.])?;
+    history(&first, &[1., 3.])?;
+    history(&second, &[1., 3., 6.])?;
+    history(&leaf, &[1., 3., 6., 10., 19.])?;
+    history(&root, &[1., 3., 6., 10.])?;
+    // The destination retains its own edge, and the unmodified intermediate
+    // can still select its live child including the suffix we did not choose.
+    p.promote(&mut top, &root)?;
+    p.promote(&mut second, &leaf)?;
+    let out = p.run_tensors(&mut second, step_inputs(Some(6.), 1)?)?;
+    check_output(&out, &[1., 2., 3., 4., 9., 6.], 6)?;
+    let selected = p.run_tensors(&mut top, step_inputs(Some(5.), 1)?)?;
+    check_output(&selected, &[1., 2., 3., 4., 5.], 5)?;
+    history(&top, &[1., 3., 6., 10., 15.])?;
+    let mut reference = program(&KvOwner::dense(12.try_into()?))?;
+    let mut fresh = reference.start(&[])?;
+    for delta in [1., 2., 3., 4.] {
+        reference.run_tensors(&mut fresh, step_inputs(Some(delta), 1)?)?;
+    }
+    let out = reference.run_tensors(&mut fresh, step_inputs(Some(5.), 1)?)?;
+    for key in ["score", "tag", "preview_draw"] {
+        assert_eq!(out[key].as_raw_bytes()?, selected[key].as_raw_bytes()?);
+    }
+    assert_eq!(fresh.turn(), top.turn());
+    history(&fresh, &[1., 3., 6., 10., 15.])?;
+    drop((old, top, root, first, second, leaf));
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn checkpoint_path_requires_every_original_edge_before_publication() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(12.try_into()?);
+    let mut p = program(&owner)?;
+    let mut root = p.start(&[])?;
+    p.run_tensors(&mut root, step_inputs(Some(1.), 1)?)?;
+    let mut middle = p.fork_for_promotion(&root)?;
+    p.run_tensors(&mut middle, step_inputs(Some(2.), 1)?)?;
+    let sibling = p.fork_for_promotion(&root)?;
+    let mut leaf = p.fork_for_promotion(&middle)?;
+    p.run_tensors(&mut leaf, step_inputs(Some(3.), 1)?)?;
+    let mut saved = surrender_worker(leaf)?;
+    for (path, edge) in [
+        (&[][..], "edge 1"),
+        (&[&sibling][..], "edge 2"),
+        (&[&middle, &middle][..], "edge 2"),
+    ] {
+        let refused = p
+            .promote_checkpoint_path(&mut root, path, saved)
+            .unwrap_err();
+        assert!(refused.to_string().contains(edge), "{refused:#}");
+        saved = refused.into_parts().0;
+    }
+    // Replacing an intermediate with the same apparent turn invalidates
+    // its outgoing edge. The incoming edge is still current.
+    let replacement = p.fork_for_promotion(&middle)?;
+    p.promote(&mut middle, &replacement)?;
+    let refused = p
+        .promote_checkpoint_path(&mut root, &[&middle], saved)
+        .unwrap_err();
+    assert!(refused.to_string().contains("edge 2"), "{refused:#}");
+    let mut independent = refused.into_parts().0.into_independent_state();
+    history(&independent, &[1., 3., 6.])?;
+    check_output(
+        &p.run_tensors(&mut independent, step_inputs(Some(4.), 1)?)?,
+        &[1., 2., 3., 4.],
+        4,
+    )?;
+
+    let mut live = p.fork_for_promotion(&middle)?;
+    p.run_tensors(&mut live, step_inputs(Some(5.), 1)?)?;
+    p.run_tensors(&mut root, step_inputs(Some(8.), 1)?)?;
+    let refused = p
+        .promote_checkpoint_path(&mut root, &[&middle], surrender_worker(live)?)
+        .unwrap_err();
+    assert!(refused.to_string().contains("edge 1"), "{refused:#}");
+    history(&root, &[1., 9.])?;
+    history(&middle, &[1., 3.])?;
+    // The original leaf still has a valid direct edge to its parent.
+    p.promote_checkpoint(&mut middle, refused.into_parts().0)
+        .map_err(WorkflowMoveError::into_error)?;
+    history(&middle, &[1., 3., 8.])?;
+    Ok(())
+}
+
+#[test]
 fn refused_checkpoint_keeps_both_runs_under_host_pressure() -> anyhow::Result<()> {
     let pages = pool(48)?;
     let counts = StoreCounts::chunks();

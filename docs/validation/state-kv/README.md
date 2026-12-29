@@ -719,6 +719,13 @@ at turn zero. In the [packaged pair](../../../crates/nxrt-engine/tests/state_kv_
 the mock device must see no seed, stage, read or offer at selection. On
 the next turn expect one extra seed only if a later turn displaced the pair.
 
+For [one publication across three edges](../../genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches),
+deny a staging fork under Host pressure. Install only the saved turn
+at the destination with unchanged page counts and store traffic. Continue
+both the chosen prefix and the unselected suffix. Compare against fresh
+dense execution. Reject skipped, repeated and substituted intermediates,
+same-turn replacement and a stale root. Recover the original checkpoint.
+
 The [initial transfer test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
 replaces a live destination with a newly created or reset session through
 Host, Disk, shared slots and direct handoff. Check stale versions and a

@@ -263,6 +263,8 @@ CASES = {
         "invoke::slots::coordinates::interior_cuts_keep_kv_and_positions_at_one_decision",
         "versions::exact_store_rejects_mixed_precision_before_sharing",
         "invoke::slots::workflow::attempt::promote_earlier_mixed_checkpoint_and_move_winner_under_pressure",
+        "invoke::slots::workflow::attempt::checkpoint_path_publishes_only_the_root_under_pressure",
+        "invoke::slots::workflow::attempt::checkpoint_path_requires_every_original_edge_before_publication",
         "invoke::slots::workflow::attempt::refused_checkpoint_keeps_both_runs_under_host_pressure",
         "invoke::slots::workflow::attempt::refused_checkpoint_can_still_promote_to_its_exact_parent",
         "invoke::slots::workflow::attempt::checkpoint_promotion_rejects_foreign_and_independent_zero_turns",

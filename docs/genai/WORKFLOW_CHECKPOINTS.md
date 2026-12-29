@@ -1165,6 +1165,77 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_output=all --nocache_test_results
 ```
 
+### Publish a nested choice without changing intermediate branches
+
+Suppose your application tries two edits to the same document, then tries
+several completions of each edit. You want the chosen completion in the
+original run and still want to compare alternatives from the edit alone.
+
+```text
+root ─┬─ edit A ─┬─ completion 1
+      │          └─ completion 2 ── saved turn ✓ ── later work
+      └─ edit B
+
+after selection
+root holds the saved turn of completion 2
+edit A still ends just after the edit
+```
+
+Create each edge with `program.fork_for_promotion(&parent)?`. Run the
+edit on its own worker, fork completions from that worker, and save the
+exact turn you scored with `program.checkpoint(&completion)?`. You can
+keep exploring on the live completion. To give up that worker instead,
+use [`into_checkpoint()`](#keep-a-candidate-when-promotion-fails).
+
+Pass the intermediate workers in order from the root toward the winner.
+The example uses one intermediate. For a deeper tree, use e.g.
+`&[edit, revision]`. Leave the destination and the saved leaf out of the
+slice. Keep the outputs for the chosen path private until success.
+
+```rust
+use nxrt_engine::managed::{
+    ManagedWorkflow, ManagedWorkflowState, WorkflowCheckpoint, WorkflowMoveError,
+};
+
+pub fn select_completion(
+    program: &ManagedWorkflow,
+    root: &mut ManagedWorkflowState,
+    edit: &ManagedWorkflowState,
+    winner: WorkflowCheckpoint,
+) -> Result<(), WorkflowMoveError<WorkflowCheckpoint>> {
+    program.promote_checkpoint_path(root, &[edit], winner)
+}
+```
+
+- **Success.** Each parent still matched its child's fork point. One move
+  installs the saved worker at the root. Selection needs no spare worker
+  or KV transfer. Saving a copy earlier still costs a worker. You can keep
+  using edit A and B, but their old fork points can no longer replace the root.
+- **Refusal.** All workers stay put. Call `refusal.into_parts()` to recover
+  the checkpoint and cause. Edge 1 connects the root to the edit. Edge 2
+  connects the edit to the saved turn. Correct a misplaced worker and retry.
+  If the root advanced, you may still select into the unchanged edit alone
+  or [continue independently](#keep-a-candidate-when-promotion-fails).
+  Replacing a worker invalidates its old children even at the same turn.
+
+Use `promote_checkpoint` for a direct child. Choose separate bottom-up
+promotions only when you want each intermediate updated too. Each of those
+calls commits independently. A later refusal leaves earlier commits in place.
+
+Run these checks from the repository root without a model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=checkpoint_path_ --test_arg=promote_complete_mixed \
+  --test_arg=promote_earlier_mixed --test_arg=refused_checkpoint_ \
+  --test_output=all --nocache_test_results
+```
+
+Expect six passes. The [three-edge test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+selects turn 4 while the live leaf is at turn 5. The next output matches
+fresh execution including the recurrent score and both random draws.
+
 ### Keep a candidate when promotion fails
 
 Suppose you scored a candidate, but its parent accepted another turn while
