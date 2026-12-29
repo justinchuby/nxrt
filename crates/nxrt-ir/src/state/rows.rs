@@ -112,22 +112,20 @@ pub struct KvRowRegion {
     dynamic: bool,
 }
 
-/// Only tensor readers proven by recognition can own the extent nodes.
-/// Collect in reader order so shared lengths enter a region exactly once.
-fn reader_extents(g: &Graph, contexts: &[ValueId]) -> Vec<NodeId> {
+/// Readers of one version may share forwarders and length expressions.
+fn reader_helpers(g: &Graph, contexts: &[ValueId]) -> Vec<NodeId> {
     let mut seen = HashSet::new();
-    contexts
-        .iter()
-        .filter_map(|&id| {
-            let n = g.node(g.value(id).producer()?);
-            if n.op_type != "Attention" || n.inputs().len() != 7 {
-                return None;
-            }
-            recognize::full_lengths(g, n)
-        })
-        .flatten()
-        .filter(|&id| seen.insert(id))
-        .collect()
+    let mut nodes = Vec::new();
+    for &output in contexts {
+        if let Some(id) = g.value(output).producer() {
+            recognize::reader_helpers(g, g.node(id), |helper| {
+                if seen.insert(helper) {
+                    nodes.push(helper);
+                }
+            });
+        }
+    }
+    nodes
 }
 
 impl KvRowRegion {
@@ -186,7 +184,7 @@ impl KvRowRegion {
         };
         if constants.len() != g.initializers().len() {
             // Count only constants consumed by the proven length expression.
-            for id in reader_extents(g, outputs) {
+            for id in reader_helpers(g, outputs) {
                 constants.extend(
                     g.node(id)
                         .inputs()
@@ -416,12 +414,12 @@ impl KvRowRegion {
             Some(KvSource::Tensors([k, v])) if g.value(k).producer() == g.value(v).producer() => 0,
             Some(KvSource::Tensors(_)) => 2,
         };
-        let extents = reader_extents(g, &outputs[..readers]);
+        let helpers = reader_helpers(g, &outputs[..readers]);
         let reductions = queries
             .iter()
             .filter(|reader| reader.log_normalizer)
             .count();
-        if nodes.len() != append_nodes + readers + extents.len() + rule_nodes + reductions
+        if nodes.len() != append_nodes + readers + helpers.len() + rule_nodes + reductions
             || inputs.len() != past.len() + row_ports.len() + mask_ports.len()
         {
             return None;

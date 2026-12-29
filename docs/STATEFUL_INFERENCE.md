@@ -5,30 +5,47 @@ input. In NXRT that result can be an immutable state value. The graph
 defines how to read it and produce its successor. Your application chooses
 when the successor becomes visible, or delegates that decision to a workflow.
 
-| What do you have? | Start with |
+**New to stateful inference?** [Run the streaming sum on CPU](#run-a-streaming-sum).
+It takes one command and creates its own model.
+
+| Choose a graph interface | Start with |
 | --- | --- |
-| No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
-| A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
-| A fixed memory budget for rewind points | [Preview which steps fit](#preview-which-steps-fit) before releasing anything |
-| A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
-| Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
+| ONNX Attention with past and present ports | [Append and reuse the result](#append-through-onnx-attention-and-reuse-the-result) even with intermediate `Identity` nodes |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
+| A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
+| A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
+
+| Read a large history | Start with |
+| --- | --- |
+| A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
+| A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
+| Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
+| A KV reader that already knows which keys are visible | [Pass logical key ranges](validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
+| An ONNX exporter that inserts broadcast axes separately | [Keep padding and positions compact](architecture/STATE_OPERATORS.md#exporting-compact-broadcasts) and check whether the session stayed on pages |
+
+| Choose what to publish | Start with |
+| --- | --- |
+| A fixed memory budget for rewind points | [Preview which steps fit](#preview-which-steps-fit) before releasing anything |
 | A sampler or input cursor that must match graph state | [Commit application data with slots](#commit-application-data-with-slots) |
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A rejected suffix that needs replacement before commit | [Rewind a private trajectory](#rewind-a-private-trajectory) under the same writer |
 | Even the first private call was wrong | [Replace all calls](#replace-all-private-calls) or commit only a caller checkpoint |
 | Only some rows of one call are valid | [Select a row prefix](#select-a-row-prefix) and optionally run a correction |
-| A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
+
+| Run a workflow across calls | Start with |
+| --- | --- |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
 | A callback failed while delivering a reply | [Check what the workflow committed](#check-what-the-workflow-committed) before retrying |
 | A chained draft with complete dense KV | [Verify only new tokens](#verify-only-new-tokens) and feed the pending token once |
 | A chained draft after another request ran | [Use one retained pass for drafting and recovery](#use-one-retained-pass-for-drafting-and-recovery) |
 | Features prepared while a session could change | [Submit tensors at the observed version](#submit-tensors-at-the-observed-version) and reject a late result |
-| A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
+
+| Serve and reuse sessions | Start with |
+| --- | --- |
 | A tool result ready after a wait | [Check the session version and append](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work) or [stream committed tokens](NATIVE_SESSION_STATE.md#stream-a-tool-result) |
 | A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
 | Two Native sessions with common instructions | [Request a checkpoint once](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint) and let the next session select a complete prefix |
@@ -39,8 +56,6 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | Independent text prompts or chats in a Rust service | [Partition prefix reuse](RUST_SERVING.md#partition-prefix-reuse-across-requests) and inspect hits in buffered or streamed responses |
 | A recurrent model moving between a batch and a named session | [Save an exact checkpoint](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session) even with the block store disabled |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |
-| A KV reader that already knows which keys are visible | [Pass logical key ranges](validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
-| An ONNX exporter that inserts broadcast axes separately | [Keep padding and positions compact](architecture/STATE_OPERATORS.md#exporting-compact-broadcasts) and check whether the session stayed on pages |
 
 ## Run a streaming sum
 
@@ -155,8 +170,9 @@ version and verify that a failed or cancelled write leaves both slots intact.
 ## Pass a state value
 
 Use this path when your application already owns the loop. Load just the
-graph and its weights. No inference metadata is required. In `stream_one_value`
-above, `decode.onnx` has tensor inputs `q` and `x`, state input `a`, tensor
+graph and its weights. No inference metadata is required. In the
+[`stream_one_value` test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/checkpoint_example.rs),
+`decode.onnx` has tensor inputs `q` and `x`, state input `a`, tensor
 output `z` and state output `a_out`. Here is the in-memory part of that
 example, with an explicit Native CPU provider.
 
@@ -398,6 +414,57 @@ directly. Exposing the computed lengths as an output preserves them
 and can require tensor execution. If binding fails, check K/V order
 and [how the graph computes valid lengths](architecture/STATE_OPERATORS.md#express-full-lengths-in-standard-onnx).
 Use an ordinary tensor session if the state transition cannot be proven.
+
+### Append through ONNX Attention and reuse the result
+
+Use this when the model has separate inputs for **past** and **new**
+keys and values. Run the [paged reader tests](#read-a-paged-history-from-onnx-attention) and look for
+`identity_past_appends_and_reuses_the_successor`. The example deliberately
+puts V before K in both public port lists.
+
+```text
+graph inputs  [z, q, x, k, v]            graph outputs [b, y, a]
+                       ┌──────────────┐
+x (past K) → Identity →│              │→ a (present K)
+z (past V) → Identity →│  Attention   │→ b (present V)
+q, k, v (new rows)    →│              │→ y (context)
+                       └──────────────┘
+```
+
+Use the [pool and provider setup](#read-a-paged-history-from-onnx-attention) above with this graph. Resolve
+IDs after loading the model. Bind the public past and present pairs in
+**K, V order** even when the exporter inserted `Identity` nodes. Only
+the new rows go in the tensor feeds. The names `bank` and `updated` are
+local to this session.
+
+```rust
+let binding = TensorKvBinding {
+    input: "bank",
+    past: [graph.inputs()[2], graph.inputs()[0]], // x, z
+    present: Some(("updated", [graph.outputs()[2], graph.outputs()[0]])), // a, b
+    owner,
+};
+let mut session = InvocationSession::from_tensor_kv(graph, weights, providers, &[binding])?;
+let empty = session.empty("bank")?;
+let q = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+let v = Tensor::from_f32(&q.shape, &[2., 4.])?;
+let first = session.invoke(&[("q", &q), ("k", &q), ("v", &v)], &[("bank", &empty)])?;
+let prior = first.state("updated")?;
+let second = session.invoke(&[("q", &q), ("k", &q), ("v", &q)], &[("bank", prior)])?;
+assert_eq!(second.tensor("y")?.to_vec_f32(), [1., 2.]);
+assert_eq!(prior.history()?.length, 1);
+assert_eq!(second.state("updated")?.history()?.length, 2);
+```
+
+Both queries and keys are zero. The second call gives equal weight to
+the first value `[2, 4]` and the new value `[0, 0]`. Reusing `empty`
+would give `[0, 0]`. You can also reuse `prior` to try another second row.
+
+| What you see | What to check |
+| --- | --- |
+| Session creation fails | Check the public port order. Every forwarded history field needs a standard `Identity` with matching FP32 shape and symbols. Keep the actual present outputs directly bound. |
+| `row_provider().is_some()` and `has_tensor_projection()` stays false | This example ran on pages. Keep passing the returned state directly. |
+| The graph also returns a copy of V | The `identity_tap_remains_an_observable_tensor` test retrieves that output with `out.tensor("values")?`. The session preserves it through tensor execution. Remove that output at export if you only need the context. |
 
 ## Share one history across query head counts
 

@@ -137,7 +137,7 @@ impl RowGroup {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let mut nodes = super::reader_extents(g, &contexts);
+        let mut nodes = super::reader_helpers(g, &contexts);
         // Only a proven score rule can own a KVRead. The graph-wide
         // coverage check rejects unused reads. A second stage or public
         // output needing any intermediate would claim the same nodes twice.
@@ -148,16 +148,16 @@ impl RowGroup {
         if nodes.iter().any(|&id| !claimed.insert(id)) {
             return None;
         }
-        // Only this group's private length helpers may also serve its mask.
-        let extent_count = nodes.len();
+        // Only this group's own reader helpers may also serve its mask.
+        let helper_count = nodes.len();
         for id in rule_nodes {
             if claimed.insert(id) {
                 nodes.push(id);
-            } else if !nodes[..extent_count].contains(&id) {
+            } else if !nodes[..helper_count].contains(&id) {
                 return None;
             }
         }
-        let rule_count = nodes.len() - extent_count;
+        let rule_count = nodes.len() - helper_count;
         let exports = self.successor.as_ref().map_or(&[][..], KvSource::ports);
         for &id in exports.iter().chain(&self.outputs) {
             let node = g.value(id).producer()?;

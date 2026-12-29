@@ -76,9 +76,9 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
         // Attention-25 can also append through its own past and present
         // slots. Preserve the original fused node and every output ID.
         if let (Some(pk), Some(pv), None) = (pk, pv, lengths)
-            && versions.resolve(g, [pk, pv])?
+            && let past = history_pair(g, [pk, pv], |_| {})
+            && versions.resolve(g, past)?
         {
-            let past = [pk, pv];
             let next = [nk?, nv?];
             // Past-based ONNX aligns queries with the first step key.
             // Native attention aligns their *ends*. These agree for U=T.
@@ -88,7 +88,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             versions.ops.push(reader);
             continue;
         }
-        let state = [k, v];
+        let state = history_pair(g, [k, v], |_| {});
         if !versions.resolve(g, state)? {
             continue;
         }
@@ -103,7 +103,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
                 None => alignment(g, query, k, KvAlignment::Start)?,
                 Some(id) if g.value(id).is_graph_input() => KvAlignment::External(id),
                 Some(_) => {
-                    let _ = full_lengths(g, n)?;
+                    let _ = full_lengths(g, n, state)?;
                     KvAlignment::End
                 }
             };
@@ -365,9 +365,59 @@ fn attention(
     })
 }
 
+// Follow only the history operands of a standard reader. An Identity
+// cannot add a shape constraint that would be lost on the row path.
+// Recognition and partitioning both run after the DAG check.
+fn history_pair(g: &Graph, pair: Pair, mut visit: impl FnMut(NodeId)) -> Pair {
+    pair.map(|mut field| {
+        while let Some(id) = g.value(field).producer() {
+            let node = g.node(id);
+            let [Some(input)] = node.inputs() else { break };
+            let alias = g.value(field);
+            if node.op_type != "Identity"
+                || !standard_output(node, field)
+                || !node.attributes.is_empty()
+                || alias.is_graph_input()
+                || g.is_initializer(field)
+                || alias.tensor_dtype() != Some(DataType::Float32)
+                || g.value(*input).tensor_dtype() != alias.tensor_dtype()
+                || alias.tensor_shape().is_none()
+                || alias.tensor_shape() != g.value(*input).tensor_shape()
+            {
+                break;
+            }
+            visit(id);
+            field = *input;
+        }
+        field
+    })
+}
+
+/// Account for helpers of an already proven tensor reader. With fused
+/// append, K and V are the new rows and must remain ordinary operands.
+pub(super) fn reader_helpers(g: &Graph, n: &Node, mut visit: impl FnMut(NodeId)) {
+    if n.op_type != "Attention" {
+        return;
+    }
+    match attention_ports(n.inputs()) {
+        Some([_, _, _, _, Some(k), Some(v), None]) => {
+            history_pair(g, [k, v], visit);
+        }
+        Some([_, Some(k), Some(v), _, None, None, lengths]) => {
+            let state = history_pair(g, [k, v], &mut visit);
+            if lengths.is_some()
+                && let Some(nodes) = full_lengths(g, n, state)
+            {
+                nodes.for_each(visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Only the full-length vector for this version proves end alignment.
 /// Binding enforces B across Q/K/V and L across K/V. Query length can differ.
-pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = NodeId>> {
+fn full_lengths(g: &Graph, n: &Node, state: Pair) -> Option<impl Iterator<Item = NodeId>> {
     let [
         Some(query),
         Some(key),
@@ -384,7 +434,7 @@ pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = N
     if g.value(*lengths).tensor_shape()?.as_slice() != [batch] {
         return None;
     }
-    let state = KvSource::Tensors([*key, *value]);
+    let field = |id| state.contains(&id) || [*key, *value].contains(&id);
     let (length, expansion) =
         if let Some(expand) = derived_producer(g, *lengths, "Expand", DataType::Int64) {
             let [Some(l), Some(b)] = g.node(expand).inputs() else {
@@ -393,7 +443,7 @@ pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = N
             let target = extent::vector(g, *b)?;
             if !g.node(expand).attributes.is_empty()
                 || (target.start, target.end) != (0, 1)
-                || !(target.source == *query || extent::history_field(g, target.source, state))
+                || !(target.source == *query || field(target.source))
             {
                 return None;
             }
@@ -404,7 +454,7 @@ pub(super) fn full_lengths(g: &Graph, n: &Node) -> Option<impl Iterator<Item = N
             (batch == Dim::Static(1)).then_some(())?;
             (extent::vector(g, *lengths)?, None)
         };
-    if (length.start, length.end) != (2, 3) || !extent::history_field(g, length.source, state) {
+    if (length.start, length.end) != (2, 3) || !field(length.source) {
         return None;
     }
     Some(
