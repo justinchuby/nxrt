@@ -1354,15 +1354,20 @@ fn cached_replicas_preserve_order_across_waves() {
     use std::{num::NonZeroUsize, sync::Arc};
     let mut cache = AneProgramCache::default();
     let graph = Arc::new(projected_keys(128, 4, 16));
+    let primary = cache
+        .prepare(&graph, NonZeroUsize::MIN)
+        .unwrap()
+        .primary_output_address();
     let shape = [1, 128, 64];
     let dst = [1, 4, 16, 128];
     let xs = compute_contiguous_strides(&shape).unwrap();
     let ys = compute_contiguous_strides(&dst).unwrap();
-    for (count, spacing) in [(1, 0), (2, 0), (2, 250)] {
+    for (count, spacing) in [(1, 0), (2, 0), (2, 250), (1, 0), (usize::MAX, 0)] {
         let count = NonZeroUsize::new(count).unwrap();
         let slots = cache.prepare(&graph, count).unwrap().concurrency();
         assert_eq!(slots, count.min(crate::engine_count().unwrap()).get());
         let program = cache.prepare(&graph.clone(), count).unwrap();
+        assert_eq!(program.primary_output_address(), primary);
         let data = [2f32, 4., 6.].map(|x| vec![x; 8192]);
         let mut out = [(); 5].map(|_| vec![f32::NAN; 8192]);
         let inputs = [&data[0], &data[0], &data[1], &data[2], &data[0]].map(|x| {
@@ -1407,6 +1412,10 @@ fn cached_replicas_preserve_order_across_waves() {
         assert!(cache.prepare(&Arc::new(Graph::new()), count).is_err());
         assert_eq!(cache.prepare(&graph, count).unwrap().concurrency(), slots);
     }
+    let replacement = Arc::new(projected_keys(128, 4, 16));
+    cache.prepare(&replacement, NonZeroUsize::MIN).unwrap();
+    assert_eq!(Arc::strong_count(&graph), 1);
+    assert_eq!(Arc::strong_count(&replacement), 2);
 }
 
 #[test]

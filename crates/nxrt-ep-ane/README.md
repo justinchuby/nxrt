@@ -579,8 +579,10 @@ These commands time individual components. For repeated FP32 calls with
 FP16 compute, keep one `AneProgramCache` per component. Call
 `cache.prepare(&graph, requested)?` with the same `Arc<Graph>` and nonzero
 lane count to reuse compiled handles and IOSurfaces within the process.
-A different graph allocation or lane request replaces that single entry
-after successful compilation. All lanes share one compiled model and its
+Changing the lane count reuses the compiled graph and retained lanes.
+Growth allocates only the extra output surfaces up front. Shrinking releases
+surplus lanes. A different graph allocation replaces the entry only after
+successful preparation. All lanes share one compiled model and its
 weights. Each lane binds independent output surfaces. A wave submits
 asynchronous requests and waits for every accepted request before returning.
 
