@@ -6041,12 +6041,25 @@ fn add_i64(g: &mut nxrt_ir::Graph, vals: &[i64]) -> nxrt_ir::ValueId {
     id
 }
 
+// Include a partially occupied final stripe and rotation across stripe boundaries.
+const RMS_ROTARY_SHAPES: [(usize, usize); 5] =
+    [(32, 16), (256, 128), (388, 264), (512, 128), (512, 504)];
+
 fn check_partial_rotary(device: Option<Device>) -> anyhow::Result<()> {
+    for (width, rotary) in RMS_ROTARY_SHAPES {
+        check_partial_rotary_shape(device.as_ref(), width, rotary)?;
+    }
+    Ok(())
+}
+
+fn check_partial_rotary_shape(
+    device: Option<&Device>,
+    width: usize,
+    rotary: usize,
+) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
     // RMSNormalization through singleton reshapes followed by partial split-half RoPE.
     let heads = 2usize;
-    let width = 32usize;
-    let rotary = 16usize;
     let half = rotary / 2;
     let eps = 1e-5_f32;
     let mut g = ir();
@@ -6188,17 +6201,17 @@ fn check_partial_rotary(device: Option<Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
-    let exec = crate::drift::graph::compile(&device, &g)?;
+    let exec = crate::drift::graph::compile(device, &g)?;
     let xv: Vec<f32> = (0..heads * width)
         .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
         .collect();
     let sv: Vec<f32> = (0..width).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
     let cv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.17).cos()).collect();
     let snv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.17).sin()).collect();
-    let bx = shared(&device, &xv)?;
-    let bs = shared(&device, &sv)?;
-    let bc = shared(&device, &cv)?;
-    let bsn = shared(&device, &snv)?;
+    let bx = shared(device, &xv)?;
+    let bs = shared(device, &sv)?;
+    let bc = shared(device, &cv)?;
+    let bsn = shared(device, &snv)?;
     let mut o_rot = device.allocate(heads * width * 4, true)?;
     device.execute(&[Dispatch {
         executable: &exec,
@@ -6632,6 +6645,17 @@ fn rms_rotary_fuses_query_and_key() -> anyhow::Result<()> {
 }
 
 fn check_rotary_pair(device: Option<Device>) -> anyhow::Result<()> {
+    for (width, rotary) in RMS_ROTARY_SHAPES {
+        check_rotary_pair_shape(device.as_ref(), width, rotary)?;
+    }
+    Ok(())
+}
+
+fn check_rotary_pair_shape(
+    device: Option<&Device>,
+    width: usize,
+    rotary: usize,
+) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
@@ -6649,7 +6673,7 @@ fn check_rotary_pair(device: Option<Device>) -> anyhow::Result<()> {
     };
 
     // Paired Q + K RMSNorm + RoPE sharing (cos, sin).
-    let (hq, hk, width, rotary) = (4usize, 2usize, 32usize, 16usize);
+    let (hq, hk) = (4usize, 2usize);
     let half = rotary / 2;
     let eps = 1e-5_f32;
     let mut gr = ir();
@@ -6782,7 +6806,7 @@ fn check_rotary_pair(device: Option<Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&gr);
     };
-    let exec_r = crate::drift::graph::compile(&device, &gr)?;
+    let exec_r = crate::drift::graph::compile(device, &gr)?;
     let xqv: Vec<f32> = (0..hq * width)
         .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
         .collect();
@@ -6793,12 +6817,12 @@ fn check_rotary_pair(device: Option<Device>) -> anyhow::Result<()> {
     let skv: Vec<f32> = (0..width).map(|i| 0.6 + (i % 7) as f32 * 0.08).collect();
     let cv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.19).cos()).collect();
     let snv: Vec<f32> = (0..rotary).map(|i| ((i as f32) * 0.19).sin()).collect();
-    let bxq = shared(&device, &xqv)?;
-    let bxk = shared(&device, &xkv)?;
-    let bsq = shared(&device, &sqv)?;
-    let bsk = shared(&device, &skv)?;
-    let bc = shared(&device, &cv)?;
-    let bsn = shared(&device, &snv)?;
+    let bxq = shared(device, &xqv)?;
+    let bxk = shared(device, &xkv)?;
+    let bsq = shared(device, &sqv)?;
+    let bsk = shared(device, &skv)?;
+    let bc = shared(device, &cv)?;
+    let bsn = shared(device, &snv)?;
     let mut out_q = device.allocate(hq * width * 4, true)?;
     let mut out_k = device.allocate(hk * width * 4, true)?;
     device.execute(&[Dispatch {
