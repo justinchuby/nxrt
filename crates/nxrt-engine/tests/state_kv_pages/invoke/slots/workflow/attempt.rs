@@ -174,6 +174,21 @@ fn spec() -> anyhow::Result<WorkflowSpec> {
     Ok(serde_json::from_value(w)?)
 }
 
+// Exhaust remaining headroom without depending on descriptor sizes.
+fn hold_headroom(
+    scope: &ProcessorAllocationScope,
+    budget: u64,
+) -> Vec<nxrt_engine::ProcessorExternalAdmission> {
+    (0..=budget.ilog2())
+        .rev()
+        .filter_map(|bit| {
+            scope
+                .reserve_external(1 << bit, nxrt_engine::ProcessorAllocationRole::Scratch)
+                .ok()
+        })
+        .collect()
+}
+
 fn program(owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
     bind_program(
         owner,
@@ -467,15 +482,7 @@ fn promote_complete_mixed_turns_one_edge_at_a_time() -> anyhow::Result<()> {
     }
     assert!(p.run_tensors(&mut root, PipelineTensors::new()).is_err());
     p.promote(&mut child, &leaf)?;
-    // Exhaust remaining headroom without depending on descriptor sizes.
-    let pressure: Vec<_> = (0..=budget.ilog2())
-        .rev()
-        .filter_map(|bit| {
-            scope
-                .reserve_external(1 << bit, nxrt_engine::ProcessorAllocationRole::Scratch)
-                .ok()
-        })
-        .collect();
+    let pressure = hold_headroom(&scope, budget);
     let error = p.promote(&mut root, &child).unwrap_err();
     assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
     assert_eq!((root.turn(), child.turn()), (1, 2));
@@ -582,14 +589,7 @@ fn promote_earlier_mixed_checkpoint_and_move_winner_under_pressure() -> anyhow::
     let grandchild = p.fork_for_promotion(&child)?;
     let stale = p.fork_for_promotion(&root)?.into_checkpoint()?;
     let live = store.live_page_counts()?;
-    let pressure: Vec<_> = (0..=budget.ilog2())
-        .rev()
-        .filter_map(|bit| {
-            scope
-                .reserve_external(1 << bit, nxrt_engine::ProcessorAllocationRole::Scratch)
-                .ok()
-        })
-        .collect();
+    let pressure = hold_headroom(&scope, budget);
     let error = p.promote(&mut root, &child).unwrap_err();
     assert!(format!("{error:#}").contains("Host headroom"), "{error:#}");
     p.promote_checkpoint(&mut root, child.into_checkpoint()?)?;
@@ -730,6 +730,156 @@ fn mixed_attempt_selects_the_decision_turn() -> anyhow::Result<()> {
         drop(base);
         assert_eq!(store.live_page_counts()?, (0, 0));
     }
+    Ok(())
+}
+
+#[test]
+fn sparse_workflow_keeps_all_outputs_and_only_selected_workers() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    for (owner, pages) in [
+        (KvOwner::dense(12.try_into()?), 0),
+        (
+            KvOwner::with_store(12.try_into()?, Arc::new(store.clone())),
+            4,
+        ),
+    ] {
+        let budget = 8_u64 * 1024 * 1024;
+        let scope = ProcessorAllocationScope::standalone(budget);
+        let headroom = || {
+            hold_headroom(&scope, budget)
+                .iter()
+                .map(|grant| grant.bytes())
+                .sum::<u64>()
+        };
+        let mut p = bind_program(&owner, &spec()?, scope.clone())?;
+        let state = p.start(&[])?;
+        let deltas = [1., 2., 4., 8.];
+        let baseline = {
+            let mut branch = p.fork(&state)?;
+            let mut all = p.attempt(&mut branch, 4.try_into()?, GenerationControl::new())?;
+            for x in deltas {
+                all = all.advance(&mut p, step_inputs(Some(x), 1)?)?;
+            }
+            assert_eq!(store.live_page_counts()?.0, pages);
+            headroom()
+        };
+        assert_eq!(store.live_page_counts()?, (0, 0));
+
+        let one = NonZeroUsize::MIN;
+        let two = 2.try_into()?;
+        let four = 4.try_into()?;
+        for accept in [2, 4] {
+            let mut branch = p.fork(&state)?;
+            let attempt = p
+                .attempt(&mut branch, four, GenerationControl::new())?
+                .advance(&mut p, step_inputs(Some(1.), 1)?)?
+                .advance_replacing_tip(&mut p, step_inputs(Some(2.), 1)?)?
+                .advance(&mut p, step_inputs(Some(4.), 1)?)?
+                .advance_replacing_tip(&mut p, step_inputs(Some(8.), 1)?)?;
+            assert_eq!(attempt.turns(), 4);
+            assert!(attempt.retained_turns().eq([two, four]));
+            for (requested, expected) in [0, 0, 2, 2, 4, 4].into_iter().enumerate() {
+                assert_eq!(attempt.latest_retained_at_or_before(requested)?, expected);
+            }
+            assert_eq!(
+                words(attempt.inspect(one, "preview_draw")?.bytes),
+                BLOCKS[1]
+            );
+            // The paged store already shares the partial tails. Fewer
+            // retained workers free Host capacity at the same page count.
+            assert_eq!(store.live_page_counts()?.0, pages);
+            let free = headroom();
+            assert!(
+                free > baseline,
+                "Host headroom {free} vs all turns {baseline}"
+            );
+            let outputs = attempt.publish(accept.try_into()?)?;
+            assert_eq!(outputs.len(), accept);
+            for (i, out) in outputs.iter().enumerate() {
+                check_output(out, &deltas[..=i], i + 1)?;
+            }
+            history(&branch, &[1., 3., 7., 15.][..accept])?;
+            let next = p.run_tensors(&mut branch, step_inputs(Some(3.), 1)?)?;
+            let mut expected = deltas[..accept].to_vec();
+            expected.push(3.);
+            check_output(&next, &expected, accept + 1)?;
+        }
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let mut p = program(&owner)?;
+    let mut state = p.start(&[])?;
+    let limit = 3.try_into()?;
+    let one = NonZeroUsize::MIN;
+    let two = 2.try_into()?;
+    let empty = p.attempt(&mut state, limit, GenerationControl::new())?;
+    assert_eq!(empty.latest_retained_at_or_before(1)?, 0);
+    assert_eq!(empty.retained_turns().len(), 0);
+    let error = empty.inspect(one, "score").err().unwrap();
+    assert!(
+        error.to_string().contains("advance the workflow first"),
+        "{error:#}"
+    );
+    let error = empty
+        .advance_replacing_tip(&mut p, step_inputs(Some(1.), 1)?)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("start with advance"),
+        "{error:#}"
+    );
+    fn staged<'a>(
+        p: &mut ManagedWorkflow,
+        state: &'a mut ManagedWorkflowState,
+        control: GenerationControl,
+    ) -> anyhow::Result<nxrt_engine::managed::WorkflowAttempt<'a>> {
+        p.attempt(state, 3.try_into()?, control)?
+            .advance(p, step_inputs(Some(1.), 1)?)?
+            .advance(p, step_inputs(Some(2.), 1)?)?
+            .advance_replacing_tip(p, step_inputs(Some(3.), 1)?)
+    }
+    let error = staged(&mut p, &mut state, GenerationControl::new())?
+        .rewind(2)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("retained_turns"), "{error:#}");
+    assert!(
+        staged(&mut p, &mut state, GenerationControl::new())?
+            .publish(two)
+            .is_err()
+    );
+    assert!(
+        staged(&mut p, &mut state, GenerationControl::new())?
+            .advance_replacing_tip(&mut p, step_inputs(None, 1)?)
+            .is_err()
+    );
+    let control = GenerationControl::new();
+    let attempt = staged(&mut p, &mut state, control.clone())?;
+    assert!(control.cancel());
+    assert!(attempt.latest_retained_at_or_before(2).is_err());
+    assert!(attempt.publish(limit).is_err());
+    assert_eq!(state.turn(), 0);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+
+    let attempt = staged(&mut p, &mut state, GenerationControl::new())?;
+    assert!(attempt.retained_turns().eq([one, limit]));
+    let cut = attempt.latest_retained_at_or_before(2)?;
+    assert_eq!(cut, 1);
+    let retry = attempt.rewind(cut)?;
+    assert_eq!(retry.turns(), 1);
+    assert!(retry.inspect(two, "score").is_err());
+    let out = retry
+        .advance(&mut p, step_inputs(Some(9.), 1)?)?
+        .publish(two)?;
+    assert_eq!(out.len(), 2);
+    check_output(&out[1], &[1., 9.], 2)?;
+    history(&state, &[1., 10.])?;
     Ok(())
 }
 
@@ -964,6 +1114,33 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
     assert_eq!(state.turn(), 1);
     history(&state, &[1.])?;
     drop(a.fork_for_replay(&state, &old)?);
+
+    // Rolling a destination worker retains the move even after its first
+    // state is gone. Reject the source program before mutating that worker.
+    let mut rolling = a.fork_for_promotion(&parent)?;
+    let source_pin = a.checkpoint(&rolling)?;
+    assert!(
+        a.attempt(&mut rolling, two, GenerationControl::new())?
+            .advance_resumed(&mut b, step_inputs(Some(2.), 1)?, budget)?
+            .advance_replacing_tip(&mut a, step_inputs(Some(3.), 1)?)
+            .is_err()
+    );
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+    drop(a.fork_for_replay(&rolling, &source_pin)?);
+    let out = a
+        .attempt(&mut rolling, two, GenerationControl::new())?
+        .advance_resumed(&mut b, step_inputs(Some(2.), 1)?, budget)?
+        .advance_replacing_tip(&mut b, step_inputs(Some(3.), 1)?)?
+        .publish(two)?;
+    assert_eq!(out.len(), 2);
+    check_output(&out[0], &[1., 2.], 2)?;
+    check_output(&out[1], &[1., 2., 3.], 3)?;
+    assert!(a.fork(&rolling).is_err());
+    assert!(b.fork_for_replay(&rolling, &source_pin).is_err());
+    assert!(a.promote(&mut parent, &rolling).is_err());
+    history(&rolling, &[1., 3., 6.])?;
+    drop(rolling);
+    assert_eq!(pb.live_page_counts()?, (0, 0));
 
     // Returning to the parent discards the provisional executor too.
     let rewound = a
