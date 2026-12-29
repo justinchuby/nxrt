@@ -54,6 +54,7 @@ the example controls on the selected model, above its raw tensor details.
 | [Image generation](catalog/README.md#image-generation) | Download Kolam Kala. Generate a pattern, step forward, then return to the same seed. |
 | [Foreground segmentation](catalog/README.md#foreground-segmentation) | Download U²-Net. Segment the sample or choose a photo. Switch among overlay, mask and original. |
 | [Text to speech](catalog/README.md#english-text-to-speech) | Choose a 256 MiB model limit. Download the noncommercial MMS voice, synthesize a short English sentence, then play or replay it. |
+| [Continuous multilingual captions](catalog/README.md#continuous-multilingual-captions) | Set the model limit to 1024 MiB. Download Starling, then stream the three-language sample or speak into the microphone. |
 | [Speech recognition](catalog/README.md#english-speech) | Download NeMo. Transcribe the English sample, then try an audio file. |
 | [Photo classification](catalog/README.md#two-stage-image-inference) | Download MobileNetV2. Classify the sample or choose a photo. |
 | Text generation | Download TinyStories and its tokenizer. Continue a story from a prompt, a photo label or a transcript. |
@@ -865,6 +866,13 @@ be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 
 ### Streaming speech checks
+
+For Starling, select `PlaygroundUITests/PlaygroundUITests/testMultilingualCaptions`
+or Android `PlaygroundTest#multilingualCaptions` with `liveHub=true` on an empty
+Playground install. Allow about 340 MB for the download. Both tests check for
+Chinese before the stream ends, English and Japanese in the completed transcript,
+then restart, finish early and remove the install. They use paced PCM without
+microphone access. See the [hardware checklist](catalog/README.md#continuous-multilingual-captions).
 
 On iOS, add `-only-testing:PlaygroundUITests/PlaygroundUITests/testStreamSpeech`
 to the simulator UI command above. It uses a Debug-only permission denial

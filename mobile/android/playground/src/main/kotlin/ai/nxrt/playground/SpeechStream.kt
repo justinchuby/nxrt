@@ -37,7 +37,9 @@ internal fun speechWindows(read: suspend (FloatArray, Int, Int) -> Int) = flow {
     emit(SpeechWindow(samples.copyOf(count), true))
 }
 
-private fun Context.microphone(finish: Deferred<Unit>, ready: () -> Unit) = flow {
+internal fun <T> Context.microphone(finish: Deferred<Unit>, ready: () -> Unit,
+    windows: (suspend (FloatArray, Int, Int) -> Int) -> Flow<T>
+) = flow {
     currentCoroutineContext().ensureActive()
     check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
         "Allow microphone access in Settings or choose a WAV."
@@ -53,8 +55,8 @@ private fun Context.microphone(finish: Deferred<Unit>, ready: () -> Unit) = flow
         check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Cannot start microphone." }
         withContext(Dispatchers.Main.immediate) { ready() }
         val block = ShortArray(1600)
-        val deadline = SystemClock.elapsedRealtime() + 12000
-        emitAll(speechWindows { samples, offset, size ->
+        var deadline = SystemClock.elapsedRealtime() + 3000
+        emitAll(windows read@{ samples, offset, size ->
             while (!finish.isCompleted) {
                 currentCoroutineContext().ensureActive()
                 check(SystemClock.elapsedRealtime() < deadline) { "Microphone timed out. Check audio input and retry." }
@@ -62,7 +64,8 @@ private fun Context.microphone(finish: Deferred<Unit>, ready: () -> Unit) = flow
                 check(n >= 0) { "Microphone interrupted. Check audio input and retry." }
                 if (n > 0) {
                     for (i in 0 until n) samples[offset + i] = block[i] / 32768f
-                    return@speechWindows n
+                    deadline = SystemClock.elapsedRealtime() + 3000
+                    return@read n
                 }
                 delay(20)
             }
@@ -99,7 +102,7 @@ internal suspend fun Context.streamSpeech(pin: HubArtifact, root: File, host: Ho
                         val audio = sampleStream(finish)
                         withContext(Dispatchers.Main.immediate) { ready() }
                         audio
-                    } else microphone(finish, ready)
+                    } else microphone(finish, ready, ::speechWindows)
                     source.flowOn(Dispatchers.IO).conflate().collect { window ->
                         ensureActive()
                         val count = window.samples.size

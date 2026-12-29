@@ -66,7 +66,7 @@ internal class Downloads(private val directory: File, private val source: (HubAr
         val file = File(root, record)
         check(!Files.isSymbolicLink(file.toPath()) && file.isFile && file.length() in 1..131072L)
         val json = JSONArray(file.readText())
-        check(json.length() in 1..2)
+        check(json.length() in 1..64)
         val files = List(json.length()) { HubArtifact(json.getString(it), ceiling) }
         checkBudget(files, ceiling)
         check(stage(files.first()) == root)
@@ -87,7 +87,6 @@ internal class Downloads(private val directory: File, private val source: (HubAr
 
     suspend fun install(pin: HubArtifact, companions: List<HubArtifact>, budget: Long = limit, progress: (Long, Long) -> Unit): File {
         val files = listOf(pin) + companions
-        require(files.size <= 2)
         checkBudget(files, budget)
         val selection = HubSelection(pin, companions, budget)
         val root = stage(pin)

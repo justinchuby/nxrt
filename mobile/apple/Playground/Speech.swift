@@ -44,14 +44,14 @@ enum Speech {
     return url
   }
 
-  static func waveform(_ url: URL) throws -> Tensor {
+  static func waveform(_ url: URL, maxFrames: Int64 = 160_000) throws -> Tensor {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
     let format = file.fileFormat
     guard format.sampleRate == 16_000, format.channelCount == 1,
           format.commonFormat == .pcmFormatInt16,
-          (1600...160_000).contains(file.length),
+          file.length >= 1600, file.length <= maxFrames,
           let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
     else { throw SpeechError.audio }
     try file.read(into: buffer)
@@ -120,7 +120,7 @@ enum Speech {
 
 enum SpeechControl {
   case preparing
-  case active(@Sendable () -> Void)
+  case active(String, @Sendable () -> Void, captions: String = "")
   case finishing
 }
 
@@ -203,7 +203,7 @@ struct SpeechLab: View {
         control = .preparing
         try await SpeechStream.run(sample: sample, pin: pin, root: root, admission: admission) { finish in
           guard !Task.isCancelled else { return }
-          control = .active(finish)
+          control = .active("Finish utterance", finish)
           draft = sample ? "Streaming sample…" : "Listening…"
         } update: { text, samples, final in
           guard !Task.isCancelled else { return }

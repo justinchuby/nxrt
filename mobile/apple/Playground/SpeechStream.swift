@@ -38,11 +38,11 @@ struct SpeechWindow: Sendable {
 
 // The converter pulls synchronously on one worker. End the finite input
 // explicitly so it can flush its resampling filter at the end of the clip.
-private final class ConverterInput: @unchecked Sendable {
+final class ConverterInput: @unchecked Sendable {
   private var buffer: AVAudioPCMBuffer?
   init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
-  func take(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-    status.pointee = buffer == nil ? .endOfStream : .haveData
+  func take(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>, end: AVAudioConverterInputStatus = .endOfStream) -> AVAudioBuffer? {
+    status.pointee = buffer == nil ? end : .haveData
     defer { buffer = nil }
     return buffer
   }
@@ -98,21 +98,34 @@ enum SpeechStream {
   }
 
   private static func capture(sample: Bool, ready: Ready, into windows: Windows.Continuation) async throws {
+    let pcm = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
+    try await input(pcm, ready: ready, continuous: false) { blocks, rate in
+      try await collect(blocks, rate: rate, into: windows)
+    }
+  }
+
+  static func input(_ sample: [Float]?, ready: Ready, continuous: Bool,
+                    consume: (Blocks, Int) async throws -> Void) async throws {
     let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(64))
     defer { writer.finish() }
-    if sample {
-      let pcm = try Speech.waveform(Speech.resource("brother.wav")).floats()
+    if let pcm = sample {
       await ready { writer.finish() }
       let playback = Task {
         for start in stride(from: 0, to: pcm.count, by: 1600) {
           let end = min(start + 1600, pcm.count)
           try await Task.sleep(for: .milliseconds((end - start) / 16))
-          if case .terminated = writer.yield(Array(pcm[start..<end])) { return }
+          switch writer.yield(Array(pcm[start..<end])) {
+          case .terminated: return
+          case .dropped:
+            writer.finish(throwing: LabError("Sample backlog exceeded. Close other tasks and retry."))
+            return
+          default: break
+          }
         }
         writer.finish()
       }
       defer { playback.cancel() }
-      try await collect(blocks, rate: 16_000, into: windows)
+      try await consume(blocks, 16_000)
       return
     }
 
@@ -149,12 +162,16 @@ enum SpeechStream {
     try Task.checkCancellation()
     try engine.start()
     await ready { writer.finish() }
+    if continuous {
+      try await consume(blocks, rate)
+      return
+    }
     let timeout = Task {
       try await Task.sleep(for: .seconds(12))
       writer.finish(throwing: LabError("Microphone timed out. Check audio input and retry."))
     }
     defer { timeout.cancel() }
-    try await collect(blocks, rate: rate, into: windows)
+    try await consume(blocks, rate)
   }
 
   static func run(sample: Bool, pin: HubArtifact, root: URL, admission: HostAdmission,

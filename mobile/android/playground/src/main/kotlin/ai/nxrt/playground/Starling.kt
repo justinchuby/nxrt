@@ -1,0 +1,222 @@
+package ai.nxrt.playground
+
+import ai.nxrt.HostAdmission
+import ai.nxrt.HubSelection
+import ai.nxrt.Session
+import ai.nxrt.Tensor
+import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.material3.*
+import androidx.compose.ui.Modifier
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.*
+import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+// The pinned encoder advances 32 frames per call and reads 13 more for lookahead.
+// Keep the overlap, including the 25 ms analysis window. Never conflate PCM.
+internal class CaptionWindows {
+    private val pcm = FloatArray(7440)
+    private var filled = 120
+    private var first = true
+
+    suspend fun push(block: FloatArray, consume: suspend (FloatArray) -> Unit) {
+        var offset = 0
+        while (offset < block.size) {
+            val n = minOf(pcm.size - filled, block.size - offset)
+            block.copyInto(pcm, filled, offset, offset + n)
+            filled += n
+            offset += n
+            if (filled == pcm.size) {
+                if (first) {
+                    for (i in 0 until 120) pcm[i] = pcm[239 - i]
+                    first = false
+                }
+                consume(pcm)
+                pcm.copyInto(pcm, 0, 5120)
+                filled -= 5120
+            }
+        }
+    }
+}
+
+private class Starling(private val features: Session, private val encoder: Session,
+                       private val decoder: Session, private val joiner: Session, private val tokens: List<String>) {
+    private val signature = encoder.signature()
+    private val outputs = signature.outputs.map { it.name }
+    private val state = signature.inputs.filter { it.name != "x" }.associate { port ->
+        val dims = requireNotNull(port.shape).map { if (it < 0) 1L else it }.toLongArray()
+        val width = if (port.dtype == 7) 8 else 4
+        port.name to Tensor(port.dtype, dims, ByteArray(dims.fold(width) { n, d -> Math.multiplyExact(n, d.toInt()) }))
+    }.toMutableMap()
+
+    private var last = 0L
+    private fun decode(previous: Long, current: Long) =
+        decoder.run(mapOf("y" to Tensor.longs(longArrayOf(1, 2), longArrayOf(previous, current))),
+            listOf("decoder_out")).getValue("decoder_out")
+    private var prediction = decode(-1, 0)
+    private var blanks = 0
+    private var text = ""
+
+    suspend fun step(block: FloatArray): String {
+        currentCoroutineContext().ensureActive()
+        val x = features.run(mapOf("pcm" to Tensor.floats(longArrayOf(7440), block)), listOf("x"))
+        val result = encoder.run(state + x, outputs)
+        for (key in state.keys) state[key] = result.getValue("new_$key")
+        val frames = result.getValue("encoder_out").toFloatArray()
+        require(frames.size == 8 * 512) { "Unexpected Starling encoder width. Reinstall the model." }
+        for (i in frames.indices step 512) {
+            currentCoroutineContext().ensureActive()
+            val frame = Tensor.floats(longArrayOf(1, 512), frames.copyOfRange(i, i + 512))
+            val scores = joiner.run(mapOf("encoder_out" to frame, "decoder_out" to prediction),
+                listOf("logit")).getValue("logit").toFloatArray()
+            require(scores.size == tokens.size) { "Starling vocabulary mismatch. Reinstall the model." }
+            var best = 0
+            for (j in scores.indices) if (scores[j] > scores[best]) best = j
+            if (best == 0 || best == 10) {
+                if (blanks < 30) blanks++
+                continue
+            }
+            prediction = decode(last, best.toLong())
+            last = best.toLong()
+            if (best > 10) {
+                if (blanks >= 30 && text.isNotBlank()) text += "\n"
+                val piece = tokens[best].replace('▁', ' ')
+                text = (text + if (text.isEmpty() || text.endsWith('\n')) piece.trimStart() else piece).takeLast(1600)
+                blanks = 0
+            }
+        }
+        return text
+    }
+}
+
+private fun captureBlocks(read: suspend (FloatArray, Int, Int) -> Int) = flow {
+    while (true) {
+        val block = FloatArray(1600)
+        val n = read(block, 0, block.size)
+        if (n == 0) break
+        // Stop before a stalled consumer can silently exhaust the one-second recorder buffer.
+        val start = kotlin.time.TimeSource.Monotonic.markNow()
+        emit(block.copyOf(n))
+        check(start.elapsedNow().inWholeMilliseconds < 800) { "Audio input overrun. Try again." }
+    }
+}
+
+private suspend fun Context.captions(selection: HubSelection, root: File, host: HostAdmission, sample: Boolean,
+                                     stop: Deferred<Unit>, ready: () -> Unit, update: (String) -> Unit) {
+    Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
+        withContext(worker) {
+            val files = selection.open(root)
+            fun open(i: Int) = Session.open(files[i].absolutePath, maxLoadBytes = selection.files[i].bytes, admission = host)
+            // Exclude the 16 trailing disambiguation symbols from the joiner vocabulary.
+            val tokens = files[3].readLines().take(16000).map { it.substringBeforeLast(' ') }
+            withFeatures(host, "starling_features.onnx.textproto") { features ->
+                open(0).use { encoder -> open(1).use { decoder -> open(2).use { joiner ->
+                    val model = Starling(features, encoder, decoder, joiner, tokens)
+                    val windows = CaptionWindows()
+                    var previous = ""
+                    suspend fun consume(block: FloatArray) {
+                        val text = model.step(block)
+                        if (text != previous) {
+                            previous = text
+                            withContext(Dispatchers.Main.immediate) { update(text) }
+                        }
+                    }
+                    if (sample) {
+                        withContext(Dispatchers.Main.immediate) { ready() }
+                        val clock = kotlin.time.TimeSource.Monotonic.markNow()
+                        var sent = 0
+                        samples@ for (file in files.drop(4)) {
+                            val pcm = waveform(null, file).toFloatArray() + FloatArray(32000)
+                            for (start in pcm.indices step 1600) {
+                                if (stop.isCompleted) break@samples
+                                val end = minOf(start + 1600, pcm.size)
+                                sent += end - start
+                                delay(sent / 16L - clock.elapsedNow().inWholeMilliseconds)
+                                windows.push(pcm.copyOfRange(start, end), ::consume)
+                            }
+                        }
+                    } else {
+                        microphone(stop, ready, ::captureBlocks).flowOn(Dispatchers.IO).buffer(20).collect {
+                            windows.push(it, ::consume)
+                        }
+                    }
+                    windows.push(FloatArray(16000), ::consume)
+                } } }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun StarlingLab(selection: HubSelection, root: File, lifecycle: Lifecycle, idle: Boolean,
+                         start: (suspend () -> Unit) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
+    var text by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    var stop by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) job?.cancel()
+            if (event == Lifecycle.Event.ON_STOP) { text = ""; status = "" }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer); job?.cancel() }
+    }
+    fun begin(sample: Boolean) {
+        start {
+            job = currentCoroutineContext().job
+            text = ""
+            status = "Preparing captions…"
+            val finish = CompletableDeferred<Unit>()
+            try {
+                lifecycle.withResumed { Unit }
+                context.captions(selection, root, host, sample, finish, {
+                    stop = finish
+                    status = if (sample) "Streaming Chinese, English and Japanese…" else "Listening…"
+                }) { text = it }
+                status = if (text.isBlank()) "No speech detected" else "Captions complete"
+            } catch (error: Throwable) {
+                status = ""
+                throw error
+            } finally {
+                stop = null
+                job = null
+            }
+        }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) begin(false)
+        else status = "Allow microphone access in Settings or stream the sample."
+    }
+    Text("Continuous captions · Starling", style = MaterialTheme.typography.titleMedium)
+    if (job == null) Text("Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.")
+    if (job == null) {
+        Button({ begin(true) }, enabled = idle) { Text("Stream three languages") }
+        OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
+            Text("Start continuous captions")
+        }
+    }
+    stop?.let { signal ->
+        Button({ signal.complete(Unit); stop = null; status = "Finishing…" }) { Text("Finish captions") }
+    }
+    if (status.isNotEmpty()) Text(status)
+    if (text.isNotEmpty()) {
+        val captions = remember { BringIntoViewRequester() }
+        Text(if (job == null) text else text.takeLast(200), modifier = Modifier.bringIntoViewRequester(captions))
+        LaunchedEffect(text) {
+            if (job != null) {
+                withFrameNanos { }
+                captions.bringIntoView()
+            }
+        }
+    }
+}
