@@ -11,7 +11,6 @@ import ai.nxrt.HubModel
 import ai.nxrt.HubSnapshot
 import ai.nxrt.ModelDeclaration
 import ai.nxrt.ModelPort
-import ai.nxrt.ModelSignature
 import ai.nxrt.Session
 import ai.nxrt.SessionDiagnostics
 import ai.nxrt.Tensor
@@ -34,8 +33,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import java.io.File
 import java.util.UUID
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.*
@@ -221,49 +218,15 @@ private class Library(private val context: Context) {
 }
 
 private fun label(port: ModelPort): String {
-    val type = if (port.dtype == 1) "Float32" else "ONNX type ${port.dtype}"
+    val type = EditorType.from(port.dtype)?.name ?: "ONNX type ${port.dtype}"
     val shape = port.shape?.joinToString(" × ") { if (it < 0) "s${-it}" else it.toString() }
         ?.ifEmpty { "scalar" } ?: "unknown rank"
     return "${port.name} · $type · $shape"
 }
 
-internal fun feeds(signature: ModelSignature, edits: Map<String, String>, firstAxis: String = "1"): Map<String, Tensor> {
-    var remaining = 1_000_000L
-    return signature.inputs.associate { port ->
-        val declared = port.shape
-        require(port.dtype == 1 && declared != null && declared.drop(1).all { it >= 0 }) {
-            "Use Float32 inputs with fixed dimensions after the first axis for ${port.name}."
-        }
-        val shape = declared.map { dim ->
-            if (dim >= 0) dim else firstAxis.toLongOrNull()?.takeIf { it in 1..1_000_000L }
-                ?: error("Enter a first axis size between 1 and 1000000.")
-        }
-        var count = 1L
-        for (n in shape) {
-            require(n == 0L || count <= remaining / n) { "The editor accepts one million elements total." }
-            count *= n
-        }
-        require(count <= remaining) { "Too many input values. Choose a smaller graph." }
-        remaining -= count
-        val text = edits[port.name].orEmpty().trim()
-        val values = if (text.isEmpty()) FloatArray(count.toInt()) else {
-            val parts = text.split(',')
-            require(parts.size.toLong() == count) { "Enter $count numbers for ${port.name}." }
-            FloatArray(parts.size) { i ->
-                parts[i].trim().toFloatOrNull()?.takeIf { it.isFinite() }
-                    ?: error("Enter finite numbers separated by commas for ${port.name}.")
-            }
-        }
-        port.name to Tensor.floats(shape.toLongArray(), values)
-    }
-}
-
 private fun preview(outputs: Map<String, Tensor>): String = outputs.entries.joinToString("\n") { (name, tensor) ->
     val info = "$name · ${tensor.shape.contentToString()} · ${tensor.data.size} bytes"
-    if (tensor.dtype != 1) info else {
-        val buffer = ByteBuffer.wrap(tensor.data).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-        info + "\n" + List(minOf(buffer.remaining(), 8)) { buffer.get() }.joinToString()
-    }
+    EditorType.from(tensor.dtype)?.let { info + "\n" + it.preview(tensor.data) } ?: info
 }
 
 // Only this allowlisted payload can reach the system share sheet.
@@ -363,9 +326,8 @@ internal fun Models(lifecycle: Lifecycle) {
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
-    var firstAxis by remember { mutableStateOf("1") }
+    val dimensions = remember { mutableStateMapOf<Long, String>() }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
-    var ports by remember { mutableStateOf<ModelSignature?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
     DisposableEffect(lifecycle) {
@@ -380,10 +342,9 @@ internal fun Models(lifecycle: Lifecycle) {
     fun select(entry: Entry?) {
         selectedEntry = entry
         weights = null
-        firstAxis = "1"
+        dimensions.clear()
         plan = null
         declaration = null
-        ports = null
         edits.clear()
         message = null
         result = null
@@ -439,14 +400,13 @@ internal fun Models(lifecycle: Lifecycle) {
         if (mode == Inspection.Source) {
             val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
             declaration = source
-            ports = source.signature
             return@start
         }
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
         val placement = policy.second
         val inputs = edits.toMap()
-        val axis = firstAxis
-        val (signature, text, stats) = withContext(Dispatchers.Default) {
+        val sizes = dimensions.toMap()
+        val (text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
             ensureActive()
             val before = if (measure) HostConditions(context, host) else null
@@ -454,10 +414,10 @@ internal fun Models(lifecycle: Lifecycle) {
                 ensureActive()
                 val evidence = session.preparationReport()
                 if (mode == Inspection.Placement) {
-                    return@use Triple(source.signature, evidence.summary, null)
+                    return@use Pair(evidence.summary, null)
                 }
                 val signature = source.usingDefaults(evidence.signature)
-                val tensors = feeds(signature, inputs, axis)
+                val tensors = feeds(source.signature, signature, inputs, sizes)
                 val names = signature.outputs.map { it.name }
                 val samples = mutableListOf<Long>()
                 var last: SessionDiagnostics? = null
@@ -474,12 +434,11 @@ internal fun Models(lifecycle: Lifecycle) {
                     }
                     if (index == count - 1) text = "${evidence.routeSummary}\n${preview(outputs)}"
                 }
-                Triple(signature, text, last?.let {
+                Pair(text, last?.let {
                     Measurement(it, samples, checkNotNull(before), HostConditions(context, host))
                 })
             }
         }
-        ports = signature
         result = text
         report = stats
     }
@@ -584,17 +543,17 @@ internal fun Models(lifecycle: Lifecycle) {
                 } else if (external > 0) Text("Local file needs external weights. Import from Hugging Face or choose a self-contained model.")
                 if (external == 0L && result == null) Text("Declarations only. Operator support and runtime memory remain unknown.")
             }
-            ports?.let { signature ->
+            declaration?.signature?.let { signature ->
                 Text("Inputs · leave blank for zeros", style = MaterialTheme.typography.titleMedium)
-                if (signature.inputs.any { (it.shape?.firstOrNull() ?: 0L) < 0 }) {
-                    OutlinedTextField(firstAxis, { firstAxis = it; result = null; report = null },
-                        label = { Text("Dynamic first axis") }, enabled = idle, singleLine = true)
+                editorSymbols(signature).forEach { dim ->
+                    OutlinedTextField(dimensions[dim] ?: "1", { dimensions[dim] = it; result = null; report = null },
+                        label = { Text("Size s${-dim}") }, enabled = idle, singleLine = true)
                 }
                 signature.inputs.forEach { port ->
                     Text(label(port) + if (port.hasInitializer == true) " · initializer" else "")
                     if (port.hasInitializer == true) return@forEach
                     OutlinedTextField(edits[port.name].orEmpty(), { edits[port.name] = it; result = null; report = null },
-                        label = { Text("Comma-separated floats") }, enabled = idle)
+                        label = { Text("Comma-separated values") }, enabled = idle)
                 }
                 Text("Outputs", style = MaterialTheme.typography.titleMedium)
                 signature.outputs.forEach { Text(label(it)) }

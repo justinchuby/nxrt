@@ -1,0 +1,23 @@
+ir_version: 14
+opset_import { version: 29 }
+graph {
+  name: "typed_feeds"
+  node { input: "ids" output: "out_ids" op_type: "Identity" }
+  node { input: "mask" output: "out_mask" op_type: "Identity" }
+  node { input: "lengths" output: "out_lengths" op_type: "Identity" }
+  node { input: "image" output: "out_image" op_type: "Identity" }
+  node { input: "delta" output: "out_delta" op_type: "Identity" }
+  node { input: "gain" output: "out_gain" op_type: "Identity" }
+  input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
+  input { name: "mask" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
+  input { name: "lengths" type { tensor_type { elem_type: 6 shape { dim { dim_param: "batch" } } } } }
+  input { name: "image" type { tensor_type { elem_type: 2 shape { dim { dim_param: "height" } dim { dim_value: 2 } } } } }
+  input { name: "delta" type { tensor_type { elem_type: 3 shape {  } } } }
+  input { name: "gain" type { tensor_type { elem_type: 1 shape {  } } } }
+  output { name: "out_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
+  output { name: "out_mask" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
+  output { name: "out_lengths" type { tensor_type { elem_type: 6 shape { dim { dim_param: "batch" } } } } }
+  output { name: "out_image" type { tensor_type { elem_type: 2 shape { dim { dim_param: "height" } dim { dim_value: 2 } } } } }
+  output { name: "out_delta" type { tensor_type { elem_type: 3 shape {  } } } }
+  output { name: "out_gain" type { tensor_type { elem_type: 1 shape {  } } } }
+}

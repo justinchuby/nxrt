@@ -208,51 +208,11 @@ private enum Library {
 }
 
 private func label(_ port: ModelPort) -> String {
-  let type = port.dataType == 1 ? "Float32" : "ONNX type \(port.dataType)"
+  let type = EditorType(rawValue: port.dataType)?.name ?? "ONNX type \(port.dataType)"
   let shape = port.shape.map { dims in
     dims.isEmpty ? "scalar" : dims.map { $0 < 0 ? "s\(-$0)" : String($0) }.joined(separator: " × ")
   } ?? "unknown rank"
   return "\(port.name) · \(type) · \(shape)"
-}
-
-private func feeds(_ signature: ModelSignature, _ edits: [String: String], _ firstAxis: String) throws -> [String: Tensor] {
-  var remaining: Int64 = 1_000_000
-  var tensors: [String: Tensor] = [:]
-  for port in signature.inputs {
-    guard port.dataType == 1, var shape = port.shape, shape.dropFirst().allSatisfy({ $0 >= 0 }) else {
-      throw LabError("Use Float32 inputs with fixed dimensions after the first axis for \(port.name).")
-    }
-    if let dim = shape.first, dim < 0 {
-      guard let n = Int64(firstAxis), (1...1_000_000).contains(n) else {
-        throw LabError("Enter a first dimension from 1 to 1000000.")
-      }
-      shape[0] = n
-    }
-    var count: Int64 = 1
-    for n in shape {
-      guard n == 0 || count <= remaining / n else {
-        throw LabError("Choose smaller inputs. The editor accepts one million elements total.")
-      }
-      count *= n
-    }
-    guard count <= remaining else { throw LabError("Too many input values. Choose a smaller graph.") }
-    remaining -= count
-    let text = edits[port.name, default: ""].trimmingCharacters(in: .whitespacesAndNewlines)
-    let values: [Float]
-    if text.isEmpty {
-      values = Array(repeating: 0, count: Int(count))
-    } else {
-      values = try text.split(separator: ",", omittingEmptySubsequences: false).map {
-        guard let f = Float($0.trimmingCharacters(in: .whitespacesAndNewlines)), f.isFinite else {
-          throw LabError("Enter finite numbers separated by commas for \(port.name).")
-        }
-        return f
-      }
-      guard values.count == count else { throw LabError("Enter \(count) numbers for \(port.name).") }
-    }
-    tensors[port.name] = Tensor(values, shape: shape)
-  }
-  return tensors
 }
 
 // A fixed-size, explicitly requested comparison. No URL, names, shapes or values.
@@ -355,9 +315,8 @@ struct Models: View {
   @State private var job: Task<Void, Never>?
   @State private var message: String?
   @State private var weights: HubGroup?
-  @State private var firstAxis = "1"
+  @State private var dimensions: [Int64: String] = [:]
   @State private var declaration: ModelDeclaration?
-  @State private var signature: ModelSignature?
   @State private var edits: [String: String] = [:]
   @State private var result: String?
 
@@ -621,11 +580,10 @@ struct Models: View {
   private func select(_ entry: Entry?) {
     selected = entry
     weights = nil
-    firstAxis = "1"
+    dimensions = [:]
     browser = nil
     hits = nil
     declaration = nil
-    signature = nil
     edits = [:]
     result = nil
     report = nil
@@ -716,17 +674,22 @@ struct Models: View {
         }
       }
     }
-    if let signature {
+    if let signature = declaration?.signature {
       Section("Inputs · leave blank for zeros") {
-        if signature.inputs.contains(where: { ($0.shape?.first ?? 0) < 0 }) {
-          TextField("Dynamic first axis", text: $firstAxis).keyboardType(.numberPad)
-            .onChange(of: firstAxis) { _ in result = nil; report = nil }
+        ForEach(editorSymbols(signature), id: \.self) { dim in
+          HStack {
+            Text("Size s\(-dim)")
+            TextField("Size s\(-dim)", text: Binding(
+              get: { dimensions[dim] ?? "1" },
+              set: { dimensions[dim] = $0; result = nil; report = nil }))
+              .keyboardType(.numberPad)
+          }
         }
         ForEach(signature.inputs.indices, id: \.self) { i in
           let port = signature.inputs[i]
           Text(label(port) + (port.hasInitializer == true ? " · initializer" : ""))
           if port.hasInitializer != true {
-            TextField("Comma-separated floats", text: Binding(
+            TextField("Comma-separated values", text: Binding(
               get: { edits[port.name, default: ""] },
               set: { edits[port.name] = $0; result = nil; report = nil }))
           }
@@ -775,7 +738,6 @@ struct Models: View {
     if mode == .source {
       let source = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
       declaration = source
-      signature = source.signature
       return
     }
     let before = measure ? try HostConditions(admission) : nil
@@ -790,8 +752,7 @@ struct Models: View {
         return
       }
       let ports = declaration.usingDefaults(evidence.signature)
-      signature = ports
-      let inputs = try feeds(ports, edits, firstAxis)
+      let inputs = try feeds(declaration.signature, ports, edits, dimensions)
       let names = ports.outputs.map(\.name)
       var outputs: [String: Tensor] = [:]
       var samples: [Int64] = []
@@ -810,10 +771,8 @@ struct Models: View {
       let previewText = try ports.outputs.map { port in
         guard let tensor = outputs[port.name] else { throw LabError("Missing output \(port.name).") }
         var text = "\(port.name) · \(tensor.shape) · \(tensor.bytes.count) bytes"
-        if tensor.dataType == 1 {
-          let head = Data(tensor.bytes.prefix(32))
-          let preview = Tensor(dataType: 1, shape: [Int64(head.count / 4)], bytes: head)
-          text += "\n" + (try preview.floats().map { String($0) }.joined(separator: ", "))
+        if let type = EditorType(rawValue: tensor.dataType) {
+          text += "\n" + type.preview(tensor.bytes)
         }
         return text
       }.joined(separator: "\n")
