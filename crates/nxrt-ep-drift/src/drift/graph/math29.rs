@@ -455,7 +455,7 @@ mod tests {
         g
     }
 
-    fn projected_gate(
+    pub(super) fn projected_gate(
         name: &str,
         dt: DataType,
         [rows, k, width]: [usize; 3],
@@ -591,6 +591,8 @@ mod tests {
             };
             for (name, biased, reverse, dims) in [
                 ("GeGLU", true, true, [128, 128, 64]),
+                ("GeGLU", true, true, [192, 256, 320]),
+                ("GeGLU", true, true, [137, 152, 132]),
                 ("SwiGLU", false, false, [128, 128, 64]),
                 ("GeGLU", false, false, [64, 136, 128]),
                 ("SwiGLU", true, true, [64, 136, 128]),
