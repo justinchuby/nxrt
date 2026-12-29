@@ -41,6 +41,7 @@ for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim; do
     cargo rustc "${cargo_args[@]}" -p nxrt-mobile-capi --features "$features" --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
     library="$target_dir/$target/$profile/libnxrt_mobile_capi.a"
     python3 scripts/verify_mobile_archive.py "$library" "$work/Headers" --features "$features"
+    python3 scripts/verify_apple_mobile.py "$library" --target "$target" --features "$features"
     args+=(-library "$library" -headers "$work/Headers")
 done
 xcodebuild -create-xcframework "${args[@]}" -output "$work/CNXRT.xcframework"
