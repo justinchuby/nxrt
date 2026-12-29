@@ -479,7 +479,10 @@ fn pruning_reuses_the_snapshot_budget_across_imports() -> anyhow::Result<()> {
     let version = state.version()?;
     let again = components.stage("populate", &state, &version, 2.try_into()?, &feeds)?;
     let again = components.advance("populate", again, &feeds)?;
+    let mut again = again;
     again.cancellation().cancel();
+    assert!(again.rewind(2.try_into()?).is_err());
+    assert!(again.rewind(1.try_into()?).is_err());
     assert!(again.slot_retention().is_err());
     assert!(again.earliest_retained_within(u64::MAX).is_err());
     assert!(
@@ -727,6 +730,152 @@ fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<
         assert_eq!(store.live_page_counts()?, baseline);
         drop((original, parent));
         assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn rewind_replaces_a_private_suffix_without_reusing_steps_or_credits() -> anyhow::Result<()> {
+    for mode in [Execution::Dense, Execution::Mixed, Execution::Paged] {
+        let store = pool(64)?;
+        let owner = if mode == Execution::Dense {
+            KvOwner::dense(12.try_into()?)
+        } else {
+            KvOwner::with_store(12.try_into()?, Arc::new(store.clone()))
+        };
+        let (mut components, state) = setup(&owner, mode, 1)?;
+        let serial = state.fork()?;
+        let base = state.snapshot()?;
+        let first = row(3.)?;
+        let extra = row(99.)?;
+        let corrected = row(-8.)?;
+        let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+        let one = [("q", &q), ("q2", &q), ("k", &first), ("v", &first)];
+        let mut attempt = components.stage(
+            "populate",
+            &state,
+            base.version(),
+            5.try_into()?,
+            &[("x", &first)],
+        )?;
+        attempt = components.advance("advance", attempt, &one)?;
+        let pins = attempt.retained_snapshots();
+        attempt = components.advance("advance", attempt, &one)?;
+        attempt = components.advance("populate", attempt, &[("x", &extra)])?;
+        let mut attempt = attempt.retain_steps(|step| step.get() != 3)?;
+        assert!(attempt.rewind(3.try_into()?).is_err());
+        assert_eq!(attempt.tip_step().get(), 4);
+        attempt.rewind(2.try_into()?)?;
+        assert_eq!(attempt.steps().get(), 4);
+        assert_eq!(attempt.tip_step().get(), 2);
+        assert_eq!(attempt.retained_snapshots(), pins);
+        assert!(attempt.retained_steps().map(|s| s.get()).eq([1, 2]));
+        assert!(attempt.inspect(4.try_into()?).is_err());
+        assert_eq!(
+            attempt
+                .latest_retained_at_or_before(4.try_into()?)?
+                .unwrap()
+                .get(),
+            2
+        );
+        assert_eq!(state.version()?, *base.version());
+        assert!(state.restore(base.version(), &base).is_err());
+
+        let attempt = components.advance("populate", attempt, &[("x", &corrected)])?;
+        assert!(attempt.retained_steps().map(|s| s.get()).eq([1, 2, 5]));
+        assert!(attempt.inspect(3.try_into()?).is_err());
+        assert!(attempt.inspect(4.try_into()?).is_err());
+        assert_eq!(
+            read(&mut components, &state)?,
+            read(&mut components, &serial)?
+        );
+        components.run("populate", &serial, &[("x", &first)])?;
+        components.run("advance", &serial, &one)?;
+        let expected = components.run("populate", &serial, &[("x", &corrected)])?;
+        let selected = attempt.tip_step();
+        let (snapshot, actual) = attempt.publish(selected)?;
+        assert_eq!(snapshot.version().epoch(), base.version().epoch() + 1);
+        assert_eq!(
+            actual["z"].as_tensor().unwrap().as_bytes(),
+            expected["z"].as_tensor().unwrap().as_bytes()
+        );
+        assert_eq!(
+            read(&mut components, &state)?,
+            read(&mut components, &serial)?
+        );
+
+        // A rewind frees retained storage but never buys more executions.
+        let original = state.version()?;
+        let mut limited = components.stage(
+            "populate",
+            &state,
+            &original,
+            2.try_into()?,
+            &[("x", &first)],
+        )?;
+        limited = components.advance("populate", limited, &[("x", &extra)])?;
+        limited.rewind(1.try_into()?)?;
+        let err = components
+            .advance("populate", limited, &[("x", &corrected)])
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("invocation limit"));
+        assert_eq!(state.version()?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn rewind_failure_preserves_every_choice_and_allows_retry() -> anyhow::Result<()> {
+    for leaf_only in [false, true] {
+        let store = pool(32)?;
+        let counts = StoreCounts::with_prefix_forks(if leaf_only { 0 } else { 2 }, leaf_only);
+        let owner = KvOwner::with_store(12.try_into()?, counts.observe(store.clone()));
+        let (mut components, state) = setup(&owner, Execution::Paged, 1)?;
+        let serial = state.fork()?;
+        let base = state.version()?;
+        let first = row(1.)?;
+        let second = row(3.)?;
+        let last = row(50.)?;
+        let mut attempt = components
+            .stage("populate", &state, &base, 4.try_into()?, &[("x", &first)])?
+            .limit_snapshots(0)?;
+        attempt = components.advance("populate", attempt, &[("x", &second)])?;
+        attempt = components.advance("populate", attempt, &[("x", &last)])?;
+        let pages = store.live_page_counts()?;
+        let err = attempt.rewind(2.try_into()?).unwrap_err();
+        if leaf_only {
+            assert!(format!("{err:#}").contains("earlier prefixes"), "{err:#}");
+        } else {
+            assert_eq!(counts.prefix_forks(), 2);
+            assert!(format!("{err:#}").contains("second"), "{err:#}");
+        }
+        assert_eq!(store.live_page_counts()?, pages);
+        assert_eq!(attempt.tip_step().get(), 3);
+        assert!(attempt.retained_steps().map(|s| s.get()).eq([1, 2, 3]));
+        assert!(attempt.inspect(3.try_into()?).is_ok());
+        assert_eq!(state.version()?, base);
+        for name in ["first", "second"] {
+            assert!(matches!(
+                attempt.recovery(2.try_into()?, name)?,
+                SlotRecovery::ExactPrefix { .. }
+            ));
+        }
+        let mut attempt = attempt.retain_steps(|step| !leaf_only || step.get() > 1)?;
+        attempt.rewind(2.try_into()?)?;
+        components.run("populate", &serial, &[("x", &first)])?;
+        if leaf_only {
+            components.run("populate", &serial, &[("x", &second)])?;
+        } else {
+            // This earlier prefix depends on the recovered child as its new anchor.
+            attempt.rewind(1.try_into()?)?;
+        }
+        let selected = attempt.tip_step();
+        attempt.publish(selected)?;
+        assert_eq!(
+            read(&mut components, &state)?,
+            read(&mut components, &serial)?
+        );
     }
     Ok(())
 }

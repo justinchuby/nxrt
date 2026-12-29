@@ -1,11 +1,17 @@
 //! Observe the actual storage boundary without production instrumentation.
 use super::*;
-use nxrt_session::state::{KvExport, KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv};
+use nxrt_session::state::{
+    ExactKvPrefixes, KvExport, KvRowStore, RowAppend, RowRead, RowReplacement, StoredKv,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 pub(super) struct StoreCounts {
     chunks: bool,
+    prefixes: bool,
+    prefix_forks: AtomicUsize,
+    fail_fork: usize,
+    leaf_forks: bool,
     decline_replacements: bool,
     imports: AtomicUsize,
     exports: AtomicUsize,
@@ -17,6 +23,18 @@ pub(super) struct StoreCounts {
     fail_export: AtomicUsize,
 }
 impl StoreCounts {
+    pub(super) fn with_prefix_forks(fail_fork: usize, leaf_forks: bool) -> Arc<Self> {
+        Arc::new(Self {
+            prefixes: true,
+            fail_fork,
+            leaf_forks,
+            ..Self::default()
+        })
+    }
+    pub(super) fn prefix_forks(&self) -> usize {
+        self.prefix_forks.load(Ordering::Relaxed)
+    }
+
     // Ordinary observers deliberately exercise singleton-only fallback.
     pub(super) fn chunks() -> Arc<Self> {
         Arc::new(Self {
@@ -95,7 +113,31 @@ impl<S: KvRowStore> KvRowStore for CountOperations<S> {
     }
 }
 
+impl ExactKvPrefixes for CountOperations<Box<dyn StoredKv>> {
+    fn fork_prefix(&self, rows: usize) -> StoreResult<Box<dyn StoredKv>> {
+        let n = self.counts.prefix_forks.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == self.counts.fail_fork {
+            return Err(nxrt_session::SessionError::UnsupportedExecutionState {
+                reason: format!("injected failure at prefix fork {n}"),
+            });
+        }
+        let inner = self.inner.exact_prefixes().unwrap().fork_prefix(rows)?;
+        Ok(Box::new(Self {
+            inner,
+            counts: if self.counts.leaf_forks {
+                Arc::default()
+            } else {
+                self.counts.clone()
+            },
+        }))
+    }
+}
+
 impl StoredKv for CountOperations<Box<dyn StoredKv>> {
+    fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
+        (self.counts.prefixes && self.inner.exact_prefixes().is_some()).then_some(self)
+    }
+
     fn check_projected_growth(&self, next: nxrt_ir::state::KvHistory) -> StoreResult<()> {
         self.inner.check_projected_growth(next)
     }

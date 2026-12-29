@@ -17,6 +17,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
+| A rejected suffix that needs replacement before commit | [Rewind a private trajectory](#rewind-a-private-trajectory) under the same writer |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
 | A callback failed while delivering a reply | [Check what the workflow committed](#check-what-the-workflow-committed) before retrying |
@@ -589,6 +590,68 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=invoke::slots::recovery:: \
   --test_arg=mixed_trajectory_retains_fixed_versions_at_whole_calls \
+  --test_output=all --nocache_test_results
+```
+
+### Rewind a private trajectory
+
+Suppose a streaming model processed three chunks, then a correction
+arrives for chunk 2. You can keep chunk 1 and replace the suffix before
+any reader sees it. Use `SlotTrajectory::rewind` for directly bound graphs
+or `ManagedTrajectory::rewind` for managed components. Both select a
+complete retained invocation across all slots. A KV length alone cannot
+identify the corresponding recurrent state or random stream.
+
+Start with the first private result from `BoundInvocation::stage`. Allow
+four executions, including the discarded work and the correction.
+
+```rust
+use nxrt_session::state::{BoundInvocation, PendingInvocation, SlotResults, StateInputs};
+
+pub fn replace_suffix(
+    first: PendingInvocation,
+    consumer: &mut BoundInvocation,
+    second: StateInputs<'_>,
+    third: StateInputs<'_>,
+    correction: StateInputs<'_>,
+) -> anyhow::Result<SlotResults> {
+    let mut trial = first.retain(4.try_into()?)
+        .advance(consumer, second)?
+        .advance(consumer, third)?;
+    trial.rewind(1.try_into()?)?;
+    assert_eq!(trial.tip_step().get(), 1);
+    assert_eq!(trial.steps().get(), 3);
+    let trial = trial.advance(consumer, correction)?;
+    assert!(trial.retained_steps().map(|s| s.get()).eq([1, 4]));
+    let selected = trial.tip_step();
+    Ok(trial.publish(selected)?)
+}
+```
+
+The corrected result gets ID 4. IDs 2 and 3 stay unavailable, so a
+delayed decision for the old step 2 cannot publish the correction.
+`tip_step()` names the current private result. `steps()` counts all
+completed calls against the limit. Use `retained_steps()` to list the
+remaining choices and `latest_retained_at_or_before` to preview a cut.
+
+- Rewind borrows the attempt. On an unavailable step or a store failure,
+  its previous choices remain intact. Retry while the writer is active.
+  Cancellation revokes the writer. Drop the attempt to abandon all work.
+- Advance consumes the attempt. A failed advance aborts it. Only
+  `publish` exposes the selected output and state to other callers.
+- A rewind restores only state in the bound slots. Keep any external
+  sampler or application data keyed to the same invocation IDs. Deliver
+  effects only after publication.
+
+Run the [two-slot comparison and fault tests](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+and the [paged KV, recurrent and RNG example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+on CPU from the repository root.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::recovery::rewind_ \
+  --test_arg=invoke::slots::workflow::package::bundle::rewind_ \
   --test_output=all --nocache_test_results
 ```
 

@@ -53,6 +53,20 @@ fn resolve<'a>(
     }
 }
 
+fn recover(
+    slot: &str,
+    step: NonZeroUsize,
+    base: &StateValue,
+    tip: &StateValue,
+    changes: &[Change],
+) -> Result<StateValue> {
+    let (method, source) = resolve(base, tip, changes, step);
+    match method {
+        SlotRecovery::Retained => Ok(source.clone()),
+        SlotRecovery::ExactPrefix { rows } => source.recover_prefix(slot, step, rows),
+    }
+}
+
 struct Outcome {
     step: NonZeroUsize,
     outputs: HashMap<String, SessionOutput>,
@@ -64,6 +78,9 @@ struct Outcome {
 pub struct SlotTrajectory {
     ticket: WriteTicket<StateSlots>,
     limit: NonZeroUsize,
+    // Invocation IDs name the original outputs. Rewind cannot refund the
+    // work or allow a stale selection to name a replacement invocation.
+    issued: NonZeroUsize,
     tip: StateSlots,
     // Resolve participants in stable slot order, independent of graph traversal.
     changes: BTreeMap<Arc<str>, Vec<Change>>,
@@ -81,6 +98,7 @@ impl SlotTrajectory {
         Self {
             ticket,
             limit,
+            issued: NonZeroUsize::MIN,
             tip: first.state,
             changes: BTreeMap::new(),
             outcomes: vec![Outcome {
@@ -98,6 +116,11 @@ impl SlotTrajectory {
 
     /// Total completed invocations, including discarded boundaries.
     pub fn steps(&self) -> NonZeroUsize {
+        self.issued
+    }
+
+    /// Current private boundary. After rewind this may precede [Self::steps].
+    pub fn tip_step(&self) -> NonZeroUsize {
         self.outcomes
             .last()
             .expect("the tip is always available")
@@ -131,7 +154,7 @@ impl SlotTrajectory {
     /// pinned if it proves an exact prefix for a surviving outcome.
     pub fn retain_steps(mut self, mut keep: impl FnMut(NonZeroUsize) -> bool) -> Result<Self> {
         self.ticket.ensure_active()?;
-        let tip = self.steps();
+        let tip = self.tip_step();
         let count = self.outcomes.len();
         self.outcomes.retain(|o| o.step == tip || keep(o.step));
         if self.outcomes.len() == count {
@@ -295,8 +318,8 @@ impl SlotTrajectory {
         tensors: StateInputs<'_>,
         keep_tip: bool,
     ) -> Result<Self> {
-        let through = self.steps();
-        if through >= self.limit {
+        let through = self.tip_step();
+        if self.issued >= self.limit {
             return Err(rejected(format!(
                 "invocation limit {} reached, reduce the proposed sequence or reserve a larger limit",
                 self.limit
@@ -314,8 +337,9 @@ impl SlotTrajectory {
             self.record_changes(next, &result, through, last.step)?;
         }
         next.replace(&mut self.tip, &mut result);
+        self.issued = self.issued.checked_add(1).expect("below invocation limit");
         self.outcomes.push(Outcome {
-            step: through.checked_add(1).expect("below invocation limit"),
+            step: self.issued,
             outputs: result.outputs,
         });
         Ok(self)
@@ -379,22 +403,73 @@ impl SlotTrajectory {
         Ok(())
     }
 
+    /// Return to a retained boundary without publishing or releasing the
+    /// writer. Discard later outcomes and release superseded pins. Earlier
+    /// choices remain selectable. The next call gets a fresh invocation ID
+    /// and counts against the original limit.
+    ///
+    /// On failure the trajectory is unchanged. Cancellation still revokes
+    /// the writer. Drop the whole attempt to return to the committed base.
+    pub fn rewind(&mut self, step: NonZeroUsize) -> Result<()> {
+        let index = self.index(step)?;
+        if step == self.tip_step() {
+            return Ok(());
+        }
+
+        // Resolve every slot against the original anchors before editing
+        // any chain. A later store can still decline a prefix fork.
+        let mut prepared = Vec::new();
+        prepared.try_reserve(self.changes.len()).map_err(|e| {
+            rejected(format!(
+                "cannot stage slot recovery at invocation {step}: {e}"
+            ))
+        })?;
+        for (slot, changes) in &mut self.changes {
+            let keep = changes.partition_point(|change| change.through < step);
+            if keep == changes.len() {
+                continue;
+            }
+            self.ticket.ensure_active()?;
+            let tip = self.tip.get(slot)?;
+            let base = self.ticket.base().get().get(slot)?;
+            let restored = recover(slot, step, base, tip, changes)?;
+            // A store can return a readable child that lacks another
+            // exact fork. Do not strand an earlier choice behind it.
+            if matches!(
+                changes[..keep].last().map(|c| &c.before),
+                Some(Before::Prefix(_))
+            ) && !restored.can_anchor_prefixes()
+            {
+                return Err(rejected(format!(
+                    "slot {slot:?} cannot retain earlier prefixes after rewind to {step}, release earlier choices or publish the selected step directly"
+                )));
+            }
+            prepared.push((slot, restored, changes, keep));
+        }
+        self.ticket.ensure_active()?;
+        for (slot, restored, changes, keep) in prepared {
+            *self.tip.0.get_mut(slot).expect("prepared slot") = restored;
+            self.pins -= changes[keep..]
+                .iter()
+                .filter(|c| matches!(c.before, Before::Pin(_)))
+                .count();
+            changes.truncate(keep);
+        }
+        self.changes.retain(|_, changes| !changes.is_empty());
+        self.outcomes.truncate(index + 1);
+        Ok(())
+    }
+
     /// Recover at most one prefix per affected slot. Recheck the writer
     /// before store work and again at the single atomic publication.
     pub fn publish(mut self, step: NonZeroUsize) -> Result<SlotResults> {
         let index = self.index(step)?;
-        if step < self.steps() {
+        if step < self.tip_step() {
             for (slot, changes) in &self.changes {
                 self.ticket.ensure_active()?;
                 let tip = self.tip.0.get_mut(slot).expect("recorded slot");
                 let base = self.ticket.base().get().get(slot)?;
-                let (method, source) = resolve(base, tip, changes, step);
-                *tip = match method {
-                    SlotRecovery::Retained => source.clone(),
-                    SlotRecovery::ExactPrefix { rows } => {
-                        source.recover_prefix(slot, step, rows)?
-                    }
-                };
+                *tip = recover(slot, step, base, tip, changes)?;
             }
         }
         let point = Candidate {
