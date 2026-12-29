@@ -207,7 +207,7 @@ class PlaygroundTest {
 
     @Test fun previewDirectory() {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
-        for ((file, graph) in listOf("external.nxrtpackage" to true, "generation.nxrtpackage" to false)) {
+        for ((file, graph) in listOf("external.nxrtpackage" to true, "chat.nxrtpackage" to false)) {
             val bytes = assets.open(file).use { it.readBytes() }
             val preview = ai.nxrt.PackagePreview.fromTail(bytes, bytes.size.toLong())
             check(preview.hasManifest == graph)
@@ -232,21 +232,33 @@ class PlaygroundTest {
         waitForText("Text workflow declared · execution untested")
         val chat = ui.onNodeWithText("Use chat template")
         chat.assertIsOn()
-        repeat(2) { run ->
-            if (run == 1) {
-                chat.performScrollTo().performClick()
-                chat.assertIsOff()
-                ui.onNodeWithText("user hello assistant").assertExists()
-            }
-            waitForText("Generate up to 128 tokens")
-            ui.onNodeWithText("Generate up to 128 tokens").performScrollTo().performClick()
+        fun generate(tag: String, expected: String, tokens: Int) {
+            val ready = hasText("Generate up to 128 tokens") and isEnabled()
+            ui.waitUntil(10000) { ui.onAllNodes(ready).fetchSemanticsNodes().size == 1 }
+            ui.onNode(ready).performScrollTo().performClick()
             waitForText("Finished · EOS")
-            ui.onNodeWithTag("generation-output").assertTextEquals("reply")
+            ui.onNodeWithTag(tag).assertTextEquals(expected)
             ui.waitUntil(10000) {
-                ui.onAllNodesWithText("2 token events", substring = true).fetchSemanticsNodes().isNotEmpty()
+                ui.onAllNodesWithText("$tokens token events", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
             ui.onNodeWithText("Prefill run", substring = true).assertDoesNotExist()
+            ui.waitUntil(10000) { ui.onAllNodes(hasTestTag("generation-input") and isEnabled()).fetchSemanticsNodes().size == 1 }
         }
+        val input = ui.onNodeWithTag("generation-input")
+        generate("turn-1", "reply", 2)
+        input.performScrollTo().performTextReplacement("hello hello")
+        input.assertTextContains("hello hello")
+        generate("turn-3", "reply", 2)
+        ui.onNodeWithText("Clear conversation").performScrollTo().performClick()
+        ui.onNodeWithTag("turn-1").assertDoesNotExist()
+        input.performScrollTo().performTextReplacement("hello hello")
+        input.assertTextContains("hello hello")
+        generate("turn-1", "reply reply", 3)
+        chat.performScrollTo().performClick()
+        chat.assertIsOff()
+        ui.onNodeWithTag("turn-1").assertDoesNotExist()
+        ui.onNodeWithText("user hello assistant").assertExists()
+        generate("generation-output", "reply", 2)
         removeExample(add)
     }
 

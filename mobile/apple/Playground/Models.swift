@@ -36,7 +36,7 @@ private enum Library {
   static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
 
-  static let generation = "generation.nxrtpackage"
+  static let generation = "chat.nxrtpackage"
   static let package = "external.nxrtpackage"
 
   static func supported(_ name: String) -> Bool {
@@ -45,7 +45,7 @@ private enum Library {
   }
 
   static func localFile(in root: URL) -> URL {
-    for name in [package, generation, "local.nxrtpackage"] {
+    for name in [package, generation, "generation.nxrtpackage", "local.nxrtpackage"] {
       let url = root.appendingPathComponent(name)
       if FileManager.default.fileExists(atPath: url.path) { return url }
     }
@@ -956,16 +956,15 @@ private struct PackageGeneration: View {
           clearConversation()
           if demo { prompt = value ? "hello" : "user hello assistant" }
         }))
-        Text(demo ? "Synthetic decoder · one three-token prompt produces “reply”."
+        Text(demo ? "Synthetic decoder · send “hello”, then “hello hello”. Clear the conversation and repeat the second message to see how history changes the reply."
           : chat ? "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
           : "Enter a formatted prompt for this decoder.").font(.footnote)
         if !history.isEmpty {
           Button("Clear conversation") { clearConversation() }
-          ForEach(history.indices, id: \.self) { index in
-            let message = history[index]
+          ForEach(Array(history.enumerated()), id: \.offset) { index, message in
             VStack(alignment: .leading) {
               Text(message.role == .user ? "You" : "Assistant").font(.caption.bold())
-              Text(message.content).textSelection(.enabled)
+              Text(message.content).textSelection(.enabled).accessibilityIdentifier("turn-\(index)")
             }
           }
         }
@@ -1034,7 +1033,7 @@ private struct PackageGeneration: View {
         }
       }
       try Task.checkCancellation()
-      if chat && !demo {
+      if chat {
         history.append(contentsOf: [.init(.user, prompt), .init(.assistant, response)])
         prompt = ""
         response = ""

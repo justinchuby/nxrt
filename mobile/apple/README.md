@@ -262,7 +262,8 @@ available iPhone simulator. It prefers an already booted device and shuts down
 only one it started. Use `./check-ios.sh <simulator-UDID>` to target a booted
 simulator explicitly. Each configuration checks repeated inference, admission,
 `external.nxrtpackage` and `history.nxrtpackage`. The full consumer also streams
-`generation.nxrtpackage` through EOS. These fixtures are shared with Playground.
+`generation.nxrtpackage` through EOS and verifies the Playground's
+`chat.nxrtpackage` with and without conversation history.
 
 ### Linked executable size
 

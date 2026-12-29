@@ -135,3 +135,21 @@ func scopedCancellationAndFailure() async throws {
   }
   #expect(events.last == .finished(.eos))
 }
+
+@Test(.timeLimit(.minutes(1)))
+func fullHistoryChangesTheNextReply() async throws {
+  let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("../../../native/chat.nxrtpackage")
+  try await GenerationModel.withModel(package) { model in
+    let first = ChatMessage(.user, "hello")
+    let next = ChatMessage(.user, "hello hello")
+    let reply = GenerationEvent.token(id: 4, text: "reply")
+    let expected: [GenerationEvent] = [reply, .token(id: 5, text: ""), .finished(.eos)]
+    let initial = try await collect(model.chat([first], maxNewTokens: 4))
+    #expect(initial == expected)
+    let turn = try await collect(model.chat([first, .init(.assistant, "reply"), next], maxNewTokens: 4))
+    #expect(turn == expected)
+    let fresh = try await collect(model.chat([next], maxNewTokens: 4))
+    #expect(fresh == [reply, .token(id: 4, text: " reply"), .token(id: 5, text: ""), .finished(.eos)])
+  }
+}

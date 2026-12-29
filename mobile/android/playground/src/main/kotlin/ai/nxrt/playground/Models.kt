@@ -61,13 +61,13 @@ internal const val limit = 64L * 1024 * 1024
 private const val groupRecord = "group.json"
 private const val example = "relu.onnx.textproto"
 
-private const val generationExample = "generation.nxrtpackage"
+private const val generationExample = "chat.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
 // Installation checks the current budget separately from metadata resolution.
 private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else Downloads.graphCeiling
 
 private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
-private fun localFile(root: File) = listOf(example, packagedExample, generationExample, "local.nxrtpackage")
+private fun localFile(root: File) = listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage")
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
 private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
@@ -935,19 +935,19 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
         Checkbox(checked = chat, enabled = idle, onCheckedChange = null)
         Text("Use chat template")
     }
-    Text(if (demo) "Synthetic decoder · one three-token prompt produces “reply”."
+    Text(if (demo) "Synthetic decoder · send “hello”, then “hello hello”. Clear the conversation and repeat the second message to see how history changes the reply."
         else if (chat) "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
         else "Enter a formatted prompt for this decoder.")
     if (history.isNotEmpty()) {
         TextButton({ clearConversation() }, enabled = idle) { Text("Clear conversation") }
-        history.forEach { message ->
+        history.forEachIndexed { index, message ->
             Text(if (message.role == ChatMessage.Role.USER) "You" else "Assistant",
                 style = MaterialTheme.typography.labelMedium)
-            Text(message.content)
+            Text(message.content, Modifier.testTag("turn-$index"))
         }
     }
     OutlinedTextField(prompt, { prompt = it; response = ""; status = ""; timing = null },
-        enabled = idle, label = { Text(if (chat) "Message" else "Raw prompt") })
+        modifier = Modifier.testTag("generation-input"), enabled = idle, label = { Text(if (chat) "Message" else "Raw prompt") })
     if (running) {
         OutlinedButton(stop) { Text("Stop generation") }
     } else {
@@ -979,7 +979,7 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                         }
                     }
                     currentCoroutineContext().ensureActive()
-                    if (chat && !demo) {
+                    if (chat) {
                         history = history + listOf(ChatMessage(ChatMessage.Role.USER, prompt),
                             ChatMessage(ChatMessage.Role.ASSISTANT, response))
                         prompt = ""

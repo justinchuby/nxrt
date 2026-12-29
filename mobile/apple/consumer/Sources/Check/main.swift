@@ -161,5 +161,21 @@ let events = try await GenerationModel.withModel(package) { decoder in
   return result
 }
 precondition(events == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
+let conversation = file.deletingLastPathComponent().appendingPathComponent("chat.nxrtpackage")
+try await GenerationModel.withModel(conversation) { decoder in
+  let first = ChatMessage(.user, "hello")
+  let next = ChatMessage(.user, "hello hello")
+  for (history, expected) in [([first], "reply"),
+                              ([first, ChatMessage(.assistant, "reply"), next], "reply"),
+                              ([next], "reply reply")] {
+    var result = ""
+    var terminal: GenerationEvent?
+    for try await event in decoder.chat(history, maxNewTokens: 4) {
+      if case .token(_, let text) = event { result += text }
+      terminal = event
+    }
+    precondition(result == expected && terminal == .finished(.eos))
+  }
+}
 print("NXRT packaged generation passed")
 #endif

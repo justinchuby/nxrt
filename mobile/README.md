@@ -115,15 +115,18 @@ tensor editor still handles ordinary tensor graphs only.
    and its tokenizer together (16 MB). Review the linked model card first.
    Tap **Generate story** to continue an English prompt offline. Use **Cancel**
    to stop between steps. See the [generation recipe](catalog/README.md#story-completion).
-8. In **Models**, choose **Add text generation example**, **Inspect model**, then **Generate up
-   to 128 tokens**. The [synthetic decoder](native/generation.nxrtpackage)
-   replies `reply` to `user hello assistant` and ends with EOS. For other
-   installed `.nxrtpackage` files, inspect first. If offered, choose **Try text generation** and enter
-   the model’s formatted prompt. This requires a default text generation
-   workflow with a tokenizer. The app streams each response locally, closes
-   the decoder after each request and keeps no conversation history. Use
-   **Cancel** or background the app to stop. The graph placement controls
-   apply only to the tensor runner.
+8. In **Models**, choose **Add text generation example**, **Inspect model**, then
+   **Generate up to 128 tokens**. The [synthetic decoder](native/chat.nxrtpackage)
+   replies `reply` to `hello`. Send `hello hello` next and it replies `reply`
+   again. Tap **Clear conversation** and repeat `hello hello` to get
+   `reply reply`. The previous assistant message changes the model's logits.
+   For other text workflows, choose **Try text generation** after inspection.
+   Enable **Use chat template** for packages declaring a template, or enter a
+   fully formatted raw prompt. Each request opens a fresh decoder and streams
+   locally. Chat resends the complete conversation kept in memory. Clear it
+   explicitly, change modes or background the app to discard it. Stopped and
+   failed turns stay out of history. Graph placement controls apply only to
+   the tensor runner.
 9. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
    **Add 2** to reach 5. **Save branch**, add 2 again to reach 7, then
    **Restore branch** and **Subtract 1**. The graph now returns 4. In
