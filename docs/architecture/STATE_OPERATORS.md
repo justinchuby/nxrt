@@ -2755,9 +2755,36 @@ For named generation sessions use [one offer per peer](../genai/WORKFLOW_CHECKPO
 pricing rule. An initial or reset session has no committed frame and
 charges only the caller's execution allowance. The offer owns both
 version stamps and keeps its decision private. Installation checks both
-stamps, package identity, transfer bounds and requested writes again. Publish
-the transfer before retiring the source. A later generation failure
-does not reverse that ownership change.
+stamps, package identity, transfer bounds and requested writes again.
+Choose the publication boundary explicitly.
+
+- `offer.install` publishes the transfer immediately and retires the
+  source. A later generation failure leaves the destination in charge.
+- [`offer.generate`](../genai/WORKFLOW_CHECKPOINTS.md#commit-the-move-with-the-first-response)
+  publishes the transfer and a buffered reply together. This covers the
+  case where the prefix fits but the next full forward fails.
+
+```text
+A at n, B at m ── recheck quote ──► B private tables at n
+      │                                     │
+      │                           generate without delivery
+      │                                     │
+      ◄──── error or cancel ──────── B private tables at n+1
+      │                                     │
+  A at n, B at m                reserve keys, check cancellation
+                                            │
+                              B owns n+1, retire A, return reply
+```
+
+An exclusive destination borrow lets the same interpreter execute with
+private cells, effects, outputs, slots, token count and version stamps.
+The scheduler, executable graphs and memory authority remain in place.
+A scope guard restores the original tables before any publication. The
+inner commit can only advance the private state. The outer commit moves
+the already funded entries into the target and invalidates its old
+version once. No second checkpoint copy is needed. Budget for table
+capacity and response buffering alongside the new state. Source cleanup
+is reported separately so a cleanup error cannot hide a committed reply.
 
 For tensor workflow placement the first forward is part of the move.
 Use distinct labels and route the next call by the committed label.

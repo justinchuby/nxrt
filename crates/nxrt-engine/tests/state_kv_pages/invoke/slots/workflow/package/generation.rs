@@ -901,6 +901,178 @@ fn generation_offer_rechecks_writable_tail_across_sessions() -> anyhow::Result<(
 }
 
 #[test]
+fn generation_handoff_commits_only_with_the_first_response() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        GenerationBoundary, GenerationControl, SessionVersionConflict,
+        managed::{
+            ManagedKvStorage::{Contiguous, Paged},
+            SwitchBudget, SwitchEstimate,
+        },
+    };
+    let temp = tempfile::tempdir()?;
+    let package = handoff_package(temp.path())?;
+    let budget = SwitchBudget {
+        turns: 2.try_into()?,
+        current_turn_ns: 1_000.try_into()?,
+        min_savings_ns: 0,
+        host_headroom: 4096,
+    };
+    let estimate = SwitchEstimate {
+        turn_ns: 100.try_into()?,
+        setup_ns: 0,
+        copy_bytes_per_second: 1_000_000_000.try_into()?,
+        execution_host_bytes: 2048,
+    };
+    let history = |e: &Engine, id: nxrt_engine::SessionId| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id.to_string(), "left")?
+            .map(|t| t.to_vec_f32()))
+    };
+    for (initial, shared) in [(true, false), (false, false), (false, true)] {
+        let pages = shared.then(|| pool(32)).transpose()?;
+        let capacity = 32.try_into()?;
+        let owner = pages
+            .as_ref()
+            .map(|p| KvOwner::with_store(capacity, Arc::new(p.clone())));
+        let mut source = handoff_engine(&package, Paged, 32, owner.clone())?;
+        let mut peer = handoff_engine(&package, Contiguous, 32, owner)?;
+        let from = source.create_session()?;
+        let to = peer.create_session()?;
+        let name = to.to_string();
+        if !initial {
+            source.generate_in_session(from, input("x").request)?;
+        }
+        let mut biased = input("y").request;
+        biased
+            .options
+            .logit_bias
+            .insert(5, nxrt_engine::logits::LogitBias::Add(20.));
+        let old_count = peer.generate_in_session(to, biased)?.token_ids.len();
+        let old = history(&peer, to)?;
+        let a = source.session_version(from)?;
+        let b = peer.session_version(to)?;
+        let source_fork = source.prepare_session_fork_at_version(from, &a)?;
+        let control = source.fork_session(source_fork)?;
+        let peer_fork = peer.prepare_session_fork_at_version(to, &b)?;
+        let other = peer.fork_session(peer_fork)?;
+        let original = source.observe_session_revision(from)?;
+        let replaced = peer.observe_session_revision(to)?;
+        let survivor = peer.observe_session_revision(other)?;
+        let live = || pages.as_ref().map(|p| p.live_page_counts()).transpose();
+        let baseline = live()?;
+        let quote = |src: &Engine, dst: &Engine| {
+            src.quote_managed_session_handoff(&a, dst, &b, budget, estimate)
+        };
+        // Refuse a mismatched request before importing. A short
+        // prompt fails inside the private worker after the import.
+        let mut invalid = input(&name);
+        invalid.request.prompt = GeneratePrompt::TokenIds(vec![1, 2]);
+        let late = GenerationControl::new().with_checkpoint(|boundary| {
+            if boundary == GenerationBoundary::BeforeSemanticCommit {
+                anyhow::bail!("reject completed private response")
+            }
+            Ok(())
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = stop.clone();
+        let cancelled =
+            GenerationControl::from_cancellation_probe(move || probe.load(Ordering::Acquire))
+                .with_checkpoint(move |boundary| {
+                    if boundary == GenerationBoundary::BeforeSemanticCommit {
+                        stop.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                });
+        for (request, message) in [
+            (input("different"), "different session"),
+            (invalid, "prompt' axis 1"),
+            (
+                input(&name).with_generation_control(cancelled),
+                "generation cancelled before semantic commit",
+            ),
+            (
+                input(&name).with_generation_control(late),
+                "reject completed private response",
+            ),
+        ] {
+            let err = quote(&source, &peer)?
+                .generate(&mut source, &mut peer, request)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(message), "{err:#}");
+            assert!(original.is_current() && replaced.is_current() && survivor.is_current());
+            source.require_session_version(from, &a)?;
+            peer.require_session_version(to, &b)?;
+            assert_eq!(
+                source.session_token_count(from)?,
+                if initial { 0 } else { 2 }
+            );
+            assert_eq!(peer.session_token_count(to)?, old_count);
+            assert_eq!(live()?, baseline, "private pages survived a refused move");
+            assert_eq!(history(&peer, to)?, old);
+            assert_eq!(history(&peer, other)?, old);
+            if !initial {
+                assert_eq!(history(&source, from)?, history(&source, control)?);
+            }
+        }
+        // The five-row import fits exactly. Only running the next
+        // forward reveals the capacity error with a plain budget.
+        if !initial && !shared {
+            let mut short = handoff_engine(&package, Contiguous, 5, None)?;
+            let empty = short.create_session()?;
+            let stamp = short.session_version(empty)?;
+            let offer =
+                source.quote_managed_session_handoff(&a, &short, &stamp, budget, estimate)?;
+            assert!(offer.quote().eligible);
+            let err = offer
+                .generate(&mut source, &mut short, input(&empty.to_string()))
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("capacity"), "{err:#}");
+            short.require_session_version(empty, &stamp)?;
+            assert_eq!(short.session_token_count(empty)?, 0);
+            assert!(history(&short, empty).is_err());
+            assert!(original.is_current());
+        }
+        let stale = quote(&source, &peer)?;
+        let lifecycle = GenerationControl::new();
+        let request = PipelineGenerateRequest::new(input("x").request)
+            .with_generation_control(lifecycle.clone());
+        let committed = quote(&source, &peer)?.generate(&mut source, &mut peer, request)?;
+        committed.retirement?;
+        assert!(!lifecycle.cancel());
+        assert_eq!(
+            committed.handoff.host_copy_bytes,
+            if initial {
+                0
+            } else if shared {
+                8
+            } else {
+                88
+            }
+        );
+        assert!(!original.is_current() && !replaced.is_current() && survivor.is_current());
+        assert_eq!(history(&peer, other)?, old);
+        assert!(source.session_version(from).is_err());
+        assert!(
+            stale
+                .generate(&mut source, &mut peer, input(&name))
+                .unwrap_err()
+                .is::<SessionVersionConflict>()
+        );
+        let expected = source.generate_in_session(control, input("x").request)?;
+        assert_eq!(committed.output.token_ids, expected.token_ids);
+        assert_eq!(
+            peer.session_token_count(to)?,
+            source.session_token_count(control)?
+        );
+        assert_eq!(history(&peer, to)?, history(&source, control)?);
+        let next = peer.generate_in_session(to, input("y").request)?;
+        let reference = source.generate_in_session(control, input("x").request)?;
+        assert_eq!(next.token_ids, reference.token_ids);
+        assert_eq!(history(&peer, to)?, history(&source, control)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> {
     use nxrt_engine::{
         SessionVersionConflict,

@@ -119,6 +119,17 @@ pub(crate) enum HandoffLimit {
     Quoted(QuotedTransfer),
 }
 
+/// A committed first turn at the destination. Always consume the output,
+/// even if source retirement needs separate cleanup. Never replay this turn.
+#[must_use]
+#[derive(Debug)]
+pub struct HandoffGeneration {
+    pub output: crate::GenerateResult,
+    pub handoff: ManagedSessionHandoff,
+    /// The destination already owns the advanced session on either outcome.
+    pub retirement: Result<()>,
+}
+
 /// Payload accounting for an installed in-process managed session handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedSessionHandoff {

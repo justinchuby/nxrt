@@ -1394,6 +1394,12 @@ impl ManagedBackend {
         self.histories.get(session)
     }
 
+    /// Mount private slots alongside private interpreter tables under an
+    /// exclusive Engine borrow. No component session or backing is cloned.
+    pub(crate) fn swap_histories(&mut self, other: &mut HashMap<String, Arc<StateSlots>>) {
+        std::mem::swap(&mut self.histories, other);
+    }
+
     pub(crate) fn quote_handoff(
         &self,
         source: &Self,

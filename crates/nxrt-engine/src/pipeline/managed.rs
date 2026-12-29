@@ -1,5 +1,6 @@
 //! Workers for caller-supplied graph sessions. Each state owns one private
 //! interpreter worker. The immutable plan and executable graphs are shared.
+mod handoff;
 use super::*;
 
 use nxrt_metadata::state_plan::{ResolvedStateCell, ResolvedStatePlan};

@@ -690,6 +690,14 @@ change only the block row limit. Both stale offers must fail with zero
 imports. For tensor placement, switch to a cheaper block transfer. Check
 the old turn survives and a fresh comparison commits exactly one import.
 
+Run the [buffered generation handoff](../../genai/WORKFLOW_CHECKPOINTS.md#commit-the-move-with-the-first-response)
+with an initial source, a paged-to-contiguous transfer and a shared
+paged owner. Check request name, input shape, a bank that fits only the
+import and cancellation or rejection at the final commit. Both original
+versions, unrelated forks, logical counts and live page counts must
+survive refusal. On success check this reply, the next reply and both KV
+pairs against the uninterrupted fork. Reject replay of the old offer.
+
 Run the [write forecast examples](../../genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
 With five rows in two-row pages verify peaks of 112 B for one appended row
 and 144 B for two. A fresh bank stays at 528 B. An unpriced custom store
