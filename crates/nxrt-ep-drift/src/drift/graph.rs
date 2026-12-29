@@ -20072,6 +20072,52 @@ fn metal_padded_temporal_filter_skips_nonfinite_border_taps() -> anyhow::Result<
 
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
+fn metal_dilated_filters_preserve_sparse_taps_and_padded_edges() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    for (taps, dilation) in [(3usize, 3usize), (7, 3), (7, 9)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, w, y] = [[1, 9, 69], [11, 9, taps], [1, 11, 69]]
+            .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+        let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        let pad = taps / 2 * dilation;
+        conv.attributes
+            .insert("pads".into(), Attribute::Ints(vec![pad as i64; 2]));
+        conv.attributes
+            .insert("dilations".into(), Attribute::Ints(vec![dilation as i64]));
+        g.insert_node(conv);
+        g.set_inputs(vec![x, w]);
+        g.set_outputs(vec![y]);
+        let mut weights = (0..11 * 9 * taps)
+            .map(|i| (i % 11) as f32 - 5.)
+            .collect::<Vec<_>>();
+        weights[0] = f32::INFINITY;
+        *weights.last_mut().unwrap() = f32::NAN;
+        let data = (0..9 * 69).map(|i| (i % 17 + 1) as f32).collect::<Vec<_>>();
+        let out = run_static_metal(&g, &[&data, &weights])?;
+        assert_eq!(out.len(), 11 * 69);
+        for (i, &got) in out.iter().enumerate() {
+            let mut sum = 0.;
+            for channel in 0..9 {
+                for tap in 0..taps {
+                    let at = i % 69 + tap * dilation;
+                    if (pad..pad + 69).contains(&at) {
+                        sum += data[channel * 69 + at - pad]
+                            * weights[(i / 69 * 9 + channel) * taps + tap];
+                    }
+                }
+            }
+            assert!(
+                sum == got || sum.is_nan() && got.is_nan(),
+                "{taps}x{dilation} at {i}: {sum} vs {got}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
 fn metal_grouped_temporal_convolution_separates_groups_and_batches() -> anyhow::Result<()> {
     for (batch, groups, taps) in [(1, 2, 1), (1, 2, 3), (2, 4, 3)] {
         let g = grouped_temporal_graph(batch, groups, taps);
