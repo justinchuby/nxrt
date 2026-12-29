@@ -17,8 +17,8 @@ pub enum SessionTransferStorage {
     /// remaining workflow state and checked inventory occupy a Host buffer.
     /// The workflow byte limit covers encoded and pinned logical bytes.
     SharedSlots,
-    /// Pin the same immutable frame. Also authorize exact copies of the
-    /// pinned payload into new owners after a compatible in-process reload.
+    /// Pin the same immutable frame across compatible in-process reloads.
+    /// Reuse versions bound to the same owners and copy other slots exactly.
     /// The original grants remain live until the last pin drops.
     MigratableSlots,
 }

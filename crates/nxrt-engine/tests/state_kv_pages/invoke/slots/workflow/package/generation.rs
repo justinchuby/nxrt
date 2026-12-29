@@ -1367,18 +1367,142 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     Ok(())
 }
 
-#[test]
-fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> anyhow::Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().join("mixed");
-    let mut doc = write_package(&root)?;
+fn checkpointed_mixed_package(root: &Path) -> anyhow::Result<()> {
+    let mut doc = write_package(root)?;
     let workflow = &mut doc["pipeline"]["workflow"];
     workflow["slot_groups"]["history"]["checkpoint"] =
         json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
     let cell = &mut workflow["state"]["accumulator"];
     cell["management"] = json!("workflow");
     cell.as_object_mut().unwrap().remove("release_boundary");
-    save(&root, &doc)?;
+    save(root, &doc)?;
+    Ok(())
+}
+
+#[test]
+fn migratable_pin_reuses_only_explicit_owners_across_factories() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        NativeStateFilePolicy, SessionTransferLimits, SessionTransferStorage,
+        WorkflowStateFileLimits,
+        managed::{ManagedKvStorage, PreparedWorkflowPackage},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    checkpointed_mixed_package(&root)?;
+    let package = temp.path().join("mixed.nxrtpackage");
+    pack(&root, &package)?;
+    let config = EngineConfig {
+        managed_kv: ManagedKvStorage::Paged,
+        native_state_files: NativeStateFilePolicy::Required,
+        page_size: 3,
+        ..Default::default()
+    };
+    let authority = crate::host_authority::shared_host_policy()?;
+    let capacity = 32.try_into()?;
+    let weights = nxrt_session::SharedWeightGroup::new("trusted peers");
+    let left = KvOwner::dense(capacity);
+    let right = KvOwner::dense(capacity);
+    let make = |slots: &[(&str, &KvOwner)]| {
+        PreparedWorkflowPackage::discover(&package, None, &config)?
+            .unwrap()
+            .into_worker_factory_with(capacity, Some(authority.clone()), |bindings| {
+                bindings.weights = Some(&weights);
+                for &(id, owner) in slots {
+                    bindings.kv_owners.insert(id, owner.clone());
+                }
+                Ok(())
+            })
+    };
+    let wrong = KvOwner::dense(16.try_into()?);
+    let err = make(&[("left", &wrong)]).err().unwrap();
+    assert!(format!("{err:#}").contains("effective capacity"), "{err:#}");
+    let turn = |e: &mut Engine, id: nxrt_engine::SessionId, delta| -> anyhow::Result<()> {
+        let mut turn = request(delta)?.with_session_id(id.to_string());
+        turn.inputs.remove("seed");
+        e.run_pipeline(turn)?;
+        Ok(())
+    };
+    let rows = |e: &Engine, id: nxrt_engine::SessionId, slot| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id.to_string(), slot)?
+            .map(|v| v.to_vec_f32()))
+    };
+    let original = make(&[("left", &left), ("right", &right)])?;
+    let mut source = original.build_worker()?;
+    let from = source.create_session()?;
+    turn(&mut source, from, 1.)?;
+    let expected = rows(&source, from, "left")?;
+    let mut capture = |storage, cap| {
+        source.capture_session_transfer(
+            from,
+            SessionTransferLimits {
+                storage,
+                workflow: WorkflowStateFileLimits {
+                    max_restore_slot_host_bytes: Some(cap),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+    };
+    use SessionTransferStorage::{MigratableSlots, SharedSlots};
+    let (local, _) = capture(SharedSlots, 0)?;
+    let (reuse, _) = capture(MigratableSlots, 0)?;
+    let (short, _) = capture(MigratableSlots, 47)?;
+    let (mixed, _) = capture(MigratableSlots, 48)?;
+    assert_eq!(mixed.pinned_slot_bytes(), 64);
+    let partial = make(&[("left", &left)])?;
+    let mut peer = partial.build_worker()?;
+    assert_eq!(
+        partial.weight_stats().active_sessions,
+        weights.active_session_count()
+    );
+    assert!(weights.active_session_count() > 0);
+    let to = peer.create_session()?;
+    turn(&mut peer, to, 4.)?;
+    let old = rows(&peer, to, "right")?;
+    assert_ne!(expected, old);
+    let base = peer.session_version(to)?;
+    drop((source, original));
+
+    // One two-row KV value needs one three-row page. Fail before
+    // replacing either slot or the carried tensor, even after source exit.
+    for (point, reason) in [
+        (&local, "different worker factory"),
+        (&short, "requires 48 Host bytes"),
+    ] {
+        let err = point.restore_at_version(&mut peer, &base).unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{err:#}");
+        peer.require_session_version(to, &base)?;
+        for slot in ["left", "right"] {
+            assert_eq!(rows(&peer, to, slot)?, old);
+        }
+    }
+    mixed.restore_at_version(&mut peer, &base)?;
+    let mut all = make(&[("left", &left), ("right", &right)])?.build_worker()?;
+    let id = all.create_session()?;
+    let empty = all.session_version(id)?;
+    assert!(local.restore_at_version(&mut all, &empty).is_err());
+    reuse.restore_at_version(&mut all, &empty)?;
+    turn(&mut peer, to, 2.)?;
+    for slot in ["left", "right"] {
+        assert_eq!(rows(&all, id, slot)?, expected);
+    }
+    turn(&mut all, id, 2.)?;
+    for slot in ["left", "right"] {
+        let next = rows(&peer, to, slot)?;
+        assert_eq!(next, rows(&all, id, slot)?);
+        assert_eq!(next[1], [5., 7., 6.5, 9., 9., 12., 11.5, 15.]);
+    }
+    drop((all, peer, partial));
+    assert_eq!(weights.active_session_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("mixed");
+    checkpointed_mixed_package(&root)?;
     let load = |path: &Path| {
         Engine::from_workflow_package(
             path,
@@ -1936,7 +2060,11 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
         context_limit: Some(12.try_into()?),
         ..Default::default()
     };
-    for (source, paged) in [(&root, false), (&archive, true)] {
+    for (source, paged, factory) in [
+        (&root, false, false),
+        (&archive, true, false),
+        (&archive, true, true),
+    ] {
         let package = PreparedWorkflowPackage::discover(source, None, &config)?.unwrap();
         let group = SharedWeightGroup::new("generation");
         let mut pages = None;
@@ -1944,47 +2072,60 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
         let expected = target.clone();
         let installed = Arc::new(AtomicUsize::default());
         let count = installed.clone();
-        let mut engine = package.into_engine_with(32.try_into()?, None, |bindings| {
-            assert_eq!(bindings.capacity().get(), 12);
-            bindings.weights = Some(&group);
-            let store: Arc<dyn nxrt_session::state::KvRowStore> = if paged {
-                let pool = bindings.paged_kv(
-                    LayerTensorConfig::new(1, 2),
-                    2.try_into()?,
-                    4.try_into()?,
-                )?;
-                pages = Some(pool.clone());
-                Arc::new(pool)
-            } else {
-                let pool = bindings.contiguous_kv();
-                banks = Some(pool.clone());
-                Arc::new(pool)
+        let configure =
+            |bindings: &mut nxrt_engine::managed::ManagedEngineBindings<'_>| -> anyhow::Result<()> {
+                assert_eq!(bindings.capacity().get(), 12);
+                let store: Arc<dyn nxrt_session::state::KvRowStore> = if paged {
+                    let pool = bindings.paged_kv(
+                        LayerTensorConfig::new(1, 2),
+                        2.try_into()?,
+                        4.try_into()?,
+                    )?;
+                    pages = Some(pool.clone());
+                    Arc::new(pool)
+                } else {
+                    let pool = bindings.contiguous_kv();
+                    banks = Some(pool.clone());
+                    Arc::new(pool)
+                };
+                bindings.bind_kv_store("left", store);
+                bindings.prepared.insert(
+                    "project",
+                    ManagedPreparation {
+                        selection: onnx_model_package::SelectionRequest::named("cpu"),
+                        stages: vec![nxrt_engine::StagePreparation::file(
+                            target.profile.clone(),
+                            4,
+                            temp.path().into(),
+                            move |actual, reader| {
+                                assert_eq!(actual, &expected);
+                                let mut bytes = Vec::new();
+                                reader.read_to_end(&mut bytes)?;
+                                assert_eq!(bytes, b"plan");
+                                Ok(())
+                            },
+                            move |_, _| {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                Ok(())
+                            },
+                        )],
+                    },
+                );
+                Ok(())
             };
-            bindings.bind_kv_store("left", store);
-            bindings.prepared.insert(
-                "project",
-                ManagedPreparation {
-                    selection: onnx_model_package::SelectionRequest::named("cpu"),
-                    stages: vec![nxrt_engine::StagePreparation::file(
-                        target.profile.clone(),
-                        4,
-                        temp.path().into(),
-                        move |actual, reader| {
-                            assert_eq!(actual, &expected);
-                            let mut bytes = Vec::new();
-                            reader.read_to_end(&mut bytes)?;
-                            assert_eq!(bytes, b"plan");
-                            Ok(())
-                        },
-                        move |_, _| {
-                            count.fetch_add(1, Ordering::Relaxed);
-                            Ok(())
-                        },
-                    )],
-                },
-            );
-            Ok(())
-        })?;
+        let mut engine = if factory {
+            let workers = package.into_worker_factory_with(32.try_into()?, None, |bindings| {
+                bindings.weights = Some(&group);
+                configure(bindings)
+            })?;
+            assert_eq!(installed.load(Ordering::Relaxed), 0);
+            workers.build_worker()?
+        } else {
+            package.into_engine_with(32.try_into()?, None, |bindings| {
+                bindings.weights = Some(&group);
+                configure(bindings)
+            })?
+        };
         assert_eq!(installed.load(Ordering::Relaxed), 1);
         assert!(group.active_session_count() >= 3);
         let accounting = engine.governor().memory_accounting();

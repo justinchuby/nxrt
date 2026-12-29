@@ -277,12 +277,123 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
 | Goal | Entry point |
 | --- | --- |
 | Save a managed generation session across restarts | `Engine::write_workflow_session_state` and `restore_workflow_session_state` as above |
+| Keep selected KV slots across an in-process reload | [Migratable slots](#reuse-kv-across-a-worker-reload) |
 | Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
 | Check how much state forks still share | [Live storage](#measure-live-storage-across-branches) |
 | Compare storage choices before the next tensor turn | [Workflow placement](#compare-storage-before-moving-a-tensor-workflow) |
 | Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
 | Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
 | Save a Native decode-core session | [Native decoder files](../NATIVE_SESSION_STATE.md) |
+
+### Reuse KV across a worker reload
+
+Choose this path when the old worker may exit before the new one starts.
+The caller keeps a snapshot in memory. Restoring it leaves any live
+source session open. For a move that closes the source, use
+[handoff](#move-a-session-between-live-engines). For a process restart,
+use the file example above.
+
+Use `SharedSlots` within one factory. Use `MigratableSlots` when loading
+another factory. Both require a checkpoint-enabled workflow (step 1).
+For a reload, keep the same package and a shared
+[`MemoryAuthorityProvider`](../../crates/nxrt-engine/tests/common/host_authority.rs)
+that returns the same process memory manager and Host/Disk authorities.
+Matching numeric limits alone do not establish that relationship.
+
+Suppose the workflow has two KV slots, `left` and `right`, and a carried
+tensor. Keep `left` in place and let the new worker allocate `right`.
+Supply `first_turn` and `next_turn` with the tensor inputs your workflow
+requires. The example assumes an effective capacity of 32 rows.
+
+Cloning the `KvOwner` gives each factory access to the same storage
+authority. Calling `bind_kv_store` twice creates two owners, even for
+the same pool. Match the owner capacity to `bindings.capacity()`, which
+accounts for the configured context limit. Sharing weights alone never
+shares a session. Each worker starts with private histories.
+
+```rust
+use nxrt_engine::{
+    SessionTransferLimits, SessionTransferStorage, WorkflowStateFileLimits,
+    managed::{ManagedKvStorage, PreparedWorkflowPackage},
+};
+use nxrt_session::{SharedWeightGroup, state::KvOwner};
+
+pub fn reload_between_turns(
+    path: &std::path::Path,
+    authority: std::sync::Arc<dyn nxrt_engine::MemoryAuthorityProvider>,
+    first_turn: nxrt_engine::PipelineGenerateRequest,
+    next_turn: nxrt_engine::PipelineGenerateRequest,
+) -> anyhow::Result<()> {
+    let config = nxrt_engine::EngineConfig {
+        native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
+        managed_kv: ManagedKvStorage::Paged,
+        page_size: 3,
+        ..Default::default()
+    };
+    let capacity = 32.try_into()?;
+    let weights = SharedWeightGroup::new("trusted workers");
+    let left = KvOwner::dense(capacity);
+    let load = |right: Option<KvOwner>| -> anyhow::Result<_> {
+        let package = PreparedWorkflowPackage::discover(path, None, &config)?
+            .ok_or_else(|| anyhow::anyhow!("expected a managed workflow"))?;
+        package.into_worker_factory_with(capacity, Some(authority.clone()), |bindings| {
+            bindings.weights = Some(&weights);
+            bindings.kv_owners.insert("left", left.clone());
+            if let Some(owner) = right {
+                bindings.kv_owners.insert("right", owner);
+            }
+            Ok(())
+        })
+    };
+
+    let right = KvOwner::dense(capacity);
+    let mut source = load(Some(right.clone()))?.build_worker()?;
+    let from = source.create_session()?;
+    source.run_pipeline(first_turn.with_session_id(from.to_string()))?;
+
+    let limits = SessionTransferLimits {
+        storage: SessionTransferStorage::MigratableSlots,
+        workflow: WorkflowStateFileLimits {
+            max_restore_slot_host_bytes: Some(48),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (point, _revision) = source.capture_session_transfer(from, limits)?;
+    drop(source);
+
+    let mut peer = load(None)?.build_worker()?; // right uses the configured page size
+    let to = peer.create_session()?;
+    let before = peer.session_version(to)?;
+    point.restore_at_version(&mut peer, &before)?;
+    drop(point);
+    peer.run_pipeline(next_turn.with_session_id(to.to_string()))?;
+    Ok(())
+}
+```
+
+The 48-byte cap is specific to this example. The
+[executable test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+starts with two dense slots of two 16-byte rows each. The point pins
+64 logical bytes. Restoring `left` needs no new storage. Importing `right`
+requires one three-row page and no scratch. With a 47-byte cap, the
+destination keeps its previous version. With 48 bytes, both slots and the
+carried tensor become visible together. Use `load(Some(right))` to bind
+both original owners and fit a zero-byte slot cap. The point still retains its source
+allocations. Drop it when finished. To change the cap, capture a new point
+while the source is available.
+
+Run these three checks from the repository root. They cover a partial
+reload, resource configuration and the stricter sibling-only policy.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=migratable_pin_reuses_only_explicit_owners \
+  --test_arg=generation_binds_governed_kv \
+  --test_arg=shared_slot_transfer_binds \
+  --test_output=all --nocache_test_results
+```
 
 ### Move a session between live engines
 

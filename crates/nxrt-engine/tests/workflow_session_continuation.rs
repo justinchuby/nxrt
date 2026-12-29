@@ -13,6 +13,9 @@
 //! is the shape whose conversation lives in the workflow's `scope: session`
 //! state rather than in a paged KV sequence, which is exactly what regressed.
 
+#[path = "common/host_authority.rs"]
+mod host_authority;
+
 use std::path::{Path, PathBuf};
 
 use nxrt_engine::{
@@ -1408,58 +1411,10 @@ fn native_component_active_and_inactive_reset_and_close_preserve_other_owners() 
 #[test]
 fn native_component_close_allocation_failure_keeps_the_session_handle_and_continuation()
 -> anyhow::Result<()> {
-    use nxrt_engine::{
-        DeviceCompatibilityDomain, DeviceMemoryAuthority, HostMemoryAuthority,
-        MemoryAuthorityProvider, ResourceLimit,
-    };
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::ProcessMemoryManager;
-    use std::sync::{Arc, Mutex};
-    // This uses the public serving-policy seam: both workflow components and
-    // outer Engine must retain the same actual Host books and process manager.
-    struct SharedComponentHostPolicy {
-        manager: ProcessMemoryManager,
-        host: Mutex<Option<HostMemoryAuthority>>,
-    }
-    impl MemoryAuthorityProvider for SharedComponentHostPolicy {
-        fn process_memory_manager(&self) -> ProcessMemoryManager {
-            self.manager.clone()
-        }
-        fn host_authority(
-            &self,
-            host_bytes: u64,
-            disk_bytes: u64,
-        ) -> anyhow::Result<HostMemoryAuthority> {
-            let mut owner = self.host.lock().unwrap();
-            let host =
-                owner.get_or_insert_with(|| HostMemoryAuthority::new(host_bytes, disk_bytes));
-            anyhow::ensure!(
-                host.host_limit() == host_bytes && host.disk_limit() == disk_bytes,
-                "the test serving policy must retain one canonical requested Host/Disk authority"
-            );
-            Ok(host.clone())
-        }
-        fn validate_limit(
-            &self,
-            _: &DeviceCompatibilityDomain,
-            _: ResourceLimit,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn authority(
-            &self,
-            domain: &DeviceCompatibilityDomain,
-            bytes: u64,
-        ) -> anyhow::Result<DeviceMemoryAuthority> {
-            Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
-        }
-    }
     let package = native_random_component_package()?;
     let expected = native_component_stream_reference(package.path())?;
-    let policy = Arc::new(SharedComponentHostPolicy {
-        manager: ProcessMemoryManager::new()?,
-        host: Mutex::new(None),
-    });
+    let policy = host_authority::shared_host_policy()?;
     let mut engine = Engine::from_dir_with_memory_authority_provider(
         package.path(),
         EngineConfig {
@@ -1473,7 +1428,7 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
         engine
             .governor()
             .process_memory_manager()
-            .is_same_instance(&policy.manager)
+            .is_same_instance(&policy.process_memory_manager())
     );
     let owner = engine.create_session()?;
     assert_eq!(

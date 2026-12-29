@@ -454,6 +454,21 @@ These options keep Native CPU placement, the original package source and
 the engine's normal allocation and mapping policies. They require no
 changes to the workflow or CLI defaults.
 
+#### Configure a worker factory
+
+For several workers, pass the same configuration closure to
+`package.into_worker_factory_with(capacity, authority, configure)?`.
+It runs once. Call `factory.build_worker()?` on each execution thread.
+Each worker applies its own placement policy before resolving prepared
+components against the selected providers. The factory shares the
+artifact selection and access to the bytes. An existing context resolver
+on that component conflicts with `bindings.prepared`. Choose one.
+
+If you supply `bindings.weights`, `factory.weight_stats()` covers the
+entire group, including other factories. Every worker still has private
+sessions. See [reuse KV across a worker reload](WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
+for a Rust example with two slots and a bounded restore.
+
 #### Inspecting, running and serving the root workflow
 
 For managed text generation, point the CLI or server at the self-contained
@@ -513,7 +528,8 @@ HTTP routes. The point stays with the parent.
 After a worker fails and exits, call `recover_session` with that point on
 a healthy peer in the same process. For a planned unload, use
 `park_checkpoint` with a Host or Disk point. Shared slots cannot cross
-a model reload. After loading the compatible package under the same
+a model reload in `SharedSlots` mode. Use `MigratableSlots` to keep
+a pin across a compatible reload. After loading the package under the same
 key and server budgets, use [`resume_checkpoint`](../NATIVE_SESSION_STATE.md#unload-and-reload-between-turns)
 on the new handle. An incompatible workflow leaves the point parked.
 

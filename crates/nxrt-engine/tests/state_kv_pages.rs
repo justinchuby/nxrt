@@ -1,5 +1,8 @@
 //! The existing causal paged GQA is equivalent to a full read only for the
 //! single new row, no window and default scale. K and V may differ in width.
+#[path = "common/host_authority.rs"]
+mod host_authority;
+
 use nxrt_engine::native_decode::{PagedKvStep, gqa_present_allocations};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{

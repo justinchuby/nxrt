@@ -794,6 +794,12 @@ different histories under identical session names. Drop the peer and factory,
 run again and check that releasing the last owner and its response returns
 the Host ledger to zero.
 
+Run the [worker reload example](../../genai/WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload).
+After source exit, restore the same pinned history with one shared KV
+owner and one fresh page. Check refusal at 47 bytes, success at 48,
+and zero additional slot bytes with both original owners. Verify that
+`SharedSlots` refuses a different factory even with both owners.
+
 Move an HTTP parent to a second worker after forking. Verify the child
 keeps its original placement, the old parent is closed and both branches
 continue from the same prefix. Restore a five-row paged history with two

@@ -733,26 +733,26 @@ Neither mode serializes slot payloads at capture.
                        same domain → share immutable slots
 committed frame + envelope
                        new domain  → verify identity and checksum
-                                   → plan every exact import
-                                   → stage private slots and restore maps
+                                   → check each slot against its owner
+                                   → reuse shared versions, stage exact imports
                                    → publish under the current lease
 ```
 
 A migratable point can park or recover after the last worker fails and
-exits. The original pin remains charged across reloads. Budget for both
-the pin and destination storage, plus conversion workspace. Each restore
-outside the original domain copies the pinned payload again, up to
-`pinned_slot_bytes()` of logical data. Capture a new point on the new
-owner and release obsolete handles to end that overlap. Use Host or Disk
-if you need to release the original pages while parked. Neither pinned
-mode provides durability across process exit.
+exits. A new factory can reuse a version when the host explicitly binds
+the same compatible owner. Other slots need exact imports, even when
+the receiving pool has the same settings. `pinned_slot_bytes()` counts
+all logical slot bytes. The original allocations stay charged while
+pinned. Release obsolete points promptly. Use Host or Disk to release
+the original pages while parked. Neither pin survives process exit.
 
-Use `limits.workflow.max_restore_slot_host_bytes` at capture to cap the
-additional opaque slot payload on restore. A sibling reuses the frame for
-zero additional slot bytes. A new factory must fit all new owners and
-peak transfer scratch within the cap. A denied resume preserves the
-parked point and publishes no session. The original limits travel with
-the point. See [sizing examples](genai/WORKFLOW_CHECKPOINTS.md#limit-host-memory-for-restoring-slots).
+Set `limits.workflow.max_restore_slot_host_bytes` at capture to cap new
+slot storage plus peak transfer scratch. Siblings and reloads reusing
+every owner need zero additional slot bytes. A mixed restore counts only
+new allocations and scratch. A denied resume preserves the parked point
+and publishes no session. The original limits travel with the point.
+See [a worked two-slot example](genai/WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
+and [sizing examples](genai/WORKFLOW_CHECKPOINTS.md#limit-host-memory-for-restoring-slots).
 
 The lower-level `Engine::write_native_session_checkpoint` and
 `Engine::write_workflow_session_checkpoint` APIs take a writer factory.

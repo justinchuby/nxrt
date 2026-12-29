@@ -565,7 +565,7 @@ impl WorkflowRuntime {
                     return Ok(());
                 };
                 if !same_domain {
-                    // Validate and stage all foreign owners after checksum verification.
+                    // Negotiate each owner after checksum verification.
                     return Ok(());
                 }
                 for (name, (_, input)) in file.slots {
