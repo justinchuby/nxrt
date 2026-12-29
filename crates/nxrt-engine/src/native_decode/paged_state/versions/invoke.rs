@@ -560,6 +560,7 @@ impl StoredKv for PagedHistory {
                     .zip([h.key_width, h.value_width])
                     .enumerate()
                 {
+                    let Some(field) = field else { continue };
                     let stride = width * size_of::<f32>();
                     let offset = (start - range.start) * stride;
                     for (row, target) in field[offset..offset + rows * stride]

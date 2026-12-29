@@ -1264,10 +1264,13 @@ future KV and bundle exports to the destination allocator even when both
 workflows share the same backing. A refused export leaves the committed
 version available for retry.
 
-For a tensor export the session allocates both fields before calling
+For a tensor export the session allocates all requested fields before calling
 `StoredKv::export_into`. Check the pinned geometry, then use
 `KvExport::head_mut(batch, head)` to fill each head in little-endian FP32.
-The returned K and V slices cover only `rows()`, starting at offset zero.
+The result is `[Option<&mut [u8]>; 2]` in K, V order. Skip `None` before
+accessing the corresponding storage. A present empty slice represents zero
+rows. Explicit exports, transfers and checkpoints still request both fields.
+The slices cover only `rows()`, starting at offset zero.
 Never assume adjacent heads are packed together. A dense Host destination
 takes ownership of the completed tensors. A store may instead lend its
 own private backing for the duration of the export.
@@ -5177,7 +5180,7 @@ Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
+|`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs with one live result omit the other alias.|
 |`KVAttention(Q,S,mask?,nonpad_kv_seqlen?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias of rank zero through four and INT64 [B] valid lengths. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching lengths, visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
@@ -5195,7 +5198,10 @@ Reading creates no new version. Reader windows and masks cannot shorten the
 logical history seen by other readers. A provider can fuse a read or expose
 views. The portable tensor fallback can export the full paged input, costing
 `4 × B × H × P × (D + Dv)` bytes before intermediate allocations. All readers
-of one version share its projected pair. Use `KVAttention` for standard
+of one version share its projected fields. A private flat projection can
+[omit an unused K or V feed](../STATEFUL_INFERENCE.md#read-only-keys-or-only-values).
+The original graph still validates the entire history. Standard ONNX export
+retains both input ports. Use `KVAttention` for standard
 attention so eligible graphs can run directly against pages.
 
 `attention_with_scores` selects the ONNX `qk_matmul_output_mode` stage.

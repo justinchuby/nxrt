@@ -37,19 +37,13 @@ impl Wider {
 pub(super) struct Projection {
     session: InferenceSession,
     pub(super) kv_plan: Option<Arc<KvPlan>>,
-    feeds: HashMap<ValueId, Vec<String>>,
+    feeds: HashMap<ValueId, Vec<(usize, String)>>,
 }
 
-fn projection_names(graph: &Graph, ids: &[ValueId]) -> Vec<String> {
-    ids.iter()
-        .map(|&p| {
-            graph
-                .value(p)
-                .name
-                .clone()
-                .expect("named tensor projection")
-        })
-        .collect()
+struct Export<'a> {
+    source: &'a StateValue,
+    required: [bool; 2],
+    fields: [Option<Tensor>; 2],
 }
 
 impl Projection {
@@ -63,7 +57,21 @@ impl Projection {
         resources: &SessionResources,
     ) -> Result<Self> {
         let projected = admitted.lower().map_err(rejected)?;
-        let graph = projected.graph;
+        let mut graph = projected.graph;
+        // Only narrow this private session signature. Portable lowering
+        // retains both ports, and the original plan still validates both.
+        let mut unused = HashSet::new();
+        if graph.subgraphs().is_empty() {
+            for &id in projected.kv_ports.values().flatten() {
+                let field = graph.value(id);
+                if field.is_graph_input()
+                    && !field.is_graph_output()
+                    && field.consumers().is_empty()
+                {
+                    unused.insert(id);
+                }
+            }
+        }
         let mut feeds = HashMap::new();
         for (&id, fields) in projected
             .kv_ports
@@ -82,7 +90,33 @@ impl Projection {
                 .version(id)
                 .is_some_and(|v| v.root == id)
             {
-                feeds.insert(id, projection_names(&graph, fields));
+                let names = fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| !unused.contains(*field))
+                    .map(|(index, &field)| {
+                        let name = graph
+                            .value(field)
+                            .name
+                            .clone()
+                            .expect("named tensor projection");
+                        (index, name)
+                    })
+                    .collect();
+                feeds.insert(id, names);
+            }
+        }
+        if !unused.is_empty() {
+            graph.set_inputs(
+                graph
+                    .inputs()
+                    .iter()
+                    .copied()
+                    .filter(|id| !unused.contains(id))
+                    .collect(),
+            );
+            for id in unused {
+                graph.gc_value_if_orphan(id);
             }
         }
         let kv_plan = projected.plan.kv_guards();
@@ -117,18 +151,27 @@ impl Projection {
             }
         }
         let mut exported = HashMap::new();
-        // Two inputs can pin one immutable parent and still produce
-        // independent successors. Only share read-only feeds for this call.
-        for state in states.values() {
-            if state.dense().is_none()
-                && let std::collections::hash_map::Entry::Vacant(entry) =
-                    exported.entry(state.snapshot_key())
-            {
-                let allocator = staging.ok_or_else(|| rejected(
-                    "stored KV projection requires Host staging, supply InvocationSession::set_state_allocator or a Host-accessible provider".into()
-                ))?;
-                entry.insert(state.export_in(allocator)?);
+        // Different inputs can alias the same pin while only reading K or V.
+        // Union their needs before allocating or visiting the store.
+        for (&id, &state) in states {
+            if state.dense().is_none() && !self.feeds[&id].is_empty() {
+                let export = exported
+                    .entry(state.snapshot_key())
+                    .or_insert_with(|| Export {
+                        source: state,
+                        required: [false; 2],
+                        fields: [None, None],
+                    });
+                for &(index, _) in &self.feeds[&id] {
+                    export.required[index] = true;
+                }
             }
+        }
+        for export in exported.values_mut() {
+            let allocator = staging.ok_or_else(|| rejected(
+                "stored KV projection requires Host staging, supply InvocationSession::set_state_allocator or a Host-accessible provider".into()
+            ))?;
+            export.fields = export.source.project_stored(allocator, export.required)?;
         }
         let mut args = tensors
             .arguments(tensors.iter().len() + self.feeds.values().map(Vec::len).sum::<usize>());
@@ -136,11 +179,14 @@ impl Projection {
             args.push(name, value)?;
         }
         for (&id, state) in states {
-            let fields = state
-                .dense()
-                .unwrap_or_else(|| &exported[&state.snapshot_key()]);
-            for (name, t) in self.feeds[&id].iter().zip(fields) {
-                args.push(name, Input::Tensor(t))?;
+            for (index, name) in &self.feeds[&id] {
+                let field = match state.dense() {
+                    Some(fields) => &fields[*index],
+                    None => exported[&state.snapshot_key()].fields[*index]
+                        .as_ref()
+                        .expect("requested field"),
+                };
+                args.push(name, Input::Tensor(field))?;
             }
         }
         let mut values = self
@@ -204,7 +250,10 @@ impl Projection {
                     source.clone()
                 } else {
                     source.projected_result(
-                        exported.get(&source.snapshot_key()),
+                        exported.get(&source.snapshot_key()).and_then(|export| {
+                            let [key, value] = &export.fields;
+                            Some([key.as_ref()?, value.as_ref()?])
+                        }),
                         expected[&port.id],
                         pair,
                     )?

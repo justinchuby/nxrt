@@ -242,7 +242,8 @@ impl KvBlocks<'_> {
                 fields: [
                     &mut key.unique_host_bytes_mut()?[..k * size_of::<f32>()],
                     &mut val.unique_host_bytes_mut()?[..v * size_of::<f32>()],
-                ],
+                ]
+                .map(Some),
             })?;
             visit(block, [&key, &val])?;
         }
@@ -262,15 +263,24 @@ fn export_pair(
     history: KvHistory,
     allocator: &HostTensorAllocator,
 ) -> Result<[PendingHostTensor; 2]> {
-    let allocate = |width| {
-        allocator
-            .zeros(
-                DataType::Float32,
-                vec![history.batch, history.heads, history.length, width],
-            )
-            .map(PendingHostTensor::new)
-    };
-    Ok([allocate(history.key_width)?, allocate(history.value_width)?])
+    Ok([
+        export_field(history, history.key_width, allocator)?,
+        export_field(history, history.value_width, allocator)?,
+    ])
+}
+
+fn export_field(
+    history: KvHistory,
+    width: usize,
+    allocator: &HostTensorAllocator,
+) -> Result<PendingHostTensor> {
+    allocator
+        .zeros(
+            DataType::Float32,
+            vec![history.batch, history.heads, history.length, width],
+        )
+        .map(PendingHostTensor::new)
+        .map_err(Into::into)
 }
 
 /// A single exact export into destination-owned FP32 storage. The source
@@ -324,7 +334,7 @@ impl KvDirect<'_> {
             history: h,
             rows: 0..h.length,
             stride: capacity,
-            fields: [bytes(key), bytes(value)],
+            fields: [Some(bytes(key)), Some(bytes(value))],
         })?;
         // Tensor exports use little-endian bytes. Bank consumers use native FP32.
         #[cfg(target_endian = "big")]
@@ -342,12 +352,12 @@ impl KvDirect<'_> {
 }
 
 /// A scoped Host destination. The receiving owner decides head spacing.
-/// Neither field is published before both are complete.
+/// Nothing is published until all requested fields are complete.
 pub struct KvExport<'a> {
     history: KvHistory,
     rows: std::ops::Range<usize>,
     stride: usize,
-    fields: [&'a mut [u8]; 2],
+    fields: [Option<&'a mut [u8]>; 2],
 }
 
 impl<'a> KvExport<'a> {
@@ -362,19 +372,42 @@ impl<'a> KvExport<'a> {
     }
 
     fn read_pair(
-        mut source: Source<'_>,
+        source: Source<'_>,
         history: KvHistory,
         allocator: &HostTensorAllocator,
     ) -> Result<[Tensor; 2]> {
+        Ok(Self::read_fields(source, history, allocator, [true; 2])?
+            .map(|field| field.expect("both fields requested")))
+    }
+
+    fn read_fields(
+        mut source: Source<'_>,
+        history: KvHistory,
+        allocator: &HostTensorAllocator,
+        required: [bool; 2],
+    ) -> Result<[Option<Tensor>; 2]> {
         kv_export_bytes(history)?;
-        let [mut key, mut val] = export_pair(history, allocator)?;
+        let allocate = |needed: bool, width| {
+            needed
+                .then(|| export_field(history, width, allocator))
+                .transpose()
+        };
+        let mut key = allocate(required[0], history.key_width)?;
+        let mut val = allocate(required[1], history.value_width)?;
         source.export_into(KvExport {
             history,
             rows: 0..history.length,
             stride: history.length,
-            fields: [key.unique_host_bytes_mut()?, val.unique_host_bytes_mut()?],
+            fields: [
+                key.as_mut()
+                    .map(|t| t.unique_host_bytes_mut())
+                    .transpose()?,
+                val.as_mut()
+                    .map(|t| t.unique_host_bytes_mut())
+                    .transpose()?,
+            ],
         })?;
-        Ok([key.publish(), val.publish()])
+        Ok([key, val].map(|t| t.map(PendingHostTensor::publish)))
     }
 
     /// Geometry of the complete pinned version, even for a partial read.
@@ -389,8 +422,10 @@ impl<'a> KvExport<'a> {
     }
 
     /// Writable K and V bytes for one head, encoded as little-endian FP32.
-    /// Each slice starts at rows().start and spans exactly rows().len() rows.
-    pub fn head_mut(&mut self, batch: usize, head: usize) -> Result<[&mut [u8]; 2]> {
+    /// Skip a missing field. Each present slice starts at rows().start and
+    /// spans exactly rows().len() rows, including empty histories. Explicit
+    /// exports and transfers always request both fields.
+    pub fn head_mut(&mut self, batch: usize, head: usize) -> Result<[Option<&mut [u8]>; 2]> {
         let h = self.history;
         if batch >= h.batch || head >= h.heads {
             return Err(rejected(format!(
@@ -411,8 +446,8 @@ impl<'a> KvExport<'a> {
         };
         let [key, value] = &mut self.fields;
         Ok([
-            &mut key[range(h.key_width)],
-            &mut value[range(h.value_width)],
+            key.as_deref_mut().map(|k| &mut k[range(h.key_width)]),
+            value.as_deref_mut().map(|v| &mut v[range(h.value_width)]),
         ])
     }
 }
@@ -500,7 +535,7 @@ pub trait StoredKv: Send + Sync {
 /// The immutable Host feed and a validated, longer FP32 tensor result.
 /// An EP can rewrite the prefix. Only share rows proven bit-identical.
 pub struct ProjectedKv<'a> {
-    prior: &'a [Tensor; 2],
+    prior: [&'a Tensor; 2],
     history: KvHistory,
     pair: &'a [Tensor; 2],
 }
@@ -1004,7 +1039,7 @@ impl StateValue {
 
     pub(super) fn projected_result(
         &self,
-        prior: Option<&[Tensor; 2]>,
+        prior: Option<[&Tensor; 2]>,
         history: KvHistory,
         pair: [Tensor; 2],
     ) -> Result<Self> {
@@ -1063,6 +1098,18 @@ impl StateValue {
                 KvExport::read(value.as_ref(), kv.history, &allocator)
             }
         }
+    }
+
+    pub(super) fn project_stored(
+        &self,
+        allocator: &HostTensorAllocator,
+        required: [bool; 2],
+    ) -> Result<[Option<Tensor>; 2]> {
+        let kv = self.kv()?;
+        let Backing::Stored { value, .. } = &kv.backing else {
+            unreachable!("dense projections borrow their existing fields")
+        };
+        KvExport::read_fields(Source::Pin(value.as_ref()), kv.history, allocator, required)
     }
 
     pub(super) fn dense(&self) -> Option<&[Tensor]> {
@@ -1249,7 +1296,7 @@ mod tests {
                 assert!(dst.head_mut(0, h.heads).is_err());
                 for b in 0..h.batch {
                     for head in 0..h.heads {
-                        let [k, v] = dst.head_mut(b, head)?;
+                        let [k, v] = dst.head_mut(b, head)?.map(Option::unwrap);
                         assert_eq!((k.len(), v.len()), (4, 8));
                         let x = (b * h.heads + head) as f32;
                         k.copy_from_slice(&x.to_le_bytes());
@@ -1319,7 +1366,7 @@ mod tests {
         for changed in [None, Some(0), Some(1)] {
             let pair = make(3, changed)?;
             let request = || ProjectedKv {
-                prior: &prior,
+                prior: prior.each_ref(),
                 history,
                 pair: &pair,
             };
@@ -1338,7 +1385,7 @@ mod tests {
             let mut changed_v = pair;
             changed_v[1] = Tensor::zeros(DataType::Float32, vec![2, 2, 3, 2])?;
             let changed = ProjectedKv {
-                prior: &prior,
+                prior: prior.each_ref(),
                 history,
                 pair: &changed_v,
             };

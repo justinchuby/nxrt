@@ -639,6 +639,7 @@ impl StoredKv for Version {
                 .zip(fields.iter())
                 .zip([h.key_width, h.value_width])
             {
+                let Some(bytes) = bytes else { continue };
                 let src = &field[start * width..(start + rows.len()) * width];
                 for (&v, dest) in src.iter().zip(bytes.chunks_exact_mut(size_of::<f32>())) {
                     dest.copy_from_slice(&v.to_le_bytes());

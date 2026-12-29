@@ -9,6 +9,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | --- | --- |
 | No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
+| A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
@@ -184,6 +185,61 @@ pins the same version. Drop unused pins to let the store reclaim space.
   For [random draws](architecture/STATE_OPERATORS.md#stochastic-workloads),
   retaining the same stream state permits replay. Split the stream to
   draw independently on sibling branches.
+
+## Read only keys or only values
+
+A custom scoring graph may need the keys to rank candidates before
+requesting any values. In Mobius, use the ordinary `KVRead` and connect
+only what the graph needs. This example returns just the keys.
+
+```rust,ignore
+use nxrt_mobius::builder::{GraphBuilder, Limits};
+
+let mut graph = GraphBuilder::new(Limits { max_nodes: 8, max_inline_bytes: 0 });
+let history = graph.kv_state_input("history")?;
+let [keys, _] = history.read(&mut graph.ops())?;
+graph.output("keys", &keys)?;
+let graph = graph.finish()?;
+```
+
+To return only values, bind `let [_, values] = history.read(&mut graph.ops())?;`
+and expose `graph.output("values", &values)?;`. No flag is needed.
+
+Bind the **complete** history to the session. Given the same `providers`
+and `owner` setup as in [Pass a state value](#pass-a-state-value), this
+reads two key rows. Use a store-backed owner to keep the pair in pages.
+
+```rust,ignore
+let weights = Arc::new(nxrt_loader::WeightStore::new());
+let mut session = InvocationSession::new(graph, weights, providers, &[("history", owner)])?;
+let k = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.])?;
+let v = Tensor::from_f32(&[1, 1, 2, 3], &[5., 6., 7., 8., 9., 10.])?;
+let state = session.initial("history", [k, v])?;
+let output = session.invoke(&[], &[("history", &state)])?;
+assert_eq!(output.tensor("keys")?.to_vec_f32(), [1., 2., 3., 4.]);
+```
+
+On the tensor fallback of a flat graph, the session stages only the fields
+required from each stored snapshot. For a batch of one, two KV heads,
+32,768 rows and FP32 widths 2 and 3, copying the pair takes 1.25 MiB.
+Keys alone need 512 KiB and values alone need 768 KiB. These are Host
+staging bytes. Model outputs and kernel workspace have separate costs.
+
+- Two inputs bound to the same snapshot share one export. If one needs K
+  and the other needs V, budget for both.
+- A nested graph may capture either field. The session keeps both when
+  it cannot rule out that use. Appending rows also consumes both fields.
+- `StateValue::export_in`, migration and checkpoints preserve the pair.
+  Reading one field leaves the other available for later calls.
+- For standard attention, use `KVAttention` to let a compatible execution
+  provider read pages directly. A one-field tensor still spans every row.
+
+Run the [CPU tests](../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs)
+for dense, paged and contiguous histories, shared inputs and failed exports.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages --test_arg=invoke::read::
+```
 
 ## Read a paged history from ONNX Attention
 

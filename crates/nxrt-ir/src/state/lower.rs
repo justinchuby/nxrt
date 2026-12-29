@@ -208,15 +208,22 @@ fn project_kv(
                     .value(outputs[0])
                     .producer()
                     .ok_or_else(|| error(format!("missing KVRead producer for {outputs:?}")))?;
-                // A shape-only key read does not need a second Identity for V.
-                // Subgraphs may capture V without an explicit consumer.
-                let v = graph.value(outputs[1]);
-                if graph.subgraphs().is_empty() && !v.is_graph_output() && v.consumers().is_empty()
-                {
-                    project_fields(graph, node, &ports[&state][..1], &outputs[..1]);
-                    graph.gc_value_if_orphan(outputs[1]);
-                } else {
-                    project_fields(graph, node, &ports[&state], &outputs);
+                // Keep both aliases when a nested graph might capture either
+                // field. In flat graphs a one-sided reader needs one Identity.
+                let live = outputs.map(|id| {
+                    let value = graph.value(id);
+                    !graph.subgraphs().is_empty()
+                        || value.is_graph_output()
+                        || !value.consumers().is_empty()
+                });
+                match live {
+                    [true, true] => project_fields(graph, node, &ports[&state], &outputs),
+                    [false, false] => graph.remove_node(node),
+                    [key, _] => {
+                        let keep = usize::from(!key);
+                        project_fields(graph, node, &[ports[&state][keep]], &[outputs[keep]]);
+                        graph.gc_value_if_orphan(outputs[1 - keep]);
+                    }
                 }
             }
             KvOp::Attention {
