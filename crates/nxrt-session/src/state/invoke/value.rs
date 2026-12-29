@@ -6,6 +6,8 @@ use nxrt_ep_api::state_region::{KvRowDispatch, KvRowReader, KvRowWriter};
 use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
 mod segments;
+mod stream;
+use stream::Source;
 
 /// Exact import capability for this geometry. Every store accepts a
 /// complete pair. Stored sources can export directly into a private bank
@@ -93,12 +95,12 @@ pub trait KvRowStore: Send + Sync {
     }
 }
 
-/// A pinned, exact, nonempty migration. The destination chooses the block
+/// An exact, nonempty transfer. The destination chooses the block
 /// size. Only the session can allocate staging or access the source store.
 pub struct KvBlocks<'a> {
     rows: NonZeroUsize,
     history: KvHistory,
-    value: &'a dyn StoredKv,
+    source: Source<'a>,
     allocator: &'a HostTensorAllocator,
 }
 
@@ -112,6 +114,23 @@ impl KvBlocks<'_> {
     pub fn visit(
         self,
         mut visit: impl FnMut(KvHistory, [&[f32]; 2]) -> nxrt_ep_api::Result<()>,
+    ) -> Result<()> {
+        self.visit_staged(|block, [key, val]| {
+            let words = block.batch * block.heads * block.length;
+            visit(
+                block,
+                [
+                    block_words(key, words * block.key_width)?,
+                    block_words(val, words * block.value_width)?,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn visit_staged(
+        mut self,
+        mut visit: impl FnMut(KvHistory, [&PendingHostTensor; 2]) -> Result<()>,
     ) -> Result<()> {
         let h = self.history;
         let rows = self.rows;
@@ -127,7 +146,7 @@ impl KvBlocks<'_> {
             let words = block.batch * block.heads * block.length;
             let k = words * block.key_width;
             let v = words * block.value_width;
-            self.value.export_into(KvExport {
+            self.source.export_into(KvExport {
                 history: h,
                 rows: start..start + block.length,
                 stride: block.length,
@@ -136,7 +155,7 @@ impl KvBlocks<'_> {
                     &mut val.unique_host_bytes_mut()?[..v * size_of::<f32>()],
                 ],
             })?;
-            visit(block, [block_words(&key, k)?, block_words(&val, v)?])?;
+            visit(block, [&key, &val])?;
         }
         Ok(())
     }
@@ -169,7 +188,7 @@ fn export_pair(
 /// sees only live rows. It cannot reach spare capacity between heads.
 pub struct KvDirect<'a> {
     history: KvHistory,
-    value: &'a dyn StoredKv,
+    source: Source<'a>,
 }
 
 impl KvDirect<'_> {
@@ -179,7 +198,7 @@ impl KvDirect<'_> {
 
     /// Supply exclusive, initialized [batch, heads, capacity, width] banks
     /// in K, V order. No store lock may be held across the source callback.
-    pub fn fill(self, capacity: usize, fields: [&mut [f32]; 2]) -> Result<()> {
+    pub fn fill(mut self, capacity: usize, fields: [&mut [f32]; 2]) -> Result<()> {
         let h = self.history;
         if capacity < h.length {
             return Err(rejected(format!(
@@ -212,7 +231,7 @@ impl KvDirect<'_> {
             // valid and the byte view exclusively reborrows the whole slice.
             unsafe { field.align_to_mut::<u8>().1 }
         }
-        self.value.export_into(KvExport {
+        self.source.export_into(KvExport {
             history: h,
             rows: 0..h.length,
             stride: capacity,
@@ -250,9 +269,17 @@ impl<'a> KvExport<'a> {
         history: KvHistory,
         allocator: &HostTensorAllocator,
     ) -> Result<[Tensor; 2]> {
+        Self::read_pair(Source::Pin(value), history, allocator)
+    }
+
+    fn read_pair(
+        mut source: Source<'_>,
+        history: KvHistory,
+        allocator: &HostTensorAllocator,
+    ) -> Result<[Tensor; 2]> {
         kv_export_bytes(history)?;
         let [mut key, mut val] = export_pair(history, allocator)?;
-        value.export_into(KvExport {
+        source.export_into(KvExport {
             history,
             rows: 0..history.length,
             stride: history.length,
@@ -578,12 +605,12 @@ impl KvOwner {
                 }
                 KvTransfer::Import(KvImport::Direct) => store.import_direct(KvDirect {
                     history: h,
-                    value: value.as_ref(),
+                    source: Source::Pin(value.as_ref()),
                 })?,
                 KvTransfer::Import(KvImport::Blocks(rows)) => store.import_blocks(KvBlocks {
                     rows,
                     history: h,
-                    value: value.as_ref(),
+                    source: Source::Pin(value.as_ref()),
                     allocator,
                 })?,
                 KvTransfer::Import(KvImport::Pair) => {
@@ -1108,7 +1135,7 @@ mod tests {
                 key_width: 1,
                 value_width: 2,
             },
-            value: &Source,
+            source: stream::Source::Pin(&Source),
         };
         let mut key = [7.; 8];
         let mut val = [8.; 16];

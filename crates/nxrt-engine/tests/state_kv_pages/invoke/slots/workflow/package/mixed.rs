@@ -1105,6 +1105,86 @@ fn committed_mixed_package(
 }
 
 #[test]
+fn kv_stream_failure_preserves_the_mixed_cut_and_never_retries_io() -> anyhow::Result<()> {
+    struct FailOnce {
+        remaining: usize,
+        failed: bool,
+    }
+    impl std::io::Write for FailOnce {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(!self.failed, "must not retry a failed buffered write");
+            if self.remaining == 0 {
+                self.failed = true;
+                return Err(std::io::Error::other("injected storage failure"));
+            }
+            let written = self.remaining.min(bytes.len());
+            self.remaining -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let digest = [9; 32];
+    let limits = Default::default();
+    let dir = committed_mixed_package(digest, limits)?;
+    let file = fs::read(dir.path().join("committed"))?;
+    assert_eq!(&file[..8], b"NXRTWS04");
+    let pages = pool(8)?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(pages.clone())).into(),
+    );
+    let p = ManagedWorkflow::open_package(&dir.path().join("moved.nxrtpackage"), None, opts)?;
+    let mut old = file.clone();
+    old[..8].copy_from_slice(b"NXRTWS03");
+    let mut reader = old.as_slice();
+    let err = p
+        .read_checkpoint(digest, &mut reader, limits)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("NXRTWS04"), "{err:#}");
+    assert_eq!(reader.len(), old.len() - 8);
+    let state = p.read_checkpoint(digest, &mut file.as_slice(), limits)?;
+    let cut = p.checkpoint(&state)?;
+    let live = pages.live_page_counts()?;
+    // The KV slot is last. Fail one byte before the trailing checksum.
+    let end = file.len() - 33;
+    let mut writer = FailOnce {
+        remaining: end,
+        failed: false,
+    };
+    let error = p
+        .write_checkpoint(&cut, digest, &mut writer, limits)
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        writer.failed
+            && message.contains("history")
+            && message.contains("injected storage failure"),
+        "{message}"
+    );
+    let error = p
+        .read_checkpoint(digest, &mut &file[..end], limits)
+        .err()
+        .unwrap();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("history") && message.contains("read exact KV row 0"),
+        "{message}"
+    );
+    assert_eq!(pages.live_page_counts()?, live);
+    let mut retry = Vec::new();
+    p.write_checkpoint(&cut, digest, &mut retry, limits)?;
+    assert_eq!(
+        retry, file,
+        "rebinding from dense to paged preserves the whole file"
+    );
+    Ok(())
+}
+
+#[test]
 fn resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut() -> anyhow::Result<()>
 {
     resume_contiguous(cpu()?)

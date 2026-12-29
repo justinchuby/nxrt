@@ -121,7 +121,7 @@ impl Slot {
 }
 
 impl Inventory for Layout {
-    const MARKER: &'static [u8; 8] = b"NXRTWS03";
+    const MARKER: &'static [u8; 8] = b"NXRTWS04";
 
     fn measure(
         &self,
@@ -370,15 +370,8 @@ impl SlotFile<'_> {
         };
         let mut values = Vec::with_capacity(self.slots.len());
         for ((name, (_, input)), slot) in self.slots.iter().zip(slots) {
-            let state = if let [k, v] = slot.fields.as_slice()
-                && slot.schema.is_none()
-            {
-                let pair = [
-                    k.read(source, self.allocator)?,
-                    v.read(source, self.allocator)?,
-                ];
-                input.check_exact_kv_import(slot.history()?)?;
-                input.initial(name, pair)
+            let state = if slot.schema.is_none() {
+                input.read_kv_rows(slot.history()?, self.allocator, source)
             } else {
                 let fields = slot
                     .fields
@@ -403,9 +396,16 @@ impl SlotFile<'_> {
                     sink.write_all(tensor.try_as_host_bytes()?)?;
                 }
             } else {
-                for tensor in value.export_in(self.allocator)? {
-                    sink.write_all(tensor.try_as_host_bytes()?)?;
-                }
+                let mut rows = std::io::BufWriter::new(&mut *sink);
+                let result = value
+                    .write_kv_rows(self.allocator, &mut rows)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| Ok(rows.flush()?));
+                // Never retry a failed checkpoint write in BufWriter::drop.
+                let _ = rows.into_parts();
+                result.with_context(|| {
+                    format!("write KV slot {name:?}, discard partial output and retry")
+                })?;
             }
         }
         Ok(())

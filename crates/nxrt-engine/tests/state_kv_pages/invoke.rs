@@ -138,6 +138,88 @@ fn kv_staging_reserves_both_fields_before_read_and_moves_dense_result() -> anyho
 }
 
 #[test]
+fn kv_stream_reblocks_asymmetric_rows_under_bounded_staging() -> anyhow::Result<()> {
+    const N: usize = 4099;
+    let capacity = (N + 1).try_into()?;
+    let input = |owner: KvOwner| -> anyhow::Result<_> {
+        Ok(session(dynamic()?, cpu()?, &owner)?.shared_state_input("kv_tensor_0")?)
+    };
+    let paged = |rows: usize| -> anyhow::Result<_> {
+        let pool = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+            rows,
+            KvDType::F32,
+            vec![nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3)],
+            N.div_ceil(rows),
+        ))?;
+        Ok((
+            input(KvOwner::with_store(capacity, Arc::new(pool.clone())))?,
+            pool,
+        ))
+    };
+    let field = |width: usize| -> anyhow::Result<_> {
+        let mut data = (0..2 * N * width).map(|i| i as f32).collect::<Vec<_>>();
+        data[0] = -0.;
+        data[1] = f32::from_bits(0x7fc0_1234);
+        Ok(Tensor::from_f32(&[1, 2, N, width], &data)?)
+    };
+    let (producer, _) = paged(16)?;
+    let pin = producer.initial("history", [field(2)?, field(3)?])?;
+    let h = pin.history()?;
+    let (scratch, _, _memory) = staging_allocator(65536)?;
+    assert!(pin.export_in(&scratch).is_err());
+    let mut wire = Vec::new();
+    pin.write_kv_rows(&scratch, &mut wire)?;
+    assert_eq!(wire.len(), N * 40);
+    let pair = pin.export()?;
+    for (t, row) in wire.chunks_exact(40).enumerate() {
+        for head in 0..2 {
+            let at = head * N + t;
+            let start = head * 20;
+            assert_eq!(
+                &row[start..start + 8],
+                &pair[0].try_as_host_bytes()?[8 * at..8 * at + 8]
+            );
+            assert_eq!(
+                &row[start + 8..start + 20],
+                &pair[1].try_as_host_bytes()?[12 * at..12 * at + 12]
+            );
+        }
+    }
+    let (receiver, pages) = paged(32)?;
+    let (page, _, _page_memory) = staging_allocator(32 * 40)?;
+    let err = receiver
+        .read_kv_rows(h, &page, &mut &wire[..wire.len() - 1])
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("read exact KV row 4098"),
+        "{err:#}"
+    );
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    let restored = receiver.read_kv_rows(h, &page, &mut wire.as_slice())?;
+    let (bank, ledger) = contiguous(N + 1, ((N + 1) * 40) as u64);
+    let direct = input(KvOwner::with_store(capacity, Arc::new(bank)))?;
+    let (tiny, _, _tiny_memory) = staging_allocator(1)?;
+    assert!(direct.read_kv_rows(h, &tiny, &mut &wire[..17]).is_err());
+    assert_eq!(ledger.used(Tier::Host), 0);
+    let contiguous = direct.read_kv_rows(h, &tiny, &mut wire.as_slice())?;
+    let dense = input(KvOwner::dense(capacity))?.read_kv_rows(
+        h,
+        &nxrt_session::HostTensorAllocator::standalone(),
+        &mut wire.as_slice(),
+    )?;
+    for state in [&restored, &contiguous, &dense] {
+        for (got, want) in state.export()?.iter().zip(&pair) {
+            assert_eq!(got.try_as_host_bytes()?, want.try_as_host_bytes()?);
+        }
+    }
+    let mut encoded = Vec::new();
+    dense.write_kv_rows(&tiny, &mut encoded)?;
+    assert_eq!(encoded, wire);
+    Ok(())
+}
+
+#[test]
 fn empty_migration_still_checks_geometry_and_changes_authority() -> anyhow::Result<()> {
     let capacity = 8.try_into()?;
     let input = |owner: KvOwner| -> anyhow::Result<_> {
@@ -955,8 +1037,7 @@ fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::R
     Ok(())
 }
 
-#[test]
-fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Result<()> {
+fn dynamic_batch_append() -> anyhow::Result<InvocationSession> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 1,
         max_inline_bytes: 0,
@@ -975,7 +1056,50 @@ fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Res
     )?;
     let next = cache.append(&mut g.ops(), &k, &v)?;
     g.kv_state_output("next", &next)?;
-    let mut s = session(g.finish()?, cpu()?, &KvOwner::dense(8.try_into()?))?;
+    session(g.finish()?, cpu()?, &KvOwner::dense(8.try_into()?))
+}
+
+#[test]
+fn kv_stream_respects_batch_order_and_slot_boundaries() -> anyhow::Result<()> {
+    let input = dynamic_batch_append()?.shared_state_input("kv_tensor_0")?;
+    let allocator = nxrt_session::HostTensorAllocator::standalone();
+    let h = nxrt_ir::state::KvHistory {
+        batch: 2,
+        heads: 1,
+        length: 2,
+        key_width: 2,
+        value_width: 3,
+    };
+    let data = (0..20)
+        .flat_map(|n| (n as f32).to_le_bytes())
+        .chain([9])
+        .collect::<Vec<_>>();
+    let mut reader = data.as_slice();
+    let mut writer = Vec::new();
+    let empty = input.read_kv_rows(
+        nxrt_ir::state::KvHistory { length: 0, ..h },
+        &allocator,
+        &mut reader,
+    )?;
+    empty.write_kv_rows(&allocator, &mut writer)?;
+    assert!(writer.is_empty());
+    assert_eq!(reader, data);
+    let state = input.read_kv_rows(h, &allocator, &mut reader)?;
+    assert_eq!(reader, [9]);
+    let [k, v] = state.export()?;
+    assert_eq!(k.to_vec_f32(), [0., 1., 10., 11., 5., 6., 15., 16.]);
+    assert_eq!(
+        v.to_vec_f32(),
+        [2., 3., 4., 12., 13., 14., 7., 8., 9., 17., 18., 19.]
+    );
+    state.write_kv_rows(&allocator, &mut writer)?;
+    assert_eq!(writer, data[..80]);
+    Ok(())
+}
+
+#[test]
+fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Result<()> {
+    let mut s = dynamic_batch_append()?;
     let init = nxrt_ir::state::KvHistory {
         batch: 2,
         heads: 1,
