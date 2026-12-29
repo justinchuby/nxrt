@@ -76,6 +76,13 @@ struct Candidate {
     row: usize,
     start: usize,
     remaining: usize,
+    available: usize,
+}
+
+impl Candidate {
+    fn completes(self, cap: usize) -> bool {
+        self.remaining <= self.available.min(cap)
+    }
 }
 
 /// One contiguous span of a physical row for the next forward.
@@ -89,7 +96,15 @@ pub struct PrefillChunk {
 impl PrefillRound<'_> {
     /// Offer the unprocessed part of a row after prefix restoration.
     /// A prompt is fresh while its entire processed span is restored.
-    pub fn offer(&mut self, row: usize, tokens: std::ops::Range<usize>, restored: usize) {
+    /// An absolute execution or checkpoint boundary can split even a
+    /// small prompt. Only a job that can return logits may jump the queue.
+    pub fn offer(
+        &mut self,
+        row: usize,
+        tokens: std::ops::Range<usize>,
+        restored: usize,
+        boundary: Option<usize>,
+    ) {
         if tokens.is_empty() {
             return;
         }
@@ -97,12 +112,17 @@ impl PrefillRound<'_> {
             row,
             start: tokens.start,
             remaining: tokens.len(),
+            available: boundary
+                .filter(|&end| end > tokens.start && end < tokens.end)
+                .unwrap_or(tokens.end)
+                - tokens.start,
         };
         let order = |slot| (slot < self.pacer.cursor, slot);
         if self.next.is_none_or(|next| order(row) < order(next.row)) {
             self.next = Some(candidate);
         }
         if tokens.start == restored
+            && candidate.available == candidate.remaining
             && self.fresh.is_none_or(|shortest| {
                 (candidate.remaining, order(row)) < (shortest.remaining, order(shortest.row))
             })
@@ -123,8 +143,8 @@ impl PrefillRound<'_> {
         }
         let cap = self.pacer.chunk_size(active_decode_rows);
         let chosen = if !self.pacer.bypassed
-            && next.remaining > cap
-            && let Some(short) = self.fresh.filter(|job| job.remaining <= cap)
+            && !next.completes(cap)
+            && let Some(short) = self.fresh.filter(|job| job.completes(cap))
         {
             self.pacer.bypassed = true;
             short
@@ -135,8 +155,8 @@ impl PrefillRound<'_> {
         };
         Some(PrefillChunk {
             row: chosen.row,
-            tokens: chosen.start..chosen.start + chosen.remaining.min(cap),
-            want_logits: chosen.remaining <= cap,
+            tokens: chosen.start..chosen.start + chosen.available.min(cap),
+            want_logits: chosen.completes(cap),
         })
     }
 }
@@ -181,9 +201,9 @@ mod tests {
         let mut pacer = DecodeRepayPacer::default();
         let pick = |pacer: &mut DecodeRepayPacer| {
             let mut round = pacer.round();
-            round.offer(5, 100..356, 100);
-            round.offer(3, 40..297, 40);
-            round.offer(0, 0..0, 0);
+            round.offer(5, 100..356, 100, None);
+            round.offer(3, 40..297, 40, None);
+            round.offer(0, 0..0, 0, None);
             round.admit(1)
         };
         assert_eq!(
@@ -208,15 +228,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_finishing_prompt_can_bypass_a_split_turn() {
+        let mut pacer = DecodeRepayPacer::default();
+        for (row, tokens, want_logits) in [(2, 40..56, true), (0, 0..4, false)] {
+            let mut round = pacer.round();
+            round.offer(0, 0..10, 0, Some(4));
+            round.offer(1, 0..8, 0, Some(7));
+            round.offer(2, 40..56, 40, Some(56));
+            assert_eq!(
+                round.admit(0),
+                Some(PrefillChunk {
+                    row,
+                    tokens,
+                    want_logits
+                })
+            );
+        }
+    }
+
+    #[test]
     fn sparse_slots_and_backfills_have_bounded_service_gaps() {
         let mut pacer = DecodeRepayPacer::default();
         let mut last = [0; 8];
         for turn in 1..=256 {
             let mut round = pacer.round();
             for row in [7, 4, 2] {
-                round.offer(row, 0..3000, 0);
+                round.offer(row, 0..3000, 0, None);
             }
-            round.offer(turn % 2, 0..16, 0);
+            round.offer(turn % 2, 0..16, 0, None);
             let granted = round.admit(0).unwrap();
             last[granted.row] = turn;
             for row in [7, 4, 2] {

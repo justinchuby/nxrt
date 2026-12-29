@@ -70,6 +70,24 @@ impl NativeDecodeSession {
         }
     }
 
+    /// Expose the configured execution limit before the manager selects
+    /// a row. The shared decoder may currently hold another slot's cursor.
+    pub(crate) fn slot_prefill_boundary(&self, slot: &NativeSlotState) -> Option<usize> {
+        let cap = self.prefill_chunk_size.map(|n| n.get()).or_else(|| {
+            if !self.has_plugin_fused {
+                return None;
+            }
+            super::plugin_prefill_cap(
+                super::plugin_prefill_scratch_cap(
+                    self.has_sparse_indexed_attention,
+                    self.fixed_attention_context,
+                ),
+                self.interactive_prefill_chunk_cap,
+            )
+        })?;
+        slot.current_len().checked_add(cap)
+    }
+
     /// Maximum context length enforced for multi-slot continuous batching.
     pub(crate) fn slot_batch_max_len(&self) -> usize {
         self.fixed_attention_context.unwrap_or(1_048_576)

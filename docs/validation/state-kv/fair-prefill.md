@@ -70,6 +70,73 @@ at the reported percentiles. For W slots a continuously eligible row receives
 service within 2W admitted chunks. Time waiting for admission, including
 decode repayment, has no such bound.
 
+## Yielding between Native forwards
+
+A serving step may run one prefill span alongside decode work. A decoder
+can have a tighter limit than the scheduler. For example, the manager
+would previously offer 512 tokens while a Native slot with a cap of 64
+processed eight forwards before the owner could poll for cancellation or
+backfill. It also chose the shortest fresh prompt before checking whether
+a required prefix checkpoint would split that prompt.
+
+Offer the earliest pending checkpoint or configured execution boundary
+at the row's restored cursor. The scheduler applies its own pacing limit
+and grants a bypass only if the whole suffix fits.
+A row reaching a private checkpoint competes for
+the remaining tokens on a later step. A seven-token cancellation test
+stops at four tokens, saves six privately, then reuses the slot without
+publishing the cancelled cut.
+
+This bounds the submitted span. Automatic kernel tiling, plugin shape
+decomposition and a separately routed prefill worker may still do multiple
+operations inside that span. A running forward retains its ownership
+through completion. No layer-level cancellation is required.
+
+### Native CPU comparison
+
+The [Native test](../../../crates/nxrt-engine/src/engine/runtime/tests/native_delta.rs)
+submits one 512-token log and 64 prompts of 16 tokens to three slots
+before stepping. All 1,536 input rows are cold. Every request asks for
+one greedy token. The synthetic CPU graph concatenates its history and
+computes cumulative scores. The log needs contributions at both ends to
+cross the threshold. Every token and terminal result must match an
+independent unbatched run, including alternating short-prompt outcomes.
+
+Apple M5 Ultra, macOS 27.2.1, Bazel fastbuild, ORT disabled. Alternate
+the test binaries in ten pairs of fresh processes under the shared
+Darwin benchmark lock. Each process warms both caps once, then runs
+uncapped, 64, 64, uncapped. The baseline uses production code at
+`f45a89019` with the same test and its original expected schedule.
+Uncapped here disables Native chunking for this log. The scheduler's
+512-token limit stays in effect. Both 64-token arms run eight log
+forwards. The earlier manager counted them as one.
+
+Times in µs use nearest rank from before submission to the step returning
+the token event, or through drain for the batch. First short, log and
+batch each have 20 observations per arm. Short percentiles pool 1,280
+requests per arm. Times include queuing and test event handling and
+exclude model load, tokenization, tool execution and network transport.
+
+|Manager / Native cap|First short p50|All short p50 / p95 / p99|Log p50|Batch p50|Log step / final step|
+|---|---:|---:|---:|---:|---:|
+|Earlier / off|972|7057 / 12562 / 13386|762|12839|2 / 66|
+|Current / off|929|6836 / 12352 / 13262|736|12512|2 / 66|
+|Earlier / 64|2058|7976 / 13343 / 14205|1839|13592|2 / 66|
+|Current / 64|645|8602 / 14026 / 14837|6367|14386|30 / 73|
+
+At 64, every paired trial had a lower median wait for the first
+short completion. Scheduling seven additional turns cost about 6% in median
+batch time and increased short p95 by about 5%. The log finished while
+short work was still queued, within the 48 granted chunks allowed for
+eight spans at width three. This is an opt-in latency tradeoff on a tiny
+CPU graph. Keep the default chunk sizes. Reproduce the current arms with
+
+```sh
+bazelisk test //:nxrt-engine-test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=native_prefill_yields_to_short_rows_at_configured_boundaries \
+  --test_arg=--nocapture --test_output=all
+```
+
 ## Four simultaneous resumes
 
 Each row restores 256 of 1,792 tokens. The 6,144 remaining tokens take 12

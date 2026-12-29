@@ -362,10 +362,15 @@ CASES = {
         "value::reference_owner_tests::invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window",
     ],
     "nxrt-scheduler-test": [
+        "prefill::tests::only_a_finishing_prompt_can_bypass_a_split_turn",
+        "prefill::tests::sparse_slots_and_backfills_have_bounded_service_gaps",
         "policy::tests::admission_bounds_bypass_under_continuous_priority_arrivals",
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
     "nxrt-engine-test": [
+        "batched::tests::prefill_trace_long_log_progresses_during_short_backfill",
+        "batched::tests::prefill_trace_four_resumes_share_each_round",
+        "engine::runtime::tests::native_delta::native_prefill_yields_to_short_rows_at_configured_boundaries",
         "native_decode::state_bindings::fixed_slot_tests::fixed_slot_tensor_scatter_checks_the_actual_write_extent_and_mode",
         "processor_memory::tests::external_admission_requires_original_ledgers_and_process",
         "batched::tests::batch_admission_expires_waiters_without_touching_live_rows",
