@@ -318,3 +318,32 @@ extension PlaygroundUITests {
     app.buttons["Delete from Models"].tap()
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackagedGraph() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    if !app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
+      return XCTFail(app.debugDescription)
+    }
+    app.swipeUp()
+    let add = app.buttons["Add bundled .nxrtpackage"]
+    XCTAssertTrue(add.waitForExistence(timeout: 5), app.debugDescription)
+    add.tap()
+    let inspect = app.buttons["Inspect model"]
+    XCTAssertTrue(inspect.waitForExistence(timeout: 5), app.debugDescription)
+    inspect.tap()
+    XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
+    app.swipeUp()
+    app.buttons["Run locally"].tap()
+    let result = app.staticTexts["modelResult"]
+    XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertTrue(result.label.contains("Y · [1] · 4 bytes\n2.0"))
+    app.swipeDown()
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(add.waitForExistence(timeout: 5) || app.buttons["Add bundled ReLU"].exists)
+  }
+}

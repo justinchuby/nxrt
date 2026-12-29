@@ -9,9 +9,11 @@ keywords = ["onnx", "loader", "protobuf", "inference", "runtime"]
 categories = ["science", "parser-implementations"]
 
 [features]
+package = ["dep:onnx-model-package"]
 protojson = ["prost-reflect/serde"]
 
 [dependencies]
+onnx-model-package = { workspace = true, optional = true }
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-shape-inference = { workspace = true }

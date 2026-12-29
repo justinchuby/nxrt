@@ -9,6 +9,12 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SessionTest {
     @Test
+    fun packagedGraphs() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        packagedGraphsSmoke(instrumentation.targetContext.cacheDir) { instrumentation.context.assets.open(it) }
+    }
+
+    @Test
     fun runsOnDevice() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val model = File(instrumentation.targetContext.cacheDir, "relu🍏.onnx.textproto")

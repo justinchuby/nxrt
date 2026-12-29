@@ -43,6 +43,16 @@ private fun checkExternal(context: Context, directory: File) {
         return JSONObject().put("repository", "org/demo").put("revision", revision).put("filename", name)
             .put("bytes", file.length()).put("sha256", hash).toString()
     }
+    val archive = File(directory, "package-transfer")
+    archive.writeBytes(context.assets.open("external.nxrtpackage").use { it.readBytes() })
+    val descriptor = record("nested/model.nxrtpackage", archive)
+    HubArtifact(descriptor, 4096).install(archive, directory)
+    val installed = HubArtifact(descriptor, 4096).open(directory)
+    check(installed.extension == "nxrtpackage")
+    Session.open(installed.absolutePath).use { session ->
+        val input = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
+        check(session.run(mapOf("X" to input), listOf("Y")).getValue("Y").toFloatArray().single() == 5f)
+    }
     val entry = HubArtifact(record("dir/model.onnx.textproto", graph), 4096)
     record("dir/weights/w.bin", weights)
     val listing = JSONObject().put("sha", revision).put("siblings", siblings).toString().encodeToByteArray()

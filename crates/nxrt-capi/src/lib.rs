@@ -476,6 +476,16 @@ pub unsafe extern "C" fn nxrt_create_session_with_options(
             .is_some_and(|o| o.diagnostics)
             .then(std::time::Instant::now);
         let request = options.map(|o| o.device).unwrap_or_default();
+        #[cfg(feature = "package")]
+        if nxrt_loader::archive::is_archive_path(path.as_ref()) {
+            let limits = options.map(|o| o.load_limits).unwrap_or_default();
+            let (mut package, model) = nxrt_loader::archive::default_graph(path.as_ref(), &limits)
+                .map_err(|e| (map_loader_error(&e), e.to_string()))?;
+            let (graph, weights) = package
+                .executable(&model, &[], &limits)
+                .map_err(|e| (map_loader_error(&e), e.to_string()))?;
+            builder = builder.model_graph(graph, weights);
+        }
         let (inner, route) = builder.build_for_device(request).map_err(session_err)?;
         let placement = placement::Placement::new(route);
         let timing = start.map(diagnostics::Timing::loaded);

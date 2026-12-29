@@ -15,6 +15,7 @@ private struct Entry: Identifiable, Sendable {
   let label: String
   let source: URL?
   var assembled = false
+  var packaged = false
 
   func open() async throws -> URL {
     if assembled {
@@ -35,7 +36,18 @@ private enum Library {
   static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
 
+  static let package = "external.nxrtpackage"
+
+  static func supported(_ name: String) -> Bool {
+    let file = name.lowercased()
+    return file.hasSuffix(".onnx") || file.hasSuffix(".nxrtpackage")
+  }
+
   static func localFile(in root: URL) -> URL {
+    for name in [package, "local.nxrtpackage"] {
+      let url = root.appendingPathComponent(name)
+      if FileManager.default.fileExists(atPath: url.path) { return url }
+    }
     let bundled = root.appendingPathComponent(example)
     return FileManager.default.fileExists(atPath: bundled.path) ? bundled : root.appendingPathComponent("local.onnx")
   }
@@ -66,7 +78,8 @@ private enum Library {
           try fm.moveItem(at: pending, to: saved)
         }
         entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url,
-                             assembled: fm.fileExists(atPath: saved.path)))
+                             assembled: fm.fileExists(atPath: saved.path),
+                             packaged: file.pathExtension.lowercased() == "nxrtpackage"))
       } catch {
         entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", source: nil))
       }
@@ -127,10 +140,10 @@ private enum Library {
     try plan.inspectInstall(availableBytes: availableBytes())
   }
 
-  static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false,
+  static func install(hub: HubArtifact?, localFile: URL?, bundled: String? = nil,
                       companions: [HubArtifact] = [], progress: Progress? = nil) async throws -> URL {
-    if bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == example }) {
-      throw LabError("ReLU is already installed. Select it from the library.")
+    if let bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == bundled }) {
+      throw LabError("This example is already installed. Select it from the library.")
     }
     if let hub, try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
@@ -158,22 +171,22 @@ private enum Library {
         completed += Int64(artifact.bytes)
       }
       try hub.descriptor.write(to: stage.appendingPathComponent(pin))
-    } else if bundled {
-      guard let file = Bundle.main.url(forResource: "relu.onnx", withExtension: "textproto") else {
-        throw LabError("Bundled ReLU model missing. Reinstall Playground.")
+    } else if let bundled {
+      guard let file = Bundle.main.url(forResource: bundled, withExtension: nil) else {
+        throw LabError("Bundled model missing. Reinstall Playground.")
       }
-      try fm.copyItem(at: file, to: stage.appendingPathComponent(example))
-      try Data(example.utf8).write(to: stage.appendingPathComponent("title"))
+      try fm.copyItem(at: file, to: stage.appendingPathComponent(bundled))
+      try Data(bundled.utf8).write(to: stage.appendingPathComponent("title"))
     } else if let source = localFile {
       let scoped = source.startAccessingSecurityScopedResource()
       defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-      guard source.pathExtension.lowercased() == "onnx" else {
-        throw LabError("Choose a self-contained binary .onnx file.")
+      guard Library.supported(source.lastPathComponent) else {
+        throw LabError("Choose a .nxrtpackage or self-contained binary .onnx file.")
       }
       try Data(source.lastPathComponent.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
       let input = try FileHandle(forReadingFrom: source)
       defer { try? input.close() }
-      let path = stage.appendingPathComponent("local.onnx")
+      let path = stage.appendingPathComponent("local." + source.pathExtension.lowercased())
       try Data().write(to: path)
       let output = try FileHandle(forWritingTo: path)
       do {
@@ -184,7 +197,7 @@ private enum Library {
           guard total <= limit else { throw LabError("Choose a file up to 64 MiB.") }
           try output.write(contentsOf: data)
         }
-        guard total > 0 else { throw LabError("Empty file. Choose a binary ONNX model.") }
+        guard total > 0 else { throw LabError("Empty file. Choose a .nxrtpackage or binary ONNX model.") }
         try output.close()
       } catch {
         try? output.close()
@@ -353,7 +366,7 @@ struct Models: View {
     NavigationStack {
       Form {
         Section {
-          Text("Offline library · 64 MiB per ONNX group")
+          Text("Offline library · 64 MiB per model")
           Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
           if job != nil && transfer == nil { Button("Cancel") { job?.cancel() } }
@@ -432,11 +445,11 @@ struct Models: View {
       Text(snapshot.repository).font(.headline)
       Text("Revision \(snapshot.revision)").font(.caption).textSelection(.enabled)
       Button("Back to results") { browser = nil }
-      TextField("Filter ONNX files", text: $filter)
+      TextField("Filter ONNX files and packages", text: $filter)
       let files = snapshot.files.filter {
-        $0.name.lowercased().hasSuffix(".onnx") && (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter))
+        Library.supported($0.name) && (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter))
       }
-      if files.isEmpty { Text("No matching ONNX files. Try a different filter or repository.") }
+      if files.isEmpty { Text("No matching ONNX files or packages. Try a different filter or repository.") }
       if files.count > 20 { Text("Showing 20 of \(files.count). Narrow the filter to see more.") }
       ForEach(Array(files.prefix(20).enumerated()), id: \.offset) { _, file in
         let reason = file.bytes > Library.limit ? "Over 64 MiB" : file.bytes == 0 ? "Empty file"
@@ -483,7 +496,7 @@ struct Models: View {
     Section {
       Button("Add bundled ReLU") {
         start {
-          let root = try await Library.install(hub: nil, localFile: nil, bundled: true)
+          let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.example)
           try await refresh(preferred: root)
         }
       }
@@ -522,7 +535,7 @@ struct Models: View {
             start {
               let file = try source == .link ? HubFileLink.parse(link)
                 : HubFileLink(repository: repo, revision: revision, filename: filename)
-              guard file.filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
+              guard Library.supported(file.filename) else { throw LabError("Select a .nxrtpackage or binary .onnx file.") }
               let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
                                                       filename: file.filename, maxBytes: Library.limit)
               storage = try await Library.inspect(pin).explanation
@@ -563,7 +576,15 @@ struct Models: View {
         }
       }
     }
-    Section { Button("Choose local ONNX") { picker = true } }
+    Section {
+      Button("Choose local ONNX or package") { picker = true }
+      Button("Add bundled .nxrtpackage") {
+        start {
+          let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.package)
+          try await refresh(preferred: root)
+        }
+      }
+    }
   }
 
   private func download(_ pin: HubArtifact, companions: [HubArtifact] = []) async throws {
@@ -596,7 +617,9 @@ struct Models: View {
   }
 
   @ViewBuilder private func dependencies(_ entry: Entry, _ count: Int) -> some View {
-    if entry.assembled {
+    if entry.packaged {
+      Text("Package default graph · weights checked at load")
+    } else if entry.assembled {
       Text("External weights verified")
     } else if entry.source != nil {
       if count > 0 { Text("External weights required · \(count) tensors") }
@@ -692,7 +715,7 @@ struct Models: View {
           Text("This build has no Core ML provider. Prefer allows CPU fallback. Require rejects the run.")
             .font(.footnote)
         }
-        let missing = !entry.assembled && ((declaration?.externalInitializerTensors ?? 0) > 0
+        let missing = !entry.packaged && !entry.assembled && ((declaration?.externalInitializerTensors ?? 0) > 0
           || !(weights?.files.isEmpty ?? true))
         Button("Run locally") { start { try await inspect(run: true) } }
           .disabled(missing)

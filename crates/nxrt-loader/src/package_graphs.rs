@@ -73,13 +73,22 @@ impl PackageGraphs {
         self.load(path, files, FunctionLoading::InlineAll, limits)
     }
 
-    fn load(
-        &mut self,
+    /// Inspect the selected graph without resolving external payloads.
+    pub fn declarations(
+        &self,
+        path: &Path,
+        limits: &OnnxLoadLimits,
+    ) -> Result<DeclaredGraphPorts, LoaderError> {
+        let (_, bytes) = self.read_binary(path, &[], limits)?;
+        declared_graph_ports(&bytes, limits)
+    }
+
+    fn read_binary(
+        &self,
         path: &Path,
         files: &[KeyedWeightFile],
-        mode: FunctionLoading<'_>,
         limits: &OnnxLoadLimits,
-    ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
+    ) -> Result<(std::path::PathBuf, Vec<u8>), LoaderError> {
         let (path, bytes) = match &self.root {
             PackageRoot::Directory(_) => {
                 let path = path.canonicalize().map_err(|source| LoaderError::Io {
@@ -107,6 +116,17 @@ impl PackageGraphs {
                 (path.to_path_buf(), bytes)
             }
         };
+        Ok((path, bytes))
+    }
+
+    fn load(
+        &mut self,
+        path: &Path,
+        files: &[KeyedWeightFile],
+        mode: FunctionLoading<'_>,
+        limits: &OnnxLoadLimits,
+    ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
+        let (path, bytes) = self.read_binary(path, files, limits)?;
         let mut store = self
             .admission
             .clone()

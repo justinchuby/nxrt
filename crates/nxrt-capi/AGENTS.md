@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Optional package support delegates the default graph and its external data to nxrt-loader. Keep workflow policy outside the C ABI.
 - Optional text C ABI marshaling delegates local tokenizer.json loading, encoding and decoding to the workspace tokenizers library.
 - Optional Hub C ABI marshaling delegates artifact selection, validation and installation to nxrt-hub. Keep the default runtime free of Hub dependencies.
 - C ABI surface for the standalone native ONNX runtime (`nxrt_*`) with strict FFI panic fences and retrievable error messages.

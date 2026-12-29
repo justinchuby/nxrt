@@ -212,3 +212,13 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   }
   #expect(try host.snapshot().active == 0)
 }
+
+@Test func packagedExternalWeights() async throws {
+  let package = fixture.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage")
+  let source = try await Session.inspect(package, maxLoadBytes: 4096)
+  #expect(source.externalInitializerTensors == 1)
+  let session = try await Session.load(package, maxLoadBytes: 4096)
+  let result = try await session.run(["X": Tensor([3], shape: [1])], outputs: ["Y"])
+  await session.close()
+  #expect(try result["Y"]?.floats() == [5])
+}

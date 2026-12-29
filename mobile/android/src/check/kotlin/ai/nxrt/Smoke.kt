@@ -115,11 +115,34 @@ fun smoke(path: String) {
     check(result.toFloatArray().contentEquals(floatArrayOf(0f, 0f, 2f, 3f)))
 }
 
+fun packagedGraphsSmoke(cache: File, open: (String) -> java.io.InputStream) {
+    for (name in listOf("external.nxrtpackage", "history.nxrtpackage")) {
+        val model = File.createTempFile("test", ".nxrtpackage", cache)
+        try {
+            open(name).use { input -> model.outputStream().use { input.copyTo(it) } }
+            if (name == "external.nxrtpackage") packageSmoke(model.absolutePath)
+            else historySmoke(model.absolutePath)
+        } finally {
+            model.delete()
+        }
+    }
+}
+
+private fun packageSmoke(path: String) {
+    check(Session.inspect(path, 4096).externalInitializerTensors == 1L)
+    Session.open(path, maxLoadBytes = 4096).use { session ->
+        val x = Tensor.floats(longArrayOf(1), floatArrayOf(3f))
+        check(session.run(mapOf("X" to x), listOf("Y")).getValue("Y").toFloatArray().single() == 5f)
+    }
+}
+
 fun main(args: Array<String>) {
     val model = File(args.single())
     check(model.isFile)
     smoke(model.absolutePath)
     historySmoke(File(model.parentFile, "history.onnx.textproto").absolutePath)
+    historySmoke(File(model.parentFile, "history.nxrtpackage").absolutePath)
+    packageSmoke(File(model.parentFile, "external.nxrtpackage").absolutePath)
     accumulatorSmoke(File(model.parentFile, "accumulator.onnx.textproto").absolutePath)
     println("NXRT Kotlin/JNI CPU and state handoff smoke passed")
 }

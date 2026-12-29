@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Optional pinned archive member access and graph loading through onnx-model-package. Keep workflow selection and execution outside the loader.
 - Encode named top-level weights without storage paths for caller-supplied keyed containers. Keep inline graph constants intact.
 - Include supported GGUF model-local functions when externalizing packed weights.
 - Write named ONNX artifacts with the same classifier and descriptor as file loading. Preserve external ranges for all representations.

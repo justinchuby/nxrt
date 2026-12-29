@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 out="${CARGO_TARGET_DIR:-target}/debug"
-cargo rustc --locked -p nxrt-capi --features hub --lib --crate-type staticlib
+cargo rustc --locked -p nxrt-capi --features package,hub --lib --crate-type staticlib
 case "$(uname -s)" in
     Darwin) libs=(-framework Accelerate -lc++ -liconv) ;;
     Linux) libs=(-lpthread -ldl -lm -lstdc++) ;;
@@ -43,3 +43,10 @@ for name, path in [("sub/model.onnx.textproto", graph), ("sub/weights/w.bin", we
                                 bytes=len(data), sha256=digest)))
 subprocess.run([binary, root, json.dumps(listing), *pins, graph, weight], check=True)
 PY
+python3 mobile/native/package_fixture.py "$cache"
+"$out/nxrt-smoke" "$cache/relu.nxrtpackage"
+"$out/nxrt-history" "$cache/history.nxrtpackage"
+"$out/nxrt-external" "$cache/external.nxrtpackage" "$cache/corrupt.nxrtpackage"
+for fixture in external history; do
+    cmp "$cache/$fixture.nxrtpackage" "mobile/native/$fixture.nxrtpackage"
+done
