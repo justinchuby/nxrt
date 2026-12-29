@@ -1,6 +1,6 @@
 //! Packed-QKV patch transformer with checkpoint-precision residual branches.
 use super::{
-    PatchGrid, RopeMode, apply_vision_rope, build_2d_rope_tables,
+    PatchGrid, RopeMode, VisionRope, build_2d_rope_tables,
     raster_mlp_projector::RasterMlpProjector, raster_patch_stem::RasterPatchStem,
 };
 use crate::{
@@ -171,7 +171,7 @@ impl ScaledPatchEncoder {
                         "column-first axial SDPA requires finite positive theta, head width divisible by four and a patch-only grid".into(),
                     ));
                 }
-                Some(build_2d_rope_tables(
+                let (cos, sin) = build_2d_rope_tables(
                     op,
                     PatchGrid::square(grid),
                     None,
@@ -181,6 +181,14 @@ impl ScaledPatchEncoder {
                     false,
                     false,
                     false,
+                )?;
+                Some(VisionRope::new(
+                    op,
+                    &x,
+                    cos,
+                    sin,
+                    RopeMode::Interleaved,
+                    d as usize,
                 )?)
             }
         };
@@ -208,9 +216,9 @@ impl ScaledPatchEncoder {
                 let k = heads(op, &qkv[1])?;
                 let v = heads(op, &qkv[2])?;
                 let scale = (d as f64).sqrt().recip() as f32;
-                let z = if let Some((cos, sin)) = &phases {
+                let z = if let Some(phases) = &phases {
                     let rotate = |op: &mut OpBuilder<'_>, x: &Value| {
-                        let z = apply_vision_rope(op, x, cos, sin, d, RopeMode::Interleaved)?;
+                        let z = phases.rotate(op, x, nh, d)?;
                         round(op, z)
                     };
                     let q = rotate(op, &q)?;

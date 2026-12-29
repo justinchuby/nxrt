@@ -1,4 +1,7 @@
 //! Synthetic NemoChonk source contract plus native CPU stateful execution.
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use nxrt_ir::{DataType, ai_ggml};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
@@ -309,7 +312,10 @@ fn nemo_mtp_consumes_target_hidden_and_advances_sparse_state() {
         .map(|p| (p.input.clone(), p.output.clone()))
         .collect();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(model.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            quality::checked(model.graph),
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .device(DevicePreference::Cpu)
         .build()
@@ -499,7 +505,10 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
         4
     );
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            quality::checked(built.graph),
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .device(DevicePreference::Cpu)
         .build()

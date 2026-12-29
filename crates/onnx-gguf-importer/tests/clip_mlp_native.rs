@@ -1,4 +1,7 @@
 //! Actual converted GGUF versus independently executed HF CLIP + affine MLP.
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_session::{InferenceSession, Tensor};
@@ -70,7 +73,10 @@ fn clip_mlp_native_matches_actual_hf_all_saved_blocks_and_original_mapping() {
     let identity = source.mapping().identity();
     let pointer = source.mapping().bytes().as_ptr();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source.clone())])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::gguf_source(source.clone())],
+        )
         .external_weight_mapping_admission(admission)
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
@@ -294,7 +300,7 @@ fn clip_modules_reuse_parameters_within_a_graph_and_across_graphs() {
         );
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
-                graph,
+                quality::comparison(graph),
                 vec![KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(admission.clone())

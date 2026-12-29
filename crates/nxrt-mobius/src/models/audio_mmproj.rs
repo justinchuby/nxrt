@@ -728,20 +728,9 @@ impl AudioFfnMod {
     }
 }
 
-fn axis_length(op: &mut OpBuilder<'_>, x: &Value, axis: i64) -> Result<Value> {
-    op.onnx(
-        "Shape",
-        &[x.into()],
-        &[
-            ("start", Attribute::Int(axis)),
-            ("end", Attribute::Int(axis + 1)),
-        ],
-    )
-}
-
-fn pad_to_multiple(op: &mut OpBuilder<'_>, x: &Value, axis: i64, multiple: i64) -> Result<Value> {
+fn pad_to_multiple(op: &mut OpBuilder<'_>, x: &Value, axis: usize, multiple: i64) -> Result<Value> {
     // Floor Mod with a positive divisor yields zero for already aligned lengths.
-    let length = axis_length(op, x, axis)?;
+    let length = op.shape_span(x, axis..axis + 1)?;
     let neg = op.unary("Neg", &length)?;
     let right = op.onnx("Mod", &[(&neg).into(), Input::Ints(&[multiple])], &[])?;
     let pads = op.onnx(
@@ -755,7 +744,7 @@ fn pad_to_multiple(op: &mut OpBuilder<'_>, x: &Value, axis: i64, multiple: i64) 
             x.into(),
             (&pads).into(),
             Input::Missing,
-            Input::Ints(&[axis]),
+            Input::Ints(&[axis as i64]),
         ],
         &[],
     )
@@ -996,7 +985,7 @@ impl AudioMmprojModel {
             let pos_param = param(d, pos_key)?;
             x = graph.ops().with_scope("audio/pos_embd", |op| {
                 let pos = nn::read_parameter(op, &pos_param, DataType::Float32)?;
-                let t_len = axis_length(op, &x, 1)?;
+                let t_len = op.shape_span(&x, 1..2)?;
                 let pos_slice = if let Some(per_chunk) = chunk_out_len {
                     // Repeat `[0..per_chunk)` positions for each chunk via Gather(Range(0, T) % per_chunk).
                     let t_0d =
@@ -1035,7 +1024,7 @@ impl AudioMmprojModel {
         // Dynamic 1D RoPE tables when configured
         let rope_pair = if let Some(theta) = d.rope_theta {
             Some(graph.ops().with_scope("audio/rope", |op| {
-                let t_1d = axis_length(op, &x, 1)?;
+                let t_1d = op.shape_span(&x, 1..2)?;
                 let t_0d = op.onnx("Squeeze", &[Input::Value(&t_1d), Input::Ints(&[0])], &[])?;
                 let pos_i64 = op.onnx(
                     "Range",

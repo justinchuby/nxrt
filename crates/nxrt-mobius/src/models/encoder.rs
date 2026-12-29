@@ -1199,6 +1199,9 @@ impl NonCausalEncoder {
 
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
+        // One sequence and padding predicate per encoder invocation.
+        let mut windows = BTreeMap::<i64, Value>::new();
+        let mut alibi = BTreeMap::<(usize, u32), Value>::new();
         let mut masked_biases: Vec<(Value, Value, Value)> = Vec::new();
         let mut buckets = RelativeBuckets::default();
         let mut relative_bias_cache: BTreeMap<(&str, usize, usize), Value> = BTreeMap::new();
@@ -1460,12 +1463,14 @@ impl NonCausalEncoder {
                         }
                         EncoderPosEncoding::SymmetricAlibi { max_bias } => {
                             let positions_1d = order.indices(ascope, &seq_port)?;
-                            attn_bias = Some(build_symmetric_alibi_bias(
-                                ascope,
-                                &positions_1d,
-                                layer.heads,
-                                *max_bias,
-                            )?);
+                            let key = (layer.heads, max_bias.to_bits());
+                            attn_bias = Some(if let Some(bias) = alibi.get(&key) {
+                                bias.clone()
+                            } else {
+                                let bias = build_symmetric_alibi_bias(ascope, &positions_1d, layer.heads, *max_bias)?;
+                                alibi.insert(key,bias.clone());
+                                bias
+                            });
                         }
                         EncoderPosEncoding::T5RelativeBias {
                             table,
@@ -1490,17 +1495,23 @@ impl NonCausalEncoder {
                     let mut keep_mask = padding_mask.clone();
                     if let Some(window) = layer.symmetric_window {
                         let half = (window / 2) as i64;
-                        let q_pos = order.column(ascope, &seq_port)?;
-                        let k_pos = order.row(ascope, &seq_port)?;
-                        let diff = ascope.onnx("Sub", &[(&q_pos).into(), (&k_pos).into()], &[])?;
-                        let abs_diff = ascope.onnx("Abs", &[(&diff).into()], &[])?;
-                        let keep =
-                            ascope.onnx("LessOrEqual", &[(&abs_diff).into(), Input::I64(half)], &[])?;
-                        let keep_4d =
-                            ascope.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
-                        keep_mask = Some(match keep_mask {
-                            None => keep_4d,
-                            Some(existing) => ascope.onnx("And", &[(&existing).into(), (&keep_4d).into()], &[])?,
+                        keep_mask = Some(if let Some(mask) = windows.get(&half) {
+                            mask.clone()
+                        } else {
+                            let q_pos = order.column(ascope, &seq_port)?;
+                            let k_pos = order.row(ascope, &seq_port)?;
+                            let diff = ascope.onnx("Sub", &[(&q_pos).into(), (&k_pos).into()], &[])?;
+                            let abs_diff = ascope.onnx("Abs", &[(&diff).into()], &[])?;
+                            let keep =
+                                ascope.onnx("LessOrEqual", &[(&abs_diff).into(), Input::I64(half)], &[])?;
+                            let keep_4d =
+                                ascope.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
+                            let mask = match keep_mask {
+                                None => keep_4d,
+                                Some(existing) => ascope.onnx("And", &[(&existing).into(), (&keep_4d).into()], &[])?,
+                            };
+                            windows.insert(half,mask.clone());
+                            mask
                         });
                     }
                     if let Some(keep) = keep_mask {
@@ -2052,10 +2063,16 @@ impl NonCausalEncoder {
                                     None,
                                     1.0,
                                 )?;
-                                let q_pos_2d = s.onnx(
-                                    "Unsqueeze",
-                                    &[(&q_pos).into(), Input::Ints(&[0])],
-                                    &[],
+                                let q_pos_2d = s.memo_value(
+                                    &q_pos,
+                                    b"decoder.rope.positions".to_vec(),
+                                    |op| {
+                                        op.onnx(
+                                            "Unsqueeze",
+                                            &[(&q_pos).into(), Input::Ints(&[0])],
+                                            &[],
+                                        )
+                                    },
                                 )?;
                                 let (cos, sin) = rotary.phases(s, &q_pos_2d)?;
                                 q = rotary.rotate(s, &q, &cos, &sin, dec.heads)?;
