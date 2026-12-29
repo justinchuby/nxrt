@@ -6486,6 +6486,16 @@ fn rms_graph(shape: &[usize], scale: f32, width: usize, epsilon: f32) -> Graph {
 }
 
 #[test]
+fn rms_downscaling_respects_the_epsilon_error_budget() {
+    use super::projection::rms_scale_bounds;
+    assert_eq!(rms_scale_bounds(24, 1e-6), (1024., 0.25));
+    assert_eq!(rms_scale_bounds(4096, 1e-6), (2048., 1.));
+    let epsilon = 1. / (256. * 1024.);
+    assert_eq!(rms_scale_bounds(1024, epsilon), (1024., 0.25));
+    assert_eq!(rms_scale_bounds(1025, epsilon), (2048., 1.));
+}
+
+#[test]
 fn rms_lift_requires_lossy_epsilon_and_bounded_width() {
     for (width, epsilon, eligible) in [
         (512, 1e-6, true),
@@ -6513,30 +6523,51 @@ fn rms_lift_requires_lossy_epsilon_and_bounded_width() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_rms_lift_preserves_tiny_and_extreme_rows() {
-    for width in [8, 512] {
+    for width in [8, 16, 24, 64, 512] {
         let mut data = Vec::new();
         for peak in [0., 1. / 2048., 1. / 1024., 2048., -2050., 65504.] {
             data.extend([peak, -peak, peak * 0.5, 0.].repeat(width / 4));
         }
-        let out = run_native_policy(
-            rms_graph(&[width], -0.5, width, 1e-6),
-            &[&data],
-            None,
-            Normalization {
-                stabilize_rms: true,
-                ..Default::default()
-            },
-        );
-        assert_eq!(out[0].len(), data.len());
-        for (x, y) in data.chunks_exact(width).zip(out[0].chunks_exact(width)) {
-            let rms = (x.iter().map(|v| v * v).sum::<f32>() / width as f32 + 1e-6).sqrt();
-            for (&v, &actual) in x.iter().zip(y) {
-                let expected = -0.5 * v / rms;
-                assert!(
-                    (actual - expected).abs() < 0.001,
-                    "width={width} v={v}: {actual} vs {expected}"
-                );
-            }
+        check_stabilized_rms(width, &data);
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_rms_large_activations_keep_the_inverse_in_range() {
+    for width in [8, 16, 24, 64, 1024] {
+        // Exercise the scale transition and mixed signs near FP16 maximum.
+        let mut data = Vec::new();
+        for peak in [1023., 1024., 1025., -1025., -2048.] {
+            data.extend([peak, -peak, peak * 0.5, 0.].repeat(width / 4));
+        }
+        data.extend((0..width).map(|i| {
+            let v = ((i * 44 + 13) % 63) as f32 - 31.;
+            half::f16::from_f32(65504. * v / 32.).to_f32()
+        }));
+        check_stabilized_rms(width, &data);
+    }
+}
+
+fn check_stabilized_rms(width: usize, data: &[f32]) {
+    let out = run_native_policy(
+        rms_graph(&[width], -0.5, width, 1e-6),
+        &[data],
+        None,
+        Normalization {
+            stabilize_rms: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(out[0].len(), data.len());
+    for (x, y) in data.chunks_exact(width).zip(out[0].chunks_exact(width)) {
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / width as f32 + 1e-6).sqrt();
+        for (&v, &actual) in x.iter().zip(y) {
+            let expected = -0.5 * v / rms;
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "width={width} v={v}: {actual} vs {expected}"
+            );
         }
     }
 }
