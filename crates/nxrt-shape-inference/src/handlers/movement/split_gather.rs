@@ -347,6 +347,7 @@ fn gather_shape_data(ctx: &InferenceContext) -> Option<ShapeData> {
 /// data. (Not `GatherND` — this is the elementwise gather whose output rank
 /// equals the indices' rank.)
 pub fn gather_elements(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let data_rank = ctx.input_rank(0);
     let indices_rank = ctx.input_rank(1);
     if let Some(rank) = data_rank {
@@ -391,6 +392,7 @@ pub fn gather_elements(ctx: &mut InferenceContext) -> Result<(), ShapeInferError
 /// `GatherND`: `data[:batch_dims] + indices[batch_dims:-1] +
 /// data[batch_dims + indices[-1]:]`.
 pub fn gather_nd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    ctx.propagate_dtype(0, 0);
     let Some(data) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
         return Ok(());
     };

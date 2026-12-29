@@ -2890,3 +2890,44 @@ fn gather_with_unranked_indices_does_not_allocate_a_scalar_slice() {
     assert_eq!(graph.value(out).dtype(), DataType::Float32);
     assert_eq!(graph.value(out).tensor_shape(), None);
 }
+
+#[test]
+fn dynamic_mask_coordinates_retain_element_types_through_indexing() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 29);
+    let mask = graph.create_named_value("mask", DataType::Bool, Shape::new());
+    graph.mark_value_shape_unknown(mask);
+    let data = graph.create_named_value("data", DataType::Float32, vec![Dim::Static(4)]);
+    graph.add_input(mask);
+    graph.add_input(data);
+    let [coordinates, indices, selected] = ["coordinates", "indices", "selected"].map(|name| {
+        let id = graph.create_named_value(name, DataType::Undefined, Shape::new());
+        graph.mark_value_type_unknown(id);
+        graph.mark_value_shape_unknown(id);
+        id
+    });
+    graph.insert_node(node(0, "NonZero", vec![Some(mask)], vec![coordinates]));
+    graph.insert_node(node(1, "Transpose", vec![Some(coordinates)], vec![indices]));
+    graph.insert_node(node(
+        2,
+        "GatherND",
+        vec![Some(data), Some(indices)],
+        vec![selected],
+    ));
+    graph.add_output(selected);
+
+    let opsets = graph.opset_imports().clone();
+    InferenceRegistry::default_registry()
+        .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
+        .expect("infer data-dependent coordinates without intermediate type annotations");
+
+    let axes = graph.value(coordinates).shape();
+    assert_eq!(axes.len(), 2);
+    assert_eq!(graph.value(indices).dtype(), DataType::Int64);
+    assert_eq!(
+        graph.value(indices).shape(),
+        &[axes[1].clone(), axes[0].clone()]
+    );
+    assert_eq!(graph.value(selected).dtype(), DataType::Float32);
+    assert_eq!(graph.value(selected).tensor_shape(), None);
+}
