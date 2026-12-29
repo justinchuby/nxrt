@@ -815,7 +815,7 @@ nxrt generate ./audio "A soft rain shower" --seed 42 --steps 20 --guidance-scale
 ```
 
 `StableAudioPipeline` packages a T5 encoder and its Unigram `tokenizer.json`,
-the text and timing projection, the transformer, the deterministic EDM sampler
+the text and timing projection, the transformer, the configured sampler
 described below and the Oobleck decoder. The tokenizer must declare its
 maximum length. Use `--t5-tokens` at import to set the default padded length
 or at generation to override it for both prompts. The minimum is two tokens.
@@ -851,8 +851,14 @@ projected text and timing inputs to the transformer. Supply either a UINT64
 
 The workflow takes optional scalar `steps` (INT64, 1 to 10000) and
 `guidance_scale` (FP32, default 7). It computes both guidance branches,
-uses deterministic second-order EDM DPM-Solver++ midpoint with a zero
-endpoint and decodes the full latent into `audio` with a WAV output contract.
+uses second-order DPM-Solver++ midpoint with a zero endpoint and decodes
+the full latent into `audio` with a WAV output contract.
+`EDMDPMSolverMultistepScheduler` uses deterministic EDM updates.
+`CosineDPMSolverMultistepScheduler` uses angular time and stochastic updates.
+A seeded request uses Philox stream zero for the initial latent and a distinct
+stream per sampling interval. Explicit initial noise uses key zero for those
+intervals. Repeated inputs replay the same draws. The samples differ from
+PyTorch's Brownian tree even when the integer seed matches.
 Karras and exponential grids support epsilon and velocity predictions.
 Text encoding, timing projection and trimming to a requested interval
 are still the caller's responsibility for this entry point.

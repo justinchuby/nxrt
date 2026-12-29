@@ -672,6 +672,54 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     assert_eq!(render(window(45, 46)?)?.len(), 2);
     assert!(render(window(0, 47)?).is_err());
 
+    // Production Stable Audio Open serializes a floating-point frame count
+    // and selects cosine SDE rather than deterministic EDM.
+    let index_file = "model_index.json";
+    let mut index: serde_json::Value = read_json(&path.join(index_file), Limits::default())?;
+    let scheduler = "CosineDPMSolverMultistepScheduler";
+    index["scheduler"][1] = json!(scheduler);
+    write(path, index_file, index);
+    assert!(build(0).is_err());
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":scheduler}),
+    );
+    let transformer = "transformer/config.json";
+    let mut cfg: serde_json::Value = read_json(&path.join(transformer), Limits::default())?;
+    cfg["sample_size"] = json!(8.5);
+    write(path, transformer, cfg.clone());
+    assert!(build(0).is_err());
+    cfg["sample_size"] = json!(8.0);
+    write(path, transformer, cfg);
+    let cosine_dir = tempdir()?;
+    let mut cosine = package(cosine_dir.path(), build(0)?)?;
+    let mut replay = |seed: Option<u64>, steps: i64| -> Result<_> {
+        let mut req = request("ab")?.with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
+        if let Some(seed) = seed {
+            req.inputs.remove("noise");
+            req = req.with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    seed.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            );
+        }
+        let output = cosine.run_pipeline_outputs(req)?;
+        let pcm = output.aggregate("audio").unwrap().to_vec_f32()?;
+        assert!(pcm.iter().all(|v| v.is_finite()));
+        Ok(pcm)
+    };
+    let explicit = replay(None, 3)?;
+    assert_ne!(explicit, full);
+    let seeded = replay(Some(42), 3)?;
+    assert_ne!(seeded, replay(Some(42), 1)?);
+    assert_ne!(seeded, replay(Some(43), 3)?);
+    assert_eq!(seeded, replay(Some(42), 3)?);
+    assert_eq!(explicit, replay(None, 3)?);
+
     let file = "tokenizer/tokenizer_config.json";
     let mut config: serde_json::Value = read_json(&path.join(file), Limits::default())?;
     config["model_max_length"] = json!(1_000_000_000);
