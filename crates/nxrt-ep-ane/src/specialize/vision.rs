@@ -233,33 +233,51 @@ pub(super) fn resize(
 // row. Translate by the point in [min, max] nearest zero. This preserves
 // mixed-sign inputs and cannot overflow, even when max - min exceeds FP16.
 // Only pay for the extra reductions on short trailing axes.
-pub(super) fn stabilize_norm(b: &Builder, n: &Node, x: &Tensor, axes: &[i64]) -> Result<Tensor> {
+pub(crate) fn stabilize_norm(
+    b: &Builder,
+    x: &Tensor,
+    axes: &[i64],
+    epsilon: f32,
+    stabilize: bool,
+) -> Result<(Tensor, f32)> {
     let start = x
         .shape()
         .len()
         .checked_sub(axes.len())
         .ok_or("expected trailing normalization axes")?;
-    if nxrt_ir::checked_numel(&x.shape()[start..]).is_none_or(|width| width > 32) {
-        return Ok(*x);
+    if !stabilize || nxrt_ir::checked_numel(&x.shape()[start..]).is_none_or(|width| width > 32) {
+        return Ok((*x, epsilon));
     }
-    let epsilon = n.attr("epsilon").and_then(|a| a.as_float()).unwrap_or(1e-5);
     let low = b.reduction_minimum(x, axes)?;
     let high = b.reduction_maximum(x, axes)?;
     let zero = b.constant(&[0.], [1])?;
     let shift = b.minimum(&high, &b.maximum(&low, &zero)?)?;
     let centered = b.subtraction(x, &shift)?;
-    // Reserve a bit for internal centering only for very wide spans.
-    // For n <= 32, variance >= span²/(2n) > 16 million here. Keeping
-    // epsilon <= 1 unchanged after halving introduces < 1e-7 relative
-    // error and avoids underflow of epsilon/4 on low-variance rows.
-    if epsilon <= 1. {
-        let limit = b.constant(&[half::f16::MAX.to_f32() / 2.], [1])?;
-        let wide = b.greater_than(&b.subtraction(&high, &low)?, &limit)?;
-        let factor = b.select(&wide, &b.constant(&[0.5], [1])?, &b.constant(&[1.], [1])?)?;
-        Ok(b.multiplication(&centered, &factor)?)
-    } else {
-        Ok(centered)
+
+    if epsilon > 1. {
+        return Ok((centered, epsilon));
     }
+    // Scaling x by s and epsilon by s² preserves the normalized value.
+    // Reuse the span to reserve room for internal centering. For wider
+    // rows use 1/2 instead. With s=16, span > 2047 and width <= 32 imply
+    // variance > 65000, so even 1024*epsilon changes the denominator
+    // by less than 1 ppm (lossy epsilon < 2^-15).
+    let scale = if lower::lossy_epsilon(epsilon) {
+        16.
+    } else {
+        1.
+    };
+    let limit = b.constant(&[half::f16::MAX.to_f32() / (2. * scale)], [1])?;
+    let wide = b.greater_than(&b.subtraction(&high, &low)?, &limit)?;
+    let factor = b.select(
+        &wide,
+        &b.constant(&[0.5], [1])?,
+        &b.constant(&[scale], [1])?,
+    )?;
+    Ok((
+        b.multiplication(&centered, &factor)?,
+        epsilon * scale * scale,
+    ))
 }
 
 pub(super) fn instance_norm(
@@ -280,11 +298,7 @@ pub(super) fn instance_norm(
         return Err("expected spatial axes".into());
     }
     let axes: &[i64] = if spatial.len() == 1 { &[-1] } else { &[-2, -1] };
-    let stable = if stabilize {
-        stabilize_norm(b, n, x, axes)?
-    } else {
-        *x
-    };
+    let (stable, eps) = stabilize_norm(b, x, axes, eps, stabilize)?;
     let normalized = b.layer_norm(&stable, axes, None, None, eps)?;
     let mut affine = vec![1; x.shape().len()];
     affine[1] = *channels;

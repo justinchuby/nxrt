@@ -41,6 +41,7 @@ mod routing;
 mod vision;
 pub(super) use range::GroupNorm;
 use regions::Region;
+pub(super) use vision::stabilize_norm;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Normalization {
@@ -1020,16 +1021,10 @@ impl Compiler<'_> {
                 }
             }
             _ => {
-                let mut args = n
+                let args = n
                     .input_values()
                     .map(|v| self.value(v))
                     .collect::<Result<Vec<_>>>()?;
-                if op == "LayerNormalization"
-                    && self.policy.stabilize_short
-                    && let Some(x) = args.first_mut()
-                {
-                    *x = vision::stabilize_norm(&self.b, n, x, &[-1])?;
-                }
                 if op == "Attention"
                     && args.len() == 4
                     && n.input_values()
@@ -1047,7 +1042,7 @@ impl Compiler<'_> {
                             DataType::Float32 => lower::Mask::Additive(&args[3]),
                             _ => return Err("expected Bool or FP32 attention mask".into()),
                         },
-                        self.policy.stabilize_attention,
+                        self.policy,
                     )?);
                 }
                 let version = g.effective_opset(n).unwrap_or(0);
@@ -1063,7 +1058,7 @@ impl Compiler<'_> {
                     &args,
                     true,
                     lower::Mask::None,
-                    self.policy.stabilize_attention,
+                    self.policy,
                 )?)
             }
         }

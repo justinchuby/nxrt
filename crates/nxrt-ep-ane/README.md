@@ -279,8 +279,11 @@ to protect short LayerNormalization and InstanceNormalization reductions
 against rounded means. For example, adjacent FP16 inputs 2048 and 2050
 have a mean of 2049 that FP16 cannot represent. The plugin moves the
 closest endpoint of a one-sided interval to zero before normalization.
-With epsilon at most one it also halves rows spanning more than 32752 to
-reserve room for centering. This approximation is limited to normalized
+When FP16 rounding changes epsilon by more than 1/1024 of its value,
+the plugin scales centered inputs by 16 and epsilon by 256. It reuses
+the same extrema to halve inputs instead for spans above 2047, where
+the variance dominates epsilon. For other epsilon values up to one,
+the halving threshold remains 32752. This option applies to normalized
 extents of 32 elements or fewer, including dynamically bound extents.
 It adds two reductions and can change rounding on ordinary rows. Leave
 it off (the default) unless a comparison with your reference warrants
