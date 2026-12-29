@@ -284,20 +284,23 @@ impl ChainedFixture {
     ) -> anyhow::Result<(Vec<i64>, SpeculativeTally)> {
         let mut committed: Vec<i64> = Vec::new();
         let mut tally = SpeculativeTally::default();
-        let mut pass = self.run(PROMPT_TOKENS)?;
+        let pass = self.run(PROMPT_TOKENS)?;
+        let mut prefix = self.engine.chained_prefix(pass, ())?;
         while committed.len() < budget {
             let remaining = budget - committed.len();
             if remaining == 1 {
-                committed.push(select_greedy(&mut (), ChainedPrediction::Prefix(&pass))?);
+                committed.push(select_greedy(
+                    &mut (),
+                    ChainedPrediction::Prefix(prefix.pass()),
+                )?);
                 break;
             }
             let width = width.min(remaining - 1);
-            let position = PROMPT_TOKENS.len() + committed.len();
+            let position = prefix.materialized_len();
             let block = self.engine.verify_chained_block(
-                pass,
+                &prefix,
                 width,
                 suffix_request(width, position)?,
-                &(),
                 select_greedy,
             )?;
             tally.proposed += block.proposal().tokens.len();
@@ -324,8 +327,9 @@ impl ChainedFixture {
                 PROMPT_TOKENS.len() + committed.len() - 1
             );
             let request = suffix_request(1, block.materialized_len())?;
-            (pass, ()) = self.engine.resume_chained_block(block, request)?;
-            assert_eq!(pass.get("logits").unwrap().shape()[1], 1);
+            drop(prefix);
+            prefix = self.engine.resume_chained_block(&block, request)?;
+            assert_eq!(prefix.pass().get("logits").unwrap().shape()[1], 1);
         }
         assert_eq!(committed.len(), budget);
         Ok((committed, tally))

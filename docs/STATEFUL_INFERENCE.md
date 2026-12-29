@@ -901,7 +901,8 @@ bazelisk test //:nxrt-engine-test-dflash_flat_block \
 
 ### Verify only new tokens
 
-Prefill once with `run_pipeline_retained`. Then alternate
+Prefill once with `run_pipeline_retained`. Pair its result with the policy
+state before the next draw using `chained_prefix`. Then alternate
 `verify_chained_block` and `resume_chained_block` on the same engine.
 The target processes just the proposal during verification and one token
 on resume. It still reads previous KV. A dense graph may still copy the
@@ -915,8 +916,9 @@ bazelisk test //:nxrt-engine-test-gemma4_chained_workflow \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=suffix_verification
 ```
 
-These tests compare resumed logits and KV with fresh execution, exercise
-worker ownership and check the next random draw after cancellation.
+These tests compare resumed logits and KV with fresh execution, check
+the next random draw after cancellation and verify that CPU branches
+reuse input buffers while keeping their own histories.
 
 Here is one iteration using the tests' [request builders and greedy selector](../crates/nxrt-engine/tests/common/chained.rs).
 The `chained` module belongs to the example. For your own package, supply
@@ -927,20 +929,23 @@ use nxrt_engine::{Engine, EngineConfig};
 
 let mut engine = Engine::from_dir(&chained::fixture_root(), EngineConfig::default())?;
 let tokens = chained::PROMPT_TOKENS;
-let prefix = engine.run_pipeline_retained(
+let pass = engine.run_pipeline_retained(
     chained::verification_request(tokens, 0, chained::HOMOGENEOUS)?
 )?;
 let width = 4;
+let prefix = engine.chained_prefix(pass, ())?;
 let block = engine.verify_chained_block(
-    prefix, width, chained::suffix_request(width, tokens.len())?,
-    &(), chained::select_greedy,
+    &prefix, width, chained::suffix_request(width, prefix.materialized_len())?,
+    chained::select_greedy,
 )?;
+drop(prefix); // Release the old pass if you don't need another branch.
 let mut transcript = tokens.to_vec();
 transcript.extend_from_slice(block.decision().committed());
 let position = block.materialized_len();
 assert_eq!(position + 1, transcript.len());
-let (next_pass, ()) = engine.resume_chained_block(block, chained::suffix_request(1, position)?)?;
-// Use next_pass as the prefix of the next block.
+let next = engine.resume_chained_block(&block, chained::suffix_request(1, position)?)?;
+assert_eq!(next.materialized_len(), transcript.len());
+// Use &next for the next verification. next.pass() exposes the logits.
 ```
 
 **When does the sampler advance?** The engine reads the seed token from
@@ -960,32 +965,33 @@ one token beyond the width for the correction or bonus. With only one
 token left, select from the prefix directly. See
 `ChainedFixture::speculative_decode` for the loop.
 
-**Random sampling.** Replace the greedy call above with the following
-using `rand` and `rand_chacha` 0.10. Keep the RNG associated with this
-prefix. Pass the returned RNG with the next pass instead of re-seeding.
+**Random sampling.** Keep the setup through `let width = 4;` and replace
+the rest with the following using `rand` and `rand_chacha` 0.10. The next
+prefix carries the advanced RNG, so seed only once.
 
 ```rust
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 
 let rng = ChaCha12Rng::seed_from_u64(371);
+let prefix = engine.chained_prefix(pass, rng)?;
 let block = engine.verify_chained_block(
-    prefix, width, chained::suffix_request(width, tokens.len())?,
-    &rng, |private, input| {
+    &prefix, width, chained::suffix_request(width, prefix.materialized_len())?,
+    |private, input| {
         let row = chained::logits_row(input)?;
         Ok(i64::from(nxrt_engine::sampling::sample_categorical(row, private.random())))
     },
 )?;
 let position = block.materialized_len();
 let committed = block.decision().committed().to_vec();
-let (next_pass, next_rng) =
-    engine.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+let next = engine.resume_chained_block(&block, chained::suffix_request(1, position)?)?;
+assert_eq!(next.selection_state().get_word_pos(), committed.len() as u128);
 ```
 
 The selector advances a private clone. Include mutable policy data such as
 grammar state in the same snapshot. A clone sharing mutable storage cannot
 isolate updates. Inspect `block.selection_state()` before resume if you need
-to checkpoint the decision. Dropping the block discards its candidate state.
+to checkpoint the decision.
 If you stop inside a block at EOS, discard the rest. Rebuild at the exact
 stop point before continuing a truncated reply.
 
@@ -1007,11 +1013,25 @@ stop point before continuing a truncated reply.
   [lower-level API](#use-one-retained-pass-for-drafting-and-recovery)
   also supports drafting separately from verification.
 
-**Failure and visibility.** The selector sees tentative rows. Keep it
-free of external side effects. Only use `decision().committed()` after a
-successful verification. Neither private call replaces the public output
-queue, even on failure. Both consume their input on error. Keep a transcript
-or an exact checkpoint and rebuild at the last committed boundary to retry.
+**Retry and branch.** These checkpoints are local to one engine. Each
+attempt consumes its request and borrows its checkpoint. To reproduce the
+same result, use deterministic model execution and selection. Build a fresh
+request with the same positions, mask and conditioning. The checkpoint
+cannot capture randomness or side effects outside the supplied state.
+
+| What happened? | What to keep | What to do next |
+| --- | --- | --- |
+| Selection failed or the candidate was cancelled | `&prefix` | Verify again. No prefill is needed. |
+| The decision was recorded and resume failed | `&block` | Retry resume. Skip verification, sampling and transcript updates. |
+| Two branches need the same context | `&prefix` | Verify twice with independent policies. Keep each returned block with its own transcript. |
+| A branch already resumed | `&next` | Verify the next proposal. Drop older checkpoints unless you need to branch again. |
+
+Each resume evaluates the pending token in its own private pass. Reusing a
+block starts another branch at the same position. Keep the selector free
+of external side effects. Neither private call replaces the public output
+queue. Only deliver the chosen decision once. Checkpoints pin their
+buffers until dropped. For process restart, retain the transcript and
+corresponding policy state separately.
 
 ### Use one retained pass for drafting and recovery
 

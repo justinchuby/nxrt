@@ -17,7 +17,7 @@ use nxrt_model_io::PipelineAssets;
 
 use crate::config::{GenerateResult, GenerateTokenCallback};
 use crate::engine::Engine;
-use crate::pipeline::speculative::{ChainedPrediction, VerifiedChainedBlock};
+use crate::pipeline::speculative::{ChainedPrediction, ChainedPrefix, VerifiedChainedBlock};
 use crate::pipeline::{
     PipelineGenerateRequest, PipelineOutputs, PipelineTensors, RetainedWorkflowPass,
     WorkflowExecutionPlan, WorkflowPerformanceDiagnostic, WorkflowRuntime,
@@ -1066,36 +1066,46 @@ impl Engine {
         self.workflow_runtime().propose_chained(run, options)
     }
 
+    /// Bind the sampler snapshot from before the next draw to a retained,
+    /// anonymous dense prefix. The snapshot must clone independently. Use
+    /// `()` for greedy generation. Reuse the result for retries or branches.
+    pub fn chained_prefix<S>(
+        &self,
+        pass: RetainedWorkflowPass,
+        selection: S,
+    ) -> anyhow::Result<ChainedPrefix<S>> {
+        self.workflow_runtime()
+            .chained_prefix(pass, std::rc::Rc::new(selection))
+    }
+
     /// Verify a single-row dense suffix, including the guaranteed first token
     /// in `width`. Leave tokens and KV to the engine. Supply positions, mask
     /// and auxiliary inputs for an anonymous invocation without overrides.
     ///
-    /// Pass an independently cloneable snapshot of your sampler (or `&()`
-    /// for stateless selection). The selector advances a private clone once
+    /// The selector advances a private clone of the prefix policy once
     /// per committed token, stopping at the first mismatch or the bonus.
     /// Keep external side effects and shared mutable state out of selection.
-    /// Failure consumes the pass but leaves the baseline available for replay.
+    /// Failure leaves the prefix and policy at their original cut.
     pub fn verify_chained_block<S: Clone>(
         &mut self,
-        prefix: RetainedWorkflowPass,
+        prefix: &ChainedPrefix<S>,
         width: usize,
         request: PipelineGenerateRequest,
-        baseline: &S,
         select: impl Fn(&mut S, ChainedPrediction<'_>) -> anyhow::Result<i64>,
     ) -> anyhow::Result<VerifiedChainedBlock<S>> {
         let request = self.apply_pipeline_request_defaults(request)?;
         self.workflow_runtime_mut()
-            .verify_chained_block(prefix, width, request, baseline, select)
+            .verify_chained_block(prefix, width, request, select)
     }
 
     /// Evaluate the pending prediction once, without drawing another token.
-    /// Bind one position at the block's materialized length. Use the returned
-    /// pass and policy snapshot together for the next block.
+    /// Bind one position at the block's materialized length. A failed call
+    /// leaves the block available for retry without a new verification.
     pub fn resume_chained_block<S>(
         &mut self,
-        block: VerifiedChainedBlock<S>,
+        block: &VerifiedChainedBlock<S>,
         request: PipelineGenerateRequest,
-    ) -> anyhow::Result<(RetainedWorkflowPass, S)> {
+    ) -> anyhow::Result<ChainedPrefix<S>> {
         let request = self.apply_pipeline_request_defaults(request)?;
         self.workflow_runtime_mut()
             .resume_chained_block(block, request)

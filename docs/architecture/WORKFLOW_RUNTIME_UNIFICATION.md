@@ -331,9 +331,13 @@ that constructs and runs a canonical workflow.
   first mismatch consumes one correction draw and ends selection. Full
   acceptance consumes one bonus draw. Sampling a later rejected row would
   shift the random stream even with perfect KV recovery. The worker seals
-  KV, pending token and policy snapshot together in a single-use
-  `VerifiedChainedBlock<S>`. Resume returns the next pass and snapshot
-  without sampling. Both passes validate their output journals
+  KV, pending token and policy snapshot together in a
+  `VerifiedChainedBlock<S>`. Both transitions borrow their source, so
+  a retry cannot advance it. Resume returns a new `ChainedPrefix<S>`
+  containing the pass and its policy snapshot without sampling. The
+  engine shares the input allocations and rejects external history
+  without an owner. Each dense execution can still allocate new output
+  history. Both passes validate their output journals
   privately so rejected rows cannot reach the public queue. Named sessions
   and opaque slots retain their own transaction boundaries.
 
