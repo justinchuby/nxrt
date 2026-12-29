@@ -3611,6 +3611,10 @@ fn scaled_residual_requires_closed_uses_and_private_weights() {
         .attributes_mut()
         .insert("epsilon".into(), Attribute::Float(0.));
     assert!(range(&g).weights.is_empty());
+    g.node_mut(id)
+        .attributes_mut()
+        .insert("epsilon".into(), Attribute::Float(1e-12));
+    assert!(range(&g).weights.is_empty());
     g.node_mut(id).attributes_mut().remove("epsilon");
     g.node_mut(id)
         .attributes_mut()
@@ -5724,6 +5728,40 @@ fn row_norm(kind: &str, rows: usize, width: usize) -> Graph {
     );
     g.set_outputs(vec![y]);
     g
+}
+
+#[test]
+fn row_norm_requires_a_positive_half_epsilon() {
+    for kind in [
+        "LayerNormalization",
+        "InstanceNormalization",
+        "RMSNormalization",
+    ] {
+        let mut g = if kind == "RMSNormalization" {
+            rms_graph(&[], 1., 8, 1e-5)
+        } else {
+            row_norm(kind, 3, 8)
+        };
+        let id = g.value(g.outputs()[0]).producer().unwrap();
+        for (eps, valid) in [
+            (1e-12, false),
+            (2.0_f32.powi(-25), false),
+            (f16::from_bits(1).to_f32(), true),
+            (1e-5, true),
+        ] {
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("epsilon".into(), Attribute::Float(eps));
+            for stabilize in [false, true] {
+                let policy = Normalization {
+                    stabilize_short: stabilize,
+                    stabilize_rms: stabilize,
+                    ..Default::default()
+                };
+                assert_eq!(policy.plan(&g).is_ok(), valid, "{kind} epsilon={eps}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -69,16 +69,7 @@ pub(crate) fn lower(
                 error("GroupNormalization grouped extent must fit a positive MIL dimension")
             })
     };
-    let epsilon = node.attr("epsilon").map_or(Ok(1e-5), |a| {
-        a.as_float()
-            .ok_or_else(|| error("GroupNormalization epsilon must be FLOAT"))
-    })?;
-    let epsilon = half::f16::from_f32(epsilon);
-    if !epsilon.is_finite() {
-        return Err(error(
-            "GroupNormalization epsilon must round to a finite Float16 constant on ANE",
-        ));
-    }
+    let epsilon = super::norm_epsilon(node)?;
 
     // Keep convolution activations rank four through normalization and
     // affine application. Flattening to rank three between convolutions
@@ -111,7 +102,7 @@ pub(crate) fn lower(
         x_grouped
     };
     let result = b
-        .layer_norm(&x_grouped, axes, None, None, epsilon.to_f32())
+        .layer_norm(&x_grouped, axes, None, None, epsilon)
         .map_err(error)?;
     let result = grouped(&result, affine_channels)?;
     let scale = affine(scale)?;

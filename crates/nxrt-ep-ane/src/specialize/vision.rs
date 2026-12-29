@@ -272,11 +272,7 @@ pub(super) fn instance_norm(
     if n.inputs().len() != 3 || n.attributes.keys().any(|k| k != "epsilon") {
         return Err("InstanceNormalization expects data, scale, bias and optional epsilon".into());
     }
-    let eps = n
-        .attr("epsilon")
-        .map_or(Some(1e-5), |a| a.as_float())
-        .filter(|&v| f16::from_f32(v) > f16::ZERO && f16::from_f32(v).is_finite())
-        .ok_or("expected a positive finite InstanceNormalization epsilon")?;
+    let eps = lower::norm_epsilon(n)?;
     let [_, channels, spatial @ ..] = x.shape() else {
         return Err("expected batch and channels".into());
     };

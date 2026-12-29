@@ -269,6 +269,11 @@ declared types, and the output stays in FP16. This mode still enforces
 operator precision requirements, including the GroupNormalization stash.
 Mixed output types are unsupported.
 
+MIL stores the epsilon of LayerNormalization, InstanceNormalization,
+RMSNormalization and GroupNormalization in FP16. ANE declines a positive
+epsilon that rounds to zero, since a constant row would lose its variance
+floor. GroupNormalization still accepts an explicitly supplied zero.
+
 With `ep.ane.allow_fp16_compute=1`, set `ep.ane.stabilize_short_norm=1`
 to protect short LayerNormalization and InstanceNormalization reductions
 against rounded means. For example, adjacent FP16 inputs 2048 and 2050
