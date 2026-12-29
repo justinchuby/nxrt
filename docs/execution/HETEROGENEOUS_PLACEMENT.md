@@ -75,6 +75,20 @@ touching the graph or counters. The observer borrows the plan for
 preparation, warmup, bound execution, capture, replay and reset. It
 keeps the request exclusive until the counters are disarmed.
 
+### Persistent engine bindings
+
+Decode, the single-trip inline sibling, verification and paged readers
+use the same bound forward policy. Each keeps its own warmup and recording
+phase. A capture decline disables further recording for that owner and
+runs once with current bindings. A replay that completed and retired its
+graph consumes the step and requires warmup next time. Only a retirement
+before submission permits a new eager forward to warm the next recording.
+A submission error never permits an automatic retry.
+
+Verification retains its recapture limit. A paged reader requires every
+output to be bound, including on the eager path. Its ports remain unavailable
+after a failed launch or download. Rebuild the reader before another upload.
+
 ### Interleaved verification
 
 `execution_lanes_with_verify` returns a primary lane and a verification
@@ -1498,13 +1512,18 @@ first kernel specialization that exposes the incompatibility:
 - control-flow bodies split across regions and sequence operators/values;
 - view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
-- persistent external bindings and aliases that span regions;
-- mixed-provider CUDA graph capture, replay, or reset;
+- external writes without an exclusive terminal owner and aliases that
+  mutate values shared across regions;
 - attribute-parameterized model-local functions that still need overload-safe
   identity and call-site attribute binding.
 
-These are explicit unsupported states, not deferred validation inside a
-partially executed request.
+A routed plan cannot install a single session graph across providers.
+The session capture API declines before submission. A retained execution
+lane can record, replay and reset eligible Device sequences within the
+same plan. Host regions stay in the regular schedule. The trusted CUDA
+tests `selected_mixed_cuda_lane_replays_with_host_consumers` and
+`selected_mixed_cuda_lane_retires_and_recaptures_one_sequence` check
+these guarantees with a separately built plugin on NVIDIA hardware.
 
 ## Ownership and transfer semantics
 
@@ -2202,7 +2221,8 @@ The remaining work is explicit:
 4. Materialization of strided/view boundaries instead of pre-execution refusal.
 5. Overload-safe function identity and correct call-site/`ref_attr_name`
    attribute binding.
-6. Mixed-partition capture/cache re-keying, counters, and copy/compute overlap.
+6. Extend recording reuse beyond certified fixed sequences when safe.
+   Measure invalidations, transfer overlap and retained bytes on each device.
 7. Cost-aware region selection, pinned D2H staging, peer/multi-GPU copies, and
    end-to-end measurements of split versus homogeneous execution.
 

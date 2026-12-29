@@ -471,62 +471,7 @@ mod prefill_query_width_tests {
 
 #[cfg(test)]
 mod verify_capture_helper_tests {
-    use super::{DecodeCudaGraphPhase, NativeDecodeSession, widen_query_last, widen_query_seq};
-    use super::{DeviceGraphReplayResult, finish_replay};
-
-    #[test]
-    fn only_unsubmitted_replay_can_retry() {
-        use DeviceGraphReplayResult::*;
-        let (mut replays, mut fallbacks, mut calls) = (0, 0, 0);
-        for (outcome, expected) in [
-            (Replayed, DecodeCudaGraphPhase::Ready),
-            (ExecutedAndRetired, DecodeCudaGraphPhase::NeedsWarmup),
-            (NotExecuted, DecodeCudaGraphPhase::Armed),
-        ] {
-            let phase = finish_replay(
-                Ok(outcome),
-                || {
-                    assert_eq!(outcome, NotExecuted);
-                    calls += 1;
-                    Ok(Default::default())
-                },
-                &mut replays,
-                &mut fallbacks,
-            )
-            .unwrap();
-            assert_eq!(phase, expected);
-        }
-        let error = finish_replay(
-            Err(nxrt_session::SessionError::Internal("submitted".into())),
-            || panic!("must not retry a failed submission"),
-            &mut replays,
-            &mut fallbacks,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("submitted"));
-        let error = finish_replay(
-            Ok(NotExecuted),
-            || anyhow::bail!("eager failed"),
-            &mut replays,
-            &mut fallbacks,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("eager failed"));
-        let error = finish_replay(
-            Ok(NotExecuted),
-            || {
-                let mut outputs = nxrt_session::DeviceBindingOutputs::new();
-                outputs.push(None);
-                outputs.push(Some(nxrt_session::Tensor::from_f32(&[1], &[1.0])?));
-                Ok(outputs)
-            },
-            &mut replays,
-            &mut fallbacks,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("output 1 on the host"));
-        assert_eq!((replays, fallbacks, calls), (2, 1, 1));
-    }
+    use super::{GraphPhase, NativeDecodeSession, widen_query_last, widen_query_seq};
 
     /// `widen_query_last` widens the trailing query-seq axis of a token/position
     /// binding shape to the fixed verify width M, and only when that axis is
@@ -558,7 +503,7 @@ mod verify_capture_helper_tests {
 
     #[test]
     fn verify_phase_latches_to_eager_after_repeated_invalidation() {
-        use DecodeCudaGraphPhase::*;
+        use GraphPhase::*;
         for next in [Armed, NeedsWarmup] {
             assert_eq!(
                 NativeDecodeSession::verify_phase_after_invalidation(1, next),

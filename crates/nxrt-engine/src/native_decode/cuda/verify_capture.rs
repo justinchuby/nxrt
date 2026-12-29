@@ -1,6 +1,8 @@
 //! Speculative M>1 verify graph capture and Lever-B capture probes on `NativeDecodeSession`.
 
 use super::*;
+#[cfg(all(test, feature = "native-cuda"))]
+use nxrt_session::DeviceGraphReplayResult;
 
 impl NativeDecodeSession {
     /// Option-c native MTP verify capture (WP4). Allocate the persistent padded
@@ -157,7 +159,7 @@ impl NativeDecodeSession {
         state.verify_logits_binding = Some(logits_binding);
         state.verify_aux_bindings = aux_bindings;
         state.verify_width = Some(width);
-        state.verify_graph_phase = DecodeCudaGraphPhase::NeedsWarmup;
+        state.verify_graph_phase = GraphPhase::NeedsWarmup;
 
         // Build the verify-dedicated sibling executor: a structural clone of the
         // main graph with its OWN interior device-buffer arena, driving the
@@ -288,11 +290,11 @@ impl NativeDecodeSession {
     /// capture for this generation, keeping the sibling on eager execution.
     pub(super) fn verify_phase_after_invalidation(
         invalidations: u64,
-        next: DecodeCudaGraphPhase,
-    ) -> DecodeCudaGraphPhase {
+        next: GraphPhase,
+    ) -> GraphPhase {
         const MAX_VERIFY_RECAPTURES: u64 = 2;
         if invalidations >= MAX_VERIFY_RECAPTURES {
-            DecodeCudaGraphPhase::Unsupported
+            GraphPhase::Unsupported
         } else {
             next
         }
@@ -304,82 +306,7 @@ impl NativeDecodeSession {
             .cuda
             .as_mut()
             .context("CUDA decode state is not initialized")?;
-        if !state.graph_enabled {
-            self.session
-                .run_verify_sibling_with_device_bindings(&[], &mut state.bindings[..])?;
-        } else {
-            match state.verify_graph_phase {
-                DecodeCudaGraphPhase::NeedsWarmup => {
-                    // Warm the M=K shape on the verify sibling so it JIT-sizes its
-                    // private interior arena to the M=K peak once; the capture
-                    // below then performs no device alloc/free inside the region.
-                    self.session
-                        .run_verify_sibling_with_device_bindings(&[], &mut state.bindings[..])?;
-                    state.verify_graph_phase = DecodeCudaGraphPhase::Armed;
-                }
-                DecodeCudaGraphPhase::Armed => {
-                    match self
-                        .session
-                        .try_capture_verify_sibling_with_device_bindings(
-                            &[],
-                            &mut state.bindings[..],
-                        )? {
-                        DeviceGraphCaptureResult::Captured(outputs) => {
-                            if outputs.iter().any(Option::is_some) {
-                                bail!(
-                                    "captured CUDA verify forward unexpectedly materialized a host output"
-                                );
-                            }
-                            state.verify_graph_captures += 1;
-                            state.verify_graph_phase = DecodeCudaGraphPhase::Ready;
-                            tracing::debug!(
-                                rows = m,
-                                captures = state.verify_graph_captures,
-                                "native CUDA verify graph captured"
-                            );
-                        }
-                        DeviceGraphCaptureResult::NotCapturable(report) => {
-                            state.verify_graph_fallbacks += 1;
-                            state.verify_graph_phase = DecodeCudaGraphPhase::Unsupported;
-                            trace_capture_declines(&self.trace, &report);
-                            let reason = report.to_string();
-                            state.graph_decline_reason = Some(reason.clone());
-                            tracing::warn!(
-                                "native CUDA verify graph capture disabled for this generation: {reason}"
-                            );
-                            self.session.run_verify_sibling_with_device_bindings(
-                                &[],
-                                &mut state.bindings[..],
-                            )?;
-                        }
-                    }
-                }
-                DecodeCudaGraphPhase::Ready => {
-                    let phase = finish_replay(
-                        self.session
-                            .replay_verify_sibling_device_graph(&mut state.bindings),
-                        || {
-                            self.session
-                                .run_verify_sibling_with_device_bindings(&[], &mut state.bindings)
-                                .map_err(Into::into)
-                        },
-                        &mut state.verify_graph_replays,
-                        &mut state.verify_graph_fallbacks,
-                    )?;
-                    if phase != DecodeCudaGraphPhase::Ready {
-                        state.verify_graph_invalidations += 1;
-                        state.verify_graph_phase = Self::verify_phase_after_invalidation(
-                            state.verify_graph_invalidations,
-                            phase,
-                        );
-                    }
-                }
-                DecodeCudaGraphPhase::Unsupported => {
-                    self.session
-                        .run_verify_sibling_with_device_bindings(&[], &mut state.bindings[..])?;
-                }
-            }
-        }
+        state.run_bound_step(&mut self.session, &self.trace, Target::Verify, m)?;
 
         // Read the padded [1, M, vocab] logits (swapped into the logits slot).
         let vocab = *state
