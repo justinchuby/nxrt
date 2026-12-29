@@ -805,6 +805,18 @@ impl Dispatch<'_> {
         Ok(())
     }
 }
+// The primary lane has already validated and staged these host views.
+// Exact strides also allow a secondary lane to skip a repeated dense gather.
+fn same_host_view(a: &TensorView, b: &TensorView) -> bool {
+    a.device.is_host_accessible()
+        && a.device == b.device
+        && a.data.0 == b.data.0
+        && a.byte_offset == b.byte_offset
+        && a.dtype == b.dtype
+        && a.shape == b.shape
+        && a.strides == b.strides
+}
+
 impl Partition {
     fn stage<'a>(
         &'a self,
@@ -829,16 +841,12 @@ impl Partition {
             let i = feed.binding.index;
             let v = &inputs[i];
             feed.binding.validate(!v.is_absent(), v.dtype, v.shape)?;
-            // Share the first lane's staged surface only within this wave.
-            // The next invocation can reuse the host address for different data.
+            // A transformed feed may also depend on a subtrahend or table.
+            // Share only within this wave, and only when both sources match.
+            let auxiliary = feed.binding.auxiliary();
             if let Some((views, first)) = shared
-                && feed.binding.auxiliary().is_none()
-                && v.device.is_host_accessible()
-                && v.device == views[i].device
-                && v.data.0 == views[i].data.0
-                && v.byte_offset == views[i].byte_offset
-                && v.strides == views[i].strides
-                && v.is_contiguous()
+                && same_host_view(v, &views[i])
+                && auxiliary.is_none_or(|j| same_host_view(&inputs[j], &views[j]))
                 // Replicas share one executable and its feed order.
                 && let Some(src) = first.get(slot)
                 && std::sync::Arc::ptr_eq(&src.binding, &feed.binding)
@@ -853,8 +861,7 @@ impl Partition {
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;
             }
-            feed.binding
-                .write(v, buf, feed.binding.auxiliary().map(|j| &inputs[j]))?;
+            feed.binding.write(v, buf, auxiliary.map(|j| &inputs[j]))?;
             if let Some(loaded) = &feed.resident {
                 loaded.set(true);
             }

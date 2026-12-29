@@ -588,8 +588,10 @@ asynchronous requests and waits for every accepted request before returning.
 
 For classifier-free guidance, pass two ordered `Invocation` values to
 `AneReplicas::execute`. Borrow the same dense latent and timestep views
-and supply separate context and output views. Matching inputs reuse the
-first lane's IOSurface within the wave. A secondary lane allocates a private
+and supply separate context and output views. Matching host views reuse the
+first lane's IOSurface within the wave, including identical strided views.
+A Fourier difference or embedding lookup also requires the same second
+coordinate or table view. A secondary lane allocates a private
 input surface only on its first nonshared use of that input and retains it
 for later waves. The host combines both predictions.
 One available engine runs them in order. macOS controls physical placement.

@@ -1745,6 +1745,73 @@ fn native_batched_fourier_recomputes_when_only_subtrahend_changes() {
 }
 
 #[test]
+#[ignore = "requires Apple Neural Engine"]
+fn replica_fourier_shares_only_matching_coordinate_pairs() {
+    use crate::{AneProgramCache, Invocation};
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    let graph = Arc::new(fourier_rows(false, Some(true), 2, true));
+    let mut cache = AneProgramCache::default();
+    let program = cache
+        .prepare(&graph, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    let lhs = [0.43f32, 0.72];
+    let rhs = [0.43f32, 0.19, 0.15, 0.72];
+    // Same coordinate columns, then different offsets into the same allocation,
+    // then shared again after the second lane has acquired private surfaces.
+    for (offset, private) in [(0, false), (1, true), (0, true)] {
+        let inputs = [0, offset].map(|i| {
+            [
+                TensorView::new(
+                    DevicePtr(lhs.as_ptr().cast()),
+                    DataType::Float32,
+                    &[2],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                TensorView::new(
+                    DevicePtr(rhs.as_ptr().cast()),
+                    DataType::Float32,
+                    &[2],
+                    &[2],
+                    DeviceId::cpu(),
+                )
+                .with_byte_offset(i * 4),
+            ]
+        });
+        let mut data = [[[f32::NAN; 12]; 2]; 2];
+        let mut outputs = data.each_mut().map(|lane| {
+            lane.each_mut().map(|x| {
+                TensorMut::new(
+                    DevicePtrMut(x.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[2, 6],
+                    &[6, 1],
+                    DeviceId::cpu(),
+                )
+            })
+        });
+        let mut jobs = inputs
+            .iter()
+            .zip(&mut outputs)
+            .map(|(inputs, outputs)| Invocation { inputs, outputs })
+            .collect::<Vec<_>>();
+        program.execute(&mut jobs).unwrap();
+        for (lane, i) in data.iter().zip([0, offset]) {
+            for row in 0..2 {
+                let (sin, cos) = ((lhs[row] - rhs[row * 2 + i]) * 1000. * 0.94537).sin_cos();
+                assert!((lane[0][row * 6] + sin).abs() < 0.002);
+                assert!((lane[1][row * 6] + cos).abs() < 0.002);
+            }
+        }
+        let lanes = if private { program.concurrency() } else { 1 };
+        assert_eq!(program.input_surface_count(), 2 * lanes);
+    }
+}
+
+#[test]
 fn fourier_cannot_skip_a_nonzero_test() {
     let mut g = fourier_pair(false);
     let coord = g.inputs()[0];
