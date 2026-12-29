@@ -80,11 +80,11 @@ actor Downloads {
     for file in files {
       try Task.checkCancellation()
       if (try? file.open(in: root)) == nil {
+        // A companion may have consumed space since the previous query.
+        root.removeCachedResourceValue(forKey: .volumeAvailableCapacityKey)
         let free = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
-        let report = try file.inspectInstall(availableBytes: free.flatMap { UInt64(exactly: $0) })
-        guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
         let base = completed
-        try await file.download(to: root) { received, _ in
+        try await file.download(to: root, availableBytes: free.flatMap { UInt64(exactly: $0) }) { received, _ in
           progress?.completedUnitCount = base + Int64(received)
         }
       }

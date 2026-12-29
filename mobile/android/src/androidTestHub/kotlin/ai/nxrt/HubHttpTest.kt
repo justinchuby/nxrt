@@ -83,7 +83,12 @@ class HubHttpTest {
                 assertFalse(pin(name).file(root).exists())
                 assertEquals("old", old.open(root).readText())
             }
-            assertEquals("abc", download("redirect").readText())
+            val retry = pin("redirect")
+            val rejected = assertThrows(IllegalStateException::class.java) {
+                retry.downloadWithConnection(root, availableBytes = 4) { throw AssertionError("Unexpected network") }
+            }
+            assertTrue(rejected.message.orEmpty().contains("another 1 B"))
+            assertEquals("abc", retry.downloadWithConnection(root, availableBytes = 5) { Fixture(it) }.readText())
             assertThrows(Exception::class.java) { download("partial") }
             assertEquals("abc", download("ignored").readText())
         } finally {

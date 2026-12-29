@@ -171,8 +171,17 @@ public struct HubArtifact: Sendable {
     try await download(to: directory, cache: cache, configuration: .ephemeral, progress: progress)
   }
 
+  /// Check a fresh free-space estimate against remaining payload on the installation volume.
+  /// The default transfer cache must be on that volume. A nil estimate skips the check.
+  @discardableResult
+  public func download(to directory: URL, availableBytes: UInt64?,
+                       progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> URL {
+    try await download(to: directory, configuration: .ephemeral, availableBytes: availableBytes, progress: progress)
+  }
+
   @discardableResult
   func download(to directory: URL, cache: URL? = nil, configuration: URLSessionConfiguration,
+                availableBytes: UInt64? = nil,
                 progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> URL {
     let root = try localPath(directory)
     let partials = try localPath(cache ?? directory.appendingPathComponent(".transfers"))
@@ -181,6 +190,12 @@ public struct HubArtifact: Sendable {
     var offset: UInt64 = 0
     try checkTransfer(nxrt_hub_transfer_begin(json, limit, partials, &transfer, &offset))
     defer { nxrt_hub_transfer_release(transfer) }
+    if let availableBytes {
+      let needed = try inspectInstall().peakPayloadBytes - offset
+      guard availableBytes >= needed else {
+        throw HubError("Insufficient disk space. Free another \(needed - availableBytes) B and retry.")
+      }
+    }
     progress(offset, bytes)
     try Task.checkCancellation()
     if offset < bytes {

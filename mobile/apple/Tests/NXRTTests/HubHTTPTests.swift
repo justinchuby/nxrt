@@ -77,7 +77,14 @@ private final class Fixture: URLProtocol, @unchecked Sendable {
     #expect(!FileManager.default.fileExists(atPath: candidate.file(in: root).path))
     #expect(try Data(contentsOf: old.open(in: root)) == Data("old".utf8))
   }
-  let resumed = try await pin("redirect").download(to: root, configuration: configuration)
+  let retry = try pin("redirect")
+  do {
+    try await retry.download(to: root, configuration: configuration, availableBytes: 4)
+    Issue.record("Admitted a transfer one byte over budget")
+  } catch let error as HubError {
+    #expect(error.message.contains("another 1 B"))
+  }
+  let resumed = try await retry.download(to: root, configuration: configuration, availableBytes: 5)
   #expect(try Data(contentsOf: resumed) == Data("abc".utf8))
   await #expect(throws: HubError.self) {
     try await pin("partial").download(to: root, configuration: configuration)
