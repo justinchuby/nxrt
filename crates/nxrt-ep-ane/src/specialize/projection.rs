@@ -165,6 +165,22 @@ impl FilterView {
     }
 }
 
+// The five exponent bits are all in the high byte of little-endian
+// binary16. Reduce a block at a time so the compiler can vectorize the
+// scan even when the checkpoint range is unaligned.
+pub(super) fn finite_fp16(bytes: &[u8]) -> bool {
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let finite = |word: &[u8; 2]| word[1] & 0x7c != 0x7c;
+    blocks.iter().all(|block| {
+        block
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(true, |ok, word| ok & finite(word))
+    }) && tail.len().is_multiple_of(2)
+        && tail.as_chunks::<2>().0.iter().all(finite)
+}
+
 fn pack(
     g: &Source,
     b: &Builder,
@@ -179,7 +195,7 @@ fn pack(
         return Err(format!("projection constant {id:?} cannot be packed as {shape:?}").into());
     }
     if data.dtype == DataType::Float16 && indices.is_none() && scale == 1. {
-        if (0..data.len()).any(|i| !data.at(i).is_finite()) {
+        if !finite_fp16(data.data) {
             return Err(format!("projection constant {id:?} requires finite FP16 values").into());
         }
         return Ok(lower::source(b, shape, Some(data.data))?);
