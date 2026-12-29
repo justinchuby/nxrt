@@ -284,6 +284,31 @@ statistics when activations already fit. Shared convolution parameters, exposed 
 outputs, external addends and explicit stash declarations prevent scaling
 of the affected component. Other operations can still overflow.
 
+### Image editing with Drift and ANE
+
+The [SD 1.5](../../examples/inference_metadata/sd15-edit-apple.json)
+and [SDXL](../../examples/inference_metadata/sdxl-edit-apple.json) edit routes
+use Drift for text, the image encoder and the denoiser. Only the VAE decoder
+uses ANE. Unlisted components such as noise generation keep the CPU default.
+The files resolve plugin paths relative to their directory. Keep them outside
+the portable package and adjust paths if using a different build directory.
+
+From the repository root, with a local SDXL pipeline and a 512 × 320 source image:
+
+```sh
+cargo build --release -p nxrt-ep-ane -p nxrt-ep-drift
+nxrt import ./sdxl --package-dir ./edit --edit-strength 0.5 --steps 8
+nxrt generate ./edit "ocean waves at sunset" --source-image sea.png \
+  --steps 8 --strength 0.5 --seed 42 --output sunset.png \
+  --component-plugins examples/inference_metadata/sdxl-edit-apple.json
+```
+
+The SDXL example uses `scaled` because intermediate residuals in the
+tested decoder exceed the FP16 range even when the final pixels look finite.
+The SD 1.5 example uses `1` to retain precision for small values. Check the
+choice for each checkpoint by routing `vae` to the same plugin as `encoder`
+without ANE options, then comparing the two outputs with a fixed seed.
+
 For symbolic inputs, discovery checks a private graph at small valid extents.
 It propagates receptive field requirements backwards through Conv and Pad
 and honors input lower bounds and divisibility during the probe. Graphs
