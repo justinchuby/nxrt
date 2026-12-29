@@ -34,14 +34,66 @@ class PlaygroundTest {
             it.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
         }
         waitForText("Saved · Step 1 · 5")
-        ui.activityRule.scenario.onActivity {
-            it.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        val scenario = ui.activityRule.scenario
+        repeat(2) { cycle ->
+            if (cycle == 1) scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            scenario.onActivity {
+                it.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            }
+            scenario.recreate()
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            waitForText("Inference paused")
+            ui.onNodeWithText("State Lab").assertDoesNotExist()
+            ui.onNodeWithText("Start fresh").performClick()
+            ui.onNodeWithText("State Lab").performClick()
+            waitForText("Step 0 · 3")
+            ui.onNodeWithText("Restore branch").assertIsNotEnabled()
+            ui.onNodeWithText("Subtract 1").performScrollTo().performClick()
+            waitForText("Step 1 · 2")
         }
-        waitForText("Inference paused")
-        ui.onNodeWithText("Start fresh").performClick()
-        ui.onNodeWithText("State Lab").performClick()
-        waitForText("Step 0 · 3")
-        ui.onNodeWithText("Restore branch").assertIsNotEnabled()
+        scenario.recreate()
+        waitForText("State Lab")
+        ui.onNodeWithText("Inference paused").assertDoesNotExist()
+    }
+
+    @Test fun retiredSessionCannotUseReplacementGrant() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val graph = File.createTempFile("retired", ".onnx.textproto", context.cacheDir)
+        var pauses = 0
+        lateinit var host: PlaygroundHost
+        instrumentation.runOnMainSync {
+            host = PlaygroundHost(context, paused = false) { pauses++ }
+            host.start()
+        }
+        try {
+            context.assets.open("relu.onnx.textproto").use { source ->
+                graph.outputStream().use { source.copyTo(it) }
+            }
+            val inputs = mapOf("X" to ai.nxrt.Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f)))
+            fun run(session: ai.nxrt.Session) = session.run(inputs, listOf("Y")).getValue("Y")
+            fun open() = ai.nxrt.Session.open(graph.absolutePath, admission = checkNotNull(host.grant))
+            open().use { old ->
+                val retained = run(old)
+                instrumentation.runOnMainSync {
+                    host.memoryWarning()
+                    check(host.grant == null && pauses == 1)
+                    host.stop()
+                    host.start()
+                    check(host.grant == null)
+                    host.restart()
+                }
+                open().use { fresh ->
+                    val refusal = runCatching { run(old) }.exceptionOrNull()
+                    check(refusal is ai.nxrt.NxrtException && refusal.message.orEmpty().contains("admission denied"))
+                    check(retained.toFloatArray().contentEquals(floatArrayOf(0f, 0f, 2f, 3f)))
+                    check(run(fresh).data.contentEquals(retained.data))
+                }
+            }
+        } finally {
+            instrumentation.runOnMainSync { host.stop(); host.retire() }
+            graph.delete()
+        }
     }
 
     @Test fun stateLab() {

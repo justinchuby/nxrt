@@ -6,6 +6,9 @@ import ai.nxrt.Tensor
 import android.content.Context
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.viewModels
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,8 +26,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+// A trim can arrive after onSaveInstanceState. Keep the gate through a
+// configuration change even when the saved bundle predates the warning.
+// Never retain the Activity, grant, model inputs or state pins here.
+internal class PressureGate(private val state: SavedStateHandle) : ViewModel() {
+    var paused by mutableStateOf(state.get<Boolean>("paused") ?: false)
+        private set
+
+    fun update(value: Boolean) {
+        state["paused"] = value
+        paused = value
+    }
+}
+
 class PlaygroundActivity : ComponentActivity() {
-    private var paused by mutableStateOf(false)
+    private val gate by viewModels<PressureGate>()
     private var activeHost: PlaygroundHost? = null
 
     override fun onStart() {
@@ -51,7 +67,7 @@ class PlaygroundActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val host = try {
-            PlaygroundHost(this) { paused = true }
+            PlaygroundHost(this, gate.paused) { gate.update(true) }
         } catch (error: NxrtLibraryException) {
             setContent {
                 MaterialTheme {
@@ -68,11 +84,11 @@ class PlaygroundActivity : ComponentActivity() {
         addOnTrimMemoryListener { host.trim(it) }
         setContent {
             MaterialTheme {
-                if (paused) {
+                if (gate.paused) {
                     Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text("Inference paused", style = MaterialTheme.typography.headlineMedium)
                         Text("Memory pressure stopped new work. Temporary inputs and State Lab branches were cleared. Installed models are still available.")
-                        Button({ host.restart(); paused = false }) { Text("Start fresh") }
+                        Button({ host.restart(); gate.update(false) }) { Text("Start fresh") }
                     }
                 } else CompositionLocalProvider(LocalAdmission provides checkNotNull(host.grant)) {
                     Tabs()

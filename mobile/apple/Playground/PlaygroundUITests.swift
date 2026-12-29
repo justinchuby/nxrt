@@ -521,12 +521,21 @@ extension PlaygroundUITests {
     XCTAssertTrue(app.staticTexts["Step 1 · 5"].waitForExistence(timeout: 8))
     app.buttons["Save branch"].tap()
     XCTAssertTrue(app.staticTexts["Saved · Step 1 · 5"].waitForExistence(timeout: 8))
-    app.buttons["Simulate memory warning"].tap()
-    XCTAssertTrue(app.staticTexts["Inference paused"].waitForExistence(timeout: 8))
-    app.buttons["Start fresh"].tap()
-    app.tabBars.buttons["State Lab"].tap()
-    XCTAssertTrue(app.staticTexts["Step 0 · 3"].waitForExistence(timeout: 8))
-    XCTAssertFalse(app.buttons["Restore branch"].isEnabled)
+    for _ in 0..<2 {
+      app.buttons["Simulate memory warning"].tap()
+      XCTAssertTrue(app.staticTexts["Inference paused"].waitForExistence(timeout: 8))
+      XCUIDevice.shared.press(.home)
+      XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+      app.activate()
+      XCTAssertTrue(app.staticTexts["Inference paused"].waitForExistence(timeout: 8))
+      XCTAssertFalse(app.tabBars.buttons["State Lab"].exists)
+      app.buttons["Start fresh"].tap()
+      app.tabBars.buttons["State Lab"].tap()
+      XCTAssertTrue(app.staticTexts["Step 0 · 3"].waitForExistence(timeout: 8))
+      XCTAssertFalse(app.buttons["Restore branch"].isEnabled)
+      app.buttons["Subtract 1"].tap()
+      XCTAssertTrue(app.staticTexts["Step 1 · 2"].waitForExistence(timeout: 8))
+    }
   }
 }
 
