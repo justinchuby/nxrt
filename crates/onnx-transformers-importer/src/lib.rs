@@ -207,7 +207,10 @@ pub use higgs_audio::{
     import_higgs_audio_v2_decoder_checkpoint, import_higgs_audio_v2_quantizer_checkpoint,
 };
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
-pub use jev_head::{ImportedJevDecisionHead, import_jev_decision_head_checkpoint};
+pub use jev_head::{
+    ImportedJevDecisionHead, import_jev_decision_head_checkpoint,
+    import_tiny_jev_decision_head_checkpoint,
+};
 pub use lfm3::import_lfm3_checkpoint;
 pub use lilt::{
     ImportedLilt, ImportedLiltEmbeddings, import_lilt_checkpoint, import_lilt_embeddings_checkpoint,

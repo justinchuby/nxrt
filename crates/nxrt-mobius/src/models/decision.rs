@@ -321,3 +321,74 @@ pub(crate) fn apply_decision_head(
         }
     })
 }
+
+/// One score per marked token. Gather first so normalization and projection
+/// work on the requested options only, even for a long shared context.
+pub struct MarkedScalarDecision {
+    pub projection: crate::nn::Linear,
+    pub temperature: f32,
+    pub epsilon: f32,
+}
+
+impl MarkedScalarDecision {
+    /// Each row requires at least one valid zero-based position. Padded
+    /// positions are ignored and receive negative infinity before softmax.
+    pub fn build(&self, limits: crate::builder::Limits) -> Result<Graph> {
+        use crate::builder::{GraphBuilder, Module};
+        use crate::nn::LayerNorm;
+        if self.projection.output_width() != 1 {
+            return Err(MobiusError::InvalidArgument(
+                "marked scalar decision requires a single output row in the projection".into(),
+            ));
+        }
+        if !self.temperature.is_finite() || self.temperature <= 0. {
+            return Err(MobiusError::InvalidArgument(format!(
+                "decision temperature must be finite and positive, got {}",
+                self.temperature
+            )));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let tokens = graph.symbol("tokens")?;
+        let options = graph.symbol("options")?;
+        let hidden = graph.input(
+            "last_hidden_state",
+            DataType::Float32,
+            vec![batch, tokens, self.projection.input_width().into()],
+        )?;
+        let positions = graph.input("opt_positions", DataType::Int64, vec![batch, options])?;
+        let valid = graph.input("opt_mask", DataType::Bool, vec![batch, options])?;
+        let op = &mut graph.ops();
+        let safe = op.onnx(
+            "Where",
+            &[(&valid).into(), (&positions).into(), Input::I64(0)],
+            &[],
+        )?;
+        let indices = op.onnx("Unsqueeze", &[(&safe).into(), Input::Ints(&[-1])], &[])?;
+        let selected = op.onnx(
+            "GatherND",
+            &[(&hidden).into(), (&indices).into()],
+            &[("batch_dims", Attribute::Int(1))],
+        )?;
+        let norm = LayerNorm::without_affine(self.epsilon, DataType::Float32)?;
+        let normalized = norm.forward(op, selected)?;
+        let scores = self.projection.forward(op, normalized)?;
+        let scores = op.onnx("Squeeze", &[(&scores).into(), Input::Ints(&[-1])], &[])?;
+        let scaled = op.onnx(
+            "Div",
+            &[(&scores).into(), Input::F32(self.temperature)],
+            &[],
+        )?;
+        let logits = op.onnx(
+            "Where",
+            &[
+                (&valid).into(),
+                (&scaled).into(),
+                Input::F32(f32::NEG_INFINITY),
+            ],
+            &[],
+        )?;
+        graph.output("logits", &logits)?;
+        graph.finish()
+    }
+}
