@@ -6,6 +6,7 @@ import sys
 import zipfile
 
 from android_elf import check_elf
+from android_jni import check_jni
 
 
 def library(path, folder):
@@ -13,15 +14,18 @@ def library(path, folder):
     with zipfile.ZipFile(path) as archive:
         if [f for f in archive.namelist() if f.endswith(".so")] != [name]:
             sys.exit(f"{path}: expected only {name}")
+        data = archive.read(name)
         if folder == "jni":
-            with zipfile.ZipFile(io.BytesIO(archive.read("classes.jar"))) as classes:
+            jar = archive.read("classes.jar")
+            with zipfile.ZipFile(io.BytesIO(jar)) as classes:
                 has_hub = "ai/nxrt/HubNative.class" in classes.namelist()
                 has_text = "ai/nxrt/TextNative.class" in classes.namelist()
                 if has_text != (variant in ("text", "hubText")):
                     sys.exit(f"{path}: unexpected Text binding inventory")
                 if has_hub != (variant in ("hub", "hubText")):
                     sys.exit(f"{path}: unexpected Hub binding inventory")
-        return archive.read(name)
+            check_jni(variant, jar, data)
+        return data
 
 
 variant, aar, apk = sys.argv[1:]
