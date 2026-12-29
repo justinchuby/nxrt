@@ -948,8 +948,11 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
             return false;
         };
         return g.is_constant_initializer(table)
-            && g.value(table).dtype() == DataType::Float16
-            && g.value(v).dtype() == DataType::Float16
+            && matches!(
+                g.value(table).dtype(),
+                DataType::Float16 | DataType::BFloat16
+            )
+            && g.value(v).dtype() == g.value(table).dtype()
             && private_fp32_consumers(g, v);
     }
     let dtype = g.value(v).dtype();

@@ -519,7 +519,10 @@ pub(super) fn embedding_feed(
         let data = input(n, 0).ok()?;
         g.weights?.get(&data)?;
         let dtype = g.value(data).dtype();
-        if !matches!(dtype, DataType::Float16 | DataType::Float32) {
+        if !matches!(
+            dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        ) {
             return None;
         }
         let [rows, width] = constant(g, data, dtype).ok()?.dims[..] else {
@@ -701,19 +704,21 @@ pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Res
         .filter(|&n| n > 0)
         .ok_or("invalid Gather extent")?;
     let indices = fixed_indices(g, id, bound)?.collect::<Result<Vec<_>>>()?;
-    if g.value(data).dtype() == DataType::Float16 {
-        let values = constant(g, data, DataType::Float16)?
-            .data
-            .as_chunks::<2>()
-            .0;
+    if matches!(
+        g.value(data).dtype(),
+        DataType::Float16 | DataType::BFloat16
+    ) {
+        let values = projection::Weights::read(g, data)?;
+        let groups = nxrt_ir::checked_numel(&source).ok_or("Gather source overflow")? / group;
+        let indices = &indices;
+        let values = &values;
         return embed(
             b,
             target,
-            values.chunks_exact(group).flat_map(|row| {
+            (0..groups).flat_map(|row| {
                 indices.iter().flat_map(move |&i| {
-                    row[i * stride..(i + 1) * stride]
-                        .iter()
-                        .map(|&v| f16::from_le_bytes(v).to_f32())
+                    let start = row * group + i * stride;
+                    (start..start + stride).map(move |index| values.at(index))
                 })
             }),
         );

@@ -6354,7 +6354,7 @@ fn widened_embedding(
     ids: ValueId,
     shape: &[usize],
 ) -> (ValueId, ValueId) {
-    let f = DataType::Float16;
+    let f = g.value(table).dtype();
     let selected = g.create_value(f, static_shape(shape.iter().copied()));
     g.insert_node(Node::new(
         NodeId(0),
@@ -6375,59 +6375,58 @@ fn widened_embedding(
 
 #[test]
 fn constant_half_positions_support_negative_indices_before_widening() {
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Float32, static_shape([2, 4]));
-    g.add_input(x);
-    let table = weight(
-        &mut g,
-        DataType::Float16,
-        &[3, 4],
-        &[f16::ONE.to_bits(); 12],
-    );
-    let ids = weight(&mut g, DataType::Int64, &[2], &[-1i64, 0]);
-    let (_, wide) = widened_embedding(&mut g, table, ids, &[2, 4]);
-    let y = op(&mut g, "Add", &[x, wide], &[2, 4], &[]);
-    g.add_output(y);
-    plan(&g).unwrap();
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let x = g.create_value(DataType::Float32, static_shape([2, 4]));
+        g.add_input(x);
+        let table = weight(&mut g, dtype, &[3, 4], &[half_bits(dtype, 1.); 12]);
+        let ids = weight(&mut g, DataType::Int64, &[2], &[-1i64, 0]);
+        let (_, wide) = widened_embedding(&mut g, table, ids, &[2, 4]);
+        let y = op(&mut g, "Add", &[x, wide], &[2, 4], &[]);
+        g.add_output(y);
+        plan(&g).unwrap();
+    }
 }
 
 #[test]
 fn borrowed_embedding_preserves_slots_and_requires_a_private_widening() {
-    let mut g = Graph::new();
-    g.set_opset_import("", 29);
-    let f = DataType::Float16;
-    let table = g.create_value(f, static_shape([4099, 8]));
-    g.set_initializer(
-        table,
-        WeightRef::Unresolved {
-            dtype: f,
-            dims: vec![4099, 8],
-        },
-    );
-    let ids = g.create_value(DataType::Int64, static_shape([2, 2]));
-    g.set_inputs(vec![table, ids]);
-    let shape = [2, 2, 8];
-    let (selected, wide) = widened_embedding(&mut g, table, ids, &shape);
-    let y = op(&mut g, "Add", &[wide, wide], &shape, &[]);
-    g.add_output(y);
-    let bytes = vec![0u8; 4099 * 8 * 2];
-    let weights = HashMap::from([(table, bytes.as_slice())]);
-    let p = borrowed_plan(&g, &weights).unwrap();
-    assert!(p.inputs.values().any(|(slot, t)| *slot == 1
-        && matches!(
-            t,
-            Some(Transform::Embedding {
-                dtype: DataType::Float16,
-                table: 0,
-                rows: 4099,
-                width: 8
-            })
-        )));
-    assert!(borrowed_plan(&g, &HashMap::from([(table, &bytes[1..])])).is_err());
-    assert!(plan(&g).is_err());
-    g.add_output(selected);
-    assert!(borrowed_plan(&g, &weights).is_err());
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let f = dtype;
+        let table = g.create_value(f, static_shape([4099, 8]));
+        g.set_initializer(
+            table,
+            WeightRef::Unresolved {
+                dtype: f,
+                dims: vec![4099, 8],
+            },
+        );
+        let ids = g.create_value(DataType::Int64, static_shape([2, 2]));
+        g.set_inputs(vec![table, ids]);
+        let shape = [2, 2, 8];
+        let (selected, wide) = widened_embedding(&mut g, table, ids, &shape);
+        let y = op(&mut g, "Add", &[wide, wide], &shape, &[]);
+        g.add_output(y);
+        let bytes = vec![0u8; 4099 * 8 * 2];
+        let weights = HashMap::from([(table, bytes.as_slice())]);
+        let p = borrowed_plan(&g, &weights).unwrap();
+        assert!(p.inputs.values().any(|(slot, t)| *slot == 1
+            && matches!(
+                t,
+                Some(Transform::Embedding {
+                    dtype: actual,
+                    table: 0,
+                    rows: 4099,
+                    width: 8
+                }) if *actual == dtype
+            )));
+        assert!(borrowed_plan(&g, &HashMap::from([(table, &bytes[1..])])).is_err());
+        assert!(plan(&g).is_err());
+        g.add_output(selected);
+        assert!(borrowed_plan(&g, &weights).is_err());
+    }
 }
 
 #[test]
@@ -6525,35 +6524,37 @@ fn equality_selector_compares_exact_ids_and_preserves_argmax_ties() {
 
 #[test]
 fn staged_embedding_checks_all_indices_before_writing_and_keeps_large_ids_exact() {
-    let values = (0..4099 * 8)
-        .map(|i| f16::from_f32((i % 251) as f32).to_bits())
-        .collect::<Vec<_>>();
-    let bytes = bytemuck::cast_slice(&values);
-    let mut dst = [0f32; 32];
-    for invalid in [4099i64, -4100, i64::MIN] {
-        assert!(
-            crate::copy_embedding_rows(
-                DataType::Float16,
-                bytemuck::cast_slice(&[2049, 2050, -1, invalid]),
-                bytes,
-                [4099, 8],
-                &mut dst
-            )
-            .is_err()
-        );
-        assert_eq!(dst, [0.; 32]);
-    }
-    crate::copy_embedding_rows(
-        DataType::Float16,
-        bytemuck::cast_slice(&[2049i64, 2050, -1, -4099]),
-        bytes,
-        [4099, 8],
-        &mut dst,
-    )
-    .unwrap();
-    for (out, row) in dst.chunks_exact(8).zip([2049, 2050, 4098, 0]) {
-        for (i, &x) in out.iter().enumerate() {
-            assert_eq!(x, ((row * 8 + i) % 251) as f32);
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let values = (0..4099 * 8)
+            .map(|i| half_bits(dtype, (i % 251) as f32))
+            .collect::<Vec<_>>();
+        let bytes = bytemuck::cast_slice(&values);
+        let mut dst = [0f32; 32];
+        for invalid in [4099i64, -4100, i64::MIN] {
+            assert!(
+                crate::copy_embedding_rows(
+                    dtype,
+                    bytemuck::cast_slice(&[2049, 2050, -1, invalid]),
+                    bytes,
+                    [4099, 8],
+                    &mut dst
+                )
+                .is_err()
+            );
+            assert_eq!(dst, [0.; 32]);
+        }
+        crate::copy_embedding_rows(
+            dtype,
+            bytemuck::cast_slice(&[2049i64, 2050, -1, -4099]),
+            bytes,
+            [4099, 8],
+            &mut dst,
+        )
+        .unwrap();
+        for (out, row) in dst.chunks_exact(8).zip([2049, 2050, 4098, 0]) {
+            for (i, &x) in out.iter().enumerate() {
+                assert_eq!(x, ((row * 8 + i) % 251) as f32);
+            }
         }
     }
 }
