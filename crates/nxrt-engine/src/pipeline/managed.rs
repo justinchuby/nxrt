@@ -251,7 +251,7 @@ impl ManagedPlan {
     ) -> anyhow::Result<WorkflowRuntime> {
         let snapshot = source.capture_session_state(session, &self.scope)?;
         let worker = self.worker();
-        worker.install_session_fork(session, snapshot)?;
+        worker.install_session_fork(session, snapshot, None)?;
         Ok(worker)
     }
 }

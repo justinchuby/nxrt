@@ -107,6 +107,57 @@ impl Engine {
         }))
     }
 
+    /// Select a direct, live local branch at the observed versions. A
+    /// successful choice advances the parent once. The child remains usable.
+    /// Selection does not deliver outputs or perform external effects.
+    pub fn promote_session_at_version(
+        &mut self,
+        expected_parent: &SessionVersion,
+        selected: &SessionVersion,
+    ) -> anyhow::Result<SessionVersion> {
+        if let (SessionVersion::Native(parent), SessionVersion::Native(child)) =
+            (expected_parent, selected)
+        {
+            return self
+                .promote_native_session_at_version(*parent, *child)
+                .map(SessionVersion::Native);
+        }
+        let target = expected_parent.session_id();
+        let source = selected.session_id();
+        self.require_session_version(target, expected_parent)?;
+        self.require_session_version(source, selected)?;
+        let (SessionVersion::Workflow(parent), SessionVersion::Workflow(child)) =
+            (expected_parent, selected)
+        else {
+            anyhow::bail!("session kinds differ, select a direct fork on the same engine");
+        };
+        anyhow::ensure!(
+            child.turn.branches_from(&parent.turn),
+            "workflow selection requires a direct child of unchanged session {target}, fork a new candidate or promote nested choices one edge at a time"
+        );
+        self.check_session_branch_policy(source)?;
+        let scope = self.processor_allocation_scope()?;
+        let snapshot = self
+            .workflow
+            .capture_session_state(&source.to_string(), &scope)?;
+        let count = *self
+            .workflow_sessions
+            .get(&source)
+            .context("workflow child disappeared, recheck both sessions before selecting")?;
+        let destination = self
+            .workflow_sessions
+            .get_mut(&target)
+            .context("workflow parent disappeared, recheck both sessions before selecting")?;
+        let turn =
+            self.workflow
+                .promote_session_snapshot(&target.to_string(), &parent.turn, snapshot)?;
+        *destination = count;
+        Ok(SessionVersion::Workflow(WorkflowSessionVersion {
+            session: target,
+            turn,
+        }))
+    }
+
     /// Check a stamp against the actual owner selected by a caller or lease.
     /// Hold exclusive access through the operation. Checking a version does
     /// not retain state or grant permission to snapshot, fork or write.

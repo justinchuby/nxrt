@@ -1015,7 +1015,7 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, source);
         }
-        DriverCommand::PromoteNativeSession {
+        DriverCommand::PromoteSession {
             parent,
             expected_parent,
             child,
@@ -1027,7 +1027,7 @@ pub(super) fn handle_driver_command(
             if response.is_closed() {
                 return;
             }
-            let result = engine.promote_native_session_at_version(expected_parent, selected);
+            let result = engine.promote_session_at_version(&expected_parent, &selected);
             complete_driver_reply(engine, completion, response, result, (parent, child));
         }
         DriverCommand::SpeculativeControl {

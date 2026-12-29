@@ -269,12 +269,12 @@ pub enum DriverCommand {
         child: crate::session::PendingBinding,
         response: oneshot::Sender<anyhow::Result<()>>,
     },
-    PromoteNativeSession {
+    PromoteSession {
         parent: SessionLeaseGuard,
-        expected_parent: nxrt_engine::NativeSessionVersion,
+        expected_parent: nxrt_engine::SessionVersion,
         child: SessionLeaseGuard,
-        selected: nxrt_engine::NativeSessionVersion,
-        response: oneshot::Sender<anyhow::Result<nxrt_engine::NativeSessionVersion>>,
+        selected: nxrt_engine::SessionVersion,
+        response: oneshot::Sender<anyhow::Result<nxrt_engine::SessionVersion>>,
     },
     CloseSession {
         lease: SessionLeaseGuard,

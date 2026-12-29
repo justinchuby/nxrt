@@ -142,7 +142,7 @@ The example appends exact token IDs to a Native decoder. For a workflow,
 supply the declared inputs for one turn, including prepared tensors when
 needed. The workflow decides which state continues. `SessionPromptMode`
 controls only a bare decoder. Use `SessionVersion::Native` when an operation
-specifically requires a Native stamp, such as decoder branch promotion.
+specifically requires a Native stamp, such as selecting a pinned decoder checkpoint.
 
 The owner validates the base before model admission or token delivery. A
 stale base yields `DriverFailureKind::SessionConflict`. The receipt records
@@ -981,7 +981,34 @@ still publish a new checkpoint for other readers at commit. An edit that
 replaces the inherited prefix can reuse an external hit because committing
 the edit also gives up promotion rights.
 
-### Selecting a live branch on a serving worker
+## Selecting a live branch on an engine or serving worker
+
+A live branch can belong to an interpreted workflow, a package with private
+opaque slots or a Native decoder. Use the same pair of session versions.
+
+```rust,ignore
+let base = engine.session_version(parent)?;
+let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+let child = engine.fork_session(plan)?;
+// Run one or more turns on the child, then inspect its result.
+let selected = engine.session_version(child)?;
+let next = engine.promote_session_at_version(&base, &selected)?;
+```
+
+For a workflow, the parent adopts the chosen committed cells, effect and
+output cursors, kernel state, opaque frame and generation accounting together.
+The engine reserves their storage before publication. Selection emits no
+output and runs no graph. The caller handles any external effects. The new
+parent version invalidates prior observations even for a tensor-only workflow
+whose token count stays at zero.
+
+Each local child names only its direct parent at the fork turn. A nested
+choice preserves the receiving parent's own edge. A reset, a file import
+or a move to another worker gives the recipient a new incarnation without
+an edge. Branch permission suffices for a private slot group. It need not
+allow export. A refused selection leaves both committed states unchanged.
+
+### Serving
 
 For a live decision, keep both observations. The parent version identifies
 the fork point. The child version identifies the exact result the caller
@@ -993,16 +1020,16 @@ caller reviewed. A queued decision can race another turn on either side.
 let selected = receipt.committed_version().context("reconcile the child")?;
 let parent_lease = sessions.acquire(parent_binding, parent_id)?;
 let child_lease = sessions.acquire(child_binding, child_id)?;
-let next = driver.promote_native_session_at_version(
+let next = driver.promote_session_at_version(
     parent_lease, base, child_lease, selected,
 ).await?;
 ```
 
 Both leases must belong to the same worker and model instance. Hold them
 only for selection. The owner checks both versions and direct ancestry
-before capture. A dormant child shares its retained Host boundary. An
-active child can reuse a matching pinned boundary or must fund a new
-capture. Missing state or insufficient headroom fails without replay.
+before capture. For Native decode, a dormant child shares its retained
+Host boundary. An active child can reuse a matching pinned boundary or
+must fund a new capture. Missing state or insufficient headroom fails without replay.
 The parent advances once, the child stays runnable and the worker releases
 both leases before replying. A nested selection uses the returned version
 as the child stamp for the next edge.
