@@ -494,7 +494,7 @@ let restored = destination.restore_workflow_session_state(
 assert_eq!(saved.logical_tokens, restored.logical_tokens);
 ```
 
-The `NXRTWS03` file and `NXRTWP02` sibling envelope distinguish an
+The `NXRTWS04` file and `NXRTWP02` sibling envelope distinguish an
 initial session from a committed frame. An initial session has no slot
 payload, populated tensor cells, output streams, advanced effect cursors
 or logical tokens. Restoring one clears the destination frame at publication
@@ -508,6 +508,14 @@ graph and weight fingerprints, tokenizers and input artifacts. Its identity
 is separate from the explicit `ManagedWorkflow` checkpoint API with a
 caller-supplied digest. Authenticate the storage separately. The checksum
 detects accidental damage.
+
+Each KV slot streams only live rows. Dense sources lend bytes and stores
+with range export reuse up to 64 KiB of logical tensor scratch or one
+row, whichever is larger. A paged destination can import one page at a
+time, even with a different page size. A direct receiver fills its own
+unpublished bank. Stores requiring a complete pair still need that Host
+payload. Budget separately for buffering, allocator overhead, bundle fields,
+the checkpoint itself and the restored state.
 
 The destination checks each field and KV capacity, then rebuilds the
 slots under local owners. A paged history can resume on a contiguous

@@ -186,6 +186,16 @@ mod error {
     #[non_exhaustive]
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
+        #[error(
+            "failed to {operation} exact KV row {row}: {source}. Discard partial output and retry with an intact stream"
+        )]
+        KvRowIo {
+            operation: &'static str,
+            row: usize,
+            #[source]
+            source: std::io::Error,
+        },
+
         #[error(transparent)]
         StateConflict(#[from] crate::state::StateConflict),
 

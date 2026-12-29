@@ -104,6 +104,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     struct Switch {
         pool: PagedKvStore,
         blocks: AtomicBool,
+        exact: AtomicBool,
     }
 
     impl KvRowStore for Switch {
@@ -111,6 +112,11 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
             true
         }
         fn check_exact_import(&self, h: KvHistory) -> Result<KvImport, SessionError> {
+            if !self.exact.load(Ordering::Relaxed) {
+                return Err(SessionError::UnsupportedExecutionState {
+                    reason: "exact import withdrawn, retry with a lossless store".into(),
+                });
+            }
             let offer = self.pool.check_exact_import(h)?;
             Ok(if self.blocks.load(Ordering::Relaxed) {
                 offer
@@ -135,6 +141,7 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     let store = Arc::new(Switch {
         pool: pages(4)?.0,
         blocks: AtomicBool::new(true),
+        exact: AtomicBool::new(true),
     });
     let dest = KvOwner::with_store(8.try_into()?, store.clone());
     let target = bank(None, dest, false)?.shared_state_input("bank")?;
@@ -152,6 +159,28 @@ fn migration_rejects_a_withdrawn_block_offer_before_import() -> anyhow::Result<(
     let retry = target.plan_migration(&old)?.unwrap();
     assert_eq!(retry.kv_staging_bytes(), 192);
     target.validate(&retry.stage(&allocator)?)?;
+
+    // A pair-only receiver can lose its exact import offer while the
+    // external reader is in control. Never pass that pair to ordinary import.
+    struct Withdraw<'a>(&'a [u8], &'a AtomicBool);
+    impl std::io::Read for Withdraw<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.1.store(false, Ordering::Relaxed);
+            self.0.read(bytes)
+        }
+    }
+    let mut wire = Vec::new();
+    old.write_kv_rows(&allocator, &mut wire)?;
+    let h = old.history()?;
+    let err = target
+        .read_kv_rows(h, &allocator, &mut Withdraw(&wire, &store.exact))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("exact import withdrawn"), "{err}");
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    store.exact.store(true, Ordering::Relaxed);
+    let restored = target.read_kv_rows(h, &allocator, &mut wire.as_slice())?;
+    target.validate(&restored)?;
     Ok(())
 }
 

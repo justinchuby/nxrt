@@ -417,6 +417,19 @@ the tensor extent. Export after restoring an earlier conversation and verify
 the destination's history and position. A refused checkpoint import must
 release the worker's payload reference before replying to the caller.
 
+[KV row streaming](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+uses 4,099 rows, two heads and different K/V widths. Compare every byte
+with the dense fields, including signed zero and a NaN payload. Export
+16-row pages with 64 KiB of governed tensor scratch, restore into 32-row
+pages with one page of scratch and fill a strided bank with a one-byte
+staging grant. These bounds exclude I/O buffers and final storage. Cut
+off the last byte and verify page retirement before retrying. Exercise
+empty histories and two batch lanes with an adjacent sentinel byte.
+The [mixed workflow](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+also injects a short write followed by an error and checks that there is
+no implicit retry. A fresh export of the pinned cut must match the full
+original file after a dense-to-paged restore.
+
 [Local workflow checkpoints](../../../crates/nxrt-engine/tests/workflow_session_continuation.rs)
 compare the complete file bytes before and after an in-memory restore, then
 continue a seeded component stream across owners. One draw can coincide

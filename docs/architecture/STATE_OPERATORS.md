@@ -2232,7 +2232,7 @@ numbering change can conservatively invalidate a checkpoint. A different
 KV owner, device or archive location alone does not. Older managed files
 require replay from trusted input.
 
-`NXRTWS03` distinguishes a lazy initial Engine session from a committed
+`NXRTWS04` distinguishes a lazy initial Engine session from a committed
 frame. Explicit `ManagedWorkflow` checkpoints always require a committed
 frame, even at turn zero, because callers may have supplied seeds.
 The committed record carries one turn, ordered logical slots, semantic
@@ -2242,8 +2242,14 @@ state and generation accounting are outside this adapter. A direct
 component call or the generation engine cannot provide this service.
 The separate Native component format retains its own identity and marker.
 
-The little-endian payload uses exact FP32 KV pairs and byte-addressable
-numeric bundle fields in schema order. Check the destination contracts,
+Within each KV slot, iterate rows, then batch lanes, then heads. Write
+each head's K vector followed by its V vector as little-endian FP32.
+The slot inventory gives the vector widths and row count. There are no
+page headers, padding or physical indices. This lets a reader fill a
+different page size or bank stride from a forward-only stream. Session
+provides `StateValue::write_kv_rows` and `SharedStateInput::read_kv_rows`.
+Engine owns file framing, identity, checksum and publication. Numeric
+bundle fields remain in schema order. Check the destination contracts,
 store capabilities and KV capacity before reading payloads. File limits
 bound total bytes, manifest size, entries and logical rows per KV slot.
 Budget for the retained cut and Host staging of one slot at a time in
