@@ -1392,15 +1392,11 @@ when the Host compiler opts into automatic placement with a CPU fallback.
 Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
 keeps its existing whole-provider path if the plugin wins none of the nodes.
-When a provider requires closed source regions, one accepted whole Host
-offer on an unprepared source goes through the same binding and compilation
-as a split cover. It skips the ordinary preparation probe. Only plans with
-extracted regions retain a separate fallback for those regions. Providers that
-also support ordinary preparation can try a private graph copy with shared
-weights first. A clean coverage or admission decline can use the reserved
-offer without rediscovery. Starting a fresh search requires an explicit
-provider decline during preparation. Kernel build and rollback errors remain
-terminal.
+Once automatic placement selects a whole Host offer, it binds and compiles
+the offer exactly once, just as it does for each region in a split cover.
+This also applies to providers that can execute standalone kernels. Only
+plans with extracted regions retain a separate fallback for those regions.
+Compilation and rollback errors remain terminal.
 Eligible CPU fallback regions reuse the configured provider's installed
 compiler or a compiling facade over the same allocation context. The
 compiler must honor the session's source initializer resolver and resources.

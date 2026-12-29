@@ -1057,9 +1057,8 @@ pub fn plan_with_host_region_discovery(
 pub(crate) enum AutomaticHostCover {
     // Any number of regions, including one complete closed source claim.
     Regions(HeterogeneousPlan),
-    // Ordinary preparation remains eligible. Keep any complete offer in
-    // reserve for a clean provider decline.
-    Ordinary(Option<Partition>),
+    // The primary won no region. Keep ordinary preparation eligible.
+    NoPrimary,
     NoRetainedRegion,
 }
 
@@ -1067,7 +1066,7 @@ impl AutomaticHostCover {
     pub(crate) fn into_plan(self) -> Option<HeterogeneousPlan> {
         match self {
             Self::Regions(plan) => Some(plan),
-            Self::Ordinary(_) | Self::NoRetainedRegion => None,
+            Self::NoPrimary | Self::NoRetainedRegion => None,
         }
     }
 }
@@ -1097,17 +1096,10 @@ pub(crate) fn plan_automatic_host_cover(
     if !regions.iter().any(|region| {
         region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
     }) {
-        return Ok(AutomaticHostCover::Ordinary(None));
+        return Ok(AutomaticHostCover::NoPrimary);
     }
-    // A provider requiring closed source regions has already admitted
-    // the whole graph. Use the same binding and compilation as a split
-    // cover, without re-entering ordinary preparation on that source.
-    if regions.len() == 1
-        && !(providers[0].provider.independent_regions().is_none()
-            && is_unprepared_region_source(graph))
-    {
-        return Ok(AutomaticHostCover::Ordinary(regions.into_iter().next()));
-    }
+    // A complete offer has the same ownership as each region in a split
+    // cover. Do not probe ordinary kernels or prepare another graph first.
     bind_discovered_host_cover(
         graph,
         regions,

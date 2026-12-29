@@ -471,7 +471,7 @@ fn try_build_homogeneous_host_cover(
             None,
         )
     } else {
-        match crate::hetero::plan_automatic_host_cover(
+        crate::hetero::plan_automatic_host_cover(
             graph,
             &mut providers,
             weights,
@@ -479,20 +479,8 @@ fn try_build_homogeneous_host_cover(
             path,
             mode.preparation,
             None,
-        ) {
-            Ok(AutomaticHostCover::Ordinary(Some(offer))) => {
-                return build_whole_host_with_offer(
-                    offer,
-                    graph,
-                    weights,
-                    &providers[0],
-                    mode,
-                    selected,
-                )
-                .map(Some);
-            }
-            other => other.map(AutomaticHostCover::into_plan),
-        }
+        )
+        .map(AutomaticHostCover::into_plan)
     };
     match plan {
         Ok(Some(plan)) => build_host_candidate(
@@ -523,28 +511,16 @@ fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironmen
     !mode.require_cuda && !mode.preserve_single_opset && selected.node_state_scope.is_none()
 }
 
-pub(super) enum HostPreparation<'a> {
-    Sole,
-    WithFallback(&'a Arc<dyn ExecutionProvider>),
-    ReservedOffer,
-}
-
-/// Only a clean provider decline can start a new search. A previously
-/// accepted whole offer can also cover missing ordinary kernels. Once
-/// preparation succeeds, all later failures belong to the selected plan.
+/// Only a clean provider decline can start a new search. Once preparation
+/// succeeds, all later failures belong to the selected plan.
 pub(super) fn probe_ordinary_host_candidate(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: &Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
-    preparation: HostPreparation<'_>,
+    fallback: Option<&Arc<dyn ExecutionProvider>>,
 ) -> Result<ControlFlow<SessionPlan, SessionError>> {
-    let fallback = match preparation {
-        HostPreparation::Sole => None,
-        HostPreparation::WithFallback(ep) => Some(ep),
-        HostPreparation::ReservedOffer => selected.fallback_ep.as_ref(),
-    };
     // Let ordinary preparation mutate a private copy without changing the
     // original coordinates needed for closed Host offers.
     let ordinary = build_selected_for_session_with_failure_phase(
@@ -566,68 +542,12 @@ pub(super) fn probe_ordinary_host_candidate(
         Err(SelectedBuildFailure::ProviderPreparation(error)) => SessionError::from(error),
         Err(failure) => return Err(failure.into_error().into()),
     };
-    let reserved = matches!(preparation, HostPreparation::ReservedOffer);
-    // A factory-probed candidate already handled its own complete coverage
-    // report. A later preparation error cannot reopen a reserved offer.
-    if reserved && provider.requires_candidate_kernel_probe() {
-        return Err(decline);
-    }
     match &decline {
         SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
             ..
         }) => Ok(ControlFlow::Continue(decline)),
-        SessionError::UnsupportedOp { .. } if reserved => Ok(ControlFlow::Continue(decline)),
         _ => Err(decline),
     }
-}
-
-fn build_whole_host_with_offer(
-    offer: Partition,
-    graph: &Arc<Graph>,
-    weights: &Arc<WeightStore>,
-    provider: &ProviderPlacement,
-    mode: BuildPlacement,
-    selected: &BuildEnvironment,
-) -> Result<SessionPlan> {
-    let decline = match probe_ordinary_host_candidate(
-        graph,
-        weights,
-        &provider.provider,
-        mode,
-        selected,
-        HostPreparation::ReservedOffer,
-    )? {
-        ControlFlow::Break(plan) => return Ok(plan),
-        ControlFlow::Continue(decline) => decline,
-    };
-    tracing::trace!(%decline, "trying the complete Host offer after ordinary whole-provider admission declined");
-    let providers = std::slice::from_ref(provider);
-    let plan = match bind_discovered_host_cover(
-        graph,
-        vec![offer],
-        providers,
-        weights,
-        selected.model_path.as_deref(),
-        Some(mode.preparation),
-    ) {
-        Ok(plan) => plan,
-        Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-            tracing::trace!(%error, "the reserved whole Host offer cannot be bound");
-            return Err(decline);
-        }
-        Err(error) => return Err(error),
-    };
-    build_host_candidate(
-        plan,
-        graph,
-        weights,
-        providers,
-        None,
-        mode.log_growing_symbols,
-        mode.preparation,
-        selected,
-    )?
-    .ok_or(decline)
 }
 
 #[allow(
@@ -825,7 +745,7 @@ fn build_sole_host_with_recovery(
         &slot.provider,
         mode,
         selected,
-        HostPreparation::Sole,
+        None,
     )? {
         ControlFlow::Break(plan) => return Ok(plan),
         ControlFlow::Continue(decline) => decline,
@@ -856,7 +776,7 @@ fn build_explicit_host_pair(
         &provider,
         mode,
         &selected,
-        HostPreparation::WithFallback(&fallback),
+        Some(&fallback),
     )? {
         ControlFlow::Break(plan) => return Ok(plan),
         ControlFlow::Continue(decline) => decline,
@@ -1638,9 +1558,7 @@ fn try_build(
                 }
                 return Ok(session);
             }
-            decline @ (Ok(
-                AutomaticHostCover::NoRetainedRegion | AutomaticHostCover::Ordinary(None),
-            )
+            decline @ (Ok(AutomaticHostCover::NoRetainedRegion | AutomaticHostCover::NoPrimary)
             | Err(
                 SessionError::UnsupportedOp { .. }
                 | SessionError::HeterogeneousExecutionUnsupported { .. },
@@ -1661,18 +1579,7 @@ fn try_build(
                 environment.placement_mode.unclaimed_host_discovery = true;
                 return Ok(None);
             }
-            Ok(AutomaticHostCover::Ordinary(Some(offer))) => {
-                return build_whole_host_with_offer(
-                    offer,
-                    graph,
-                    weights,
-                    &providers[0],
-                    environment.placement_mode,
-                    &environment.selected,
-                )
-                .map(Some);
-            }
-            Ok(AutomaticHostCover::Ordinary(None))
+            Ok(AutomaticHostCover::NoPrimary)
             | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => return Ok(None),
             Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
                 environment.placement_mode.hetero_enabled = false;
