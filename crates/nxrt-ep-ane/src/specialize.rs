@@ -132,6 +132,17 @@ fn constant<'a>(g: &'a Source<'_>, id: ValueId, dtype: DataType) -> Result<Const
             .into(),
     )
 }
+// For nonnegative padding, any positive input extent gives the same
+// increase. Widths not available at discovery are handled conservatively.
+pub(super) fn probe_padding(
+    g: &Graph,
+    n: &Node,
+    rank: usize,
+) -> Option<Vec<nxrt_ir::pad::PackedAxis>> {
+    let spec = nxrt_ir::pad::Parameters::parse(n, g.effective_opset(n)?).ok()?;
+    movement::padding_plan(&Source::from(g), n, &spec, &vec![1; rank]).ok()
+}
+
 fn ints(g: &Source, id: ValueId) -> Result<Vec<i64>> {
     let w = constant(g, id, DataType::Int64)?;
     if w.dims.len() > 1 || w.data.len() > 10 * 8 {

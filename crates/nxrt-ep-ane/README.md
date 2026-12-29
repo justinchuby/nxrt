@@ -282,7 +282,9 @@ statistics when activations already fit. Shared parameters, exposed residual
 outputs, external addends and explicit stash declarations prevent scaling
 of the affected component. Other operations can still overflow.
 
-For symbolic inputs, discovery checks a private graph at unit extents. Graphs
+For symbolic inputs, discovery checks a private graph at small valid extents.
+It propagates receptive field requirements backwards through Conv and Pad
+and honors input lower bounds and divisibility during the probe. Graphs
 that cannot be specialized at those extents need fixed session dimensions.
 The plugin binds actual positive input extents and validates shared symbols
 before allocation. It folds shape expressions on a private graph and reports

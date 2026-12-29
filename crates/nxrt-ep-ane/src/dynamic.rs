@@ -12,48 +12,95 @@ pub(super) fn needed(g: &Graph) -> bool {
         .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
 }
 
-// Probe a single receptive field for unpadded, non-overlapping convolutions.
-// Unit extents would produce an empty grid for any larger kernel. Never publish this
-// geometry or use it in place of the invocation's actual input dimensions.
-pub(super) fn probe_shape(g: &Graph) -> Result<Graph> {
+// Work backwards through the spatial symbols. An output of length m needs
+// (m-1)*stride + effective_kernel input elements, including padding.
+// Branches sharing a dimension must satisfy the largest receptive field.
+fn probe_minimum(g: &Graph) -> Result<Bindings> {
     let mut minimum = Bindings::new();
-    for n in g
-        .nodes()
-        .values()
-        .filter(|n| n.is_default_domain() && n.op_type == "Conv")
-    {
-        let [Some(x), Some(w), ..] = n.inputs() else {
+    for id in g.topological_order().map_err(error)?.into_iter().rev() {
+        let n = g.node(id);
+        if !n.is_default_domain() || !matches!(n.op_type.as_str(), "Conv" | "Pad") {
             continue;
-        };
-        let Some(strides) = n.attr("strides").and_then(|a| a.as_ints()) else {
+        }
+        let ([Some(x), ..], Some(y)) = (n.inputs(), n.output_values().next()) else {
             continue;
         };
         let input = g.value(*x).shape();
-        let kernel = g.value(*w).shape();
-        if input.len() != strides.len() + 2
-            || kernel.len() != input.len()
-            || n.attr("auto_pad").is_some()
-            || n.attr("pads")
-                .is_some_and(|a| a.as_ints().is_none_or(|p| p.iter().any(|&v| v != 0)))
-            || n.attr("dilations")
-                .is_some_and(|a| a.as_ints().is_none_or(|p| p.iter().any(|&v| v != 1)))
-        {
+        let output = g.value(y).shape();
+        if !matches!(input.len(), 3 | 4) {
             continue;
         }
-        for ((&axis, &k), &stride) in input[2..].iter().zip(&kernel[2..]).zip(strides) {
-            if let (Dim::Symbolic(s), Dim::Static(size)) = (axis, k)
-                && i64::try_from(size) == Ok(stride)
-            {
-                let extent = minimum.entry(s).or_insert(1);
-                *extent = (*extent).max(size);
-            }
+        let mut pad = None;
+        let descriptor = if n.op_type == "Conv" {
+            let Some(Some(w)) = n.inputs().get(1) else {
+                continue;
+            };
+            let Some(shape) = nxrt_ir::as_static_shape(g.value(*w).shape()) else {
+                continue;
+            };
+            let weight = match shape[..] {
+                [o, c, k] if input.len() == 3 => [o, c, 1, k],
+                [o, c, h, w] if input.len() == 4 => [o, c, h, w],
+                _ => continue,
+            };
+            let Ok(d) = lower::convolution_descriptor(n, input.len() == 3, weight) else {
+                continue;
+            };
+            Some((weight, d))
+        } else {
+            pad = specialize::probe_padding(g, n, input.len());
+            None
+        };
+        for (offset, &dim) in input[2..].iter().rev().enumerate() {
+            let Dim::Symbolic(s) = dim else {
+                continue;
+            };
+            let required = match output.iter().rev().nth(offset) {
+                Some(Dim::Symbolic(out)) => minimum.get(out).copied().unwrap_or(1),
+                _ => 1,
+            };
+            // For a separate nonnegative Pad, requesting the entire window
+            // upstream also works when widths live in borrowed initializers.
+            let size = if let Some((weight, d)) = &descriptor {
+                let i = 1 - offset;
+                let span = weight[2 + i]
+                    .saturating_sub(1)
+                    .checked_mul(d.dilations[i])
+                    .and_then(|k| (required - 1).checked_mul(d.strides[i])?.checked_add(k))
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| error("ANE convolution probe extent overflow"))?;
+                span.saturating_sub(d.padding[2 * i] + d.padding[2 * i + 1])
+                    .max(1)
+            } else {
+                let extra = pad
+                    .as_ref()
+                    .map_or(0, |axes| axes[input.len() - 1 - offset].output - 1);
+                required.saturating_sub(extra).max(1)
+            };
+            let extent = minimum.entry(s).or_insert(1);
+            *extent = (*extent).max(size);
         }
     }
+    Ok(minimum)
+}
+
+// Probe geometry never replaces actual invocation dimensions.
+pub(super) fn probe_shape(g: &Graph) -> Result<Graph> {
+    let minimum = probe_minimum(g)?;
     let mut bindings = Bindings::new();
     for &v in g.inputs() {
         for &d in g.value(v).shape() {
             if let Dim::Symbolic(s) = d {
-                bind(g, &mut bindings, s, minimum.get(&s).copied().unwrap_or(1))?;
+                let mut size = minimum.get(&s).copied().unwrap_or(1);
+                if let Some(bounds) = g.symbol_constraints.get(&s) {
+                    size = size.max(bounds.min.unwrap_or(1));
+                    if let Some(m) = bounds.divisible_by {
+                        size = size
+                            .checked_next_multiple_of(m)
+                            .ok_or_else(|| error("invalid ANE probe dimension multiple"))?;
+                    }
+                }
+                bind(g, &mut bindings, s, size)?;
             }
         }
     }
@@ -296,6 +343,115 @@ mod tests {
             TensorMetadata::new(DataType::Float32, &[8, 2, 2, 3], true),
         ])?;
         assert_eq!(shapes, Some(vec![vec![2, 8, 4, 5]]));
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_probe_uses_largest_dilated_window_across_branches() -> Result<()> {
+        use nxrt_ir::Attribute;
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let time = g.intern_symbol("time");
+        let signal = |t| vec![Dim::Static(1), Dim::Static(4), Dim::Symbolic(t)];
+        let x = g.create_value(DataType::Float32, signal(time));
+        let w = g.create_value(DataType::Float32, nxrt_ir::static_shape([4, 4, 3]));
+        g.set_inputs(vec![x, w]);
+        for dilation in [1, 4] {
+            let out = g.intern_symbol(&format!("out{dilation}"));
+            let y = g.create_value(DataType::Float32, signal(out));
+            let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+            conv.attributes
+                .insert("pads".into(), Attribute::Ints(vec![1, 0]));
+            conv.attributes
+                .insert("dilations".into(), Attribute::Ints(vec![dilation]));
+            g.insert_node(conv);
+            g.add_output(y);
+        }
+        assert_eq!(probe_minimum(&g)?[&time], 8);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_tracks_padded_downsampling_and_checks_real_extents() -> Result<()> {
+        use nxrt_ir::{Attribute, SymbolConstraints, TensorData, WeightRef};
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let height = g.intern_symbol("h");
+        let width = g.intern_symbol("w");
+        let shape = |h, w| {
+            vec![
+                Dim::Static(1),
+                Dim::Static(2),
+                Dim::Symbolic(h),
+                Dim::Symbolic(w),
+            ]
+        };
+        let x = g.create_value(DataType::Float32, shape(height, width));
+        let filter = g.create_value(DataType::Float32, nxrt_ir::static_shape([2, 2, 3, 3]));
+        let pads = g.create_value(DataType::Int64, nxrt_ir::static_shape([8]));
+        g.set_initializer(
+            pads,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![8],
+                    bytemuck::cast_slice(&[0i64, 0, 0, 0, 0, 0, 1, 1]).to_vec(),
+                )
+                .into(),
+            ),
+        );
+        g.set_inputs(vec![x, filter]);
+        let mut y = x;
+        for i in 0..3 {
+            let stage = |g: &mut Graph, name: &str| {
+                let h = g.intern_symbol(&format!("{name}{i}h"));
+                let w = g.intern_symbol(&format!("{name}{i}w"));
+                g.create_value(DataType::Float32, shape(h, w))
+            };
+            let padded = stage(&mut g, "pad");
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Pad",
+                vec![Some(y), Some(pads)],
+                vec![padded],
+            ));
+            y = stage(&mut g, "conv");
+            let mut conv = Node::new(NodeId(0), "Conv", vec![Some(padded), Some(filter)], vec![y]);
+            conv.attributes
+                .insert("strides".into(), Attribute::Ints(vec![2, 2]));
+            g.insert_node(conv);
+        }
+        g.add_output(y);
+        g.symbol_constraints.insert(
+            height,
+            SymbolConstraints {
+                max: Some(8),
+                ..Default::default()
+            },
+        );
+        let probe = probe_shape(&g)?;
+        assert_eq!(probe.value(x).shape(), nxrt_ir::static_shape([1, 2, 8, 8]));
+        assert_eq!(probe.value(y).shape(), nxrt_ir::static_shape([1, 2, 1, 1]));
+        g.symbol_constraints.remove(&height);
+        g.symbol_constraints.insert(
+            width,
+            SymbolConstraints {
+                divisible_by: Some(16),
+                ..Default::default()
+            },
+        );
+        let probe = probe_shape(&g)?;
+        assert_eq!(probe.value(y).shape(), nxrt_ir::static_shape([1, 2, 1, 2]));
+        let kernel = Dynamic::new(&g, &Default::default(), Default::default());
+        let infer = |w| {
+            kernel.resolve_output_shapes(&[
+                TensorMetadata::new(DataType::Float32, &[1, 2, 40, w], true),
+                TensorMetadata::new(DataType::Float32, &[2, 2, 3, 3], true),
+            ])
+        };
+        assert_eq!(infer(64)?, Some(vec![vec![1, 2, 5, 8]]));
+        assert!(infer(63).is_err());
+        assert!(needed(&g));
         Ok(())
     }
 
