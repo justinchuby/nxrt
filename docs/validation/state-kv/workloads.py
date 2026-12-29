@@ -251,6 +251,8 @@ CASES = {
         "driver::tests::admission_tests::version::versioned_close_disconnect_respects_the_detach_boundary",
         "driver::tests::admission_tests::version::workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input",
         "driver::tests::admission_tests::version::workflow_versions_reject_colliding_owners_and_delayed_turns",
+        "driver::tests::admission_tests::version::abandoned_turn_wakes_every_receipt_without_claiming_rollback",
+        "driver::tests::admission_tests::version::disconnected_turn_reports_its_prefix_even_after_a_later_edit",
         "driver::tests::admission_tests::version::named_tensor_turn_receipts_follow_the_native_owner",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",

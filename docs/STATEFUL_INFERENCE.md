@@ -674,3 +674,5 @@ or reconcile it with the current conversation. Blindly replacing the stamp
 would defeat the check. After a delivery error inspect the version while
 you still own the Engine. A stream may have published a prefix, and a
 workflow may have committed its entire turn before the callback failed.
+On a serving worker, retain the [individual turn receipt](RUST_SERVING.md#check-what-survived-an-interrupted-stream)
+before disconnecting so that a later edit cannot obscure the failed turn's position.

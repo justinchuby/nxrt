@@ -387,11 +387,11 @@ async fn chat_revision_fences_edits_streams_and_forks() -> anyhow::Result<()> {
         .session(&id)
         .stream()
         .await?;
-    assert!(next.receipt().is_none());
+    let after = next.receipt().unwrap().clone();
+    assert!(next.result().is_none());
     while let Some(delta) = next.next().await {
         delta?;
     }
-    let after = next.receipt().unwrap();
     let current = after.committed_version().unwrap();
     assert_ne!(current, base);
     assert_eq!(

@@ -35,6 +35,126 @@ async fn reject(
     );
     assert!(events.recv().await.is_none());
     assert!(receipt.committed_version().is_none());
+    assert!(matches!(receipt.outcome(), Some(TurnOutcome::Conflict)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_turn_wakes_every_receipt_without_claiming_rollback() {
+    let (owner, receipt) = TurnObserver::pair(None);
+    let copy = receipt.clone();
+    let waits = async { tokio::join!(receipt.wait(), copy.wait()) };
+    tokio::pin!(waits);
+    tokio::select! {
+        biased;
+        _ = &mut waits => panic!("owner has not reported"),
+        _ = tokio::task::yield_now() => {}
+    }
+    drop(owner);
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), waits)
+        .await
+        .unwrap();
+    assert!(matches!(a, TurnOutcome::Indeterminate));
+    assert!(std::ptr::eq(a, b));
+    assert!(std::ptr::eq(a, receipt.wait().await));
+}
+
+#[tokio::test]
+async fn disconnected_turn_reports_its_prefix_even_after_a_later_edit() -> anyhow::Result<()> {
+    disconnect_after_first_batch(true, 8).await?;
+    disconnect_after_first_batch(false, 8).await?;
+    // The final batch is durable even if response finalization is cancelled.
+    disconnect_after_first_batch(true, 1).await
+}
+
+async fn disconnect_after_first_batch(checked: bool, limit: usize) -> anyhow::Result<()> {
+    // Stop the real Native worker just after publishing its first batch.
+    let (reached, first) = tokio::sync::oneshot::channel();
+    let reached = std::sync::Mutex::new(Some(reached));
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let wait = std::sync::Mutex::new(wait);
+    let gate = nxrt_engine::test_support::NativeStreamTestGate::new(move |n, _| {
+        if n > 0
+            && let Some(signal) = reached.lock().unwrap().take()
+        {
+            let _ = signal.send(());
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    });
+    let config = nxrt_engine::EngineConfig::default().with_native_stream_test_gate(Some(gate));
+    let driver = decoder_workers_with_config(1, config)?;
+    let registry = SessionRegistry::new(1);
+    let owner = driver
+        .register_session(&registry, "partial".into(), None, None)
+        .await?
+        .binding;
+    let acquire = || registry.acquire(owner.clone(), "partial").unwrap();
+    let base = driver.session_version(&acquire()).await?;
+    let mut prompt = request(vec![1]);
+    prompt.options.max_new_tokens = limit;
+    let (turn, receipt) = driver
+        .observe_generation(
+            acquire(),
+            checked.then(|| base.clone()),
+            prompt,
+            ToolCallPolicy::Disabled,
+            None,
+            GenerationDelivery::Streaming,
+        )
+        .await?;
+    turn.admission.await??;
+    tokio::time::timeout(Duration::from_secs(5), first).await??;
+    assert!(receipt.outcome().is_none());
+    drop(turn.events);
+    release.send(())?;
+    let observed = tokio::time::timeout(Duration::from_secs(5), receipt.wait()).await?;
+    wait_for_prior_commands(&driver).await;
+    assert_eq!(registry.leases().held(), 0);
+    let prefix = driver.session_version(&acquire()).await?;
+    assert_ne!(prefix, base);
+    let count = driver.session_token_count(owner.placement()).await?;
+    assert_eq!(count, 2, "one prompt token and the first committed token");
+    assert!(matches!(observed, TurnOutcome::FailedAfterAdvance {
+        version, token_count: Ok(2)
+    } if version == &prefix));
+    assert!(receipt.committed_version().is_none());
+    assert!(receipt.committed_token_count().is_err());
+    reject(&driver, acquire(), base).await?;
+
+    let mut edit = request(vec![2]);
+    edit.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Full;
+    let (next, completed) = driver
+        .generate_at_version(
+            acquire(),
+            prefix.clone(),
+            edit,
+            ToolCallPolicy::Disabled,
+            None,
+            GenerationDelivery::Buffered,
+        )
+        .await?;
+    // The next reply fits the queue. Discard it only after execution
+    // completed to distinguish a lost reply from an interrupted call.
+    next.admission.await??;
+    wait_for_prior_commands(&driver).await;
+    drop(next.events);
+    assert!(matches!(
+        completed.wait().await,
+        TurnOutcome::Completed {
+            token_count: Ok(3),
+            ..
+        }
+    ));
+    assert_ne!(completed.committed_version().unwrap(), prefix);
+    assert!(
+        matches!(receipt.outcome(), Some(TurnOutcome::FailedAfterAdvance {
+        version, token_count: Ok(2)
+    }) if version == &prefix)
+    );
+    driver.shutdown();
     Ok(())
 }
 

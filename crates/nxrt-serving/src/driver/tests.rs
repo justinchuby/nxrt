@@ -336,6 +336,14 @@ mod admission_tests {
             );
             assert!(events.recv().await.is_none());
             assert_eq!(rejected.committed_version(), None);
+            if expected == DriverFailureKind::SessionConflict {
+                assert!(matches!(rejected.outcome(), Some(TurnOutcome::Conflict)));
+            } else {
+                assert!(matches!(
+                    rejected.outcome(),
+                    Some(TurnOutcome::FailedUnchanged)
+                ));
+            }
             assert_eq!(leases.held(), 0);
             assert_eq!(driver.session_version(&acquire(a)).await?, after);
         }

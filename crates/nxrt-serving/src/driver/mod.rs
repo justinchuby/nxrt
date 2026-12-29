@@ -23,6 +23,7 @@ use crate::world_model::{ProducedWorldOutput, WorldExecutionRequest};
 use nxrt_engine::multimodal::MultimodalInput;
 
 mod pins;
+mod receipt;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -32,6 +33,8 @@ use pins::LocalPins;
 pub use pins::LocalSessionPin;
 #[cfg(feature = "test-support")]
 pub use pins::{LeasedPath, PinAction};
+use receipt::TurnObserver;
+pub use receipt::{TurnOutcome, TurnReceipt};
 
 #[cfg(not(feature = "test-support"))]
 pub(crate) use types::DriverCommand;
@@ -42,7 +45,7 @@ use types::*;
 pub use types::{
     BatchingReport, DriverEvent, DriverEventReceiver, DriverEventSender, DriverFailure,
     DriverFailureKind, DriverGeneration, GenerateSubmitError, GenerationDelivery, GenerationMedia,
-    PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, TurnReceipt, WorkerPermit,
+    PoolBackingReport, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 #[cfg(feature = "test-support")]
@@ -1903,7 +1906,7 @@ impl EngineDriver {
             session.map_or(GenerationTarget::Request(None), |lease| {
                 GenerationTarget::Session(GenerationSession {
                     lease,
-                    receipt: None,
+                    observer: None,
                 })
             }),
             request,
@@ -1942,8 +1945,8 @@ impl EngineDriver {
     /// declared inputs. For a Native decoder use Append only for exact
     /// token extensions, or Full to reconcile an edited prompt.
     /// The worker checks the stamp before admission even for streaming turns.
-    /// Pair the receipt with Finished. After a conflict or stream error, read
-    /// the current state under a new lease before deciding what to retry.
+    /// Pair the receipt with Finished. After failure inspect [TurnReceipt::outcome]
+    /// and reconcile with the current owner before deciding what to retry.
     pub async fn generate_at_version(
         &self,
         lease: SessionLeaseGuard,
@@ -1975,12 +1978,12 @@ impl EngineDriver {
         input: Option<GenerationMedia>,
         delivery_mode: GenerationDelivery,
     ) -> Result<(DriverGeneration, TurnReceipt), GenerateSubmitError> {
-        let receipt = TurnReceipt::new(expected);
+        let (observer, receipt) = TurnObserver::pair(expected);
         let generation = self
             .enqueue_generation(
                 GenerationTarget::Session(GenerationSession {
                     lease,
-                    receipt: Some(receipt.clone()),
+                    observer: Some(observer),
                 }),
                 request,
                 tool_call_policy,
