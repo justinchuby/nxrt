@@ -2883,9 +2883,6 @@ impl PlacementPlanner {
             // may expose a different device for ordinary tensor bindings.
             let provider = cover.host_execution_provider(partition.ep, &candidate.provider)?;
             let offer = partition.selected_source_offer(graph, provider)?;
-            if offer.is_none() && candidate.provider.device_id() != partition.device {
-                return Err(missing_candidate());
-            }
             let kernels = offer
                 .filter(|_| work_is_priced)
                 .and_then(|offer| offer.lowered_work.as_deref());
@@ -2910,45 +2907,13 @@ impl PlacementPlanner {
         mut price_region: impl FnMut(&crate::hetero::Partition) -> Result<Option<Cost>>,
     ) -> Result<LoweredCoverCost> {
         let mut regions = Vec::with_capacity(cover.partitions.len());
-        let mut selected_devices = HashMap::new();
         for partition in &cover.partitions {
-            let binding = (partition.device, partition.is_compiled_device());
-            if selected_devices
-                .insert(partition.ep, binding)
-                .is_some_and(|previous| previous != binding)
-            {
-                return Err(SessionError::Internal(format!(
-                    "EpId({}) has inconsistent execution devices or region kinds; rebuild the placement cover before pricing it",
-                    partition.ep.0,
-                )));
-            }
             regions.push(price_region(partition)?);
         }
         let mut transfers = Vec::with_capacity(cover.transfers.len());
-        for transfer in &cover.transfers {
-            let value = graph.try_value(transfer.value).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "planned transfer value #{} is absent from the source graph; rebuild the placement cover before pricing it",
-                    transfer.value.0,
-                ))
-            })?;
-            let compiled_device_boundary = |ep: EpId, device: DeviceId| match selected_devices
-                .get(&ep)
-            {
-                Some(&(selected, compiled_device)) if selected == device => Ok(compiled_device),
-                _ => Err(SessionError::Internal(format!(
-                    "transfer for value #{} on EpId({}) does not match the selected device {:?}; rebuild the placement cover before pricing it",
-                    transfer.value.0, ep.0, device,
-                ))),
-            };
-            let from_device_region = compiled_device_boundary(transfer.from_ep, transfer.from)?;
-            let to_device_region = compiled_device_boundary(transfer.to_ep, transfer.to)?;
-            transfers.push(self.estimate_boundary_copy(
-                value,
-                transfer,
-                from_device_region || to_device_region,
-            ));
-        }
+        cover.visit_boundary_copies(graph, |value, edge, device_port| {
+            transfers.push(self.estimate_boundary_copy(value, edge, device_port));
+        })?;
         let mut public_device_copies = Vec::new();
         cover.visit_public_device_copies(graph, |value, device_ep, from, to| {
             public_device_copies.push(PublicDeviceCopyCost {

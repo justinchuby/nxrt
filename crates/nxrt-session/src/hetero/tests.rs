@@ -16884,7 +16884,26 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     missing_owner
         .node_placement
         .remove(&graph.value(y).producer().unwrap());
+    let mut wrong_source = plan.clone();
+    wrong_source.transfers[0].from = DeviceId::cuda(0);
+    let mut wrong_destination = plan.clone();
+    wrong_destination.transfers[0].to = DeviceId::cuda(0);
+    let mut duplicate = plan.clone();
+    duplicate.transfers.push(plan.transfers[0]);
+    let mut wrong_provider = plan.clone();
+    // Keep the copy itself legal so only the provider check can reject it.
+    let other_cpu = DeviceId::new(DeviceType::Cpu, 1);
+    for part in &mut wrong_provider.partitions {
+        if part.ep == plan.transfers[0].to_ep {
+            part.device = other_cpu;
+        }
+    }
+    wrong_provider.transfers[0].to = other_cpu;
     for (invalid, problem) in [
+        (wrong_source, "does not match the selected device"),
+        (wrong_destination, "does not match the selected device"),
+        (duplicate, "duplicate transfer"),
+        (wrong_provider, "no longer uses its selected device"),
         (missing_transfer, "missing planned transfer"),
         (missing_owner, "has no selected provider"),
     ] {

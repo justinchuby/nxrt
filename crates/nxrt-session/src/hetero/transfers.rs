@@ -4,6 +4,153 @@
 use super::*;
 use smallvec::SmallVec;
 
+#[derive(Clone, Copy)]
+pub(super) enum Materialization {
+    Readback(ReadbackUse),
+    CopyToCpu,
+    Submit,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TransferRoute {
+    Upload,
+    Materialize(Materialization),
+}
+
+impl Transfer {
+    pub(super) fn buffer_copy(&self) -> std::result::Result<Materialization, String> {
+        if self.to.device_type == DeviceType::Cpu && self.from != self.to {
+            Ok(Materialization::CopyToCpu)
+        } else if self.from.device_type == DeviceType::Cpu
+            || (self.from.is_host_accessible() && self.to.is_host_accessible())
+        {
+            Ok(Materialization::Submit)
+        } else {
+            Err(format!(
+                "unsupported standalone transfer of value #{} from EpId({}) on {:?} to EpId({}) on {:?}. Use a CPU region or a compiled cover with explicit transfer ports",
+                self.value.0, self.from_ep.0, self.from, self.to_ep.0, self.to,
+            ))
+        }
+    }
+}
+
+/// Temporary index for input binding. Execution keeps only the selected
+/// action on the first consumer of each realization.
+pub(super) struct RegionTransfers(HashMap<(ValueId, EpId), (Transfer, TransferRoute)>);
+
+impl RegionTransfers {
+    pub(super) fn get(
+        &self,
+        value: ValueId,
+        producer: EpId,
+        owner: EpId,
+    ) -> Result<(Transfer, TransferRoute)> {
+        self.0
+            .get(&(value, owner))
+            .copied()
+            .filter(|(edge, _)| edge.from_ep == producer)
+            .ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "missing planned transfer for value {} from EpId({}) to EpId({})",
+                    value.0, producer.0, owner.0
+                ))
+            })
+    }
+}
+
+impl HeterogeneousPlan {
+    pub(super) fn resolve_transfers(&self, graph: &Graph) -> Result<RegionTransfers> {
+        let mut routes = HashMap::with_capacity(self.transfers.len());
+        self.visit_transfers(graph, |_, edge, route| {
+            if routes.insert(edge.realization(), (edge, route)).is_some() {
+                return Err(SessionError::Internal(format!(
+                    "duplicate transfer for value #{} to EpId({}). Plan one copy per destination",
+                    edge.value.0, edge.to_ep.0,
+                )));
+            }
+            Ok(())
+        })?;
+        Ok(RegionTransfers(routes))
+    }
+
+    /// Pricing visits the same routes in plan order without building a binding index.
+    pub(crate) fn visit_boundary_copies(
+        &self,
+        graph: &Graph,
+        mut visit: impl FnMut(&nxrt_ir::Value, &Transfer, bool),
+    ) -> Result<()> {
+        self.visit_transfers(graph, |value, edge, route| {
+            let device_port = matches!(
+                route,
+                TransferRoute::Upload | TransferRoute::Materialize(Materialization::Readback(_))
+            );
+            visit(value, &edge, device_port);
+            Ok(())
+        })
+    }
+
+    fn visit_transfers(
+        &self,
+        graph: &Graph,
+        mut visit: impl FnMut(&nxrt_ir::Value, Transfer, TransferRoute) -> Result<()>,
+    ) -> Result<()> {
+        if self.transfers.is_empty() && self.partitions.len() <= 1 {
+            return Ok(());
+        }
+        let mut devices = HashMap::new();
+        for part in &self.partitions {
+            let binding = (part.device, part.is_compiled_device());
+            if devices
+                .insert(part.ep, binding)
+                .is_some_and(|previous| previous != binding)
+            {
+                return Err(SessionError::Internal(format!(
+                    "EpId({}) has inconsistent execution devices or region kinds. Rebuild the placement cover",
+                    part.ep.0,
+                )));
+            }
+        }
+        for &edge in &self.transfers {
+            let value = graph.try_value(edge.value).ok_or_else(|| SessionError::Internal(format!(
+                "planned transfer value #{} is absent from the source graph. Rebuild the placement cover",
+                edge.value.0,
+            )))?;
+            let device_port = |ep: EpId, device: DeviceId| match devices.get(&ep) {
+                Some(&(selected, compiled_device)) if selected == device => Ok(compiled_device),
+                _ => Err(SessionError::Internal(format!(
+                    "transfer for value #{} on EpId({}) does not match the selected device {:?}. Rebuild the placement cover",
+                    edge.value.0, ep.0, device,
+                ))),
+            };
+            let route = match (
+                device_port(edge.from_ep, edge.from)?,
+                device_port(edge.to_ep, edge.to)?,
+            ) {
+                (false, true) if edge.from.is_host_accessible() => TransferRoute::Upload,
+                (true, false) if edge.to.is_host_accessible() => {
+                    TransferRoute::Materialize(Materialization::Readback(ReadbackUse {
+                        private: !value.is_graph_output(),
+                        last_reader: false,
+                    }))
+                }
+                (false, false) => {
+                    TransferRoute::Materialize(edge.buffer_copy().map_err(|placement_summary| {
+                        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                    })?)
+                }
+                _ => {
+                    return Err(SessionError::Internal(format!(
+                        "opaque transfer for value #{} requires a Host endpoint. Rebuild the placement cover",
+                        edge.value.0,
+                    )));
+                }
+            };
+            visit(value, edge, route)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TransferRecovery(Option<Box<Unfinished>>);
 

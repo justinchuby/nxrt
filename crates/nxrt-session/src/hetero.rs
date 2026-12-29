@@ -85,7 +85,7 @@ use nxrt_executor::selected::RegionExecution;
 mod residents;
 use residents::{BoundaryLayout, BoundaryLayouts, RegionSlot, RegionSlots, RegionValues};
 mod transfers;
-use transfers::{TransferBatch, TransferRecovery};
+use transfers::{Materialization, RegionTransfers, TransferBatch, TransferRecovery, TransferRoute};
 mod fixed_append;
 pub use fixed_append::FixedAppendLane;
 mod host_bindings;
@@ -245,7 +245,15 @@ impl Partition {
         provider: &Arc<dyn ExecutionProvider>,
     ) -> Result<Option<&SourceRegionClaim>> {
         let (kind, offer) = match &self.execution {
-            PartitionExecution::Extracted => return Ok(None),
+            PartitionExecution::Extracted => {
+                if self.device != provider.device_id() {
+                    return Err(SessionError::Internal(format!(
+                        "extracted region on EpId({}) no longer uses its selected device. Replan with the current provider",
+                        self.ep.0,
+                    )));
+                }
+                return Ok(None);
+            }
             PartitionExecution::CompiledHost(offer) => ("Host", offer),
             PartitionExecution::CompiledDevice(offer, _) => ("Device", offer),
         };
@@ -6666,16 +6674,9 @@ impl HeterogeneousPlan {
             return Ok(Some(reason));
         }
         for edge in &self.transfers {
-            if (edge.from.is_host_accessible() && edge.to.is_host_accessible())
-                || edge.from.device_type == DeviceType::Cpu
-                || edge.to.device_type == DeviceType::Cpu
-            {
-                continue;
+            if let Err(reason) = edge.buffer_copy() {
+                return Ok(Some(reason));
             }
-            return Ok(Some(format!(
-                "unsupported standalone transfer of value #{} from EpId({}) on {:?} to EpId({}) on {:?}. Use a CPU region or a compiled cover with explicit transfer ports",
-                edge.value.0, edge.from_ep.0, edge.from, edge.to_ep.0, edge.to,
-            )));
         }
         Ok(None)
     }
@@ -7307,7 +7308,7 @@ enum InputSource {
     Materialize {
         transfer: Transfer,
         source: RegionSlot,
-        usage: ReadbackUse,
+        action: Materialization,
     },
 }
 
@@ -7342,6 +7343,7 @@ impl RegionInput {
     fn plan(
         graph: &Graph,
         plan: &HeterogeneousPlan,
+        transfers: &RegionTransfers,
         slots: &mut RegionSlots,
         partition: &Partition,
         value: ValueId,
@@ -7377,32 +7379,15 @@ impl RegionInput {
         let source = if producer == owner || !fresh {
             InputSource::Resident
         } else {
-            let transfer = plan
-                .transfers
-                .iter()
-                .find(|transfer| {
-                    transfer.value == value
-                        && transfer.from_ep == producer
-                        && transfer.to_ep == owner
-                })
-                .ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "missing planned transfer for value {} from EpId({}) to EpId({})",
-                        value.0, producer.0, owner.0
-                    ))
-                })?;
+            let (transfer, route) = transfers.get(value, producer, owner)?;
             let source = slots.bind(value, producer).0;
-            if partition.is_compiled_device() {
-                InputSource::Upload(producer, source)
-            } else {
-                InputSource::Materialize {
-                    transfer: *transfer,
+            match route {
+                TransferRoute::Upload => InputSource::Upload(producer, source),
+                TransferRoute::Materialize(action) => InputSource::Materialize {
+                    transfer,
                     source,
-                    usage: ReadbackUse {
-                        private: !graph.value(value).is_graph_output(),
-                        last_reader: false,
-                    },
-                }
+                    action,
+                },
             }
         };
         Ok(Self {
@@ -7428,6 +7413,7 @@ fn synchronous_device_cut_resident_input(
     graph: &Graph,
 ) -> Result<Option<ValueId>> {
     let mut slots = RegionSlots::default();
+    let transfers = plan.resolve_transfers(graph)?;
     // Host consumers cannot reserve an upload on the Device slot.
     for partition in &plan.partitions {
         let PartitionExecution::CompiledDevice(_, inputs) = &partition.execution else {
@@ -7437,6 +7423,7 @@ fn synchronous_device_cut_resident_input(
             let input = RegionInput::plan(
                 graph,
                 plan,
+                &transfers,
                 &mut slots,
                 partition,
                 value,
@@ -7762,7 +7749,11 @@ fn plan_inline_destinations(steps: &mut [RegionStep]) {
     let mut destinations = HashMap::new();
     for (index, step) in steps.iter().enumerate() {
         for (feed, input) in step.input_feeds.iter().enumerate() {
-            if let InputSource::Materialize { source, usage, .. } = input.source
+            if let InputSource::Materialize {
+                source,
+                action: Materialization::Readback(usage),
+                ..
+            } = input.source
                 && usage.private
             {
                 destinations
@@ -8229,7 +8220,9 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) {
         // to move a completed download. Never scan releases during Compute.
         for input in &mut part.input_feeds {
             if let InputSource::Materialize {
-                transfer, usage, ..
+                transfer,
+                action: Materialization::Readback(usage),
+                ..
             } = &mut input.source
             {
                 usage.last_reader = last
@@ -8757,6 +8750,7 @@ impl RegionPlanBuilder<'_> {
             }
         }
 
+        let transfers = plan.resolve_transfers(&graph)?;
         // The owner can be a separate authority even on an all-Device plan.
         // A compiler's domain alone does not admit the session's output copies.
         if let Some(resources) = &execution_resources {
@@ -8912,6 +8906,7 @@ impl RegionPlanBuilder<'_> {
                         RegionInput::plan(
                             &graph,
                             &plan,
+                            &transfers,
                             &mut slots,
                             partition,
                             value,
@@ -8965,7 +8960,9 @@ impl RegionPlanBuilder<'_> {
                 input_feeds: input_feeds
                     .into_iter()
                     .map(|(value, name)| {
-                        RegionInput::plan(&graph, &plan, &mut slots, partition, value, name)
+                        RegionInput::plan(
+                            &graph, &plan, &transfers, &mut slots, partition, value, name,
+                        )
                     })
                     .collect::<Result<_>>()?,
                 output_slots: slots.outputs(&output_values, partition.ep),
@@ -9359,7 +9356,7 @@ impl RegionRouting {
         target_slot: RegionSlot,
         batch: &mut TransferBatch<'_>,
         lane: &mut DeviceLane,
-        usage: ReadbackUse,
+        action: Materialization,
     ) -> Result<()> {
         let value = transfer.value;
         let owner = batch.owner;
@@ -9370,25 +9367,24 @@ impl RegionRouting {
                 value.0, transfer.from_ep.0
             ))
         })?;
-        let source = match source {
-            RegionValue::Buffer(source) => source,
-            RegionValue::Readback(_) | RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
-                if !transfer.to.is_host_accessible() || !owner.device_id().is_host_accessible() {
-                    return Err(SessionError::Internal(format!(
-                        "selected Device value #{} requires a non-Host destination; this cover supports only Device-to-Host transfer edges",
-                        value.0,
-                    )));
-                }
-                let destination = Self::device_readback(source, lane, owner, layout, usage)?;
-                residents.insert(target_slot, RegionValue::Buffer(destination))?;
-                return Ok(());
-            }
-            RegionValue::Strings(_) => {
+        if let Materialization::Readback(usage) = action {
+            if !owner.device_id().is_host_accessible()
+                || matches!(source, RegionValue::Buffer(_) | RegionValue::Strings(_))
+            {
                 return Err(SessionError::Internal(format!(
-                    "managed string value #{} cannot cross a raw buffer boundary",
-                    value.0
+                    "Device readback for value #{} needs a completed Device result and a Host destination",
+                    value.0,
                 )));
             }
+            let destination = Self::device_readback(source, lane, owner, layout, usage)?;
+            residents.insert(target_slot, RegionValue::Buffer(destination))?;
+            return Ok(());
+        }
+        let RegionValue::Buffer(source) = source else {
+            return Err(SessionError::Internal(format!(
+                "planned buffer copy for value #{} requires a resident buffer",
+                value.0
+            )));
         };
         let logical_bytes = layout.bytes;
         if source.buffer().len() < logical_bytes {
@@ -9402,11 +9398,11 @@ impl RegionRouting {
         if logical_bytes == 0 {
             // Zero-element tensors allocate a 1-byte backing placeholder; do
             // not read or transfer that uninitialized dummy byte.
-        } else if transfer.to.device_type == DeviceType::Cpu && transfer.from != transfer.to {
+        } else if matches!(action, Materialization::CopyToCpu) {
             let dst = destination.buffer_mut();
-            if dst.len() < logical_bytes {
+            if !dst.device().is_host_accessible() || dst.len() < logical_bytes {
                 return Err(SessionError::Internal(format!(
-                    "device-to-host transfer destination has {} bytes, expected at least {logical_bytes}",
+                    "device-to-host transfer destination has {} bytes, expected at least {logical_bytes} Host-accessible bytes",
                     dst.len()
                 )));
             }
@@ -9458,7 +9454,7 @@ impl RegionRouting {
             if let InputSource::Materialize {
                 transfer,
                 source,
-                usage,
+                action,
             } = input.source
             {
                 let lane = lane.as_deref_mut().ok_or_else(|| SessionError::Internal(format!(
@@ -9471,7 +9467,7 @@ impl RegionRouting {
                     input.slot,
                     &mut batch,
                     lane,
-                    usage,
+                    action,
                 )?;
                 self.last_transfer_count += 1;
             }

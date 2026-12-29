@@ -2004,8 +2004,11 @@ keeps the original allocator alive through its own drop. Other buffers use
 the copy path. Caller inputs and initializers retain their original owners.
 
 - Native numeric boundaries use provider-owned `DeviceBuffer` storage.
-  H2D and D2D copies order the receiving provider's compute queue with
-  transfer fences. A Host reader or a different provider instance needs
+  Pricing and binding resolve transfers against the selected region
+  devices and port kinds. Binding indexes each copy by value and receiving
+  provider. Only the first consumer stores the copy action. Later consumers
+  use the same resident slot. Uploads and asynchronous buffer copies order
+  the receiving provider's compute queue with transfer fences. A Host reader or a different provider instance needs
   a completion check for the batch before reading. On the same private
   device queue, the scoped region's completion covers the transfers.
   D2H copies write into the destination Host buffer.
