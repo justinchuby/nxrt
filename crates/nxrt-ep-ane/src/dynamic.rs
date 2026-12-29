@@ -163,10 +163,51 @@ fn concrete(source: &Graph, bindings: &Bindings) -> Result<Graph> {
     Ok(graph)
 }
 
-struct Entry {
-    bindings: Bindings,
-    graph: Graph,
-    partition: Option<Partition>,
+// A shape query may never be executed. It must not evict a compiled
+// program or disturb execution recency. Keep at most two of each and
+// release the folded graph once its program owns the output shapes.
+struct Shapes<P> {
+    pending: Vec<(Bindings, Graph)>,
+    programs: Vec<(Bindings, P)>,
+}
+
+impl<P> Shapes<P> {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            programs: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self, source: &Graph, bindings: Bindings) -> Result<&Graph> {
+        if let Some(i) = self.pending.iter().position(|(key, _)| key == &bindings) {
+            self.pending[..=i].rotate_right(1);
+        } else {
+            let graph = concrete(source, &bindings)?;
+            self.pending.truncate(1);
+            self.pending.insert(0, (bindings, graph));
+        }
+        Ok(&self.pending[0].1)
+    }
+
+    fn program(
+        &mut self,
+        source: &Graph,
+        bindings: Bindings,
+        compile: impl FnOnce(&Graph) -> Result<P>,
+    ) -> Result<&P> {
+        if let Some(i) = self.programs.iter().position(|(key, _)| key == &bindings) {
+            self.programs[..=i].rotate_right(1);
+        } else {
+            self.prepare(source, bindings)?;
+            // Release the older IOSurfaces before allocating a new set.
+            self.programs.truncate(1);
+            let program = compile(&self.pending[0].1)?;
+            let (key, _) = self.pending.remove(0);
+            self.programs.insert(0, (key, program));
+        }
+        Ok(&self.programs[0].1)
+    }
 }
 
 pub(super) struct Dynamic {
@@ -175,7 +216,7 @@ pub(super) struct Dynamic {
     source: Graph,
     weights: Vec<usize>,
     constants: Vec<bool>,
-    entries: RefCell<Vec<Entry>>,
+    shapes: RefCell<Shapes<Partition>>,
 }
 
 impl Dynamic {
@@ -195,15 +236,14 @@ impl Dynamic {
                 .filter_map(|(i, id)| weights.contains_key(id).then_some(i))
                 .collect(),
             constants: vec![],
-            entries: RefCell::default(),
+            shapes: RefCell::new(Shapes::new()),
         }
     }
 
-    fn select<'a, T>(
+    fn bindings<'a>(
         &self,
         inputs: impl ExactSizeIterator<Item = TensorMetadata<'a>>,
-        f: impl FnOnce(&mut Entry) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<Bindings> {
         let g = &self.source;
         if inputs.len() != g.inputs().len() {
             return Err(error("wrong ANE partition input count"));
@@ -224,24 +264,7 @@ impl Dynamic {
                 }
             }
         }
-        // Keep the two most recent shapes for alternating requests. Each
-        // program owns its own IOSurfaces and immutable feed residency.
-        let mut entries = self.entries.borrow_mut();
-        if let Some(i) = entries.iter().position(|e| e.bindings == bindings) {
-            entries[..=i].rotate_right(1);
-        } else {
-            let graph = concrete(g, &bindings)?;
-            entries.truncate(1);
-            entries.insert(
-                0,
-                Entry {
-                    bindings,
-                    graph,
-                    partition: None,
-                },
-            );
-        }
-        f(&mut entries[0])
+        Ok(bindings)
     }
 }
 
@@ -254,67 +277,63 @@ impl Kernel for Dynamic {
         &self,
         inputs: &[TensorMetadata<'_>],
     ) -> Result<Option<Vec<Vec<usize>>>> {
-        self.select(inputs.iter().copied(), |e| {
-            e.graph
-                .outputs()
-                .iter()
-                .map(|&id| {
-                    nxrt_ir::as_static_shape(e.graph.value(id).shape())
-                        .ok_or_else(|| error("unresolved ANE output shape"))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Some)
-        })
+        let bindings = self.bindings(inputs.iter().copied())?;
+        let mut shapes = self.shapes.borrow_mut();
+        if let Some((_, p)) = shapes.programs.iter().find(|(key, _)| key == &bindings) {
+            return Ok(Some(p.output_shapes.clone()));
+        }
+        let graph = shapes.prepare(&self.source, bindings)?;
+        graph
+            .outputs()
+            .iter()
+            .map(|&id| {
+                nxrt_ir::as_static_shape(graph.value(id).shape())
+                    .ok_or_else(|| error("unresolved ANE output shape"))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 
     fn set_constant_inputs(&mut self, flags: &[bool]) {
         self.constants = flags.to_vec();
-        self.entries.get_mut().clear();
+        *self.shapes.get_mut() = Shapes::new();
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.select(
+        let bindings = self.bindings(
             inputs
                 .iter()
                 .map(|v| TensorMetadata::new(v.dtype, v.shape, true)),
-            |e| {
-                if e.partition.is_none() {
-                    // Only certified initializer slots can be embedded. Reborrow
-                    // from this invocation, never retain discovery pointers.
-                    let bytes = self
-                        .weights
-                        .iter()
-                        .map(|&slot| {
-                            if self.constants.get(slot) != Some(&true) {
-                                return Err(error("ANE initializer is not immutable"));
-                            }
-                            host::dense_bytes(&inputs[slot])
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let weights = self
-                        .weights
-                        .iter()
-                        .zip(&bytes)
-                        .map(|(&slot, data)| (e.graph.inputs()[slot], data.as_ref()))
-                        .collect();
-                    let plan = self.normalization.borrowed_plan(&e.graph, &weights)?;
-                    validate_targets(&plan)?;
-                    // Only the bound shape and real weights identify the cached program.
-                    let mut p = compile(
-                        &e.graph,
-                        &plan,
-                        DataType::Float32,
-                        self.require_cached_model,
-                    )?;
-                    p.set_constant_inputs(&self.constants);
-                    e.partition = Some(p);
-                }
-                e.partition
-                    .as_ref()
-                    .ok_or_else(|| error("missing specialized ANE partition"))?
-                    .execute(inputs, outputs)
-            },
-        )
+        )?;
+        self.shapes
+            .borrow_mut()
+            .program(&self.source, bindings, |graph| {
+                // Only certified initializer slots can be embedded. Reborrow
+                // from this invocation, never retain discovery pointers.
+                let bytes = self
+                    .weights
+                    .iter()
+                    .map(|&slot| {
+                        if self.constants.get(slot) != Some(&true) {
+                            return Err(error("ANE initializer is not immutable"));
+                        }
+                        host::dense_bytes(&inputs[slot])
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let weights = self
+                    .weights
+                    .iter()
+                    .zip(&bytes)
+                    .map(|(&slot, data)| (graph.inputs()[slot], data.as_ref()))
+                    .collect();
+                let plan = self.normalization.borrowed_plan(graph, &weights)?;
+                validate_targets(&plan)?;
+                // Only the bound shape and real weights identify the cached program.
+                let mut p = compile(graph, &plan, DataType::Float32, self.require_cached_model)?;
+                p.set_constant_inputs(&self.constants);
+                Ok(p)
+            })?
+            .execute(inputs, outputs)
     }
 }
 
@@ -364,20 +383,20 @@ mod tests {
                     TensorMetadata::new(DataType::Float32, &dims, true),
                     TensorMetadata::new(DataType::Float32, &dims[2..], true),
                 ];
-                kernel.select(inputs.into_iter(), |entry| {
-                    let p = kernel
-                        .normalization
-                        .borrowed_plan(&entry.graph, &Default::default())?;
-                    let program = p
-                        .graph
-                        .program(&p.outputs, &[ane::DataType::Float32])
-                        .map_err(error)?;
-                    assert_eq!(
-                        program.operations().iter().any(|op| op == "reduce_min"),
-                        n <= limit
-                    );
-                    Ok(())
-                })?;
+                let bindings = kernel.bindings(inputs.into_iter())?;
+                let mut shapes = kernel.shapes.borrow_mut();
+                let graph = shapes.prepare(&g, bindings)?;
+                let p = kernel
+                    .normalization
+                    .borrowed_plan(graph, &Default::default())?;
+                let program = p
+                    .graph
+                    .program(&p.outputs, &[ane::DataType::Float32])
+                    .map_err(error)?;
+                assert_eq!(
+                    program.operations().iter().any(|op| op == "reduce_min"),
+                    n <= limit
+                );
             }
         }
         Ok(())
@@ -579,9 +598,11 @@ mod tests {
                 let feeds = shapes
                     .iter()
                     .map(|s| TensorMetadata::new(DataType::Float32, s, true));
-                let actual = kernel.select(feeds, |entry| {
-                    specialize::borrowed_plan(&entry.graph, &Default::default())
-                });
+                let bindings = kernel.bindings(feeds)?;
+                let mut shapes = kernel.shapes.borrow_mut();
+                let actual = shapes
+                    .prepare(&g, bindings)
+                    .and_then(|graph| specialize::borrowed_plan(graph, &Default::default()));
                 assert_eq!(actual.is_ok(), length == 8);
             }
         }
@@ -667,7 +688,61 @@ mod tests {
             run(&*build(false)?, rows, 2.)?;
             run(&*strict, rows, 3.)?;
         }
-        run(&*strict, 3, 4.)
+        for n in [11, 3, 7, 3] {
+            let shape = [1, n, 16];
+            assert_eq!(
+                strict.resolve_output_shapes(&[TensorMetadata::new(
+                    DataType::Float32,
+                    &shape,
+                    true
+                )])?,
+                Some(vec![shape.to_vec()])
+            );
+            if n != 11 {
+                run(&*strict, n, 4.)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_probes_do_not_evict_programs_or_pin_compiled_graphs() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let t = g.intern_symbol("time");
+        let [x, y] = std::array::from_fn(|_| {
+            g.create_value(DataType::Float32, vec![Dim::Symbolic(t), Dim::Static(8)])
+        });
+        g.add_input(x);
+        g.add_output(y);
+        g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+        let key = |n| Bindings::from([(t, n)]);
+        let mut shapes = Shapes::new();
+        let mut compiled = Vec::new();
+        for n in [3, 7, 3, 7, 3, 11, 3, 7] {
+            for probe in [13, 17, 19] {
+                shapes.prepare(&g, key(probe))?;
+            }
+            assert_eq!(shapes.pending.len(), 2);
+            let result = shapes.program(&g, key(n), |graph| {
+                let actual = nxrt_ir::as_static_shape(graph.value(y).shape()).unwrap();
+                compiled.push(actual[0]);
+                Ok(actual)
+            })?;
+            assert_eq!(result, &[n, 8]);
+            assert!(shapes.pending.iter().all(|(k, _)| k != &key(n)));
+            assert!(shapes.programs.len() <= 2);
+        }
+        assert_eq!(compiled, [3, 7, 11, 7]);
+        // A failed compilation must leave its prepared graph retryable.
+        assert!(
+            shapes
+                .program(&g, key(23), |_| Err(error("cache miss")))
+                .is_err()
+        );
+        assert_eq!(shapes.pending[0].0, key(23));
+        assert_eq!(shapes.program(&g, key(23), |_| Ok(vec![23, 8]))?, &[23, 8]);
+        Ok(())
     }
 
     #[test]
@@ -710,10 +785,11 @@ mod tests {
         assert!(resolve(&[2, 0, 8], &[2, 0, 8]).is_err());
         assert_eq!(
             kernel
-                .entries
+                .shapes
                 .borrow()
+                .pending
                 .iter()
-                .map(|e| e.bindings[&t])
+                .map(|(key, _)| key[&t])
                 .collect::<Vec<_>>(),
             [5, 3]
         );
