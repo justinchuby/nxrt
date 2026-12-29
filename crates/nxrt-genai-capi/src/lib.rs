@@ -123,7 +123,7 @@ pub type OgeSampleFn = unsafe extern "C" fn(
 
 /// Optional destructor for [`OgeSamplerVTable::user_data`], invoked once when the
 /// sampler is dropped (via `oge_sampler_free` or after generation consumes it).
-pub type OgeFreeFn = unsafe extern "C" fn(user_data: *mut c_void);
+pub type OgeFreeFn = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
 
 /// `#[repr(C)]` description of a foreign sampler.
 #[repr(C)]
@@ -137,7 +137,7 @@ pub struct OgeSamplerVTable {
     /// null, in which case the sampler is named `"foreign"`.
     pub name: *const c_char,
     /// Optional destructor for `user_data`; null means the library never frees it.
-    pub free: Option<OgeFreeFn>,
+    pub free: OgeFreeFn,
 }
 
 /// Rust adapter wrapping an [`OgeSamplerVTable`] as an [`Sampler`].
@@ -219,7 +219,10 @@ pub struct OgeSampler(Box<ForeignSampler>);
 /// `oge_engine_generate_with_sampler`, which consumes it.
 ///
 /// # Safety
-/// `vtable` must satisfy [`ForeignSampler::from_vtable`]'s contract.
+/// Provide a non-null sample function. Keep callbacks and user data valid
+/// on the generation and destruction threads until the sampler is dropped.
+/// Callbacks must never unwind or retain borrowed arrays. A non-null name
+/// must be a NUL-terminated string valid through this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oge_sampler_new(vtable: OgeSamplerVTable) -> *mut OgeSampler {
     clear_last_error();

@@ -12,6 +12,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "crates/nxrt-capi"
+GENAI = ROOT / "crates/nxrt-genai-capi"
 INCLUDE = CRATE / "include"
 CORE = """#include <stddef.h>
 #include <stdint.h>
@@ -39,8 +40,8 @@ def version():
     return versions[0]
 
 
-def header(guard, preamble, body):
-    return f"""/* Generated from nxrt-capi by python3 scripts/generate_capi.py. Do not edit. */
+def header(guard, preamble, body, crate="nxrt-capi"):
+    return f"""/* Generated from {crate} by python3 scripts/generate_capi.py. Do not edit. */
 #ifndef {guard}
 #define {guard}
 
@@ -94,35 +95,40 @@ def generate():
             target.append(line)
     if target is not core or not all([core, hub, text]):
         sys.exit("Incomplete C ABI output. Check the feature mappings in cbindgen.toml.")
+    genai = subprocess.check_output(
+        ["cbindgen", "--config", str(CRATE / "cbindgen.toml"), "src/lib.rs"], cwd=GENAI, text=True
+    )
     return {
+        "onnx_genai.h": header("ONNX_GENAI_H", "#include <stddef.h>\n#include <stdint.h>",
+                               genai, GENAI.name),
         "nxrt.h": header("NXRT_CAPI_H", CORE, "\n".join(core)),
         "nxrt_text.h": header("NXRT_TEXT_H", TEXT, "\n".join(text)),
         "nxrt_hub.h": header("NXRT_HUB_H", HUB, "\n".join(hub)),
     }
 
 
-def declarations(text):
+def declarations(text, prefix="nxrt_"):
     # Match function names only, ignoring Rustdoc examples in generated C comments.
     code = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return set(re.findall(r"\b(nxrt_\w+)\s*\(", code))
+    return set(re.findall(rf"\b({prefix}\w+)\s*\(", code))
 
 
-def exports(features):
-    cmd = ["cargo", "rustc", "--locked", "-p", "nxrt-capi", "--lib",
+def exports(features, crate="nxrt-capi", prefix="nxrt_"):
+    cmd = ["cargo", "rustc", "--locked", "-p", crate, "--lib",
            "--crate-type", "cdylib", "--message-format=json-render-diagnostics"]
     if features:
         cmd.extend(["--features", features])
     messages = subprocess.check_output(cmd, cwd=ROOT, text=True)
     artifacts = [json.loads(line) for line in messages.splitlines()]
     (library,) = [path for a in artifacts if a["reason"] == "compiler-artifact"
-                  and a["target"]["name"] == "nxrt_capi" for path in a["filenames"]
+                  and a["target"]["name"] == crate.replace("-", "_") for path in a["filenames"]
                   if path.endswith((".dylib", ".so"))]
     if sys.platform == "darwin":
         args = ["nm", "-gUj", library]
     else:
         args = ["nm", "-D", "--defined-only", "--format=just-symbols", library]
     names = subprocess.check_output(args, text=True).splitlines()
-    return {name.removeprefix("_") for name in names if name.removeprefix("_").startswith("nxrt_")}
+    return {name.removeprefix("_") for name in names if name.removeprefix("_").startswith(prefix)}
 
 
 def check_exports(headers):
@@ -145,6 +151,13 @@ def check_exports(headers):
                      f"undeclared exports {sorted(actual - expected)}. Check Rust cfg and no_mangle.")
         print(f"{name}: {len(expected)} declared nxrt_* symbols match the binary")
 
+    expected = declarations(headers["onnx_genai.h"], "oge_")
+    actual = exports("", GENAI.name, "oge_")
+    if not expected or actual != expected:
+        sys.exit(f"GenAI ABI mismatch. Missing exports {sorted(expected - actual)}, "
+                 f"undeclared exports {sorted(actual - expected)}.")
+    print(f"GenAI: {len(expected)} declared oge_* symbols match the binary")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -158,7 +171,7 @@ def main():
     headers = generate()
     stale = False
     for name, text in headers.items():
-        path = INCLUDE / name
+        path = (GENAI / "include" if name == "onnx_genai.h" else INCLUDE) / name
         if args.check:
             previous = path.read_bytes() if path.exists() else b""
             if previous != text.encode():
@@ -168,7 +181,7 @@ def main():
                     fromfile=str(path.relative_to(ROOT)), tofile=f"generated/{name}",
                 ))
         else:
-            INCLUDE.mkdir(exist_ok=True)
+            path.parent.mkdir(exist_ok=True)
             path.write_bytes(text.encode())
     if stale:
         sys.exit("Stale NXRT headers. Run python3 scripts/generate_capi.py and commit all headers.")
