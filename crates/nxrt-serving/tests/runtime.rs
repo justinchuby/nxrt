@@ -444,7 +444,9 @@ async fn chat_revision_fences_edits_streams_and_forks() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn chat_revision_rejects_reused_name_on_reloaded_owner() -> anyhow::Result<()> {
-    use nxrt_serving::conversation::{create_session, delete_session, session_version};
+    use nxrt_serving::conversation::{
+        NamedVersion, create_session, delete_session, session_version,
+    };
     let original = runtime().await?;
     let id = create_session(&original, "", None).await?;
     let stamp = session_version(&original, &id).await?;
@@ -470,8 +472,15 @@ async fn chat_revision_rejects_reused_name_on_reloaded_owner() -> anyhow::Result
         .err()
         .unwrap();
     assert_stale_turn(err);
+    assert!(
+        NamedVersion::new(&id, &stamp)
+            .close(&replacement)
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
     assert_eq!(session_version(&replacement, &id).await?, now);
-    delete_session(&replacement, &id).await?;
+    NamedVersion::new(&id, &now).close(&replacement).await?;
     replacement.shutdown().await
 }
 
@@ -595,8 +604,17 @@ async fn named_version_selects_closed_leaf_and_restores_without_replaying_the_br
     );
     assert_eq!(session_version(&runtime, &root).await?, base);
     assert_eq!(session_version(&runtime, &leaf).await?, accepted);
-    runtime.generate_at_version(live, request(&[7])).await?;
-    delete_session(&runtime, &leaf).await?;
+    let (_, advance) = runtime.generate_at_version(live, request(&[7])).await?;
+    assert!(
+        live.close(&runtime)
+            .await
+            .unwrap_err()
+            .is::<nxrt_serving::SessionVersionConflict>()
+    );
+    let latest = advance.committed_version().unwrap();
+    assert_eq!(session_version(&runtime, &leaf).await?, latest);
+    NamedVersion::new(&leaf, &latest).close(&runtime).await?;
+    assert!(runtime.sessions.inspect_placement(&leaf)?.is_none());
     let chosen = parent
         .promote(&runtime, &[intermediate], Branch::Pinned(&saved))
         .await?;

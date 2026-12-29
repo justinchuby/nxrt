@@ -151,6 +151,11 @@ async fn chat(runtime: &Runtime, scope: PrefixCacheScope) -> anyhow::Result<()> 
 }
 ```
 
+This example owns a private name for the entire call. `delete_session`
+closes whichever session the name identifies when the registry accepts
+the delete. For delayed cleanup or shared names, use
+[versioned close](#discard-only-the-turn-you-observed).
+
 Keep the ID between turns. Drain each stream before starting another turn.
 Choose the input according to the model's session contract.
 
@@ -268,7 +273,7 @@ its generated output. The worker handles any pending token.
 use anyhow::Context;
 use nxrt_serving::{
     GeneratePrompt, GenerateRequest, Runtime, SessionVersion,
-    conversation::{Branch, NamedVersion, delete_session, fork_session},
+    conversation::{Branch, NamedVersion, fork_session},
 };
 
 async fn try_branch(
@@ -276,17 +281,24 @@ async fn try_branch(
 ) -> anyhow::Result<SessionVersion> {
     let parent = NamedVersion::new(id, base);
     let undo = parent.pin(runtime).await?;
-    let (child, fork) = fork_session(runtime, id, base.clone()).await?;
+    let (child, mut owned) = fork_session(runtime, id, base.clone()).await?;
     let candidate = async {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(extra));
         request.options.max_new_tokens = 2;
         let (_, receipt) = runtime.generate_at_version(
-            NamedVersion::new(&child, &fork), request,
+            NamedVersion::new(&child, &owned), request,
         ).await?;
-        let tip = receipt.committed_version().context("reconcile the child before selection")?;
-        NamedVersion::new(&child, &tip).pin(runtime).await
+        owned = receipt.committed_version().context("reconcile the child before selection")?;
+        NamedVersion::new(&child, &owned).pin(runtime).await
     }.await;
-    delete_session(runtime, &child).await?;
+    // On failure, attempt cleanup only at the last version we received.
+    let cleanup = NamedVersion::new(&child, &owned).close(runtime).await;
+    if let Err(error) = cleanup {
+        if let Err(cause) = candidate {
+            return Err(cause.context(format!("reconcile child {child}, cleanup failed: {error:#}")));
+        }
+        return Err(error);
+    }
     let saved = candidate?;
     let chosen = parent.promote(runtime, &[], Branch::Pinned(&saved)).await?;
 
@@ -296,7 +308,7 @@ async fn try_branch(
 ```
 
 - **Live selection.** Keep the child open and pass
-  `Branch::Live(NamedVersion::new(&child, &tip))` to skip capturing a
+  `Branch::Live(NamedVersion::new(&child, &owned))` to skip capturing a
   pin. For a grandchild, replace `&[]` with `&[middle]` where `middle`
   names the exact turn that forked the grandchild. List all intermediate
   turns in fork order. Only the destination advances.
@@ -312,7 +324,7 @@ async fn try_branch(
   [portable checkpoint](NATIVE_SESSION_STATE.md). Restore issues a new
   version even when the tokens match a previous turn.
 - **Refusal.** A stale generation reports `DriverFailureKind::SessionConflict`.
-  Stale pin, restore and promotion errors can be checked with
+  Stale pin, restore, promotion and close errors can be checked with
   `error.is::<nxrt_serving::SessionVersionConflict>()`. Reconcile before
   retrying if a reply is lost. Selection changes model state only. Track
   delivered output and external tool effects in the application.
@@ -320,6 +332,37 @@ async fn try_branch(
 Run [the CPU and package tests](validation/state-kv/fair-prefill.md#named-branch-selection)
 to compare the winning branch to fresh generation and check the next
 HTTP turn after closing the child.
+
+## Discard only the turn you observed
+
+Suppose a losing candidate has a cleanup job queued at version A.
+Another request edits that branch to B before the job runs. Close at A
+so the edit survives, even if A and B have the same token count.
+
+```rust
+use nxrt_serving::{Runtime, SessionVersion, SessionVersionConflict, conversation::NamedVersion};
+
+async fn discard(runtime: &Runtime, id: &str, observed: &SessionVersion) -> anyhow::Result<bool> {
+    match NamedVersion::new(id, observed).close(runtime).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<SessionVersionConflict>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+```
+
+Pass the version from the fork, transfer or last successful turn. A
+successful close releases the live session. Existing pins and independent
+children retain their state. A conflict means the current owner or turn
+differs. Leave it alone. Never refresh the version or fall back to an
+unconditional delete just to make cleanup succeed.
+
+A busy or missing name is reported separately. The worker checks the
+version under an exclusive lease. If it observes a disconnect before
+removing the binding, it leaves the session live. After removal it finishes
+closing even if the caller drops the reply. On an uncertain result, inspect
+`runtime.sessions.inspect_placement(id)?` and reconcile with the application.
+An absent binding alone cannot prove the worker released its storage.
 
 ## Implement a custom owner loop
 

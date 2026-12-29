@@ -46,7 +46,9 @@ pub use types::{
     WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 #[cfg(feature = "test-support")]
-pub use types::{DriverCommand, ForkSource, GenerationTarget, PendingGeneration, SessionImport};
+pub use types::{
+    CloseTarget, DriverCommand, ForkSource, GenerationTarget, PendingGeneration, SessionImport,
+};
 pub use types::{DriverSpeechStream, SessionMigrationError, SessionPublication, SpeechEvent};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
@@ -259,7 +261,7 @@ impl SavedSession {
     fn park(&self, source: &SessionLeaseGuard) -> anyhow::Result<()> {
         self.require_portable()?;
         let mut owner = self.live_owner(source)?;
-        self.registry.detach(&self.client_id, source)?;
+        self.registry.detach(&self.client_id, source, || false)?;
         owner.revision = None;
         Ok(())
     }
@@ -1333,6 +1335,42 @@ impl EngineDriver {
             )?
     }
 
+    /// Keep the binding live until its worker validates the observed turn.
+    /// The worker owns the lease through detachment and close.
+    pub(crate) async fn close_session_at_version(
+        &self,
+        registry: SessionRegistry,
+        client_id: String,
+        source: SessionLeaseGuard,
+        expected: nxrt_engine::SessionVersion,
+    ) -> anyhow::Result<()> {
+        self.validate_session_binding(source.binding())?;
+        let placement = source.placement();
+        let accounting = self
+            .workers
+            .worker(placement.worker)?
+            .session_close_accounting();
+        let (response, rx) = oneshot::channel();
+        self.session_commands(placement)?
+            .send(DriverCommand::CloseSession {
+                target: CloseTarget::AtVersion {
+                    source,
+                    registry,
+                    client_id,
+                    expected,
+                },
+                accounting,
+                response,
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("worker stopped before accepting close. Check session placement")
+            })?;
+        rx.await.context(
+            "worker stopped before confirming close. Reconcile the session before retrying",
+        )?
+    }
+
     fn lease_session(
         &self,
         registry: &crate::session::SessionRegistry,
@@ -1471,7 +1509,7 @@ impl EngineDriver {
             // Close retains the lease until the old owner has finished.
             point.0.park(&source)?;
             permit.send(DriverCommand::CloseSession {
-                lease: source,
+                target: CloseTarget::Detached(SessionRetirement(source)),
                 accounting,
                 response,
             });
@@ -1733,8 +1771,7 @@ impl EngineDriver {
             }
             .into());
         }
-        let SessionRetirement(lease) = retirement;
-        let session = lease.placement();
+        let session = retirement.placement();
         let accounting = self
             .workers
             .worker(session.worker)?
@@ -1742,7 +1779,7 @@ impl EngineDriver {
         let (response, rx) = tokio::sync::oneshot::channel();
         let commands = self.session_commands(session)?;
         let command = DriverCommand::CloseSession {
-            lease,
+            target: CloseTarget::Detached(retirement),
             accounting,
             response,
         };

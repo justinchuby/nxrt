@@ -246,6 +246,7 @@ CASES = {
         "driver::tests::admission_tests::version::migratable_slots_fork_move_and_survive_owner_exit",
         "driver::tests::admission_tests::reload::pinned_history_survives_parking_and_last_worker_failure",
         "driver::tests::admission_tests::version::transfer_receipt_precedes_an_edit_during_source_retirement",
+        "driver::tests::admission_tests::version::versioned_close_disconnect_respects_the_detach_boundary",
         "driver::tests::admission_tests::version::workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input",
         "driver::tests::admission_tests::version::workflow_versions_reject_colliding_owners_and_delayed_turns",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",

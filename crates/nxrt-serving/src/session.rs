@@ -394,11 +394,17 @@ impl SessionRegistry {
         Ok(inner)
     }
 
-    /// Detach only the exact placement protected by this transfer lease.
-    pub(crate) fn detach(&self, client_id: &str, source: &SessionLeaseGuard) -> anyhow::Result<()> {
+    /// Decide cancellation and remove the leased placement under one lock.
+    pub(crate) fn detach(
+        &self,
+        client_id: &str,
+        source: &SessionLeaseGuard,
+        cancelled: impl FnOnce() -> bool,
+    ) -> anyhow::Result<()> {
         self.validate_source(source)?;
         let mut inner = self.lock()?;
         inner.transfer_entry(client_id, source)?;
+        anyhow::ensure!(!cancelled(), "close cancelled before detaching session");
         inner.unbind(client_id);
         Ok(())
     }

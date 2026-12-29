@@ -265,6 +265,18 @@ pub enum SessionImport {
     Fork(crate::session::PendingBinding),
 }
 
+/// A detached owner must retire even after disconnect. A caller asking
+/// to discard an observed turn has no such authority until validation.
+pub enum CloseTarget {
+    Detached(SessionRetirement),
+    AtVersion {
+        source: SessionLeaseGuard,
+        registry: SessionRegistry,
+        client_id: String,
+        expected: nxrt_engine::SessionVersion,
+    },
+}
+
 /// The source remains alive through the final decision. A saved cut owns
 /// no lease and never requires a lookup by a potentially recycled name.
 pub enum ForkSource {
@@ -333,7 +345,7 @@ pub enum DriverCommand {
         response: oneshot::Sender<anyhow::Result<nxrt_engine::SessionVersion>>,
     },
     CloseSession {
-        lease: SessionLeaseGuard,
+        target: CloseTarget,
         accounting: SessionCloseAccounting,
         response: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },

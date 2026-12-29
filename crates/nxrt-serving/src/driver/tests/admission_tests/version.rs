@@ -91,6 +91,58 @@ async fn workflow_versions_reject_colliding_owners_and_delayed_turns() -> anyhow
 }
 
 #[tokio::test]
+async fn versioned_close_disconnect_respects_the_detach_boundary() -> anyhow::Result<()> {
+    for driver in [portable_decoder(1)?, portable_driver(1)?] {
+        let sessions = SessionRegistry::new(1);
+        let owner = driver
+            .register_session(&sessions, "discard".into(), None, None)
+            .await?
+            .binding;
+        let acquire = || sessions.acquire(owner.clone(), "discard");
+        let stamp = driver.session_version(&acquire()?).await?;
+        let close = |registry| {
+            driver.close_session_at_version(
+                registry,
+                "discard".into(),
+                acquire().unwrap(),
+                stamp.clone(),
+            )
+        };
+        let error = close(SessionRegistry::new(1)).await.unwrap_err();
+        assert!(error.to_string().contains("another registry"), "{error:#}");
+        for cancel in [true, false] {
+            let release = block_worker(&driver).await;
+            let mut pending = Box::pin(close(sessions.clone()));
+            tokio::select! {
+                biased;
+                done = &mut pending => panic!("blocked owner replied {done:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(acquire().is_err());
+            let mut reply = Some(pending);
+            if cancel {
+                drop(reply.take());
+            }
+            release.send(()).unwrap();
+            wait_for_prior_commands(&driver).await;
+            // Losing the reply after detachment cannot undo retirement.
+            drop(reply);
+            assert_eq!(sessions.leases().held(), 0);
+            assert_eq!(sessions.inspect_placement("discard")?.is_some(), cancel);
+            assert_eq!(
+                driver.worker_statuses()[0].worker.live_sessions,
+                usize::from(cancel)
+            );
+            if cancel {
+                assert_eq!(driver.session_version(&acquire()?).await?, stamp);
+            }
+        }
+        driver.shutdown();
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn transfer_receipt_precedes_an_edit_during_source_retirement() -> anyhow::Result<()> {
     for driver in [portable_decoder(2)?, portable_driver(2)?] {
         let sessions = SessionRegistry::new(2);
