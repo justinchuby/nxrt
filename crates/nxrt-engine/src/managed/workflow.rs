@@ -556,6 +556,8 @@ impl ManagedWorkflow {
     ///
     /// Turn numbers, output cursors and advisory caches are run-local.
     /// To retain another writer, fork first and hand off the child.
+    /// To commit the move with the first successful consumer turn, use
+    /// [WorkflowAttempt::advance_handoff] or [WorkflowAttempt::advance_migrated].
     pub fn plan_handoff<'a>(
         &'a self,
         state: &'a mut ManagedWorkflowState,

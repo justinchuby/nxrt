@@ -614,6 +614,14 @@ at turn zero. In the [packaged pair](../../../crates/nxrt-engine/tests/state_kv_
 the mock device must see no seed, stage, read or offer at selection. On
 the next turn expect one extra seed only if a later turn displaced the pair.
 
+The [two-program package tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/transfer.rs)
+stage a consumer forward before transferring the writer. Cancel after
+inspection, publish a local prefix without the switch, then switch and
+compare both histories and the aggregate output with a serial branch.
+Reject a denied branch and a 39-byte budget before exporting any pages.
+At 40 bytes, fail the consumer read after import, reclaim its pages
+and retry from the original producer.
+
 The cold restart test saves an authorized cut, drops the program, moves
 the archive and starts a separate process with a paged owner. Check the
 next output and both slot histories. Reject a wrong deployment, slot,

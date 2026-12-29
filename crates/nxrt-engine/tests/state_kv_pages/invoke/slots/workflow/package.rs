@@ -1390,6 +1390,9 @@ mod bundle;
 #[path = "package/mixed.rs"]
 mod mixed;
 
+#[path = "package/transfer.rs"]
+mod transfer;
+
 #[test]
 fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyhow::Result<()> {
     // Simulate a host mistakenly reusing the same deployment digest.

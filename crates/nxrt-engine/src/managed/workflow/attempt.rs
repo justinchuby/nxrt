@@ -90,6 +90,32 @@ impl WorkflowAttempt<'_> {
         self.advance_inner(program, inputs, None)
     }
 
+    /// Run the first turn of a different program using only shared committed
+    /// payloads. [ManagedWorkflow::plan_handoff] defines the contracts the
+    /// caller must verify. Both programs must allow branching. The destination
+    /// starts its own turn count and output cursors. Publishing a prefix that
+    /// includes the move retires the source's execution and replay rights.
+    /// Use [Self::advance_migrated] to allow copies across owners or scopes.
+    pub fn advance_handoff(
+        self,
+        destination: &mut ManagedWorkflow,
+        inputs: PipelineTensors,
+    ) -> Result<Self> {
+        self.advance_inner(destination, inputs, Some(Transfer::Handoff))
+    }
+
+    /// Like [Self::advance_handoff], with the explicit Host copy budget and
+    /// lossless owner migration of [ManagedWorkflow::plan_migration]. The
+    /// caller still vouches for the semantics of the two different programs.
+    pub fn advance_migrated(
+        self,
+        destination: &mut ManagedWorkflow,
+        inputs: PipelineTensors,
+        max_host_bytes: u64,
+    ) -> Result<Self> {
+        self.advance_inner(destination, inputs, Some(Transfer::Migrate(max_host_bytes)))
+    }
+
     /// Resume on another load of the same package and execute its first
     /// turn privately. [ManagedWorkflow::plan_resume] defines identity,
     /// authorization and the copy budget for this move. No files are written.
@@ -103,14 +129,14 @@ impl WorkflowAttempt<'_> {
         inputs: PipelineTensors,
         max_host_bytes: u64,
     ) -> Result<Self> {
-        self.advance_inner(destination, inputs, Some(max_host_bytes))
+        self.advance_inner(destination, inputs, Some(Transfer::Resume(max_host_bytes)))
     }
 
     fn advance_inner(
         mut self,
         program: &mut ManagedWorkflow,
         inputs: PipelineTensors,
-        resume_budget: Option<u64>,
+        transfer: Option<Transfer>,
     ) -> Result<Self> {
         ensure!(
             self.turns() < self.limit.get(),
@@ -125,10 +151,18 @@ impl WorkflowAttempt<'_> {
             Some(last) => (&mut last.state, last.crossed_owner),
             None => (&mut *self.parent, false),
         };
-        let mut state = match resume_budget {
-            Some(limit) => {
-                let (_, staged) = program.plan_resume(source, limit)?.stage()?;
-                staged
+        let mut state = match transfer {
+            Some(mode) => {
+                // Even the first private turn can be inspected and discarded.
+                // An immediate move into a non-branchable program is weaker.
+                program.graphs.policy.require_branch()?;
+                let plan = program.plan_transfer(source, mode)?;
+                ensure!(
+                    !matches!(mode, Transfer::Handoff) || plan.host_copy_bytes() == 0,
+                    "handoff requires {} Host payload bytes, share the allocation scope or use advance_migrated with an explicit budget",
+                    plan.host_copy_bytes()
+                );
+                plan.stage()?.1
             }
             None => program.fork(source)?,
         };
@@ -142,7 +176,7 @@ impl WorkflowAttempt<'_> {
         self.turns.push(Turn {
             state,
             outputs,
-            crossed_owner: crossed_owner || resume_budget.is_some(),
+            crossed_owner: crossed_owner || transfer.is_some(),
         });
         Ok(self)
     }
