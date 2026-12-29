@@ -88,6 +88,18 @@ impl WorkflowAttempt<'_> {
         self.cuts.iter().map(|cut| cut.turn)
     }
 
+    /// Release earlier workers where `keep` returns false. The predicate
+    /// visits only retained turns before the tip in ascending order.
+    /// Keep all provisional outputs for ordered delivery on publication.
+    /// Neither the attempt limit nor the tip's ownership history changes.
+    pub fn retain_turns(mut self, mut keep: impl FnMut(NonZeroUsize) -> bool) -> Result<Self> {
+        self.check_active()?;
+        let tip = self.turns();
+        self.cuts
+            .retain(|cut| cut.turn.get() == tip || keep(cut.turn));
+        Ok(self)
+    }
+
     /// Find the latest complete worker at or before `requested`. Zero
     /// denotes the unchanged parent, which can be selected by rewind only.
     pub fn latest_retained_at_or_before(&self, requested: usize) -> Result<usize> {

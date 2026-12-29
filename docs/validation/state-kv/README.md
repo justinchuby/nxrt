@@ -619,7 +619,10 @@ queued fork must release both placement and pending name capacity.
 The [sparse invocation test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
 checks all eight choices of intermediate boundaries over four calls
 against serial execution on dense, paged and mixed tensor/row paths.
-Verify both slots when only one changed between imports. Reject a skipped
+Repeat with all 27 combinations of skipping, pruning or keeping the first
+three calls. Check every requested step, including unavailable ones.
+Release two imported snapshots and reuse both credits on the next call
+without a new writer. Verify both slots when only one changed between imports. Reject a skipped
 cut without publishing and return page counts to baseline. The
 [fixed bundle test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 rolls three calls under a zero snapshot budget and rejects a fourth.
@@ -631,7 +634,11 @@ draw and RNG. [Keep only workers 2 and 4](../../genai/AUTHORING_GUIDE.md#retain-
 Compare available Host capacity with four retained workers at identical
 output count. Both paged runs use four live pages. Verify every accepted
 output and the next turn, reject a missing cut, replay a replacement
-suffix and preserve the destination after a private move.
+suffix and preserve the destination after a private move. Then exhaust
+Host headroom and [release workers after scoring](../../genai/AUTHORING_GUIDE.md#release-workers-after-scoring).
+Check the next grant, LSTM state, pending draw, RNG and both KV histories.
+Release the intermediate owner on a round trip before publishing and
+reject promotion under the old lineage.
 
 [Independent checkpoint forks](../../genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker)
 must work after the source closes or exhausts its Host budget. Verify

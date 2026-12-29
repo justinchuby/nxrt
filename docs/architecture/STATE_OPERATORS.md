@@ -2037,6 +2037,17 @@ Release unrelated intermediate versions. This count excludes
 the base, current bundle, per-step outputs and temporary execution memory.
 The invocation limit still applies. Exceeding either limit aborts the attempt.
 
+When [releasing earlier choices](../STATEFUL_INFERENCE.md#release-earlier-choices-under-memory-pressure),
+each change describes the slot version visible after the preceding
+change through the recorded step. Keep a version if a surviving step
+sees it. For each surviving prefix also keep its first subsequent full
+version, even if no remaining step can select that version directly.
+The tip supplies any prefix with no later replacement. In the example
+above, dropping the 4-row output cannot release A's 4-row anchor while
+the 3-row result remains selectable. Dropping both returns the snapshot
+credit. `slot_retention()` measures actual pinned backing beyond the base
+and tip, excluding output tensors and recovery records.
+
 The FP32 page store checks the full interval under the same cache loan as
 the fork. A missing row, failed fork or cancelled writer discards all
 private work. Each slot must reach the same selected invocation before

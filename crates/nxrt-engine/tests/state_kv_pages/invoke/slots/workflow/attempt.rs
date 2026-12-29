@@ -857,6 +857,67 @@ fn sparse_workflow_keeps_all_outputs_and_only_selected_workers() -> anyhow::Resu
 }
 
 #[test]
+fn pruning_workflow_workers_refunds_headroom_and_preserves_outputs() -> anyhow::Result<()> {
+    use nxrt_engine::{ProcessorAllocationRole, managed::SlotScope};
+
+    let store = pool(32)?;
+    for paged in [false, true] {
+        let owner = if paged {
+            KvOwner::with_store(12.try_into()?, Arc::new(store.clone()))
+        } else {
+            KvOwner::dense(12.try_into()?)
+        };
+        let budget = 8_u64 * 1024 * 1024;
+        let scope = ProcessorAllocationScope::standalone(budget);
+        let mut program = bind_program(&owner, &spec()?, scope.clone())?;
+        let mut state = program.start(&[])?;
+        let mut attempt = program.attempt(&mut state, 4.try_into()?, GenerationControl::new())?;
+        for x in [1., 2., 4., 8.] {
+            attempt = attempt.advance(&mut program, step_inputs(Some(x), 1)?)?;
+        }
+        let full = attempt.slot_retention(SlotScope::All)?;
+        assert_eq!(full.additional_bytes(), if paged { 0 } else { 192 });
+        let held = hold_headroom(&scope, budget);
+        let claim = || scope.reserve_external(1, ProcessorAllocationRole::Scratch);
+        assert!(claim().is_err());
+        let mut seen = Vec::new();
+        let attempt = attempt.retain_turns(|turn| {
+            seen.push(turn.get());
+            turn.get() == 2
+        })?;
+        assert_eq!(seen, [1, 2, 3]);
+        assert!(attempt.retained_turns().map(|t| t.get()).eq([2, 4]));
+        assert_eq!(attempt.latest_retained_at_or_before(3)?, 2);
+        assert_eq!(
+            words(attempt.inspect(3.try_into()?, "preview_draw")?.bytes),
+            BLOCKS[3]
+        );
+        let smaller = attempt.slot_retention(SlotScope::All)?;
+        assert_eq!(smaller.live, full.live);
+        assert_eq!(smaller.additional_bytes(), if paged { 0 } else { 64 });
+        // The paged KV shares all backing. Releasing recurrent workers
+        // still makes room for a new grant with no change to the budget.
+        drop(claim()?);
+        drop(held);
+        let attempt = attempt
+            .rewind(2)?
+            .advance(&mut program, step_inputs(Some(5.), 1)?)?
+            .retain_turns(|_| false)?;
+        assert_eq!(attempt.latest_retained_at_or_before(2)?, 0);
+        let outputs = attempt.publish(3.try_into()?)?;
+        assert_eq!(outputs.len(), 3);
+        for (i, output) in outputs.iter().enumerate() {
+            check_output(output, &[1., 2., 5.][..=i], i + 1)?;
+        }
+        history(&state, &[1., 3., 8.])?;
+        let next = program.run_tensors(&mut state, step_inputs(Some(7.), 1)?)?;
+        check_output(&next, &[1., 2., 5., 7.], 4)?;
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyhow::Result<()> {
     let store = pool(32)?;
     let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
@@ -906,6 +967,16 @@ fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyho
             .advance_replacing_tip(&mut p, step_inputs(None, 1)?)
             .is_err()
     );
+    let control = GenerationControl::new();
+    let attempt = staged(&mut p, &mut state, control.clone())?;
+    assert!(control.cancel());
+    assert!(
+        attempt
+            .retain_turns(|_| panic!("cancelled decision"))
+            .is_err()
+    );
+    assert_eq!(state.turn(), 0);
+    assert_eq!(store.live_page_counts()?, (0, 0));
     let control = GenerationControl::new();
     let attempt = staged(&mut p, &mut state, control.clone())?;
     assert!(control.cancel());
@@ -1232,11 +1303,14 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
     // old lineage or promotion rights.
     let mut branch = a.fork_for_promotion(&parent)?;
     let before = a.checkpoint(&branch)?;
-    let out = a
+    let round_trip = a
         .attempt(&mut branch, two, GenerationControl::new())?
         .advance_resumed(&mut b, step_inputs(Some(3.), 1)?, 4096)?
-        .advance_resumed(&mut a, step_inputs(Some(4.), 1)?, 4096)?
-        .publish(two)?;
+        .advance_resumed(&mut a, step_inputs(Some(4.), 1)?, 4096)?;
+    assert!(pb.live_page_counts()?.0 > 0);
+    let round_trip = round_trip.retain_turns(|_| false)?;
+    assert_eq!(pb.live_page_counts()?, (0, 0));
+    let out = round_trip.publish(two)?;
     assert_eq!(branch.turn(), 4);
     check_output(&out[0], &[1., 2., 3.], 3)?;
     check_output(&out[1], &[1., 2., 3., 4.], 4)?;
