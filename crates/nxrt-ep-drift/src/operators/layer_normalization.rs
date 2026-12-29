@@ -1767,8 +1767,108 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+pub(crate) fn row_affine(channels: i32, scale: [i32; 4], bias: Option<[i32; 4]>) -> bool {
+    let shared = |v| v == [1; 4] || v == [1, 1, 1, channels];
+    (128..=4096).contains(&channels)
+        && channels % 4 == 0
+        && shared(scale)
+        && bias.is_none_or(shared)
+}
+
+pub(crate) fn row_source(
+    height: i32,
+    channels: i32,
+    epsilon: f32,
+    scale: [i32; 4],
+    bias: Option<[i32; 4]>,
+) -> String {
+    let read = |name: &str, shape| {
+        if shape == [1; 4] {
+            format!("ucl::Init<float4>(args.{name}.Read(0, 0, 0).x)")
+        } else {
+            format!("args.{name}.Read(0, 0, slice)")
+        }
+    };
+    let gain = read("gain", scale);
+    let add = bias
+        .map(|shape| format!("result += {};", read("bias", shape)))
+        .unwrap_or_default();
+    // Retain centered variance even for nearly constant rows. No activation
+    // or row statistic crosses a dispatch boundary. Subtract the residual
+    // mean separately so it survives when the offset dwarfs the variation.
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  #pragma clang fp reassociate(off)
+  #pragma clang fp contract(off)
+  int lane = ucl::GetLocalId<0>();
+  int x = ucl::GetGlobalId<1>();
+  int plane = ucl::GetGlobalId<2>();
+  int y = plane % {height};
+  int b = plane / {height};
+  float4 sum = ucl::Init<float4>(0.0f);
+  for (int slice = lane; slice < {slices}; slice += 32) {{
+    sum += args.src.Read(x, y, slice, b);
+  }}
+  float mean = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w) / float({channels});
+  float4 residual = ucl::Init<float4>(0.0f);
+  float4 ss = ucl::Init<float4>(0.0f);
+  for (int slice = lane; slice < {slices}; slice += 32) {{
+    float4 d = args.src.Read(x, y, slice, b) - ucl::Init<float4>(mean);
+    residual += d;
+    ss += d * d;
+  }}
+  float correction = ucl::SubGroupReduceAdd(residual.x + residual.y + residual.z + residual.w) / float({channels});
+  float variance = ucl::SubGroupReduceAdd(ss.x + ss.y + ss.z + ss.w) / float({channels}) - correction * correction;
+  if (variance < 0.0f) variance = 0.0f;
+  float dev = sqrt(variance + ucl::Reinterpret<uint, float>({eps}u));
+  for (int slice = lane; slice < {slices}; slice += 32) {{
+    float4 d = args.src.Read(x, y, slice, b) - ucl::Init<float4>(mean);
+    d -= ucl::Init<float4>(correction);
+    float4 result = (d / ucl::Init<float4>(dev)) * {gain};
+    {add}
+    args.output.Write(result, x, y, slice, b);
+  }}
+}}
+"#,
+        slices = channels / 4,
+        eps = epsilon.to_bits()
+    )
+}
+
+fn fp32_rows(kind: &Kind, g: &Descriptor) -> bool {
+    matches!(kind, Kind::Layer)
+        && g.storage == 0
+        && g.stash == 0
+        && g.scale_storage == 0
+        && g.flags & !1 == 0
+        && g.swish.is_none()
+        && row_affine(g.columns, g.scale, (g.flags & 1 != 0).then_some(g.bias))
+}
+
 fn compile(api: &Api, kind: &Kind, g: &Descriptor) -> Result<crate::drift::HostExecutable> {
     let mut builder = Builder::new(api)?;
+    if builder.supports_subgroup() && builder.max_workgroup_x() >= 32 && fp32_rows(kind, g) {
+        let shape = [1, 1, g.rows, g.columns];
+        let mut ports = vec![
+            (c"src", builder.float_input(shape)?),
+            (c"gain", builder.float_input(g.scale)?),
+        ];
+        let bias = g.flags & 1 != 0;
+        if bias {
+            ports.push((c"bias", builder.float_input(g.bias)?));
+        }
+        let source = row_source(
+            1,
+            g.columns,
+            f32::from_bits(g.epsilon_bits),
+            g.scale,
+            bias.then_some(g.bias),
+        );
+        let y =
+            builder.named_shader_workgroup(ports, shape, [32, g.rows, 1], [32, 1, 1], &source)?;
+        return builder.finish(&[y]);
+    }
     if builder.supports_subgroup()
         && (g.storage == 1 || builder.supports_tensor_ops())
         && let Some(params) = packed_affine(kind, g)
@@ -1940,6 +2040,47 @@ fn normalization_metadata_preserves_optional_statistic_slots() {
         );
     }
     assert!(spec.output_shapes(&[2]).is_err());
+}
+
+#[test]
+fn fp32_row_affine_requires_complete_vectors_and_private_statistics() {
+    for (width, eligible) in [
+        (124, false),
+        (128, true),
+        (130, false),
+        (132, true),
+        (4096, true),
+        (4100, false),
+    ] {
+        let vector = [1, 1, 1, width];
+        assert_eq!(row_affine(width, vector, None), eligible);
+        assert_eq!(row_affine(width, vector, Some(vector)), eligible);
+        assert_eq!(row_affine(width, [1; 4], None), eligible);
+        assert_eq!(row_affine(width, vector, Some([1; 4])), eligible);
+        assert!(!row_affine(width, vector, Some([1, 1, 2, width])));
+        assert!(!row_affine(width, [1, 1, 1, width - 1], None));
+    }
+    let mut g = Descriptor {
+        input: [1, 2, 3, 320],
+        scale: [1, 1, 1, 320],
+        bias: [1, 1, 1, 320],
+        rows: 6,
+        columns: 320,
+        storage: 0,
+        flags: 0,
+        epsilon_bits: 1e-5f32.to_bits(),
+        stash: 0,
+        scale_storage: 0,
+        swish: None,
+        stat_storage: 0,
+    };
+    for flags in 0..8 {
+        g.flags = flags;
+        assert_eq!(fp32_rows(&Kind::Layer, &g), flags < 2);
+    }
+    g.flags = 0;
+    g.storage = 1;
+    assert!(!fp32_rows(&Kind::Layer, &g));
 }
 
 #[test]
