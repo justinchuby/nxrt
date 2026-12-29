@@ -235,6 +235,9 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
 internal fun Models(lifecycle: Lifecycle) {
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val vision = remember {
+        HubArtifact(context.assets.open("mobilenet.json").bufferedReader().use { it.readText() }, 16_000_000)
+    }
     val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
@@ -385,6 +388,9 @@ internal fun Models(lifecycle: Lifecycle) {
                     refresh()
                 }
             }, enabled = idle) { Text("Delete from Models") }
+            if (slot.source == vision.url.toString()) {
+                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, ::start) }
+            }
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {
                 Text("Source IR ${it.irVersion} · opset ${it.defaultOpset.takeIf { v -> v > 0 } ?: "unknown"}")
@@ -464,6 +470,9 @@ internal fun Models(lifecycle: Lifecycle) {
                 Button({ start { refresh(library.install(selected, null)) } }, enabled = idle) { Text("Install model") }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }
             }
+            Text("Photo classification", style = MaterialTheme.typography.titleMedium)
+            Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
+            Button({ start { refresh(library.install(vision, null)) } }, enabled = idle) { Text("Download MobileNetV2") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX") }
         }
     }

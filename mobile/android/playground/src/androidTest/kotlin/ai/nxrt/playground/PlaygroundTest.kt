@@ -77,6 +77,25 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun vision() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Download MobileNetV2").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText("Download MobileNetV2").performScrollTo().performClick()
+        waitForText("Try sample photo", 75000)
+        ui.onNodeWithText("Try sample photo").performScrollTo().performClick()
+        ui.waitUntil(30000) { ui.onAllNodesWithContentDescription("Center crop").fetchSemanticsNodes().isNotEmpty() }
+        val cats = ui.onAllNodes(hasText("tabby", substring = true) or hasText("cat ·", substring = true))
+            .fetchSemanticsNodes()
+        ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
+        waitForText("Download MobileNetV2")
+        check(cats.isNotEmpty())
+    }
+
     @Test fun publicModel() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         fun click(text: String) {

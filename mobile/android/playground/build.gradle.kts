@@ -31,6 +31,8 @@ val copyFixture by tasks.registering(Sync::class) {
     from("../../native/accumulator.onnx.textproto")
     from("../../native/history.onnx.textproto")
     from("../../catalog/mnist.json")
+    from("../../catalog/mobilenet.json", "../../catalog/synset.txt",
+         "../../catalog/chelsea.png", "../../catalog/ONNX-Models-LICENSE.txt")
     into(layout.buildDirectory.dir("fixture"))
 }
 tasks.named("preBuild") { dependsOn(copyFixture) }
