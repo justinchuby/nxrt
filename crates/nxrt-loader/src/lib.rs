@@ -49,6 +49,8 @@ use crate::graph_builder::{BuiltGraph, FunctionLoading};
 pub mod archive;
 mod package_graphs;
 pub use package_graphs::{PackageGraphs, PackageMembers, PackageRoot};
+mod ir_version;
+pub use ir_version::upgrade_ir;
 mod graph_keyed_weights;
 pub use graph_keyed_weights::bind_graph_keyed_weights;
 
@@ -560,8 +562,9 @@ fn build_decoded(
 
 /// Lower a private execution graph without changing a source-preserving IR.
 ///
-/// Pre-IR-4 initializer inputs are immutable, not runtime feeds. Missing output
-/// slots retain their positions as anonymous scratch values when followed by a
+/// All scopes use DEFAULT_IR_VERSION before provider selection. This never
+/// selects a target opset. Pre-IR-4 initializer inputs are immutable.
+/// Missing output slots retain their positions as anonymous scratch values when followed by a
 /// present output; absent trailing outputs do not require kernel buffers.
 /// Newly introduced scratch metadata is inferred, never copied from another slot.
 pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError> {
@@ -574,16 +577,6 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
 fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, LoaderError> {
     fn lower(graph: &mut Graph) -> Result<bool, LoaderError> {
         let mut changed = false;
-        if graph.ir_version.is_some_and(|version| version < 4) {
-            let inputs: Vec<_> = graph
-                .inputs()
-                .iter()
-                .copied()
-                .filter(|value| !graph.is_initializer(*value))
-                .collect();
-            changed |= inputs.len() != graph.inputs().len();
-            graph.set_inputs(inputs);
-        }
         let nodes: Vec<_> = graph.nodes().keys().collect();
         for id in nodes {
             let node = graph.node(id);
@@ -638,14 +631,12 @@ fn prepare_graph_for_execution_without_infer(graph: &mut Graph) -> Result<bool, 
         for body in graph.subgraph_values_mut() {
             changed |= lower(body)?;
         }
-        if changed && graph.ir_version.is_some_and(|version| version < 4) {
-            graph.ir_version = Some(4);
-        }
         Ok(changed)
     }
 
     validate_einsum_nodes_with_policy(graph, EinsumValidationPolicy::NativeRuntime)?;
-    lower(graph)
+    let signature_changed = ir_version::prepare(graph)?;
+    Ok(lower(graph)? || signature_changed)
 }
 
 fn build_source_ir_from_bytes_with_weights(

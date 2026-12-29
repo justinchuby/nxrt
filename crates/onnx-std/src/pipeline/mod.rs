@@ -53,7 +53,7 @@ pub struct CurrentOpset {
 }
 
 /// Convert a private copy of `source` as [`require_current_opset`] does.
-/// Also upgrade supported, explicitly versioned inference IR on this copy.
+/// Preserve IR. The loader already normalized it for execution.
 /// `None` means no executable scope needs conversion.
 pub fn current_opset(source: &Graph) -> std::result::Result<Option<CurrentOpset>, ConvertError> {
     current_domain(source, OpsetDomain::Standard)
@@ -94,20 +94,8 @@ pub fn current_domain(
             diagnostics: report.diagnostics(),
         });
     }
-    // Run adapters with the source semantics first. They may have introduced
-    // initializer inputs required by IR 3. Normalize those too, before
-    // restoring unreachable declarations retained for export.
-    let target = nxrt_loader::DEFAULT_IR_VERSION;
-    let mut graph = match (candidate, input.ir_version) {
-        (candidate, Some(version)) if (3..target).contains(&version) => {
-            let mut graph = candidate.unwrap_or_else(|| input.clone());
-            upgrade_scope(&mut graph, version, target).map_err(|error| ConvertError::Rejected {
-                diagnostics: error.to_string(),
-            })?;
-            graph
-        }
-        (Some(graph), _) => graph,
-        (None, _) => return Ok(None),
+    let Some(mut graph) = candidate else {
+        return Ok(None);
     };
     let origins = report
         .changed_nodes
@@ -256,19 +244,8 @@ impl<'a> GraphPipeline<'a> {
     /// Upgrade the in-memory inference graph. No opset is inferred for an
     /// unversioned graph. Old immutable initializer inputs stay immutable.
     pub fn upgrade_ir(mut self, target: i64) -> Result<Self> {
-        let source = self
-            .graph
-            .ir_version
-            .ok_or_else(|| Incompatible("missing source IR version".into()))?;
-        let supported = nxrt_loader::DEFAULT_IR_VERSION;
-        if source < 3 || target < source || target > supported {
-            return Err(Incompatible(format!(
-                "unsupported IR upgrade {source} to {target}, expected 3 <= source <= target <= {supported}"
-            )));
-        }
-        if source != target {
-            upgrade_scope(self.graph.to_mut(), source, target)?;
-        }
+        nxrt_loader::upgrade_ir(self.graph.to_mut(), target)
+            .map_err(|error| Incompatible(error.to_string()))?;
         Ok(self)
     }
 
@@ -460,45 +437,6 @@ impl PreparedGraph<'_> {
             outputs,
         })
     }
-}
-
-fn upgrade_scope(graph: &mut Graph, source: i64, target: i64) -> Result<()> {
-    if graph.ir_version.is_some_and(|v| v != source) {
-        return Err(Incompatible(format!(
-            "nested IR {:?} differs from parent {source}",
-            graph.ir_version
-        )));
-    }
-    if source < 4 && target >= 4 {
-        let constants = graph
-            .inputs()
-            .iter()
-            .copied()
-            .filter(|v| graph.is_initializer(*v))
-            .collect::<HashSet<_>>();
-        graph.retain_inputs(|v| !constants.contains(&v));
-    }
-    for mut n in graph.nodes_mut() {
-        for attr in n.attributes_mut().values_mut() {
-            match attr {
-                Attribute::Graph(child) => upgrade_scope(child, source, target)?,
-                Attribute::Graphs(children) => {
-                    for child in children {
-                        upgrade_scope(child, source, target)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for body in graph.subgraph_values_mut() {
-        upgrade_scope(body, source, target)?;
-    }
-    for f in graph.model_functions.values_mut() {
-        upgrade_scope(&mut f.body, source, target)?;
-    }
-    graph.ir_version = Some(target);
-    Ok(())
 }
 
 /// Whether this scope or a nested definition uses the given domain.
