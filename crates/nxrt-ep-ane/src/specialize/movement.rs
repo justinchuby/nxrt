@@ -164,6 +164,69 @@ pub(super) fn video_pad(g: &Source, b: &Builder, pad: &Node, x: &Tensor) -> Resu
     Ok(b.reshape(&padded, [n, c, (d + front + back) * height, width])?)
 }
 
+// Contiguous row indices reduce to one slice or a padded addition.
+// Keep signed indices exact without allocating a row-by-update selector.
+pub(super) fn constant_rows(
+    g: &Source,
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    updates: Option<&Tensor>,
+) -> Result<Tensor> {
+    let data = input(n, 0)?;
+    let indices = input(n, 1)?;
+    let [count, 1] = dims(g, indices)?[..] else {
+        return Err("expected a column of constant row indices".into());
+    };
+    let [rows, tail @ ..] = x.shape() else {
+        return Err("expected an outer row axis".into());
+    };
+    if g.value(data).dtype() != DataType::Float32 || x.shape() != dims(g, data)? {
+        return Err("expected untiled FP32 rows".into());
+    }
+    let mut ids = fixed_indices(g, indices, *rows)?;
+    let start = ids.next().ok_or("empty row indices")??;
+    for (offset, id) in ids.enumerate() {
+        if id? != start + offset + 1 {
+            return Err("expected consecutive constant row indices".into());
+        }
+    }
+    let mut shape = x.shape().to_vec();
+    shape[0] = count;
+    if let Some(updates) = updates {
+        if n.inputs().len() != 3
+            || n.attributes.len() != 1
+            || n.attr("reduction").and_then(|a| a.as_str()) != Some("add")
+            || g.value(input(n, 2)?).dtype() != DataType::Float32
+            || updates.shape() != dims(g, input(n, 2)?)?
+            || updates.shape() != shape
+        {
+            return Err("expected matching FP32 rows for additive ScatterND".into());
+        }
+        let width = nxrt_ir::checked_numel(tail).ok_or("ScatterND row size overflow")?;
+        let padded = pad_planes(
+            b,
+            updates,
+            [1, 1, count, width],
+            [start, rows - start - count],
+            ane::PadFillMode::Constant,
+            0.,
+        )?;
+        return Ok(b.addition(x, &reshape(b, &padded, x.shape())?)?);
+    }
+    if n.inputs().len() != 2
+        || !n
+            .attributes
+            .iter()
+            .all(|(k, v)| k == "batch_dims" && v.as_int() == Some(0))
+    {
+        return Err("constant GatherND requires batch_dims=0".into());
+    }
+    let mut begin = vec![0; shape.len()];
+    begin[0] = start;
+    Ok(b.slice(x, begin, shape)?)
+}
+
 struct Bounds {
     start: Vec<usize>,
     end: Vec<usize>,
@@ -259,7 +322,36 @@ pub(super) fn channel_range(
 }
 
 pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
-    if x.shape() != dims(g, input(n, 0)?)? {
+    let source = dims(g, input(n, 0)?)?;
+    if let [batch, channels, frames, height, width] = source[..]
+        && dense_video_shape(&source).is_some_and(|s| s == x.shape())
+    {
+        let spec = bounds(g, n, &source)?;
+        if !spec.reverse.is_empty()
+            || spec.stride != [1; 5]
+            || spec.start[..2] != [0, 0]
+            || spec.end[..2] != source[..2]
+        {
+            return Err(
+                "video crop requires unit steps and complete batch and channel axes".into(),
+            );
+        }
+        let [d, h, w] = [2, 3, 4].map(|i| spec.end[i] - spec.start[i]);
+        if dims(g, n.outputs()[0].ok_or("expected video crop output")?)?
+            != [batch, channels, d, h, w]
+        {
+            return Err("video crop shape disagrees with its bounds".into());
+        }
+        let planes = batch * channels;
+        let t = b.reshape(x, [planes, frames, height, width])?;
+        let y = b.slice(
+            &t,
+            [0, spec.start[2], spec.start[3], spec.start[4]],
+            [planes, d, h, w],
+        )?;
+        return Ok(b.reshape(&y, [batch, channels, d * h, w])?);
+    }
+    if x.shape() != source {
         return Err("Slice requires an untiled input".into());
     }
     let Bounds {

@@ -373,6 +373,12 @@ Dense video feeds with extra batch axes can enter through Reshape and
 exit through a terminal Reshape. The physical surface combines leading
 batch axes and stacks frames along height while the ABI retains all axes.
 
+Video padding can feed dense patch views. A terminal unit-step Slice
+can crop frames, height and width while preserving batch and channels.
+GatherND and additive ScatterND accept constant consecutive outer rows
+with a single signed index per row. The compiler lowers these to a slice
+or a padded addition without a dense selection mask.
+
 The compiler can pack rows using additive ScatterND when destinations
 come from an exclusive Boolean prefix sum plus fixed batch offsets.
 Separate UInt16 surfaces select neighboring rows for each doubling step
@@ -401,6 +407,10 @@ the original signed IDs against a constant before any narrowing. Duplicate
 or missing matches follow the declared first/last tie policy.
 Batched ArgMax followed by GatherND still uses the
 bounded native row domain, tiling wide features without splitting that domain.
+
+Gemm can pack a single constant row from an immutable weight or bias
+table, including through an exact FP16 or BF16 widening. Singleton leading
+bias axes are accepted when they broadcast over the output.
 
 Gemm can read an immutable reshaped matrix directly from the checkpoint,
 including an exact FP16 or BF16 widening before the view.

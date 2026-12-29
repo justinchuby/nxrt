@@ -206,16 +206,27 @@ fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
         return lower::constant_shape(g, id, logical);
     }
     if logical.len() >= 5
-        && producer(g, id, "Reshape").is_ok()
-        && ((logical.len() > 5 && terminal(g, id))
-            || (logical.len() == 5
-                && !g.value(id).is_graph_output()
-                && g.uses(id)
-                    .iter()
-                    .all(|&(user, slot)| slot == 0 && g.node(user).op_type == "Conv")))
+        && let Some(producer) = g.value(id).producer()
         && let Some(shape) = dense_video_shape(&logical)
     {
-        return shape.to_vec();
+        let rank_five = logical.len() == 5;
+        let private_view = |other: &str| {
+            rank_five
+                && !g.value(id).is_graph_output()
+                && g.uses(id).iter().all(|&(user, slot)| {
+                    let kind = g.node(user).op_type.as_str();
+                    slot == 0 && (kind == "Slice" || kind == other)
+                })
+        };
+        let dense = match g.node(producer).op_type.as_str() {
+            "Pad" => private_view("Reshape"),
+            "Reshape" => private_view("Conv") || (!rank_five && terminal(g, id)),
+            "Slice" => rank_five && terminal(g, id),
+            _ => false,
+        };
+        if dense {
+            return shape.to_vec();
+        }
     }
     if implicit_batch(g, id, &logical) {
         return logical[1..].to_vec();
@@ -491,6 +502,9 @@ impl Compiler<'_> {
         let target = dims(g, out)?;
         let param = |i| ints(g, input(n, i)?);
         let op = n.op_type.as_str();
+        if op == "Pad" && target.len() == 5 {
+            return movement::video_pad(g, b, n, &x);
+        }
         if implicit_batch(g, out, &target) {
             match op {
                 "Unsqueeze" if unsqueezed_source(g, out) == Some(id) => {
@@ -535,6 +549,14 @@ impl Compiler<'_> {
             }
         }
         match op {
+            "GatherND" | "ScatterND" if g.is_constant_initializer(input(n, 1)?) => {
+                let updates = if op == "ScatterND" {
+                    Some(self.value(input(n, 2)?)?)
+                } else {
+                    None
+                };
+                movement::constant_rows(g, &self.b, n, &x, updates.as_ref())
+            }
             "GatherND"
                 if n.inputs().len() == 2
                     && n.attributes.len() == 1
@@ -1604,8 +1626,9 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
                         slot == 0
                             && (op.op_type == "Reshape"
                                 || (shape.len() == 5
-                                    && matches!(op.op_type.as_str(), "Transpose" | "Conv" | "Pad")
-                                    && op.output_values().all(|v| !live.contains(&v))))
+                                    && (op.op_type == "Pad"
+                                        || (matches!(op.op_type.as_str(), "Transpose" | "Conv")
+                                            && op.output_values().all(|v| !live.contains(&v))))))
                     }) =>
             {
                 c.b.placeholder(
