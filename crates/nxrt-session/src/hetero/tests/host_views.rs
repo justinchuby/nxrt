@@ -859,10 +859,21 @@ fn check_external_allocations(mixed: bool) {
         .unwrap();
         let session = InferenceSession::from_region_plan(regions);
         assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 3);
+        for (index, slot) in [1, 0, 1].into_iter().enumerate() {
+            let assignment = session.execution_region(index).unwrap();
+            assert_eq!(assignment.provider, providers[slot].provider.name());
+            assert_eq!(assignment.device, providers[slot].provider.device_id());
+            assert_eq!(assignment.source_nodes, Some(1));
+        }
+        assert!(session.execution_region(3).is_none());
         session
     } else {
         let session = InferenceSession::from_graph(graph).unwrap();
         assert!(session.exec.single().is_some());
+        let assignment = session.execution_region(0).unwrap();
+        assert_eq!(assignment.device, session.device_id());
+        assert_eq!(assignment.source_nodes, None);
+        assert!(session.execution_region(1).is_none());
         session
     };
     let mut run = |bindings: &mut [ExternalTensorBinding<'_>]| {

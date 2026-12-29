@@ -84,6 +84,16 @@ sealed class PlacementPolicy(val device: ExecutionDevice?) {
     class Require(device: ExecutionDevice) : PlacementPolicy(device)
 }
 
+/** Prepared provider assignment. The planning device does not prove kernel execution. */
+class ExecutionRegion internal constructor(
+    providerName: ByteArray, deviceName: ByteArray, val deviceIndex: Long, nodes: Long
+) {
+    val provider = providerName.decodeToString()
+    val device = deviceName.decodeToString()
+    /** Unavailable when the executor has no source cover. */
+    val sourceNodes = nodes.takeIf { it >= 0 }
+}
+
 /** Prepared graph placement. Region and transfer counts need a partition plan. */
 class SessionPlacement internal constructor(
     name: ByteArray, val deviceIndex: Long, val mixed: Boolean, regionCount: Long,
@@ -142,6 +152,14 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
         return Native.placement(handle)
     }
 
+    /** Read in plan order. Use index zero when placement().regions is null. */
+    fun executionRegion(index: Long): ExecutionRegion {
+        checkOwner()
+        check(handle != 0L) { "Session is closed. Read regions before closing." }
+        require(index >= 0) { "Use a nonnegative region index." }
+        return Native.region(handle, index)
+    }
+
     /** Requires opt-in at open. The snapshot survives close. */
     fun diagnostics(): SessionDiagnostics {
         checkOwner()
@@ -186,6 +204,7 @@ private object Native {
     external fun version(): ByteArray
     external fun inspect(path: ByteArray, limit: Long): ModelDeclaration
     external fun open(path: ByteArray, diagnostics: Boolean, limit: Long, device: ByteArray?, fallback: Boolean, host: Long): Long
+    external fun region(session: Long, index: Long): ExecutionRegion
     external fun placement(session: Long): SessionPlacement
     external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>

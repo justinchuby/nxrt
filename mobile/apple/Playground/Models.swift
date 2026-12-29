@@ -795,7 +795,16 @@ struct Models: View {
       }
       let plan = try await session.placement()
       let route = plan.mixed ? "Mixed devices" : "Device · \(plan.device):\(plan.deviceIndex)"
-      let detail = plan.fallbackReason.map { "\nCPU fallback · \($0)" } ?? ""
+      var detail = ""
+      let assignments = plan.regions ?? 1
+      for index in 0..<min(assignments, 8) {
+        let region = try await session.executionRegion(at: Int(index))
+        detail += "\nProvider · \(region.provider) · \(region.device):\(region.deviceIndex)"
+        if let nodes = region.sourceNodes { detail += " · \(nodes) source nodes" }
+      }
+      if assignments > 8 { detail += "\n\(assignments - 8) more regions" }
+      if let transfers = plan.transfers { detail += "\nPlanned transfers · \(transfers)" }
+      if let reason = plan.fallbackReason { detail += "\nCPU fallback · \(reason)" }
       result = "\(route)\(detail)\n\(previewText)"
     } catch {
       await session.close()

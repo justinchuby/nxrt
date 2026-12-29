@@ -172,7 +172,14 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   await #expect(throws: NXRTError.self) { try await Session.load(missing, placement: .prefer(.coreML)) }
   let cpu = try await Session.load(fixture, placement: .require(.cpu))
   let plan = try await cpu.placement()
+  let region = try await cpu.executionRegion(at: 0)
+  await #expect(throws: NXRTError.self) { try await cpu.executionRegion(at: -1) }
+  await #expect(throws: NXRTError.self) { try await cpu.executionRegion(at: 1) }
   await cpu.close()
+  #expect(!region.provider.isEmpty)
+  #expect(region.device == "cpu" && region.deviceIndex == 0)
+  #expect(region.sourceNodes == (plan.regions == nil ? nil : 1))
+  await #expect(throws: NXRTError.self) { try await cpu.executionRegion(at: 0) }
   #expect(plan.device == "cpu")
   #expect(plan.fallbackReason == nil)
   #expect(!plan.mixed)

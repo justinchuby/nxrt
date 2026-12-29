@@ -40,3 +40,18 @@ public struct SessionPlacement: Sendable {
       decoding: UnsafeBufferPointer(start: value.fallback_reason, count: value.fallback_reason_len), as: UTF8.self)
   }
 }
+
+/// Prepared provider assignment. The planning device does not prove kernel execution.
+public struct ExecutionRegion: Sendable {
+  public let provider, device: String
+  public let deviceIndex: UInt32
+  /// Unavailable when the executor has no source cover.
+  public let sourceNodes: Int64?
+
+  init(_ value: NxrtExecutionRegion) {
+    provider = String(decoding: UnsafeBufferPointer(start: value.provider, count: value.provider_len), as: UTF8.self)
+    device = String(decoding: UnsafeBufferPointer(start: value.device, count: value.device_len), as: UTF8.self)
+    deviceIndex = value.device_index
+    sourceNodes = value.source_nodes < 0 ? nil : value.source_nodes
+  }
+}

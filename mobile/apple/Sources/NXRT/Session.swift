@@ -149,6 +149,16 @@ public final class Session: Sendable {
     }
   }
 
+  /// Read in plan order. Use index zero when placement().regions is nil.
+  public func executionRegion(at index: Int) async throws -> ExecutionRegion {
+    guard index >= 0 else { throw NXRTError("Use a nonnegative region index.") }
+    return try await worker.perform { session in
+      var value = NxrtExecutionRegion()
+      try check(nxrt_session_region(session, index, &value), "Reading execution region")
+      return ExecutionRegion(value)
+    }
+  }
+
   /// Requires diagnostics at load. Read before closing. The copy survives close.
   public func diagnostics() async throws -> SessionDiagnostics {
     try await worker.perform { session in

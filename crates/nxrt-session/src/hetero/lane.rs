@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// One provider assignment in prepared execution order. A host plugin can
+/// dispatch kernels internally. The planning device does not identify those kernels.
+#[derive(Debug)]
+pub struct ExecutionRegion<'a> {
+    pub provider: &'a str,
+    pub device: DeviceId,
+    /// Partition membership before private provider rewrites. Unavailable
+    /// for a standalone executor without a source cover.
+    pub source_nodes: Option<usize>,
+}
+
 /// A thread-local borrow of a session. Device regions reuse one stream across
 /// calls. The lane keeps exclusive port backing after last use and the last
 /// fenced scratch loans within each region's budget. Dropping it releases
@@ -303,6 +314,26 @@ impl crate::InferenceSession {
             SessionExecutionLane::new(&mut self.exec),
             SessionExecutionLane::new(verify),
         ))
+    }
+
+    /// Read one prepared assignment without parsing the placement report.
+    /// When no source partition plan exists, index zero describes the selected
+    /// executor. A present but empty plan has no assignments.
+    pub fn execution_region(&self, index: usize) -> Option<ExecutionRegion<'_>> {
+        if let Some(routes) = self.exec.routing() {
+            let partition = routes.program.plan.partitions.get(index)?;
+            return Some(ExecutionRegion {
+                provider: routes.program.providers.get(&partition.ep)?.name(),
+                device: partition.device,
+                source_nodes: Some(partition.nodes.len()),
+            });
+        }
+        let executor = self.exec.single()?;
+        (index == 0).then(|| ExecutionRegion {
+            provider: executor.provider().name(),
+            device: executor.device_id(),
+            source_nodes: None,
+        })
     }
 
     /// Source placement for a region plan, including a full Device cover.

@@ -466,6 +466,10 @@ requests currently demonstrate fallback or refusal.
 ```swift
 let model = try await Session.load(url, placement: .prefer(.coreML))
 let plan = try await model.placement()
+for index in 0..<Int(plan.regions ?? 1) {
+  let region = try await model.executionRegion(at: index)
+  print(region.provider, region.device, region.deviceIndex, region.sourceNodes as Any)
+}
 await model.close()
 print(plan.device, plan.deviceIndex, plan.mixed)
 ```
@@ -473,6 +477,10 @@ print(plan.device, plan.deviceIndex, plan.mixed)
 ```kotlin
 Session.open(path, placement = PlacementPolicy.Prefer(ExecutionDevice.QNN)).use { model ->
     val plan = model.placement()
+    for (index in 0L until (plan.regions ?: 1L)) {
+        val region = model.executionRegion(index)
+        println("${region.provider} · ${region.device}:${region.deviceIndex} · ${region.sourceNodes}")
+    }
     println("${plan.device}:${plan.deviceIndex}, mixed=${plan.mixed}")
 }
 ```
@@ -490,3 +498,11 @@ Check `mixed` before assuming a single device. A missing region or transfer coun
 means the session did not publish a partition plan. Transfer counts describe
 planned cross-provider edges, not measured copies. Keep `fallbackReason` local
 as it can include provider paths. Only the fallback flag enters the share sheet.
+
+Read individual assignments with `nxrt_session_region` and copy both names
+before the next session operation. Swift and Kotlin copy them automatically.
+A standalone executor has a provider at index zero and no source node count.
+An explicit empty plan has no assignments. Partition sizes count nodes before
+private provider rewrites. Provider ownership and the device used for planning
+cannot establish which kernels ran inside a plugin. The Models tab shows up to
+eight assignments in plan order. The diagnostics export omits provider names.
