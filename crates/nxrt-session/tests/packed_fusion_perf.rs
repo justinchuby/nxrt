@@ -100,9 +100,23 @@ fn fixture(
         Attribute::Ints(shape.iter().map(|&x| x as i64).collect()),
     );
     g.insert_node(dq);
-    // Break the pattern with a same-shape view, not an extra graph output
-    // (which would inflate the unfused CUDA readback).
+    // CUDA has no unfused provider constructor. Two genuine views keep
+    // the decode private without introducing an extra device readback.
+    // A same-shape Reshape alone is eliminated by SimplifyViews.
     let weight = if baseline {
+        let flat = g.create_value(DataType::Float32, static_shape([elements]));
+        let flat_dims = constant(
+            &mut g,
+            DataType::Int64,
+            &[1],
+            (elements as i64).to_le_bytes().to_vec(),
+        );
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(decoded), Some(flat_dims)],
+            vec![flat],
+        ));
         let dims = constant(
             &mut g,
             DataType::Int64,
@@ -116,7 +130,7 @@ fn fixture(
         g.insert_node(Node::new(
             NodeId(0),
             "Reshape",
-            vec![Some(decoded), Some(dims)],
+            vec![Some(flat), Some(dims)],
             vec![view],
         ));
         view
@@ -147,7 +161,7 @@ fn fixture(
     (g, inputs, 4 * elements)
 }
 
-fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
+fn measure(device: &str, build: impl Fn(Graph, bool) -> InferenceSession) {
     use std::{hint::black_box, time::Instant};
     nxrt_session::diagnostics::enable_activation_memory_plan_for_process();
     for (workload, fused_op) in [
@@ -160,15 +174,16 @@ fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
         for format in [Format::Q8_0, Format::Q4K] {
             let (g, inputs, decoded_bytes) = fixture(workload, format, false);
             let control = device == "cuda" && matches!(workload, Workload::MatMul(64));
-            let baseline = if control {
+            let baseline = if control || device == "cpu" {
+                // CPU disables optional passes on an identical graph.
                 // CUDA prefill does not fuse. Compare the exact same graph in both arms
                 // so a Reshape or its layout effects cannot move the A/A control.
                 g.clone()
             } else {
                 fixture(workload, format, true).0
             };
-            let mut candidate = build(g);
-            let mut baseline = build(baseline);
+            let mut candidate = build(g, false);
+            let mut baseline = build(baseline, true);
             let selected = candidate
                 .graph()
                 .nodes()
@@ -208,7 +223,7 @@ fn measure(device: &str, build: impl Fn(Graph) -> InferenceSession) {
                         .node_mut(id)
                         .attributes_mut()
                         .insert("format".into(), Attribute::String(b"q8_0".to_vec()));
-                    let mut session = build(graph);
+                    let mut session = build(graph, false);
                     assert_eq!(a, session.run(&inputs).unwrap()[0].to_vec_f32());
                     Some(session)
                 } else {
@@ -265,7 +280,17 @@ fn packed_fusion_cpu_release_ab() {
     // Keep the ignored benchmark debug-compilable while rejecting debug runs.
     // A const assertion would fail every debug all-target check before selection.
     assert!(!cfg!(debug_assertions), "use a release build");
-    measure("cpu", |g| InferenceSession::from_graph(g).unwrap());
+    measure("cpu", |g, baseline| {
+        if baseline {
+            InferenceSession::builder()
+                .model_graph(g, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+                .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
+                .build()
+                .unwrap()
+        } else {
+            InferenceSession::from_graph(g).unwrap()
+        }
+    });
 }
 
 #[cfg(feature = "gpu-tests")]
@@ -277,7 +302,7 @@ fn packed_fusion_cuda_release_ab() {
     use std::{path::Path, sync::Arc};
     assert!(!cfg!(debug_assertions), "use a release build");
     let ep = Arc::new(CudaExecutionProvider::initialized(0).unwrap());
-    measure("cuda", |g| {
+    measure("cuda", |g, _| {
         let session = InferenceSession::from_graph_with_provider(
             g,
             Arc::new(nxrt_loader::WeightStore::new()),
