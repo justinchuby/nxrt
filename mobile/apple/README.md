@@ -356,7 +356,14 @@ also drains the started request before throwing. Cancellation leaves
 previously committed work intact. Use `await model.close()` to additionally
 tear down the engine, even when the producer is paused.
 
-After building the generation XCFramework, run `./check-ios.sh` to link the
+For a [downloaded development snapshot](../README.md#open-playground-from-a-development-snapshot),
+set `NXRT_SWIFT_DISTRIBUTION` to the absolute `release-genai` directory.
+Run `./check-swift.sh --genai` and `./check-ios.sh --simulator --playground`
+from the matching checkout. The scripts verify the inventory before
+extraction. Swift wrappers, framework slices, fixtures and the Xcode project
+come from the ZIP. The checkout supplies the independent consumer and checks.
+
+For local development leave that variable unset. After building the generation XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
 Mobile CI uses `./check-ios.sh --simulator --playground` to run all four
 consumers and the Playground metrics and packaged graph tests on an

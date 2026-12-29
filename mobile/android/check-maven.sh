@@ -2,7 +2,7 @@
 # Build minified standalone apps using local Maven artifacts only for ai.nxrt.
 set -euo pipefail
 cd "$(dirname "$0")"
-repo="$PWD/build/maven"
+repo="${NXRT_MAVEN_REPOSITORY:-$PWD/build/maven}"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 python3 ../sdk_inventory.py android "$repo" "$version"
 window=$(python3 ../replay.py --window)
@@ -24,6 +24,39 @@ cp ../native/{generation,chat}.nxrtpackage "$work/src/genai/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
+# This app must compile outside the development project using just the GenAI AAR.
+demo="$work/demo"
+mkdir -p "$demo/ai/nxrt"
+cp -R "$repo/ai/nxrt/nxrt-genai" "$demo/ai/nxrt/"
+python3 -m zipfile -e "$repo/nxrt-playground-$version.zip" "$demo"
+gradle -p "$demo/sample/android/playground" assembleDebug assembleDebugAndroidTest \
+    testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest "$@"
+app="$demo/sample/android/playground/build/outputs/apk/debug/Playground-debug.apk"
+"${ANDROID_HOME:?}/build-tools/35.0.0/zipalign" -c -P 16 4 "$app"
+python3 - "$app" "$repo/nxrt-android-$version.json" "$version" <<'PYTHON'
+import hashlib
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+from android_elf import check_elf
+
+apk, manifest, version = sys.argv[1:]
+inventory = json.loads(Path(manifest).read_bytes())
+expected = inventory["packages"][f"ai.nxrt:nxrt-genai:{version}"]["jniSha256"]
+with zipfile.ZipFile(apk) as archive:
+    libs = [name for name in archive.namelist() if name.endswith(".so")]
+    bridge = "lib/arm64-v8a/libnxrt_jni.so"
+    if libs.count(bridge) != 1 or len(libs) != len(set(libs)):
+        sys.exit(f"{apk}: expected one {bridge} and no duplicate native libraries")
+    for name in libs:
+        data = archive.read(name)
+        check_elf(name, data)
+        if name == bridge and hashlib.sha256(data).hexdigest() != expected:
+            sys.exit(f"{apk}: Playground JNI differs from the selected GenAI AAR. Refresh Gradle dependencies.")
+    print(f"Standalone Playground verified {len(libs)} ARM64 libraries including the GenAI JNI bridge")
+PYTHON
 baseline=build/consumer/empty.apk
 cp "$work/build/outputs/apk/empty/release/consumer-empty-release.apk" "$baseline"
 missing=build/consumer/missingJni.apk

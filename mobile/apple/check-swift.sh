@@ -9,7 +9,7 @@ case "${1:-}" in
     "") ;;
     *) echo "Usage: $0 [--genai]" >&2; exit 2 ;;
 esac
-dir="$PWD/Artifacts/release$suffix"
+dir="${NXRT_SWIFT_DISTRIBUTION:-$PWD/Artifacts/release$suffix}"
 ( cd "$dir" && shasum -a 256 -c SHA256SUMS ) || {
     echo "Missing or inconsistent artifacts. Run mobile/apple/stage-swift.sh." >&2
     exit 1

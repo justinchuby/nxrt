@@ -22,7 +22,14 @@ cleanup() {
 }
 trap cleanup EXIT
 replay=$(python3 mobile/replay.py "$work")
-model="$PWD/mobile/native/external.nxrtpackage"
+distribution="$PWD/mobile"
+if [[ -n "${NXRT_SWIFT_DISTRIBUTION:-}" ]]; then
+    python3 mobile/sdk_inventory.py apple-genai "$NXRT_SWIFT_DISTRIBUTION" "$version"
+    ditto -x -k "$NXRT_SWIFT_DISTRIBUTION/nxrt-swift-genai-$version.zip" "$work"
+    distribution="$work/sdk"
+    cmp mobile/native/external.nxrtpackage "$distribution/native/external.nxrtpackage"
+fi
+model="$distribution/native/external.nxrtpackage"
 if [[ "$replay" == *-mnist ]]; then model="$work/mnist-12.onnx"; fi
 if [[ "$simulator" == --simulator ]]; then
     xcrun simctl list devices available -j > "$work/devices.json"
@@ -59,7 +66,7 @@ for platform in iphoneos iphonesimulator; do
         arch=ios-arm64-simulator
         target=arm64-apple-ios16.0-simulator
     fi
-    native="$PWD/mobile/apple/Artifacts/CNXRT.xcframework/$arch"
+    native="$distribution/apple/Artifacts/CNXRT.xcframework/$arch"
     if [[ ! -f "$native/Headers/onnx_genai.h" ]]; then
         echo "Missing generation headers for $arch. Run mobile/apple/build-xcframework.sh --release --genai." >&2
         exit 1
@@ -72,7 +79,7 @@ for platform in iphoneos iphonesimulator; do
            -I "$native/Headers" -I "$dir" -package-name nxrt)
     for module in NXRT NXRTGenAI NXRTText NXRTModelSource NXRTHub; do
         "${swift[@]}" -module-name "$module" -emit-module -emit-library -static \
-            -o "$dir/lib$module.a" mobile/apple/Sources/"$module"/*.swift
+            -o "$dir/lib$module.a" "$distribution/apple/Sources/$module"/*.swift
     done
     "${swift[@]}" "$work/empty.swift" -o "$dir/empty"
     baseline=$(stat -f %z "$dir/empty")
@@ -105,7 +112,7 @@ for platform in iphoneos iphonesimulator; do
         fi
         if [[ "$platform" == iphonesimulator && -n "$simulator" ]]; then
             xcrun simctl spawn "$simulator" "$binary" "$version" \
-                "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json" | tee "$dir/result"
+                "$distribution/native/relu.onnx.textproto" "$distribution/catalog/mnist.json" | tee "$dir/result"
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
             if [[ "$variant" == core ]]; then
                 xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" "$window" | tee "$dir/replay"
@@ -113,7 +120,7 @@ for platform in iphoneos iphonesimulator; do
                 python3 mobile/check-sustained.py "$window" "$replay" < "$dir/replay"
             fi
             if [[ "$variant" == hub ]]; then
-                xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" "$PWD/mobile/native" | tee "$dir/install"
+                xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" "$distribution/native" | tee "$dir/install"
                 grep -qx 'NXRT package installed' "$dir/install"
                 xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" | tee "$dir/reopen"
                 grep -qx 'NXRT package reopened' "$dir/reopen"
@@ -123,7 +130,7 @@ for platform in iphoneos iphonesimulator; do
 done
 
 if [[ "${2:-}" == --playground ]]; then
-    xcodebuild -project mobile/apple/Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
+    xcodebuild -project "$distribution/apple/Playground/Playground.xcodeproj" -scheme PlaygroundDeviceTests \
         -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$work/playground" \
         -parallel-testing-enabled NO -only-testing:DriftTests/RunMetricsTests \
         -only-testing:DriftTests/DriftTests/testInFlightPressure \

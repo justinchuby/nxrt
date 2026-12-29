@@ -9,7 +9,12 @@ val driftDir = providers.gradleProperty("nxrtDriftDir")
 android {
     namespace = "ai.nxrt.playground"
     compileSdk = 35
-    ndkVersion = "28.2.13676358"
+    if (project == rootProject) {
+        // The published AAR already contains the stripped JNI library.
+        packaging.jniLibs.keepDebugSymbols += "**/libnxrt_jni.so"
+    } else {
+        ndkVersion = "28.2.13676358"
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -75,7 +80,11 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
-    implementation(project(":"))
+    if (project == rootProject) {
+        implementation("ai.nxrt:nxrt-genai:${providers.gradleProperty("nxrtVersion").get()}")
+    } else {
+        implementation(project(":"))
+    }
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.activity:activity-compose:1.10.1")

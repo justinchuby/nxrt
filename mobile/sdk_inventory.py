@@ -6,7 +6,9 @@ import io
 import json
 import plistlib
 import re
+import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
@@ -37,7 +39,16 @@ def member_hash(archive, name):
 
 
 def android(root, version):
-    files = {"LICENSE": file_info(root / "LICENSE")}
+    demo = f"nxrt-playground-{version}.zip"
+    files = {"LICENSE": file_info(root / "LICENSE"), demo: file_info(root / demo)}
+    with zipfile.ZipFile(root / demo) as sample:
+        app = "sample/android/playground/"
+        sample.getinfo(app + "settings.gradle.kts")
+        sample.getinfo(app + "src/main/kotlin/ai/nxrt/playground/PlaygroundActivity.kt")
+        properties = sample.read(app + "gradle.properties").decode().splitlines()
+        require(
+            f"nxrtVersion={version}" in properties, f"{demo} targets a different SDK"
+        )
     packages = {}
     for variant, features in VARIANTS.items():
         name = f"nxrt-{variant}"
@@ -89,6 +100,7 @@ def android(root, version):
                     "LocalFileSource",
                     "StagingPolicy",
                     "ModelStore",
+                    "ValidationScope",
                 }
                 if "hub" in features:
                     wrappers.add("HubSelection")
@@ -137,6 +149,57 @@ def android(root, version):
     return {"packages": packages, "files": files}
 
 
+def symbol_pairs(packages, version, symbols, tools=None):
+    """Only staging uses NDK tools. Recheck both sides offline by content."""
+    pairs = {}
+    for variant in VARIANTS:
+        coordinate = f"ai.nxrt:nxrt-{variant}:{version}"
+        package = packages[coordinate]
+        flavor = "hubText" if variant == "hub-text" else variant
+        path = f"{version}/{flavor}/{package['abi']}/libnxrt_jni.so"
+        source = symbols / path
+        pair = {"path": path, "jniSha256": package["jniSha256"], **file_info(source)}
+        if tools is not None:
+            details = subprocess.check_output(
+                [tools / "llvm-readelf", "-n", "-S", source], text=True
+            )
+            ids = re.findall(r"Build ID: ([0-9a-f]+)", details)
+            require(
+                len(ids) == 1 and re.search(r"\.symtab\s+SYMTAB\b", details),
+                f"{source} must contain one build ID and an unstripped symbol table",
+            )
+            with tempfile.TemporaryDirectory() as scratch:
+                stripped = Path(scratch) / "libnxrt_jni.so"
+                subprocess.run(
+                    [tools / "llvm-strip", "--strip-unneeded", "-o", stripped, source],
+                    check=True,
+                )
+                require(
+                    file_info(stripped)["sha256"] == pair["jniSha256"],
+                    f"Stripping {source} did not reproduce the JNI library in {coordinate}",
+                )
+            pair["buildId"] = ids[0]
+        pairs[coordinate] = pair
+    return pairs
+
+
+def verify_pairs(expected, actual):
+    require(
+        isinstance(expected, dict) and expected.keys() == actual.keys(),
+        "Symbol inventory does not cover the selected Maven coordinates",
+    )
+    for coordinate, pair in actual.items():
+        saved = expected[coordinate]
+        require(
+            isinstance(saved, dict)
+            and isinstance(saved.get("buildId"), str)
+            and re.fullmatch(r"[0-9a-f]+", saved["buildId"])
+            and saved == {**pair, "buildId": saved["buildId"]},
+            f"{coordinate} and {pair['path']} do not match the staged pair",
+        )
+        print(f"{coordinate} Build ID {saved['buildId']} {pair['path']}")
+
+
 def apple(root, version, genai):
     suffix = "-genai" if genai else ""
     names = [f"{name}{suffix}-{version}.zip" for name in ("CNXRT", "nxrt-swift")]
@@ -152,8 +215,26 @@ def apple(root, version, genai):
         zipfile.ZipFile(root / names[1]) as swift,
     ):
         swift.getinfo("sdk/LICENSE")
+        swift.getinfo("sdk/native/external.pin.json")
+        if genai:
+            project = "sdk/apple/Playground/Playground.xcodeproj/"
+            swift.getinfo(project + "project.pbxproj")
+            script = swift.getinfo("sdk/apple/embed-metal.sh")
+            require(
+                (script.external_attr >> 16) & 0o100,
+                "embed-metal.sh must be executable",
+            )
+            lock = project + "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+            require(
+                json.loads(swift.read(lock))["pins"]
+                == json.loads(swift.read("sdk/apple/HuggingFace/Package.resolved"))[
+                    "pins"
+                ],
+                "Playground and NXRTHuggingFace SwiftPM pins differ",
+            )
         for path in (
             "Package.swift",
+            "Sources/NXRT/ValidationScope.swift",
             "Sources/NXRTModelSource/ModelSource.swift",
             "Sources/NXRTModelSource/ModelStore.swift",
             "Sources/NXRTHub/HubSelection.swift",
@@ -231,7 +312,22 @@ def main():
     parser.add_argument(
         "--write", action="store_true", help="Stage a new inventory instead of checking"
     )
+    parser.add_argument(
+        "--symbols", type=Path, help="Root of the separate Android native symbols"
+    )
+    parser.add_argument(
+        "--ndk-bin", type=Path, help="NDK LLVM bin directory for Android staging only"
+    )
     args = parser.parse_args()
+    if args.kind == "android" and args.write:
+        if not args.symbols or not args.ndk_bin:
+            parser.error(
+                "Android staging requires --symbols and --ndk-bin. Use mobile/android/stage-maven.sh."
+            )
+    elif args.ndk_bin or (args.kind != "android" and args.symbols):
+        parser.error(
+            "--symbols is for Android only. Use --ndk-bin only while staging Android."
+        )
     require(
         re.fullmatch(r"[0-9][A-Za-z0-9.+-]*", args.version),
         "Specify the exact release version",
@@ -244,6 +340,12 @@ def main():
     )
     data.update(schemaVersion=1, version=version, distribution=args.kind)
     output = root / f"nxrt-{args.kind}-{version}.json"
+    index = root / f"nxrt-android-symbols-{version}.json"
+    if args.kind == "android":
+        if args.write:
+            pairs = symbol_pairs(data["packages"], version, args.symbols, args.ndk_bin)
+            index.write_text(json.dumps(pairs, indent=2, sort_keys=True) + "\n")
+        data["files"][index.name] = file_info(index)
     if args.write:
         output.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     else:
@@ -251,6 +353,9 @@ def main():
             json.loads(output.read_bytes()) == data,
             f"{output} differs from the SDK files",
         )
+        if args.symbols:
+            pairs = symbol_pairs(data["packages"], version, args.symbols)
+            verify_pairs(json.loads(index.read_bytes()), pairs)
     print(f"{args.kind} {version}: {len(data['files'])} files in {output}")
 
 
@@ -259,6 +364,7 @@ if __name__ == "__main__":
         main()
     except (
         OSError,
+        subprocess.CalledProcessError,
         ValueError,
         KeyError,
         TypeError,

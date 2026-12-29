@@ -565,20 +565,57 @@ commit and run attempt when matching the Android binaries and symbols.
 
 | Artifact prefix | Contents |
 | --- | --- |
-| `nxrt-apple-` | `release/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories and SHA-256 sums |
-| `nxrt-maven-` | Local repository with all five Android coordinates, sources and inventory |
+| `nxrt-apple-` | `release/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a GenAI Playground project |
+| `nxrt-maven-` | Local repository with all five Android coordinates, sources, Playground ZIP, inventory and symbol index |
 | `nxrt-android-symbols-` | Matching unstripped JNI libraries by variant and ABI, with SHA-256 sums |
 
 Extract each Actions download into a separate empty directory. Check the
 commit in the SDK's `build-info.txt` against the workflow run. Use the offline
 checks below with the extracted Apple variant directory or Maven root. For
-Android symbols run `sha256sum -c SHA256SUMS` from their extracted root.
+Android symbols run `sha256sum -c SHA256SUMS` from their extracted root,
+then match them to the Maven download as described below.
 Follow the [SwiftPM](apple/README.md) or [Gradle](android/README.md) consumer
 instructions. Use a fresh Gradle cache or refresh dependencies when switching
 between snapshots with the same development version.
 
 These are temporary CI builds. They do not publish a release, sign a shipping
 app, upload to Maven Central or establish physical device support.
+
+### Open Playground from a development snapshot
+
+Verify the [SDK inventory](#offline-sdk-inventory) first. Use a fresh
+directory per build, including when the development version is unchanged.
+The examples use prebuilt Native CPU binaries. No Rust, Bazel, CMake or
+app-side native compilation is required. Xcode and Gradle need their normal
+third-party dependencies available for the first build. Model weights are
+downloaded separately when requested.
+
+**iOS** — Extract `release-genai/nxrt-swift-genai-<version>.zip` with
+Archive Utility or `ditto -x -k`. Preserve the executable bit on
+`sdk/apple/embed-metal.sh`. Open `sdk/apple/Playground/Playground.xcodeproj`
+in Xcode on an Apple Silicon Mac, select the `PlaygroundDeviceTests` scheme and
+an arm64 iPhone simulator, then Run. Keep the sibling SDK, catalog and
+native fixtures in place. The optional Metal frameworks are excluded.
+
+**Android** — In the Maven download root, extract
+`nxrt-playground-<version>.zip` so `sample/` and `ai/` are siblings.
+Open `sample/android/playground` in Android Studio, or use Gradle 8.11.1,
+JDK 17 and the Android 35 SDK from the Maven root.
+
+```sh
+gradle -p sample/android/playground assembleDebug
+adb -s "$ANDROID_SERIAL" install -r sample/android/playground/build/outputs/apk/debug/Playground-debug.apk
+```
+
+Choose an arm64-v8a emulator. The standalone project restricts the
+`ai.nxrt` group to the local Maven snapshot. Keep its generated
+`gradle.properties` next to the settings file.
+
+On either platform choose **Models → Add bundled .nxrtpackage**, inspect
+the model and run locally with the initial zero input. Expect a single
+Float32 value of 2. This step needs no network or Hub account. The app uses
+the development Playground identifier. Use a clean simulator to avoid
+replacing an existing installation.
 
 ### Offline SDK inventory
 
@@ -601,7 +638,21 @@ it compares every XCFramework payload in the two ZIPs and checks the declared
 arm64 slices and header sets. On Android it checks the five coordinates,
 Gradle file references, Maven checksums, minimum API level, packaged JNI
 library paths and native binding classes. Other versions in the repository
-are outside this check. Build-time symbol and device tests remain separate.
+are outside this check. The Maven inventory also pins the demo ZIP and
+`nxrt-android-symbols-<version>.json`. To associate crash symbols with a
+specific SDK, pass the separate symbol root.
+
+```sh
+python3 mobile/sdk_inventory.py android "$MAVEN_ROOT" "$version" --symbols "$SYMBOL_ROOT"
+```
+
+During staging the NDK checks the unstripped ELF symbol table and build ID,
+then strips a temporary copy and checks its SHA-256 against the exact JNI
+member in the AAR. The offline check matches both hashes to the index and
+prints the build ID and symbol path for each coordinate. Match the ID from
+the crash report before symbolication. An unstripped library may lack source
+line information for code compiled without debug info. The NDK and symbol
+files are optional when checking the Maven download alone.
 
 A matching inventory establishes consistency with the supplied reference.
 Anyone able to replace both the inventory and the artifacts could regenerate
