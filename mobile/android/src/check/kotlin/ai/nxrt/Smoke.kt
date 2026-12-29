@@ -237,6 +237,28 @@ fun historySmoke(path: String, destination: String = path): List<ByteArray> {
                     session.invoke(zero, mapOf("history" to fresh), listOf("y")).use { record(it, 0f, 0f) }
                 }
                 session.invoke(x, history, listOf("y")).use { record(it, 2f, 4f) }
+            }
+            // Evict the denied session, then retry from the same committed prefix.
+            HostAdmission(1).use { host ->
+                repeat(8) { cycle ->
+                    val input = if (cycle % 2 == 0) zero else x
+                    val reference = if (cycle % 2 == 0) trace[1] else trace[3]
+                    InvocationSession.open(destination, binding, admission = host).use { session ->
+                        host.setLimit(0)
+                        failure<NxrtException>("admission denied") { session.invoke(input, history, listOf("y")).close() }
+                    }
+                    check(host.snapshot() == HostAdmission.Snapshot(0, 0))
+                    host.setLimit(1)
+                    InvocationSession.open(destination, binding, admission = host).use { replacement ->
+                        replacement.invoke(input, history, listOf("y")).use { resumed ->
+                            check(resumed.tensors.getValue("y").data.contentEquals(reference))
+                            resumed.takeState("next").close()
+                        }
+                    }
+                    check(host.snapshot() == HostAdmission.Snapshot(1, 0))
+                }
+            }
+            InvocationSession.open(destination, binding).use { session ->
                 prefix.close()
                 failure<IllegalStateException>("closed") { session.invoke(x, history, emptyList()).close() }
             }

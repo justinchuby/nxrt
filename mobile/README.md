@@ -647,6 +647,16 @@ because the cache holds only two rows. This tests in-process ownership across
 sessions with a compatible graph. It gives no guarantee of state portability
 across unrelated models or process restarts.
 
+Each pairing also runs eight simulated suspension and recovery cycles.
+The host drops its call limit to zero, checks that an attempted update is
+denied, closes the session and checks that no call remains active. After
+restoring the limit, a replacement session retries against the saved prefix.
+The test alternates the continue and branch inputs, requires a successor
+and compares output bytes to the uninterrupted run. This exercises the
+admission and eviction path with a live state owner. An application that
+loses the owner on process death must rebuild state from retained inputs
+or tell the user that the request cannot resume.
+
 ### Standalone SDK startup
 
 After staging the [Apple](apple/README.md) or [Android](android/README.md)

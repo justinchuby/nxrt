@@ -296,6 +296,32 @@ func historyTrace(from source: URL, to destination: URL) async throws -> [Data] 
   let retry = try await consumer.invoke(x, states: history, outputs: ["y"], successors: [])
   await consumer.close()
 
+  // Retain only the committed prefix across eviction. A denied update must
+  // leave room for the one remaining row on every subsequent retry.
+  for cycle in 0..<8 {
+    let session = try await InvocationSession.load(destination, owners: owners, admission: host)
+    let input = cycle.isMultiple(of: 2) ? zero : x
+    let reference = cycle.isMultiple(of: 2) ? branch : retry
+    try host.setLimit(0)
+    do {
+      _ = try await session.invoke(input, states: history, outputs: ["y"], successors: ["next"])
+      fatalError("Suspended invocation unexpectedly committed")
+    } catch let error as NXRTError {
+      precondition(error.message.contains("admission denied"))
+    }
+    await session.close()
+    let stopped = try host.snapshot()
+    precondition(stopped.limit == 0 && stopped.active == 0)
+    try host.setLimit(1)
+    let replacement = try await InvocationSession.load(destination, owners: owners, admission: host)
+    let resumed = try await replacement.invoke(input, states: history, outputs: ["y"], successors: ["next"])
+    await replacement.close()
+    precondition(resumed.states["next"] != nil)
+    precondition(resumed.tensors["y"]?.bytes == reference.tensors["y"]?.bytes)
+    let drained = try host.snapshot()
+    precondition(drained.limit == 1 && drained.active == 0)
+  }
+
   let expected: [[Float]] = [[2, 4], [1, 2], [0, 0], [2, 4]]
   return try zip([first, branch, isolated, retry], expected).map { result, values in
     guard let tensor = result.tensors["y"] else { fatalError("Missing attention output") }
