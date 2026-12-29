@@ -44,7 +44,7 @@ pub fn import_sd3(
         "SD3Transformer2DModel".into(),
         config,
     )?;
-    prediction(&source, geometry, limits, budget, admission)
+    prediction(&source, geometry, limits, budget, admission, false).map(|(model, _)| model)
 }
 
 pub(crate) fn prediction(
@@ -53,7 +53,8 @@ pub(crate) fn prediction(
     limits: WeightLimits,
     budget: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<ComponentGraph> {
+    spatial: bool,
+) -> Result<(ComponentGraph, Option<Graph>)> {
     let c: Snapshot =
         serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
     let d = c
@@ -149,7 +150,7 @@ pub(crate) fn prediction(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let graph = MultimodalFlow {
+    let model = MultimodalFlow {
         grid: b.cropped_grid(
             geometry,
             c.in_channels,
@@ -178,7 +179,20 @@ pub(crate) fn prediction(
         blocks,
         final_modulation: linear("norm_out.linear", d, 2 * d)?,
         output: linear("proj_out", d, p * p * out)?,
-    }
-    .build(budget)?;
-    b.finish(graph, inspected, admission)
+    };
+    let (graph, positions) = if spatial {
+        (
+            model.build_spatial(budget)?,
+            Some(model.grid.cropped_positions(
+                budget,
+                nxrt_mobius::models::diffusion::patch::CropAlignment::Margin,
+            )?),
+        )
+    } else {
+        (model.build(budget)?, None)
+    };
+    Ok((
+        b.finish_with_auxiliary(graph, positions.as_ref(), inspected, admission)?,
+        positions,
+    ))
 }

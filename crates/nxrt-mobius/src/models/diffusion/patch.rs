@@ -155,7 +155,86 @@ fn rectangular_positions_use_training_coordinates_in_raster_order() {
     }
 }
 
+/// Centering conventions differ when a crop and its bank have opposite parity.
+#[derive(Clone, Copy)]
+pub enum CropAlignment {
+    /// Divide the spare space equally, rounding the origin down.
+    Margin,
+    /// Align the central patch of each axis to the central bank cell.
+    Cell,
+}
+
 impl PatchGrid {
+    /// Crop learned positions once per request in their original storage type.
+    /// The workflow checks the patch alignment and bank bounds before this stage.
+    pub fn cropped_positions(&self, limits: Limits, alignment: CropAlignment) -> Result<Graph> {
+        let PatchPositions::Cropped { side, bank, .. } = &self.positions else {
+            return Err(invalid("expected a learned position bank"));
+        };
+        let side = i64::try_from(*side).map_err(|_| invalid("position bank overflow"))?;
+        let d = self.width as i64;
+        let mut g = GraphBuilder::new(limits);
+        let dims = vec![
+            g.symbol("batch")?,
+            self.channels.into(),
+            g.symbol("height")?,
+            g.symbol("width")?,
+        ];
+        let latent = g.input("latent", F, dims)?;
+        let op = &mut g.ops();
+        let shape = op.shape(&latent)?;
+        let grid = self.patch_shape(op, &shape)?;
+        let start = match alignment {
+            CropAlignment::Margin => {
+                let margin = op.onnx("Sub", &[Input::I64(side), (&grid).into()], &[])?;
+                op.onnx("Div", &[(&margin).into(), Input::I64(2)], &[])?
+            }
+            CropAlignment::Cell => {
+                let half = op.onnx("Div", &[(&grid).into(), Input::I64(2)], &[])?;
+                op.onnx("Sub", &[Input::I64(side / 2), (&half).into()], &[])?
+            }
+        };
+        let end = op.add(&start, &grid)?;
+        let positions = Self::crop(op, bank, side, d, (&start).into(), (&end).into())?;
+        g.output("positions", &positions)?;
+        g.finish()
+    }
+
+    fn crop(
+        op: &mut OpBuilder<'_>,
+        bank: &Parameter,
+        side: i64,
+        d: i64,
+        start: Input<'_>,
+        end: Input<'_>,
+    ) -> Result<Value> {
+        let pos = read_parameter(op, bank, bank.binding().storage_dtype)?;
+        let pos = op.reshape_to(&pos, &[1, side, side, d])?;
+        let pos = op.onnx(
+            "Slice",
+            &[(&pos).into(), start, end, Input::Ints(&[1, 2])],
+            &[],
+        )?;
+        let pos = op.reshape_to(&pos, &[1, -1, d])?;
+        op.cast(&pos, F)
+    }
+
+    pub(super) fn embed_positions(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        positions: Option<Value>,
+    ) -> Result<(Value, Option<Value>)> {
+        Ok(if let Some(pos) = positions {
+            let shape = op.shape(&x)?;
+            let projection = self.projection(op)?;
+            let y = self.project_rows(op, &projection, x, -1)?;
+            (op.add(&y, &pos)?, Some(shape))
+        } else {
+            (self.embed(op, x)?, None)
+        })
+    }
+
     // Build separable sine/cosine banks once per request, after the schedule
     // validates pixel and patch bounds. Only the shape of the noise is used.
     fn position_graph(&self, limits: Limits, frames: Option<usize>) -> Result<Graph> {
@@ -235,7 +314,12 @@ impl PatchGrid {
         op.onnx("Div", &[(&hw).into(), Input::I64(self.patch as i64)], &[])
     }
 
-    fn restore_spatial(&self, op: &mut OpBuilder<'_>, rows: Value, shape: &Value) -> Result<Value> {
+    pub(super) fn restore_spatial(
+        &self,
+        op: &mut OpBuilder<'_>,
+        rows: Value,
+        shape: &Value,
+    ) -> Result<Value> {
         let grid = self.patch_shape(op, shape)?;
         let p = self.patch as i64;
         let target = concatenate_dims(
@@ -269,21 +353,14 @@ impl PatchGrid {
                 return Err(invalid("patch grid exceeds the position table"));
             }
 
-            // Crop the original storage before widening to the compute type.
-            let pos = read_parameter(op, bank, bank.binding().storage_dtype)?;
-            let pos = op.reshape_to(&pos, &[1, side as i64, side as i64, d as i64])?;
-            let pos = op.onnx(
-                "Slice",
-                &[
-                    (&pos).into(),
-                    Input::Ints(&[top as i64, left as i64]),
-                    Input::Ints(&[(top + rows) as i64, (left + columns) as i64]),
-                    Input::Ints(&[1, 2]),
-                ],
-                &[],
+            let pos = Self::crop(
+                op,
+                bank,
+                side as i64,
+                d as i64,
+                Input::Ints(&[top as i64, left as i64]),
+                Input::Ints(&[(top + rows) as i64, (left + columns) as i64]),
             )?;
-            let pos = op.reshape_to(&pos, &[1, count as i64, d as i64])?;
-            let pos = op.cast(&pos, F)?;
             return op.add(&y, &pos);
         }
         let PatchPositions::Spatial {
@@ -622,14 +699,7 @@ impl PatchTransformer {
         } else {
             x
         };
-        let (mut x, restore) = if let Some(pos) = positions {
-            let shape = op.shape(&x)?;
-            let projection = grid.projection(op)?;
-            let y = grid.project_rows(op, &projection, x, -1)?;
-            (op.add(&y, &pos)?, Some(shape))
-        } else {
-            (grid.embed(op, x)?, None)
-        };
+        let (mut x, restore) = grid.embed_positions(op, x, positions)?;
         if temporal.is_some() {
             x = op.reshape_to(&x, &[b as i64, frames as i64, patches, d as i64])?;
         } else if video {

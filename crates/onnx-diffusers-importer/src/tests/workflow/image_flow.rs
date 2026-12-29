@@ -58,6 +58,16 @@ fn conditioned_flow_decodes_reference_steps() -> Result<()> {
         assert!(build(95, None).is_err());
         let package_dir = tempdir()?;
         let mut engine = package(package_dir.path(), build(96, None)?)?;
+        // The crop and predictor must reference one unchanged checkpoint.
+        let source = fs::read(root.join("transformer/diffusion_pytorch_model.safetensors"))?;
+        let mut copies = 0;
+        for entry in fs::read_dir(package_dir.path().join("bundle/portable"))? {
+            let path = entry?.path();
+            if path.is_file() && fs::read(path)? == source {
+                copies += 1;
+            }
+        }
+        assert_eq!(copies, 1);
         let geometry = FlowGeometry {
             batch: 1,
             text_tokens: 3,
@@ -185,6 +195,39 @@ fn conditioned_flow_decodes_reference_steps() -> Result<()> {
             ))
         };
         let first = engine.run_pipeline_outputs(seeded()?)?;
+        let resize = |h, w| -> Result<_> {
+            Ok(seeded()?
+                .with_input("height", Tensor::from_slice_i64(&[h], &[])?)
+                .with_input("width", Tensor::from_slice_i64(&[w], &[])?))
+        };
+        let tall = engine.run_pipeline_outputs(resize(12, 8)?)?;
+        assert_eq!(tall.aggregate("image").unwrap().shape(), [1, 3, 12, 8]);
+        assert_eq!(engine.component_invocations()["patch_positions"], 1);
+        let mut explicit = request(1)?;
+        explicit.inputs.insert(
+            "noise".into(),
+            Tensor::from_slice_f32(&data(32), &[1, 2, 4, 4])?,
+        );
+        let square = engine.run_pipeline_outputs(explicit)?;
+        assert_eq!(square.aggregate("image").unwrap().shape(), [1, 3, 8, 8]);
+        // The thin 4 x 24 request fits the pixel budget but exceeds both
+        // learned position banks. Reject it on either noise path.
+        for (h, w) in [(4, 24), (8, 10), (12, 12), (0, 8)] {
+            assert!(engine.run_pipeline_outputs(resize(h, w)?).is_err());
+        }
+        let mut thin = request(1)?;
+        thin.inputs.insert(
+            "noise".into(),
+            Tensor::from_slice_f32(&data(48), &[1, 2, 2, 12])?,
+        );
+        assert!(engine.run_pipeline_outputs(thin).is_err());
+        assert!(
+            engine
+                .run_pipeline_outputs(
+                    request(1)?.with_input("width", Tensor::from_slice_i64(&[8], &[])?)
+                )
+                .is_err()
+        );
         assert!(
             engine
                 .run_pipeline_outputs(

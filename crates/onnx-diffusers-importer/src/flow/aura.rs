@@ -42,7 +42,7 @@ pub fn import_auraflow(
         "AuraFlowTransformer2DModel".into(),
         config,
     )?;
-    prediction(&source, geometry, limits, budget, admission)
+    prediction(&source, geometry, limits, budget, admission, false).map(|(model, _)| model)
 }
 
 pub(crate) fn prediction(
@@ -51,7 +51,8 @@ pub(crate) fn prediction(
     limits: WeightLimits,
     budget: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<ComponentGraph> {
+    spatial: bool,
+) -> Result<(ComponentGraph, Option<Graph>)> {
     let c: Snapshot =
         serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
     let d = c
@@ -122,7 +123,7 @@ pub(crate) fn prediction(
     let single = (0..c.num_single_dit_layers)
         .map(|i| stream(&format!("single_transformer_blocks.{i}"), false))
         .collect::<Result<Vec<_>>>()?;
-    let graph = RegisterFlow {
+    let model = RegisterFlow {
         grid,
         heads: c.num_attention_heads,
         text_tokens: geometry.text_tokens,
@@ -133,7 +134,20 @@ pub(crate) fn prediction(
         single,
         final_modulation: linear("norm_out.linear", d, 2 * d)?,
         output: linear("proj_out", d, p * p * out)?,
-    }
-    .build(budget)?;
-    b.finish(graph, inspected, admission)
+    };
+    let (graph, positions) = if spatial {
+        (
+            model.build_spatial(budget)?,
+            Some(model.grid.cropped_positions(
+                budget,
+                nxrt_mobius::models::diffusion::patch::CropAlignment::Cell,
+            )?),
+        )
+    } else {
+        (model.build(budget)?, None)
+    };
+    Ok((
+        b.finish_with_auxiliary(graph, positions.as_ref(), inspected, admission)?,
+        positions,
+    ))
 }
