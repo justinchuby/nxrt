@@ -224,14 +224,45 @@ Use the extracted `drift-android-arm64` artifact from a trusted build of
 ANDROID_SERIAL=emulator-5554 mobile/android/check-drift.sh ./drift-android-arm64
 ```
 
-The script checks 16 KB ELF alignment, reports the target page size, runs
-strict BiasAdd and linear and circular TensorScatter through OpenGL ES, then
-removes its temporary device directory. Pass `opencl` as the second argument
-on devices with an OpenCL driver. A missing driver fails the check.
+Use Python 3.11 or newer. The script checks 16 KB ELF alignment, prints
+artifact SHA-256 digests and selected device properties, runs each strict
+test in its own process and removes its temporary device directory. Pass
+`opencl` as the second argument on devices with an OpenCL driver. A missing
+driver, timeout, filtered-out test or failed assertion fails the run.
 
-These tests exercise a separate native plugin. The Core and Hub AARs still
-use their built-in providers. Software GLES on an emulator tests correctness
-only. Check hardware support and performance separately on physical devices.
+The default suite exercises BiasAdd, Gather, linear and circular TensorScatter,
+RotaryEmbedding, LinearAttention state replay, dynamic channel normalization
+and padded convolution with changing weights. Run the extended suite before
+claiming support for a new backend. It continues through failures and exits
+nonzero with all failed test names. Retain the log with the artifact revision.
+
+```bash
+ANDROID_SERIAL=emulator-5554 mobile/android/check-drift.sh ./drift-android-arm64 opengl_es extended
+```
+
+These tests select the standalone Drift plugin exclusively. The host plugin
+ABI can show CPU placement for host buffers. This label cannot identify the
+hardware executing a shader. The mobile AARs still use the CPU provider.
+
+### Development coverage snapshot
+
+Android 35 arm64 emulators with software GLES produced the following results.
+These describe the specific fixtures and artifacts below. Repeat on hardware
+before enabling any accelerated route.
+
+| Standalone Drift checks | 4 KiB | 16 KiB |
+| --- | --- | --- |
+| GLES baseline | 7/7 | 7/7 |
+| GLES multi-row append and dynamic half Attention | declined | declined |
+| GLES packed spatial convolution | declined | declined |
+| GLES CausalConvWithState | FP32 replay passed, packed partition assertion failed | same |
+| GLES full session | Add/Mul fusion assertion failed | same |
+| OpenCL baseline | untested | library unavailable |
+
+Artifact SHA-256 prefixes for reproducing this snapshot are `0e10d401556120e9`
+(test), `9fe456f7edc9f75e` (EP), `41aa396726f70917` (GLES) and
+`ab4e6c71b96b851d` (C++ runtime). The extended command exits with failure
+on these emulators. A failure in a multi-case test leaves later cases unverified.
 
 ## Carry state across calls
 

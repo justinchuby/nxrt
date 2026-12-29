@@ -8,12 +8,36 @@ case "$backend" in
     opengl_es|opencl) ;;
     *) echo "Choose opengl_es or opencl" >&2; exit 2 ;;
 esac
+tests=(
+    strict_bias_add strict_tensor_scatter strict_gather strict_rotary_position_lowering
+    strict_recurrent_admission strict_dynamic_channel_normalization
+    strict_padded_convolution_preserves_border_and_runtime_weights
+)
+case "${3:-baseline}" in
+    baseline) ;;
+    extended)
+        tests+=(strict_multi_row_attention_append strict_dynamic_half_attention
+                strict_packed_spatial_convolutions strict_causal_conv_with_state strict_session)
+        ;;
+    *) echo "Choose baseline or extended coverage." >&2; exit 2 ;;
+esac
 files=("$dir/strict_session" "$dir/libnxrt_ep_drift.so" "$dir/libnxrt_drift_$backend.so" "$dir/libc++_shared.so")
 python3 "$(dirname "$0")/android_elf.py" "${files[@]}"
+python3 - "${files[@]}" <<'PYTHON'
+import hashlib, pathlib, sys
+for name in sys.argv[1:]:
+    path = pathlib.Path(name)
+    with path.open("rb") as artifact:
+        print(f"{path.name} sha256={hashlib.file_digest(artifact, 'sha256').hexdigest()}")
+PYTHON
 device=(adb -s "$ANDROID_SERIAL")
 "${device[@]}" shell getprop ro.product.cpu.abilist | grep -q arm64-v8a || {
     echo "Select an Android device with arm64-v8a support." >&2; exit 1
 }
+echo "Backend: $backend"
+for key in ro.product.model ro.build.version.sdk ro.hardware ro.kernel.qemu; do
+    echo "$key=$("${device[@]}" shell getprop "$key")"
+done
 echo "Target page size: $("${device[@]}" shell getconf PAGE_SIZE)"
 remote=$("${device[@]}" shell mktemp -d /data/local/tmp/nxrt-drift.XXXXXXXX | tr -d '\r')
 [[ "$remote" =~ ^/data/local/tmp/nxrt-drift\.[[:alnum:]]{8}$ ]] || {
@@ -22,14 +46,24 @@ remote=$("${device[@]}" shell mktemp -d /data/local/tmp/nxrt-drift.XXXXXXXX | tr
 trap '"${device[@]}" shell rm -rf "$remote"' EXIT
 "${device[@]}" push "${files[@]}" "$remote/"
 "${device[@]}" shell chmod 755 "$remote/strict_session"
-for test in strict_bias_add strict_tensor_scatter; do
-    log=$("${device[@]}" shell "cd $remote && LD_LIBRARY_PATH=$remote \
+failed=()
+for test in "${tests[@]}"; do
+    echo "Running $backend $test"
+    if log=$("${device[@]}" shell "cd $remote && LD_LIBRARY_PATH=$remote \
         NXRT_ML_DRIFT_TEST_PLUGIN=$remote/libnxrt_ep_drift.so \
         NXRT_ML_DRIFT_TEST_DEVICE=$backend \
         NXRT_ML_DRIFT_BACKEND_LIBRARY=$remote/libnxrt_drift_$backend.so \
-        timeout 120 ./strict_session --ignored --exact $test --nocapture") || {
-        echo "$log" >&2; exit 1
-    }
-    echo "$log"
-    grep -Fq 'test result: ok. 1 passed; 0 failed;' <<<"$log"
+        timeout 120 ./strict_session --ignored --exact $test --nocapture" 2>&1) &&
+        grep -Fq "test $test ... ok" <<<"$log" &&
+        grep -Fq 'test result: ok. 1 passed; 0 failed;' <<<"$log"; then
+        echo "$log"
+    else
+        echo "$log" >&2
+        failed+=("$test")
+    fi
 done
+if (( ${#failed[@]} )); then
+    echo "$backend failed ${#failed[@]}/${#tests[@]}: ${failed[*]}" >&2
+    exit 1
+fi
+echo "$backend passed ${#tests[@]} strict checks"
