@@ -17,14 +17,14 @@ work=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/sdk/apple/Artifacts" "$work/sdk/native" "$work/sdk/catalog"
 cp ../../LICENSE "$work/sdk/"
-cp ../native/{relu,history,accumulator,external,integers}.onnx.textproto "$work/sdk/native/"
+cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage "$work/sdk/native/"
 if [[ $suffix == -genai ]]; then
     cp ../native/generation.nxrtpackage "$work/sdk/native/"
     mkdir "$work/sdk/native/tiny-llm"
     cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/sdk/native/tiny-llm/"
 fi
-cp ../catalog/mnist.json "$work/sdk/catalog/"
+cp ../catalog/{mnist.json,mobilenet_input.onnx.textproto} "$work/sdk/catalog/"
 cp -R Package.swift Sources Tests "$work/sdk/apple/"
 cp -R Artifacts/CNXRT.xcframework "$work/sdk/apple/Artifacts/"
 (

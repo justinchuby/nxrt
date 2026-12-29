@@ -88,18 +88,28 @@ private suspend fun Context.photo(uri: Uri?): Bitmap {
 private fun Bitmap.input(): Tensor {
     val rgb = IntArray(area)
     getPixels(rgb, 0, edge, 0, 0, edge, edge)
-    val values = FloatArray(3 * area)
+    val pixels = ByteArray(3 * area)
     for ((i, pixel) in rgb.withIndex()) {
-        values[i] = (Color.red(pixel) / 255f - 0.485f) / 0.229f
-        values[area + i] = (Color.green(pixel) / 255f - 0.456f) / 0.224f
-        values[2 * area + i] = (Color.blue(pixel) / 255f - 0.406f) / 0.225f
+        pixels[i * 3] = Color.red(pixel).toByte()
+        pixels[i * 3 + 1] = Color.green(pixel).toByte()
+        pixels[i * 3 + 2] = Color.blue(pixel).toByte()
     }
-    return Tensor.floats(longArrayOf(1, 3, 224, 224), values)
+    return Tensor(2, longArrayOf(1, 224, 224, 3), pixels)
 }
 
-private fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): String {
+private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): String {
+    val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
+    val inputs = try {
+        assets.open("mobilenet_input.onnx.textproto").use { src -> graph.outputStream().use { src.copyTo(it) } }
+        Session.open(graph.absolutePath, admission = host).use {
+            it.run(mapOf("rgb" to bitmap.input()), listOf("input"))
+        }
+    } finally {
+        graph.delete()
+    }
+    currentCoroutineContext().ensureActive()
     val scores = Session.open(model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use {
-        it.run(mapOf("input" to bitmap.input()), listOf("output")).getValue("output").toFloatArray()
+        it.run(inputs, listOf("output")).getValue("output").toFloatArray()
     }
     val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
     require(scores.size == 1000 && labels.size == scores.size && scores.all { it.isFinite() }) {

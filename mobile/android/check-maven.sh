@@ -9,7 +9,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
 mkdir -p "$work/src/sdkChecks/assets" "$work/src/hub/assets" build/consumer
-cp ../native/{relu,history,accumulator,integers}.onnx.textproto "$work/src/sdkChecks/assets/"
+cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$work/src/sdkChecks/assets/"
+cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
 cp ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
 mkdir -p "$work/src/genai/assets/tiny-llm"

@@ -20,6 +20,33 @@ class Check : Instrumentation() {
         start()
     }
 
+    // The first session and its graph file can both go away before the next stage.
+    private fun imagePipeline(graph: File) {
+        fun open(asset: String): Session {
+            targetContext.assets.open(asset).use { input ->
+                graph.outputStream().use { input.copyTo(it) }
+            }
+            return Session.open(graph.absolutePath)
+        }
+        val rgb = ByteArray(3 * 224 * 224)
+        for (pixel in 0 until 224 * 224) {
+            if (pixel % 224 < 112) rgb[3 * pixel] = 255.toByte()
+            rgb[3 * pixel + 1] = 128.toByte()
+        }
+        val prepared = open("mobilenet_input.onnx.textproto").use {
+            it.run(mapOf("rgb" to Tensor(2, longArrayOf(1, 224, 224, 3), rgb)), listOf("input"))
+        }
+        val image = prepared.getValue("input")
+        check(image.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
+        val pixels = image.toFloatArray()
+        check(pixels[111] > 2 && pixels[112] < -2 && pixels[224] > 2)
+        val means = open("image_mean.onnx.textproto").use {
+            it.run(prepared, listOf("means")).getValue("means").toFloatArray()
+        }
+        val expected = floatArrayOf((0.5f - 0.485f) / 0.229f, (128 / 255f - 0.456f) / 0.224f, -0.406f / 0.225f)
+        check(means.size == 3 && means.indices.all { kotlin.math.abs(means[it] - expected[it]) < 0.002f })
+    }
+
     override fun onStart() {
         val result = Bundle()
         val model = File(targetContext.cacheDir, "relu.onnx.textproto")
@@ -33,6 +60,7 @@ class Check : Instrumentation() {
                 model.outputStream().use { input.copyTo(it) }
             }
             integerTensors(model.absolutePath)
+            imagePipeline(model)
             targetContext.assets.open("history.onnx.textproto").use { input ->
                 model.outputStream().use { input.copyTo(it) }
             }
