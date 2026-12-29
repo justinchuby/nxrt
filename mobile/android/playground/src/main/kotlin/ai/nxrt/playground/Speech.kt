@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.withResumed
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -81,7 +82,7 @@ internal class SpeechTiming(
     }
 }
 
-private class Transcript(val text: String, val timing: SpeechTiming)
+private class Transcript(val text: String, val timing: SpeechTiming? = null, val samples: Int = 0)
 
 private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.HostAdmission): Transcript {
     val start = elapsedRealtimeNanos()
@@ -89,17 +90,7 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
     val model = pin.open(root)
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
-    val features = try {
-        assets.open("nemo_features.onnx.textproto").use { input ->
-            graph.outputStream().use { input.copyTo(it) }
-        }
-        Session.open(graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
-            it.run(mapOf("pcm" to signal), listOf("audio_signal", "length"))
-        }
-    } finally {
-        graph.delete()
-    }
+    val features = withFeatures(host) { it.run(mapOf("pcm" to signal), listOf("audio_signal", "length")) }
     val prepared = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
     val logits = Session.open(model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
@@ -107,9 +98,29 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
     }
     val recognized = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val tokens = assets.open("nemo_tokens.txt").bufferedReader().use { reader ->
-        reader.readLines().map { it.substringBeforeLast(' ') }
+    val decoded = decodeSpeech(logits, speechTokens())
+    val end = elapsedRealtimeNanos()
+    return Transcript(decoded, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
+        recognized - prepared, end - recognized))
+}
+
+internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, block: (Session) -> T): T {
+    val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
+    return try {
+        assets.open("nemo_features.onnx.textproto").use { input ->
+            graph.outputStream().use { input.copyTo(it) }
+        }
+        Session.open(graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use(block)
+    } finally {
+        graph.delete()
     }
+}
+
+internal fun Context.speechTokens() = assets.open("nemo_tokens.txt").bufferedReader().use { reader ->
+    reader.readLines().map { it.substringBeforeLast(' ') }
+}
+
+internal fun decodeSpeech(logits: Tensor, tokens: List<String>): String {
     require(tokens.size == 1025 && tokens.last() == "<blk>" &&
         logits.shape.size == 3 && logits.shape[0] == 1L && logits.shape[2] == tokens.size.toLong()) {
         "Expected NeMo English CTC scores and matching token list."
@@ -117,16 +128,13 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
     val values = logits.toFloatArray()
     require(values.size % tokens.size == 0 && values.all { it.isFinite() }) { "Invalid CTC scores." }
     var previous = tokens.lastIndex
-    val decoded = buildString {
+    return buildString {
         for (offset in values.indices step tokens.size) {
             val best = tokens.indices.maxBy { values[offset + it] }
             if (best != previous && best != tokens.lastIndex) append(tokens[best])
             previous = best
         }
     }.replace('▁', ' ').trim()
-    val end = elapsedRealtimeNanos()
-    return Transcript(decoded, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
-        recognized - prepared, end - recognized))
 }
 
 @Composable
@@ -135,12 +143,48 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     val context = LocalContext.current.applicationContext
     var transcript by remember { mutableStateOf<Transcript?>(null) }
     var credits by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf<Job?>(null) }
+    var finish by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
+    var draft by remember { mutableStateOf<String?>(null) }
+    var denied by remember { mutableStateOf(false) }
     DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) transcript = null }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) recording?.cancel()
+            if (event == Lifecycle.Event.ON_STOP) transcript = null
+        }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            recording?.cancel()
+        }
     }
     val host = LocalAdmission.current
+    fun stream(sample: Boolean) {
+        start {
+            transcript = null
+            draft = null
+            val stop = CompletableDeferred<Unit>()
+            recording = currentCoroutineContext().job
+            try {
+                lifecycle.withResumed { Unit }
+                context.streamSpeech(pin, root, host, sample, stop, ready = {
+                    finish = stop
+                    draft = if (sample) "Streaming sample…" else "Listening…"
+                }) { text, samples, final ->
+                    if (final) transcript = Transcript(text, samples = samples)
+                    else draft = "Draft · ${samples / 16000} s · $text"
+                }
+            } finally {
+                recording = null
+                finish = null
+                draft = null
+            }
+        }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        denied = !allowed
+        if (allowed && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) stream(false)
+    }
     fun predict(uri: Uri?) {
         start {
             transcript = null
@@ -154,6 +198,22 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Recordings stay on this device.")
     Button({ predict(null) }, enabled = idle) { Text("Transcribe sample") }
     OutlinedButton({ picker.launch(arrayOf("audio/*")) }, enabled = idle) { Text("Choose WAV") }
+    Text("Live English · up to 10 seconds. Each draft can change. Audio stays in memory.")
+    if (recording == null) {
+        OutlinedButton({ stream(true) }, enabled = idle) { Text("Stream sample") }
+        OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
+            Text("Start microphone")
+        }
+    } else {
+        if (finish != null) {
+            Button({
+                finish?.complete(Unit)
+                finish = null
+            }) { Text("Finish utterance") }
+        }
+        Text(if (finish == null && draft != null) "Finalizing…" else draft ?: "Preparing audio…")
+    }
+    if (denied) Text("Microphone access denied. Allow it in Settings or choose a WAV.")
     transcript?.let {
         Text(it.text.ifEmpty { "No speech detected" })
         if (it.text.isNotBlank()) {
@@ -163,9 +223,11 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
                 Text("Install TinyStories first to continue the transcript as fiction.")
             }
         }
-        Text(it.timing.summary())
-        Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.",
-            style = MaterialTheme.typography.bodySmall)
+        if (it.timing != null) {
+            Text(it.timing.summary())
+            Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.",
+                style = MaterialTheme.typography.bodySmall)
+        } else Text("Final · ${it.samples / 16} ms")
     }
     TextButton({ credits = !credits }) { Text("Credits") }
     if (credits) {

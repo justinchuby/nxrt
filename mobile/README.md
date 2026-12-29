@@ -38,7 +38,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Exercise explicit state across sessions, [packaged graphs](#run-a-packaged-graph) and cancellable text streams. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6595](https://github.com/justinchuby/nxrt/pull/6595) | Compare direct and packaged output for the same pinned model and stress slow readers, cancellation and concurrent close. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Use local files or [browse the Hub](#search-and-browse). Verify pins and sidecars, then [interrupt a transfer](#test-interruption-during-a-live-download). | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6644](https://github.com/justinchuby/nxrt/pull/6644) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6650](https://github.com/justinchuby/nxrt/pull/6650) | On both phones kill and relaunch offline, invoke, delete and check reclamation after the last lease. Exercise failed updates. |
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Calibrate peak estimates against observed device memory. Keep unknowns explicit. A storage fit gives no evidence of execution support. |
-| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, live camera frames, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Qualify both cameras on hardware and add streaming speech. |
+| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, live camera frames, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Qualify both cameras and Android microphone capture on hardware. Add iOS live speech. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
 | [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Exercise [pressure handling](#playground-resource-policy), then compare [timings and memory](#load-limits-and-timing-comparisons) with a CPU reference. | [#6568](https://github.com/justinchuby/nxrt/pull/6568) · [#6597](https://github.com/justinchuby/nxrt/pull/6597) · [#6600](https://github.com/justinchuby/nxrt/pull/6600) | Reproduce a redacted report from a clean app. Measure sustained runs, thermal throttling and diagnostics overhead on hardware. |
 
@@ -160,7 +160,7 @@ and any failures. Include a constrained device in the hardware matrix.
 6. In **Models**, tap **Download NeMo** (27 MB). Choose **Transcribe sample**
    or **Choose WAV** for a mono, 16 kHz, signed PCM16 recording between 0.1 and
    10 seconds. The demo uses an English speech recognizer and greedy CTC decoding.
-   It needs no microphone permission. The app reads a selected file locally and
+   WAV input needs no microphone permission. The app reads the file locally and
    clears the transcript and timing when backgrounded. The real-time factor
    (RTF) divides elapsed time by decoded frames / 16,000. A value below 1
    means the pipeline finished faster than the recording plays. Timing starts
@@ -170,6 +170,18 @@ and any failures. Include a constrained device in the hardware matrix.
    stays on screen only and is independent of the Models diagnostics export.
    See the [speech recipe](catalog/README.md#english-speech)
    for model, recording and attribution details.
+
+   On Android, tap **Stream sample** to see drafts without microphone access.
+   For a live utterance, tap **Start microphone**, allow access and wait for
+   **Listening…**. Tap **Finish utterance** or let capture reach 10 seconds.
+   Leaving the screen or pausing the activity cancels capture. Audio stays
+   in memory. Only the final transcript can seed a story.
+
+   NeMo exposes no streaming state here. The app reuses the two sessions and
+   reprocesses the utterance so far each second, replacing the draft. Under
+   load it skips stale drafts and keeps the full audio for the final pass.
+   The 10-second cap bounds memory and repeated work. Reported duration for
+   this mode is audio length. Use the WAV path for cold inference timing.
 7. **Download TinyStories** in **Models** installs a quantized language model
    and its tokenizer together (16 MB). Review the linked model card first.
    Tap **Generate story** to continue an English prompt offline. Use **Cancel**
@@ -613,6 +625,17 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
 Omit the liveHub property to skip the network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
+
+### Android streaming speech checks
+
+The opt-in `PlaygroundTest#streamSpeech` check with `liveHub=true` downloads
+NeMo and sends the sample through the streaming path in paced blocks. It
+checks partial output, pause, restart, early finish and the 2,040 ms final
+transcript against the WAV recipe. To exercise denial on a disposable
+emulator, suppress the permission prompt with recording access denied and
+pass `-e microphoneDenied true` to the instrumentation runner. Neither
+test requires live recording. Check physical microphone capture, interruption
+and latency separately.
 
 ### iOS live camera checks
 

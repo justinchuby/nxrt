@@ -3,6 +3,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <application android:label="NXRT Playground" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".PlaygroundActivity" android:exported="true">
             <intent-filter>
