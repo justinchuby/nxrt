@@ -200,20 +200,23 @@ impl FilterView {
     }
 }
 
-// The five exponent bits are all in the high byte of little-endian
-// binary16. Reduce a block at a time so the compiler can vectorize the
-// scan even when the checkpoint range is unaligned.
-pub(super) fn finite_fp16(bytes: &[u8]) -> bool {
+// Reduce full blocks without early exits so unaligned checkpoint ranges
+// can be scanned with vector instructions.
+fn all_lanes<const N: usize>(bytes: &[u8], fits: impl Fn(&[u8; N]) -> bool) -> bool {
+    const { assert!(64usize.is_multiple_of(N)) };
     let (blocks, tail) = bytes.as_chunks::<64>();
-    let finite = |word: &[u8; 2]| word[1] & 0x7c != 0x7c;
     blocks.iter().all(|block| {
         block
-            .as_chunks::<2>()
+            .as_chunks::<N>()
             .0
             .iter()
-            .fold(true, |ok, word| ok & finite(word))
-    }) && tail.len().is_multiple_of(2)
-        && tail.as_chunks::<2>().0.iter().all(finite)
+            .fold(true, |ok, word| ok & fits(word))
+    }) && tail.len().is_multiple_of(N)
+        && tail.as_chunks::<N>().0.iter().all(fits)
+}
+
+pub(super) fn finite_fp16(bytes: &[u8]) -> bool {
+    all_lanes(bytes, |word| u16::from_le_bytes(*word) & 0x7fff < 0x7c00)
 }
 
 pub(super) fn scaled_constant(
@@ -391,6 +394,21 @@ impl<'a> Weights<'a> {
         };
         Ok(Self { dtype, data })
     }
+    fn fits_fp16(&self) -> bool {
+        // 65520 is the midpoint between 65504 and 65536. Ties round
+        // to infinity. Compare signless encodings to reject NaNs too.
+        const LIMIT: u32 = 65520f32.to_bits();
+        match self.dtype {
+            DataType::Float16 => finite_fp16(self.data),
+            DataType::Float32 => {
+                all_lanes(self.data, |w| u32::from_le_bytes(*w) & 0x7fff_ffff < LIMIT)
+            }
+            DataType::BFloat16 => all_lanes(self.data, |w| {
+                (u16::from_le_bytes(*w) & 0x7fff) <= (LIMIT >> 16) as u16
+            }),
+            _ => unreachable!(),
+        }
+    }
     fn len(&self) -> usize {
         self.data.len() / self.dtype.byte_size()
     }
@@ -557,12 +575,13 @@ pub(super) fn gemm(
     // can check the original contiguous range without staging a MIL copy.
     if !g.materialize && scale == 1. {
         let data = Weights::read(g, weight)?;
-        if data.dtype == DataType::Float16 {
-            if out.checked_mul(k) != Some(data.len()) || !finite_fp16(data.data) {
-                return Err("expected a complete finite FP16 projection matrix".into());
-            }
-            return Ok(lower::source(b, &target, None)?);
+        if out.checked_mul(k) != Some(data.len()) || !data.fits_fp16() {
+            return Err(
+                "expected a complete projection matrix with values that round to finite FP16"
+                    .into(),
+            );
         }
+        return Ok(lower::source(b, &target, None)?);
     }
     let w = pack_projection(g, b, weight, &[out, k], !trans_b, scale)?;
     Ok(b.linear(x, &w, bias.as_ref())?)
@@ -789,4 +808,36 @@ pub(super) fn round_bf16(b: &Builder, x: &Tensor) -> Result<Tensor> {
     let signed = b.select(&b.less_than(x, &zero)?, &b.subtraction(&zero, &y)?, &y)?;
     // Below 2^-16 every FP16 subnormal already fits in eight bits.
     Ok(b.select(&b.less_than(&m, &one)?, x, &signed)?)
+}
+
+#[test]
+fn projection_range_matches_half_rounding() {
+    let check = |dtype, data: &[u8], value: f32| {
+        let weights = Weights { dtype, data };
+        assert_eq!(
+            weights.fits_fp16(),
+            f16::from_f32(value).is_finite(),
+            "{dtype:?} {value:?}"
+        );
+    };
+    for bits in 0..=u16::MAX {
+        check(
+            DataType::BFloat16,
+            &bits.to_le_bytes(),
+            half::bf16::from_bits(bits).to_f32(),
+        );
+    }
+    for x in [
+        0.,
+        65504.,
+        65520f32.next_down(),
+        65520.,
+        65520f32.next_up(),
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        for value in [x, -x] {
+            check(DataType::Float32, &value.to_le_bytes(), value);
+        }
+    }
 }
