@@ -217,7 +217,11 @@ impl RowScratch {
         start: usize,
     ) -> anyhow::Result<()> {
         self.visit(h, step, start, |row| {
-            cache.append_token_kv(sequence, &[row])?;
+            // This single-layer bridge exposes only length-bounded rows.
+            // Keep the same tail ownership rule as singleton dispatch.
+            let mut token = cache.begin_row_append(sequence)?;
+            token.append_layer(row)?;
+            token.finish()?;
             Ok(())
         })
     }
@@ -583,7 +587,7 @@ impl StoredKv for PagedHistory {
         let seq = child.sequence();
         let count = request.row_count();
         if count == 1 {
-            let mut token = child.cache.begin_token(seq).map_err(failure)?;
+            let mut token = child.cache.begin_row_append(seq).map_err(failure)?;
             request.dispatch(&mut LayerWriter {
                 token: &mut token,
                 bytes_read,

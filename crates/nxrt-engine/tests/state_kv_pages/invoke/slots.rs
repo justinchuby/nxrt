@@ -236,7 +236,7 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
         current.get().get("first")?.export()?[1].to_vec_f32(),
         [1., 2., 3., 4.]
     );
-    assert_eq!(store.live_page_counts()?, (4, 0));
+    assert_eq!(store.live_page_counts()?, (3, 1));
     Ok(())
 }
 

@@ -746,7 +746,7 @@ fn internal_context_and_unrelated_scalar_survive_dispatch_and_fallback() -> anyh
 
 #[test]
 fn failed_mixed_append_never_replays_or_publishes_either_slot() -> anyhow::Result<()> {
-    let store = one_page()?;
+    let store = one_row_pool()?;
     let counts = Arc::new(StoreCounts::default());
     let owners: [(&str, StateOwner); 2] = [
         (
@@ -1419,7 +1419,7 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
         want["result"].to_vec_f32()?.try_into().unwrap(),
     );
     compare_mixed_cut(&state, &reference, 2)?;
-    assert_eq!(pages.live_page_counts()?, (2, 0));
+    assert_eq!(pages.live_page_counts()?, (1, 1));
     drop((old, first));
 
     // Occupy the only destination page. The carry stages before the KV import.
@@ -1534,8 +1534,19 @@ fn resume_attempt(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     let old = source.checkpoint(&state)?;
     let one = NonZeroUsize::MIN;
     let x = [3., 4.];
-    // The import fits but there is no page for the private forward.
-    let tight = limited_pool(1, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
+    // A two-row page fits both the imported cut and its first forward.
+    let spare = one_page()?;
+    let mut fits = open(&spare, cpu()?)?;
+    let pending = source
+        .attempt(&mut state, one, GenerationControl::new())?
+        .advance_resumed(&mut fits, feeds(x)?, 40)?;
+    assert_eq!(spare.live_page_counts()?, (1, 0));
+    drop(pending);
+    assert_eq!(spare.live_page_counts()?, (0, 0));
+    compare_mixed_cut(&state, &reference, 1)?;
+
+    // A one-row page fits the import alone. The private forward must fail.
+    let tight = one_row_pool()?;
     let mut blocked = open(&tight, cpu()?)?;
     let err = source
         .attempt(&mut state, one, GenerationControl::new())?
@@ -1544,8 +1555,7 @@ fn resume_attempt(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
         .unwrap();
     let reason = format!("{err:#}");
     assert!(
-        reason.contains("invoke managed graph step")
-            && reason.contains("cannot reserve transient KV migration memory"),
+        reason.contains("invoke managed graph step") && reason.contains("need 1 pages, have 0"),
         "{reason}"
     );
     assert_eq!(tight.live_page_counts()?, (0, 0));

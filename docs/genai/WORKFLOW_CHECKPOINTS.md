@@ -502,19 +502,59 @@ parent alone reports zero shared bytes even while its child is live.
 For example, fork twice from five 16 B rows. The three branches have
 240 B of logical payload. With two rows per page they reference 288 B
 including padding. They share all three pages, so the union is 96 B and
-the saving is 192 B. After one child appends, only the first two pages
-remain shared with its parent. The following numbers are **shared bytes**
-in the test fixture. The selection changes in each column.
+the saving is 192 B. The first child fills row six in the third page.
+Its parent still sees five rows. When the other child writes its own
+sixth row, it needs a private third page. Compare **shared bytes** for
+the selections below. A shared page can contain different visible lengths.
 
 | Storage | All three just forked | Parent and first writer | Two children after both write |
 | --- | ---: | ---: | ---: |
 | Dense | 80 | 0 | 0 |
-| Paged | 96 | 64 | 64 |
+| Paged | 96 | 96 | 64 |
 | Contiguous (32 rows) | 512 | 512 | 0 |
 
 The first contiguous writer can extend the bank beyond the protected
 prefix. The second needs its own bank. Equal contents in independent
 banks or pools never count as shared.
+
+#### Budget for concurrent branches
+
+Use `open(package, ManagedKvStorage::Paged)` from [step 2](#2-open-the-package).
+For a bare graph, bind a `PagedKvStore` through `KvOwner::with_store`.
+Tail reuse is automatic when the execution provider appends logical
+rows directly. You do not need to change the graph or the package.
+
+```text
+Parent, length 5       [1 2] [3 4] [5 ·]
+First child, length 6  [1 2] [3 4] [5 A]  same three pages
+Other child, length 6  [1 2] [3 4] [5 B]  new last page
+```
+
+Allow one new page per writer at a full boundary. At a partial boundary
+the first writer can use the unoccupied row. Budget a page for each
+conflict. A retained longer branch can already occupy that row, even
+after the current branch rewinds. On exhaustion, release unneeded
+branches or increase the pool and retry from the committed state.
+With just the original prefix left, a retry can reclaim the abandoned
+suffix. With multiple pins the store can conservatively copy it.
+
+Run these checks from the repository root. They require no model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=projected_decode_borrows_rows_without_flat_history_allocations \
+  --test_arg=eight_branches_copy_a_partial_tail_only_on_conflict \
+  --test_arg=pressure_never_substitutes_tensor_execution \
+  --test_output=all --nocache_test_results
+```
+
+Expect three passes. The [32K checks](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+cover a single growing history and eight distinct branches from a
+32,767-row prefix. The [one-page check](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+keeps a longer child live, observes refusal, then drops it and retries.
+Tensor fallback can still allocate a replacement for a partial page.
+See the [page counts](../validation/state-kv/README.md) for both paths.
 
 #### Inspect one group or the whole opaque state
 

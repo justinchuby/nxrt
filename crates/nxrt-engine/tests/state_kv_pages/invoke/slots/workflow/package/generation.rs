@@ -1507,13 +1507,13 @@ fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Resu
 
         engine.generate_in_session(child, input("x").request)?;
         let first = engine.workflow_slot_storage(&[&p, &c], left)?;
-        // The first contiguous writer extends the same bank beyond the
-        // protected prefix. A second writer must detach to preserve it.
+        // The first writer extends unused space in the same bank or
+        // last page. A second writer must detach to preserve it.
         assert_eq!(
             first.shared_bytes,
             match storage {
                 Dense => 0,
-                Paged => 64,
+                Paged => 96,
                 Contiguous => 512,
             }
         );

@@ -1429,6 +1429,22 @@ across queries and heads. An unrestricted query can see the entire block.
 Use [implicit visibility](#implicit-visibility) to restrict reads without a mask feed.
 A read failure cannot publish a partial update or trigger tensor replay.
 
+A logical version pins the rows it exposes. In a pool dedicated to
+length-bounded readers, `PagedKvCache::begin_row_append` can reserve
+the first unused row of a shared page while holding the exclusive cache
+borrow. The offset must equal the page's initialized row count. A
+conflicting writer detaches before touching data. Finishing publishes
+the row only after all layers write. Dropping a reservation leaves the
+old lengths intact, and the next writer initializes every layer again.
+A fork at the source's current cut can trim an abandoned suffix when
+the source and new fork are the only references to that page.
+
+Keep `begin_token` for pools with whole-page snapshots, device replicas
+or consumers that inspect padding. They need stable physical contents.
+Indexed rewrites still detach shared pages. Tensor fallback verifies
+complete pages and rebuilds a partial tail from the projected result.
+See [branch budgeting](../genai/WORKFLOW_CHECKPOINTS.md#budget-for-concurrent-branches).
+
 The [handoff and pressure tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
 drop a fixed prefill session, fork on a partial page in a different
 single-row session, and exhaust a leased pool before retrying.

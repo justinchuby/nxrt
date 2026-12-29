@@ -392,10 +392,12 @@ fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<
                 )?;
                 Ok(())
             };
+        // The first writer needs a new page only at a full boundary.
+        let checkout = usize::from(length.is_multiple_of(2));
         advance(&mut graph, &child, 7.)?;
-        assert_eq!(store.live_page_counts()?.0, baseline.0 + 1);
+        assert_eq!(store.live_page_counts()?.0, baseline.0 + checkout);
         advance(&mut graph, &loser, -10.)?;
-        assert_eq!(store.live_page_counts()?.0, baseline.0 + 2);
+        assert_eq!(store.live_page_counts()?.0, baseline.0 + checkout + 1);
         let rejected = read(&mut graph, &loser)?;
         // Keep the displaced child cut pinned so reclamation cannot
         // hide an allocation during either promotion.
@@ -403,9 +405,8 @@ fn nested_winner_promotes_both_slots_at_one_pinned_boundary() -> anyhow::Result<
         let (leaf, inner) = intermediate.fork_for_promotion()?;
         let pages = store.live_page_counts()?.0;
         append(&mut graph, &leaf, 11.)?;
-        // One tail per store, even with Q = K = V on the first writer
-        // and no reader on the second.
-        assert_eq!(store.live_page_counts()?.0, pages + 2);
+        // Both stores now have length + 1 rows and can extend partial tails.
+        assert_eq!(store.live_page_counts()?.0, pages + 2 * (length % 2));
         let chosen = leaf.snapshot()?;
         append(&mut graph, &leaf, 99.)?;
         let before = store.live_page_counts()?;

@@ -16,7 +16,6 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
     let meter = Arc::new(KvTelemetry::default());
     cache.page_table.attach_telemetry(meter.clone());
     let pool_bytes = meter.page_traffic().store_bytes;
-    let page_bytes = cache.page_table.bytes_per_page();
     let store = PagedKvStore::new(cache)?;
     let counts = StoreCounts::chunks();
     let capacity = (EDGE + 2).try_into()?;
@@ -85,16 +84,16 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
             (2 * (prefix + 2) * 2 * LANE) as u64
         );
         let after = meter.page_traffic();
-        let split = u64::from(!prefix.is_multiple_of(PAGE));
-        assert_eq!(meter.snapshot().allocations - pages, 1);
-        assert_eq!(after.cow_pages - before.cow_pages, split);
-        assert_eq!(after.cow_bytes - before.cow_bytes, split * page_bytes);
+        let checkout = u64::from(prefix.is_multiple_of(PAGE));
+        assert_eq!(meter.snapshot().allocations - pages, checkout);
+        assert_eq!(after.cow_pages - before.cow_pages, 0);
+        assert_eq!(after.cow_bytes - before.cow_bytes, 0);
         assert_eq!(after.snapshot_pages, 0);
         assert_eq!(after.migration_pages, 0);
         assert_eq!(after.peak_store_bytes, pool_bytes);
         assert_eq!(
             store.live_page_counts()?,
-            (prefix.div_ceil(PAGE) + 1, prefix / PAGE)
+            ((prefix + 1).div_ceil(PAGE), prefix.div_ceil(PAGE))
         );
 
         let reads = fixed_store.invocation_bytes_read();
@@ -159,6 +158,66 @@ fn projected_decode_borrows_rows_without_flat_history_allocations() -> anyhow::R
     }
     drop((past, linear));
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn eight_branches_copy_a_partial_tail_only_on_conflict() -> anyhow::Result<()> {
+    use nxrt_session::state::StateStorageUsage;
+
+    const PAGE: usize = 16;
+    const EDGE: usize = 32 * 1024;
+    const BRANCHES: usize = 8;
+    const PAGES: usize = EDGE / PAGE;
+    const BYTES: usize = PAGE * 4 * size_of::<f32>();
+    let mut cache = PagedKvCache::new_with_layer_tensor_configs(
+        PAGE,
+        KvDType::F32,
+        vec![LayerTensorConfig::with_widths(1, 2, 2)],
+        PAGES + BRANCHES - 1,
+    );
+    let meter = Arc::new(KvTelemetry::default());
+    cache.page_table.attach_telemetry(meter.clone());
+    let store = PagedKvStore::new(cache)?;
+    let owner = KvOwner::with_store(EDGE.try_into()?, Arc::new(store.clone()));
+    let mut s = session(native::reload()?.0, cpu()?, &owner)?;
+    let prefix = s.initial(
+        "kv_tensor_0",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, EDGE - 1, 2])?,
+            Tensor::zeros(DataType::Float32, vec![1, 1, EDGE - 1, 2])?,
+        ],
+    )?;
+    let before = meter.page_traffic();
+    let mut children = Vec::new();
+    for i in 0..BRANCHES {
+        let out = step(&mut s, &prefix, (i + 1) as f32)?;
+        children.push(out.state("next")?.clone());
+        let after = meter.page_traffic();
+        assert_eq!(after.cow_pages - before.cow_pages, i as u64);
+        assert_eq!(after.cow_bytes - before.cow_bytes, (i * BYTES) as u64);
+    }
+    assert!(!s.has_tensor_projection());
+    let usage = StateStorageUsage::measure(std::iter::once(&prefix).chain(&children))?;
+    assert_eq!(usage.shared_units, PAGES);
+    assert_eq!(usage.unique_units, PAGES + BRANCHES - 1);
+    assert_eq!(usage.unique_bytes, (usage.unique_units * BYTES) as u64);
+    assert_eq!(
+        usage.referenced_bytes,
+        ((1 + BRANCHES) * PAGES * BYTES) as u64
+    );
+    assert_eq!(prefix.history()?.length, EDGE - 1);
+    for field in prefix.export()? {
+        assert!(field.as_bytes().iter().all(|&b| b == 0));
+    }
+    for (i, branch) in children.iter().enumerate() {
+        let x = (i + 1) as f32;
+        let [k, v] = branch.export()?;
+        assert_eq!(&k.to_vec_f32()[(EDGE - 1) * 2..], &[x, 1.]);
+        assert_eq!(&v.to_vec_f32()[(EDGE - 1) * 2..], &[x, 2. * x]);
+    }
+    drop((prefix, children));
     assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
