@@ -743,6 +743,36 @@ pub(crate) mod tests {
         }
     }
 
+    // Keep Engine initialization off the async test stack, as in serving.
+    // Only the token IDs cross back to the package and reference checks.
+    fn native_tokens(
+        path: &std::path::Path,
+        variant: Option<String>,
+    ) -> anyhow::Result<nxrt_engine::TokenIds> {
+        std::thread::scope(|scope| {
+            crate::worker::engine_thread()
+                .spawn_scoped(scope, move || {
+                    let mut engine = nxrt_engine::Engine::from_dir(
+                        path,
+                        nxrt_engine::EngineConfig {
+                            package_variant: variant,
+                            native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+                            ..Default::default()
+                        },
+                    )?;
+                    let mut request = nxrt_engine::GenerateRequest::new(
+                        nxrt_engine::GeneratePrompt::TokenIds(vec![0]),
+                    );
+                    request.options.greedy = true;
+                    request.options.max_new_tokens = 2;
+                    request.options.stop_on_eos = false;
+                    Ok(engine.generate(request)?.token_ids)
+                })?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+
     // Run the two-token fixture through raw ORT feeds. Sharing the Engine
     // decoder here would make this comparison blind to routing regressions.
     fn reference_tokens(
@@ -993,22 +1023,7 @@ pub(crate) mod tests {
                         let paths = std::iter::once(spec.path.as_ref())
                             .chain(control.as_ref().map(|(_, _, transfer)| transfer.path()));
                         for path in paths {
-                            let mut engine = nxrt_engine::Engine::from_dir(
-                                path,
-                                nxrt_engine::EngineConfig {
-                                    package_variant: spec.package_variant.clone(),
-                                    native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap();
-                            let mut request = nxrt_engine::GenerateRequest::new(
-                                nxrt_engine::GeneratePrompt::TokenIds(vec![0]),
-                            );
-                            request.options.greedy = true;
-                            request.options.max_new_tokens = 2;
-                            request.options.stop_on_eos = false;
-                            let tokens = engine.generate(request).unwrap().token_ids;
+                            let tokens = native_tokens(path, spec.package_variant.clone()).unwrap();
                             assert_eq!(tokens, vec![1, 1]);
                             if let Some(env) = reference {
                                 assert_eq!(

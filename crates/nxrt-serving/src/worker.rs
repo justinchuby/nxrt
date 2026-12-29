@@ -827,6 +827,14 @@ impl Drop for SessionPlacementReservation {
     }
 }
 
+// Debug builds retain large unoptimized model initialization frames.
+pub(crate) fn engine_thread() -> thread::Builder {
+    let builder = thread::Builder::new();
+    #[cfg(debug_assertions)]
+    let builder = builder.stack_size(16 * 1024 * 1024);
+    builder
+}
+
 impl WorkerHandle {
     /// Spawn a worker, initialize its thread-affine state there, and wait until
     /// it reports ready.
@@ -857,10 +865,7 @@ impl WorkerHandle {
         let state = Arc::new(WorkerState::new());
         let thread_state = Arc::clone(&state);
         let thread_id = id;
-        // Debug builds retain large unoptimized model initialization frames.
-        let builder = thread::Builder::new().name(thread_name);
-        #[cfg(debug_assertions)]
-        let builder = builder.stack_size(16 * 1024 * 1024);
+        let builder = engine_thread().name(thread_name);
         let join = builder
             .spawn(move || run_worker_thread(thread_state, thread_id, ready_tx, initialize, run))
             .map_err(WorkerStartError::ThreadSpawn)?;
