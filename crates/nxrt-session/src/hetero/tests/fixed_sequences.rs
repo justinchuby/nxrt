@@ -266,15 +266,17 @@ fn fixed_sequence_refills_late_ingress_and_forwards_private_outputs() {
     .unwrap();
     let program = &session.exec.routing().unwrap().program;
     assert_eq!(program.device_runtimes.as_slice(), &[0]);
-    let readbacks: Vec<_> = program
-        .steps
-        .iter()
-        .map(|step| match &step.runner {
-            RegionTarget::Device(call) => &*call.ports.fixed_readbacks,
-            _ => unreachable!(),
-        })
-        .collect();
-    assert_eq!(readbacks, [&[0][..], &[][..], &[0][..]]);
+    let ports = &program.fixed_ports;
+    assert_eq!(ports.refills, [(0, 0), (1, 0)]);
+    assert_eq!(ports.readbacks, [(0, 0), (2, 0)]);
+    // A shortened first sequence must not refill the second input or
+    // publish the third output. A later start uses the same immutable table.
+    let head = ports.select(0, 1);
+    let tail = ports.select(1, 2);
+    assert_eq!(ports.refills[head.refills], [(0, 0)]);
+    assert_eq!(ports.readbacks[head.readbacks], [(0, 0)]);
+    assert_eq!(ports.refills[tail.refills], [(1, 0)]);
+    assert_eq!(ports.readbacks[tail.readbacks], [(2, 0)]);
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
     let baseline = stats();

@@ -2243,9 +2243,9 @@ the copy path. Caller inputs and initializers retain their original owners.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
   Each region in an explicit sequence can introduce an external input
-  or a completed Host result. The lane records the first reader's call
-  and input slot, then refills that allocation once per invocation before
-  dispatch or replay. Later readers reuse the same allocation. The Host
+  or a completed Host result. The region program records first uploads and
+  public readbacks in region order. Each lane selects ranges for its own
+  certified prefix and refills each input once before dispatch or replay. Later readers reuse the same allocation. The Host
   source keeps its original last use, including publication when it is
   also a graph output. Calls can forward outputs of earlier calls in the
   same sequence. No Device reader of

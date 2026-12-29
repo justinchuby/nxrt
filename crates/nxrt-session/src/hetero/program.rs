@@ -18,6 +18,7 @@ pub(super) struct RegionProgram {
     pub(super) primary: Option<EpId>,
     pub(super) providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     pub(super) steps: Vec<RegionStep>,
+    pub(super) fixed_ports: FixedPorts,
     pub(super) outputs: Box<[OutputSlot]>,
     // First call per distinct runtime, in execution order. Sibling contexts
     // share these indices but never a cached health result.
