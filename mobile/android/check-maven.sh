@@ -30,7 +30,7 @@ mkdir -p "$demo/ai/nxrt"
 cp -R "$repo/ai/nxrt/nxrt-genai" "$demo/ai/nxrt/"
 python3 -m zipfile -e "$repo/nxrt-playground-$version.zip" "$demo"
 gradle -p "$demo/sample/android/playground" assembleDebug assembleDebugAndroidTest \
-    testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest "$@"
+    testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest --tests ai.nxrt.playground.SpeechStreamTest "$@"
 app="$demo/sample/android/playground/build/outputs/apk/debug/Playground-debug.apk"
 "${ANDROID_HOME:?}/build-tools/35.0.0/zipalign" -c -P 16 4 "$app"
 python3 - "$app" "$repo/nxrt-android-$version.json" "$version" <<'PYTHON'

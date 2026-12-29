@@ -774,6 +774,18 @@ struct Models: View {
         }
       }
     }
+    if let voice = Synthesis.pins {
+      Section("Text to speech · English") {
+        Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
+        Link("Review MMS voice license", destination: URL(string: "https://huggingface.co/facebook/mms-tts-eng")!)
+        if modelLimit < voice.model.bytes + voice.vocab.bytes {
+          Text("Choose 256 MiB or higher under Model limit to download this voice.").font(.footnote)
+        }
+        Button("Download MMS voice") {
+          start { try await download(voice.model, companions: [voice.vocab]) }
+        }.disabled(modelLimit < voice.model.bytes + voice.vocab.bytes)
+      }
+    }
     if let decision = Decision.pins {
       Section("Decision · English") {
         Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
@@ -916,6 +928,14 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
+    if let voice = Synthesis.pins, entry.source == voice.model.url {
+      if modelLimit < voice.model.bytes {
+        Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
+      } else {
+        SynthesisLab(voice: voice, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+          .id(entry.id)
+      }
+    }
     if let decision = Decision.pins, entry.source == decision.model.url {
       DecisionLab(decision: decision, root: entry.id, admission: admission, start: { useModel(entry, $0) })
         .id(entry.id)

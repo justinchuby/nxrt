@@ -53,6 +53,7 @@ the example controls on the selected model, above its raw tensor details.
 | [Decision](catalog/README.md#english-decisions) | Download MobileBERT. Analyze the sample ticket, switch examples or edit the claim and rerun. |
 | [Image generation](catalog/README.md#image-generation) | Download Kolam Kala. Generate a pattern, step forward, then return to the same seed. |
 | [Foreground segmentation](catalog/README.md#foreground-segmentation) | Download U²-Net. Segment the sample or choose a photo. Switch among overlay, mask and original. |
+| [Text to speech](catalog/README.md#english-text-to-speech) | Choose a 256 MiB model limit. Download the noncommercial MMS voice, synthesize a short English sentence, then play or replay it. |
 | [Speech recognition](catalog/README.md#english-speech) | Download NeMo. Transcribe the English sample, then try an audio file. |
 | [Photo classification](catalog/README.md#two-stage-image-inference) | Download MobileNetV2. Classify the sample or choose a photo. |
 | Text generation | Download TinyStories and its tokenizer. Continue a story from a prompt, a photo label or a transcript. |

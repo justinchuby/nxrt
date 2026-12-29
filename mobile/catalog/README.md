@@ -152,3 +152,41 @@ are one. No request is silently truncated.
 Use the opt-in iOS `testDecision` or Android `PlaygroundTest#decision`
 with `-e liveHub true` on an empty simulator installation. The tests
 exercise both tickets in sequence and check stale results are cleared.
+
+## English text to speech
+
+1. Review the [Meta MMS English base voice](https://huggingface.co/facebook/mms-tts-eng)
+   and [Xenova ONNX export](https://huggingface.co/Xenova/mms-tts-eng/tree/3f8955a2adbd6487ce57420620d4916de22b9dac).
+   The base model is [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/).
+   Use this example for noncommercial purposes only. The SDK includes no
+   voice weights. Choose an appropriately licensed model for your deployment.
+2. Choose **256 MiB** or higher under **Model limit** before downloading
+   or reopening this voice. The [FP32 model](mms.json) and [vocabulary](mms_vocab.json)
+   together need about 115 MB of storage. The file limit does not cap RAM.
+3. Tap **Download MMS voice**, then **Synthesize speech**. Try
+   “Welcome to the playground.” Enter up to 100 English characters, spell
+   out numbers and use simple punctuation. The app generates one full
+   sentence before enabling **Play speech**. Stop or replay the in-memory
+   recording without another model run. Editing the text clears the clip.
+   Leaving the foreground stops playback. Backgrounding discards both the
+   recording and edited text.
+
+This pinned export uses character IDs. Normalize ASCII letters to lower
+case, treat sentence punctuation and whitespace as boundaries and keep
+apostrophes and hyphens. Interleave zero between characters and at both ends.
+The character k itself has ID zero, so every position, even a zero, gets
+attention mask one. Feed two Int64 tensors of shape [1, sequence] named
+`input_ids` and `attention_mask`. Request only the Float32 `waveform` output.
+Validate [1, samples], duration up to 30 seconds, finite samples and a
+non-silent peak. Clamp to [−1, 1] before scaling to mono signed PCM16 at
+16 kHz. The duration predictor is stochastic. Replay uses the same PCM
+while a new synthesis can sound different.
+
+The opt-in online tests are `testSynthesis` on iOS and
+`PlaygroundTest#synthesis` with `-e liveHub true` on Android. With a
+dedicated Android emulator, pass `-e playSpeech true` to exercise playback,
+cancellation and replay. Run these tests with an empty Playground library.
+On iOS the offline playback test uses a muted player. Physical route
+changes, actual audible quality and memory on constrained devices still
+need verification. Use a native build including [#6724](https://github.com/justinchuby/nxrt/pull/6724)
+for the dynamic index operations in this graph.

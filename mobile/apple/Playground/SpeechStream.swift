@@ -48,10 +48,23 @@ private final class ConverterInput: @unchecked Sendable {
   }
 }
 
+// Recording and playback share one process-wide AVAudioSession across scenes.
+enum PlaygroundAudio {
+  private static let inUse = OSAllocatedUnfairLock(initialState: false)
+
+  static func acquire() throws {
+    let acquired = inUse.withLock { busy in
+      guard !busy else { return false }
+      busy = true
+      return true
+    }
+    guard acquired else { throw LabError("Finish recording or playback in the other window first.") }
+  }
+
+  static func release() { inUse.withLock { $0 = false } }
+}
+
 enum SpeechStream {
-  // AVAudioSession is process-wide. A second scene must not deactivate
-  // the first scene's recording or restore the wrong category.
-  private static let microphoneBusy = OSAllocatedUnfairLock(initialState: false)
   typealias Blocks = AsyncThrowingStream<[Float], Error>
   typealias Windows = AsyncThrowingStream<SpeechWindow, Error>
   typealias Ready = @MainActor @Sendable (@escaping @Sendable () -> Void) -> Void
@@ -104,13 +117,8 @@ enum SpeechStream {
     }
 
     try Task.checkCancellation()
-    let acquired = microphoneBusy.withLock { busy in
-      guard !busy else { return false }
-      busy = true
-      return true
-    }
-    guard acquired else { throw LabError("Finish recording in the other window first.") }
-    defer { microphoneBusy.withLock { $0 = false } }
+    try PlaygroundAudio.acquire()
+    defer { PlaygroundAudio.release() }
     let audio = AVAudioSession.sharedInstance()
     let previous = (audio.category, audio.mode, audio.categoryOptions)
     try audio.setCategory(.record, mode: .measurement)
