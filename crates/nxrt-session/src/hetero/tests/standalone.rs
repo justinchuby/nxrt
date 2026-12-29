@@ -1120,27 +1120,16 @@ fn fan_out_boundary_transfer_is_deduplicated() {
 }
 
 #[test]
-fn device_ports_forward_only_same_owner_outputs_in_the_submitted_prefix() {
-    let mut graph = Graph::new();
-    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
-    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
-    let b = graph.create_named_value("b", DataType::Float32, static_shape([3]));
-    let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
-    let ep = EpId(1);
-    let mut produced = HashMap::new();
-    let first = DevicePorts::plan(5, ep, &[x], &[a, b], &mut produced);
-    let next = DevicePorts::plan(6, ep, &[b], &[c], &mut produced);
-    let last = DevicePorts::plan(7, ep, &[a, c], &[], &mut produced);
-    let other = DevicePorts::plan(8, EpId(2), &[a], &[], &mut produced);
-    assert_eq!(first.forwarded(0, 5), None);
-    assert_eq!(next.forwarded(0, 5), Some((0, 1)));
-    assert_eq!(last.forwarded(0, 5), Some((0, 0)));
-    assert_eq!(last.forwarded(1, 5), Some((1, 0)));
-    // A shorter submission must bind earlier results as residents.
-    assert_eq!(last.forwarded(0, 6), None);
-    assert_eq!(last.forwarded(1, 6), Some((0, 0)));
-    assert_eq!(last.forwarded(1, 7), None);
-    assert_eq!(other.forwarded(0, 5), None);
+fn only_produced_residents_in_the_submitted_prefix_can_be_forwarded() {
+    let source = InputSource::Resident(Some(ProducerPort {
+        region: 6,
+        output: 1,
+    }));
+    assert_eq!(source.forwarded(5), Some((1, 1)));
+    assert_eq!(source.forwarded(6), Some((0, 1)));
+    assert_eq!(source.forwarded(7), None);
+    assert_eq!(InputSource::Resident(None).forwarded(5), None);
+    assert_eq!(InputSource::External.forwarded(5), None);
 }
 
 #[test]
@@ -1151,7 +1140,7 @@ fn ordered_dispatch_requires_ready_inputs_and_no_early_device_release() {
         name: "x".into(),
         owner: device,
         value: ValueId(0),
-        source: InputSource::Resident,
+        source: InputSource::Resident(None),
     };
     let check = |input: &RegionInput, releases: &[RegionRelease]| {
         can_share_fence(device, releases, std::slice::from_ref(input))
@@ -1169,7 +1158,7 @@ fn ordered_dispatch_requires_ready_inputs_and_no_early_device_release() {
     input.source = InputSource::External;
     assert!(check(&input, &[]));
     assert!(!check(&input, &[private]));
-    input.source = InputSource::Resident;
+    input.source = InputSource::Resident(None);
     input.owner = EpId(0);
     assert!(!check(&input, &[]));
 }

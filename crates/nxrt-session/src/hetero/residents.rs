@@ -138,7 +138,7 @@ impl RegionSlots {
         (
             entry.slot,
             if reuse {
-                InputSource::Resident
+                InputSource::Resident(None)
             } else {
                 InputSource::External
             },
@@ -267,7 +267,7 @@ fn borrowing_an_external_feed_does_not_claim_an_upload() {
     assert!(matches!(feed(false).1, InputSource::External));
     let (reuse, source) = feed(true);
     assert_eq!(slot, reuse);
-    assert!(matches!(source, InputSource::Resident));
+    assert!(matches!(source, InputSource::Resident(_)));
 }
 
 #[test]

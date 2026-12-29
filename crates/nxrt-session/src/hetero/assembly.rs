@@ -401,7 +401,6 @@ impl RegionPlanBuilder<'_> {
             plan.partitions.len().saturating_sub(device_kernels.len()),
         );
         let mut steps = Vec::with_capacity(plan.partitions.len());
-        let mut device_ports = HashMap::new();
         let mut device_disposition = None;
         for (index, (partition, (provider, offer, device))) in
             plan.partitions.iter().zip(bound_partitions).enumerate()
@@ -420,13 +419,6 @@ impl RegionPlanBuilder<'_> {
                     });
                 }
                 let dispositions = vec![disposition; partition.outputs.len()];
-                let ports = DevicePorts::plan(
-                    index,
-                    partition.ep,
-                    inputs,
-                    &partition.outputs,
-                    &mut device_ports,
-                );
                 let input_feeds = inputs
                     .iter()
                     .map(|&value| {
@@ -444,7 +436,7 @@ impl RegionPlanBuilder<'_> {
                 if disposition == PluginOutputDisposition::Host
                     && let Some(feed) = input_feeds
                         .iter()
-                        .find(|feed| matches!(feed.source, InputSource::Resident))
+                        .find(|feed| matches!(feed.source, InputSource::Resident(_)))
                 {
                     return Err(SessionError::HeterogeneousExecutionUnsupported {
                         placement_summary: format!(
@@ -462,7 +454,7 @@ impl RegionPlanBuilder<'_> {
                     release_after: Vec::new(),
                     runner: RegionTarget::Device(DeviceCall {
                         invocation: kernel.prepare_device_invocation(&dispositions)?,
-                        ports,
+                        ports: DevicePorts::new(index, disposition),
                         max_calls: 1,
                         independent_cpu: 0,
                     }),
@@ -518,7 +510,7 @@ impl RegionPlanBuilder<'_> {
         }
         let fixed_ports = plan_releases(&outputs, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
-            plan_fixed_spans(&mut steps, &device_ports);
+            plan_fixed_spans(&mut steps);
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {

@@ -2244,12 +2244,16 @@ the copy path. Caller inputs and initializers retain their original owners.
   same stream, scratch and lifetime checks as a longer sequence.
   Each region in an explicit sequence can introduce an external input
   or a completed Host result. The region program records first uploads and
-  public readbacks in region order. Each lane selects ranges for its own
-  certified prefix and refills each input once before dispatch or replay. Later readers reuse the same allocation. The Host
-  source keeps its original last use, including publication when it is
-  also a graph output. Calls can forward outputs of earlier calls in the
-  same sequence. No Device reader of
-  these bindings may be outside the sequence. Fixed sequences may cross the eager
+  public readbacks in region order. Each streamed region stores its port
+  ranges. Each lane selects its own certified prefix and stores its call
+  count. The first and last calls bound the port ranges for the prefix.
+  The lane refills each input once before dispatch or replay. Later readers
+  reuse the same allocation. The Host source keeps its original last use,
+  including publication when it is also a graph output.
+  Resident inputs identify their producing Device port when available.
+  Eager batches forward outputs within the batch and bind completed slots
+  for earlier producers. Fixed sequences must include all Device readers
+  of their private bindings. They may cross the eager
   release of refillable private ingress or a private output produced and
   consumed entirely in the sequence. These allocations remain charged to
   the governed Device allocator. Other releases, an input that needs an

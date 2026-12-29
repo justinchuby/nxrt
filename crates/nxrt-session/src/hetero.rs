@@ -165,9 +165,9 @@ pub(crate) use partitions::{HostCompilerFork, MixedHostWorkCache};
 use ports::FixedSpan;
 use ports::{
     CompletedBatch, DeviceBindings, DeviceCall, DevicePorts, DeviceWorkspace, FixedPorts,
-    FixedSequence, FixedSequencePlan, FixedSequencePolicy, FixedSequences, InputSource,
-    NativeRegionId, OutputSlot, ProducerPort, ReadbackUse, RegionInput, RegionRelease, RegionStep,
-    RegionTarget, can_share_fence, host_output_copy, plan_inline_destinations,
+    FixedSequence, FixedSequencePolicy, FixedSequences, InputSource, NativeRegionId, OutputSlot,
+    ProducerPort, ReadbackUse, RegionInput, RegionRelease, RegionStep, RegionTarget,
+    can_share_fence, host_output_copy, plan_inline_destinations,
     resident_device_stream_requirement, synchronous_device_cut_resident_input,
 };
 pub(crate) use ports::{DeviceLane, host_regions_publish_all_outputs};
