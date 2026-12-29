@@ -829,25 +829,27 @@ impl TieredPrefixStore {
         }
     }
 
-    /// Find the deepest cached prefix block in `chain` (ordered shallow → deep)
-    /// that exists in RAM, pending writes, or SSD.
-    pub fn find_longest_prefix(
+    /// Read candidates lazily, deepest first, strictly above `min_tokens`.
+    /// Supply a shallow-to-deep chain from [`compute_prefix_block_chain`].
+    /// Each item passes storage and length checks. The consumer still has to
+    /// validate its state schema and install the entire cut atomically.
+    /// Stop after success and release rejected pins before advancing so that
+    /// their Host grants can be reclaimed for shorter blocks.
+    pub fn prefix_candidates(
         &self,
         chain: &[(usize, PrefixBlockHash)],
         min_tokens: usize,
         require_sidecar_sig: Option<&str>,
-    ) -> Option<(usize, TieredPrefixPin, TieredPrefixHitTier)> {
-        for &(token_len, hash) in chain.iter().rev() {
-            if token_len <= min_tokens {
-                break;
-            }
-            if let Some((block, tier)) = self.get(hash, require_sidecar_sig)
-                && block.token_len == token_len
-            {
-                return Some((token_len, block, tier));
-            }
-        }
-        None
+    ) -> impl Iterator<Item = (TieredPrefixPin, TieredPrefixHitTier)> {
+        chain
+            .iter()
+            .rev()
+            .copied()
+            .take_while(move |&(len, _)| len > min_tokens)
+            .filter_map(move |(len, hash)| {
+                self.get(hash, require_sidecar_sig)
+                    .filter(|(block, _)| block.token_len == len)
+            })
     }
 
     /// Warm up to max_bytes across the primary and optional sidecar, including
@@ -1687,6 +1689,29 @@ mod tests {
     }
 
     #[test]
+    fn candidates_are_lazy_and_stop_above_the_local_cut() {
+        let store = open_store(TieredPrefixConfig::default()).unwrap();
+        let chain = compute_prefix_block_chain(b"test", &[1, 2, 3, 4, 5, 6], 1);
+        for &(tokens, hash) in &chain {
+            let mut block = hybrid(tokens);
+            match tokens {
+                4 => block.token_len = 5,
+                3 => block.sidecar_sig = "other".into(),
+                _ => {}
+            }
+            put(&store, hash, block);
+        }
+
+        let mut candidates = store.prefix_candidates(&chain, 1, Some("hybrid"));
+        assert_eq!(store.stats().lookups, 0);
+        assert_eq!(candidates.next().unwrap().0.token_len, 5);
+        assert_eq!(store.stats().lookups, 1);
+        assert_eq!(candidates.next().unwrap().0.token_len, 2);
+        assert!(candidates.next().is_none());
+        assert_eq!(store.stats().lookups, 4);
+    }
+
+    #[test]
     fn host_pressure_falls_back_to_a_shorter_cut_without_losing_the_deeper_pair() {
         let dir = temp_dir("read-pressure");
         let config = TieredPrefixConfig {
@@ -1709,10 +1734,11 @@ mod tests {
         let peer = memory
             .reserve(Tier::Host, 1, MemoryRole::KvCache, HolderId::new(2))
             .unwrap();
-        let (tokens, short, tier) = store
-            .find_longest_prefix(&chain, 0, Some("hybrid"))
+        let (short, tier) = store
+            .prefix_candidates(&chain, 0, Some("hybrid"))
+            .next()
             .unwrap();
-        assert_eq!((tokens, tier), (1, TieredPrefixHitTier::Ssd));
+        assert_eq!((short.token_len, tier), (1, TieredPrefixHitTier::Ssd));
         assert_eq!(ledger.used(Tier::Host), 33);
         assert_eq!(store.stats().read_admission_misses, 1);
         assert_eq!(store.stats().corrupt_rejections, 0);
@@ -1724,10 +1750,11 @@ mod tests {
         assert_eq!(store.stats().ram_evictions, 0);
         drop(short);
         // The same reservation now reclaims the idle cut and fits exactly.
-        let (tokens, pin, tier) = store
-            .find_longest_prefix(&chain, 0, Some("hybrid"))
+        let (pin, tier) = store
+            .prefix_candidates(&chain, 0, Some("hybrid"))
+            .next()
             .unwrap();
-        assert_eq!((tokens, tier), (2, TieredPrefixHitTier::Ssd));
+        assert_eq!((pin.token_len, tier), (2, TieredPrefixHitTier::Ssd));
         assert_eq!(store.stats().ram_evictions, 1);
         let (peer, hit) = store.get(deep, Some("hybrid")).unwrap();
         assert_eq!(hit, TieredPrefixHitTier::Ram);
@@ -1862,7 +1889,7 @@ mod tests {
         }
 
         // Reopen on the same directory (simulating server restart): cold index
-        // recovers both blocks and `find_longest_prefix` returns the deepest (512).
+        // recovers both blocks and yields the deepest (512) first.
         {
             let reopened = open_store(TieredPrefixConfig {
                 cache_dir: Some(dir.clone()),
@@ -1873,10 +1900,11 @@ mod tests {
             })
             .unwrap();
             assert_eq!(reopened.stats().ssd_blocks, 2);
-            let (matched, block, tier) = reopened
-                .find_longest_prefix(&chain, 0, Some("gdn_v1"))
+            let (block, tier) = reopened
+                .prefix_candidates(&chain, 0, Some("gdn_v1"))
+                .next()
                 .unwrap();
-            assert_eq!(matched, 512);
+            assert_eq!(block.token_len, 512);
             assert_eq!(tier, TieredPrefixHitTier::Ssd);
             assert_eq!(block.recurrent_sidecar.as_deref(), Some(&[9u8; 16][..]));
         }

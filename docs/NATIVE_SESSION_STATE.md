@@ -301,6 +301,49 @@ admits the combined KV and sidecar size before allocating either payload.
 A refused read increments `read_admission_misses`, preserves both files
 and allows a shorter matching prefix or ordinary execution.
 
+#### When a stored block cannot be restored
+
+Named Native turns and continuous batch slots try shorter complete blocks
+automatically. For example, a 13-token prompt can have stored cuts at 3,
+6, 9 and 12. If the decoder rejects the tensor inventory at 12 and 9,
+it can resume at 6. The lookup stops there. If all eligible blocks fail,
+the engine keeps its local choice or computes the prompt from scratch.
+An inherited fork still needs its own state to qualify for promotion.
+
+Storage hits count readable candidates. `restored_tokens` counts rows
+installed by the decoder. Neither counter proves the turn committed.
+Use the session version or the committed result to make that decision.
+
+Direct `nxrt-kv` consumers can use `TieredPrefixStore::prefix_candidates`.
+Pass the ordered chain from `compute_prefix_block_chain`, your best local
+row count and the required recurrent signature, if any. Only longer cuts
+are returned. Keep the pin until the consumer finishes reading. In this
+synchronous example `Ok(false)` means the attempt left the destination
+unchanged. Propagate errors when that guarantee is unavailable.
+
+```rust
+use nxrt_kv::{PrefixBlockHash, TieredPrefixBlock, TieredPrefixStore};
+
+pub fn try_blocks<E>(
+    store: &TieredPrefixStore,
+    chain: &[(usize, PrefixBlockHash)],
+    local_rows: usize,
+    signature: Option<&str>,
+    mut install: impl FnMut(&TieredPrefixBlock) -> Result<bool, E>,
+) -> Result<usize, E> {
+    for (block, _) in store.prefix_candidates(chain, local_rows, signature) {
+        if install(&block)? {
+            store.record_restored_tokens(block.token_len);
+            return Ok(block.token_len);
+        }
+    }
+    Ok(local_rows)
+}
+```
+
+Run the [recovery tests](validation/state-kv/README.md#check-tiered-prefix-recovery)
+to compare both execution paths against a cold turn.
+
 With no recoverable cut, a supported full replacement reprocesses the
 complete prompt. A cache miss can prepare a new boundary for future turns.
 Only a committed turn publishes it. Explicit `cold_start` bypasses live

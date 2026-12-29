@@ -1514,6 +1514,14 @@ fn tiered_export_admits_the_complete_hybrid_checkpoint_or_nothing() -> anyhow::R
     Ok(())
 }
 
+fn exchange_frame_contents(block: &mut nxrt_kv::TieredPrefixBlock) {
+    let sidecar = block.recurrent_sidecar.as_mut().unwrap();
+    assert!(sidecar.len() > 8);
+    // Keep both frame headers valid and preserve the complete tensor inventory.
+    std::mem::swap(&mut block.kv_bytes, sidecar);
+    block.kv_bytes[..4].swap_with_slice(&mut sidecar[..4]);
+}
+
 #[test]
 fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1524,11 +1532,7 @@ fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyho
     let (mut block, _lease) =
         native.export_tiered_prefix_block(Some("hybrid"), engine.governor.memory())?;
     let expected = native.snapshot_past()?.host_contents();
-    let sidecar = block.recurrent_sidecar.as_mut().unwrap();
-    assert!(sidecar.len() > 8);
-    // Keep each frame header valid and preserve the complete tensor inventory.
-    std::mem::swap(&mut block.kv_bytes, sidecar);
-    block.kv_bytes[..4].swap_with_slice(&mut sidecar[..4]);
+    exchange_frame_contents(&mut block);
     engine.generate_in_session(id, request(vec![1, 2, 3], SessionPromptMode::Full))?;
     let native = engine.native_session.as_mut().unwrap();
     let before = native.snapshot_past()?.host_contents();
@@ -1538,9 +1542,7 @@ fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyho
     assert!(err.to_string().contains("sidecar"), "{err}");
     assert_eq!(native.current_len(), len);
     assert!(native.snapshot_past()?.host_contents() == before);
-    let sidecar = block.recurrent_sidecar.as_mut().unwrap();
-    std::mem::swap(&mut block.kv_bytes, sidecar);
-    block.kv_bytes[..4].swap_with_slice(&mut sidecar[..4]);
+    exchange_frame_contents(&mut block);
     let valid = std::mem::take(&mut block.token_len);
     assert!(native.import_tiered_prefix_block(&block, None).is_err());
     assert_eq!(native.current_len(), len);
@@ -1548,6 +1550,76 @@ fn tiered_restore_rejects_misplaced_state_before_replacing_a_live_cut() -> anyho
     native.import_tiered_prefix_block(&block, None)?;
     assert_eq!(native.current_len(), block.token_len);
     assert!(native.snapshot_past()?.host_contents() == expected);
+    Ok(())
+}
+
+#[test]
+fn tiered_recovery_skips_incompatible_blocks_in_a_named_turn() -> anyhow::Result<()> {
+    verify_tiered_recovery(false)
+}
+
+#[test]
+fn tiered_recovery_skips_incompatible_blocks_in_a_batch_slot() -> anyhow::Result<()> {
+    verify_tiered_recovery(true)
+}
+
+fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("cache");
+    let mut engine = compressed_native_engine_with_batch(dir.path(), true, batched.then_some(2))?;
+    let prompt = (1..=13).collect::<Vec<TokenId>>();
+    let req = || request(prompt.clone(), SessionPromptMode::Full);
+    let store = tiered_store(&engine, &cache)?;
+    let (chain, sig) = engine
+        .native_session
+        .as_ref()
+        .unwrap()
+        .tiered_prefix_block_chain(
+            &engine.tiered_prefix_model_hint,
+            None,
+            &prompt,
+            store.block_tokens(),
+        );
+    assert!(sig.is_some());
+    for (len, hash) in chain {
+        let id = engine.create_session()?;
+        engine.generate_in_session(id, request(prompt[..len].to_vec(), SessionPromptMode::Full))?;
+        let (mut block, lease) = engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .export_tiered_prefix_block(sig.as_deref(), engine.governor.memory())?;
+        assert_eq!(block.token_len, len);
+        if len > 6 {
+            exchange_frame_contents(&mut block);
+        }
+        store.put(hash, block, lease)?;
+        engine.close_session(id)?;
+    }
+    store.flush();
+    assert_eq!(store.stats().ssd_blocks, 4);
+    drop(store);
+    let reference = engine.create_session()?;
+    let mut cold = req();
+    cold.options.cold_start = true;
+    let expected = engine.generate_in_session(reference, cold)?;
+    engine.close_session(reference)?;
+    let store = tiered_store(&engine, &cache)?;
+    engine.tiered_prefix_store = Some(store.clone());
+    let result = if batched {
+        let mut manager = engine.continuous_batch_manager(2)?;
+        crate::batched::finish_tiered_row(&mut manager, req())?
+    } else {
+        let live = engine.create_session()?;
+        engine.generate_in_session(live, request(prompt[..2].to_vec(), SessionPromptMode::Full))?;
+        engine.generate_in_session(live, req())?
+    };
+    assert_eq!(result.token_ids, expected.token_ids);
+    assert_eq!(result.prefix_cache_hit_len, 6);
+    let stats = store.stats();
+    assert_eq!(stats.restored_tokens, 6);
+    assert_eq!(stats.ssd_hits, 3, "read 12, 9, 6 and stop before 3");
+    assert_eq!(stats.corrupt_rejections, 0, "storage checks all passed");
     Ok(())
 }
 

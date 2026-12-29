@@ -22,6 +22,24 @@ It checks that both readers use one selection and compares every output
 byte with the full graph, including the K/V banks. The neighboring cases
 cover observable masks, different biases and rejected short key axes.
 
+## Check tiered prefix recovery
+
+Run the [shorter-block fallback](../../NATIVE_SESSION_STATE.md#when-a-stored-block-cannot-be-restored)
+from the repository root with no external model or ORT installation.
+
+```sh
+bazelisk test //:nxrt-engine-test //:nxrt-kv-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=tiered_recovery_skips_ --test_arg=candidates_are_lazy_ \
+  --test_output=all --nocache_test_results
+```
+
+Expect two Engine passes and one KV pass. The Engine cases reopen an SSD
+store with intact file checksums and misplaced recurrent fields in the two
+longest blocks. Both a named turn and a continuous batch slot must read
+three blocks, restore six rows and produce the cold reference tokens.
+The KV case checks lazy lookup, length, signature and the exclusive floor.
+
 ## What ran
 
 The benchmark tables below record historical measurements. “Explicit”

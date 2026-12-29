@@ -423,36 +423,37 @@ impl Engine {
             };
             // A protected fork can still publish a new cut derived from
             // its own execution. Avoid fetching an unusable SSD block.
-            if !preserve_inherited_state
-                && let Some((matched, block, tier)) =
-                    store.find_longest_prefix(&chain, best, sidecar_sig.as_deref())
-            {
+            if !preserve_inherited_state {
                 let native = self
                     .native_session
                     .as_mut()
                     .context("native decoder session is unavailable")?;
-                let append_undo = match &mut turn.baseline {
-                    NativeTurnBaseline::PreservedPrefix { host_past, .. } => host_past.as_mut(),
-                    _ => None,
-                };
-                match native.import_tiered_prefix_block(&block, append_undo) {
-                    Ok(()) => {
-                        native.bind_logical_state(identity)?;
-                        resume_from = matched;
-                        store.record_restored_tokens(matched);
-                        tracing::info!(
-                            matched_tokens = matched,
-                            prompt_tokens = prompt_tokens.len(),
-                            ?tier,
-                            "restored tiered RAM/SSD prefix checkpoint"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            matched_tokens = matched,
-                            error = %err,
-                            "tiered prefix block import failed; keeping the best local prefix"
-                        );
+                for (block, tier) in store.prefix_candidates(&chain, best, sidecar_sig.as_deref()) {
+                    let matched = block.token_len;
+                    let append_undo = match &mut turn.baseline {
+                        NativeTurnBaseline::PreservedPrefix { host_past, .. } => host_past.as_mut(),
+                        _ => None,
+                    };
+                    match native.import_tiered_prefix_block(&block, append_undo) {
+                        Ok(()) => {
+                            native.bind_logical_state(identity)?;
+                            resume_from = matched;
+                            store.record_restored_tokens(matched);
+                            tracing::info!(
+                                matched_tokens = matched,
+                                prompt_tokens = prompt_tokens.len(),
+                                ?tier,
+                                "restored tiered RAM/SSD prefix checkpoint"
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                matched_tokens = matched,
+                                error = %err,
+                                "tiered prefix rejected, trying a shorter cut"
+                            );
+                        }
                     }
                 }
             }
