@@ -30,6 +30,12 @@ For an ANE comparison, use the [matched graph workflow](../ane-profiling/SKILL.m
 - For a scheduler experiment, change only the command-buffer partitioning with `NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE=N`. This override also applies with timing disabled; `1` requests one dispatch (the queue-capacity floor can still make ranges larger). Verify the actual submission count in a separate trace. One large command buffer can remove CPU/GPU overlap and increase latency. Varying buffer size does not isolate dependency barrier cost.
 - Prefer an optimization that removes measured work. Check router normalization and selection together, packed weight layout and widening, recurrent state, and temporary tensors on short dependency chains. If a weight arrives as `[N,K]`, express it directly where the operator contract allows, then confirm the lowered plan consumes it in place. A cleaner generated graph can still produce the same dispatch count.
 
+## Verify Metal pipeline reuse across shapes
+
+- Give each build its own fresh, absolute `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR` under the user's private cache directory. Create the leaf with mode 0700. Enable `NXRT_DRIFT_METAL_TIMING=1` and verify the actual `drift-metal-binary-cache` path, hits, misses and publication. An archive-open line alone cannot establish that caching worked.
+- Run the same ordered shape sweep with a new process per case and one directory per build. Separate shape changes from changes to the activation, tile, precision or boundary checks. Check output bytes. Repeat on a complete model to measure how many pipelines the optimization actually removes.
+- Measure warm execution separately without timing instrumentation, alternating both orders. Report archive misses and step latency independently. A fresh Drift archive can still benefit from a warm system compiler cache.
+
 ## Validate candidates
 
 - Compare every value in the full vocabulary at each measured checkpoint using [the logits comparator](../../../scripts/compare_checkpoint_logits.py). Check finiteness and argmax. For the existing Drift/Qwen4 comparison, use `atol=rtol=0.0002` unless the task specifies a different contract.

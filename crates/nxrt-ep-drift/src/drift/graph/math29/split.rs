@@ -182,28 +182,13 @@ impl Gate {
         {
             return Err(invalid("split GLU requires flat packed buffers"));
         }
-        let add = if b.is_some() {
-            format!(
-                r#"
-  device const {elem}* bias = reinterpret_cast<device const {elem}*>(args.bias.GetHandle());
-  v = float({elem}(v + float(bias[col + {offset}])));
-  u = float({elem}(u + float(bias[col + {other}])));"#,
-                other = width - offset
-            )
-        } else {
-            String::new()
-        };
-        let body = expression(math, "lane", "u");
-        if let Some(Product {
-            x,
-            weights,
-            k,
-            tile,
-        }) = projection
-        {
-            let area = tile * tile;
-            let elements = 2 * area;
-
+        if let Some(product) = projection {
+            let Product {
+                x,
+                weights,
+                k,
+                tile,
+            } = product;
             let x = bind_value(g, builder, values, x)?;
             let weights = bind_value(g, builder, values, weights)?;
             let rows = count / width;
@@ -216,66 +201,7 @@ impl Gate {
             if let Some(b) = &b {
                 ports.push((c"bias", b));
             }
-            let full = rows.is_multiple_of(tile) && width.is_multiple_of(tile);
-            let (bounds, m, n, guard) = if full {
-                (
-                    String::new(),
-                    tile.to_string(),
-                    tile.to_string(),
-                    String::new(),
-                )
-            } else {
-                (
-                    format!("\n  int rows = args.x.Channels() / {};", k / 2),
-                    format!("min({tile}, rows - row0)"),
-                    format!("min({tile}, {width} - col0)"),
-                    format!("\n    if (row >= rows || column >= {width}) continue;"),
-                )
-            };
-            let source = format!(
-                r#"
-MAIN_FUNCTION($0) {{
-  device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
-  device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
-  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());{bounds}
-  int row0 = ucl::GetGroupId<1>() * {tile};
-  int col0 = ucl::GetGroupId<2>() * {tile};
-  auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-      x + row0 * {k}, dextents<int32_t, 2>({k}, {m}));
-  mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor({tile}, {tile}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
-      execution_simdgroups<4>> mm;
-  // With relaxed precision disabled, each destination store rounds the
-  // product to its ONNX type before the separate bias and activation.
-  threadgroup {elem} tile[{elements}];
-  #pragma unroll
-  for (int side = 0; side < 2; ++side) {{
-    auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, {n}));
-    auto dst = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(
-        tile + side * {area}, dextents<int32_t, 2>({tile}, {tile}));
-    mm.run(lhs, rhs, dst);
-  }}
-  ucl::SyncThreads<WorkGroup, Local>();
-  for (int i = ucl::GetLocalId<0>() * 4; i < {area}; i += 128 * 4) {{
-    int row = row0 + i / {tile};
-    int column = col0 + i % {tile};{guard}
-    {elem}4 packed;
-    #pragma unroll
-    for (int d = 0; d < 4; ++d) {{
-      int col = column + d;
-      float v = float(tile[i+d]);
-      float u = float(tile[i+{area}+d]);
-      {add}
-      {body}
-      packed[d] = {elem}(result);
-    }}
-    reinterpret_cast<device packed_uint2*>(y)[(row * {width} + column) / 4] = as_type<uint2>(packed);
-  }}
-}}
-"#,
-                other = width - offset
-            );
+            let source = product.source(elem, self);
             // SAFETY: clamp each input tensor to its own half and skip
             // inactive lanes after the barrier. Tiled Gemm requires N=2*width
             // divisible by eight, so every live four-element store fits.
@@ -290,6 +216,13 @@ MAIN_FUNCTION($0) {{
             }?;
             return Ok(result[0].clone());
         }
+        let add = bias_add(
+            elem,
+            b.is_some(),
+            &offset.to_string(),
+            &(width - offset).to_string(),
+        );
+        let body = expression(math, "lane", "u");
         let x = bind_value(g, builder, values, input)?;
         if x.shape() != [1, 1, 1, count as i32] {
             return Err(invalid("split GLU requires a flat packed source"));
@@ -334,5 +267,136 @@ MAIN_FUNCTION($0) {{
             )
         }?;
         Ok(result[0].clone())
+    }
+}
+
+fn bias_add(elem: &str, biased: bool, offset: &str, other: &str) -> String {
+    if biased {
+        format!(
+            r#"
+  device const {elem}* bias = reinterpret_cast<device const {elem}*>(args.bias.GetHandle());
+  v = float({elem}(v + float(bias[col + {offset}])));
+  u = float({elem}(u + float(bias[col + {other}])));"#
+        )
+    } else {
+        String::new()
+    }
+}
+
+impl Product {
+    fn source(self, elem: &str, gate: &Gate) -> String {
+        let Self { k, tile, .. } = self;
+        let full =
+            gate.width.is_multiple_of(tile) && (gate.count / gate.width).is_multiple_of(tile);
+        let biased = gate.bias.is_some();
+        let area = tile * tile;
+        let elements = 2 * area;
+        // Two half values per word. The two projection halves give
+        // width bias words and width * depth weight words with no padding.
+        let dimensions = if biased {
+            "int width = args.bias.Channels(); int depth = args.weights.Channels() / width;"
+                .to_owned()
+        } else {
+            format!("int depth = {k}; int width = args.weights.Channels() / depth;")
+        };
+        let (offset, other) = if gate.offset != 0 {
+            ("width", "0")
+        } else {
+            ("0", "width")
+        };
+        let add = bias_add(elem, biased, offset, other);
+        let body = expression(gate.math, "lane", "u");
+        let (bounds, m, n, guard) = if full {
+            (
+                String::new(),
+                tile.to_string(),
+                tile.to_string(),
+                String::new(),
+            )
+        } else {
+            (
+                "\n  int rows = args.x.Channels() / (depth / 2);".to_owned(),
+                format!("min({tile}, rows - row0)"),
+                format!("min({tile}, width - col0)"),
+                "\n    if (row >= rows || column >= width) continue;".to_owned(),
+            )
+        };
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
+  device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
+  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  {dimensions}{bounds}
+  int row0 = ucl::GetGroupId<1>() * {tile};
+  int col0 = ucl::GetGroupId<2>() * {tile};
+  auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      x + row0 * depth, dextents<int32_t, 2>(depth, {m}));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor({tile}, {tile}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm;
+  // With relaxed precision disabled, each destination store rounds the
+  // product to its ONNX type before the separate bias and activation.
+  threadgroup {elem} tile[{elements}];
+  #pragma unroll
+  for (int side = 0; side < 2; ++side) {{
+    auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+        w + (col0 + (side == 0 ? {offset} : {other})) * depth, dextents<int32_t, 2>(depth, {n}));
+    auto dst = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(
+        tile + side * {area}, dextents<int32_t, 2>({tile}, {tile}));
+    mm.run(lhs, rhs, dst);
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int i = ucl::GetLocalId<0>() * 4; i < {area}; i += 128 * 4) {{
+    int row = row0 + i / {tile};
+    int column = col0 + i % {tile};{guard}
+    {elem}4 packed;
+    #pragma unroll
+    for (int d = 0; d < 4; ++d) {{
+      int col = column + d;
+      float v = float(tile[i+d]);
+      float u = float(tile[i+{area}+d]);
+      {add}
+      {body}
+      packed[d] = {elem}(result);
+    }}
+    reinterpret_cast<device packed_uint2*>(y)[(row * width + column) / 4] = as_type<uint2>(packed);
+  }}
+}}
+"#
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_gate_reuses_metal_source_across_widths() {
+        let source = |dims, biased, reverse| {
+            let (g, _, _) = super::super::tests::projected_gate(
+                "GeGLU",
+                DataType::Float16,
+                dims,
+                biased,
+                reverse,
+            );
+            let gate = find(&g, &mut HashSet::new(), 16384)
+                .into_values()
+                .next()
+                .unwrap();
+            gate.projection.unwrap().source("half", &gate)
+        };
+        for reverse in [true, false] {
+            let base = source([8192, 320, 1280], true, reverse);
+            assert_eq!(base, source([2048, 640, 2560], true, reverse));
+            assert_eq!(base, source([512, 1280, 5120], true, reverse));
+            assert_ne!(base, source([512, 1280, 5120], true, !reverse));
+            assert_ne!(base, source([513, 1280, 5120], true, reverse));
+            let tail = source([129, 136, 68], false, reverse);
+            assert_eq!(tail, source([161, 136, 156], false, reverse));
+            assert_ne!(tail, source([161, 144, 156], false, reverse));
+        }
     }
 }
