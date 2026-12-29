@@ -6,6 +6,22 @@ and overhead probe. It does not approximate an entire decoder or demonstrate
 a throughput gain. The [per-process results](probe.csv) include both rounds,
 including the noisy GPU runs.
 
+## Check fixed attention masks
+
+Run the [written-prefix example](../../architecture/STATE_OPERATORS.md#bound-attention-reads-to-the-written-prefix)
+from the repository root on Native CPU. No checkpoint is required.
+
+```sh
+bazelisk test //:nxrt-mobius-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=conformance::frontier:: --test_output=all --nocache_test_results
+```
+
+Look for `masked_bias_uses_one_shared_active_vector_at_32k ... ok`.
+It checks that both readers use one selection and compares every output
+byte with the full graph, including the K/V banks. The neighboring cases
+cover observable masks, different biases and rejected short key axes.
+
 ## What ran
 
 The benchmark tables below record historical measurements. “Explicit”

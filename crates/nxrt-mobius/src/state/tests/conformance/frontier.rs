@@ -20,6 +20,7 @@ enum Combine {
     Padding { reverse: bool },
     AdditivePadding,
     Bias { hidden: f32 },
+    MaskedBias { reverse: bool },
 }
 
 fn additive(op: &mut OpBuilder<'_>, visible: &Value) -> Result<Value> {
@@ -63,12 +64,23 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
                     DataType::Bool,
                     vec![1.into(), 1.into(), 1.into(), capacity.into()],
                 ),
-                Combine::Bias { .. } => (DataType::Float32, vec![capacity.into()]),
+                Combine::Bias { .. } | Combine::MaskedBias { .. } => {
+                    (DataType::Float32, vec![capacity.into()])
+                }
             };
             Some((kind, g.input("scores", dtype, shape)?))
         }
         _ => None,
     };
+    let padding = matches!(peer, Peer::Combined(Combine::MaskedBias { .. }))
+        .then(|| {
+            g.input(
+                "padding",
+                DataType::Bool,
+                vec![1.into(), 1.into(), 1.into(), capacity.into()],
+            )
+        })
+        .transpose()?;
     let mut op = g.ops();
     let start = op.onnx(
         "Gather",
@@ -95,6 +107,23 @@ fn with_peer(tap: bool, independent: bool, peer: Peer, capacity: usize) -> Resul
             } else {
                 visible
             }
+        }
+        Some((Combine::MaskedBias { reverse }, bias)) => {
+            let keep = padding.unwrap();
+            let mut inputs = [(&mask).into(), (&keep).into()];
+            if reverse {
+                inputs.reverse();
+            }
+            let visible = op.onnx("And", &inputs, &[])?;
+            op.onnx(
+                "Where",
+                &[
+                    (&visible).into(),
+                    (&bias).into(),
+                    Input::F32(f32::NEG_INFINITY),
+                ],
+                &[],
+            )?
         }
         Some((Combine::Bias { hidden }, bias)) => op.onnx(
             "Where",
@@ -176,6 +205,15 @@ fn run(graph: Graph, positions: &[i64], other: usize) -> Vec<Tensor> {
     let mut values = vec![99.; capacity];
     values[0] = 2.;
     let rows = [1, 1, positions.len(), 1];
+    let padding = graph
+        .inputs()
+        .iter()
+        .any(|&id| graph.value(id).name.as_deref() == Some("padding"))
+        .then(|| {
+            let mut bytes = vec![1; capacity];
+            bytes[..2].fill(0);
+            Tensor::from_raw(DataType::Bool, vec![1, 1, 1, capacity], &bytes).unwrap()
+        });
     let extra = graph
         .inputs()
         .iter()
@@ -188,7 +226,11 @@ fn run(graph: Graph, positions: &[i64], other: usize) -> Vec<Tensor> {
                 Tensor::from_raw(DataType::Bool, vec![1, 1, 1, capacity], &bytes).unwrap()
             } else {
                 let mut scores = vec![0.; capacity];
-                scores[..2].fill(f32::NEG_INFINITY);
+                scores[..2].fill(if padding.is_some() {
+                    10.
+                } else {
+                    f32::NEG_INFINITY
+                });
                 scores[2] = 1.;
                 float(&[capacity], &scores)
             }
@@ -205,6 +247,9 @@ fn run(graph: Graph, positions: &[i64], other: usize) -> Vec<Tensor> {
     let mut inputs = feeds.to_vec();
     if let Some(scores) = &extra {
         inputs.push(("scores", scores));
+    }
+    if let Some(keep) = &padding {
+        inputs.push(("padding", keep));
     }
     session(graph).run(&inputs).unwrap()
 }
@@ -524,6 +569,149 @@ fn private_compositions_keep_only_one_key_vector_for_both_readers() -> Result<()
         assert_eq!(out[0].to_vec_f32(), [0., 6.]);
         let last = C as i64 - 1;
         compare(full, bounded, &[last - 1, last], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn masked_bias_uses_one_shared_active_vector_at_32k() -> Result<()> {
+    const C: usize = 32_768;
+    for reverse in [true, false] {
+        let full = with_peer(
+            false,
+            false,
+            Peer::Combined(Combine::MaskedBias { reverse }),
+            C,
+        )?;
+        let mut bounded = full.clone();
+        lower_fixed_attention_prefix(&mut bounded, C).unwrap();
+        let mut readers = Vec::new();
+        let mut selections = 0;
+        for node in bounded.nodes().values() {
+            match node.op_type.as_str() {
+                "Attention" => {
+                    assert_eq!(node.attr("is_causal").and_then(Attribute::as_int), Some(1));
+                    readers.push((node.inputs()[3].unwrap(), node.inputs()[6].unwrap()));
+                }
+                "Where" => selections += 1,
+                "And" | "LessOrEqual" | "Range" | "Unsqueeze" => {
+                    panic!("dense mask remains: {node:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((readers.len(), selections), (2, 1));
+        assert_eq!(readers[0], readers[1]);
+        let (mask, end) = readers[0];
+        let score = bounded.value(mask);
+        assert!(matches!(
+            score.shape(),
+            [
+                Dim::Static(1),
+                Dim::Static(1),
+                Dim::Static(1),
+                Dim::Symbolic(_)
+            ]
+        ));
+        let selection = bounded.node(score.producer().unwrap());
+        assert_eq!(selection.op_type, "Where");
+        for id in selection.inputs()[..2].iter().flatten() {
+            let slice = bounded.node(bounded.value(*id).producer().unwrap());
+            assert_eq!(slice.op_type, "Slice");
+            assert_eq!(slice.inputs()[2], Some(end));
+        }
+        // Padding hides high positive scores. The first row is fully masked.
+        let out = compare(full.clone(), bounded.clone(), &[1, 2], 2);
+        assert_eq!(out[0].to_vec_f32(), [0., 6.]);
+        let out = compare(full.clone(), bounded.clone(), &[2, 3], 2);
+        let values = out[0].to_vec_f32();
+        assert_eq!(values[0], 4.);
+        assert!(values[1] > 4. && values[1] < 5.);
+        let last = C as i64 - 1;
+        compare(full, bounded, &[last - 1, last], 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn masked_bias_distinguishes_bias_sources_and_rejects_short_keys() -> Result<()> {
+    let mut full = with_peer(
+        false,
+        false,
+        Peer::Combined(Combine::MaskedBias { reverse: false }),
+        8,
+    )?;
+    let reader = full.value(full.outputs()[1]).producer().unwrap();
+    let mask = full.node(reader).inputs()[3].unwrap();
+    let selection = full.value(mask).producer().unwrap();
+    let mut inputs = full.node(selection).inputs().to_vec();
+    let intersection = full.value(inputs[0].unwrap()).producer().unwrap();
+    let padding = full.node(intersection).inputs()[1].unwrap();
+    for (value, axis) in [(padding, 3), (inputs[1].unwrap(), 0)] {
+        let mut invalid = full.clone();
+        invalid.value_mut(value).set_dim(axis, 1.into());
+        let count = invalid.num_nodes();
+        let error = lower_fixed_attention_prefix(&mut invalid, 8).unwrap_err();
+        assert!(error.contains("capacity 8"), "{error}");
+        assert_eq!(invalid.num_nodes(), count);
+    }
+
+    // The second reader uses the same visibility with a uniform bias.
+    let scalar = full.create_value(DataType::Float32, vec![]);
+    full.set_initializer(
+        scalar,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![], 0.5f32.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    inputs[1] = Some(scalar);
+    let other = full.create_value(DataType::Float32, full.value(mask).shape().to_vec());
+    full.insert_node(nxrt_ir::Node::new(
+        nxrt_ir::NodeId(0),
+        "Where",
+        inputs,
+        vec![other],
+    ));
+    full.replace_input(reader, 3, Some(other));
+    let mut bounded = full.clone();
+    lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+    let selections = bounded
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Where")
+        .collect::<Vec<_>>();
+    assert_eq!(selections.len(), 2);
+    assert_eq!(selections[0].inputs()[0], selections[1].inputs()[0]);
+    let out = compare(full, bounded, &[2, 3], 2);
+    assert!(out[0].to_vec_f32()[1] < 5.);
+    assert_eq!(out[1].to_vec_f32(), [4., 5.]);
+    Ok(())
+}
+
+#[test]
+fn masked_bias_keeps_visible_outputs_and_unaligned_readers() -> Result<()> {
+    for tap in [false, true] {
+        let full = with_peer(
+            tap,
+            !tap,
+            Peer::Combined(Combine::MaskedBias { reverse: false }),
+            8,
+        )?;
+        let mut bounded = full.clone();
+        lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+        let selections = bounded
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Where")
+            .count();
+        assert_eq!(selections, 2);
+        if tap {
+            let out = compare(full, bounded, &[2, 3], 2);
+            assert_eq!(out[4].shape, [1, 1, 2, 8]);
+        } else {
+            let out = compare(full, bounded, &[2], 2);
+            assert_eq!(out[1].to_vec_f32(), [4., 4.]);
+        }
     }
     Ok(())
 }
