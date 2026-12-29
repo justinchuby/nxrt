@@ -10194,7 +10194,13 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     for dtype in [DataType::BFloat16, DataType::Float16] {
         // Exercise both simdgroup_64x32 (rows=70, cols=40: tail rows & cols)
         // and narrow prefill (rows=11, cols=1 and cols=5).
-        for (rows, cols) in [(70usize, 40usize), (11usize, 1usize), (11usize, 5usize)] {
+        // Large odd extents exercise FP32 x low-precision tensor operations.
+        for (rows, cols) in [
+            (70usize, 40usize),
+            (11usize, 1usize),
+            (11usize, 5usize),
+            (135, 131),
+        ] {
             let mut weights_bytes = Vec::with_capacity(cols * depth * 2);
             let mut weights_f32 = vec![0.0f32; cols * depth];
             for c in 0..cols {
@@ -10256,7 +10262,7 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
             }])?;
             let tensor_ops = device.supports_tensor_ops()?;
             let diff = max_abs_difference(by.host_bytes()?, &expected);
-            let tol = if !tensor_ops {
+            let tol = if !tensor_ops || rows == 135 {
                 1e-4
             } else if dtype == DataType::BFloat16 {
                 3e-2

@@ -462,14 +462,25 @@ pub(crate) fn emit_graph_with_gate(
             && columns >= 8
             && builder.supports_x_workgroup(128)?
         {
-            // Both tensor paths stage the activation in the filter dtype.
-            // An FP32 input may only take this path after a matching widening cast.
-            let tensor_ops = activation_matches_weights && builder.supports_tensor_ops()?;
-            if tensor_ops
-                && let Some(x_packed) =
-                    builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
-            {
-                let split_k: usize = if depth >= 8192
+            // Stage in the filter dtype only when the activation is already
+            // exactly representable. For large FP32 projections, materialize
+            // one cached row-major view shared by consumers of this value.
+            let tensor_ops = builder.supports_tensor_ops()?;
+            let fp32_input = tensor_ops
+                && !activation_matches_weights
+                && rows >= 128
+                && columns >= 128
+                && rows <= 65535;
+            let packed = if fp32_input {
+                Some(builder.reshape(&activation, [1, rows as i32, (depth / 4) as i32, 4])?)
+            } else if tensor_ops && activation_matches_weights {
+                builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
+            } else {
+                None
+            };
+            if let Some(x_packed) = packed {
+                let split_k: usize = if !fp32_input
+                    && depth >= 8192
                     && rows <= 64
                     && columns >= 32
                     && columns.is_multiple_of(32)
@@ -555,6 +566,7 @@ pub(crate) fn emit_graph_with_gate(
                     let row_tiles = rows.div_ceil(tile_m) as u32;
                     let col_tiles = columns.div_ceil(tile_n) as u32;
                     let source = metal_half_gemm_m4_direct(
+                        fp32_input,
                         matrix.weights,
                         rows,
                         columns,
@@ -563,7 +575,8 @@ pub(crate) fn emit_graph_with_gate(
                         tile_n,
                     );
                     // SAFETY: `x_packed` and `weights` are contiguous row-major
-                    // BF16/FP16 buffers with bounds clamped via `dextents`.
+                    // buffers. The activation is FP32 for the mixed path and
+                    // matches the weight dtype otherwise. Both use bounded dextents.
                     unsafe {
                         builder.shader(
                             &source,
@@ -576,6 +589,7 @@ pub(crate) fn emit_graph_with_gate(
                         .clone()
                 }
             } else {
+                let tensor_ops = tensor_ops && activation_matches_weights;
                 let use_m4_32x32 = tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
                 let (row_tiles, col_tiles, source) = if use_m4_32x32 {
                     (
@@ -2293,7 +2307,21 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+#[test]
+fn direct_tensor_projections_preserve_activation_precision() {
+    for (dtype, elem) in [(DataType::Float16, "half"), (DataType::BFloat16, "bfloat")] {
+        for fp32_input in [false, true] {
+            let source = metal_half_gemm_m4_direct(fp32_input, dtype, 135, 131, 128, 64, 64);
+            let input = if fp32_input { "float" } else { elem };
+            assert!(source.contains(&format!("device {input}* x_ptr")));
+            assert!(source.contains(&format!("auto tA = tensor<device {input},")));
+            assert!(source.contains(&format!("auto tB = tensor<device {elem},")));
+        }
+    }
+}
+
 fn metal_half_gemm_m4_direct(
+    fp32_input: bool,
     dtype: DataType,
     rows: usize,
     columns: usize,
@@ -2321,6 +2349,7 @@ fn metal_half_gemm_m4_direct(
           }"#
     }
     .replace("{columns}", &columns.to_string());
+    let xelem = if fp32_input { "float" } else { elem };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -2330,11 +2359,11 @@ MAIN_FUNCTION($0) {{
   int col0 = ucl::GetGroupId<2>() * {tile_n};
   int m_rem = min({tile_m}, {rows} - row0);
   int n_rem = min({tile_n}, {columns} - col0);
-  device {elem}* x_ptr =
-      reinterpret_cast<device {elem}*>(args.x.GetHandle()) + ulong(row0) * {depth};
+  device {xelem}* x_ptr =
+      reinterpret_cast<device {xelem}*>(args.x.GetHandle()) + ulong(row0) * {depth};
   device {elem}* w_ptr =
       reinterpret_cast<device {elem}*>(args.weights.GetHandle()) + ulong(col0) * {depth};
-  auto tA = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+  auto tA = tensor<device {xelem}, dextents<int32_t, 2>, tensor_inline>(
       x_ptr, dextents<int32_t, 2>({depth}, m_rem));
   auto tB = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
       w_ptr, dextents<int32_t, 2>({depth}, n_rem));
