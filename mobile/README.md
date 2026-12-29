@@ -504,9 +504,29 @@ also offers exclusive OpenGL ES execution with Host I/O. On iOS the
 exclusive Metal execution with Host I/O. Automatic selection never loads
 either plugin.
 
+Use **Inspect model** for source declarations, then **Check placement** to
+load the selected graph, resolve its dependencies and prepare a session
+without creating feeds or invoking inference. This can compile kernels and
+allocate memory. Keep external weights installed. A strict placement failure
+surfaces the native error. A preferred device falling back to CPU reports
+**Partial** with the local reason. The report remains useful when the
+Playground input editor cannot construct a tensor for a particular model.
+
+Both SDKs expose the same `preparationReport()` used by Playground. The
+snapshot includes the requested policy, runtime version, actual placement,
+prepared signature and up to eight regions. Read `omittedRegions` to detect
+truncation. `unresolvedInputs` lists ports with unknown type, rank or symbolic
+dimensions. A fixed shape alone cannot prove a particular input is valid.
+The snapshot survives close and describes only this session. Recheck after
+changing the model, configuration or environment. **Run locally** opens a
+new session and reports its own route. Successful preparation provides no
+peak memory guarantee or output validation.
+
 ```swift
 let model = try await Session.load(url, placement: .prefer(.coreML))
-let plan = try await model.placement()
+let report = try await model.preparationReport()
+print(report.summary)
+let plan = report.placement
 for index in 0..<Int(plan.regions ?? 1) {
   let region = try await model.executionRegion(at: index)
   print(region.provider, region.device, region.deviceIndex, region.sourceNodes as Any)
@@ -517,7 +537,9 @@ print(plan.device, plan.deviceIndex, plan.mixed)
 
 ```kotlin
 Session.open(path, placement = PlacementPolicy.Prefer(ExecutionDevice.QNN)).use { model ->
-    val plan = model.placement()
+    val report = model.preparationReport()
+    println(report.summary)
+    val plan = report.placement
     for (index in 0L until (plan.regions ?: 1L)) {
         val region = model.executionRegion(index)
         println("${region.provider} · ${region.device}:${region.deviceIndex} · ${region.sourceNodes}")

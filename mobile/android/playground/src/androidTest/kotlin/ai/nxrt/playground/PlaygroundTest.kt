@@ -269,6 +269,12 @@ class PlaygroundTest {
             ui.onNodeWithText("Placement · Automatic").performScrollTo().performClick()
             ui.onNodeWithText("Require Drift GLES").performClick()
         }
+        ui.onNodeWithText("Check placement").performScrollTo().performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Placement prepared", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("Execution and peak memory unverified", substring = true).assertExists()
+        ui.onNodeWithText("Y · [1]", substring = true).assertDoesNotExist()
         ui.onNodeWithText("Run locally").performScrollTo().performClick()
         ui.waitUntil(10000) {
             ui.onAllNodesWithText("Y · [1] · 4 bytes\n2.0", substring = true).fetchSemanticsNodes().isNotEmpty()

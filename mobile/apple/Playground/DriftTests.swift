@@ -31,7 +31,10 @@ final class DriftTests: XCTestCase {
 
     #if TEST_DRIFT_METAL
     let metal = try await Session.load(url, placement: .requireDriftMetal)
-    let plan = try await metal.placement()
+    let evidence = try await metal.preparationReport()
+    XCTAssertEqual(evidence.requestedPlacement, .requireDriftMetal)
+    XCTAssertEqual(Set(evidence.unresolvedInputs.map(\.name)), ["pk", "pv"])
+    let plan = evidence.placement
     XCTAssertNil(plan.fallbackReason)
     let region = try await metal.executionRegion(at: 0)
     XCTAssertEqual(region.provider, "ml_drift")

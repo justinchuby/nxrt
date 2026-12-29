@@ -108,9 +108,44 @@ class SessionPlacement internal constructor(
     val fallbackReason = reason.takeIf { it.isNotEmpty() }?.decodeToString()
 }
 
+/** Evidence from one prepared session. No feeds or inference required.
+ * Keep local, since provider diagnostics can contain private paths.
+ */
+class PreparationReport internal constructor(
+    val runtimeVersion: String, val requestedPlacement: PlacementPolicy,
+    val signature: ModelSignature, val placement: SessionPlacement,
+    /** Bounded preview in partition order. Use executionRegion for the full list. */
+    val regions: List<ExecutionRegion>
+) {
+    val omittedRegions = (placement.regions ?: 1L) - regions.size
+    /** Unknown rank, type or at least one unbound dimension. Scalars are concrete. */
+    val unresolvedInputs = signature.inputs.filter { port ->
+        port.dtype == 0 || port.shape == null || port.shape.any { it < 0 }
+    }
+
+    val routeSummary: String get() = buildString {
+        append(if (placement.mixed) "Mixed devices" else "Device · ${placement.device}:${placement.deviceIndex}")
+        for (region in regions) {
+            append("\nProvider · ${region.provider} · ${region.device}:${region.deviceIndex}")
+            region.sourceNodes?.let { append(" · $it source nodes") }
+        }
+        if (omittedRegions > 0) append("\n$omittedRegions more regions")
+        placement.transfers?.let { append("\nPlanned transfers · $it") }
+        placement.fallbackReason?.let { append("\nCPU fallback · $it") }
+    }
+
+    val summary: String get() {
+        val status = if (placement.fallbackReason == null) "Placement prepared" else "Partial · CPU fallback"
+        val next = if (unresolvedInputs.isEmpty()) "Run with representative inputs."
+            else "Resolve input types or shapes (${unresolvedInputs.size}) before running."
+        return "$status · NXRT $runtimeVersion\n$routeSummary\nExecution and peak memory unverified. $next"
+    }
+}
+
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
 class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy,
                                   admission: HostAdmission?) : Closeable {
+    val requestedPlacement = placement
     private val owner = Thread.currentThread()
     private var handle = admission.withGrant { host ->
         val target = if (placement === PlacementPolicy.RequireDriftGles) "ml_drift:opengl_es" else placement.device?.wire
@@ -161,6 +196,13 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
         check(handle != 0L) { "Session is closed. Read regions before closing." }
         require(index >= 0) { "Use a nonnegative region index." }
         return Native.region(handle, index)
+    }
+
+    /** Read the plan without enabling diagnostics or allocating input tensors. */
+    fun preparationReport(): PreparationReport {
+        val plan = placement()
+        val preview = List(minOf(plan.regions ?: 1L, 8L).toInt()) { executionRegion(it.toLong()) }
+        return PreparationReport(runtimeVersion, requestedPlacement, signature(), plan, preview)
     }
 
     /** Requires opt-in at open. The snapshot survives close. */

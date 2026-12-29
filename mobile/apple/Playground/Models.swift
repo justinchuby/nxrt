@@ -689,7 +689,7 @@ struct Models: View {
       Text(entry.label)
       if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }
       if entry.assembled && declaration == nil { Text("External weights installed") }
-      Button("Inspect model") { start { try await inspect(run: false) } }
+      Button("Inspect model") { start { try await inspect(.source) } }
       Button("Delete from Models", role: .destructive) {
         start {
           try await entry.delete()
@@ -745,9 +745,11 @@ struct Models: View {
         }
         let missing = !entry.packaged && !entry.assembled && ((declaration?.externalInitializerTensors ?? 0) > 0
           || !(weights?.files.isEmpty ?? true))
-        Button("Run locally") { start { try await inspect(run: true) } }
+        Button("Check placement") { start { try await inspect(.placement) } }
           .disabled(missing)
-        Button("Measure 5 runs") { start { try await inspect(run: true, measure: true) } }
+        Button("Run locally") { start { try await inspect(.run) } }
+          .disabled(missing)
+        Button("Measure 5 runs") { start { try await inspect(.measure) } }
           .disabled(missing)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
@@ -764,10 +766,13 @@ struct Models: View {
     }
   }
 
-  private func inspect(run: Bool, measure: Bool = false) async throws {
+  private enum Inspection { case source, placement, run, measure }
+
+  private func inspect(_ mode: Inspection) async throws {
+    let measure = mode == .measure
     guard let selected else { throw LabError("Select a saved model.") }
     let path = try await selected.open()
-    if !run {
+    if mode == .source {
       let source = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
       declaration = source
       signature = source.signature
@@ -777,7 +782,14 @@ struct Models: View {
     let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Library.limit), placement: choice.policy, admission: admission)
     do {
       guard let declaration else { throw LabError("Inspect the model before running it.") }
-      let ports = try await declaration.usingDefaults(session.signature())
+      let evidence = try await session.preparationReport()
+      if mode == .placement {
+        await session.close()
+        try Task.checkCancellation()
+        result = evidence.summary
+        return
+      }
+      let ports = declaration.usingDefaults(evidence.signature)
       signature = ports
       let inputs = try feeds(ports, edits, firstAxis)
       let names = ports.outputs.map(\.name)
@@ -810,19 +822,7 @@ struct Models: View {
                                  samplesNanoseconds: samples, session: last,
                                  before: before, after: HostConditions(admission))
       }
-      let plan = try await session.placement()
-      let route = plan.mixed ? "Mixed devices" : "Device · \(plan.device):\(plan.deviceIndex)"
-      var detail = ""
-      let assignments = plan.regions ?? 1
-      for index in 0..<min(assignments, 8) {
-        let region = try await session.executionRegion(at: Int(index))
-        detail += "\nProvider · \(region.provider) · \(region.device):\(region.deviceIndex)"
-        if let nodes = region.sourceNodes { detail += " · \(nodes) source nodes" }
-      }
-      if assignments > 8 { detail += "\n\(assignments - 8) more regions" }
-      if let transfers = plan.transfers { detail += "\nPlanned transfers · \(transfers)" }
-      if let reason = plan.fallbackReason { detail += "\nCPU fallback · \(reason)" }
-      result = "\(route)\(detail)\n\(previewText)"
+      result = "\(evidence.routeSummary)\n\(previewText)"
     } catch {
       await session.close()
       throw error
