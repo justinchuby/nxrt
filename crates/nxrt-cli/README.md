@@ -89,14 +89,18 @@ nxrt generate ./exported "A mountain at sunset" --seed 42 --output sunset.png
 nxrt generate ./exported "A mountain at sunset" --width 1024 --height 768 --steps 30 --guidance-scale 7.5 --negative-prompt "fog" --seed 42 --batch 2 --output sunsets
 ```
 
-An RGB editing package also includes a `text2image` workflow. Both use the
-same text encoders, denoiser and VAE decoder. Editing remains the default.
+An RGB editing package also includes `text2image` and `latent2image`.
+All three workflows share the text encoders, denoiser and VAE decoder.
+RGB editing remains the default. To skip VAE encoding, select `latent2image`
+and supply `--source-latent` with an FP32 NCHW SafeTensors tensor named
+`source_latent` after applying the model's latent shift and scale.
 Select `text2image` to generate without a source or strength.
 
 ```sh
 nxrt import ./pipeline --edit-strength 0.6 --steps 20 --package-dir edit
 nxrt generate ./edit "A mountain at sunset" --workflow text2image --steps 30 --seed 42 --output mountain.png
 nxrt generate ./edit "A snowy mountain" --source-image mountain.png --steps 24 --strength 0.5 --seed 42 --output snow.png
+nxrt generate ./edit "A snowy mountain" --workflow latent2image --source-latent clean.safetensors --strength 0.5 --seed 42 --output snow-latent.png
 ```
 
 Repeat `--source-image` to edit a batch of equal-sized images (128 MiB total
