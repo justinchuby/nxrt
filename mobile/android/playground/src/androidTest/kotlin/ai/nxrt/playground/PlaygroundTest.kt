@@ -205,6 +205,18 @@ class PlaygroundTest {
         ui.onNodeWithText("Inspect model").assertDoesNotExist()
     }
 
+    @Test fun previewDirectory() {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        for ((file, graph) in listOf("external.nxrtpackage" to true, "generation.nxrtpackage" to false)) {
+            val bytes = assets.open(file).use { it.readBytes() }
+            val preview = ai.nxrt.PackagePreview.fromTail(bytes, bytes.size.toLong())
+            check(preview.hasManifest == graph)
+            check(preview.metadataDocuments == if (graph) 0L else 1L)
+            check(preview.declaredBytes > 0uL)
+            check(runCatching { ai.nxrt.PackagePreview.fromTail(bytes, bytes.size + 1L) }.isFailure)
+        }
+    }
+
     @Test fun packagedGeneration() {
         ui.onNodeWithText("Models").performClick()
         val add = "Add text generation example"

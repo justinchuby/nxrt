@@ -15,6 +15,17 @@ private final class Fixture: URLProtocol, @unchecked Sendable {
     var body = "abc"
     let range = request.value(forHTTPHeaderField: "Range")
     switch url.deletingPathExtension().lastPathComponent {
+    case "preview", "short", "extra", "encoded", "wrong":
+      #expect(range == "bytes=1-2")
+      status = 206
+      headers["Content-Range"] = url.lastPathComponent == "wrong.onnx" ? "bytes 1-2/4" : "bytes 1-2/3"
+      if url.lastPathComponent == "encoded.onnx" { headers["Content-Encoding"] = "gzip" }
+      body = url.lastPathComponent == "short.onnx" ? "b" : (url.lastPathComponent == "extra.onnx" ? "bcd" : "bc")
+    case "full":
+      #expect(range == "bytes=1-2")
+    case "previewRedirect":
+      status = 302
+      headers["Location"] = "https://cdn.invalid/preview.onnx"
     case "partial": body = "a"
     case "corrupt": body = "bad"
     case "stale":
@@ -60,6 +71,13 @@ private final class Fixture: URLProtocol, @unchecked Sendable {
      "bytes":3,"sha256":"\(digest)"}
     """
     return try HubArtifact(descriptor: Data(json.utf8), maxBytes: 3)
+  }
+  let tail = try await pin("previewRedirect").previewTail(maxBytes: 2, configuration: configuration)
+  #expect(tail == Data("bc".utf8))
+  for name in ["full", "short", "extra", "wrong", "encoded", "loop", "downgrade"] {
+    await #expect(throws: HubError.self) {
+      try await pin(name).previewTail(maxBytes: 2, configuration: configuration)
+    }
   }
   let old = try pin("old")
   let seed = root.appendingPathComponent("seed")

@@ -917,3 +917,72 @@ fn repack_shares_one_verified_member_across_exact_profiles() {
     assert!(error.to_string().contains("colliding"), "{error}");
     assert!(destination.get_ref().is_empty());
 }
+
+#[test]
+fn directory_preview_uses_only_a_bounded_tail() {
+    let data = vec![5u8; 512 * 1024];
+    let bytes = PackageWriter::new(Cursor::new(Vec::new()))
+        .add_file("manifest.json", MANIFEST.len() as u64, MANIFEST)
+        .unwrap()
+        .add_file(WEIGHT, data.len() as u64, data.as_slice())
+        .unwrap()
+        .finish()
+        .unwrap()
+        .into_inner();
+    let total = bytes.len() as u64;
+    let tail = &bytes[bytes.len() - 262144..];
+    let limits = Limits::default();
+    let preview = DirectoryPreview::from_tail(tail, total, limits).unwrap();
+    assert!(preview.has_manifest && preview.contains(WEIGHT));
+    assert_eq!(preview.entries, 2);
+    assert_eq!(preview.declared_bytes, (MANIFEST.len() + data.len()) as u64);
+    assert!(DirectoryPreview::from_tail(&bytes[bytes.len() - 22..], total, limits).is_err());
+    assert!(DirectoryPreview::from_tail(tail, total + 1, limits).is_err());
+    assert!(DirectoryPreview::from_tail(tail, 10, limits).is_err());
+    assert!(
+        DirectoryPreview::from_tail(
+            tail,
+            total,
+            Limits {
+                entries: 1,
+                ..limits
+            }
+        )
+        .is_err()
+    );
+}
+
+// A ZIP64 footer can be far beyond a 32-bit file position even when
+// the entire central directory fits in the preview window.
+#[test]
+fn preview_zip64_offsets_without_materializing_the_prefix() {
+    let bytes = archive();
+    let end = bytes.len() - 22;
+    let mut footer = bytes[end..].to_vec();
+    let start = u32::from_le_bytes(footer[16..20].try_into().unwrap()) as usize;
+    let mut tail = bytes[start..end].to_vec();
+    let directory_size = tail.len() as u64;
+    let offset = 1u64 << 34;
+    tail.extend(b"PK\x06\x06");
+    tail.extend(44u64.to_le_bytes());
+    tail.extend(45u16.to_le_bytes());
+    tail.extend(45u16.to_le_bytes());
+    tail.extend([0; 8]);
+    for value in [2, 2, directory_size, offset] {
+        tail.extend(value.to_le_bytes());
+    }
+    tail.extend(b"PK\x06\x07");
+    tail.extend([0; 4]);
+    tail.extend((offset + directory_size).to_le_bytes());
+    tail.extend(1u32.to_le_bytes());
+    footer[16..20].fill(0xff);
+    tail.extend(footer);
+    // Include the ZIP reader's footer search window, without local headers.
+    let total = offset + tail.len() as u64;
+    let mut window = vec![0; 262144 - tail.len()];
+    window.extend(tail);
+    let preview = DirectoryPreview::from_tail(&window, total, Limits::default()).unwrap();
+    assert_eq!(preview.entries, 2);
+    assert!(preview.has_manifest);
+    assert!(preview.contains(WEIGHT));
+}

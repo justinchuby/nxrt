@@ -16,6 +16,34 @@ use std::{
     sync::Arc,
 };
 
+/// Hints from an unverified archive directory. Actual workflow selection
+/// requires the verified package and its member contents.
+#[derive(Debug)]
+pub struct PackagePreview {
+    pub entries: usize,
+    pub declared_bytes: u64,
+    pub has_manifest: bool,
+    pub metadata_documents: usize,
+}
+
+impl PackagePreview {
+    /// Inspect the exact suffix of an archive without reading local headers.
+    pub fn from_tail(bytes: &[u8], total: u64) -> Result<Self> {
+        use onnx_model_package::archive::{DirectoryPreview, Limits};
+        let directory = DirectoryPreview::from_tail(bytes, total, Limits::default())
+            .map_err(|e| ModelIoError::InvalidArgument(e.to_string()))?;
+        Ok(Self {
+            entries: directory.entries,
+            declared_bytes: directory.declared_bytes,
+            has_manifest: directory.has_manifest,
+            metadata_documents: nxrt_metadata::METADATA_FILE_NAMES
+                .iter()
+                .filter(|name| directory.contains(name))
+                .count(),
+        })
+    }
+}
+
 /// Open a source graph and its external weights from a manifest directory or ZIP.
 /// Passing no component selects the manifest's default model. This does not
 /// interpret workflow metadata, tokenizer declarations or execution options.

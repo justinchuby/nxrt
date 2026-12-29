@@ -1,6 +1,7 @@
 #if DEBUG
 import NXRT
 import NXRTHub
+import NXRTGenAI
 @testable import Playground
 import XCTest
 
@@ -100,6 +101,18 @@ final class DownloadTests: XCTestCase {
     let empty = try await files.budget(directory)
     XCTAssertEqual(empty.charged, 0)
     XCTAssertNil(empty.limit)
+  }
+
+  func testPackageDirectoryHints() throws {
+    for (name, graph) in [("external", true), ("generation", false)] {
+      let url = try XCTUnwrap(Bundle.main.url(forResource: name, withExtension: "nxrtpackage"))
+      let data = try Data(contentsOf: url)
+      let hints = try PackagePreview(tail: data, totalBytes: UInt64(data.count))
+      XCTAssertEqual(hints.hasManifest, graph)
+      XCTAssertEqual(hints.metadataDocuments, graph ? 0 : 1)
+      XCTAssertGreaterThan(hints.declaredBytes, 0)
+      XCTAssertThrowsError(try PackagePreview(tail: data, totalBytes: UInt64(data.count + 1)))
+    }
   }
 
   func testResumeOffline() async throws {

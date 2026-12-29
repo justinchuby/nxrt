@@ -258,6 +258,56 @@ pub unsafe extern "C" fn oge_sampler_free(sampler: *mut OgeSampler) {
 /// Opaque handle to a loaded generation engine.
 pub struct OgeEngine(Engine);
 
+/// Unverified directory facts. Member sizes do not predict resident memory.
+#[repr(C)]
+pub struct OgePackagePreview {
+    pub entries: usize,
+    pub declared_bytes: u64,
+    pub has_manifest: u8,
+    pub metadata_documents: usize,
+}
+
+/// Inspect an exact archive suffix of at most 256 KiB. Returns 1 on success,
+/// 0 with oge_last_error on failure. Never use a preview as load authorization.
+///
+/// # Safety
+/// tail must point to len readable bytes and out to separate writable storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oge_preview_package(
+    tail: *const u8,
+    len: usize,
+    total: u64,
+    out: *mut OgePackagePreview,
+) -> i32 {
+    clear_last_error();
+    guard("oge_preview_package", 0, || {
+        if tail.is_null() || out.is_null() || len == 0 || len > 256 * 1024 {
+            set_last_error("provide a package tail of 1 to 262144 bytes and an output slot");
+            return 0;
+        }
+        // SAFETY: the caller guarantees a readable buffer of the bounded length.
+        let bytes = unsafe { std::slice::from_raw_parts(tail, len) };
+        match nxrt_engine::PackagePreview::from_tail(bytes, total) {
+            Ok(p) => {
+                // SAFETY: caller supplies a separate, writable output slot.
+                unsafe {
+                    out.write(OgePackagePreview {
+                        entries: p.entries,
+                        declared_bytes: p.declared_bytes,
+                        has_manifest: p.has_manifest.into(),
+                        metadata_documents: p.metadata_documents,
+                    })
+                };
+                1
+            }
+            Err(err) => {
+                set_last_error(format!("oge_preview_package: {err}"));
+                0
+            }
+        }
+    })
+}
+
 /// Validate the default managed text workflow declarations without binding
 /// sessions or running kernels. Returns 1 on success, 0 with oge_last_error
 /// on failure. Loading revalidates the package and may still fail.

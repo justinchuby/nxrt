@@ -136,14 +136,23 @@ private enum Library {
     }
   }
 
-  static func inspect(_ plan: HubArtifact) async throws -> InstallReport {
-    try plan.inspectInstall(availableBytes: availableBytes())
+  // Resolve large archives for a bounded directory preview only.
+  static func selectionLimit(_ name: String) -> UInt64 {
+    name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : limit
+  }
+
+  static func inspect(_ plan: HubArtifact) async throws -> String {
+    guard plan.bytes <= limit else { return "Package size: \(plan.bytes) bytes" }
+    return try plan.inspectInstall(availableBytes: availableBytes()).explanation
   }
 
   static func install(hub: HubArtifact?, localFile: URL?, bundled: String? = nil,
                       companions: [HubArtifact] = [], progress: Progress? = nil) async throws -> URL {
     if let bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == bundled }) {
       throw LabError("This example is already installed. Select it from the library.")
+    }
+    if let hub, hub.bytes > limit {
+      throw LabError("Preview only. Choose a file up to 64 MiB to install.")
     }
     if let hub, try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
@@ -310,6 +319,7 @@ struct Models: View {
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
   @State private var storage = ""
+  @State private var preview: (descriptor: Data, text: String)?
   @State private var budget: ModelFiles.Budget?
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
@@ -445,22 +455,23 @@ struct Models: View {
       if files.isEmpty { Text("No matching ONNX files or packages. Try a different filter or repository.") }
       if files.count > 20 { Text("Showing 20 of \(files.count). Narrow the filter to see more.") }
       ForEach(Array(files.prefix(20).enumerated()), id: \.offset) { _, file in
-        let reason = file.bytes > Library.limit ? "Over 64 MiB" : file.bytes == 0 ? "Empty file"
+        let reason = file.bytes > Library.selectionLimit(file.name) ? "Over 64 MiB" : file.bytes == 0 ? "Empty file"
           : file.sha256 == nil ? "Missing SHA-256" : nil
         Button {
           start {
             let pin = try await Task.detached {
-              try snapshot.select(filename: file.name, maxBytes: Library.limit)
+              try snapshot.select(filename: file.name, maxBytes: Library.selectionLimit(file.name))
             }.value
             let report = try await Library.inspect(pin)
             try Task.checkCancellation()
-            storage = report.explanation
+            storage = report
             plan = pin
           }
         } label: {
           VStack(alignment: .leading) {
             Text(file.name)
             Text(reason ?? "\(file.bytes) bytes").font(.caption)
+            if reason == nil && file.bytes > Library.limit { Text("Preview only").font(.caption) }
           }
         }.accessibilityLabel(file.name).accessibilityValue(reason ?? "\(file.bytes) bytes")
           .disabled(reason != nil)
@@ -499,12 +510,33 @@ struct Models: View {
         Text(plan.url.absoluteString).font(.caption).textSelection(.enabled)
         Text(storage)
         Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-        Button("Install model") {
-          start {
-            try await download(plan)
+        if plan.url.pathExtension.lowercased() == "nxrtpackage" {
+          Button("Preview package · up to \(min(plan.bytes, 262144)) bytes") {
+            start {
+              preview = nil
+              let tail = try await plan.previewTail()
+              let info = try await Task.detached {
+                try PackagePreview(tail: tail, totalBytes: plan.bytes)
+              }.value
+              try Task.checkCancellation()
+              let manifest = info.hasManifest ? "listed" : "absent"
+              preview = (plan.descriptor, """
+                Unverified directory · \(info.entries) files · \(info.declaredBytes) bytes unpacked
+                Graph manifest: \(manifest) · Workflow documents: \(info.metadataDocuments)
+                """)
+            }
           }
+          if let preview, preview.descriptor == plan.descriptor { Text(preview.text).font(.caption) }
         }
-        Button("Change file") { self.plan = nil }
+        if plan.bytes <= Library.limit {
+          Button("Install model") { start { try await download(plan) } }
+        } else {
+          Text("Preview only. Choose a file up to 64 MiB to install.")
+        }
+        Button("Change file") {
+          preview = nil
+          self.plan = nil
+        }
       } else {
         Group {
           Picker("Source", selection: $source) {
@@ -530,8 +562,8 @@ struct Models: View {
                 : HubFileLink(repository: repo, revision: revision, filename: filename)
               guard Library.supported(file.filename) else { throw LabError("Select a .nxrtpackage or binary .onnx file.") }
               let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
-                                                      filename: file.filename, maxBytes: Library.limit)
-              storage = try await Library.inspect(pin).explanation
+                                                      filename: file.filename, maxBytes: Library.selectionLimit(file.filename))
+              storage = try await Library.inspect(pin)
               plan = pin
             }
           }

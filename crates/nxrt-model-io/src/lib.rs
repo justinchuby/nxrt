@@ -49,7 +49,8 @@ pub use package_writer::{
 };
 mod package_members;
 pub use package_members::{
-    GraphArtifacts, PackageSource, open_package_graph, open_package_graph_with_artifacts,
+    GraphArtifacts, PackagePreview, PackageSource, open_package_graph,
+    open_package_graph_with_artifacts,
 };
 pub mod pipeline_admission;
 mod pipeline_assets;

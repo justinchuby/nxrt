@@ -162,6 +162,26 @@ public struct HubArtifact: Sendable {
     return try JSONDecoder().decode(InstallReport.self, from: Data(text.utf8))
   }
 
+  /// Read an unverified suffix for inspection only. Never publishes or resumes a transfer.
+  public func previewTail(maxBytes: UInt64 = 262144) async throws -> Data {
+    try await previewTail(maxBytes: maxBytes, configuration: .ephemeral)
+  }
+
+  func previewTail(maxBytes: UInt64, configuration: URLSessionConfiguration) async throws -> Data {
+    guard maxBytes > 0, maxBytes <= 262144, bytes > 0 else { throw HubError("Choose 1 to 262144 preview bytes.") }
+    let size = min(bytes, maxBytes)
+    let start = bytes - size
+    var data = Data()
+    try await read(url, maxBytes: bytes, offset: start, configuration: configuration, preview: true,
+                   accept: { status, range in
+      guard status == 206, range == "bytes \(start)-\(bytes - 1)/\(bytes)" else {
+        throw HubError("Expected the exact preview range. No full download requested.")
+      }
+    }) { data.append($0) }
+    guard data.count == size else { throw HubError("Incomplete preview. Retry the pinned revision.") }
+    return data
+  }
+
   /// Pause by cancelling the task. Retry with the same private cache to resume.
   /// Progress runs on the transfer executor and can reset when Range is ignored.
   /// Only a successful return denotes a verified installation.
@@ -274,7 +294,7 @@ private final class ManualRedirect: NSObject, URLSessionTaskDelegate {
   }
 }
 
-private func openResponse(_ url: URL, session: URLSession, offset: UInt64)
+private func openResponse(_ url: URL, session: URLSession, offset: UInt64, lastByte: UInt64?)
   async throws -> (URLSession.AsyncBytes, HTTPURLResponse)
 {
   var target = url
@@ -286,7 +306,9 @@ private func openResponse(_ url: URL, session: URLSession, offset: UInt64)
     }
     var request = URLRequest(url: target)
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-    if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+    if let lastByte {
+      request.setValue("bytes=\(offset)-\(lastByte)", forHTTPHeaderField: "Range")
+    } else if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
     let (stream, response) = try await session.bytes(for: request)
     guard let http = response as? HTTPURLResponse, http.url?.scheme?.lowercased() == "https" else {
       throw HubError("Expected an HTTPS response from Hugging Face.")
@@ -313,11 +335,11 @@ private func openResponse(_ url: URL, session: URLSession, offset: UInt64)
 
 private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
                   configuration: URLSessionConfiguration = .ephemeral,
-                  accept: ((UInt32, String?) throws -> Void)? = nil,
+                  preview: Bool = false, accept: ((UInt32, String?) throws -> Void)? = nil,
                   consume: (Data) throws -> Void) async throws {
   let session = URLSession(configuration: configuration, delegate: ManualRedirect(), delegateQueue: nil)
   defer { session.invalidateAndCancel() }
-  let (stream, http) = try await openResponse(url, session: session, offset: offset)
+  let (stream, http) = try await openResponse(url, session: session, offset: offset, lastByte: preview ? maxBytes - 1 : nil)
   var remaining = http.statusCode == 206 ? maxBytes - offset : maxBytes
   if http.expectedContentLength >= 0 && UInt64(http.expectedContentLength) > remaining {
     throw HubError("Hugging Face response exceeds \(remaining) bytes. Check the selected revision.")

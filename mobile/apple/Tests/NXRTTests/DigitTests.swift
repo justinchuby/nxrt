@@ -37,7 +37,11 @@ func classifyStroke() async throws {
     #expect(resolved.url == model.source)
     #expect(resolved.file(in: dir) == model.file(in: dir))
     let cache = dir.appendingPathComponent("resume")
+    let preview = try await resolved.previewTail(maxBytes: 256)
+    #expect(!FileManager.default.fileExists(atPath: resolved.file(in: dir).path))
     let installed = try await resolved.download(to: dir, cache: cache)
+    let verified = try Data(contentsOf: installed)
+    #expect(preview == verified.suffix(256))
     // Simulate a process exit 1024 bytes into the same pinned transfer.
     let partial = try #require(FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil).first)
     try Data(contentsOf: installed).prefix(1024).write(to: partial)

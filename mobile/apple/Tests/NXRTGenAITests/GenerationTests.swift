@@ -68,6 +68,14 @@ func invalidRequestAndTaskCancellationKeepModelUsable() async throws {
 func managedArchiveCancellationAndEOS() async throws {
   let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .appendingPathComponent("../../../native/generation.nxrtpackage")
+  for (file, graph) in [(package, false), (package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"), true)] {
+    let bytes = try Data(contentsOf: file)
+    let preview = try PackagePreview(tail: bytes, totalBytes: UInt64(bytes.count))
+    #expect(preview.hasManifest == graph)
+    #expect(preview.metadataDocuments == (graph ? 0 : 1))
+    #expect(preview.declaredBytes > 0)
+    #expect(throws: NXRTError.self) { try PackagePreview(tail: bytes, totalBytes: UInt64(bytes.count + 1)) }
+  }
   try await GenerationModel.checkTextGeneration(package)
   await #expect(throws: NXRTError.self) {
     try await GenerationModel.checkTextGeneration(package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"))
