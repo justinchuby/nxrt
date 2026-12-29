@@ -1,16 +1,55 @@
 //! Logical initialization and sharing constraints, independent of storage.
 use std::num::NonZeroUsize;
 
-/// Logical facts common to all descendants of one graph input. A graph
-/// that applies attention to its input, updates a full bank, or declares a
-/// positive input length requires nonempty history at invocation.
+/// Row precondition for importing a history. The invocation still checks
+/// every graph-local shape, symbolic equality and write address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvInputRows {
+    #[default]
+    Any,
+    NonEmpty,
+    /// An indexed writer addresses the complete logical bank. Padding
+    /// and visible lengths are separate operands.
+    Full(NonZeroUsize),
+}
+
+impl KvInputRows {
+    pub(super) fn require_nonempty(&mut self) {
+        if *self == Self::Any {
+            *self = Self::NonEmpty;
+        }
+    }
+
+    // One shared slot may start through any of its entrypoints. Their
+    // geometry must agree, but their first reads can have different needs.
+    fn either(self, other: Self) -> Result<Self, String> {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => Ok(Self::Any),
+            (Self::NonEmpty, _) | (_, Self::NonEmpty) => Ok(Self::NonEmpty),
+            (Self::Full(a), Self::Full(b)) if a == b => Ok(self),
+            (Self::Full(a), Self::Full(b)) => {
+                Err(format!("incompatible fixed KV bank sizes {a} and {b}"))
+            }
+        }
+    }
+
+    fn check(self, length: usize) -> Result<(), KvEmptyError> {
+        match self {
+            Self::Full(rows) if length != rows.get() => Err(KvEmptyError::NeedsFullBank(rows)),
+            Self::NonEmpty if length == 0 => Err(KvEmptyError::NeedsRows),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Logical facts common to all descendants of one graph input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvRequirements {
     pub batch: Option<usize>,
     pub heads: Option<usize>,
     pub key_width: Option<usize>,
     pub value_width: Option<usize>,
-    pub reads_input: bool,
+    pub rows: KvInputRows,
     /// KV heads must divide every known query head count. An unknown query
     /// is checked against the concrete value at invocation.
     pub query_heads_gcd: Option<NonZeroUsize>,
@@ -21,6 +60,8 @@ pub struct KvRequirements {
 pub enum KvEmptyError {
     #[error("this input requires nonempty history")]
     NeedsRows,
+    #[error("this input requires a full bank of {0} rows")]
+    NeedsFullBank(NonZeroUsize),
     #[error("the graph leaves dimensions unresolved")]
     NeedsDimensions,
 }
@@ -77,7 +118,7 @@ impl KvRequirements {
             heads: axis("heads", self.heads, other.heads)?,
             key_width: axis("key_width", self.key_width, other.key_width)?,
             value_width: axis("value_width", self.value_width, other.value_width)?,
-            reads_input: self.reads_input && other.reads_input,
+            rows: self.rows.either(other.rows)?,
             query_heads_gcd: combine_heads(self.query_heads_gcd, other.query_heads_gcd),
         }
         .resolve_heads()
@@ -85,9 +126,7 @@ impl KvRequirements {
 
     /// A direct reader needs real rows even if some dimensions are unknown.
     pub fn empty_history(self) -> Result<KvHistory, KvEmptyError> {
-        if self.reads_input {
-            return Err(KvEmptyError::NeedsRows);
-        }
+        self.rows.check(0)?;
         let [Some(batch), Some(heads), Some(key_width), Some(value_width)] = self.dimensions()
         else {
             return Err(KvEmptyError::NeedsDimensions);
@@ -99,20 +138,33 @@ impl KvRequirements {
             key_width,
             value_width,
         };
-        self.accepts(history)
+        self.matches_geometry(history)
             .then_some(history)
             .ok_or(KvEmptyError::NeedsDimensions)
     }
 
-    pub fn accepts(self, history: KvHistory) -> bool {
+    /// Validate a candidate before sharing, importing or staging it. Input
+    /// row count is independent of the visible prefix supplied to a reader.
+    pub fn validate_history(self, history: KvHistory) -> Result<(), String> {
+        self.rows
+            .check(history.length)
+            .map_err(|why| format!("got {} KV rows, {why}", history.length))?;
+        if !self.matches_geometry(history) {
+            return Err(format!(
+                "got {history:?}, supply a history matching {self:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches_geometry(self, history: KvHistory) -> bool {
         let observed = [
             history.batch,
             history.heads,
             history.key_width,
             history.value_width,
         ];
-        (!self.reads_input || history.length > 0)
-            && history.heads != 0
+        history.heads != 0
             && self
                 .query_heads_gcd
                 .is_none_or(|h| h.get() % history.heads == 0)

@@ -10,7 +10,7 @@ pub struct NativeKvInput {
 }
 
 mod requirements;
-pub use requirements::{KvEmptyError, KvHistory, KvRequirements};
+pub use requirements::{KvEmptyError, KvHistory, KvInputRows, KvRequirements};
 
 fn cache(graph: &Graph, id: ValueId) -> Result<KvSource, String> {
     let value = graph.value(id);
@@ -167,10 +167,8 @@ pub struct NativeStatePlan {
 }
 
 impl NativeStatePlan {
-    pub(super) fn recognized(graph: &Graph, mut kv: KvPlan) -> Result<Self, String> {
-        let mut schema = NativeSchema::default();
-        kv.record_lineage(&mut schema.lineage);
-        resolve_geometry(graph, &mut kv, &schema.lineage)?;
+    pub(super) fn recognized(graph: &Graph, bindings: &[KvBinding]) -> Result<Self, String> {
+        let (kv, schema) = recognize::with_schema(graph, bindings)?;
         Ok(Self {
             schema,
             bundles: Vec::new(),
@@ -421,8 +419,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
         None
     } else {
         let mut plan = KvPlan::new(graph, ops, &field_reads)?;
-        plan.record_lineage(&mut schema.lineage);
-        resolve_geometry(graph, &mut plan, &schema.lineage)?;
+        resolve_geometry(graph, &mut plan, &mut schema)?;
         Some(Arc::new(plan))
     };
     Ok(NativeStatePlan {
@@ -432,16 +429,18 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
     })
 }
 
-fn resolve_geometry(
+pub(super) fn resolve_geometry(
     graph: &Graph,
     plan: &mut KvPlan,
-    lineage: &HashMap<ValueId, NativeStateVersion>,
+    schema: &mut NativeSchema,
 ) -> Result<(), String> {
-    #[derive(Default)]
+    plan.record_lineage(&mut schema.lineage);
+    let lineage = &schema.lineage;
     struct InputFacts {
+        capacity: NonZeroUsize,
         dims: [Option<usize>; 4],
         query_heads_gcd: Option<NonZeroUsize>,
-        reads_input: bool,
+        rows: KvInputRows,
     }
     let mut geometry = HashMap::new();
     let dims = |id| {
@@ -461,18 +460,23 @@ fn resolve_geometry(
     };
     for op in plan.source_operations() {
         let (state, constraints) = match op {
-            KvOp::Import { state, .. } => {
-                let facts = match state {
-                    KvSource::Native(_) => InputFacts::default(),
-                    KvSource::Tensors([k, v]) => InputFacts {
-                        dims: pair_dims(k, v),
-                        reads_input: dims(k)[2]
-                            .as_static()
-                            .or(dims(v)[2].as_static())
-                            .is_some_and(|n| n > 0),
-                        query_heads_gcd: None,
-                    },
+            KvOp::Import { state, capacity } => {
+                let mut facts = InputFacts {
+                    capacity: NonZeroUsize::new(capacity)
+                        .ok_or_else(|| error("KV capacity must be positive"))?,
+                    dims: [None; 4],
+                    rows: KvInputRows::Any,
+                    query_heads_gcd: None,
                 };
+                if let KvSource::Tensors([k, v]) = state {
+                    facts.dims = pair_dims(k, v);
+                    if [k, v]
+                        .iter()
+                        .any(|&id| dims(id)[2].as_static().is_some_and(|n| n > 0))
+                    {
+                        facts.rows.require_nonempty();
+                    }
+                }
                 geometry.insert(state.anchor(), facts);
                 continue;
             }
@@ -484,10 +488,8 @@ fn resolve_geometry(
             } => {
                 let past = past.anchor();
                 if write.control().is_some() && past == lineage[&past].root {
-                    geometry
-                        .get_mut(&past)
-                        .expect("validated input")
-                        .reads_input = true;
+                    let facts = geometry.get_mut(&past).expect("validated input");
+                    facts.rows = KvInputRows::Full(facts.capacity);
                 }
                 (past, pair_dims(k, v))
             }
@@ -506,7 +508,8 @@ fn resolve_geometry(
                     geometry
                         .get_mut(&root)
                         .expect("validated input")
-                        .reads_input = true;
+                        .rows
+                        .require_nonempty();
                 }
                 (id, pair_dims(k, v))
             }
@@ -519,7 +522,9 @@ fn resolve_geometry(
                 let id = state.anchor();
                 let root = lineage[&id].root;
                 let facts = geometry.get_mut(&root).expect("validated input");
-                facts.reads_input |= id == root;
+                if id == root {
+                    facts.rows.require_nonempty();
+                }
                 let (q, y) = (dims(query), dims(output));
                 if let Some(heads) = q[1].as_static().or(y[1].as_static()) {
                     let heads = NonZeroUsize::new(heads).ok_or_else(|| {
@@ -561,7 +566,7 @@ fn resolve_geometry(
             heads,
             key_width,
             value_width,
-            reads_input: facts.reads_input,
+            rows: facts.rows,
             query_heads_gcd: facts.query_heads_gcd,
         }
         .resolve_heads()

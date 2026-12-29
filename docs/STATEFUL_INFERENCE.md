@@ -13,6 +13,7 @@ It takes one command and creates its own model.
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | ONNX Attention with past and present ports | [Append and reuse the result](#append-through-onnx-attention-and-reuse-the-result) even with intermediate `Identity` nodes |
+| A fixed KV bank updated by position | [Check the required rows before import](#initialize-or-restore-a-fixed-kv-bank) and share it with an append session |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
@@ -504,6 +505,111 @@ The second example keeps an extra key output accessible as a tensor.
 The [indexed example](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
 overwrites row 3 of an eight-row bank. With two rows per page, it copies
 one page and shares the other three with the old version.
+
+## Initialize or restore a fixed KV bank
+
+An indexed update writes to an address in an existing bank. If the bank
+has eight rows and the model can see seven, initialize **all eight**.
+Pass seven as the valid length if the reader accepts a valid prefix.
+The last row still needs storage so the next write can address it.
+
+Start with the [paged CPU setup](#read-a-paged-history-from-onnx-attention).
+Set `LayerTensorConfig::with_widths(2, 1, 2)` for two heads, one float
+per key and two per value. Keep the owner capacity at eight rows.
+Allow nine pages in the pool to run the restore below with both the
+original and the updated bank still live (four original pages, one
+changed page, four restored pages). The
+[example graph](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+lists past K then V as its first two inputs and returns V then K.
+Here the model permits zero-filled initial rows and accepts a
+`[batch, updates]` position tensor.
+
+```rust
+use nxrt_ir::state::KvInputRows;
+
+let binding = TensorKvBinding {
+    input: "bank",
+    past: [graph.inputs()[0], graph.inputs()[1]],
+    present: Some(("next", [graph.outputs()[1], graph.outputs()[0]])),
+    owner: owner.clone(),
+};
+let mut session = InvocationSession::from_tensor_kv(graph, weights, providers, &[binding])?;
+let input = session.shared_state_input("bank")?;
+let requirements = input.kv_requirements()?;
+assert_eq!(requirements.rows, KvInputRows::Full(8.try_into()?));
+let bank = session.initial("bank", [
+    Tensor::zeros(DataType::Float32, vec![1, 2, 8, 1])?,
+    Tensor::zeros(DataType::Float32, vec![1, 2, 8, 2])?,
+])?;
+let k = Tensor::from_f32(&[1, 2, 1, 1], &[100., 101.])?;
+let v = Tensor::from_f32(&[1, 2, 1, 2], &[100., 101., 102., 103.])?;
+let slots = Tensor::from_i64(&[1, 1], &[3])?;
+let out = session.invoke(
+    &[("k", &k), ("v", &v), ("slots", &slots)],
+    &[("bank", &bank)],
+)?;
+let updated = out.state("next")?;
+assert_eq!(updated.history()?.length, 8);
+```
+
+### Restore a bank from saved rows
+
+Save the logical dimensions alongside the FP32 row stream. This example
+uses a byte vector for a single bank. For large states, pass a file or
+another writer and reader directly.
+
+```rust
+let allocator = nxrt_session::HostTensorAllocator::standalone();
+let saved_history = updated.history()?;
+let mut bytes = Vec::new();
+updated.write_kv_rows(&allocator, &mut bytes)?;
+
+input.check_exact_kv_import(saved_history)?;
+let restored = input.read_kv_rows(saved_history, &allocator, &mut bytes.as_slice())?;
+input.validate(&restored)?;
+```
+
+Budget space for the restored version if the originals are still live.
+A seven-row history fails the preflight before any page is acquired or
+payload byte consumed. Restore a complete checkpoint or rebuild the bank
+from the model's initial state. Arbitrary padding can change the next
+result. For live state across different owners, use
+`input.plan_migration(&value)?` to negotiate a transfer.
+
+### Fill the bank in a separate session
+
+If an append session already produces the rows, replace the call to
+`session.initial` above with this handoff. Bind the producer's opaque
+`kv_tensor_0` input to a clone of the same owner. Here `keys` and
+`values` hold eight rows with the shapes shown above.
+
+```rust
+let append = producer.shared_state_input("kv_tensor_0")?;
+let shared = append.intersect(input.clone())?;
+let empty = shared.empty()?;
+let produced = producer.invoke(
+    &[("k", &keys), ("v", &values)],
+    &[("kv_tensor_0", &empty)],
+)?;
+let bank = produced.state("next")?.clone();
+drop(producer);
+input.validate(&bank)?;
+```
+
+The appender accepts an empty seed. The indexed session still requires
+eight rows, so validate against `input` before switching. Pass `bank` to
+`session.invoke` as above. With two rows per page, overwriting row 3
+shares three pages and copies one. The old version stays readable.
+
+Run the admission checks without ORT. Expect four passes covering
+checkpoint reads, cross-owner migration, shared entrypoints and a capacity
+overflow where only one of the two tensors declares the update length.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=bank_admission_ --test_output=all
+```
 
 ## Share one history across query head counts
 

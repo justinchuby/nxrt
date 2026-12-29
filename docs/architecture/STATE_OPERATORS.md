@@ -1221,6 +1221,7 @@ logical dimensions. Inspect `constraints.empty_history()` on `StateRequirements:
 | `Ok(history)` | The graph proves all logical dimensions. Request `empty` explicitly. |
 | `Err(KvEmptyError::NeedsDimensions)` | Supply the concrete geometry via `empty_with` or import an FP32 pair with `initial`. |
 | `Err(KvEmptyError::NeedsRows)` | An operation reads the original input. Supply a nonempty history, even when some dimensions are unknown. |
+| `Err(KvEmptyError::NeedsFullBank(n))` | An indexed write addresses the original bank. [Initialize or restore all n rows](../STATEFUL_INFERENCE.md#initialize-or-restore-a-fixed-kv-bank). |
 
 For shared inputs, call `shared_state_input` on each session and combine
 them with `intersect`. Inspect the resulting `kv_requirements()?` before importing
@@ -1229,6 +1230,22 @@ with six and four heads permit one or two KV heads. Adding a reader with
 five heads forces one. Dynamic query counts are checked on each call.
 A writer can start empty even when another session requires actual rows
 for its first read.
+
+Inspect `KvRequirements::rows` on the graph input. A raw
+`recognize_kv` plan exposes the same requirements through
+`plan.requirements(binding.past[0])`. `KvInputRows::Any` permits zero
+rows, `NonEmpty` needs existing history and `Full(n)` requires the complete
+bank for a direct indexed write. `validate_history` checks these conditions
+and logical geometry. Each invocation still binds the actual port shapes,
+symbolic equalities, visibility and indices. For example, if only V
+declares the update length, that length also constrains K.
+
+Within a graph, a reader of the original version cannot relax a full-bank
+write. Across entrypoints, initialization may use any compatible first
+call. Two fixed writers retain their full-bank requirement. Sharing with
+an appender may allow an empty seed, but the indexed writer still needs
+the full result when selected. A write to a later version constrains that
+version at dispatch.
 
 A read-only call
 returns ordinary outputs without a dummy successor. `StateValue` pins

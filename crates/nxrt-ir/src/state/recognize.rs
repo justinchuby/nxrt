@@ -16,6 +16,22 @@ pub struct KvBinding {
 /// binding declines the whole request. Reader fan-out, sibling writes and
 /// old-version reads are allowed. Unrelated tensor users retain their IDs.
 pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
+    with_schema(g, bindings).ok().map(|(plan, _)| plan)
+}
+
+pub(super) fn with_schema(
+    g: &Graph,
+    bindings: &[KvBinding],
+) -> Result<(KvPlan, NativeSchema), String> {
+    let mut plan = recognize_effects(g, bindings).ok_or_else(|| error(
+        "cannot prove all K/V bindings, check input and successor order, capacity and operators or use the tensor interface"
+    ))?;
+    let mut schema = NativeSchema::default();
+    native::resolve_geometry(g, &mut plan, &mut schema)?;
+    Ok((plan, schema))
+}
+
+fn recognize_effects(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
     if bindings.is_empty() || uses_state_domain(g) {
         return None;
     }

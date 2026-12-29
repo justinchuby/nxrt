@@ -627,3 +627,24 @@ fn public_history_keeps_extra_outputs_and_rejects_false_updates() -> anyhow::Res
     assert_eq!(value.to_vec_f32(), [3., 5.]);
     Ok(())
 }
+
+#[test]
+fn bank_admission_combines_row_counts_from_either_lane() -> anyhow::Result<()> {
+    for history in 0..2 {
+        for step in 0..2 {
+            let (mut g, b) = fused(KvOwner::dense(8.try_into()?), false);
+            // A symbolic mate cannot hide a known 7 + 2 row overflow.
+            let past = b.past[history];
+            let update = g.inputs()[3 + step];
+            g.value_mut(past).set_shape(static_shape([1, 1, 7, 2]));
+            g.value_mut(update).set_shape(static_shape([1, 1, 2, 2]));
+            assert!(
+                open(g.clone(), b.clone()).is_err(),
+                "past={history}, step={step}"
+            );
+            g.value_mut(update).set_shape(static_shape([1, 1, 1, 2]));
+            open(g, b)?;
+        }
+    }
+    Ok(())
+}

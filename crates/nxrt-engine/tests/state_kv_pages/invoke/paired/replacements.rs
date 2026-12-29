@@ -1312,3 +1312,133 @@ fn public_history_keeps_indexed_writes_on_pages() -> anyhow::Result<()> {
     assert_eq!(old.export()?[0].to_vec_f32()[3], 3.);
     Ok(())
 }
+
+fn appender(owner: &KvOwner) -> anyhow::Result<InvocationSession> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let rows = g.symbol("rows")?;
+    let mut step = |name, width: usize| {
+        g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), 2.into(), rows, width.into()],
+        )
+    };
+    let k = step("k", 1)?;
+    let v = step("v", 2)?;
+    let next = past.append(&mut g.ops(), &k, &v)?;
+    g.kv_state_output("next", &next)?;
+    session(g.finish()?, cpu()?, owner)
+}
+
+#[test]
+fn bank_admission_rejects_short_histories_before_import_or_migration() -> anyhow::Result<()> {
+    let (pool, owner) = pages(8)?;
+    let source = appender(&KvOwner::dense(8.try_into()?))?.shared_state_input("kv_tensor_0")?;
+    let short = source.initial("source", data(7, 0)?)?;
+    let h = short.history()?;
+    let full = source.initial("source", data(8, 0)?)?;
+    for mode in [None, Some(IndexedMode::Linear), Some(IndexedMode::Circular)] {
+        let s = bank(mode, owner.clone(), false)?;
+        let input = s.shared_state_input("bank")?;
+        let err = s
+            .initial("bank", data(7, 0)?)
+            .err()
+            .expect("cannot seed a partial bank");
+        assert!(err.to_string().contains("full bank of 8 rows"), "{err}");
+        assert!(input.plan_migration(&short).is_err());
+        assert!(input.check_exact_kv_import(h).is_err());
+        assert!(input.kv_row_import_footprint(h).is_err());
+        let mut bytes = &[7u8][..];
+        let allocator = nxrt_session::HostTensorAllocator::standalone();
+        assert!(input.read_kv_rows(h, &allocator, &mut bytes).is_err());
+        assert_eq!(bytes, &[7]);
+        assert_eq!(pool.live_page_counts()?, (0, 0));
+        let received = input.plan_migration(&full)?.unwrap().stage(&allocator)?;
+        input.validate(&received)?;
+        assert_eq!(received.history()?, full.history()?);
+        assert_eq!(pool.live_page_counts()?, (4, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn bank_admission_keeps_entrypoint_specific_constraints() -> anyhow::Result<()> {
+    use nxrt_ir::state::{KvBinding, recognize_kv};
+    let owner = KvOwner::dense(8.try_into()?);
+    // An old-version reader must not weaken a writer's full-bank precondition.
+    let (g, b) = reader_graph(None, owner.clone(), false)?;
+    let plan = recognize_kv(
+        &g,
+        &[KvBinding {
+            past: b.past,
+            present: Some(b.present.unwrap().1),
+            capacity: owner.capacity(),
+        }],
+    )
+    .unwrap();
+    let key = b.past[0];
+    let fixed = open(g, b)?.shared_state_input("bank")?;
+    assert_eq!(plan.requirements(key), Some(fixed.kv_requirements()?));
+    assert_eq!(
+        fixed.kv_requirements()?.rows,
+        nxrt_ir::state::KvInputRows::Full(owner.capacity())
+    );
+    assert_eq!(
+        fixed.kv_requirements()?.empty_history(),
+        Err(KvEmptyError::NeedsFullBank(owner.capacity()))
+    );
+    let other =
+        bank(Some(IndexedMode::Linear), owner.clone(), false)?.shared_state_input("bank")?;
+    let append = appender(&owner)?.shared_state_input("kv_tensor_0")?;
+    let short = append.initial("bank", data(7, 0)?)?;
+    let full = append.initial("bank", data(8, 0)?)?;
+    assert!(fixed.validate(&short).is_err());
+    assert!(fixed.plan_migration(&short).is_err());
+    let fixed_pair = fixed.clone().intersect(other)?;
+    assert!(fixed_pair.validate(&short).is_err());
+    fixed_pair.validate(&full)?;
+    for shared in [
+        append.clone().intersect(fixed.clone())?,
+        fixed.intersect(append)?,
+    ] {
+        assert_eq!(shared.empty()?.history()?.length, 0);
+        shared.validate(&short)?;
+        shared.validate(&full)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bank_admission_hands_a_complete_append_to_an_indexed_writer() -> anyhow::Result<()> {
+    let (pool, owner) = pages(5)?;
+    let mut producer = appender(&owner)?;
+    let mut consumer = bank(None, owner, false)?;
+    let input = consumer.shared_state_input("bank")?;
+    let shared = producer
+        .shared_state_input("kv_tensor_0")?
+        .intersect(input.clone())?;
+    let empty = shared.empty()?;
+    let [k, v] = data(8, 0)?;
+    let produced = producer.invoke(&[("k", &k), ("v", &v)], &[("kv_tensor_0", &empty)])?;
+    let bank = produced.state("next")?.clone();
+    drop(producer);
+    input.validate(&bank)?;
+    assert_eq!(pool.live_page_counts()?, (4, 0));
+
+    let [k, v] = data(1, 100)?;
+    let slots = Tensor::from_i64(&[1, 1], &[3])?;
+    let out = consumer.invoke(
+        &[("k", &k), ("v", &v), ("slots", &slots)],
+        &[("bank", &bank)],
+    )?;
+    let updated = out.state("next")?;
+    assert_eq!(updated.history()?.length, 8);
+    assert_eq!(pool.live_page_counts()?, (5, 3));
+    assert_eq!(updated.export()?[0].to_vec_f32()[3], 100.);
+    assert_eq!(bank.export()?[0].to_vec_f32()[3], 3.);
+    Ok(())
+}

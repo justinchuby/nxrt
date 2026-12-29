@@ -129,7 +129,8 @@ pub struct Binding<'a> {
 }
 
 impl KvPlan {
-    /// Inferred constraints on a native input, independent of placement.
+    /// Inferred constraints on an opaque input or the key of a recognized
+    /// tensor pair, independent of placement.
     pub fn requirements(&self, input: ValueId) -> Option<KvRequirements> {
         self.requirements
             .binary_search_by_key(&input.0, |(id, _)| id.0)
@@ -849,11 +850,21 @@ impl KvPlan {
         }
         let agree = |a: Option<usize>, b: Option<usize>| a.is_none() || b.is_none() || a == b;
         let pair = |ids: Pair, facts: &HashMap<ValueId, Shape>| -> Result<(Shape, Shape), String> {
-            let (k, v) = (facts[&ids[0]], facts[&ids[1]]);
-            if !(0..3).all(|i| agree(k[i], v[i])) || [k[0], k[1], k[3], v[3]].contains(&Some(0)) {
+            let (mut k, mut v) = (facts[&ids[0]], facts[&ids[1]]);
+            if !(0..3).all(|i| agree(k[i], v[i]))
+                || [k[0], v[0], k[1], v[1], k[3], v[3]].contains(&Some(0))
+            {
                 return Err(error(format!(
                     "K/V {ids:?} require equal B,H,L and positive B,H,D,Dv; got {k:?}, {v:?}"
                 )));
+            }
+            // Either lane can prove a shared axis before binding. Keep
+            // feature widths independent and both port declarations intact.
+            if !bound {
+                for axis in 0..3 {
+                    k[axis] = k[axis].or(v[axis]);
+                    v[axis] = k[axis];
+                }
             }
             Ok((k, v))
         };
