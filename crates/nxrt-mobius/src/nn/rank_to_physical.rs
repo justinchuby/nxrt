@@ -79,11 +79,7 @@ impl Module for RankToPhysical {
         let span = op.sub(&maximum, &minimum)?;
         let width = op.onnx("Add", &[(&span).into(), Input::I64(1)], &[])?;
         let count_shape = op.shape(&input.boundary_counts)?;
-        let batch = op.onnx(
-            "Shape",
-            &[(&input.boundary_counts).into()],
-            &[("end", Attribute::Int(1))],
-        )?;
+        let batch = op.shape_span(&input.boundary_counts, 0..1)?;
         let width = unsqueeze(op, &width)?;
         let table_shape = op.onnx(
             "Concat",

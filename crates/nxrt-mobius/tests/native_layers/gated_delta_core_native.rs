@@ -190,7 +190,7 @@ fn grouped_gated_delta_full_chunked_state_trajectory_zero_nearzero_match_scalar(
         .output("trajectory", &result.trajectory.unwrap())
         .unwrap();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
+        .model_graph_with_keyed_weights(crate::quality::checked(graph.finish().unwrap()), vec![])
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

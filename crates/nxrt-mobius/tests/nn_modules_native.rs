@@ -275,7 +275,10 @@ fn run(dtype: DataType) {
     fixture.write(&path);
     let (graph, foreign) = modules.graph(None);
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
+        .model_graph_with_keyed_weights(
+            quality::comparison(graph),
+            vec![KeyedWeightFile::safetensors(&path)],
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -802,7 +805,10 @@ fn module_foreign_input_refuses_before_coarse_node_limit_then_native_retry() {
     let path = dir.path().join("parameters.safetensors");
     fixture.write(&path);
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::safetensors(path)],
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -857,7 +863,10 @@ fn unpacked_parameter_geometry_refuses_before_registration_then_native_retry() {
     let path = dir.path().join("parameters.safetensors");
     fixture.write(&path);
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::safetensors(path)],
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -991,6 +1000,7 @@ fn original_activation_views(dtype: DataType) {
             ("q", first.query),
             ("g", first.gate),
             ("repeat", repeated.query),
+            ("repeat_gate", repeated.gate),
             ("eg", pair.gate),
             ("eu", pair.up),
             ("norm", normalized),
@@ -1007,7 +1017,10 @@ fn original_activation_views(dtype: DataType) {
             3
         );
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
+            .model_graph_with_keyed_weights(
+                quality::comparison(graph),
+                vec![KeyedWeightFile::safetensors(&path)],
+            )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -1041,6 +1054,7 @@ fn original_activation_views(dtype: DataType) {
         near(&out[0].to_vec_f32(), &query);
         near(&out[1].to_vec_f32(), &gate);
         near(&out[2].to_vec_f32(), &query);
+        near(&out[3].to_vec_f32(), &gate);
         let mut eg = vec![];
         let mut eu = vec![];
         for (row, chosen) in INPUT.chunks_exact(2).zip([[2usize, 0], [1, 2]]) {
@@ -1068,8 +1082,8 @@ fn original_activation_views(dtype: DataType) {
                 .zip(&eu)
                 .any(|(a, b)| (a - b).abs() > 2e-5 * (1. + b.abs()))
         );
-        near(&out[3].to_vec_f32(), &eg);
-        near(&out[4].to_vec_f32(), &eu);
+        near(&out[4].to_vec_f32(), &eg);
+        near(&out[5].to_vec_f32(), &eu);
         let mut normalized = vec![];
         for row in nv.chunks_exact(4) {
             for (g, chunk) in row.chunks_exact(2).enumerate() {
@@ -1081,7 +1095,7 @@ fn original_activation_views(dtype: DataType) {
                 }
             }
         }
-        near(&out[5].to_vec_f32(), &normalized);
+        near(&out[6].to_vec_f32(), &normalized);
         let store = session.initializer_store();
         let mut origin = None;
         for name in fixture.values.keys() {
@@ -1252,7 +1266,10 @@ fn concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases() {
     let path = directory.path().join("whole-original.safetensors");
     fixture.write(&path);
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
+        .model_graph_with_keyed_weights(
+            quality::comparison(graph),
+            vec![KeyedWeightFile::safetensors(&path)],
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1360,7 +1377,10 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
     let path = directory.path().join("norms.safetensors");
     fixture.write(&path);
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(&path)])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::safetensors(&path)],
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1446,7 +1466,10 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
             .unwrap();
         graph.output("y", &y).unwrap();
         let mut session = InferenceSession::builder()
-            .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
+            .model_graph_with_keyed_weights(
+                quality::checked(graph.finish().unwrap()),
+                Vec::<KeyedWeightFile>::new(),
+            )
             .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -1521,7 +1544,10 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
         .unwrap();
     graph.output("y", &y).unwrap();
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph.finish().unwrap(), Vec::<KeyedWeightFile>::new())
+        .model_graph_with_keyed_weights(
+            quality::checked(graph.finish().unwrap()),
+            Vec::<KeyedWeightFile>::new(),
+        )
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1595,7 +1621,10 @@ fn unit_spatial_fold_preserves_batch_and_patch_order_without_reordering() {
     let path = dir.path().join("projection.safetensors");
     fixture.write(&path);
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::safetensors(path)],
+        )
         .execution_provider(CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1611,3 +1640,6 @@ fn unit_spatial_fold_preserves_batch_and_patch_order_without_reordering() {
         assert!((actual - expected).abs() < 1e-6);
     }
 }
+
+#[path = "support/quality.rs"]
+mod quality;

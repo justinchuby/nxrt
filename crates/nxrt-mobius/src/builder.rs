@@ -144,6 +144,8 @@ pub struct GraphBuilder {
     facts: HashMap<ValueId, NodeIo>,
     parameters: BTreeMap<String, (TensorBinding, ValueId)>,
     constants: HashMap<u64, Vec<ValueId>>,
+    shapes: HashMap<(ValueId, usize, usize), ValueId>,
+    position_casts: HashMap<ValueId, ValueId>,
     memo_pairs: HashMap<(ValueId, Vec<u8>), (ValueId, ValueId)>,
     names: HashSet<String>,
     scope: Vec<String>,
@@ -172,6 +174,8 @@ impl GraphBuilder {
             facts: HashMap::new(),
             parameters: BTreeMap::new(),
             constants: HashMap::new(),
+            shapes: HashMap::new(),
+            position_casts: HashMap::new(),
             memo_pairs: HashMap::new(),
             names: HashSet::new(),
             scope: Vec::new(),
@@ -1588,17 +1592,42 @@ impl OpBuilder<'_> {
                 return self.literal_value(Input::Ints(&values));
             }
         }
-        self.onnx(
-            "Shape",
-            &[x.into()],
-            &[
-                ("start", Attribute::Int(axes.start as i64)),
-                ("end", Attribute::Int(axes.end as i64)),
-            ],
-        )
+        let key = (x.id, axes.start, axes.end);
+        if let Some(&id) = self.builder.shapes.get(&key) {
+            return Ok(self.builder.handle(id));
+        }
+        let shape = if self.type_info(x)?.is_some_and(|ty| axes == (0..ty.rank())) {
+            self.unary("Shape", x)?
+        } else {
+            self.onnx(
+                "Shape",
+                &[x.into()],
+                &[
+                    ("start", Attribute::Int(axes.start as i64)),
+                    ("end", Attribute::Int(axes.end as i64)),
+                ],
+            )?
+        };
+        self.builder.shapes.insert(key, shape.id);
+        Ok(shape)
     }
     pub fn shape(&mut self, x: &Value) -> Result<Value> {
+        if let Some(ty) = self.type_info(x)? {
+            return self.shape_span(x, 0..ty.rank());
+        }
         self.unary("Shape", x)
+    }
+
+    /// Layers with different frequency tables can still share the position
+    /// conversion. Do not share weight casts across independent EP regions.
+    pub(crate) fn float_positions(&mut self, x: &Value) -> Result<Value> {
+        let key = self.builder.check(x)?;
+        if let Some(&id) = self.builder.position_casts.get(&key) {
+            return Ok(self.builder.handle(id));
+        }
+        let output = self.cast(x, DataType::Float32)?;
+        self.builder.position_casts.insert(key, output.id);
+        Ok(output)
     }
 }
 

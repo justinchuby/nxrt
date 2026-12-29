@@ -38,7 +38,7 @@ fn graph(batch: usize, queries: usize, width: usize, length: usize, dynamic: boo
         )
         .unwrap();
     task.output("physical", &result).unwrap();
-    task.finish().unwrap()
+    crate::quality::checked(task.finish().unwrap())
 }
 fn check(
     session: &mut InferenceSession,
@@ -283,7 +283,7 @@ fn physical_rank_lookup_rejects_foreign_unknown_and_bad_contracts_before_healthy
         )
         .unwrap();
     task.output("physical", &output).unwrap();
-    let graph = task.finish().unwrap();
+    let graph = crate::quality::checked(task.finish().unwrap());
     // One intentionally unknown-contract node; failed mapping calls add none.
     assert_eq!(
         graph.num_nodes(),

@@ -360,7 +360,7 @@ fn case(packed: bool, shared_rotary: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("original.safetensors");
     let original = fixture.source(&path);
-    let graph = graph.finish().unwrap();
+    let graph = crate::quality::checked(graph.finish().unwrap());
     let mut broadcasts = 0;
     for node in graph.nodes().values() {
         if let Some(&Some(id)) = node.inputs().first() {

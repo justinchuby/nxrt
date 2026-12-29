@@ -49,7 +49,7 @@ fn grouped_original_affine_unequal_fields_multiple_prefixes_and_bias() {
                 .unwrap();
         }
     }
-    let graph = graph.finish().unwrap();
+    let graph = crate::quality::comparison(graph.finish().unwrap());
     assert!(
         !graph
             .nodes()
@@ -157,7 +157,9 @@ fn grouped_projection_rejects_invalid_geometry_and_foreign_input_before_paramete
     assert!(module.forward(&mut graph.ops(), x.clone()).is_err());
     graph.output("preflight_probe", &x).unwrap();
     assert!(
-        graph.finish().unwrap().initializers().is_empty(),
+        crate::quality::checked(graph.finish().unwrap())
+            .initializers()
+            .is_empty(),
         "rejected inputs must not register original parameters"
     );
 }

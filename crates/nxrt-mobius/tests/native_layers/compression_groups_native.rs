@@ -86,7 +86,7 @@ fn session(batch: usize, packed: bool) -> InferenceSession {
         .output("completed_groups", &result.completed_groups)
         .unwrap();
     InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph.finish().unwrap(), vec![])
+        .model_graph_with_keyed_weights(crate::quality::checked(graph.finish().unwrap()), vec![])
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()

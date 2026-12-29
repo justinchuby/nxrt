@@ -1131,7 +1131,7 @@ mod runtime_cache;
 
 #[test]
 fn qwen4_indexer_fuses_rank_lookup_before_shape_folding() {
-    use nxrt_ir::{graph_rewrite::OptimizationPass, static_shape};
+    use nxrt_ir::graph_rewrite::OptimizationPass;
     use nxrt_mobius::{
         builder::{GraphBuilder, Limits, Module},
         nn::rank_to_physical::{RankToPhysical, RankToPhysicalInputs},
@@ -1142,11 +1142,12 @@ fn qwen4_indexer_fuses_rank_lookup_before_shape_folding() {
         max_nodes: 64,
         max_inline_bytes: 4096,
     });
+    let batch = builder.symbol("batch").unwrap();
     let selected_ranks = builder
-        .input("ranks", DataType::Int64, static_shape([2, 3, 4]))
+        .input("ranks", DataType::Int64, vec![batch, 3.into(), 4.into()])
         .unwrap();
     let boundary_counts = builder
-        .input("counts", DataType::Int64, static_shape([2, 8]))
+        .input("counts", DataType::Int64, vec![batch, 8.into()])
         .unwrap();
     let result = RankToPhysical
         .forward(
@@ -1159,6 +1160,10 @@ fn qwen4_indexer_fuses_rank_lookup_before_shape_folding() {
         .unwrap();
     builder.output("physical", &result).unwrap();
     let mut graph = builder.finish().unwrap();
+    // Specialize batch before the EP folds Shape nodes.
+    for mut value in graph.values_mut() {
+        value.map_shape_dims(|dim| if dim == batch { 2.into() } else { dim });
+    }
     let span = graph
         .nodes()
         .values()
