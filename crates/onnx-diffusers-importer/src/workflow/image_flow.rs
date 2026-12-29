@@ -60,7 +60,7 @@ struct Index {
     _features: Option<Declaration>,
 }
 
-/// Build a fixed latent grid with request-time seed or noise, prompt states and steps.
+/// Use the latent grid as a default for request-time pixel dimensions.
 /// With guidance, supply negatives followed by positives for each conditioning input.
 pub fn import_conditioned_image_flow(
     root: &Path,
@@ -85,7 +85,7 @@ pub(super) fn assemble(
     root: &Path,
     captions: Captions,
     admission: Arc<dyn ExternalMappingAdmission>,
-    mut o: TokenPipelineOptions,
+    o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
     let cfg = o.config_limits;
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
@@ -152,14 +152,10 @@ pub(super) fn assemble(
         (!video && out == channels) || (discrete && Some(out) == channels.checked_mul(2)),
         "expected prediction channels with optional learned variance for PixArt and required variance for Latte"
     );
-    if text_tokens.is_none() || discrete {
-        let size = dim("sample_size")?;
-        o.latent_height.get_or_insert(size);
-        o.latent_width.get_or_insert(size);
-    }
+    let size = dim("sample_size")?;
     let batch = o.batch;
-    let height = o.latent_height.context("missing latent height")?;
-    let width = o.latent_width.context("missing latent width")?;
+    let height = o.latent_height.unwrap_or(size);
+    let width = o.latent_width.unwrap_or(size);
     ensure!(
         height.is_multiple_of(patch) && width.is_multiple_of(patch),
         "latent grid must divide into complete patches"
@@ -170,33 +166,38 @@ pub(super) fn assemble(
     let factor = image_expansion(&vae, o.max_output_pixels, [images, height, width])?;
     let image = [images, 3, height * factor, width * factor];
     let decode = [images, channels, height, width];
-    let (shape, latent) = if video {
-        (
-            LatentShape::Volume {
-                batch,
-                channels,
-                frames,
-                height,
-                width,
-            },
-            vec![batch, channels, frames, height, width],
-        )
+    let shape = if video {
+        LatentShape::Volume {
+            batch,
+            channels,
+            frames,
+            height,
+            width,
+        }
     } else {
-        (
-            LatentShape::Spatial {
-                batch,
-                channels,
-                height,
-                width,
-            },
-            decode.to_vec(),
-        )
+        LatentShape::Spatial {
+            batch,
+            channels,
+            height,
+            width,
+        }
     };
     let limits = o.graph_limits;
     let f = DataType::Float32;
     let guided = o.guidance_scale.is_some();
     let request_shape = [batch, channels, height, width];
-    let spatial = discrete.then_some(ImageGeometry {
+    let max_side = if discrete {
+        None
+    } else {
+        let size = dim("pos_embed_max_size")?;
+        let side = if sd3 { size } else { size.isqrt() };
+        Some(
+            side.checked_mul(patch)
+                .and_then(|v| v.checked_mul(factor))
+                .context("position bank extent overflow")?,
+        )
+    };
+    let spatial = ImageGeometry {
         batch: if video {
             ImageBatch::Clips(std::num::NonZeroUsize::new(frames).context("invalid clip length")?)
         } else {
@@ -206,23 +207,19 @@ pub(super) fn assemble(
         patch: std::num::NonZeroUsize::new(patch).context("zero patch")?,
         expansion: factor,
         max_pixels: o.max_output_pixels,
-        max_side: None,
+        max_side,
         time_id_rows: None,
-    });
-    let mut stages = Vec::new();
-    let (mut wf, draw) = if let Some(profile) = spatial {
-        let wf = noise::spatial(
-            WorkflowBuilder::new(),
-            limits,
-            request_shape,
-            profile,
-            None,
-            &mut stages,
-        )?;
-        (wf, Stage::policy("draw_noise", profile.draw(limits)?))
-    } else {
-        noise::choice(WorkflowBuilder::new(), limits, &latent)?
     };
+    let mut stages = Vec::new();
+    let mut wf = noise::spatial(
+        WorkflowBuilder::new(),
+        limits,
+        request_shape,
+        spatial,
+        None,
+        &mut stages,
+    )?;
+    let draw = Stage::policy("draw_noise", spatial.draw(limits)?);
     stages.extend([
         draw,
         Stage::policy("prepare", shape.prepare(limits, guided, f)?),
@@ -233,10 +230,10 @@ pub(super) fn assemble(
         wf = guidance_control(wf, scale)?;
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
-    wf = scheduled(wf, o.steps, &grid, spatial, None, "sampling_grid")?;
+    wf = scheduled(wf, o.steps, &grid, Some(spatial), None, "sampling_grid")?;
     stages.push(Stage::policy(
         "sampling_grid",
-        grid.build_with_geometry(limits, None, spatial)?,
+        grid.build_with_geometry(limits, None, Some(spatial))?,
     ));
     let (text_tokens, assets) = if let Some(tokens) = text_tokens {
         (tokens, None)
@@ -276,13 +273,21 @@ pub(super) fn assemble(
         } else {
             crate::flow::aura::prediction
         };
-        (
-            build(&model, geometry, o.weight_limits, limits, admission.clone())?,
-            None,
-        )
+        build(
+            &model,
+            geometry,
+            o.weight_limits,
+            limits,
+            admission.clone(),
+            true,
+        )?
     };
     if let Some(graph) = positions {
-        stages.push(Stage::policy("patch_positions", graph));
+        stages.push(if discrete {
+            Stage::policy("patch_positions", graph)
+        } else {
+            Stage::bind("patch_positions", graph, &component.weights)?
+        });
         wf = wf.step(invoke(
             "patch_positions",
             [("latent", "initial_noise")],
@@ -294,7 +299,7 @@ pub(super) fn assemble(
     for (name, port) in primary.ports()?.inputs {
         let input = match name.as_str() {
             "sample" | "timestep" => continue,
-            "positions" if spatial.is_some() => {
+            "positions" => {
                 feeds.push(("positions", "positions"));
                 continue;
             }
@@ -312,7 +317,7 @@ pub(super) fn assemble(
         source: &vae,
         channels,
         default_scale: None,
-        fixed_grid: spatial.is_none().then_some([images, height, width]),
+        fixed_grid: None,
         default_shift: (!sd3).then_some(0.),
     }
     .build(None, o.weight_limits, limits, admission, false, Some(f))?;
@@ -358,14 +363,8 @@ pub(super) fn assemble(
     ]);
     let (wf, model) = register_stages(wf, primary, stages)?;
     let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
-    let (state, pixels) = if let Some(profile) = spatial {
-        (
-            noise::latent_contract(&request_shape, profile.batch)?,
-            spatial_contract(&image, "image", false)?,
-        )
-    } else {
-        (contract("float32", &latent)?, contract("float32", &image)?)
-    };
+    let state = noise::latent_contract(&request_shape, spatial.batch)?;
+    let pixels = spatial_contract(&image, "image", false)?;
     let wf = wf
         .state("state", state_cell(state, "initial_noise"))
         .output_raw("image", rgb_output(pixels, video))

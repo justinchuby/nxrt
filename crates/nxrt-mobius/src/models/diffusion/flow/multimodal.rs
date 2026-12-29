@@ -30,6 +30,13 @@ pub struct MultimodalFlow {
 
 impl MultimodalFlow {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.predict(limits, false)
+    }
+    /// Consume pre-cropped positional rows from the request's spatial stage.
+    pub fn build_spatial(&self, limits: Limits) -> Result<Graph> {
+        self.predict(limits, true)
+    }
+    fn predict(&self, limits: Limits, spatial: bool) -> Result<Graph> {
         let grid = &self.grid;
         let b = grid.batch;
         let d = grid.width;
@@ -40,16 +47,16 @@ impl MultimodalFlow {
         let mut g = GraphBuilder::new(limits);
         let RasterInputs {
             attention,
+            positions,
             x,
             text,
-            count,
             channels: c,
         } = raster_inputs(
             &mut g,
             grid,
             self.heads,
-            self.text_tokens,
-            0,
+            (self.text_tokens, 0),
+            spatial,
             &self.context,
             &self.output,
         )?;
@@ -60,7 +67,7 @@ impl MultimodalFlow {
         )?;
         let t = g.input("timestep", F, vec![b.into()])?;
         let op = &mut g.ops();
-        let mut image = grid.embed(op, x)?;
+        let (mut image, restore) = grid.embed_positions(op, x, positions)?;
         let mut text = self.context.forward(op, text)?;
         let time = self.time.forward(op, t)?;
         let pool = self.pooled.forward(op, pool)?;
@@ -117,20 +124,24 @@ impl MultimodalFlow {
                 &context,
                 Some((&block.image.attention, &pixels)),
             )?;
-            let left = slice(op, &joint, 0, count as i64)?;
+            let left = slice(op, &joint, 0, -(self.text_tokens as i64))?;
             image =
                 block
                     .image
                     .finish(op, image, left, params, &FlowActivation::GeluTanh, extra)?;
             if let Some((stream, t)) = update {
-                let right = slice(op, &joint, count as i64, i64::MAX)?;
+                let right = slice(op, &joint, -(self.text_tokens as i64), i64::MAX)?;
                 text = stream.finish(op, text, right, t, &FlowActivation::GeluTanh, None)?;
             }
         }
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, d)?;
         let y = affine(op, &image, &shift, &scale, 1e-6)?;
         let y = self.output.forward(op, y)?;
-        let y = grid.restore(op, y, c)?;
+        let y = if let Some(shape) = restore {
+            grid.restore_spatial(op, y, &shape)?
+        } else {
+            grid.restore(op, y, c)?
+        };
         g.output("noise_pred", &y)?;
         g.finish()
     }
@@ -140,15 +151,15 @@ pub(super) struct RasterInputs {
     pub attention: JointAttention,
     pub x: Value,
     pub text: Value,
-    pub count: usize,
+    pub positions: Option<Value>,
     pub channels: usize,
 }
 pub(super) fn raster_inputs(
     g: &mut GraphBuilder,
     grid: &PatchGrid,
     heads: usize,
-    text_tokens: usize,
-    registers: usize,
+    (text_tokens, registers): (usize, usize),
+    spatial: bool,
     context: &Linear,
     output: &Linear,
 ) -> Result<RasterInputs> {
@@ -167,7 +178,7 @@ pub(super) fn raster_inputs(
     }
     let area = p.checked_mul(p).ok_or_else(bad)?;
     let c = output.output_width() / area;
-    if c == 0 || !output.output_width().is_multiple_of(area) {
+    if (spatial && c != grid.channels) || c == 0 || !output.output_width().is_multiple_of(area) {
         return Err(bad());
     }
     let count = (h / p).checked_mul(w / p).ok_or_else(bad)?;
@@ -188,11 +199,16 @@ pub(super) fn raster_inputs(
         width: (d / heads) as i64,
     };
 
-    let x = g.input(
-        "sample",
-        F,
-        vec![b.into(), grid.channels.into(), h.into(), w.into()],
-    )?;
+    let mut dims = vec![b.into(), grid.channels.into(), h.into(), w.into()];
+    let positions = if spatial {
+        dims[2] = g.symbol("height")?;
+        dims[3] = g.symbol("width")?;
+        let patches = g.symbol("patches")?;
+        Some(g.input("positions", F, vec![1usize.into(), patches, d.into()])?)
+    } else {
+        None
+    };
+    let x = g.input("sample", F, dims)?;
     let text = g.input(
         "encoder_hidden_states",
         F,
@@ -202,7 +218,7 @@ pub(super) fn raster_inputs(
         attention,
         x,
         text,
-        count,
+        positions,
         channels: c,
     })
 }

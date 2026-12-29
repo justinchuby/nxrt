@@ -837,7 +837,7 @@ requests reuses the same package.
 
 ```sh
 nxrt import ./sd3 --package-dir sd3-export --steps 28 --guidance-scale 5
-nxrt generate ./sd3-export "A red sailboat" --negative-prompt "fog" --steps 20 --seed 42 --output boat.png
+nxrt generate ./sd3-export "A red sailboat" --width 1024 --height 768 --negative-prompt "fog" --steps 20 --seed 42 --output boat.png
 ```
 
 For supported `StableDiffusion3Pipeline` snapshots the package tokenizes
@@ -848,8 +848,14 @@ import to choose 2 to 512 tokens (default 256). When both `text_encoder_3`
 and `tokenizer_3` explicitly declare `[null, null]`, omit this option.
 The package appends one CLIP sequence of zeros in place of the T5 states.
 
-The latent grid is fixed at import. Each omitted axis defaults to the
-transformer's `sample_size`. Import with `--guidance-scale` to enable a
+Override `--height` and `--width` in pixels per request. With a seed, each
+omitted axis uses its import default or the transformer's `sample_size`
+in latent units. Supplied noise determines the latent grid and any explicit
+dimensions must agree. Both axes must fit the learned position bank and
+divide into whole patches after VAE downsampling. The workflow crops
+positions once per request, before denoising.
+
+Import with `--guidance-scale` to enable a
 paired batch and per-request guidance. Values at or below 1 select the
 positive prediction while still evaluating both rows. Omit the flag at
 import to encode and denoise only the positive row. This workflow accepts
@@ -860,8 +866,8 @@ editing input.
 
 Use `import_conditioned_image_flow(root, text_tokens, admission, options)`
 on a local pipeline containing the transformer, scheduler and AutoencoderKL.
-Set `NoiseInput::Supplied`, explicit latent height and width, and leave
-`t5_tokens` unset. Grid size, batch, caption length and guidance layout
+Set `NoiseInput::Supplied` and leave `t5_tokens` unset. Latent height and
+width are optional defaults for pixel controls. Batch, caption length and guidance layout
 are fixed at export. This entry point takes precomputed text states.
 It does not load tokenizers or text encoders.
 
@@ -906,8 +912,9 @@ nxrt generate ./aura-export "A sunlit harbor" --negative-prompt "fog" --steps 20
 
 The workflow masks zero padding in the encoder and clears padded caption
 states before projecting them. It encodes the requested prompt rows once
-and shares the result across images and steps. As with SD3, import fixes
-the latent grid, guidance layout and token length (`--t5-tokens`, 2 to
+and shares the result across images and steps. As with SD3, each request
+can set pixel dimensions within the position bank. Import fixes the
+guidance layout and token length (`--t5-tokens`, 2 to
 512, default 256). A paired export accepts runtime `--guidance-scale`.
 The workflow expects an unshifted VAE and accepts a seed or latent noise.
 

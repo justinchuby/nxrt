@@ -57,6 +57,13 @@ pub struct RegisterFlow {
 }
 impl RegisterFlow {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.predict(limits, false)
+    }
+    /// Consume pre-cropped positional rows from the request's spatial stage.
+    pub fn build_spatial(&self, limits: Limits) -> Result<Graph> {
+        self.predict(limits, true)
+    }
+    fn predict(&self, limits: Limits, spatial: bool) -> Result<Graph> {
         let [1, n, width] = self.registers.binding().logical_shape.as_slice() else {
             return Err(invalid("expected rank-three register tokens"));
         };
@@ -68,6 +75,7 @@ impl RegisterFlow {
         let mut g = GraphBuilder::new(limits);
         let RasterInputs {
             attention,
+            positions,
             x,
             text,
             channels,
@@ -76,14 +84,14 @@ impl RegisterFlow {
             &mut g,
             grid,
             self.heads,
-            self.text_tokens,
-            *n,
+            (self.text_tokens, *n),
+            spatial,
             &self.context,
             &self.output,
         )?;
         let t = g.input("timestep", F, vec![grid.batch.into()])?;
         let op = &mut g.ops();
-        let mut image = grid.embed(op, x)?;
+        let (mut image, restore) = grid.embed_positions(op, x, positions)?;
         let text = self.context.forward(op, text)?;
         let regs = read_parameter(op, &self.registers, F)?;
         let regs = if grid.batch == 1 {
@@ -136,7 +144,11 @@ impl RegisterFlow {
         let [scale, shift] = modulate(op, &self.final_modulation, &cond, d)?;
         let y = shifted_scale(op, &image, &shift, &scale)?;
         let y = self.output.forward(op, y)?;
-        let y = grid.restore(op, y, channels)?;
+        let y = if let Some(shape) = restore {
+            grid.restore_spatial(op, y, &shape)?
+        } else {
+            grid.restore(op, y, channels)?
+        };
         g.output("noise_pred", &y)?;
         g.finish()
     }

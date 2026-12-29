@@ -241,7 +241,18 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
         inspected: InspectedSafeTensors,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<ComponentGraph> {
-        self.validate_usage(&graph)?;
+        self.finish_with_auxiliary(graph, None, inspected, admission)
+    }
+    /// The predictor and its request-time position crop use disjoint keys
+    /// from one checkpoint. Admit the backing files only once.
+    pub fn finish_with_auxiliary(
+        &self,
+        graph: Graph,
+        extra: Option<&Graph>,
+        inspected: InspectedSafeTensors,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<ComponentGraph> {
+        self.validate_graphs(std::iter::once(&graph).chain(extra))?;
         Ok(ComponentGraph {
             graph,
             weights: inspected.admit(admission)?,
@@ -249,9 +260,12 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
     }
 
     pub fn validate_usage(&self, graph: &Graph) -> Result<()> {
-        let used = graph
-            .initializers()
-            .values()
+        self.validate_graphs([graph])
+    }
+    fn validate_graphs<'g>(&self, graphs: impl IntoIterator<Item = &'g Graph>) -> Result<()> {
+        let used = graphs
+            .into_iter()
+            .flat_map(|g| g.initializers().values())
             .filter(|w| matches!(w, WeightRef::Unresolved { .. }))
             .count();
         ensure!(
