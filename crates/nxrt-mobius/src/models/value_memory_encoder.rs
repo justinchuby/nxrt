@@ -163,14 +163,16 @@ impl ValueMemoryEncoder {
             }).transpose()
         }).collect::<Result<Vec<_>>>()?;
         let round = |op: &mut OpBuilder<'_>, x| round_source(op, x, self.dtype);
-        let keep = op.onnx("Equal", &[mask.into(), 1i64.into()], &[])?;
+        let keep = op.memo_value(mask, b"value_memory/valid".to_vec(), |op| {
+            op.onnx("Equal", &[mask.into(), 1i64.into()], &[])
+        })?;
         let rows = if kernels.iter().any(Option::is_some) {
             let rows = unsqueeze(op, &keep, &[2])?;
             Some(op.cast(&rows, F32)?)
         } else {
             None
         };
-        let keep = unsqueeze(op, &keep, &[1, 2])?;
+        let keep = super::absolute_seq2seq::key_visibility(op, &keep)?;
         for (i, (l, kernel)) in self.layers.iter().zip(kernels).enumerate() {
             x = op.with_scope(format!("layers/{i}"), |op| {
                 let norm = l.input_norm.forward(op, x.clone())?;
@@ -300,7 +302,9 @@ impl AudioAdaptor<'_> {
         let x = round_source(op, x, dtype)?;
         let x = stack.forward_layers(op, x, mask)?;
         let x = op.cast(&x, dtype)?;
-        let keep = op.onnx("Equal", &[mask.into(), 1i64.into()], &[])?;
+        let keep = op.memo_value(mask, b"value_memory/valid".to_vec(), |op| {
+            op.onnx("Equal", &[mask.into(), 1i64.into()], &[])
+        })?;
         let indices = op.unary("NonZero", &keep)?;
         let indices = op.transpose(&indices, &[1, 0])?;
         op.onnx("GatherND", &[(&x).into(), (&indices).into()], &[])

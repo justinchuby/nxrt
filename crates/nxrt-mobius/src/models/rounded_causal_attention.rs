@@ -396,17 +396,19 @@ impl RoundedCausalAttention {
         [k, v]: [&Value; 2],
         keep: Value,
     ) -> Result<Value> {
-        let heads = self.heads.get() as i64;
         let (k, v) = if self.heads == self.kv_heads {
             (k.clone(), v.clone())
         } else {
-            let ids = op.onnx("Range", &[0i64.into(), heads.into(), 1i64.into()], &[])?;
-            let group = (self.heads.get() / self.kv_heads) as i64;
-            let ids = op.onnx("Div", &[(&ids).into(), group.into()], &[])?;
+            let heads = self.heads.get();
+            op.check_inline_budget(heads.checked_mul(8).ok_or_else(|| {
+                MobiusError::InvalidArgument("head map exceeds addressable storage".into())
+            })?)?;
+            let group = heads / self.kv_heads;
+            let ids = (0..heads).map(|i| (i / group) as i64).collect::<Vec<_>>();
             let mut gather = |x: &Value| {
                 op.onnx(
                     "Gather",
-                    &[x.into(), (&ids).into()],
+                    &[x.into(), Input::Ints(&ids)],
                     &[("axis", Attribute::Int(1))],
                 )
             };

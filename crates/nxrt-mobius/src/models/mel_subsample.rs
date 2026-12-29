@@ -8,6 +8,12 @@ use crate::{
 use nxrt_ir::{DataType, Graph};
 use std::num::NonZeroUsize;
 
+pub(super) fn mel_rows(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    op.memo_value(mask, b"mel/rows".to_vec(), |op| {
+        op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 3])], &[])
+    })
+}
+
 pub struct DepthwiseMelStage {
     pub spatial: (Parameter, Parameter),
     pub pointwise: Option<(Parameter, Parameter)>,
@@ -98,11 +104,11 @@ impl DepthwiseMelSubsample {
         let channels = i64::try_from(channels).map_err(|_| invalid())?;
         let mask_rows =
             |op: &mut crate::builder::OpBuilder<'_>, x, mask: &crate::builder::Value| {
-                let keep = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 3])], &[])?;
-                let keep = op.cast(&keep, DataType::Float32)?;
+                let keep = mel_rows(op, mask)?;
+                let keep = op.shared_f32(&keep)?;
                 op.mul(&x, &keep)
             };
-        let x = op.cast(&input, DataType::Float32)?;
+        let x = op.shared_f32(&input)?;
         let x = op.onnx("Unsqueeze", &[(&x).into(), Input::Ints(&[1])], &[])?;
         let mut x = if self.mask_input {
             mask_rows(op, x, &mask)?

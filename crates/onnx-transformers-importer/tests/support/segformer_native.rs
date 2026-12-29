@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -433,11 +433,11 @@ fn segformer_classifier_matches_scalar_on_rectangular_grids() {
         }
 
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             for (h, w) in [(7, 11), (6, 9)] {
                 let pixels: Vec<_> = (0..2 * h * w)
                     .map(|i| ((i * 13 + 7) % 31) as f32 * 0.063 - 0.97)
@@ -613,11 +613,11 @@ fn pvt_v2_classifier_preserves_qkv_bias_and_configured_norm() {
             }
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             for (h, width) in [(7, 11), (6, 9)] {
                 let pixels: Vec<_> = (0..2 * h * width)
                     .map(|i| (i as f32 * 0.53).cos() - 0.17)
@@ -685,8 +685,7 @@ fn pvt_v2_linear_matches_overlapping_adaptive_windows_and_activation_order() {
     assert!(model.graph.nodes().values().all(|n| n.is_default_domain()));
     assert!(model.pixel_dimensions.is_none());
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph.clone(), model.weights.clone())
+        let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
@@ -866,11 +865,11 @@ fn spatial_reduction_features_keep_the_original_layout_without_classifier() {
                 .is_some()
         );
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             assert_eq!(session.outputs()[0].name, "hidden_states");
             for (h, w) in [(7, 11), (11, 6)] {
                 let pixels: Vec<_> = (0..2 * h * w)

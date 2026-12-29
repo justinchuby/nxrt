@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_mgp_str_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -182,11 +182,11 @@ fn mgp_str_preserves_three_distinct_head_outputs_and_a3_maps() {
         );
         let inputs = Tensor::from_f32(&[1, 1, 1, 2], &pixels).unwrap();
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             let outputs = session.run(&[("pixel_values", &inputs)]).unwrap();
             assert_eq!(outputs.len(), if extra { 6 } else { 3 });
             let close = |output: &Tensor, expected: &[f32]| {

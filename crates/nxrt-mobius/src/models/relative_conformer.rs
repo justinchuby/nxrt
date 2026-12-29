@@ -81,7 +81,7 @@ fn build(
     if input_scale != 1. {
         x = op.onnx("Mul", &[(&x).into(), Input::F32(input_scale)], &[])?;
     }
-    let query = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[1, 3])], &[])?;
+    let query = super::mel_subsample::mel_rows(op, &mask)?;
     let key = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[1, 2])], &[])?;
     let keep = op.onnx("And", &[(&query).into(), (&key).into()], &[])?;
     let ffn = |op: &mut OpBuilder<'_>, x: Value, (norm, ffn): &(LayerNorm, Mlp)| {

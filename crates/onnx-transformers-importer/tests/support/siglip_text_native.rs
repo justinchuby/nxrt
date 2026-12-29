@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, clip_text, linear, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_siglip_text_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -155,11 +155,11 @@ fn siglip_text_is_bidirectional_and_projects_the_last_row_even_if_masked() {
         let ids = Tensor::from_i64(&[2, 5], ids.as_flattened()).unwrap();
         let keep = Tensor::from_i64(&[2, 5], keep.as_flattened()).unwrap();
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             assert_eq!(
                 session
                     .outputs()

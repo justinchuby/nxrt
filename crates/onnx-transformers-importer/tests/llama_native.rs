@@ -1212,7 +1212,7 @@ fn assert_windows(
 
 fn session(graph: Graph, weights: Arc<WeightStore>, optimization: &str) -> InferenceSession {
     InferenceSession::builder()
-        .model_graph(graph, weights)
+        .model_graph(quality::checked(graph), weights)
         .execution_provider(crate::cpu_for_test(optimization))
         .build()
         .unwrap()

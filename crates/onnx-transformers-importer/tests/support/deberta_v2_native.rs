@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, SourceTensor, VOCAB,
     Weights, add, gelu_exact, linear, norm, weights, write_mapped_checkpoint_with_positions,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
     import_sequence_classification_checkpoint,
@@ -370,14 +370,11 @@ fn original_deberta_preserves_grouped_qkv_and_separate_query_value_biases() {
                     .all(|n| n.is_default_domain())
             );
             for opt in ["none", "all"] {
-                let mut session = InferenceSession::builder()
-                    .model_graph(
-                        super::quality::checked(model.model.graph.clone()),
-                        model.weights.clone(),
-                    )
-                    .execution_provider(crate::cpu_for_test(opt))
-                    .build()
-                    .unwrap();
+                let mut session =
+                    crate::checked_model(model.model.graph.clone(), model.weights.clone())
+                        .execution_provider(crate::cpu_for_test(opt))
+                        .build()
+                        .unwrap();
                 let out = session
                     .run(&[("input_ids", &ids), ("attention_mask", &mask)])
                     .unwrap();
@@ -516,14 +513,11 @@ fn deberta_v2_preserves_signed_relative_scores_and_fully_masked_queries() {
                     .all(|n| n.is_default_domain())
             );
             for opt in ["none", "all"] {
-                let mut session = InferenceSession::builder()
-                    .model_graph(
-                        super::quality::checked(model.model.graph.clone()),
-                        model.weights.clone(),
-                    )
-                    .execution_provider(crate::cpu_for_test(opt))
-                    .build()
-                    .unwrap();
+                let mut session =
+                    crate::checked_model(model.model.graph.clone(), model.weights.clone())
+                        .execution_provider(crate::cpu_for_test(opt))
+                        .build()
+                        .unwrap();
                 let output = session
                     .run(&[("input_ids", &ids), ("attention_mask", &mask)])
                     .unwrap();
@@ -693,14 +687,11 @@ fn deberta_v2_preserves_grouped_first_layer_convolution_and_projected_mlm() {
     let segments = Tensor::from_i64(&shape, &TYPES).unwrap();
     for (model, expected, width) in [(&features, &hidden, HIDDEN), (&mlm, &logits, VOCAB)] {
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(
-                    super::quality::checked(model.model.graph.clone()),
-                    model.weights.clone(),
-                )
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(model.model.graph.clone(), model.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             let output = session
                 .run(&[
                     ("input_ids", &input),

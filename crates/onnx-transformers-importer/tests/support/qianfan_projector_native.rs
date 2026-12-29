@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_qianfan_ocr_projected_vision_checkpoint,
     import_qianfan_ocr_projector_checkpoint, import_qianfan_ocr_stem_checkpoint,
@@ -187,8 +187,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
             expected.extend(linear(&weights, "mlp1.3", &up).into_iter().map(narrow));
         }
     }
-    let mut projector = InferenceSession::builder()
-        .model_graph(output.graph, output.weights)
+    let mut projector = crate::checked_model(output.graph, output.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -268,8 +267,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
             }
         }
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(stem.graph, stem.weights)
+    let mut session = crate::checked_model(stem.graph, stem.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -344,8 +342,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
             }));
         }
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(vision.graph, vision.weights)
+    let mut session = crate::checked_model(vision.graph, vision.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -379,8 +376,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
         );
     }
     assert!(combined.weights.named_initializer(EXTRA).is_none());
-    let mut combined = InferenceSession::builder()
-        .model_graph(combined.graph, combined.weights)
+    let mut combined = crate::checked_model(combined.graph, combined.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

@@ -4,7 +4,7 @@ use super::{
     qa::{TENSORS, check_span},
     reference_blocks_with_bias, weights, write_mapped_checkpoint_with_positions,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
     import_question_answering_checkpoint, import_sequence_classification_checkpoint,
@@ -255,11 +255,11 @@ fn mpnet_distinguishes_padding_aware_embedding_positions_from_physical_relative_
         let ids = Tensor::from_i64(&[1, SEQ], &ids).unwrap();
         let keep = Tensor::from_i64(&[1, SEQ], &keep).unwrap();
         for optimize in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimize))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.model.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimize))
+                    .build()
+                    .unwrap();
             let outputs = session
                 .run(&[("input_ids", &ids), ("attention_mask", &keep)])
                 .unwrap();
@@ -423,8 +423,7 @@ fn mpnet_classifiers_preserve_first_token_transform_and_per_token_label_order() 
             )
         };
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(clf.model.graph.clone(), clf.weights.clone())
+            let mut session = crate::checked_model(clf.model.graph.clone(), clf.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

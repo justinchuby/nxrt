@@ -154,8 +154,7 @@ fn exaone45_vision_switches_segments_and_restores_processor_order() {
         }
     }
     let tensor1 = |v: &[i64]| Tensor::from_i64(&[v.len()], v).unwrap();
-    let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -226,8 +225,7 @@ fn exaone45_vision_switches_segments_and_restores_processor_order() {
             .external_mmap_provenance(weight.weight())
             .is_some()
     );
-    let mut standalone_session = InferenceSession::builder()
-        .model_graph(bare.graph, bare.weights)
+    let mut standalone_session = crate::checked_model(bare.graph, bare.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -342,8 +340,7 @@ fn exaone45_merger_reads_original_parent_shard_and_matches_bf16_arithmetic() {
     ];
     // Scalar RMS, affine and exact-erf GELU reference with source BF16 rounding.
     let expected = [0.91015625, 0.46875];
-    let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -397,8 +394,7 @@ fn exaone45_merger_reads_original_parent_shard_and_matches_bf16_arithmetic() {
             })
         })
         .collect();
-    let mut session = InferenceSession::builder()
-        .model_graph(stem.graph, stem.weights)
+    let mut session = crate::checked_model(stem.graph, stem.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

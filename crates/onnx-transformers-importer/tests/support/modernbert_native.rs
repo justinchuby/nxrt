@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, add, gelu_exact, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
     import_question_answering_checkpoint, import_sequence_classification_checkpoint,
@@ -291,11 +291,11 @@ fn modernbert_retains_fused_geglu_and_distinct_rotary_windows_with_padding() {
             let ids = Tensor::from_i64(&[1, IDS.len()], &IDS).unwrap();
             let keep = Tensor::from_i64(&[1, IDS.len()], &KEEP).unwrap();
             for optimization in ["none", "all"] {
-                let mut session = InferenceSession::builder()
-                    .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                    .execution_provider(crate::cpu_for_test(optimization))
-                    .build()
-                    .unwrap();
+                let mut session =
+                    crate::checked_model(imported.model.graph.clone(), imported.weights.clone())
+                        .execution_provider(crate::cpu_for_test(optimization))
+                        .build()
+                        .unwrap();
                 let output = session
                     .run(&[("input_ids", &ids), ("attention_mask", &keep)])
                     .unwrap();
@@ -455,11 +455,11 @@ fn modernbert_task_heads_preserve_normalized_transform_and_pooling_order() {
             }
         };
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.model.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             let names: &[&str] = if span {
                 &["start_logits", "end_logits"]
             } else {

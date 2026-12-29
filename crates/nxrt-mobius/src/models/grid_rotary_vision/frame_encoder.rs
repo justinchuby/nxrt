@@ -43,6 +43,7 @@ impl AffineFrameEncoder {
             &frames,
             windows.as_ref(),
         )?;
+        let hidden = graph.ops().cast(&hidden, dtype)?;
         graph.output("last_hidden_state", &normalized)?;
         graph.output("pre_norm_hidden_states", &hidden)?;
         graph.finish()
@@ -78,6 +79,8 @@ impl AffineFrameEncoder {
         Ok((width, dtype, 2 * half_head))
     }
 
+    /// Return the normalized output and the wide pre-norm residual. Callers
+    /// exposing the residual must round it to checkpoint precision.
     pub(in crate::models) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
@@ -123,7 +126,6 @@ impl AffineFrameEncoder {
         }
         let normalized = self.post_norm.forward(op, hidden.clone())?;
         let normalized = op.cast(&normalized, dtype)?;
-        let hidden = op.cast(&hidden, dtype)?;
         Ok((normalized, hidden))
     }
 }

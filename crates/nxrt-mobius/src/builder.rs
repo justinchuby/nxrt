@@ -601,6 +601,12 @@ impl crate::functional::EmbeddingOps for OpBuilder<'_> {
 }
 
 impl OpBuilder<'_> {
+    /// Request one widened activation for consumers of this exact SSA value.
+    /// A narrow intermediate remains a distinct source and rounding boundary.
+    pub(crate) fn shared_f32(&mut self, x: &Value) -> Result<Value> {
+        self.memo_value(x, b"cast/f32".to_vec(), |op| op.cast(x, DataType::Float32))
+    }
+
     /// Single-output form of memo_pair. The key uses the same namespace.
     pub(crate) fn memo_value(
         &mut self,

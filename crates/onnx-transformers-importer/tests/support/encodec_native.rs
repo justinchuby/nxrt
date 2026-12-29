@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
 };
@@ -481,11 +481,7 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_synthesis() {
         };
         let scale = Tensor::from_f32(&[2, 1], &scales).unwrap();
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(
-                    super::quality::checked(model.graph.clone()),
-                    model.weights.clone(),
-                )
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
@@ -769,11 +765,7 @@ fn encodec_encoder_uses_exact_strided_padding_and_source_residual_codebooks() {
             );
         }
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(
-                    super::quality::checked(model.graph.clone()),
-                    model.weights.clone(),
-                )
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

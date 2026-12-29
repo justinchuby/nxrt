@@ -4,7 +4,7 @@ use super::{
     write_mapped_checkpoint_with_positions,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_clip_vision_checkpoint, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -229,8 +229,7 @@ fn clip_classifier_uses_unmodified_final_patch_mean_and_original_safetensors_ran
     }
     let input = Tensor::from_f32(&shape, &pixels).unwrap();
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(imported.graph.clone(), imported.weights.clone())
+        let mut session = crate::checked_model(imported.graph.clone(), imported.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap_or_else(|e| panic!("{e:#}"));
@@ -386,11 +385,11 @@ fn clip_vision_normalizes_only_the_class_row_and_projects_with_original_weights(
             })
             .collect();
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             assert_eq!(
                 session
                     .outputs()

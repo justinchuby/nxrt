@@ -2,7 +2,7 @@ use super::{
     Admission, HEADS, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, VOCAB, gelu_exact,
     reference_encoder, weights, write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_transformers_importer::{ImportOptions, import_encoder_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -66,8 +66,7 @@ fn dpr_returns_the_first_token_with_its_original_optional_projection() {
                 .unwrap();
             assert_eq!(bytes, 2 * HIDDEN * 4);
         }
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, imported.weights)
+        let mut session = crate::checked_model(graph, imported.weights)
             .device(DevicePreference::Cpu)
             .build()
             .unwrap();

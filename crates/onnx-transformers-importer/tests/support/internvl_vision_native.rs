@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_image_feature_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -105,8 +105,7 @@ fn internvl_vision_keeps_cls_patch_positions_and_two_layer_scales() {
         })
         .collect();
     let x = Tensor::from_f32(&[1, 3, 4, 4], &pixels).unwrap();
-    let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

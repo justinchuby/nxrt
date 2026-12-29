@@ -79,7 +79,7 @@ impl OrderedExperts {
     ) -> Result<Value> {
         let [experts, _, hidden] = self.geometry()?;
         let shape = op.shape(&x)?;
-        let x = op.cast(&x, DataType::Float32)?;
+        let x = op.shared_f32(&x)?;
         let x = op.reshape_to(&x, &[-1, hidden as i64])?;
         let ids = op.reshape_to(&ids, &[-1])?;
         let weights = op.reshape_to(&weights, &[-1])?;

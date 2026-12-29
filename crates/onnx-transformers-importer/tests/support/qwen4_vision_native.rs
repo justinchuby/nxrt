@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_qwen3_5_vision_checkpoint, import_qwen4_vision_checkpoint,
 };
@@ -340,8 +340,7 @@ fn qwen_positioned_vision_preserves_interpolation_frame_isolation_and_merger() {
         assert_eq!(size, H * PATCH * if parent.is_some() { 2 } else { 4 });
         let (hidden, merged) = reference(&weights, &grid, &input, dtype);
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), mapped.clone())
+            let mut session = crate::checked_model(graph.clone(), mapped.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

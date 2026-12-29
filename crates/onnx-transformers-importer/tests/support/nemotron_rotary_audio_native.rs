@@ -2,7 +2,7 @@ use super::{
     Admission, SourceTensor, Weights, add, gelu_exact, linear, norm, write_mapped_checkpoint,
 };
 use half::bf16;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, NemotronAudioComponent as Kind, NemotronRotaryAudioPorts,
     import_nemotron_rotary_audio_checkpoint, import_nemotron_speaker_fusion_checkpoint,
@@ -132,8 +132,7 @@ fn nemotron_speaker_fusion_binds_release_ranges_and_rejects_unaligned_frames() {
     };
     let state_input = make_tensor(vec![1, 2, H], &states);
     let logits_input = make_tensor(vec![1, 2 * FACTOR, SPEAKERS], &all_logits);
-    let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let mut session = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -565,11 +564,11 @@ fn nemotron_rotary_audio_matches_stacked_frames_embeddings_and_upsampling() {
             inputs.push(("position_ids", &pos));
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             let output = session
                 .run(&inputs)
                 .unwrap_or_else(|e| panic!("{kind:?} {optimization}: {e:#}"));

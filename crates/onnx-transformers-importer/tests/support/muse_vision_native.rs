@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, add, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_muse_vision_checkpoint};
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -260,8 +260,7 @@ fn muse_vision_preserves_window_and_frame_isolation_and_channel_major_merge() {
         let coeff = Tensor::from_f32(&[ROWS, 4], &p.interp_weights).unwrap();
         let shuffle = Tensor::from_i64(&[ROWS], &p.shuffle_indices).unwrap();
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(m.graph.clone(), m.weights.clone())
+            let mut session = crate::checked_model(m.graph.clone(), m.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

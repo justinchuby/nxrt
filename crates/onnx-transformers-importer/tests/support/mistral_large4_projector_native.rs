@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_mistral_large4_projector_checkpoint, import_mistral3_projector_checkpoint,
 };
@@ -229,8 +229,7 @@ fn mistral_large4_projector_preserves_unfold_order_and_opens_only_required_shard
         };
         let indices = Tensor::from_i64(&[plan.rows, plan.columns], &plan.values).unwrap();
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), mapped.clone())
+            let mut session = crate::checked_model(graph.clone(), mapped.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

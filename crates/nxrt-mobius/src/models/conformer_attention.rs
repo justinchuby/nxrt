@@ -28,7 +28,7 @@ pub(super) fn narrow_rms(
     dtype: DataType,
     epsilon: f32,
 ) -> Result<Value> {
-    let wide = op.cast(x, DataType::Float32)?;
+    let wide = op.shared_f32(x)?;
     let x = unit_rms_norm(op, &wide, epsilon)?;
     let x = op.cast(&x, dtype)?;
     let scale = read_parameter(op, scale, dtype)?;
@@ -148,7 +148,7 @@ impl ConformerAttention {
             head_major(qkv.key)?,
             head_major(qkv.value)?,
         );
-        let keep = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 2])], &[])?;
+        let keep = super::absolute_seq2seq::key_visibility(op, mask)?;
         let y =
             rounded_attention_context(op, [&q, &k, &v], &keep, self.heads, self.width, self.dtype)?;
         let y = op.cast(&y, DataType::Float32)?;

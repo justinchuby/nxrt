@@ -151,10 +151,13 @@ impl WaveformPositionEncoder {
                 let x = op.transpose(&x, &[0, 2, 1])?;
                 let x = conv_norm.norm(op, &stage.norm, x)?;
                 let x = self.activation.forward(op, x)?;
-                op.transpose(&x, &[0, 2, 1])
+                if i + 1 == self.stages.len() {
+                    Ok(x)
+                } else {
+                    op.transpose(&x, &[0, 2, 1])
+                }
             })?;
         }
-        x = op.transpose(&x, &[0, 2, 1])?;
         x = weights.norm(op, &self.projection_norm, x)?;
         x = weights.linear(op, &self.projection, x)?;
         let visible = mask

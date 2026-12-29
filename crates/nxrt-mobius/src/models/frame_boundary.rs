@@ -142,7 +142,7 @@ impl FrameBoundary {
                 Ok((b, dilation, pad))
             })
             .collect::<Result<Vec<_>>>()?;
-        let states = op.cast(states, DataType::Float32)?;
+        let states = op.shared_f32(states)?;
         let states = self.encoder_projection.forward(op, states)?;
         let states = op.onnx("Unsqueeze", &[(&states).into(), Input::Ints(&[2])], &[])?;
         let sub = read_parameter(op, &self.subframes, DataType::Float32)?;
@@ -180,7 +180,7 @@ impl FrameBoundary {
             &[],
         )?;
         let states = op.transpose(&states, &[0, 2, 1])?;
-        let mel = op.cast(mel, DataType::Float32)?;
+        let mel = op.shared_f32(mel)?;
         let mel = op.transpose(&mel, &[0, 2, 1])?;
         let mel = apply_conv(op, &mel, &self.mel_projection, 1, mel_kernel / 2)?;
         let mut x = op.add(&states, &mel)?;

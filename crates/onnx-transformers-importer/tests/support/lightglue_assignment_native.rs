@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_lightglue_assignment_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -58,8 +58,7 @@ fn lightglue_assignment_respects_reciprocity_and_empty_masked_pairs() {
             .external_mmap_provenance(owned.weight())
             .is_some()
     );
-    let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let mut session = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

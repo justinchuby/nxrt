@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -354,8 +354,7 @@ fn swin_native_matches_scalar_shifted_windows_and_preserves_original_ranges() {
         let input = Tensor::from_f32(&[1, CHANNELS, H, W], &pixels).unwrap();
         let expected = reference(&weights, &pixels);
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

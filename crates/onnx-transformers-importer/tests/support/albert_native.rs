@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, POSITIONS, SourceTensor, VOCAB, Weights, add,
     linear, norm, reference_blocks, tanh_gelu, weights, write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, ImportedEncoderCheckpoint, import_albert_pretraining_checkpoint,
     import_encoder_checkpoint, import_masked_lm_checkpoint,
@@ -131,11 +131,11 @@ pub(super) fn check_native(
     let attention_mask = Tensor::from_i64(&shape, keep).unwrap();
     let token_type_ids = Tensor::from_i64(&shape, types).unwrap();
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(imported.model.graph.clone(), imported.weights.clone())
-            .execution_provider(crate::cpu_for_test(optimization))
-            .build()
-            .unwrap();
+        let mut session =
+            crate::checked_model(imported.model.graph.clone(), imported.weights.clone())
+                .execution_provider(crate::cpu_for_test(optimization))
+                .build()
+                .unwrap();
         let outputs = session
             .run(&[
                 ("input_ids", &input_ids),
@@ -271,11 +271,11 @@ fn albert_pretraining_keeps_group_sharing_and_original_sentence_order_logits() {
     let token_types = Tensor::from_i64(&shape, &types).unwrap();
     let attention_mask = Tensor::from_i64(&shape, &keep).unwrap();
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(pretrain.model.graph.clone(), pretrain.weights.clone())
-            .execution_provider(crate::cpu_for_test(optimization))
-            .build()
-            .unwrap();
+        let mut session =
+            crate::checked_model(pretrain.model.graph.clone(), pretrain.weights.clone())
+                .execution_provider(crate::cpu_for_test(optimization))
+                .build()
+                .unwrap();
         assert!(
             session
                 .outputs()

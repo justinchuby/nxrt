@@ -95,7 +95,10 @@ impl PackedBicubicPositions {
         let (normalized, pre_norm) =
             encoder.forward(&mut op, &patches, &positions, &frames, windows.as_ref())?;
         let tokens = tokenizer
-            .map(|head| head.forward(&mut op, &pre_norm))
+            .map(|head| {
+                let pre_norm = op.cast(&pre_norm, dtype)?;
+                head.forward(&mut op, &pre_norm)
+            })
             .transpose()?;
         let embeddings = visual_table
             .zip(tokens.as_ref())

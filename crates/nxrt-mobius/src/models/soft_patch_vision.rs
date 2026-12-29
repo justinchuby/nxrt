@@ -48,6 +48,7 @@ impl SoftPatchVision {
         let (normalized, pre_norm) = self
             .encoder
             .forward(op, &patches, &position, &frames, None)?;
+        let pre_norm = op.cast(&pre_norm, dtype)?;
         let tokens = self.tokenizer.forward(op, &pre_norm)?;
         graph.output("visual_tokens", &tokens)?;
         graph.output("last_hidden_state", &normalized)?;

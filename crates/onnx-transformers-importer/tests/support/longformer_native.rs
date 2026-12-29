@@ -3,7 +3,7 @@ use super::{
     gelu_exact, linear, norm, weights, write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
 };
@@ -183,8 +183,7 @@ fn longformer_native_features_match_scalar_window_and_preserve_original_ranges()
             assert!(imported.weights.named_initializer(name).is_none());
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), imported.weights.clone())
+            let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

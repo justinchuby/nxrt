@@ -452,8 +452,7 @@ fn audioflamingo3_uses_prefix_key_lengths_and_pools_before_norm() {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let mut session = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -582,8 +581,7 @@ fn audioflamingo3_projector_packs_valid_bf16_rows_in_batch_order() {
             [round(0.5 * a + 0.25 * b - 0.5), round(-0.5 * a + b + 0.125)]
         })
         .collect();
-    let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let mut session = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -667,8 +665,7 @@ fn whisper_cached_decoder_matches_scalar_with_original_tied_or_independent_head(
         let bindings = imported.decoder.kv_feedback().unwrap();
         assert_eq!(bindings.len(), LAYERS);
         assert!(bindings.iter().all(|pair| pair.capacity.get() == 5));
-        let mut encoder = InferenceSession::builder()
-            .model_graph(imported.encoder.graph, imported.encoder.weights)
+        let mut encoder = crate::checked_model(imported.encoder.graph, imported.encoder.weights)
             .device(DevicePreference::Cpu)
             .build()
             .unwrap();
@@ -681,8 +678,7 @@ fn whisper_cached_decoder_matches_scalar_with_original_tied_or_independent_head(
         let graph = imported.decoder.into_parts().0;
         let width = HIDDEN / DECODER_HEADS;
         for optimization in ["none", "all"] {
-            let mut decoder = InferenceSession::builder()
-                .model_graph(graph.clone(), imported.decoder_weights.clone())
+            let mut decoder = crate::checked_model(graph.clone(), imported.decoder_weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
@@ -836,8 +832,7 @@ fn whisper_log_mel_graph_matches_multibatch_scalar_reference_and_original_ranges
         .flat_map(|x| reference(&weights, x))
         .collect();
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(imported.graph.clone(), imported.weights.clone())
+        let mut session = crate::checked_model(imported.graph.clone(), imported.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
@@ -965,8 +960,7 @@ fn moss_release_audio_tower_retains_bfloat16_weights_and_matches_log_mel_referen
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let output = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let output = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()
@@ -1082,8 +1076,7 @@ fn moss_projector_rounds_each_chunk_to_a_group_without_erasing_encoded_tail() {
                 .named_initializer("model.language_model.embed_tokens.weight")
                 .is_none()
         );
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph, model.weights)
+        let mut session = crate::checked_model(model.graph, model.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -1166,8 +1159,7 @@ fn whisper_float16_retains_narrow_parameters_and_clips_overflow_before_final_nor
         &[0; MEL * FRAMES * 2],
     )
     .unwrap();
-    let y = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let y = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap()

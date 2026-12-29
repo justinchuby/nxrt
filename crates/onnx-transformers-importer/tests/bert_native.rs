@@ -3,10 +3,20 @@ mod cpu_for_test;
 #[allow(dead_code)]
 #[path = "../../nxrt-mobius/tests/support/quality.rs"]
 mod quality;
+
+// Check the authored graph before either CPU optimization mode rewrites it.
+#[track_caller]
+fn checked_model(
+    graph: nxrt_ir::Graph,
+    weights: Arc<nxrt_loader::WeightStore>,
+) -> nxrt_session::SessionBuilder {
+    nxrt_session::InferenceSession::builder().model_graph(quality::checked(graph), weights)
+}
+
 use cpu_for_test::cpu_for_test;
 use nxrt_ir::DataType;
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encoder_checkpoint};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
@@ -787,8 +797,7 @@ fn distilbert_extracts_masked_hidden_states_without_segment_inputs() {
     let ids = Tensor::from_i64(&[1, 3], &ids).unwrap();
     let mask = Tensor::from_i64(&[1, 3], &mask).unwrap();
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(graph.clone(), imported.weights.clone())
+        let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();
@@ -942,8 +951,7 @@ fn roberta_profiles_count_non_padding_tokens_independently_of_the_attention_mask
         let mask = Tensor::from_i64(&[1, 5], &mask).unwrap();
         let types = Tensor::from_i64(&[1, 5], &types).unwrap();
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), imported.weights.clone())
+            let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
@@ -1056,8 +1064,7 @@ fn bert_extracts_hidden_states_with_padding_and_segment_types() {
         let segments = Tensor::from_i64(&[1, 3], &segments).unwrap();
         let mask = Tensor::from_i64(&[1, 3], &mask).unwrap();
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), imported.weights.clone())
+            let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

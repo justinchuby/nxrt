@@ -2,7 +2,7 @@ use super::{
     Admission, HIDDEN, LAYERS, Weights, clip_text, linear, norm, reference_blocks_with_layout,
     siglip_classifier, siglip_joint, siglip_text, tanh_gelu, write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, SiglipVisionInput, import_siglip_checkpoint,
     import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
@@ -209,11 +209,11 @@ fn naflex_vision_resizes_each_grid_antialiased_and_masks_pooling() {
             Vec::new()
         };
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             let ports = session
                 .outputs()
                 .iter()
@@ -390,8 +390,7 @@ fn naflex_joint_scores_masked_grids_against_an_independent_text_batch() {
     let masks = Tensor::from_i64(&[2, TOKENS], masks.as_flattened()).unwrap();
     let shapes = Tensor::from_i64(&[2, 2], &[1, 4, 2, 2]).unwrap();
     for opt in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph.clone(), model.weights.clone())
+        let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
             .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();
@@ -537,8 +536,7 @@ fn naflex_classifier_averages_visible_rows_and_leaves_probe_weights_unused() {
             })
             .collect();
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

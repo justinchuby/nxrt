@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, linear};
 use nxrt_ir::{Attribute, DataType};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
@@ -430,8 +430,7 @@ fn efficientnet_native_matches_unfused_scalar_mbconv_and_pooling() {
                     .collect::<Vec<_>>(),
             );
         }
-        let mut session = InferenceSession::builder()
-            .model_graph(imported.graph, imported.weights)
+        let mut session = crate::checked_model(imported.graph, imported.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();

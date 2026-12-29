@@ -88,7 +88,7 @@ impl NormalizedCrossAttention {
         linear: &Linear,
         scale: Option<&Parameter>,
     ) -> Result<Value> {
-        let x = op.cast(x, DataType::Float32)?;
+        let x = op.shared_f32(x)?;
         let x = linear.forward(op, x)?;
         let x = op.cast(&x, self.dtype)?;
         let x = op.reshape_to(

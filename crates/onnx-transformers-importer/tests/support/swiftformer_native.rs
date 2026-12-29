@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -205,8 +205,7 @@ fn swiftformer_returns_original_features_and_averages_distillation_logits() {
         let weight = weights.named_initializer(&key).unwrap();
         assert!(weights.external_mmap_provenance(weight.weight()).is_some());
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), weights.clone())
+            let mut session = crate::checked_model(graph.clone(), weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

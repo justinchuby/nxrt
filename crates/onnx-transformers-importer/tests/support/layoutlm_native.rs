@@ -246,8 +246,7 @@ fn layoutlm_matches_box_feature_and_pooler_oracle_and_preserves_original_ranges(
     );
 
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph.clone(), model.weights.clone())
+        let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap_or_else(|e| panic!("{e:#}"));
