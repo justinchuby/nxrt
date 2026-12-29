@@ -11132,19 +11132,17 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
         provider: linked_compile_only_cpu(&weights, limits),
     }];
     let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
-    let mut wrapped = SessionPlan::build_with_logging(
-        plan,
-        &graph,
-        &weights,
-        &providers,
-        &providers[0].provider,
-        None,
-        false,
-        crate::PreparationOptions::Provider,
-        &limits,
-        None,
-        None,
-    )
+    let mut wrapped = RegionPlanBuilder {
+        weights: &weights,
+        providers: &providers,
+        memory_owner: &providers[0].provider,
+        execution_resources: None,
+        log_growing_symbols: false,
+        preparation: crate::PreparationOptions::Provider,
+        limits: &limits,
+        shared_weights: None,
+    }
+    .build(plan, &graph)
     .unwrap();
     assert!(
         wrapped
@@ -14181,19 +14179,17 @@ fn compiled_host_split_passes_the_source_path_and_provider_policy() {
     .unwrap()
     .into_plan()
     .expect("a compiled Add followed by a CPU Relu must split");
-    let Err(error) = SessionPlan::build_with_logging(
-        plan,
-        &graph,
-        &weights,
-        &providers,
-        &providers[0].provider,
-        None,
-        false,
-        crate::PreparationOptions::Fixed,
-        &limits,
-        None,
-        None,
-    ) else {
+    let Err(error) = RegionPlanBuilder {
+        weights: &weights,
+        providers: &providers,
+        memory_owner: &providers[0].provider,
+        execution_resources: None,
+        log_growing_symbols: false,
+        preparation: crate::PreparationOptions::Fixed,
+        limits: &limits,
+        shared_weights: None,
+    }
+    .build(plan, &graph) else {
         panic!("the path probe must stop during compilation");
     };
     assert!(error.to_string().contains("recorded model source path"));
@@ -19428,7 +19424,7 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                 );
             } else {
                 let routes = plan.routing().expect("reuse the complete Host offer");
-                assert!(routes.program.build.legacy_host_fallback.is_none());
+                assert!(routes.program.build.extracted_fallback.is_none());
                 let source = routes.program.plan.legalized_graph.as_ref().unwrap();
                 let address = std::ptr::from_ref(source.as_ref()).addr();
                 assert_eq!(
@@ -23875,7 +23871,7 @@ fn compiled_host_boundary_failure_does_not_retry_placement() {
 }
 
 #[test]
-fn legacy_boundary_decline_precedes_compiled_host_work() {
+fn extracted_boundary_decline_precedes_compiled_host_work() {
     let graph = build_chain(&["Neg", "Relu"]);
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     for ordered in [true, false] {
@@ -25812,19 +25808,32 @@ fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
     graph.add_output(output);
 
     let providers = vec![accel_slot(0, vec!["Relu"]), device_sized_slot(1)];
-    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = SessionPlan::build(
-        plan,
-        &graph,
-        &weights(),
-        &providers,
-        &providers[0].provider,
-        None,
-        &OnnxLoadLimits::default(),
-    )
-    .err()
-    .expect("device-workspace runtime cardinality must fail the generic kernel gate")
-    .to_string();
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let weights = weights();
+    let fallback = cpu_slot(2).provider;
+    let builder = || RegionPlanBuilder {
+        weights: &weights,
+        providers: &providers,
+        memory_owner: &providers[0].provider,
+        execution_resources: None,
+        log_growing_symbols: false,
+        preparation: crate::PreparationOptions::Fixed,
+        limits: &limits,
+        shared_weights: None,
+    };
+    // Only the provisional cover may discard this boundary and try another.
+    assert!(
+        builder()
+            .try_candidate(plan.clone(), &graph, Some(&fallback))
+            .unwrap()
+            .is_none()
+    );
+    let error = builder()
+        .build(plan, &graph)
+        .err()
+        .expect("device-workspace runtime cardinality must fail the generic kernel gate")
+        .to_string();
     assert!(error.contains("test.dynamic::RuntimeSized@1"), "{error}");
     assert!(error.contains("accel_ep"), "{error}");
     assert!(error.contains("DeviceWorkspace"), "{error}");
@@ -26067,19 +26076,17 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         crate::PreparationOptions::Export,
     ] {
         let plan = plan(&graph, &providers, &limits).unwrap();
-        let mut exec = SessionPlan::build_with_logging(
-            plan,
-            &graph,
-            &weights(),
-            &providers,
-            &providers[0].provider,
-            None,
-            false,
+        let mut exec = RegionPlanBuilder {
+            weights: &weights(),
+            providers: &providers,
+            memory_owner: &providers[0].provider,
+            execution_resources: None,
+            log_growing_symbols: false,
             preparation,
-            &limits,
-            None,
-            None,
-        )
+            limits: &limits,
+            shared_weights: None,
+        }
+        .build(plan, &graph)
         .unwrap();
         assert_eq!(exec.graph().opset_import(""), Some(17));
         assert_eq!(exec.routing().unwrap().program.steps.len(), 3);
@@ -39866,20 +39873,23 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
                 "unclaimed kernel at slot 1",
             ),
         ] {
-            let error = SessionPlan::build_with_device_regions(
+            let error = RegionPlanBuilder {
+                weights: &weights,
+                providers: &slots,
+                memory_owner: provider.host_context(),
+                execution_resources: None,
+                log_growing_symbols: false,
+                preparation: crate::PreparationOptions::Fixed,
+                limits: &limits,
+                shared_weights: None,
+            }
+            .assemble(
                 plan.clone(),
                 plan.legalized_graph.clone().unwrap(),
-                &weights,
-                &slots,
-                provider.host_context(),
-                None,
-                false,
-                crate::PreparationOptions::Fixed,
-                &limits,
-                None,
-                None,
-                batch,
-                0,
+                RegionBindings::CompiledDevice {
+                    kernels: batch,
+                    scratch_bytes: 0,
+                },
             )
             .err()
             .expect("a mismatched compilation batch must fail before dispatch");

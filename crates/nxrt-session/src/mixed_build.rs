@@ -687,28 +687,17 @@ pub(super) fn build_host_candidate(
             _ => cpu,
         }
     };
-    match SessionPlan::build_with_logging(
-        plan,
-        graph,
+    RegionPlanBuilder {
         weights,
-        winner.map_or(providers, std::slice::from_ref),
-        owner,
-        selected.execution_resources.clone(),
+        providers: winner.map_or(providers, std::slice::from_ref),
+        memory_owner: owner,
+        execution_resources: selected.execution_resources.clone(),
         log_growing_symbols,
         preparation,
-        &selected.load_limits,
-        selected.shared_weights.clone(),
-        fallback,
-    ) {
-        Ok(execution) => Ok(Some(execution)),
-        Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
-            // Ordinary placement may select different boundaries. No accepted
-            // Host offer has been compiled in this abandoned attempt.
-            tracing::trace!(%reason, "declining Host cover with an extracted region");
-            Ok(None)
-        }
-        Err(error) => Err(error),
+        limits: &selected.load_limits,
+        shared_weights: selected.shared_weights.clone(),
     }
+    .try_candidate(plan, graph, fallback)
 }
 
 pub(super) fn authorize_whole_fallback(
@@ -1722,19 +1711,18 @@ fn try_build(
         }
         Err(error) => return Err(error),
     };
-    match SessionPlan::build_with_logging(
-        plan,
-        graph,
+    match (RegionPlanBuilder {
         weights,
-        &providers,
-        &cpu,
-        environment.selected.execution_resources.clone(),
+        providers: &providers,
+        memory_owner: &cpu,
+        execution_resources: environment.selected.execution_resources.clone(),
         log_growing_symbols,
-        environment.placement_mode.preparation,
+        preparation: environment.placement_mode.preparation,
         limits,
-        environment.selected.shared_weights.clone(),
-        None,
-    ) {
+        shared_weights: environment.selected.shared_weights.clone(),
+    })
+    .build(plan, graph)
+    {
         Ok(session) => Ok(Some(session)),
         Err(SessionError::HeterogeneousExecutionUnsupported { .. }) if !managed_strings => {
             environment.placement_mode.hetero_enabled = false;
