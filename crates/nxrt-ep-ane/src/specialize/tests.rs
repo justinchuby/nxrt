@@ -2924,13 +2924,36 @@ fn window_attention(
 #[test]
 fn window_attention_checks_opset_geometry_and_half_positions() {
     plan(&window_attention(25, 4, 4, 1, 2, false)).unwrap();
+    plan(&window_attention(29, 2050, 2050, 1, 2, false)).unwrap();
+    plan(&window_attention(29, 4096, 4096, 64, -1, true)).unwrap();
     for graph in [
         window_attention(24, 4, 4, 1, 2, false),
         window_attention(29, 4, 4, -2, 2, false),
         window_attention(29, 4, 5, 1, 2, false),
-        window_attention(29, 2050, 2050, 1, 2, false),
+        window_attention(29, 2050, 2050, -1, 2, false),
     ] {
         assert!(plan(&graph).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_window_attention_rebases_across_half_position_boundary() {
+    // An asymmetric window crosses tile boundaries and the FP16 integer
+    // limit. The final two queries form a short tile with a clipped halo.
+    let n = 2050;
+    let values: Vec<_> = (0..n).map(|i| (i % 13) as f32).collect();
+    let v: Vec<_> = values.iter().flat_map(|&x| [x; 8]).collect();
+    let g = window_attention(29, n, n, 1, 2, false);
+    let out = run_native(g, &[&vec![0.; n * 16], &vec![0.; n * 8], &v]);
+    assert_eq!(out[0].len(), n * 16);
+    for (pos, row) in out[0].chunks_exact(16).enumerate() {
+        let visible = &values[pos.saturating_sub(1)..(pos + 3).min(n)];
+        let mean = visible.iter().sum::<f32>() / visible.len() as f32;
+        assert!(
+            row.iter().all(|x| (x - mean).abs() < 0.01),
+            "row {pos}: {row:?} vs {mean}"
+        );
     }
 }
 
