@@ -81,7 +81,7 @@ public struct SessionDiagnostics: Sendable, Codable {
   }
 }
 
-/// A CPU session for a local ONNX file. Each session owns one native thread.
+/// A native session for a local ONNX file. Each session owns one native thread.
 public final class Session: Sendable {
   public static var runtimeVersion: String { String(cString: nxrt_get_version_string()) }
   private let worker = Worker()
@@ -90,7 +90,8 @@ public final class Session: Sendable {
 
   /// maxLoadBytes tightens loader limits on source, expanded protobuf and inline tensors.
   /// It does not limit external mappings or execution memory.
-  public static func load(_ model: URL, diagnostics: Bool = false, maxLoadBytes: Int? = nil) async throws -> Session {
+  public static func load(_ model: URL, diagnostics: Bool = false, maxLoadBytes: Int? = nil,
+                          placement: PlacementPolicy = .automatic) async throws -> Session {
     if let maxLoadBytes, maxLoadBytes <= 0 {
       throw NXRTError("Use a positive byte limit or omit maxLoadBytes for loader defaults.")
     }
@@ -110,10 +111,11 @@ public final class Session: Sendable {
           worker.finished()
         }
         do {
-          if diagnostics || maxLoadBytes != nil {
+          if diagnostics || maxLoadBytes != nil || placement != .automatic {
             var options: OpaquePointer?
             try check(nxrt_create_session_options(&options), "Creating session options")
             defer { nxrt_release_session_options(options) }
+            try placement.apply(options)
             if diagnostics { try check(nxrt_enable_session_diagnostics(options), "Enabling diagnostics") }
             if let maxLoadBytes {
               try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Setting load limit")
@@ -149,6 +151,15 @@ public final class Session: Sendable {
   public func signature() async throws -> ModelSignature {
     try await perform {
       try ModelSignature(inputs: ports($0, output: 0), outputs: ports($0, output: 1))
+    }
+  }
+
+  /// Actual prepared graph placement, available without timing.
+  public func placement() async throws -> SessionPlacement {
+    try await perform { session in
+      var value = NxrtSessionPlacement()
+      try check(nxrt_session_placement(session, &value), "Reading session placement")
+      return SessionPlacement(value)
     }
   }
 

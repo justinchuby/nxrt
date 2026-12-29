@@ -143,10 +143,31 @@ typedef struct NxrtSessionDiagnostics {
    */
   int32_t mixed;
   /*
-   Nonzero when the whole session fell back to a different provider.
+   Nonzero when some or all graph work fell back to CPU.
    */
   int32_t fallback;
 } NxrtSessionDiagnostics;
+
+/*
+ Prepared graph placement. Names and reasons are borrowed UTF-8 bytes.
+ Unavailable partition and transfer counts are -1. No timing opt-in required.
+ */
+typedef struct NxrtSessionPlacement {
+  /*
+   First execution region or standalone session device. Check mixed before assuming coverage.
+   */
+  const uint8_t *device;
+  size_t device_len;
+  uint32_t device_index;
+  int32_t mixed;
+  int64_t regions;
+  int64_t transfers;
+  /*
+   Local explanation, empty when no CPU fallback occurred. May contain private paths.
+   */
+  const uint8_t *fallback_reason;
+  size_t fallback_reason_len;
+} NxrtSessionPlacement;
 
 /*
  Return the runtime version as a C string (`ORT`'s `GetVersionString`).
@@ -447,6 +468,27 @@ struct NxrtStatus *nxrt_limit_model_load_bytes(struct NxrtSessionOptions *option
  */
 struct NxrtStatus *nxrt_session_diagnostics(const struct NxrtSession *session,
                                             struct NxrtSessionDiagnostics *out);
+
+/*
+ Request a canonical NXRT device type at ordinal zero. Allow CPU fallback
+ with 1, or require exclusive graph placement with 0. Omit for automatic.
+ Unrecognized names fail even when fallback is enabled.
+
+ # Safety
+ Provide exclusive options and a live, NUL-terminated UTF-8 device name.
+ */
+struct NxrtStatus *nxrt_set_session_device(struct NxrtSessionOptions *options,
+                                           const char *device,
+                                           int32_t allow_cpu_fallback);
+
+/*
+ Copy placement before the next session operation. Never export the raw fallback reason.
+
+ # Safety
+ Supply a live owner-thread session and a separate writable output slot.
+ */
+struct NxrtStatus *nxrt_session_placement(const struct NxrtSession *session,
+                                          struct NxrtSessionPlacement *out);
 
 /*
  Return the number of session ports. Pass output=0 for inputs or 1 for outputs.

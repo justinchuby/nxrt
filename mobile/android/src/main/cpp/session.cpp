@@ -174,15 +174,17 @@ jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectA
 }
 } // namespace
 
-extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path, jboolean diagnostics, jlong limit) {
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path, jboolean diagnostics, jlong limit,
+                                                               jbyteArray device, jboolean fallback) {
     return guarded<jlong>(env, [&] {
         NxrtSession *session = nullptr;
         auto model = utf8(env, path);
-        if (diagnostics || limit) {
+        if (diagnostics || limit || device) {
             NxrtSessionOptions *raw = nullptr;
             check(env, nxrt_create_session_options(&raw));
             std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
                 options(raw, nxrt_release_session_options);
+            if (device) check(env, nxrt_set_session_device(raw, utf8(env, device).c_str(), fallback));
             if (diagnostics) check(env, nxrt_enable_session_diagnostics(raw));
             if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
             check(env, nxrt_create_session_with_options(model.c_str(), raw, &session));
@@ -367,5 +369,18 @@ extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_inspect(JNIEnv *env, jo
         return required(env->NewObject(type, ctor, static_cast<jlong>(info.ir_version),
             static_cast<jlong>(info.default_opset), static_cast<jlong>(info.external_initializer_tensors),
             read(0, info.inputs), read(1, info.outputs)));
+    });
+}
+
+extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_placement(JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jobject>(env, [&] {
+        NxrtSessionPlacement p;
+        check(env, nxrt_session_placement(reinterpret_cast<NxrtSession *>(ptr), &p));
+        auto type = required(env->FindClass("ai/nxrt/SessionPlacement"));
+        auto ctor = required(env->GetMethodID(type, "<init>", "([BJZJJ[B)V"));
+        return required(env->NewObject(type, ctor, bytes(env, p.device, p.device_len),
+            static_cast<jlong>(p.device_index), static_cast<jboolean>(p.mixed),
+            static_cast<jlong>(p.regions), static_cast<jlong>(p.transfers),
+            bytes(env, p.fallback_reason, p.fallback_reason_len)));
     });
 }

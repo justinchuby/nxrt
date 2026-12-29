@@ -1,5 +1,7 @@
 package ai.nxrt.playground
 
+import ai.nxrt.ExecutionDevice
+import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
 import ai.nxrt.ModelDeclaration
 import ai.nxrt.ModelPort
@@ -31,6 +33,13 @@ import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
+
+private val devicePolicies = listOf(
+    "Automatic" to PlacementPolicy.Automatic,
+    "CPU only" to PlacementPolicy.Require(ExecutionDevice.CPU),
+    "Prefer QNN" to PlacementPolicy.Prefer(ExecutionDevice.QNN),
+    "Require QNN" to PlacementPolicy.Require(ExecutionDevice.QNN)
+)
 
 private const val limit = 64L * 1024 * 1024
 
@@ -183,6 +192,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var revision by remember { mutableStateOf("main") }
     var filename by remember { mutableStateOf("mnist-12.onnx") }
+    var policy by remember { mutableStateOf(devicePolicies.first()) }
     var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
     var installed by remember { mutableStateOf(slot.exists) }
@@ -233,12 +243,16 @@ internal fun Models(lifecycle: Lifecycle) {
             return@start
         }
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
+        val placement = policy.second
         val inputs = edits.toMap()
         val (signature, text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
             ensureActive()
-            Session.open(path, diagnostics = measure, maxLoadBytes = limit).use { session ->
+            Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement).use { session ->
                 ensureActive()
+                val plan = session.placement()
+                val route = if (plan.mixed) "Mixed devices" else "Device · ${plan.device}:${plan.deviceIndex}"
+                val detail = plan.fallbackReason?.let { "\nCPU fallback · $it" }.orEmpty()
                 val signature = source.usingDefaults(session.signature())
                 val tensors = feeds(signature, inputs)
                 val names = signature.outputs.map { it.name }
@@ -255,7 +269,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         samples.add(checkNotNull(snapshot.lastRunNanoseconds))
                         last = snapshot
                     }
-                    if (index == count - 1) text = preview(outputs)
+                    if (index == count - 1) text = "$route$detail\n${preview(outputs)}"
                 }
                 Triple(signature, text, last?.let { Measurement(it, samples) })
             }
@@ -308,6 +322,24 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
                 Text("Outputs", style = MaterialTheme.typography.titleMedium)
                 signature.outputs.forEach { Text(label(it)) }
+                var choosing by remember { mutableStateOf(false) }
+                Box {
+                    OutlinedButton({ choosing = true }, enabled = idle) { Text("Placement · ${policy.first}") }
+                    DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                        devicePolicies.forEach { choice ->
+                            DropdownMenuItem(text = { Text(choice.first) }, onClick = {
+                                choosing = false
+                                policy = choice
+                                result = null
+                                report = null
+                                message = null
+                            })
+                        }
+                    }
+                }
+                if (policy.second.device == ExecutionDevice.QNN) {
+                    Text("This build has no QNN provider. Prefer allows CPU fallback. Require rejects the run.")
+                }
                 Button({ inspect(true) }, enabled = idle && external == 0L) { Text("Run locally") }
                 OutlinedButton({ inspect(true, measure = true) }, enabled = idle && external == 0L) { Text("Measure 5 runs") }
                 result?.let { Text(it) }

@@ -73,10 +73,34 @@ class SessionDiagnostics internal constructor(
     val plannedActivationBytes = activationBytes.takeIf { it >= 0 }
 }
 
+/** Request targets, not a list of installed providers. */
+enum class ExecutionDevice(internal val wire: String) {
+    CPU("cpu"), COREML("coreml"), MLX("mlx"), WEBGPU("webgpu"), QNN("qnn")
+}
+
+sealed class PlacementPolicy(val device: ExecutionDevice?) {
+    object Automatic : PlacementPolicy(null)
+    class Prefer(device: ExecutionDevice) : PlacementPolicy(device)
+    class Require(device: ExecutionDevice) : PlacementPolicy(device)
+}
+
+/** Prepared graph placement. Region and transfer counts need a partition plan. */
+class SessionPlacement internal constructor(
+    name: ByteArray, val deviceIndex: Long, val mixed: Boolean, regionCount: Long,
+    transferCount: Long, reason: ByteArray
+) {
+    val device = name.decodeToString()
+    val regions = regionCount.takeIf { it >= 0 }
+    val transfers = transferCount.takeIf { it >= 0 }
+    /** For local display only. Provider errors may include private paths. */
+    val fallbackReason = reason.takeIf { it.isNotEmpty() }?.decodeToString()
+}
+
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
-class Session private constructor(path: String, diagnostics: Boolean, limit: Long) : Closeable {
+class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy) : Closeable {
     private val owner = Thread.currentThread()
-    private var handle = Native.open(path.utf8("Model path"), diagnostics, limit)
+    private var handle = Native.open(path.utf8("Model path"), diagnostics, limit,
+        placement.device?.wire?.encodeToByteArray(), placement is PlacementPolicy.Prefer)
 
     companion object {
         val runtimeVersion: String get() = Native.version().decodeToString()
@@ -93,11 +117,12 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
         /** Limits source, expanded graph and inline tensors independently.
          * External mappings and execution memory are separate.
          */
-        fun open(path: String, diagnostics: Boolean = false, maxLoadBytes: Long? = null): Session {
+        fun open(path: String, diagnostics: Boolean = false, maxLoadBytes: Long? = null,
+                 placement: PlacementPolicy = PlacementPolicy.Automatic): Session {
             require(maxLoadBytes == null || maxLoadBytes > 0) {
                 "Use a positive byte limit or omit maxLoadBytes for loader defaults."
             }
-            return Session(path, diagnostics, maxLoadBytes ?: 0)
+            return Session(path, diagnostics, maxLoadBytes ?: 0, placement)
         }
     }
 
@@ -105,6 +130,13 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
         check(Thread.currentThread() === owner) {
             "Run and close this session on its original worker thread ${owner.name}"
         }
+    }
+
+    /** Actual prepared graph placement, available without timing. */
+    fun placement(): SessionPlacement {
+        checkOwner()
+        check(handle != 0L) { "Session is closed. Read placement before closing." }
+        return Native.placement(handle)
     }
 
     /** Requires opt-in at open. The snapshot survives close. */
@@ -150,7 +182,8 @@ private object Native {
 
     external fun version(): ByteArray
     external fun inspect(path: ByteArray, limit: Long): ModelDeclaration
-    external fun open(path: ByteArray, diagnostics: Boolean, limit: Long): Long
+    external fun open(path: ByteArray, diagnostics: Boolean, limit: Long, device: ByteArray?, fallback: Boolean): Long
+    external fun placement(session: Long): SessionPlacement
     external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>
     external fun run(

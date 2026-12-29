@@ -151,7 +151,24 @@ private struct Measurement: Encodable {
   }
 }
 
+private enum DeviceChoice: String, CaseIterable {
+  case automatic = "Automatic"
+  case cpu = "CPU only"
+  case prefer = "Prefer Core ML"
+  case require = "Require Core ML"
+
+  var policy: PlacementPolicy {
+    switch self {
+    case .automatic: .automatic
+    case .cpu: .require(.cpu)
+    case .prefer: .prefer(.coreML)
+    case .require: .require(.coreML)
+    }
+  }
+}
+
 struct Models: View {
+  @State private var choice = DeviceChoice.automatic
   @Environment(\.scenePhase) private var phase
   @State private var report: Measurement?
   @State private var repo = "onnxmodelzoo/mnist-12"
@@ -272,6 +289,14 @@ struct Models: View {
       }
       Section("Outputs") {
         ForEach(signature.outputs.indices, id: \.self) { i in Text(label(signature.outputs[i])) }
+        Picker("Placement", selection: $choice) {
+          ForEach(DeviceChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .onChange(of: choice) { _ in result = nil; report = nil; message = nil }
+        if choice == .prefer || choice == .require {
+          Text("This build has no Core ML provider. Prefer allows CPU fallback. Require rejects the run.")
+            .font(.footnote)
+        }
         Button("Run locally") { start { try await inspect(run: true) } }
           .disabled((declaration?.externalInitializerTensors ?? 0) > 0)
         Button("Measure 5 runs") { start { try await inspect(run: true, measure: true) } }
@@ -299,7 +324,7 @@ struct Models: View {
       signature = source.signature
       return
     }
-    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Slot.limit))
+    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Slot.limit), placement: choice.policy)
     do {
       guard let declaration else { throw LabError("Inspect the model before running it.") }
       let ports = try await declaration.usingDefaults(session.signature())
@@ -333,7 +358,10 @@ struct Models: View {
       if let last {
         report = Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion, samplesNanoseconds: samples, session: last)
       }
-      result = previewText
+      let plan = try await session.placement()
+      let route = plan.mixed ? "Mixed devices" : "Device · \(plan.device):\(plan.deviceIndex)"
+      let detail = plan.fallbackReason.map { "\nCPU fallback · \($0)" } ?? ""
+      result = "\(route)\(detail)\n\(previewText)"
     } catch {
       await session.close()
       throw error

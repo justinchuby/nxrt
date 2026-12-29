@@ -73,6 +73,7 @@ extension PlaygroundUITests {
     run.tap()
     let output = app.staticTexts["modelResult"]
     XCTAssertTrue(output.waitForExistence(timeout: 15), app.debugDescription)
+    XCTAssertTrue(output.label.contains("Device · cpu:0"))
     XCTAssertTrue(output.label.contains("Plus214_Output_0 · [1, 10] · 40 bytes"))
     let measure = app.buttons["Measure 5 runs"]
     if !measure.isHittable { app.swipeUp() }

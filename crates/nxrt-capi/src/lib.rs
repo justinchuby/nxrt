@@ -38,6 +38,7 @@ pub mod declarations;
 pub mod diagnostics;
 #[cfg(feature = "hub")]
 pub mod hub;
+pub mod placement;
 pub mod ports;
 
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
@@ -266,6 +267,7 @@ pub unsafe extern "C" fn nxrt_release_status(status: *mut OrtStatus) {
 pub struct OrtSession {
     inner: InferenceSession,
     timing: Option<Box<diagnostics::Timing>>,
+    placement: placement::Placement,
 }
 
 /// Create a session from an on-disk model path, writing an owned session handle
@@ -319,6 +321,7 @@ pub unsafe extern "C" fn nxrt_release_session(session: *mut OrtSession) {
 pub struct OrtSessionOptions {
     entries: Vec<(String, String)>,
     diagnostics: bool,
+    device: nxrt_session::DeviceRequest,
     load_limits: nxrt_loader::OnnxLoadLimits,
 }
 
@@ -464,9 +467,15 @@ pub unsafe extern "C" fn nxrt_create_session_with_options(
         let start = options
             .is_some_and(|o| o.diagnostics)
             .then(std::time::Instant::now);
-        let inner = builder.build().map_err(session_err)?;
-        let timing = start.map(|start| diagnostics::Timing::loaded(start, &inner));
-        let handle = Box::into_raw(Box::new(OrtSession { inner, timing }));
+        let request = options.map(|o| o.device).unwrap_or_default();
+        let (inner, route) = builder.build_for_device(request).map_err(session_err)?;
+        let placement = placement::Placement::new(route);
+        let timing = start.map(diagnostics::Timing::loaded);
+        let handle = Box::into_raw(Box::new(OrtSession {
+            inner,
+            timing,
+            placement,
+        }));
         // SAFETY: `out` validated non-null and writable above.
         unsafe { *out = handle };
         Ok(())
