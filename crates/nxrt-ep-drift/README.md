@@ -171,8 +171,11 @@ For dense, unmasked FP16 and BF16 attention on Metal 4, a SIMD group
 can stream blocks of 32 keys across eight queries. Both matrix products
 accumulate in FP32. The blockwise softmax changes reduction order, so
 outputs can differ slightly from the row kernel. This path requires
-at least eight queries and 32 keys, with equal query and value head
-widths divisible by eight up to 192. Widths above 128 require the
+at least eight queries and eight keys, with equal query and value head
+widths divisible by eight up to 192. Below 32 keys, widths up to 64
+use eight-key fragments. Widths 72 and 80 additionally require at least
+12 queries and 12 keys. Wider heads retain the row kernel for short banks.
+Widths above 128 require the
 cooperative path described below. Partial tiles overlap their
 predecessors and suppress duplicate keys and output writes.
 
