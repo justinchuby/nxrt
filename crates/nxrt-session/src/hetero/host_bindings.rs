@@ -2,7 +2,7 @@
 //! identities. Addresses and owners live in one synchronous invocation.
 use super::*;
 use crate::{DeviceBindingOutputs, DeviceBindingTransferStats, ExternalTensorBinding};
-use nxrt_executor::selected::{HostWriter, KvTail, KvTails};
+use nxrt_executor::selected::{BoundRun, HostWriter, KvTail};
 
 struct BoundaryPort {
     value: ValueId,
@@ -497,33 +497,6 @@ impl RegionRouting {
         })
     }
 
-    pub(crate) fn run_projected(
-        &mut self,
-        native: &mut NativeRegions,
-        inputs: RegionInputs<'_>,
-        bindings: &mut [DeviceIoBinding],
-        lane: Option<&mut DeviceLane>,
-        tails: Option<&KvTails>,
-    ) -> Result<DeviceBindingOutputs> {
-        self.with_host_bindings(|routes, plan| {
-            for (index, binding) in bindings.iter_mut().enumerate() {
-                let tail = tails.and_then(|tails| tails.get(index));
-                let (route, child) =
-                    routes.claim_persistent(native, binding, tail, &mut plan.bound)?;
-                let mut port = nxrt_executor::selected::RegionBinding::new(
-                    binding,
-                    route.input.map(|port| port.local.clone()),
-                    route.output.map(|port| port.local.clone()),
-                )?;
-                if let Some(tail) = tail {
-                    port.project_tail(child, tail)?;
-                }
-                plan.group(route.region).persistent.push(port);
-            }
-            routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))
-        })
-    }
-
     fn claim_persistent<'a>(
         &self,
         native: &'a [Executor],
@@ -631,19 +604,71 @@ impl RegionRouting {
     }
 }
 
-// Only port projection and submission depend on the layout. Identity ports
-// need one stack-local group, without a region map or a transfer permutation.
-enum ExternalPorts<'a> {
-    Identity(&'a mut Executor, &'a mut RegionBindings<'static>),
+// The schedule supplies either the already activated executor or a set of
+// projected ports. Only the latter needs a region map and an execution lane.
+enum BindingPorts<'a, 'call> {
+    Identity(&'a mut Executor),
     Projected {
         routes: &'a mut RegionRouting,
         native: &'a mut NativeRegions,
-        plan: &'a mut HostBindings<'static>,
+        plan: &'a mut HostBindings<'call>,
         lane: Option<&'a mut DeviceLane>,
     },
 }
 
 impl SessionPlan {
+    fn with_binding_ports<'call, T>(
+        &mut self,
+        lane: Option<&mut DeviceLane>,
+        invoke: impl FnOnce(BindingPorts<'_, 'call>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some((routes, native)) = self.routed_mut() {
+            return routes.with_host_bindings(|routes, plan| {
+                invoke(BindingPorts::Projected {
+                    routes,
+                    native,
+                    plan,
+                    lane,
+                })
+            });
+        }
+        self.run_identity("region bindings", |exec| {
+            invoke(BindingPorts::Identity(exec))
+        })
+    }
+
+    pub(crate) fn submit_bound(
+        &mut self,
+        run: BoundRun<'_>,
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<DeviceBindingOutputs> {
+        self.with_binding_ports(lane, |ports| match ports {
+            BindingPorts::Identity(exec) => Ok(run.execute(exec)?),
+            BindingPorts::Projected {
+                routes,
+                native,
+                plan,
+                lane,
+            } => {
+                let (inputs, bindings) = run.project();
+                for (binding, tail) in bindings {
+                    let (route, child) =
+                        routes.claim_persistent(native, binding, tail, &mut plan.bound)?;
+                    let mut port = nxrt_executor::selected::RegionBinding::new(
+                        binding,
+                        route.input.map(|port| port.local.clone()),
+                        route.output.map(|port| port.local.clone()),
+                    )?;
+                    if let Some(tail) = tail {
+                        port.project_tail(child, tail)?;
+                    }
+                    plan.group(route.region).persistent.push(port);
+                }
+                routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))
+            }
+        })
+    }
+
     /// # Safety
     /// The caller must meet the lifetime and alias contract of
     /// InferenceSession::run_with_external_tensor_bindings.
@@ -670,39 +695,29 @@ impl SessionPlan {
                 ),
             });
         }
-        if let Some((routes, native)) = self.routed_mut() {
-            return routes.with_host_bindings(|routes, plan| {
-                let ports = ExternalPorts::Projected {
-                    routes,
-                    native,
-                    plan,
-                    lane,
-                };
-                // SAFETY: the caller holds the owners through synchronous return.
-                unsafe { ports.execute(inputs, external) }
-            });
-        }
-        self.run_identity("external tensor binding", |exec| {
-            let mut group = RegionBindings::default();
-            group.loans.reserve_exact(external.len());
-            // SAFETY: same ownership contract, with the original port names.
-            unsafe { ExternalPorts::Identity(exec, &mut group).execute(inputs, external) }
+        self.with_binding_ports(lane, |ports| {
+            // SAFETY: the caller holds the owners through synchronous return.
+            unsafe { ports.execute_external(inputs, external) }
         })
     }
 }
 
-impl ExternalPorts<'_> {
+impl BindingPorts<'_, '_> {
     /// # Safety
     /// All owners must satisfy the session's external binding contract until
     /// the complete invocation returns, including on failure.
-    unsafe fn execute(
+    unsafe fn execute_external(
         mut self,
         inputs: RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        let mut local = RegionBindings::default();
+        if matches!(self, Self::Identity(_)) {
+            local.loans.reserve_exact(external.len());
+        }
         for (index, binding) in external.iter_mut().enumerate() {
             let (child, group, regional) = match &mut self {
-                Self::Identity(exec, group) => (&**exec, &mut **group, None),
+                Self::Identity(exec) => (&**exec, &mut local, None),
                 Self::Projected {
                     routes,
                     native,
@@ -739,9 +754,9 @@ impl ExternalPorts<'_> {
             group.loans.push(loan);
         }
         let (outputs, groups) = match self {
-            Self::Identity(exec, group) => (
-                exec.run_with_scoped_device_bindings(inputs, &mut group.loans)?,
-                std::slice::from_mut(group),
+            Self::Identity(exec) => (
+                exec.run_with_scoped_device_bindings(inputs, &mut local.loans)?,
+                std::slice::from_mut(&mut local),
             ),
             Self::Projected {
                 routes,

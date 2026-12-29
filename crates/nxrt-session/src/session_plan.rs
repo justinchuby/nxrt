@@ -1,5 +1,5 @@
 use crate::RegionInputs;
-use crate::executor::{Executor, HostWriter, RegionOutputs, bind_kv_tails};
+use crate::executor::{BoundRun, Executor, HostWriter, RegionOutputs, bind_kv_tails};
 use crate::hetero::{DeviceLane, RegionRouting};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult,
@@ -548,15 +548,7 @@ impl SessionPlan {
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
-        if let Some(routes) = &mut self.routes {
-            return routes.run_projected(&mut self.native, inputs, bindings, lane, None);
-        }
-        self.native.run_identity(|child| {
-            Ok(match inputs {
-                RegionInputs::Tensors(feeds) => child.run_with_device_bindings(feeds, bindings)?,
-                _ => child.run_with_scoped_device_bindings(inputs, bindings)?,
-            })
-        })
+        self.submit_bound(BoundRun::new(inputs, bindings), lane)
     }
 
     pub(crate) fn host_writer(
@@ -589,12 +581,7 @@ impl SessionPlan {
             positions,
             require_retained,
         )?;
-        match &mut self.routes {
-            None => self.native.run_identity(|region| Ok(call.execute(region)?)),
-            Some(routes) => call.project(|inputs, bindings, tails| {
-                routes.run_projected(&mut self.native, inputs, bindings, lane, Some(tails))
-            }),
-        }
+        call.submit(|run| self.submit_bound(run, lane))
     }
 
     /// Settle the routed program before interpreting recording capabilities,
