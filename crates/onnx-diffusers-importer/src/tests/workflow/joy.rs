@@ -177,15 +177,13 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
             assert_eq!(y.shape(), output_shape);
             let y = y.to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                if change == 1 && i >= 44 {
-                    continue;
-                }
-                assert!(
-                    (a - b).abs() < 4e-5,
-                    "case {case}, change {change}, {i}: {a} vs {b}"
-                );
-            }
+            let end = if change == 1 { 44 } else { y.len() };
+            assert_reference(
+                &y[..end],
+                &reference[..end],
+                4e-5,
+                format_args!("case {case}, change {change},"),
+            );
         }
         let mut bad = profile(case);
         match &mut bad {

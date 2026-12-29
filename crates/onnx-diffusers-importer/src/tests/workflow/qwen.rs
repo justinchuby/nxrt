@@ -108,12 +108,12 @@ fn native_centered_image_streams() -> Result<()> {
         let text = values(30);
         let y = run(0.43, &x, &text)?;
         assert_eq!(y.len(), expected.len());
-        for (i, (a, b)) in y.iter().zip(expected).enumerate() {
-            assert!(
-                (a - b).abs() < 2e-5,
-                "prefix {prefix} rows {rows} index {i}: {a} vs {b}"
-            );
-        }
+        assert_reference(
+            &y,
+            expected,
+            2e-5,
+            format_args!("prefix {prefix} rows {rows}"),
+        );
         if prefix {
             let changed = run(0.72, &x, &text)?;
             assert_eq!(&y[..12], &changed[..12]);

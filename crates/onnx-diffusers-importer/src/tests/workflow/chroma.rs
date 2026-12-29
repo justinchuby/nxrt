@@ -102,9 +102,7 @@ fn native_chroma_distilled_modulation() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), batch * 24);
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 3e-5, "{dtype} index {i}: {a} vs {b}");
-        }
+        assert_reference(&y, &reference[..y.len()], 3e-5, format_args!("{dtype}"));
         for (k, v) in [
             ("axes_dims_rope", json!([2, 3, 3])),
             ("approximator_hidden_dim", json!(13)),

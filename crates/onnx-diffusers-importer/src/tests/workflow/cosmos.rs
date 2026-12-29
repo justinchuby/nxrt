@@ -170,9 +170,7 @@ fn temporal_patch_order_frame_modulation_and_padding() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 2, 4, 6]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(0).is_err());
         for (key, v) in [
             ("max_size", json!([1, 4, 6])),

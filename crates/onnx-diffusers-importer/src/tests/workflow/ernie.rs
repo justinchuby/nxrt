@@ -124,9 +124,12 @@ fn ernie_length_dependent_positions_and_masked_padding() -> Result<()> {
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), &[2, 3, 2, width as i64]);
-            for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-                assert!((a - e).abs() < 5e-5, "{patch} {perturb} {i}: {a} vs {e}");
-            }
+            assert_reference(
+                &y.to_vec_f32()?,
+                expected,
+                5e-5,
+                format_args!("{patch} {perturb}"),
+            );
         }
         cfg["out_channels"] = json!(4);
         write(root.path(), "transformer/config.json", cfg.clone());

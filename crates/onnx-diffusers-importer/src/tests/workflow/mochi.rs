@@ -163,9 +163,7 @@ fn learned_per_head_phases_and_masked_caption_packing() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[2, 2, 2, 4, 6]);
-        for (i, (a, e)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!((a - e).abs() < 5e-5, "{case} {i}: {a} vs {e}");
-        }
+        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
     }
     for (key, v) in [
         ("max_sequence_length", json!(3)),

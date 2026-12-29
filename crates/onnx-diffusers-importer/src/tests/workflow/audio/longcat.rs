@@ -164,12 +164,7 @@ fn native_longcat_audio_masks_both_streams() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(actual.len(), expected.len());
-            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - b).abs() < 2e-5,
-                    "global {global} index {i}: {a} vs {b}"
-                );
-            }
+            assert_reference(&actual, &expected, 2e-5, format_args!("global {global}"));
             assert_eq!(&actual[16..20], &[0.; 4]);
             assert_eq!(&actual[32..], &[0.; 8]);
         }

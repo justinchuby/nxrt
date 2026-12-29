@@ -237,12 +237,12 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
                 let y = result.aggregate(key).unwrap().to_vec_f32()?;
                 let reference = predictions[start + j];
                 assert_eq!(y.len(), reference.len());
-                for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                    assert!(
-                        (a - b).abs() < 5e-5,
-                        "case {case} change {change} {key} {i}: {a} vs {b}"
-                    );
-                }
+                assert_reference(
+                    &y,
+                    reference,
+                    5e-5,
+                    format_args!("case {case} change {change} {key}"),
+                );
             }
         }
         for (key, val) in [

@@ -1,5 +1,6 @@
 mod checker;
 mod isolation;
+mod precision;
 mod traces;
 use super::*;
 use nxrt_engine::{
@@ -8,6 +9,7 @@ use nxrt_engine::{
 };
 use nxrt_model_io::Value as Tensor;
 use nxrt_model_io::{ModelFormat, WeightExport, WorkflowPackage};
+use precision::{assert_reference, check_reference};
 use std::sync::Arc;
 
 fn data(n: usize) -> Vec<f32> {
@@ -404,12 +406,12 @@ fn native_token_pipeline() -> Result<()> {
         assert_eq!(actual.len(), trace.len());
         for (index, (row, target)) in actual.iter().zip(trace).enumerate() {
             assert_eq!(row.len(), target.len());
-            for (j, (&v, &reference)) in row.iter().zip(target).enumerate() {
-                assert!(
-                    (v - reference).abs() <= 2e-5 + 2e-5 * reference.abs(),
-                    "steps={steps}, xl={xl}, guided={guided}, trace {index} at {j}: {v} vs {reference}"
-                );
-            }
+            check_reference(
+                row,
+                target,
+                |v, reference| (v - reference).abs() <= 2e-5 + 2e-5 * reference.abs(),
+                format_args!("steps={steps}, xl={xl}, guided={guided}, trace {index}"),
+            );
         }
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
@@ -884,9 +886,12 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
                 );
                 continue;
             }
-            for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
-                assert!((a - b).abs() < 2e-5, "flow pixel {j}: {a} vs {b}");
-            }
+            assert_reference(
+                &image.to_vec_f32()?,
+                &expected,
+                2e-5,
+                format_args!("flow pixel"),
+            );
         }
     }
     Ok(())
@@ -2364,9 +2369,7 @@ fn native_pixel_ddim_matches_three_steps() -> Result<()> {
         0.4039049, 0.4379884, 0.4487959, 0.489456, 0.5170358, 0.5760858, 0.5997909, 0.6239861,
     ];
     assert_eq!(pixels.len(), expected.len());
-    for (i, (x, y)) in pixels.into_iter().zip(expected).enumerate() {
-        assert!((x - y).abs() < 2e-5, "pixel {i}: {x} vs {y}");
-    }
+    assert_reference(&pixels, &expected, 2e-5, format_args!("pixel"));
     let mut cfg: Value = read_json(&root.path().join("unet/config.json"), Limits::default())?;
     cfg["attention_head_dim"] = json!(3);
     write(root.path(), "unet/config.json", cfg);
@@ -2480,9 +2483,7 @@ fn native_packed_predictions_match_diffusers() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), reference.len());
-        for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
-            assert!((a - b).abs() < 2e-5, "{i}: {a} vs {b}");
-        }
+        assert_reference(&actual, &reference, 2e-5, format_args!("prediction"));
     }
     Ok(())
 }

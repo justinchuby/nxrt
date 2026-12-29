@@ -312,9 +312,7 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
         let mut x = values(128);
         let y = predict(&x)?;
         assert_eq!(y.len(), expected.len());
-        for (i, (a, b)) in y.iter().zip(expected).enumerate() {
-            assert!((a - b).abs() < 2e-5, "sky {sky} index {i}: {a} vs {b}");
-        }
+        assert_reference(&y, &expected, 2e-5, format_args!("sky {sky}"));
         for c in x.chunks_exact_mut(64) {
             for v in &mut c[32..] {
                 *v += 1.;
@@ -474,12 +472,12 @@ fn native_sparse_video_control_matches_reference_and_zero_scale_wan() -> Result<
         for (scales, expected) in [[0.6, -0.3], [-0.3, 0.6]].iter().zip(reference) {
             let actual = predict(scales)?;
             assert_eq!(actual.len(), expected.len());
-            for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
-                assert!(
-                    (a - b).abs() < 2e-5,
-                    "frames {frames}, scales {scales:?}, index {i}: {a} vs {b}"
-                );
-            }
+            assert_reference(
+                &actual,
+                &expected,
+                2e-5,
+                format_args!("frames {frames}, scales {scales:?},"),
+            );
         }
         assert_eq!(predict(&[0., 0.])?, unconditioned);
         for n in [0, 3, 6] {
@@ -617,12 +615,12 @@ fn native_image_attention_and_edit_positions() -> Result<()> {
         };
         let y = predict(1.)?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!(
-                (a - b).abs() < 2e-5,
-                "span {span}, frames {frames}, index {i}: {a} vs {b}"
-            );
-        }
+        assert_reference(
+            &y,
+            reference,
+            2e-5,
+            format_args!("span {span}, frames {frames},"),
+        );
         let diff = y
             .iter()
             .zip(predict(-1.)?)
@@ -763,15 +761,13 @@ fn anyflow_dual_timesteps_and_compressed_chunk_visibility() -> Result<()> {
                 [1, (expected.len() / (4 * width)) as i64, 1, 4, width as i64]
             );
             let y = y.to_vec_f32()?;
-            for (i, (a, b)) in y.iter().zip(expected).enumerate() {
-                if change == 1 && i >= 8 * width {
-                    break;
-                }
-                assert!(
-                    (a - b).abs() < 4e-5,
-                    "case {case} change {change} at {i}: {a} vs {b}"
-                );
-            }
+            let end = if change == 1 { 8 * width } else { y.len() };
+            assert_reference(
+                &y[..end],
+                &expected[..end],
+                4e-5,
+                format_args!("case {case} change {change}"),
+            );
         }
         let cfg: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
@@ -894,12 +890,12 @@ fn helios_multiscale_history_and_key_amplification() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 1, 2, 4, 4]);
-        for (i, (actual, reference)) in y.to_vec_f32()?.iter().zip(expected).enumerate() {
-            assert!(
-                (actual - reference).abs() < 5e-5,
-                "gain {gain:?} at {i}: {actual} vs {reference}"
-            );
-        }
+        assert_reference(
+            &y.to_vec_f32()?,
+            &expected,
+            5e-5,
+            format_args!("gain {gain:?}"),
+        );
         let cfg: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         for (key, value) in [

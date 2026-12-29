@@ -125,12 +125,12 @@ fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Res
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-            assert!(
-                (a - b).abs() < 4e-5,
-                "v4={v4} masked={masked} at {i}: {a} vs {b}"
-            );
-        }
+        assert_reference(
+            &y,
+            &reference,
+            4e-5,
+            format_args!("v4={v4} masked={masked}"),
+        );
         for (key, v) in [
             ("condition_dim", json!(5)),
             ("patch_size", json!(3)),
@@ -300,9 +300,7 @@ fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            for (i, (a, b)) in y.iter().zip(reference).enumerate() {
-                assert!((a - b).abs() < 4e-5, "drop={drop:?} at {i}: {a} vs {b}");
-            }
+            assert_reference(&y, &reference, 4e-5, format_args!("drop={drop:?}"));
         }
         for (key, v) in [
             ("prior_vq_quantizer_codebook_size", json!(0)),

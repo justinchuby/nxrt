@@ -126,6 +126,27 @@ def workflow_tests(classes: dict) -> list[str]:
     return sorted({r["workflow"] for r in classes.values() if r["workflow"]})
 
 
+def precision_summary(log: str) -> str:
+    # Each strict comparison aborts on its first failing vector. These counts
+    # describe that sample only, never all values in the registered models.
+    reports = [
+        json.loads(row)
+        for row in re.findall(r"^inventory precision: (\{.*\})$", log, re.MULTILINE)
+    ]
+    if not reports:
+        return ""
+    total = sum(row["count"] for row in reports)
+    failures = sum(row["failures"] for row in reports)
+    nonfinite = sum(row["nonfinite"] for row in reports)
+    unreachable = sum(row["misses_outside_fp16_reach"] for row in reports)
+    reachable = sum(row["misses_within_fp16_reach"] for row in reports)
+    return (
+        f"First failing vectors: {len(reports)}, {failures}/{total} values failed, "
+        f"{nonfinite} nonfinite pairs. Across finite pairs: {unreachable} failures "
+        f"outside FP16 tolerance, {reachable} failures where nearest FP16 passes."
+    )
+
+
 def check_placements(classes: dict, log: str, routes: dict) -> list[str]:
     # libtest --show-output separates captured output from the status lines.
     # A CPU-only binary still passes its assertions but has no route evidence.
@@ -175,6 +196,8 @@ def run_plugins(classes: dict, binary: Path, routes: Path) -> list[str]:
         check=False,
     )
     print(result.stdout, end="")
+    if summary := precision_summary(result.stdout):
+        print(summary)
     problems = check_log(classes, result.stdout) + check_placements(
         classes,
         result.stdout,
@@ -216,7 +239,10 @@ def main() -> int:
         )
         problems.extend(drift(classes, found))
     if args.test_log:
-        problems.extend(check_log(classes, args.test_log.read_text(encoding="utf-8")))
+        log = args.test_log.read_text(encoding="utf-8")
+        if summary := precision_summary(log):
+            print(summary)
+        problems.extend(check_log(classes, log))
         print(
             f"Checked workflow registrations for {len(classes) - len(missing)} classes"
         )
