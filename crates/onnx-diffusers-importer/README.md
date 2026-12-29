@@ -591,7 +591,12 @@ nxrt generate ./still "An island at dawn" --seed 42 --output island.png
 
 The DDIM profiles below also accept raw prompts through `import_diffusers`
 when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
-Import fixes the square grid, guidance layout and token capacity. Default
+Import fixes the latent grid, guidance layout and token capacity. Set
+`--latent-height` and `--latent-width` in latent units at import. Each axis
+defaults to the configured sample size and must divide into whole patches.
+For example, a VAE with 8x expansion and a 64-by-96 latent grid produces
+768 pixels across and 512 pixels vertically. Positions scale independently
+on each axis relative to the training grid. Default
 capacities are 120 for Latte and PixArt Alpha and 300 for PixArt Sigma.
 Use `--t5-tokens` to set a capacity from 2 to 512 within the tokenizer
 limit. The packaged tokenizer lowercases and trims like the Diffusers
@@ -615,8 +620,8 @@ When exporting with guidance, prepend all negative rows. Use an explicit
 sequence of visible caption states. The package does not tokenize raw
 prompts or interpret a padding mask.
 
-Supply a UINT64 `seed` or explicit FP32 `noise` at the transformer's
-configured square latent size. PixArt uses NCHW. Latte uses
+Supply a UINT64 `seed` or explicit FP32 `noise` at the exported
+latent size. PixArt uses NCHW. Latte uses
 [1, channels, video_length, height, width] for one clip. Override `steps`
 and, on paired exports, `guidance_scale` per request. The DDIM graph drops
 the variance half of doubled predictions before restoring spatial patches.

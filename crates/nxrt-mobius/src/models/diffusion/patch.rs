@@ -68,6 +68,8 @@ pub enum PatchPositions {
         origin: [usize; 2],
     },
     Spatial {
+        /// Training grid side in patches, independent of the requested raster.
+        base_size: usize,
         interpolation: f32,
     },
     /// All frames share one attention sequence. Axes are time, height, width.
@@ -109,6 +111,50 @@ fn position_bank_at(count: usize, width: usize, position: impl Fn(usize) -> f32)
     bank
 }
 
+fn spatial_positions(
+    [rows, columns]: [usize; 2],
+    d: usize,
+    base_size: usize,
+    interpolation: f32,
+    bytes: usize,
+) -> Vec<u8> {
+    // Project each axis onto the training grid before interpolation.
+    // Equal extents share a bank. Width precedes height in each patch.
+    let stride = d / 2 * 4;
+    let axis = |length: usize| {
+        let ratio = length as f32 / base_size as f32;
+        position_bank_at(length, d / 2, |i| i as f32 / ratio / interpolation)
+    };
+    let vertical = axis(rows);
+    let horizontal = (columns != rows).then(|| axis(columns));
+    let horizontal = horizontal.as_ref().unwrap_or(&vertical);
+    let mut data = Vec::with_capacity(bytes);
+    for y in vertical.chunks_exact(stride) {
+        for x in horizontal.chunks_exact(stride) {
+            data.extend_from_slice(x);
+            data.extend_from_slice(y);
+        }
+    }
+    data
+}
+
+#[test]
+fn rectangular_positions_use_training_coordinates_in_raster_order() {
+    // Six training patches per axis, interpolation scale two.
+    let data = spatial_positions([2, 3], 4, 6, 2., 2 * 3 * 4 * 4);
+    assert_eq!(data.len(), 96);
+    for (i, row) in data.chunks_exact(16).enumerate() {
+        let x = (i % 3) as f32;
+        let y = (i / 3) as f32 * 1.5;
+        for (v, expected) in row
+            .chunks_exact(4)
+            .zip([x.sin(), x.cos(), y.sin(), y.cos()])
+        {
+            assert!((f32::from_le_bytes(v.try_into().unwrap()) - expected).abs() < 1e-6);
+        }
+    }
+}
+
 impl PatchGrid {
     pub(super) fn embed(&self, op: &mut OpBuilder<'_>, sample: Value) -> Result<Value> {
         let [rows, columns] = self.extent.map(|n| n / self.patch);
@@ -145,7 +191,11 @@ impl PatchGrid {
             let pos = op.cast(&pos, F)?;
             return op.add(&y, &pos);
         }
-        let PatchPositions::Spatial { interpolation } = self.positions else {
+        let PatchPositions::Spatial {
+            base_size,
+            interpolation,
+        } = self.positions
+        else {
             return Ok(y);
         };
         let bytes = count
@@ -154,16 +204,7 @@ impl PatchGrid {
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("patch position cache overflow"))?;
         op.check_inline_budget(bytes)?;
-        // Both axes reuse the same bank. Store all sines before all cosines.
-        let stride = d / 2 * 4;
-        let bank = position_bank(rows, d / 2, interpolation);
-        let mut data = Vec::with_capacity(bytes);
-        for y in bank.chunks_exact(stride) {
-            for x in bank.chunks_exact(stride) {
-                data.extend_from_slice(x);
-                data.extend_from_slice(y);
-            }
-        }
+        let data = spatial_positions([rows, columns], d, base_size, interpolation, bytes);
         let pos = op.constant(&TensorData::from_raw(F, vec![1, count, d], data))?;
         op.add(&y, &pos)
     }
@@ -346,11 +387,13 @@ impl PatchTransformer {
             _ => None,
         };
         let (frames, rotation) = match grid.positions {
-            PatchPositions::Spatial { interpolation }
-                if h == w
-                    && d.is_multiple_of(4)
-                    && interpolation.is_finite()
-                    && interpolation > 0. =>
+            PatchPositions::Spatial {
+                base_size,
+                interpolation,
+            } if base_size > 0
+                && d.is_multiple_of(4)
+                && interpolation.is_finite()
+                && interpolation > 0. =>
             {
                 (temporal.map_or(1, |v| v.frames), None)
             }

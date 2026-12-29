@@ -154,12 +154,8 @@ pub(super) fn assemble(
     );
     if text_tokens.is_none() || discrete {
         let size = dim("sample_size")?;
-        let h = *o.latent_height.get_or_insert(size);
-        let w = *o.latent_width.get_or_insert(size);
-        ensure!(
-            !discrete || (h == size && w == size),
-            "patch model requires its configured sample size"
-        );
+        o.latent_height.get_or_insert(size);
+        o.latent_width.get_or_insert(size);
     }
     let batch = o.batch;
     let height = o.latent_height.context("missing latent height")?;
@@ -239,10 +235,9 @@ pub(super) fn assemble(
             o.weight_limits,
             limits,
             admission.clone(),
-            if assets.is_some() {
-                crate::patch::Prediction::MaskedNoise
-            } else {
-                crate::patch::Prediction::Noise
+            crate::patch::Prediction::Noise {
+                extent: [height, width],
+                masked: assets.is_some(),
             },
         )?
     } else {

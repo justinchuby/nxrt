@@ -81,8 +81,7 @@ impl SourceProfile for Config {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prediction {
     Standalone,
-    Noise,
-    MaskedNoise,
+    Noise { extent: [usize; 2], masked: bool },
 }
 
 impl PatchImageModel {
@@ -168,10 +167,16 @@ impl PatchImageModel {
             [c.sample_size.context("missing sample size")?; 2]
         };
         let size = extent[0];
+        let extent = match prediction {
+            Prediction::Standalone => extent,
+            Prediction::Noise { extent, .. } => extent,
+        };
         let out = c.out_channels.unwrap_or(c.in_channels);
         ensure!(
             batch > 0
                 && p > 0
+                && size > 0
+                && size.is_multiple_of(p)
                 && extent.iter().all(|n| *n > 0 && n.is_multiple_of(p))
                 && c.in_channels > 0
                 && out > 0
@@ -219,7 +224,10 @@ impl PatchImageModel {
                         && c.attention_type.is_none(),
                     "expected label-conditioned DiT"
                 );
-                PatchPositions::Spatial { interpolation: 1. }
+                PatchPositions::Spatial {
+                    base_size: size / p,
+                    interpolation: 1.,
+                }
             }
             Self::PixArt { text_tokens } | Self::Latte { text_tokens } => {
                 ensure!(
@@ -234,6 +242,7 @@ impl PatchImageModel {
                     "expected captions without size conditioning"
                 );
                 PatchPositions::Spatial {
+                    base_size: size / p,
                     interpolation: c.interpolation_scale.unwrap_or((size / 64).max(1) as f32),
                 }
             }
@@ -354,7 +363,7 @@ impl PatchImageModel {
                 (
                     PatchConditioning::Caption {
                         masked: matches!(self, Self::Allegro { .. })
-                            || prediction == Prediction::MaskedNoise,
+                            || matches!(prediction, Prediction::Noise { masked: true, .. }),
                         temporal,
                         tokens: text_tokens,
                         channels,
