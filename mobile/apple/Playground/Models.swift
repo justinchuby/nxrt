@@ -237,13 +237,14 @@ private struct HostConditions: Encodable {
 }
 
 private struct Measurement: Encodable {
-  let schema = "nxrt.mobile.run.v2"
+  let schema = "nxrt.mobile.run.v3"
   let platform = "iOS"
   let osVersion: String
   let runtime: String
   let samplesNanoseconds: [Int64]
   let session: SessionDiagnostics
   let before, after: HostConditions
+  let memory: RunMemory
 
   var summary: String {
     func ms(_ ns: Int64) -> String { String(format: "%.3f", Double(ns) / 1e6) }
@@ -258,7 +259,7 @@ private struct Measurement: Encodable {
     Next four (ms) \(warm)
     Kernel hits \(session.cacheHits) · misses \(session.cacheMisses) · prebound \(session.prebindHits)
     Activation plan \(activation)
-    Process peak unavailable
+    \(memory.summary)
     Before · \(before.summary)
     After · \(after.summary)
     """
@@ -741,8 +742,11 @@ struct Models: View {
       return
     }
     let before = measure ? try HostConditions(admission) : nil
+    let baseline = measure ? ProcessMemory.read() : nil
     let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Library.limit), placement: choice.policy, admission: admission)
     do {
+      let loaded = measure ? ProcessMemory.read() : nil
+      var memorySamples: [ProcessMemory] = []
       guard let declaration else { throw LabError("Inspect the model before running it.") }
       let evidence = try await session.preparationReport()
       if mode == .placement {
@@ -761,6 +765,7 @@ struct Models: View {
         outputs.removeAll()
         outputs = try await session.run(inputs, outputs: names)
         if measure {
+          memorySamples.append(.read())
           let snapshot = try await session.diagnostics()
           guard let ns = snapshot.lastRunNanoseconds else { throw LabError("No native timing available.") }
           samples.append(ns)
@@ -776,10 +781,11 @@ struct Models: View {
         }
         return text
       }.joined(separator: "\n")
-      if let last, let before {
+      if let last, let before, let baseline, let loaded {
         report = try Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
                                  samplesNanoseconds: samples, session: last,
-                                 before: before, after: HostConditions(admission))
+                                 before: before, after: HostConditions(admission),
+                                 memory: RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples))
       }
       result = "\(evidence.routeSummary)\n\(previewText)"
     } catch {

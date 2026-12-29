@@ -255,10 +255,11 @@ private class HostConditions(context: Context, host: ai.nxrt.HostAdmission) {
 }
 
 private class Measurement(val session: SessionDiagnostics, val samples: List<Long>,
-                          val before: HostConditions, val after: HostConditions) {
+                          val before: HostConditions, val after: HostConditions, val memory: RunMemory) {
     fun json() = JSONObject().apply {
-        put("schema", "nxrt.mobile.run.v2")
+        put("schema", "nxrt.mobile.run.v3")
         put("platform", "Android")
+        put("memory", memory.json())
         put("before", before.json())
         put("after", after.json())
         put("osVersion", Build.VERSION.RELEASE)
@@ -291,10 +292,9 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
             Next four (ms) ${samples.drop(1).joinToString { ms(it) }}
             Kernel hits ${session.cacheHits} · misses ${session.cacheMisses} · prebound ${session.prebindHits}
             Activation plan $activation
-            Process peak unavailable
             Before · ${before.summary()}
             After · ${after.summary()}
-        """.trimIndent()
+        """.trimIndent() + "\n" + memory.summary()
     }
 }
 
@@ -410,8 +410,11 @@ internal fun Models(lifecycle: Lifecycle) {
             val path = slot.open().absolutePath
             ensureActive()
             val before = if (measure) HostConditions(context, host) else null
+            val baseline = if (measure) ProcessMemory.read() else null
             Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement, admission = host).use { session ->
                 ensureActive()
+                val loaded = if (measure) ProcessMemory.read() else null
+                val memorySamples = if (measure) ArrayList<ProcessMemory>(5) else null
                 val evidence = session.preparationReport()
                 if (mode == Inspection.Placement) {
                     return@use Pair(evidence.summary, null)
@@ -428,6 +431,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     val outputs = session.run(tensors, names)
                     ensureActive()
                     if (measure) {
+                        memorySamples?.add(ProcessMemory.read())
                         val snapshot = session.diagnostics()
                         samples.add(checkNotNull(snapshot.lastRunNanoseconds))
                         last = snapshot
@@ -435,7 +439,8 @@ internal fun Models(lifecycle: Lifecycle) {
                     if (index == count - 1) text = "${evidence.routeSummary}\n${preview(outputs)}"
                 }
                 Pair(text, last?.let {
-                    Measurement(it, samples, checkNotNull(before), HostConditions(context, host))
+                    Measurement(it, samples, checkNotNull(before), HostConditions(context, host),
+                        RunMemory(checkNotNull(baseline), checkNotNull(loaded), checkNotNull(memorySamples)))
                 })
             }
         }
