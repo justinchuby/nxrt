@@ -5,6 +5,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RunMetricsTest {
+    @Test fun hostConditionsCoverBothSessions() {
+        val base = HostConditions(2, false, "none")
+        val reduced = HostConditions(1, true, "critical")
+        val missing = base.copy(thermal = "unavailable")
+        assertEquals("matched", base.assessment(listOf(base, base, base)))
+        assertEquals("grantChanged", base.assessment(listOf(base, reduced, base)))
+        assertEquals("thermalChanged", base.assessment(listOf(base, base, base.copy(thermal = "severe"))))
+        assertEquals("powerChanged", base.assessment(listOf(base.copy(lowPower = true))))
+        assertEquals("incomplete", missing.assessment(listOf(missing)))
+        assertEquals("incomplete", base.assessment(listOf(base, base, missing)))
+    }
+
     @Test fun unavailablePlanIsDistinctFromZero() {
         val sample = ProcessMemory(null, null)
         val memory = RunMemory(sample, sample, listOf(sample))

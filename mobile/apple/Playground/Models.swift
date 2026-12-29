@@ -233,27 +233,6 @@ private func label(_ port: ModelPort) -> String {
   return "\(port.name) · \(type) · \(shape)"
 }
 
-// A fixed-size, explicitly requested comparison. No URL, names, shapes or values.
-private struct HostConditions: Encodable {
-  let callLimit: UInt32
-  let lowPower: Bool
-  let thermal: String
-
-  init(_ host: HostAdmission) throws {
-    callLimit = try host.snapshot().limit
-    lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-    switch ProcessInfo.processInfo.thermalState {
-    case .nominal: thermal = "nominal"
-    case .fair: thermal = "fair"
-    case .serious: thermal = "serious"
-    case .critical: thermal = "critical"
-    @unknown default: thermal = "unavailable"
-    }
-  }
-
-  var summary: String { "\(thermal) · low power \(lowPower ? "on" : "off") · call limit \(callLimit)" }
-}
-
 // Only identify the public fixture. Never export a digest of user content.
 private struct Replay: Encodable {
   let recipe: String
@@ -282,7 +261,8 @@ private struct Replay: Encodable {
 }
 
 private struct Measurement: Encodable {
-  let schema = "nxrt.mobile.run.v6"
+  let schema = "nxrt.mobile.run.v7"
+  let conditionCheck: String
   let requestedPlacement: String
   let cpuReference: CPUReference?
   let replay: Replay?
@@ -309,6 +289,13 @@ private struct Measurement: Encodable {
     let tail = warm.p95Nanoseconds.map { " · p95 \(ms($0))" } ?? ""
     let activation = session.plannedActivationBytes.map { "Activation plan · \($0) bytes" }
       ?? "Use Estimate activations for a separate run."
+    let check = switch conditionCheck {
+    case "matched": "Host samples match"
+    case "incomplete": "Thermal data unavailable. Timing conditions are uncertain."
+    case "grantChanged": "Call limit changed. Repeat with a stable grant before comparing timings."
+    default: "Power or thermal state changed. Repeat before comparing timings."
+    }
+    let cpu = cpuReference.map { "\nCPU before · " + $0.before.summary + "\nCPU after · " + $0.after.summary } ?? ""
     return """
     \(route) · \(session.successfulRuns) runs
     Environment \(environment) · \(pageSizeBytes) B pages
@@ -319,7 +306,8 @@ private struct Measurement: Encodable {
     \(activation)
     \(memory.summary)
     Before · \(before.summary)
-    After · \(after.summary)
+    After · \(after.summary)\(cpu)
+    \(check)
     """ + (replay.map { "\nReplay · " + $0.recipe } ?? "") + (cpuReference.map { "\n" + $0.summary } ?? "")
   }
 }
@@ -1060,9 +1048,10 @@ struct Models: View {
                                                      inputs: inputs, names: names, candidate: outputs, count: count)
         } else { reference = nil }
         try Task.checkCancellation()
+        let check = before.assessment(against: [after] + (reference.map { [$0.before, $0.after] } ?? []))
         report = Measurement(
-          requestedPlacement: choice.rawValue, cpuReference: reference,
-          replay: reference != nil && defaults && (choice == .automatic || choice == .cpu)
+          conditionCheck: check, requestedPlacement: choice.rawValue, cpuReference: reference,
+          replay: check != "grantChanged" && reference != nil && defaults && (choice == .automatic || choice == .cpu)
             ? Replay(path, limit: graphLimit, inputs: inputs, names: names) : nil,
           osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
           samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,

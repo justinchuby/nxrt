@@ -136,13 +136,29 @@ internal class StreamTiming {
     }
 }
 
+internal data class HostConditions(val callLimit: Int, val lowPower: Boolean, val thermal: String) {
+    // Equal endpoints cannot rule out intermediate throttling.
+    fun assessment(others: List<HostConditions>): String = when {
+        others.any { it.callLimit != callLimit } -> "grantChanged"
+        others.any { it.lowPower != lowPower } -> "powerChanged"
+        thermal == "unavailable" || others.any { it.thermal == "unavailable" } -> "incomplete"
+        others.any { it.thermal != thermal } -> "thermalChanged"
+        else -> "matched"
+    }
+
+    fun json() = JSONObject().put("callLimit", callLimit).put("lowPower", lowPower).put("thermal", thermal)
+    fun summary() = "$thermal · low power ${if (lowPower) "on" else "off"} · call limit $callLimit"
+}
+
 /** Compare the final invocation. Never persist names, error text or tensor contents. */
 internal class CpuReference private constructor(
+    val before: HostConditions, val after: HostConditions,
     private val samples: List<Long>, private val load: Long, private val comparedBytes: Long, private val agrees: Boolean
 ) {
     private val warm = WarmLatency(samples)
 
-    fun json() = JSONObject().put("samplesNanoseconds", JSONArray(samples)).put("warm", warm.json())
+    fun json() = JSONObject().put("before", before.json()).put("after", after.json())
+        .put("samplesNanoseconds", JSONArray(samples)).put("warm", warm.json())
         .put("loadNanoseconds", load).put("comparedBytes", comparedBytes).put("agrees", agrees)
 
     fun summary(): String {
@@ -168,12 +184,14 @@ internal class CpuReference private constructor(
         }
 
         fun measure(path: String, limit: Long, host: HostAdmission, inputs: Map<String, Tensor>, names: List<String>,
-                    candidate: Map<String, Tensor>, count: Int, checkCancelled: () -> Unit): CpuReference {
+                    candidate: Map<String, Tensor>, count: Int, conditions: () -> HostConditions,
+                    checkCancelled: () -> Unit): CpuReference {
             val bytes = candidate.values.sumOf { it.data.size.toLong() }
             require(bytes <= 16 * 1024 * 1024) {
                 "Comparison retains up to 16 MiB of outputs. Try a smaller input or measure one session."
             }
             checkCancelled()
+            val before = conditions()
             return Session.open(path, diagnostics = true, maxLoadBytes = limit,
                 placement = PlacementPolicy.Require(ExecutionDevice.CPU), admission = host).use { cpu ->
                 val samples = mutableListOf<Long>()
@@ -195,7 +213,7 @@ internal class CpuReference private constructor(
                     }
                 }
                 checkCancelled()
-                CpuReference(samples, load, bytes, agrees)
+                CpuReference(before, conditions(), samples, load, bytes, agrees)
             }
         }
     }

@@ -1,6 +1,11 @@
 {
-  "schema": "nxrt.mobile.run.v6",
+  "schema": "nxrt.mobile.run.v7",
   "requestedPlacement": "Automatic",
   "before": {"callLimit": 2},
+  "after": {"callLimit": 2},
+  "cpuReference": {
+    "before": {"callLimit": 2},
+    "after": {"callLimit": 2}
+  },
   "replay": {"recipe": "external-zero-v1", "maxLoadBytes": 268435456}
 }
