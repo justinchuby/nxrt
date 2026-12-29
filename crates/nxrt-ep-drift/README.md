@@ -167,6 +167,12 @@ includes single-token causal decoding with history. Above 256 elements,
 the grid uses at most 1024 partials to stay within the same scratch budget.
 Local windows skip this split. The merge can change rounding slightly.
 
+With 512-wide FP16 or BF16 query and value heads, the SIMD row kernel
+can accumulate the full head in one pass. This avoids repeating the dot
+products and softmax for the second half. It requires at least 256 queries,
+256 keys and 4096 query rows across batches and heads, with no local window.
+The kernel reads two keys at a time and preserves their reduction order.
+
 For dense, unmasked FP16 and BF16 attention on Metal 4, a SIMD group
 can stream blocks of 32 keys across eight queries. Both matrix products
 accumulate in FP32. The blockwise softmax changes reduction order, so
