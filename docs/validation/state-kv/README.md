@@ -2271,7 +2271,7 @@ python3 .github/scripts/verify_hotpath_invariants.py
   of nine samples for each of two window tail policies. The native schema
   currently covers bounded append and attention.
 - The [page tests](../../../crates/nxrt-engine/tests/state_kv_pages.rs)
-  check unchanged full-page identities and a distinct partial tail, two
+  check unchanged full-page identities and a private tail on conflict, two
   readers per append, a zero delta in the flat GQA present allocation
   counter and cleanup after a missing prefix or lease refusal. This counter
   only covers the flat GQA allocator. Page metadata, tail copies, attention
@@ -2311,15 +2311,29 @@ successor.
 
 With two query heads sharing one FP32 KV head, widths two and 16 rows
 per page, each head borrows all P+1 pairs and one selected pair. One
-pair occupies 16 bytes. Only a partial tail incurs a page copy.
+pair occupies 16 bytes. With no competing writer, only crossing a full
+page boundary requires a checkout.
 
 |Prior rows P|Logical bytes borrowed|Page checkouts|COW pages|
 |---:|---:|---:|---:|
-|32,767|1,048,608|1|1|
+|32,767|1,048,608|0|0|
 |32,768|1,048,640|1|0|
-|32,769|1,048,672|1|1|
+|32,769|1,048,672|0|0|
 
-The test verifies shared page counts, unchanged peak page-store bytes,
+Previously the two partial tails each required a 256-byte copy. This
+saves 512 bytes of page copies across these three calls. The attention
+reads above still occur. These counters measure traffic separately from
+latency.
+
+The [eight-branch test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+keeps the 32,767-row parent and all eight successors alive. The first
+writer shares the last page with the shorter parent. Seven conflicts
+copy seven pages (1,792 bytes). The nine references span 2,055 unique
+pages, of which 2,048 are shared. The test exports each branch after
+the last write to verify isolation, then releases all pages. See
+[how to run it](../../genai/WORKFLOW_CHECKPOINTS.md#budget-for-concurrent-branches).
+
+The single-history test verifies shared page counts, unchanged peak page-store bytes,
 zero migration or rollback snapshots and zero internal imports or exports.
 The calling thread's largest Rust allocation request must stay below one
 old K field (8P bytes). After first use, the sum of requests must also

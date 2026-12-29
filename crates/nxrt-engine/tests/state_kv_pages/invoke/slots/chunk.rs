@@ -180,7 +180,7 @@ fn write_only_chunks_append_without_reading_or_exporting_a_prefix() -> anyhow::R
     assert!(!session.has_tensor_projection());
     assert_eq!(counts.calls(), (2, 0, 2));
     assert_eq!(store.invocation_bytes_read(), 0);
-    assert_eq!(store.live_page_counts()?, (6, 2));
+    assert_eq!(store.live_page_counts()?, (5, 3));
     let [ak, av] = out.state("a_out")?.export()?;
     assert_eq!(
         ak.to_vec_f32(),

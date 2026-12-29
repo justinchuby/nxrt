@@ -365,10 +365,10 @@ fn retained_versions_cross_sessions_and_branch_without_a_manifest() -> anyhow::R
     assert_eq!(b.tensor("context")?.to_vec_f32(), [4., 8., 4., 8.]);
     let child = step(&mut decode, b.state("next")?, 4.)?;
     assert_eq!(child.state("next")?.history()?.length, 3);
-    assert_eq!(store.live_page_counts()?, (4, 1));
+    assert_eq!(store.live_page_counts()?, (3, 2));
     let error = step(&mut decode, child.state("next")?, 9.).err().unwrap();
     assert!(error.to_string().contains("capacity"), "{error}");
-    assert_eq!(store.live_page_counts()?, (4, 1));
+    assert_eq!(store.live_page_counts()?, (3, 2));
     let mut other = session(
         g.clone(),
         cpu()?,
@@ -735,7 +735,7 @@ fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Resu
 
 #[test]
 fn fixed_prefill_hands_shared_pages_to_a_one_row_session() -> anyhow::Result<()> {
-    let store = limited_pool(4, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
+    let store = limited_pool(3, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(store.clone()));
     let mut prefill = session(row_graph(Some(3))?, cpu()?, &owner)?;
@@ -747,7 +747,7 @@ fn fixed_prefill_hands_shared_pages_to_a_one_row_session() -> anyhow::Result<()>
     let left = chunk(&mut decode, &prefix, 1, 18.)?;
     let right = chunk(&mut decode, &prefix, 1, 42.)?;
     assert_eq!(counts.calls(), (1, 0, 3));
-    assert_eq!(store.live_page_counts()?, (4, 1));
+    assert_eq!(store.live_page_counts()?, (3, 2));
     // Uniform scores. Head zero sees [0,3,6,18] or [0,3,6,42].
     assert_eq!(left.tensor("y")?.to_vec_f32()[0], 6.75);
     assert_eq!(right.tensor("y")?.to_vec_f32()[0], 12.75);
@@ -976,15 +976,27 @@ fn one_page() -> anyhow::Result<PagedKvStore> {
 }
 
 fn limited_pool(pages: usize, layer: nxrt_kv::LayerTensorConfig) -> anyhow::Result<PagedKvStore> {
+    bounded_pages(2, pages, layer)
+}
+
+fn one_row_pool() -> anyhow::Result<PagedKvStore> {
+    bounded_pages(1, 1, nxrt_kv::LayerTensorConfig::new(1, 2))
+}
+
+fn bounded_pages(
+    rows: usize,
+    pages: usize,
+    layer: nxrt_kv::LayerTensorConfig,
+) -> anyhow::Result<PagedKvStore> {
     use nxrt_kv::{KvQuantConfig, PageTable};
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
     let layers = vec![layer];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
-    let bytes = PageTable::planned_pool_bytes(2, pages, &layers, Some(&quant));
+    let bytes = PageTable::planned_pool_bytes(rows, pages, &layers, Some(&quant));
     let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
     let cache = PagedKvCache::new_leased(
-        2,
+        rows,
         quant,
         layers,
         pages,
@@ -1023,11 +1035,25 @@ fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::R
     let empty = s.empty("kv_tensor_0")?;
     let first = step(&mut s, &empty, 2.)?;
     let prefix = first.state("next")?;
+    // The first child fits without another page. A conflicting sibling
+    // must fail instead of overwriting it or switching execution paths.
+    let child = step(&mut s, prefix, 9.)?;
     assert!(step(&mut s, prefix, 1.).is_err());
+    assert_eq!(
+        child.state("next")?.export()?[1].to_vec_f32(),
+        [2., 4., 9., 18.]
+    );
+    drop(child);
     assert!(!s.has_tensor_projection());
     assert_eq!(prefix.export()?[1].to_vec_f32(), [2., 4.]);
     assert_eq!(store.live_page_counts()?, (1, 0));
-    drop(first);
+    // Retiring the longer branch makes the tail reusable on retry.
+    let retry = step(&mut s, prefix, 1.)?;
+    assert_eq!(
+        retry.state("next")?.export()?[1].to_vec_f32(),
+        [2., 4., 1., 2.]
+    );
+    drop((retry, first));
     let pair = [
         Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?,
         Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?,

@@ -189,7 +189,9 @@ impl TokenAppend<'_> {
             .pages
             .get_mut(&self.page)
             .ok_or(KvError::PageNotFound(self.page))?;
-        page.filled = page.filled.max(self.offset + 1);
+        // Either the page is private (discard any copied suffix) or we
+        // reserved exactly its first unused row under the write loan.
+        page.filled = self.offset + 1;
         table.touch(self.page);
         table.set_sequence_len(self.seq, self.position + 1);
         self.finished = true;
@@ -200,7 +202,7 @@ impl TokenAppend<'_> {
 impl Drop for TokenAppend<'_> {
     fn drop(&mut self) {
         if self.finished || self.old == Some(self.page) {
-            // Writes to an unshared tail were outside the committed length.
+            // In-place writes were outside every committed length.
             return;
         }
         let table = &mut self.cache.page_table;
@@ -370,6 +372,25 @@ impl PagedKvCache {
     /// Reserve once for a sequential stack of dependent layers. A dropped
     /// reservation releases any new page and restores a shared tail.
     pub fn begin_token(&mut self, seq: SequenceId) -> Result<TokenAppend<'_>, KvError> {
+        self.reserve_token(seq, false)
+    }
+
+    /// Append for an owner whose readers observe only logical sequence rows.
+    /// The first writer may fill unused space beyond every shared prefix.
+    /// Every reader must respect its own length, including after a dropped
+    /// reservation. All branches must initialize every layer before
+    /// publishing a row. Keep the entire pool on [Self::begin_token] if
+    /// consumers use physical snapshots, whole-page replicas, count-only
+    /// advances or page identity as a cache key for unused rows.
+    pub fn begin_row_append(&mut self, seq: SequenceId) -> Result<TokenAppend<'_>, KvError> {
+        self.reserve_token(seq, true)
+    }
+
+    fn reserve_token(
+        &mut self,
+        seq: SequenceId,
+        share_tail: bool,
+    ) -> Result<TokenAppend<'_>, KvError> {
         if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
@@ -387,7 +408,10 @@ impl PagedKvCache {
             .get_sequence(seq)
             .and_then(|pages| pages.get(index))
             .copied();
-        let page = self.ensure_page_for_write(seq, index)?;
+        // The exclusive cache borrow lasts through finish. A sibling that
+        // has already advanced makes filled larger than this offset, even
+        // after a shorter fork or rewind. A new page still needs admission.
+        let page = self.ensure_page_for_write(seq, index, share_tail.then_some(offset))?;
         let token = TokenAppend {
             cache: self,
             seq,
@@ -450,7 +474,7 @@ impl PagedKvCache {
         let retained_position = self.buffer_index(seq, position)?;
         let page_index = retained_position / self.page_table.page_size;
         let token_offset = retained_position % self.page_table.page_size;
-        let page_id = self.ensure_page_for_write(seq, page_index)?;
+        let page_id = self.ensure_page_for_write(seq, page_index, None)?;
         self.page_table.promote_to_hot(page_id)?;
 
         {
@@ -763,6 +787,7 @@ impl PagedKvCache {
         &mut self,
         seq: SequenceId,
         page_index: usize,
+        append_offset: Option<usize>,
     ) -> Result<PageId, KvError> {
         let current_pages = self
             .page_table
@@ -770,14 +795,12 @@ impl PagedKvCache {
             .ok_or(KvError::SequenceNotFound(seq))?;
 
         if let Some(&page_id) = current_pages.get(page_index) {
-            let is_shared = self
+            let page = self
                 .page_table
                 .pages
                 .get(&page_id)
-                .ok_or(KvError::PageNotFound(page_id))?
-                .ref_count
-                > 1;
-            if !is_shared {
+                .ok_or(KvError::PageNotFound(page_id))?;
+            if page.ref_count == 1 || append_offset == Some(page.filled) {
                 self.page_table.promote_to_hot(page_id)?;
                 return Ok(page_id);
             }
@@ -1123,6 +1146,20 @@ impl KvCacheOps for PagedKvCache {
                 return Err(KvError::PageRetainFailed { seq: source, page });
             }
         }
+        // A discarded longer branch can leave a stale high-water mark.
+        // Once the pending fork and its source are the only references at
+        // the same cut, the unused suffix is available for a fresh attempt.
+        let tail = retained % page_size;
+        if tail != 0
+            && self.page_table.sequence_len(source) == Some(position)
+            && let Some(page) = child_pages
+                .last()
+                .and_then(|id| self.page_table.pages.get_mut(id))
+            && page.ref_count == 2
+            && page.filled > tail
+        {
+            page.filled = tail;
+        }
         let new_seq = self.create_sequence();
         self.page_table.set_sequence_start(new_seq, retained_start);
         self.page_table.set_sequence_sink_len(new_seq, sink);
@@ -1149,7 +1186,7 @@ impl KvCacheOps for PagedKvCache {
             let retained_position = self.buffer_index(seq, position)?;
             let page_index = retained_position / page_size;
             let token_offset = retained_position % page_size;
-            let page_id = self.ensure_page_for_write(seq, page_index)?;
+            let page_id = self.ensure_page_for_write(seq, page_index, None)?;
             self.page_table.promote_to_hot(page_id)?;
             if let Some(page) = self.page_table.pages.get_mut(&page_id) {
                 page.filled = page.filled.max(token_offset + 1);
@@ -1605,6 +1642,71 @@ mod tests {
             LayerTensorConfig::with_widths(2, 3, 5),
             LayerTensorConfig::with_widths(3, 4, 2),
         ]
+    }
+
+    #[test]
+    fn logical_tail_appends_share_unused_rows_and_split_on_conflict() -> Result<(), KvError> {
+        let configs = asymmetric_layers();
+        let mut cache =
+            PagedKvCache::new_with_layer_tensor_configs(4, KvDType::F32, configs.clone(), 3);
+        let meter = Arc::new(crate::KvTelemetry::default());
+        cache.page_table.attach_telemetry(meter.clone());
+        let parent = cache.create_sequence();
+        let first = hetero_token(&configs, 0);
+        let next = hetero_token(&configs, 1);
+        let other = hetero_token(&configs, 2);
+        cache.append_token_kv(parent, &borrowed_layers(&first))?;
+        let seed = cache.materialize_sequence(parent)?;
+        let child = cache.fork(parent, 1)?;
+        let sibling = cache.fork(parent, 1)?;
+        let mut partial = cache.begin_row_append(child)?;
+        partial.append_layer(borrowed_layers(&other).remove(0))?;
+        assert!(partial.finish().is_err());
+        assert_eq!(cache.materialize_sequence(child)?, seed);
+        let append = |cache: &mut PagedKvCache, seq, data: &[_]| -> Result<(), KvError> {
+            let mut token = cache.begin_row_append(seq)?;
+            for layer in borrowed_layers(data) {
+                token.append_layer(layer)?;
+            }
+            token.finish()
+        };
+        append(&mut cache, child, &next)?;
+        append(&mut cache, child, &other)?;
+        assert_eq!(cache.page_table.live_page_counts(), (1, 1));
+        assert_eq!(meter.page_traffic().cow_bytes, 0);
+        assert!(cache.head_token_row(parent, 0, KvKind::Key, 0, 1).is_err());
+        let advanced = cache.materialize_sequence(child)?;
+        append(&mut cache, sibling, &other)?;
+        let branch = cache.fork(sibling, 2)?;
+        append(&mut cache, branch, &next)?;
+        assert_eq!(meter.page_traffic().cow_pages, 1);
+        assert_eq!(
+            meter.page_traffic().cow_bytes,
+            cache.page_table.bytes_per_page()
+        );
+        assert_eq!(cache.materialize_sequence(child)?, advanced);
+        assert_eq!(cache.materialize_sequence(parent)?, seed);
+        assert_eq!(
+            cache
+                .head_token_row(sibling, 0, KvKind::Key, 0, 1)?
+                .unwrap(),
+            &other[0].0[..3]
+        );
+        assert_eq!(
+            cache.head_token_row(branch, 0, KvKind::Key, 0, 2)?.unwrap(),
+            &next[0].0[..3]
+        );
+        // Rewinding with the longer pin alive never exposes its rows for reuse.
+        cache.rewind_to(branch, 1)?;
+        append(&mut cache, branch, &first)?;
+        assert_eq!(meter.page_traffic().cow_pages, 2);
+        assert_eq!(
+            cache
+                .head_token_row(sibling, 0, KvKind::Key, 0, 1)?
+                .unwrap(),
+            &other[0].0[..3]
+        );
+        Ok(())
     }
 
     #[test]

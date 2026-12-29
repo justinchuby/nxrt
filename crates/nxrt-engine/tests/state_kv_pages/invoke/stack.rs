@@ -508,7 +508,7 @@ fn dependent_rows_and_chunks_match_dense_across_calls() -> anyhow::Result<()> {
 fn last_store_failure_releases_all_private_layers_without_retry() -> anyhow::Result<()> {
     let counts = Arc::new(StoreCounts::default());
     let first = pool(8)?;
-    let last = one_page()?;
+    let last = one_row_pool()?;
     let session = open(
         KvOwner::with_store(8.try_into()?, counts.observe(first.clone())),
         KvOwner::with_store(8.try_into()?, counts.observe(last.clone())),
