@@ -27027,17 +27027,26 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
     }
 
     // 3. Large finite FP32 activation (>65504) with FP16 weights must stay finite (not overflow to inf).
-    {
-        let (oc, ic, kd, kh, kw) = (4usize, 4usize, 1usize, 1usize, 3usize);
-        let (id, ih, iw) = (1usize, 1usize, 34usize);
-        let (od, oh, ow) = (1usize, 1usize, 32usize);
-        let x_vals = vec![70_000.0f32; ic * id * ih * iw];
+    for (dtype, ic, oc, ih, iw, pad) in [
+        (DataType::Float16, 4usize, 4usize, 1usize, 34usize, 0usize),
+        (DataType::Float16, 32, 64, 5, 40, 1),
+        (DataType::BFloat16, 32, 64, 5, 64, 1),
+    ] {
+        let (kd, kh, kw) = (1usize, 1 + 2 * pad, 3usize);
+        let (id, od, oh, ow) = (1usize, 1usize, ih, iw + 2 * pad - 2);
+        let x_vals: Vec<f32> = (0..ic * ih * iw)
+            .map(|i| 70_000.0 + (i % 251) as f32 * 0.125)
+            .collect();
         let mut w_raw = vec![0.0f32; oc * ic * kd * kh * kw];
-        w_raw[0] = 1.0;
+        // Alternate opposite corners so the result exercises both halos.
+        for o in 0..oc {
+            let tap = if pad == 1 && o % 2 == 1 { 8 } else { 0 };
+            w_raw[(o * ic + o % ic) * kh * kw + tap] = 1.;
+        }
         let mut g = Graph::new();
         g.set_opset_import(String::new(), 24);
         let x = g.create_named_value("x", DataType::Float32, static_shape([1, ic, id, ih, iw]));
-        let wh = g.create_named_value("w_h", DataType::Float16, static_shape([oc, ic, kd, kh, kw]));
+        let wh = g.create_named_value("w_h", dtype, static_shape([oc, ic, kd, kh, kw]));
         let wf = g.create_value(DataType::Float32, static_shape([oc, ic, kd, kh, kw]));
         let y = g.create_named_value("y", DataType::Float32, static_shape([1, oc, od, oh, ow]));
         g.add_input(x);
@@ -27045,9 +27054,9 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
         g.set_initializer(
             wh,
             WeightRef::Inline(Arc::new(TensorData::from_raw(
-                DataType::Float16,
+                dtype,
                 vec![oc, ic, kd, kh, kw],
-                to_half_bytes(DataType::Float16, &w_raw),
+                to_half_bytes(dtype, &w_raw),
             ))),
         );
         let mut cast = Node::new(NodeId(0), "Cast", vec![Some(wh)], vec![wf]);
@@ -27057,8 +27066,10 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
         );
         g.insert_node(cast);
         let mut conv = Node::new(NodeId(1), "Conv", vec![Some(x), Some(wf)], vec![y]);
-        conv.attributes
-            .insert("pads".into(), Attribute::Ints(vec![0, 0, 0, 0, 0, 0]));
+        conv.attributes.insert(
+            "pads".into(),
+            Attribute::Ints(vec![0, pad as i64, pad as i64, 0, pad as i64, pad as i64]),
+        );
         g.insert_node(conv);
         let mut session = InferenceSession::builder()
             .model_graph(g, Arc::new(Default::default()))
@@ -27066,11 +27077,25 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
             .build()?;
         let out = session.run(&[("x", &Tensor::from_f32(&[1, ic, id, ih, iw], &x_vals)?)])?;
         let got = out[0].to_vec_f32();
-        assert!(
-            got[0].is_finite() && (got[0] - 70_000.0).abs() < 1.0,
-            "FP16-weight HalfConv3d must keep finite FP32 activation 70000.0, got {}",
-            got[0]
-        );
+        for o in 0..oc {
+            for y in 0..oh {
+                for x in 0..ow {
+                    let offset = if o % 2 == 0 { 0 } else { 2 * pad };
+                    let expected =
+                        match ((y + offset).checked_sub(pad), (x + offset).checked_sub(pad)) {
+                            (Some(r), Some(c)) if r < ih && c < iw => {
+                                x_vals[(o % ic * ih + r) * iw + c]
+                            }
+                            _ => 0.,
+                        };
+                    assert_eq!(
+                        got[(o * oh + y) * ow + x],
+                        expected,
+                        "{dtype:?} at {o},{y},{x}"
+                    );
+                }
+            }
+        }
     }
 
     // 4. Whole-graph 1D Conv (dilated k=7 + bias, pointwise k=1 + optional None bias)
@@ -27161,10 +27186,19 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
             .model_graph(g, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
+        // The outer graph retains the original nodes for export. Inspect
+        // the compiled program to verify fusion across the entire chain.
+        let compiled = gpu_sess
+            .whole_native_graph()
+            .context("expected one native region")?;
         assert_eq!(
-            gpu_sess.graph().nodes().len(),
-            1,
-            "1D ConvTranspose + dilated Conv1d + pointwise Conv1d must compile into one whole-graph Drift partition"
+            compiled
+                .nodes()
+                .values()
+                .map(|n| n.op_type.as_str())
+                .collect::<Vec<_>>(),
+            ["NativePluginFused"],
+            "ConvTranspose, dilated Conv and pointwise Conv must fuse together"
         );
         let x_t = Tensor::from_f32(&[1, ic, l0], &x_vals)?;
         let cpu_t = &cpu_sess.run(&[("x", &x_t)])?[0];

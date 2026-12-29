@@ -431,6 +431,53 @@ fn fp32_window_sharing_requires_complete_output_tile_pairs() {
 }
 
 #[test]
+fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
+    use nxrt_ir::DataType;
+    for (dtype, bank) in [(DataType::Float16, "half"), (DataType::BFloat16, "bfloat")] {
+        for (batch, width, sharing, tensor_ops, expected) in [
+            (1, 40, true, true, true),
+            (2, 64, true, true, true),
+            (1, 36, true, true, false),
+            (1, 64, false, true, false),
+            (1, 64, true, false, false),
+        ] {
+            let shape = [1, 5, width];
+            let p = build_conv3d_half_program(
+                true,
+                tensor_ops,
+                sharing,
+                batch,
+                32,
+                None,
+                dtype,
+                false,
+                shape,
+                [1, 3, 3],
+                shape,
+                [1; 3],
+                [1; 3],
+                [0, 1, 1],
+                64,
+            );
+            assert!(!p.direct);
+            assert_eq!(p.code.contains("mpp::tensor_ops::matmul2d"), expected);
+            if expected {
+                assert!(p.code.contains("threadgroup float4 X[16][9][8]"));
+                assert!(
+                    p.code
+                        .contains(&format!("using Bank = tensor<device {bank},"))
+                );
+                let tiles = (5 * (width / 8) + 3) / 4;
+                assert_eq!(
+                    p.workgroup.unwrap().0,
+                    [128, batch * tiles, if batch * tiles >= 8 { 1 } else { 2 }]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fp32_staging_reads_complete_padded_tiles_only() {
     for (iw, ow, pad, aligned) in [
         (32, 32, 1, true),
@@ -994,13 +1041,13 @@ pub(super) fn build_conv3d_half_program(
     // Stage eight pixels and their immediate neighbors per fragment.
     // Full 32-pixel tiles share one row. Narrow tiles span two or four
     // complete rows so all lanes reach the same barriers.
-    let same_window = packed_input
-        && supports_tensor_ops
+    let same_window = supports_tensor_ops
         && ow == iw
         && oh == ih
         && [kh, kw] == [3, 3]
         && [sh, sw, dh, dw, pt, pl] == [1; 6];
-    let fragment_halos = same_window
+    let fragment_halos = packed_input
+        && same_window
         && (matches!(ow, 8 | 16) || (ow >= 32 && ow % 32 == 0))
         && (ow >= 32 || oh % (32 / ow) == 0);
     let tile_rows = if fragment_halos && ow < 32 {
@@ -1010,8 +1057,14 @@ pub(super) fn build_conv3d_half_program(
     };
     let x_tiles = if pair_rows { 1 } else { (ow + 31) / 32 };
     let y_tiles_per_d = if pair_rows { oh / 2 } else { oh / tile_rows };
-    let direct_filter =
-        sharing && same_window && ic % 32 == 0 && oc % 32 == 0 && [id, od, kd, pd] == [1, 1, 1, 0];
+    // FP32 ports use vector reads through the backend layout. Require
+    // complete eight-pixel fragments on that path.
+    let direct_filter = sharing
+        && same_window
+        && (packed_input || ow % 8 == 0)
+        && ic % 32 == 0
+        && oc % 32 == 0
+        && [id, od, kd, pd] == [1, 1, 1, 0];
     // Each fragment covers up to eight pixels without crossing a row.
     // Four fragments form one matrix tile, including incomplete final rows.
     let fragments = (ow + 7) / 8;
@@ -1205,7 +1258,13 @@ MAIN_FUNCTION($0) {{
         && iw == ow
         && ow % 32 == 0
         && ic >= 32;
-    let pair_tiles = aligned_float || direct_filter || (sharing && fragment_halos);
+    // A 144 x 32 activation tile takes 18 KiB in FP32. Two exceed
+    // the workgroup budget. The packed path fits twice as many pixels.
+    let pair_tiles = if direct_filter {
+        packed_input
+    } else {
+        aligned_float || (sharing && fragment_halos)
+    };
     let batch_parts = if pair_tiles && batch % 2 == 0 { 2 } else { 1 };
     let spatial_parts = if pair_tiles && batch_parts == 1 && plane_tiles % 2 == 0 {
         2
@@ -1221,7 +1280,7 @@ MAIN_FUNCTION($0) {{
     } else {
         String::new()
     };
-    let repair_pixel = if direct_filter && !direct {
+    let repair_pixel = if direct_filter && packed_input && !direct {
         format!(
             "float(reinterpret_cast<device const {sram_ty}*>(args.src.GetHandle())[((b * {ic} + ic_w) * {ih} + src_row) * {iw} + ix])"
         )
@@ -1300,7 +1359,26 @@ MAIN_FUNCTION($0) {{
 
         // A row may end inside a vector. Use scalar addresses for such rows
         // so padding never aliases the next channel or row.
-        let (pixel_ty, load_pixels, store0, store1) = if direct {
+        let bank_ty = if weight_dtype == DataType::Float16 {
+            "half"
+        } else {
+            "bfloat"
+        };
+        let (pixel_ty, load_pixels, store0, store1) = if !packed_input {
+            (
+                "float4".to_owned(),
+                format!(
+                    r#"
+        float4 a = valid ? args.src.Read(iy, ic0 + channel, s0, b) : float4(0);
+        float4 z = valid ? args.src.Read(iy, ic0 + channel, s0 + 1, b) : float4(0);
+        float left = valid && s0 > 0 ? args.src.Read(iy, ic0 + channel, s0 - 1, b).w : 0.0f;
+        float right = valid && s0 + 2 < {src_slices} ? args.src.Read(iy, ic0 + channel, s0 + 2, b).x : 0.0f;
+"#
+                ),
+                store0,
+                store1,
+            )
+        } else if direct {
             (
                 format!("{sram_ty}4"),
                 format!(
@@ -1373,8 +1451,8 @@ MAIN_FUNCTION($0) {{
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
   device const {pixel_ty}* x_ptr = reinterpret_cast<device const {pixel_ty}*>(args.src.GetHandle());
   alignas(16) threadgroup {sram_ty}4 X[16][9][{slices}];
-  using Bank = tensor<device {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
-  auto bank = Bank(reinterpret_cast<device {sram_ty}*>(args.weights.GetHandle()), dextents<int32_t, 2>({ic}*9, {oc}));
+  using Bank = tensor<device {bank_ty}, dextents<int32_t, 2>, tensor_inline>;
+  auto bank = Bank(reinterpret_cast<device {bank_ty}*>(args.weights.GetHandle()), dextents<int32_t, 2>({ic}*9, {oc}));
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto shape = dextents<int32_t, 2>({pixels}, {channels});
   mpp::tensor_ops::matmul2d<
@@ -1435,7 +1513,7 @@ MAIN_FUNCTION($0) {{
 "#
         );
         return Conv3dProgram {
-            direct: true,
+            direct: packed_input,
             code,
             output_shape,
             workgroup: Some(([128, pixel_groups, oc / channels], [128, 1, 1])),

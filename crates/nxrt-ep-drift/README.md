@@ -31,6 +31,12 @@ individual half elements from the original packed buffer.
 This changes reduction order, so results can differ from the scalar path.
 No transformed filter or full im2col buffer is required.
 
+For FP32 activations and FP16 or BF16 filters, the same 3×3 path
+requires widths divisible by eight. Each workgroup stages a single
+32-pixel FP32 tile (18 KiB) while reading filters in their original
+precision. Inputs, accumulators and outputs stay FP32. This preserves
+values beyond the FP16 range while changing the order of accumulation.
+
 For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
 kernel treats the dense spatial plane as one dimension. It needs at
 least eight pixels, input channels divisible by eight and output channels
