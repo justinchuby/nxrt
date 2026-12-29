@@ -81,14 +81,21 @@ pub(super) fn squeeze_prompt(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value>
     op.onnx("Squeeze", &[x.into(), Input::Ints(&[1])], &[])
 }
 
+pub(super) fn presence_gate(op: &mut OpBuilder<'_>, score: &Value) -> Result<(Value, Value)> {
+    op.memo_pair(score, b"spatial/pointer_gate".to_vec(), |op| {
+        let visible = op.onnx("Greater", &[score.into(), Input::F32(0.)], &[])?;
+        let gate = op.cast(&visible, FLOAT)?;
+        Ok((visible, gate))
+    })
+}
+
 fn apply_presence(
     op: &mut OpBuilder<'_>,
     pointer: &Value,
     score: &Value,
     absent: &Parameter,
 ) -> Result<Value> {
-    let visible = op.onnx("Greater", &[score.into(), Input::F32(0.)], &[])?;
-    let visible = op.cast(&visible, FLOAT)?;
+    let (_, visible) = presence_gate(op, score)?;
     let invisible = op.onnx("Sub", &[Input::F32(1.), (&visible).into()], &[])?;
     let absent = read_parameter(op, absent, FLOAT)?;
     let actual = op.mul(&visible, pointer)?;

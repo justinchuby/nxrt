@@ -1,9 +1,6 @@
 //! Fuse prompt-conditioned image memory with higher-resolution feature maps.
 
-use super::{
-    absolute_seq2seq::{additive_mask, key_visibility},
-    spatial_prompt_encoder::PromptAttention,
-};
+use super::{absolute_seq2seq::prompt_bias, spatial_prompt_encoder::PromptAttention};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -48,8 +45,14 @@ impl PromptPixelDecoder {
         let prompt = graph.input("prompt_features", FLOAT, vec![batch, tokens, width.into()])?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, tokens])?;
         let skips = self.skip_inputs(&mut graph, batch)?;
-        let [masks, semantic] =
-            self.forward(&mut graph.ops(), &image, queries, &prompt, &mask, &skips)?;
+        let [masks, semantic] = self.forward(
+            &mut graph.ops(),
+            (&image, None),
+            queries,
+            &prompt,
+            &mask,
+            &skips,
+        )?;
         graph.output("pred_masks", &masks)?;
         graph.output("semantic_seg", &semantic)?;
         graph.finish()
@@ -72,7 +75,7 @@ impl PromptPixelDecoder {
     pub(super) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
-        image: &Value,
+        (image, prepared): (&Value, Option<(&Value, &Value)>),
         queries: Value,
         prompt: &Value,
         mask: &Value,
@@ -85,11 +88,12 @@ impl PromptPixelDecoder {
             .ok_or_else(|| MobiusError::InvalidArgument(
                 "prompt pixel decoder requires an Int64 width divisible by eight and by the number of heads, and one skip per stage".into(),
             ))?;
-        let shape = op.shape(image)?;
-        let rows = op.reshape_to(image, &[0, -1, c])?;
+        let (shape, rows) = match prepared {
+            Some((shape, rows)) => (shape.clone(), rows.clone()),
+            None => (op.shape(image)?, op.reshape_to(image, &[0, -1, c])?),
+        };
         let query = self.prompt_norm.forward(op, rows.clone())?;
-        let keep = key_visibility(op, mask)?;
-        let bias = additive_mask(op, &keep)?;
+        let bias = prompt_bias(op, mask)?;
         let update = self.prompt_attention.forward(
             op,
             [&query, prompt, prompt],

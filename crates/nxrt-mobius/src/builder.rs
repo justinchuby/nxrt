@@ -601,6 +601,17 @@ impl crate::functional::EmbeddingOps for OpBuilder<'_> {
 }
 
 impl OpBuilder<'_> {
+    /// Single-output form of memo_pair. The key uses the same namespace.
+    pub(crate) fn memo_value(
+        &mut self,
+        input: &Value,
+        key: Vec<u8>,
+        build: impl FnOnce(&mut OpBuilder<'_>) -> Result<Value>,
+    ) -> Result<Value> {
+        self.memo_pair(input, key, |op| Ok((input.clone(), build(op)?)))
+            .map(|(_, value)| value)
+    }
+
     /// Look up or emit a pure, deterministic pair of graph values anchored on
     /// `input` and keyed by `key` (which must encode every additional parameter
     /// that affects the computed outputs).

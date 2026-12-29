@@ -71,21 +71,29 @@ impl TiledPatchStem {
             return op.add(&x, &pos);
         }
         let grid = op.reshape_to(&pos, &[1, s as i64, s as i64, hidden as i64])?;
-        let mut select = |x: &Value, extent: usize, axis| {
+        let mut indices = |extent: usize| {
             let seq = op.onnx(
                 "Range",
                 &[Input::I64(0), Input::I64(extent as i64), Input::I64(1)],
                 &[],
             )?;
-            let seq = op.onnx("Mod", &[(&seq).into(), Input::I64(s as i64)], &[])?;
+            op.onnx("Mod", &[(&seq).into(), Input::I64(s as i64)], &[])
+        };
+        let h = indices(height)?;
+        let w = if height == width {
+            h.clone()
+        } else {
+            indices(width)?
+        };
+        let mut select = |x: &Value, seq: &Value, axis| {
             op.onnx(
                 "Gather",
-                &[x.into(), (&seq).into()],
+                &[x.into(), seq.into()],
                 &[("axis", Attribute::Int(axis))],
             )
         };
-        let grid = select(&grid, height, 1)?;
-        let grid = select(&grid, width, 2)?;
+        let grid = select(&grid, &h, 1)?;
+        let grid = select(&grid, &w, 2)?;
         let pos = op.reshape_to(&grid, &[1, rows as i64, hidden as i64])?;
         op.add(&x, &pos)
     }

@@ -142,6 +142,7 @@ impl TwoWaySpatialAttention {
             None => tokens.clone(),
         };
         let mut query = tokens.clone();
+        let mut previous = None;
         let mut image = image.clone();
         for (i, layer) in self.layers.iter().enumerate() {
             [query, image] = op.with_scope(format!("layers/{i}"), |op| {
@@ -155,7 +156,10 @@ impl TwoWaySpatialAttention {
                         .self_attention
                         .forward(op, [&query, &query, &query], heads, None)?
                 } else {
-                    let positioned = op.add(&query, &tokens)?;
+                    let positioned = match previous.take() {
+                        Some(value) if guidance.target.is_none() => value,
+                        _ => op.add(&query, &tokens)?,
+                    };
                     let update = layer.self_attention.forward(
                         op,
                         [&positioned, &positioned, &query],
@@ -185,10 +189,12 @@ impl TwoWaySpatialAttention {
                         .forward(op, [&key, &positioned, &x], heads, None)?;
                 let image = op.add(&image, &update)?;
                 let image = layer.norms[3].forward(op, image)?;
+                previous = Some(positioned);
                 Ok([x, image])
             })?;
         }
-        let positioned = op.add(&query, &tokens)?;
+        let positioned =
+            previous.ok_or_else(|| MobiusError::InvalidArgument("missing two-way layer".into()))?;
         let key = op.add(&image, positions)?;
         let update = self
             .final_attention

@@ -61,10 +61,18 @@ impl BoxPromptEmbedding {
             )
         };
         let (cx, cy, bw, bh) = (axis(op, 0)?, axis(op, 1)?, axis(op, 2)?, axis(op, 3)?);
-        let h = dimension(op, vision, 2)?;
-        let w = dimension(op, vision, 3)?;
-        let h = op.cast(&h, DataType::Float32)?;
-        let w = op.cast(&w, DataType::Float32)?;
+        let extent = |op: &mut OpBuilder<'_>, axis: usize| {
+            if let Some(n) = op
+                .type_info(vision)?
+                .and_then(|ty| ty.shape.get(axis)?.as_const())
+            {
+                return op.literal_value(Input::F32(n as f32));
+            }
+            let length = dimension(op, vision, axis as i64)?;
+            op.cast(&length, DataType::Float32)
+        };
+        let h = extent(op, 2)?;
+        let w = extent(op, 3)?;
         let half_w = op.onnx("Mul", &[(&bw).into(), Input::F32(0.5)], &[])?;
         let half_h = op.onnx("Mul", &[(&bh).into(), Input::F32(0.5)], &[])?;
         let xmin = op.sub(&cx, &half_w)?;
@@ -89,7 +97,7 @@ impl BoxPromptEmbedding {
         let leading = op.shape(labels)?;
         let batch = op.onnx("Expand", &[(&batch).into(), (&leading).into()], &[])?;
         let batch = op.reshape_to(&batch, &[-1])?;
-        let vision = op.transpose(vision, &[0, 2, 3, 1])?;
+        let vision = super::spatial_feature_pyramid::channels_last(op, vision)?;
         let vision = self.vision_norm.forward(op, vision)?;
         let vision = op.transpose(&vision, &[0, 3, 1, 2])?;
         let patches = op.onnx(

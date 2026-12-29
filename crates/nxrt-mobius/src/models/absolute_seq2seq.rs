@@ -150,9 +150,24 @@ pub(crate) fn unsqueeze(op: &mut OpBuilder<'_>, value: &Value, axes: &[i64]) -> 
     op.onnx("Unsqueeze", &[value.into(), Input::Ints(axes)], &[])
 }
 
+pub(super) fn prompt_bias(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    op.memo_value(mask, b"spatial/prompt_bias".to_vec(), |op| {
+        let keep = key_visibility(op, mask)?;
+        additive_mask(op, &keep)
+    })
+}
+
+pub(super) fn boolean_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    op.memo_value(mask, b"mask/bool".to_vec(), |op| {
+        op.cast(mask, DataType::Bool)
+    })
+}
+
 pub(crate) fn key_visibility(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
-    let keep = op.cast(mask, DataType::Bool)?;
-    unsqueeze(op, &keep, &[1, 2])
+    let keep = boolean_mask(op, mask)?;
+    op.memo_value(&keep, b"mask/key_visibility".to_vec(), |op| {
+        unsqueeze(op, &keep, &[1, 2])
+    })
 }
 
 pub(crate) fn causal_visibility(
@@ -362,19 +377,23 @@ impl AbsoluteSequence {
         mixers: Option<&TextMixerEdges>,
         readout: TextReadout<'_>,
     ) -> Result<[Value; 3]> {
-        let (ids, mut hidden, bias, mask) = self.token_features(graph, &encoder.input, false)?;
+        let (ids, mut hidden, mask, _) = self.token_embeddings(graph, &encoder.input, false)?;
         let mut op = graph.ops();
         if let Some(mixers) = mixers {
             hidden = op.with_scope("first_mixer", |op| mixers.first.forward(op, hidden))?;
         }
-        hidden = self.encode_blocks(
-            &mut op,
-            hidden,
-            encoder.layers.iter().enumerate(),
-            &encoder.input.stack_norm,
-            encoder.input.heads,
-            &bias,
-        )?;
+        if !encoder.layers.is_empty() {
+            let keep = key_visibility(&mut op, &mask)?;
+            let bias = additive_mask(&mut op, &keep)?;
+            hidden = self.encode_blocks(
+                &mut op,
+                hidden,
+                encoder.layers.iter().enumerate(),
+                &encoder.input.stack_norm,
+                encoder.input.heads,
+                &bias,
+            )?;
+        }
         if let Some(last) = mixers.and_then(|mixers| mixers.last.as_ref()) {
             hidden = op.with_scope("last_mixer", |op| last.forward(op, hidden))?;
         }

@@ -1,6 +1,6 @@
 //! Random Fourier point and box embeddings for an image mask decoder.
 
-use super::absolute_seq2seq::{dimension, unsqueeze};
+use super::absolute_seq2seq::unsqueeze;
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
@@ -168,13 +168,8 @@ impl FourierSparsePrompts {
     }
 
     fn batch_shape(op: &mut OpBuilder<'_>, input: &Value, tail: &[i64]) -> Result<Value> {
-        let batch = dimension(op, input, 0)?;
-        let batch = unsqueeze(op, &batch, &[0])?;
-        op.onnx(
-            "Concat",
-            &[(&batch).into(), Input::Ints(tail)],
-            &[("axis", Attribute::Int(0))],
-        )
+        let batch = op.shape_span(input, 0..1)?;
+        op.concatenate_dims(&[(&batch).into(), Input::Ints(tail)])
     }
 
     fn embed(

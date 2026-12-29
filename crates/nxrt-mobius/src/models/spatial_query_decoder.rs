@@ -1,7 +1,7 @@
 //! Refine learned object queries and reference boxes against one spatial map.
 
 use super::{
-    absolute_seq2seq::{additive_mask, dimension, key_visibility, unsqueeze},
+    absolute_seq2seq::{dimension, prompt_bias, unsqueeze},
     box_prompt_embedding::sine_coordinates,
     spatial_prompt_encoder::PromptAttention,
 };
@@ -43,7 +43,7 @@ fn invalid(detail: &str) -> MobiusError {
 
 pub(super) struct QueryOutputs {
     pub hidden: Value,
-    pub references: Value,
+    pub references: Option<Value>,
     pub presence: Value,
     pub boxes: Value,
 }
@@ -65,9 +65,13 @@ impl SpatialQueryDecoder {
             vec![batch, tokens, width.into()],
         )?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, tokens])?;
-        let out = self.forward(&mut graph.ops(), &image, &pos, &prompt, &mask)?;
+        let out = self.forward(&mut graph.ops(), (&image, None), &pos, &prompt, &mask, true)?;
         graph.output("intermediate_hidden_states", &out.hidden)?;
-        graph.output("reference_boxes", &out.references)?;
+        graph.output(
+            "reference_boxes",
+            &out.references
+                .ok_or_else(|| invalid("missing query history"))?,
+        )?;
         graph.output("presence_logits", &out.presence)?;
         graph.output("pred_boxes", &out.boxes)?;
         graph.finish()
@@ -76,10 +80,11 @@ impl SpatialQueryDecoder {
     pub(super) fn forward(
         &self,
         op: &mut OpBuilder<'_>,
-        image: &Value,
+        (image, rows): (&Value, Option<&Value>),
         pos: &Value,
         prompt: &Value,
         mask: &Value,
+        history: bool,
     ) -> Result<QueryOutputs> {
         let width = self.width.get();
         let heads = self.heads.get();
@@ -92,17 +97,27 @@ impl SpatialQueryDecoder {
         let h = i64::try_from(heads).map_err(|_| invalid("use an Int64 head count"))?;
         let q =
             i64::try_from(self.queries.get()).map_err(|_| invalid("use an Int64 query count"))?;
-        let batch = dimension(op, image, 0)?;
-        let batch = unsqueeze(op, &batch, &[0])?;
-        let y_coords = grid_coords(op, image, 1)?;
-        let x_coords = grid_coords(op, image, 2)?;
+        let batch = op.shape_span(image, 0..1)?;
+        let extent = |axis: usize| {
+            op.type_info(image)
+                .map(|ty| ty.and_then(|t| t.shape.get(axis)?.as_const()))
+        };
+        let (height, grid_width) = (extent(1)?, extent(2)?);
+        let y_coords = grid_coords(op, image, 1, height)?;
+        let x_coords = if height.is_some() && height == grid_width {
+            y_coords.clone()
+        } else {
+            grid_coords(op, image, 2, grid_width)?
+        };
         let vision_key = op.add(image, pos)?;
         let vision_key = op.reshape_to(&vision_key, &[0, -1, c])?;
-        let vision = op.reshape_to(image, &[0, -1, c])?;
-        let keep = key_visibility(op, mask)?;
-        let prompt_bias = additive_mask(op, &keep)?;
+        let vision = match rows {
+            Some(rows) => rows.clone(),
+            None => op.reshape_to(image, &[0, -1, c])?,
+        };
+        let prompt_bias = prompt_bias(op, mask)?;
         let expand = |op: &mut OpBuilder<'_>, p: &Parameter, dim: [i64; 2]| {
-            let shape = concat(op, &[(&batch).into(), Input::Ints(&dim)], 0)?;
+            let shape = op.concatenate_dims(&[(&batch).into(), Input::Ints(&dim)])?;
             let tensor = read_parameter(op, p, DataType::Float32)?;
             op.onnx("Expand", &[(&tensor).into(), (&shape).into()], &[])
         };
@@ -168,25 +183,42 @@ impl SpatialQueryDecoder {
                 let logits = inverse_sigmoid(op, &boxes)?;
                 let refined = op.add(&delta, &logits)?;
                 let refined = op.unary("Sigmoid", &refined)?;
+                // Box refinement feeds every layer. Presence only feeds readout.
+                if !history && i + 1 < self.layers.len() {
+                    return Ok((state, output, refined, None));
+                }
                 let token = slice_rows(op, &state, 0, 1)?;
                 let token = self.presence_norm.forward(op, token)?;
                 let logit = head(op, &self.presence_head, token)?;
                 let logit = op.onnx("Squeeze", &[(&logit).into(), Input::Ints(&[2])], &[])?;
                 let logit = clip(op, &logit, -10., 10.)?;
-                Ok((state, output, refined, logit))
+                Ok((state, output, refined, Some(logit)))
             })?;
             state = next;
-            hidden.push(unsqueeze(op, &output, &[0])?);
-            previous.push(unsqueeze(op, &boxes, &[0])?);
-            presence.push(unsqueeze(op, &logit, &[0])?);
+            if let Some(logit) = logit {
+                if !history {
+                    return Ok(QueryOutputs {
+                        hidden: output,
+                        references: None,
+                        presence: logit,
+                        boxes: refined,
+                    });
+                }
+                hidden.push(unsqueeze(op, &output, &[0])?);
+                previous.push(unsqueeze(op, &boxes, &[0])?);
+                presence.push(unsqueeze(op, &logit, &[0])?);
+            }
             boxes = refined;
         }
         let stacked = |op: &mut OpBuilder<'_>, rows: &[Value]| {
+            if let [single] = rows {
+                return Ok(single.clone());
+            }
             concat(op, &rows.iter().map(Input::from).collect::<Vec<_>>(), 0)
         };
         Ok(QueryOutputs {
             hidden: stacked(op, &hidden)?,
-            references: stacked(op, &previous)?,
+            references: Some(stacked(op, &previous)?),
             presence: stacked(op, &presence)?,
             boxes,
         })
@@ -205,8 +237,16 @@ fn coordinate(op: &mut OpBuilder<'_>, boxes: &Value, i: i64) -> Result<Value> {
     )
 }
 
-fn grid_coords(op: &mut OpBuilder<'_>, image: &Value, axis: i64) -> Result<Value> {
-    let length = dimension(op, image, axis)?;
+fn grid_coords(
+    op: &mut OpBuilder<'_>,
+    image: &Value,
+    axis: i64,
+    extent: Option<i64>,
+) -> Result<Value> {
+    let length = match extent {
+        Some(n) => op.literal_value(Input::I64(n))?,
+        None => dimension(op, image, axis)?,
+    };
     let coords = op.onnx(
         "Range",
         &[Input::I64(0), (&length).into(), Input::I64(1)],
