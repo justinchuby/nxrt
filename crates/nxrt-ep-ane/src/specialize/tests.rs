@@ -3944,14 +3944,15 @@ fn group_norm_precision_is_opt_in_and_preserves_explicit_stash() {
 fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     use nxrt_ep_api::{EpConfig, ExecutionProvider};
     let mut provider = crate::AneExecutionProvider::default();
-    for key in [
-        "allow_fp16_group_norm",
-        "stabilize_rms",
-        "stabilize_short_norm",
-        "stabilize_attention",
+    for (key, setting) in [
+        ("allow_fp16_group_norm", "1"),
+        ("stabilize_rms", "1"),
+        ("stabilize_short_norm", "1"),
+        ("stabilize_short_norm", "extended"),
+        ("stabilize_attention", "1"),
     ] {
         let config = EpConfig {
-            options: [(key.into(), "1".into())].into(),
+            options: [(key.into(), setting.into())].into(),
         };
         assert!(
             provider
@@ -3974,7 +3975,12 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
         };
         let error = provider.initialize(&config).unwrap_err().to_string();
         assert!(
-            error.contains(&format!("ep.ane.{key} to 0 or 1")),
+            error.contains(&format!("ep.ane.{key} to 0"))
+                && error.contains(if key == "stabilize_short_norm" {
+                    "extended"
+                } else {
+                    "or 1"
+                }),
             "{error}"
         );
     }
@@ -5904,7 +5910,11 @@ fn row_norm_requires_a_positive_half_epsilon() {
                 .insert("epsilon".into(), Attribute::Float(eps));
             for stabilize in [false, true] {
                 let policy = Normalization {
-                    stabilize_short: stabilize,
+                    row_norm: if stabilize {
+                        RowNorm::Extended
+                    } else {
+                        RowNorm::Native
+                    },
                     stabilize_rms: stabilize,
                     ..Default::default()
                 };
@@ -5916,35 +5926,89 @@ fn row_norm_requires_a_positive_half_epsilon() {
 
 #[test]
 fn short_row_norm_lifts_only_lossy_epsilon_within_the_extent_limit() {
-    for (width, epsilon, enabled, expected) in [
-        (32, 1e-6, true, 256.),
-        (33, 1e-6, true, 1.),
-        (32, 1e-6, false, 1.),
-        (32, 1e-4, true, 1.),
-        (32, 2.0f32.powi(-20), true, 1.),
+    for (width, epsilon, policy, expected) in [
+        (32, 1e-6, RowNorm::Extended, 256.),
+        (33, 1e-6, RowNorm::Short, 1.),
+        (8192, 1e-6, RowNorm::Extended, 256.),
+        (8193, 1e-6, RowNorm::Extended, 1.),
+        (32, 1e-6, RowNorm::Native, 1.),
+        (32, 1e-4, RowNorm::Extended, 1.),
+        (32, 2.0f32.powi(-20), RowNorm::Extended, 1.),
     ] {
         let b = Builder::new();
         let x = b.placeholder([1, 2, width], Float32).unwrap();
-        let (_, adjusted) = stabilize_norm(&b, &x, &[-1], epsilon, enabled).unwrap();
+        let (_, adjusted) = stabilize_norm(&b, &x, &[-1], epsilon, policy).unwrap();
         assert_eq!(adjusted, epsilon * expected);
     }
 }
 
 #[test]
-fn short_row_norm_limits_mean_recovery_to_small_reductions() {
+fn short_row_norm_extends_mean_recovery_only_for_lossy_epsilon() {
     for kind in ["LayerNormalization", "InstanceNormalization"] {
-        for width in [32, 33] {
+        for (width, eps, expected) in [
+            (32, 1e-4, 1),
+            (33, 1e-4, 0),
+            (512, 1e-6, 1),
+            (8193, 1e-6, 0),
+        ] {
             let policy = Normalization {
-                stabilize_short: true,
+                row_norm: RowNorm::Extended,
                 ..Default::default()
             };
-            let p = policy.plan(&row_norm(kind, 3, width)).unwrap();
+            let mut g = row_norm(kind, 3, width);
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("epsilon".into(), Attribute::Float(eps));
+            let p = policy.plan(&g).unwrap();
             let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
             let ops = program.operations();
             assert_eq!(
                 ops.iter().filter(|op| *op == "reduce_min").count(),
-                usize::from(width == 32)
+                expected
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_wide_row_norm_keeps_small_variance_and_large_spans() {
+    for width in [64, 256, 512, 8192] {
+        let pairs = [
+            (1., 1. + 1. / 1024.),
+            (-2., -2. + 1. / 1024.),
+            (2048., 2050.),
+            (-65504., 65504.),
+            (123., 123.),
+            (0., 2048.),
+        ];
+        let data = pairs
+            .iter()
+            .flat_map(|&(lo, hi)| [lo, hi].into_iter().cycle().take(width))
+            .collect::<Vec<f32>>();
+        for kind in ["LayerNormalization", "InstanceNormalization"] {
+            let out = run_native_policy(
+                row_norm(kind, pairs.len(), width),
+                &[&data],
+                None,
+                Normalization {
+                    row_norm: RowNorm::Extended,
+                    ..Default::default()
+                },
+            );
+            for ((lo, hi), row) in pairs.into_iter().zip(out[0].chunks_exact(width)) {
+                let half_span = (hi - lo) * 0.5;
+                let delta = 0.5 * half_span / (half_span * half_span + 1e-6).sqrt();
+                for (index, y) in row.iter().enumerate() {
+                    let expected = 0.125 + if index % 2 == 0 { -delta } else { delta };
+                    let tolerance = if half_span < 0.001 { 0.0005 } else { 0.003 };
+                    assert!(
+                        (expected - y).abs() < tolerance,
+                        "{kind} width {width} ({lo}, {hi}) lane {index}: {expected} vs {y}"
+                    );
+                }
+            }
         }
     }
 }
@@ -5971,14 +6035,14 @@ fn native_row_norm_broadcasts_scale_and_recovers_small_differences() {
         })
         .collect::<Vec<_>>();
     for kind in ["LayerNormalization", "InstanceNormalization"] {
-        for (stabilize_short, rows) in [(false, 3), (true, 10)] {
+        for (policy, rows) in [(RowNorm::Native, 3), (RowNorm::Short, 10)] {
             let data = &data[..rows * 16];
             let out = run_native_policy(
                 row_norm(kind, rows, 16),
                 &[data],
                 None,
                 Normalization {
-                    stabilize_short,
+                    row_norm: policy,
                     ..Default::default()
                 },
             );

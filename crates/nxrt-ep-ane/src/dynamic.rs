@@ -340,9 +340,14 @@ mod tests {
             vec![Some(x), Some(scale)],
             vec![y],
         ));
-        for stabilize_short in [false, true] {
+        use specialize::RowNorm;
+        for (row_norm, limit) in [
+            (RowNorm::Native, 0),
+            (RowNorm::Short, 32),
+            (RowNorm::Extended, 8192),
+        ] {
             let policy = specialize::Normalization {
-                stabilize_short,
+                row_norm,
                 ..Default::default()
             };
             let kernel = Dynamic::new(
@@ -353,7 +358,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            for n in [16, 64, 16] {
+            for n in [16, 512, 8193, 16] {
                 let dims = [1, 2, n];
                 let inputs = [
                     TensorMetadata::new(DataType::Float32, &dims, true),
@@ -369,7 +374,7 @@ mod tests {
                         .map_err(error)?;
                     assert_eq!(
                         program.operations().iter().any(|op| op == "reduce_min"),
-                        stabilize_short && n == 16
+                        n <= limit
                     );
                     Ok(())
                 })?;

@@ -134,7 +134,20 @@ impl ExecutionProvider for AneExecutionProvider {
             allow_fp16_compute: flag("allow_fp16_compute")?,
             normalization: specialize::Normalization {
                 stabilize_rms: flag("stabilize_rms")?,
-                stabilize_short: flag("stabilize_short_norm")?,
+                row_norm: match config
+                    .options
+                    .get("stabilize_short_norm")
+                    .map(String::as_str)
+                {
+                    None | Some("0") => specialize::RowNorm::Native,
+                    Some("1") => specialize::RowNorm::Short,
+                    Some("extended") => specialize::RowNorm::Extended,
+                    Some(value) => {
+                        return Err(error(format!(
+                            "set ep.ane.stabilize_short_norm to 0, 1 or extended, got {value:?}"
+                        )));
+                    }
+                },
                 stabilize_attention: flag("stabilize_attention")?,
                 group: specialize::GroupNorm::parse(
                     config
@@ -150,7 +163,10 @@ impl ExecutionProvider for AneExecutionProvider {
             let policy = &settings.normalization;
             for (key, enabled) in [
                 ("stabilize_attention", policy.stabilize_attention),
-                ("stabilize_short_norm", policy.stabilize_short),
+                (
+                    "stabilize_short_norm",
+                    policy.row_norm != specialize::RowNorm::Native,
+                ),
                 ("stabilize_rms", policy.stabilize_rms),
                 (
                     "allow_fp16_group_norm",

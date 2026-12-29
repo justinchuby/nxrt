@@ -892,7 +892,7 @@ pub(super) fn op_with_mask(
             }
             let eps = norm_epsilon(n)?;
             let (stable, eps) =
-                super::specialize::stabilize_norm(b, x, &[-1], eps, policy.stabilize_short)
+                super::specialize::stabilize_norm(b, x, &[-1], eps, policy.row_norm)
                     .map_err(error)?;
             b.layer_norm(&stable, &[-1], None, None, eps)
                 .and_then(|v| b.multiplication(&v, scale))
