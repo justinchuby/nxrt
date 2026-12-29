@@ -5,6 +5,8 @@ use crate::{HostTensorAllocator, PendingHostTensor};
 use nxrt_ep_api::state_region::{KvRowDispatch, KvRowReader, KvRowWriter};
 use nxrt_ir::state::BoundKvRows;
 use std::num::NonZeroUsize;
+mod append_cost;
+pub use append_cost::{KvAppendBatch, KvAppendFootprint};
 mod segments;
 mod stream;
 mod usage;
@@ -89,6 +91,16 @@ impl HostTransferFootprint {
 }
 
 pub trait KvRowStore: Send + Sync {
+    /// Additional backing for a direct append after an independent import.
+    /// Exclude the import itself. Required only for explicit append forecasts.
+    fn imported_append_footprint(
+        &self,
+        _history: KvHistory,
+        _rows: NonZeroUsize,
+    ) -> Result<KvAppendFootprint> {
+        Err(rejected("unknown imported KV append footprint, implement imported_append_footprint or budget writes explicitly".into()))
+    }
+
     /// Bound the Host cost of an exact import without allocating the destination.
     /// Include store-private scratch only. Session adds any transfer tensors.
     /// Required for adaptive placement. Explicit transfers can omit this offer.
@@ -402,6 +414,17 @@ impl<'a> KvExport<'a> {
 /// Trusted store implementation. No mutation of an observable version.
 /// Host projection is explicit even on a unified-memory device.
 pub trait StoredKv: Send + Sync {
+    /// Price a direct append with this exact parent pinned. Account for
+    /// other writers in the same forecast before assuming unused capacity.
+    fn append_footprint<'a>(
+        &'a self,
+        _history: KvHistory,
+        _rows: NonZeroUsize,
+        _batch: &mut KvAppendBatch<'a>,
+    ) -> Result<KvAppendFootprint> {
+        Err(rejected("unknown live KV append footprint, implement append_footprint or budget writes explicitly".into()))
+    }
+
     /// Optional diagnostics. Report the live backing of this pin without
     /// exporting rows, changing recency or counting other pool users.
     fn record_storage<'a>(&'a self, _units: &mut StateStorageUnits<'a>) -> Result<()> {

@@ -241,23 +241,63 @@ impl SlotTransfer<'_> {
             })
     }
 
-    fn quote(
+    fn append_cost<'a>(
         &self,
-        budget: SwitchBudget,
-        estimate: SwitchEstimate,
-        cost: HostTransferFootprint,
-    ) -> SwitchQuote {
-        budget.quote(
-            estimate,
-            self.host_copy_bytes,
-            cost.retained_bytes,
-            cost.scratch_bytes,
-        )
+        slots: &'a StateSlots,
+        id: &str,
+        rows: NonZeroUsize,
+        batch: &mut nxrt_session::state::KvAppendBatch<'a>,
+    ) -> Result<nxrt_session::state::KvAppendFootprint> {
+        match self.migrations.get(id) {
+            Some(plan) => plan.kv_append_footprint(rows),
+            None => batch.estimate(slots.get(id)?, rows),
+        }
+        .with_context(|| format!("cannot price {rows} appended rows for slot {id:?}"))
     }
 
-    fn bind_quote(&self, quote: SwitchQuote) -> QuotedTransfer {
+    fn quote(
+        &self,
+        slots: &StateSlots,
+        workload: SwitchWorkload<'_>,
+        estimate: SwitchEstimate,
+        cost: HostTransferFootprint,
+    ) -> Result<(SwitchQuote, QuotedAppends)> {
+        // Revisit aliases in stable slot order, regardless of caller order.
+        let mut appends = BTreeMap::new();
+        for &(id, rows) in workload.kv_appends {
+            let entry = QuotedAppend {
+                rows,
+                cost: Default::default(),
+            };
+            ensure!(
+                appends.insert(Box::<str>::from(id), entry).is_none(),
+                "duplicate KV append slot {id:?}, supply one block per slot"
+            );
+        }
+        let mut batch = nxrt_session::state::KvAppendBatch::default();
+        let mut write_bytes = 0u64;
+        for (id, append) in &mut appends {
+            append.cost = self.append_cost(slots, id, append.rows, &mut batch)?;
+            write_bytes = write_bytes
+                .checked_add(append.cost.private_bytes)
+                .context("KV writes exceed u64 bytes, reduce the proposed workload")?;
+        }
+        let quote = workload.budget.quote(
+            estimate,
+            nxrt_scheduler::residency::SwitchStorage {
+                copy_bytes: self.host_copy_bytes,
+                retained_bytes: cost.retained_bytes,
+                staging_bytes: cost.scratch_bytes,
+                write_bytes,
+            },
+        );
+        Ok((quote, appends))
+    }
+
+    fn bind_quote(&self, quote: SwitchQuote, appends: QuotedAppends) -> QuotedTransfer {
         QuotedTransfer {
             quote,
+            appends,
             routes: self
                 .migrations
                 .iter()
@@ -267,7 +307,7 @@ impl SlotTransfer<'_> {
     }
 
     // plan_slots has already bounded logical copies by quote.copy_bytes.
-    fn check_quote(&self, offer: QuotedTransfer) -> Result<()> {
+    fn check_quote(&self, offer: QuotedTransfer, slots: &StateSlots) -> Result<()> {
         let quote = offer.quote;
         let cost = self.host_footprint()?;
         ensure!(
@@ -297,6 +337,21 @@ impl SlotTransfer<'_> {
             ensure!(
                 actual == expected,
                 "transfer route changed for slot {id:?} from {expected:?} to {actual:?}, replan the workflow move"
+            );
+        }
+        // Siblings can advance without changing the selected version.
+        // Check the exact tail and bank pins again before staging anything.
+        let mut batch = nxrt_session::state::KvAppendBatch::default();
+        for (id, append) in offer.appends {
+            let actual = self.append_cost(slots, &id, append.rows, &mut batch)?;
+            ensure!(
+                actual.private_bytes <= append.cost.private_bytes
+                    && actual.cow_bytes <= append.cost.cow_bytes,
+                "KV append for slot {id:?} now needs {} private bytes and {} copied bytes, quoted {} and {} respectively, replan the workflow move",
+                actual.private_bytes,
+                actual.cow_bytes,
+                append.cost.private_bytes,
+                append.cost.cow_bytes
             );
         }
         Ok(())
@@ -1344,13 +1399,18 @@ impl ManagedBackend {
         source: &Self,
         runtime: &WorkflowRuntime,
         session: &str,
-        budget: SwitchBudget,
+        workload: SwitchWorkload<'_>,
         estimate: SwitchEstimate,
     ) -> Result<SessionEstimate> {
         let Some(slots) = source.committed_slots(session) else {
+            ensure!(
+                workload.kv_appends.is_empty(),
+                "no committed slots for a KV append forecast, run a turn or budget initial execution explicitly"
+            );
             return Ok(SessionEstimate {
                 transfer: QuotedTransfer {
-                    quote: budget.quote(estimate, 0, 0, 0),
+                    quote: workload.budget.quote(estimate, Default::default()),
+                    appends: BTreeMap::new(),
                     routes: Vec::new(),
                 },
                 groups: Vec::new(),
@@ -1375,8 +1435,9 @@ impl ManagedBackend {
             "source groups cover {priced} of {} migrations, check the package slot contracts",
             plan.migrations.len()
         );
+        let (quote, appends) = plan.quote(slots, workload, estimate, cost)?;
         Ok(SessionEstimate {
-            transfer: plan.bind_quote(plan.quote(budget, estimate, cost)),
+            transfer: plan.bind_quote(quote, appends),
             groups,
         })
     }
@@ -1409,7 +1470,7 @@ impl ManagedBackend {
             self.program
                 .plan_slots(runtime, session, slots, Transfer::Resume(max_host_bytes))?;
         if let HandoffLimit::Quoted(offer) = limit {
-            plan.check_quote(offer)?;
+            plan.check_quote(offer, slots)?;
         }
         let migrated_slots = plan.migrations.len();
         let report = ManagedSessionHandoff {

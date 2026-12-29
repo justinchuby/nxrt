@@ -195,6 +195,110 @@ fn placement_prices_padding_and_shared_storage() -> anyhow::Result<()> {
 }
 
 #[test]
+fn placement_rechecks_live_append_cost_when_a_sibling_moves() -> anyhow::Result<()> {
+    use nxrt_engine::managed::SwitchWorkload;
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("tails.nxrtpackage");
+    pack_resumable(tempfile::tempdir()?.path(), &archive)?;
+    let budget = SwitchBudget {
+        turns: 4.try_into()?,
+        current_turn_ns: 100.try_into()?,
+        min_savings_ns: 0,
+        host_headroom: 64,
+    };
+    let estimate = SwitchEstimate {
+        turn_ns: 60.try_into()?,
+        setup_ns: 0,
+        copy_bytes_per_second: 1_000_000_000.try_into()?,
+        execution_host_bytes: 8,
+    };
+    let one = std::num::NonZeroUsize::MIN;
+    let workload = SwitchWorkload {
+        budget,
+        kv_appends: &[("history", one)],
+    };
+    for paged in [true, false] {
+        let (bank, _ledger) = contiguous(16, 512);
+        let owner = if paged {
+            KvOwner::with_store(16.try_into()?, Arc::new(pool(8)?))
+        } else {
+            bank.owner()
+        };
+        let mut source = open(&archive, owner.clone())?;
+        let mut target = open(&archive, owner.clone())?;
+        let mut peer = open(&archive, owner)?;
+        let mut fresh = open(
+            &archive,
+            KvOwner::with_store(16.try_into()?, Arc::new(pool(8)?)),
+        )?;
+        let mut dense = open(&archive, KvOwner::dense(16.try_into()?))?;
+        let mut state = source.start(&[("carry", source.initial_fields("carry", initial()?)?)])?;
+        source.run_tensors(&mut state, feeds([1., 2.])?)?;
+        let mut sibling = source.fork(&state)?;
+        peer.plan_resume(&mut sibling, u64::MAX)?.install()?;
+
+        for slots in [
+            vec![("missing", one)],
+            vec![("carry", one)],
+            vec![("history", one), ("history", one)],
+            vec![("history", usize::MAX.try_into()?)],
+        ] {
+            let mut invalid = source.placement(
+                &mut state,
+                SwitchWorkload {
+                    budget,
+                    kv_appends: &slots,
+                },
+            )?;
+            let err = invalid.consider("bad", &mut target, estimate).unwrap_err();
+            assert!(format!("{err:#}").contains(slots[0].0), "{err:#}");
+            assert!(invalid.selected().is_none());
+        }
+
+        let mut plan = source.placement(&mut state, workload)?;
+        let reused = plan.consider("shared", &mut target, estimate)?;
+        assert!(reused.eligible);
+        assert_eq!(reused.write_bytes, 0);
+        // Same source cut and owner. A different session consumes the tail.
+        peer.run_tensors(&mut sibling, feeds([7., 8.])?)?;
+        let x = [3., 4.];
+        let err = plan
+            .run(feeds(x)?, GenerationControl::new())
+            .err()
+            .expect("stale append");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("KV append") && message.contains("history"),
+            "{message}"
+        );
+        assert_eq!(state.turn(), 1);
+        assert_eq!(state.export_kv("history")?[1].to_vec_f32(), [1., 2.]);
+        let mut plan = source.placement(&mut state, workload)?;
+        let shared = plan.consider("shared", &mut target, estimate)?;
+        assert_eq!(shared.write_bytes, if paged { 32 } else { 256 });
+        assert_eq!(shared.eligible, paged);
+        if paged {
+            assert_eq!(plan.kv_appends().next().unwrap().2.cow_bytes, 32);
+        }
+        let plain = plan.consider("dense", &mut dense, estimate)?;
+        assert_eq!((plain.write_bytes, plain.peak_host_bytes), (32, 80));
+        assert!(!plain.eligible);
+        let new = plan.consider("fresh", &mut fresh, estimate)?;
+        assert_eq!((new.write_bytes, new.peak_host_bytes), (0, 64));
+        assert!(new.eligible);
+        let (selected, outputs) = plan.run(feeds(x)?, GenerationControl::new())?;
+        assert_eq!(selected, Some(if paged { "shared" } else { "fresh" }));
+        close(&outputs["result"].to_vec_f32()?, second(x));
+        assert_eq!(state.turn(), 2);
+        assert_eq!(
+            sibling.export_kv("history")?[1].to_vec_f32(),
+            [1., 2., 7., 8.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     use std::sync::atomic::AtomicBool;
     let dir = tempfile::tempdir()?;

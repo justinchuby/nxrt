@@ -7,11 +7,12 @@ use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, HostTransferFootprint, KvBlocks, KvExport, KvImport, KvRowAccess,
-        KvRowStore, ProjectedKv, RowAppend, RowRead, RowReplacement, StoredKv,
+        ExactKvPrefixes, HostTransferFootprint, KvAppendBatch, KvAppendFootprint, KvBlocks,
+        KvExport, KvImport, KvRowAccess, KvRowStore, ProjectedKv, RowAppend, RowRead,
+        RowReplacement, StoredKv,
     },
 };
-use std::cell::Cell;
+use std::{cell::Cell, num::NonZeroUsize};
 
 type Result<T> = std::result::Result<T, SessionError>;
 
@@ -39,6 +40,23 @@ fn check(cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
 }
 
 impl KvRowStore for PagedKvStore {
+    fn imported_append_footprint(
+        &self,
+        h: KvHistory,
+        rows: NonZeroUsize,
+    ) -> Result<KvAppendFootprint> {
+        let loan = self.read().map_err(failure)?;
+        check(loan.cache(), h).map_err(failure)?;
+        let size = loan.cache().page_table.page_size();
+        Ok(Self::append_cost(
+            h,
+            rows,
+            size,
+            h.length.div_ceil(size),
+            false,
+        )?)
+    }
+
     fn supports_replacements(&self) -> bool {
         true
     }
@@ -125,6 +143,31 @@ impl KvRowStore for PagedKvStore {
 }
 
 impl PagedKvStore {
+    pub(crate) fn append_cost(
+        h: KvHistory,
+        rows: NonZeroUsize,
+        size: usize,
+        covered_pages: usize,
+        split: bool,
+    ) -> nxrt_ep_api::Result<KvAppendFootprint> {
+        let end = h.length.checked_add(rows.get()).ok_or_else(|| {
+            nxrt_ep_api::EpError::KernelFailed(
+                "KV append length overflows, request fewer rows".into(),
+            )
+        })?;
+        let growth = end.div_ceil(size).saturating_sub(covered_pages);
+        let pages = growth + usize::from(split);
+        let private_bytes = Self::page_footprint(h, size, pages)?.retained_bytes;
+        Ok(KvAppendFootprint {
+            private_bytes,
+            cow_bytes: if split {
+                Self::page_footprint(h, size, 1)?.retained_bytes
+            } else {
+                0
+            },
+        })
+    }
+
     // Both store factories admit exactly one full-precision layer. Charge
     // occupied pages, including a partial tail, even in a pre-funded pool.
     pub(crate) fn page_footprint(
@@ -374,6 +417,40 @@ impl PagedHistory {
 }
 
 impl StoredKv for PagedHistory {
+    fn append_footprint<'a>(
+        &'a self,
+        h: KvHistory,
+        rows: NonZeroUsize,
+        batch: &mut KvAppendBatch<'a>,
+    ) -> Result<KvAppendFootprint> {
+        let loan = self.store.read().map_err(failure)?;
+        let cache = loan.cache();
+        self.check_export(cache, h).map_err(failure)?;
+        let table = &cache.page_table;
+        let size = table.page_size();
+        let split = if h.length.is_multiple_of(size) {
+            false
+        } else {
+            let id = table
+                .get_sequence(self.sequence)
+                .and_then(|pages| pages.last())
+                .ok_or_else(|| {
+                    failure(anyhow::anyhow!(
+                        "missing KV tail, restore the complete history before pricing an append"
+                    ))
+                })?;
+            cache.row_tail_capacity(self.sequence).map_err(failure)? == 0
+                || !batch.first_writer(&self.store.0, u64::from(*id))?
+        };
+        Ok(PagedKvStore::append_cost(
+            h,
+            rows,
+            size,
+            h.length.div_ceil(size),
+            split,
+        )?)
+    }
+
     fn record_storage<'a>(
         &'a self,
         units: &mut nxrt_session::state::StateStorageUnits<'a>,

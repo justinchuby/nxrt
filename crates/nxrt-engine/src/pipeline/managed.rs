@@ -316,11 +316,11 @@ impl WorkflowRuntime {
         target: &str,
         source: &Self,
         from: &str,
-        budget: crate::managed::SwitchBudget,
+        workload: crate::managed::SwitchWorkload<'_>,
         estimate: crate::managed::SwitchEstimate,
     ) -> anyhow::Result<crate::managed::SessionEstimate> {
         let (from_backend, backend) = self.handoff_backends(target, source)?;
-        backend.quote_handoff(&from_backend, source, from, budget, estimate)
+        backend.quote_handoff(&from_backend, source, from, workload, estimate)
     }
 
     pub(crate) fn handoff_managed(

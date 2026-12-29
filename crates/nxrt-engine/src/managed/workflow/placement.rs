@@ -10,7 +10,7 @@ use crate::{GenerationControl, PipelineTensors};
 pub struct WorkflowPlacement<'a, K> {
     current: &'a mut ManagedWorkflow,
     state: &'a mut ManagedWorkflowState,
-    budget: SwitchBudget,
+    workload: SwitchWorkload<'a>,
     best: Option<(K, &'a mut ManagedWorkflow, QuotedTransfer)>,
 }
 
@@ -19,16 +19,18 @@ impl ManagedWorkflow {
     /// turn. No profiling, allocation of destination state or graph execution
     /// is performed during comparison. The caller authorizes each candidate
     /// for this deployment and isolation domain as in [Self::plan_resume].
+    /// Pass [SwitchWorkload] to include one direct append per selected KV
+    /// slot. Otherwise the execution estimate must cover every write.
     pub fn placement<'a, K>(
         &'a mut self,
         state: &'a mut ManagedWorkflowState,
-        budget: SwitchBudget,
+        workload: impl Into<SwitchWorkload<'a>>,
     ) -> Result<WorkflowPlacement<'a, K>> {
         self.check(state)?;
         Ok(WorkflowPlacement {
             current: self,
             state,
-            budget,
+            workload: workload.into(),
             best: None,
         })
     }
@@ -45,16 +47,19 @@ impl<'a, K> WorkflowPlacement<'a, K> {
         estimate: SwitchEstimate,
     ) -> Result<SwitchQuote> {
         let plan = destination.plan_resume(self.state, u64::MAX)?;
-        let quote = plan
-            .slot_plan
-            .quote(self.budget, estimate, plan.host_footprint()?);
+        let (quote, appends) = plan.slot_plan.quote(
+            &plan.state.slots,
+            self.workload,
+            estimate,
+            plan.host_footprint()?,
+        )?;
         if quote.eligible
             && self
                 .best
                 .as_ref()
                 .is_none_or(|(_, _, best)| quote.savings_ns > best.quote.savings_ns)
         {
-            let offer = plan.slot_plan.bind_quote(quote);
+            let offer = plan.slot_plan.bind_quote(quote, appends);
             drop(plan);
             self.best = Some((key, destination, offer));
         }
@@ -64,6 +69,15 @@ impl<'a, K> WorkflowPlacement<'a, K> {
     /// None keeps the incumbent. This is a forecast, never an allocation grant.
     pub fn selected(&self) -> Option<(&K, SwitchQuote)> {
         self.best.as_ref().map(|(key, _, offer)| (key, offer.quote))
+    }
+
+    /// Inspect the winning offer's next KV writes. Empty for the incumbent.
+    pub fn kv_appends(
+        &self,
+    ) -> impl Iterator<Item = (&str, NonZeroUsize, nxrt_session::state::KvAppendFootprint)> {
+        self.best
+            .iter()
+            .flat_map(|(_, _, offer)| offer.kv_appends())
     }
 
     /// Return the selected label only after committing its first turn.
@@ -86,7 +100,7 @@ impl<'a, K> WorkflowPlacement<'a, K> {
                 destination,
                 inputs,
                 Some(Transfer::Resume(offer.quote.copy_bytes)),
-                |plan| plan.slot_plan.check_quote(offer),
+                |plan| plan.slot_plan.check_quote(offer, &plan.state.slots),
             )?
             .publish(one)?;
         Ok((Some(key), outputs.pop().expect("one accepted turn")))
