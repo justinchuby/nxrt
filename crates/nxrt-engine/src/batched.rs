@@ -66,6 +66,7 @@ pub enum ContinuousBatchAdmission {
 
 struct PendingContinuousRequest {
     handle: ContinuousBatchHandle,
+    prefix_scope: Option<crate::PrefixCacheScope>,
     prompt_tokens: Vec<TokenId>,
     options: GenerateOptions,
     chain: ProcessorChain,
@@ -74,6 +75,7 @@ struct PendingContinuousRequest {
 
 struct ContinuousBatchRow {
     handle: ContinuousBatchHandle,
+    prefix_scope: Option<crate::PrefixCacheScope>,
     context_tokens: Vec<TokenId>,
     options: GenerateOptions,
     chain: ProcessorChain,
@@ -102,7 +104,13 @@ impl ContinuousBatchRow {
             return Ok(len);
         }
         let restored = decode
-            .try_restore_prefix_for_row(index, &self.context_tokens)
+            .try_restore_prefix_for_row(
+                index,
+                &self.context_tokens,
+                self.prefix_scope
+                    .as_ref()
+                    .map(crate::PrefixCacheScope::as_bytes),
+            )
             .with_context(|| format!("restore continuous row {index} prefix"))?;
         if restored > 0 {
             let actual = decode.row_len(index)?;
@@ -481,6 +489,28 @@ impl<'a> ContinuousBatchManager<'a> {
         request: GenerateRequest,
         admission: AdmissionOptions,
     ) -> anyhow::Result<ContinuousBatchHandle> {
+        self.enqueue(request, admission, None)
+    }
+
+    /// Queue a request in a trusted host's prefix reuse partition. A Native
+    /// slot can share eligible blocks with named sessions in the same scope.
+    /// The partition follows the request through scheduling and slot reuse.
+    /// Use `AdmissionOptions::default()` for ordinary queue priority.
+    pub fn submit_in_scope(
+        &mut self,
+        request: GenerateRequest,
+        scope: crate::PrefixCacheScope,
+        admission: AdmissionOptions,
+    ) -> anyhow::Result<ContinuousBatchHandle> {
+        self.enqueue(request, admission, Some(scope))
+    }
+
+    fn enqueue(
+        &mut self,
+        request: GenerateRequest,
+        admission: AdmissionOptions,
+        prefix_scope: Option<crate::PrefixCacheScope>,
+    ) -> anyhow::Result<ContinuousBatchHandle> {
         let check_deadline = || -> Result<(), AdmissionExpired> {
             if admission
                 .start_before
@@ -573,6 +603,7 @@ impl<'a> ContinuousBatchManager<'a> {
             admission,
             PendingContinuousRequest {
                 handle,
+                prefix_scope,
                 prompt_tokens,
                 options,
                 chain,
@@ -1234,6 +1265,7 @@ impl<'a> ContinuousBatchManager<'a> {
             })?;
             Ok(ContinuousBatchRow {
                 handle: pending.handle,
+                prefix_scope: pending.prefix_scope,
                 context_tokens: pending.prompt_tokens,
                 options: pending.options,
                 chain: pending.chain,
@@ -2592,6 +2624,7 @@ struct SlotPrefixes {
 enum SlotPrefix {
     Planned {
         end: usize,
+        scope: Option<crate::PrefixCacheScope>,
         hash: nxrt_kv::PrefixBlockHash,
         sidecar: Option<String>,
     },
@@ -2875,6 +2908,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         &mut self,
         row: usize,
         prompt_tokens: &[u32],
+        scope: Option<&[u8; 32]>,
     ) -> nxrt_model_io::Result<usize> {
         let Some(cache) = &mut self.prefixes else {
             return Ok(0);
@@ -2893,9 +2927,10 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
         {
             return Ok(0);
         }
+        let scope = scope.copied().map(crate::PrefixCacheScope::new);
         let (chain, sidecar) = self.session.tiered_prefix_block_chain(
             cache.identity,
-            None, // Anonymous rows have no named session scope.
+            scope,
             prompt_tokens,
             cache.store.block_tokens(),
         );
@@ -2904,7 +2939,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             let matched = block.token_len;
             match self
                 .session
-                .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, None, None))
+                .with_slot_state(slot, |s| s.import_tiered_prefix_block(&block, scope, None))
             {
                 Ok(()) => {
                     cache.store.record_restored_tokens(matched);
@@ -2923,7 +2958,12 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             }
         }
         cache.rows[row] = chain.last().and_then(|&(end, hash)| {
-            (end > restored).then_some(SlotPrefix::Planned { end, hash, sidecar })
+            (end > restored).then_some(SlotPrefix::Planned {
+                end,
+                scope,
+                hash,
+                sidecar,
+            })
         });
         Ok(restored)
     }
@@ -3000,13 +3040,18 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
                 .with_slot_state(slot, |s| {
                     s.prefill_prefix(&tokens)?;
                     if let Some(cache) = prefixes
-                        && let Some(SlotPrefix::Planned { end, hash, sidecar }) = &cache.rows[row]
+                        && let Some(SlotPrefix::Planned {
+                            end,
+                            scope,
+                            hash,
+                            sidecar,
+                        }) = &cache.rows[row]
                         && *end == s.current_len()
                     {
                         cache.rows[row] = crate::native_decode::StagedPrefixBlock::capture(
                             s,
                             cache.store.clone(),
-                            None,
+                            *scope,
                             *hash,
                             sidecar.as_deref(),
                             &cache.memory,
@@ -3039,6 +3084,14 @@ pub(crate) fn finish_tiered_row(
     req: GenerateRequest,
 ) -> anyhow::Result<GenerateResult> {
     let handle = manager.submit(req)?;
+    finish_tiered_handle(manager, handle)
+}
+
+#[cfg(test)]
+fn finish_tiered_handle(
+    manager: &mut ContinuousBatchManager<'_>,
+    handle: ContinuousBatchHandle,
+) -> anyhow::Result<GenerateResult> {
     while manager.has_pending_work() {
         manager.step()?;
     }
@@ -4662,6 +4715,7 @@ mod tests {
             &mut self,
             row: usize,
             prompt_tokens: &[u32],
+            _scope: Option<&[u8; 32]>,
         ) -> nxrt_model_io::Result<usize> {
             if row == 1 && self.fault == Some(RowFault::WrongCursor) {
                 self.row_len[row] = 1;
@@ -5167,24 +5221,18 @@ mod tests {
     }
 
     fn tiered_batch_fixture(cache: &Path) -> anyhow::Result<Engine> {
-        let mut engine = Engine::from_dir(
+        Engine::from_dir(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm"),
             crate::EngineConfig {
                 native_device: Some(crate::NativeDecodeDevice::Cpu),
                 native_decode_batch: Some(2),
+                kv_cache_dir: Some(cache.to_owned()),
+                kv_cache_block_tokens: Some(3),
+                kv_cache_ram_bytes: Some(1 << 20),
+                kv_cache_disk_bytes: Some(1 << 20),
                 ..Default::default()
             },
-        )?;
-        engine.tiered_prefix_store = Some(std::sync::Arc::new(
-            engine
-                .governor
-                .open_tiered_prefix_store(nxrt_kv::TieredPrefixConfig {
-                    cache_dir: Some(cache.to_owned()),
-                    block_tokens: 3,
-                    ..Default::default()
-                })?,
-        ));
-        Ok(engine)
+        )
     }
 
     fn tiered_request(len: u32) -> GenerateRequest {
@@ -5219,6 +5267,112 @@ mod tests {
         assert_eq!(result.prefix_cache_hit_len, 9);
         assert_eq!(result.token_ids, extended.token_ids);
         assert_eq!(reader.tiered_prefix_cache_stats().unwrap().ssd_hits, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tiered_batch_scopes_follow_requests_through_priority_and_reload() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = tiered_batch_fixture(dir.path())?;
+        let a = crate::PrefixCacheScope::new([0; 32]);
+        let b = crate::PrefixCacheScope::new([1; 32]);
+        // Two partitions have different saved cuts. The third is empty.
+        let source = engine.create_native_session_in_scope(a)?;
+        let seven = engine.generate_in_session(source, tiered_request(7))?;
+        engine.close_session(source)?;
+        let default = engine.create_session()?;
+        let four = engine.generate_in_session(default, tiered_request(4))?;
+        engine.close_session(default)?;
+
+        let mut manager = engine.continuous_batch_manager(2)?;
+        let first = manager.submit_in_scope(tiered_request(10), a, AdmissionOptions::default())?;
+        let urgent = manager.submit_in_scope(
+            tiered_request(7),
+            b,
+            AdmissionOptions {
+                priority: Priority::High,
+                ..Default::default()
+            },
+        )?;
+        let queued = manager.submit(tiered_request(4))?;
+        manager.admit_pending();
+        assert!(matches!(manager.poll_admissions().as_slice(), [
+            ContinuousBatchAdmission::Assigned { handle: u },
+            ContinuousBatchAdmission::Assigned { handle: f },
+        ] if *u == urgent && *f == first));
+        assert_eq!(manager.pending_len(), 1);
+        while manager.has_pending_work() {
+            manager.step()?;
+        }
+        manager.drain()?;
+        let mut finished = HashMap::new();
+        for event in manager.poll() {
+            match event {
+                ContinuousBatchEvent::Finished { handle, result } => {
+                    assert!(finished.insert(handle, result).is_none());
+                }
+                ContinuousBatchEvent::Aborted { error, .. } => anyhow::bail!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(finished.len(), 3);
+        assert_eq!(finished[&first].prefix_cache_hit_len, 6);
+        assert_eq!(finished[&urgent].prefix_cache_hit_len, 0);
+        assert_eq!(finished[&queued].prefix_cache_hit_len, 3);
+        assert_eq!(finished[&urgent].token_ids, seven.token_ids);
+        assert_eq!(finished[&queued].token_ids, four.token_ids);
+        drop(manager);
+        engine.flush_tiered_prefix_cache();
+        drop(engine);
+
+        // The same ten tokens must resume from different committed cuts,
+        // even after both the source sessions and physical slots are gone.
+        let mut reader = tiered_batch_fixture(dir.path())?;
+        for (scope, hit) in [(Some(a), 9), (Some(b), 6), (None, 3)] {
+            let id = match scope {
+                Some(scope) => reader.create_native_session_in_scope(scope)?,
+                None => reader.create_session()?,
+            };
+            let result = reader.generate_in_session(id, tiered_request(10))?;
+            assert_eq!(result.prefix_cache_hit_len, hit);
+            assert_eq!(result.token_ids, finished[&first].token_ids);
+            reader.close_session(id)?;
+        }
+        assert_eq!(reader.tiered_prefix_cache_stats().unwrap().ssd_hits, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn tiered_batch_scopes_discard_cancelled_cuts_and_bypass_cold_requests() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = tiered_batch_fixture(dir.path())?;
+        let store = engine.tiered_prefix_store.clone().unwrap();
+        let mut manager = engine.continuous_batch_manager(2)?;
+        let a = crate::PrefixCacheScope::new([2; 32]);
+        let b = crate::PrefixCacheScope::new([3; 32]);
+        let handle = manager.submit_in_scope(tiered_request(7), a, Default::default())?;
+        manager.step()?;
+        assert_eq!(manager.diagnostic()?.rows[0].resident_tokens, 6);
+        assert!(manager.cancel(handle)?);
+        assert!(
+            matches!(manager.poll().as_slice(), [ContinuousBatchEvent::Aborted { handle: h, .. }] if *h == handle)
+        );
+        assert_eq!(store.stats().puts, 0);
+
+        // Reuse the slot for B, then return to A. Neither can see A's
+        // cancelled checkpoint. A must also miss B's committed checkpoint.
+        let other = manager.submit_in_scope(tiered_request(7), b, Default::default())?;
+        let expected = finish_tiered_handle(&mut manager, other)?;
+        assert_eq!(expected.prefix_cache_hit_len, 0);
+        for (cold, hits, puts) in [(false, 0, 2), (true, 0, 2), (false, 6, 2)] {
+            let mut req = tiered_request(7);
+            req.options.cold_start = cold;
+            let retry = manager.submit_in_scope(req, a, Default::default())?;
+            let result = finish_tiered_handle(&mut manager, retry)?;
+            assert_eq!(result.prefix_cache_hit_len, hits);
+            assert_eq!(result.token_ids, expected.token_ids);
+            assert_eq!(store.stats().puts, puts);
+        }
         Ok(())
     }
 

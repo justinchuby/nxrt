@@ -206,13 +206,69 @@ prefixes. Use a stable value for reuse after reopening the SSD store.
 The scope follows a fork and survives reset. Restoring a file keeps the
 destination's scope. Closing a session does not purge cached prefixes.
 
-Ordinary sessions and anonymous requests share the unscoped partition
-where caching is enabled. It is distinct from every explicit scope. Matching
+With caching enabled, ordinary sessions and requests submitted without a
+scope share the unscoped partition. It is distinct from every explicit scope. Matching
 scope is required for recurrent checkpoints, tiered blocks and connector
 chunks. A private connector still requires the same session. All model and
 state checks still apply. The host remains responsible for authenticating
 callers, authorizing session and file access, and protecting the cache
 directory. Workflow sessions do not accept Native prefix scopes.
+
+#### Reuse a prefix in a continuous batch
+
+Run the [CPU example](../crates/nxrt-engine/examples/scoped_batch.rs) from
+the repository root. It uses the checked-in tiny model and a RAM-only cache.
+
+```sh
+cargo run -p nxrt-engine --example scoped_batch
+```
+
+A named session processes seven tokens in scope A and closes. Two requests
+then submit the same prompt in one batch. With three-token blocks, A can
+restore two blocks and still run the final token for logits. B starts cold.
+
+```text
+same scope reused 6 tokens, different scope reused 0
+both outputs match the original session
+```
+
+To use this in a host, load a Native decoder that supports independent slots
+and declares continuous batching. Set `EngineConfig::native_decode_batch` to
+`Some(2)` for two slots. Set a positive `kv_cache_ram_bytes` budget and
+`kv_cache_disk_bytes: Some(0)` for RAM only. For [reuse after restart](#reusing-blocks-across-model-loads)
+also set a private `kv_cache_dir` and a positive disk budget. The default
+block width is 256 tokens. The example sets `kv_cache_block_tokens: Some(3)`
+to make short prompts eligible.
+
+Assign a stable 32-byte ID in the trusted host. Give each request the scope
+of the sessions it may share with. Do not accept a caller-selected ID.
+
+```rust
+use nxrt_engine::{AdmissionOptions, PrefixCacheScope};
+
+let scope = PrefixCacheScope::new(authorized_domain_id);
+let mut batch = engine.continuous_batch_manager(2)?;
+let handle = batch.submit_in_scope(request, scope, AdmissionOptions::default())?;
+```
+
+Drive `step()` while `has_pending_work()`, then `drain()`. Match
+`Finished` events from `poll()` by handle and read `result.prefix_cache_hit_len`.
+Handle `Aborted` separately. With a queue deadline, also check
+[`poll_admissions()` for rejections](validation/state-kv/fair-prefill.md#waiting-for-a-slot).
+The scope follows the request through priority scheduling and slot reuse.
+Only a successful commit shares a new block. Set `request.options.cold_start`
+before submission to skip both lookup and publication for that row.
+
+`submit` and `submit_with_admission` use the unscoped partition, distinct
+even from an all-zero ID. Anonymous HTTP requests do not select a scope.
+This batch path shares eligible RAM/SSD blocks. It does not search the
+separate recurrent checkpoint index used by named sessions. An unsupported
+backend can still generate with zero reuse. [Check isolation and cancellation](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
+
+If you implement `BatchedDecodeSession`, the last argument to
+`try_restore_prefix_for_row` is now `Option<&[u8; 32]>`. Use the same
+scope for lookup and publication, including on a miss. If the backend
+cannot preserve the partition, skip both operations for scoped requests.
 
 #### Share conditioned prefixes
 

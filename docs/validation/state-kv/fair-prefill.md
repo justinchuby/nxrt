@@ -161,6 +161,22 @@ a freshly opened engine restores nine from SSD. Another test fails one
 suffix while its sibling commits. The compressed attention case checks
 reuse with the group permission both enabled and disabled.
 
+To verify [per-request scopes](../../NATIVE_SESSION_STATE.md#reuse-a-prefix-in-a-continuous-batch)
+on the Native CPU backend, run these two tests from the repository root.
+
+```sh
+bazelisk test //:nxrt-engine-test --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=tiered_batch_scopes_ --test_output=all --nocache_test_results
+```
+
+One test admits B ahead of A and queues an unscoped request until a slot
+opens. After flushing to SSD and reopening the engine, named sessions
+submit the same ten tokens. A (all-zero ID), B and the unscoped session
+restore 9, 6 and 3 tokens respectively and generate identical output.
+The other test cancels A at the six-token boundary, commits B on the reused
+slot, then checks that A misses, bypasses a warm cache with `cold_start`,
+and finally restores its own six tokens.
+
 ## Failure isolation
 
 Independent slots can share a scheduling step while owning separate

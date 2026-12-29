@@ -256,7 +256,15 @@ pub trait BatchedDecodeSession<'a> {
     /// Attempt to restore a cached prefix checkpoint (e.g., from a tiered
     /// RAM+SSD prefix block store) into an empty newly assigned `row`,
     /// returning the number of restored prefix tokens (`0` on miss).
-    fn try_restore_prefix_for_row(&mut self, _row: usize, _prompt_tokens: &[u32]) -> Result<usize> {
+    /// A host-assigned scope partitions both lookup and later publication.
+    /// None is a separate partition. If the backend cannot honor a scope,
+    /// skip reuse and publication for that request.
+    fn try_restore_prefix_for_row(
+        &mut self,
+        _row: usize,
+        _prompt_tokens: &[u32],
+        _scope: Option<&[u8; 32]>,
+    ) -> Result<usize> {
         Ok(0)
     }
     /// Optional absolute row position at which to end a prefill forward.
