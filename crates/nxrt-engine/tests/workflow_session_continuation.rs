@@ -1657,6 +1657,20 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
         PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(child.to_string()),
     )?;
     assert_eq!(values(&child_output)?, vec![0]);
+    let selected = engine.session_version(child)?;
+    let advanced = engine.promote_session_at_version(&next, &selected)?;
+    assert_eq!(engine.session_position(owner)?, position);
+    assert_ne!(advanced, next);
+    assert_eq!(engine.session_version(owner)?, advanced);
+    for _ in 0..4 {
+        let expected = engine.run_pipeline_outputs(
+            PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(child.to_string()),
+        )?;
+        assert_eq!(
+            values(&engine.run_pipeline_outputs(request())?)?,
+            values(&expected)?
+        );
+    }
     Ok(())
 }
 
@@ -2451,5 +2465,135 @@ fn workflow_portable_declared_tokenizer_asset_uses_loaded_embedded_json_across_r
             .token_ids,
         &[expected[1]]
     );
+    Ok(())
+}
+
+#[test]
+fn workflow_selection_checks_both_live_turns_and_nested_ancestry() -> anyhow::Result<()> {
+    use nxrt_engine::SessionVersionConflict;
+    let mut engine = Engine::from_dir(&decoder_package(), EngineConfig::default())?;
+    let root = engine.create_session()?;
+    engine.generate_in_session(root, tokens(&[2, 4, 6, 3], 3))?;
+    let base = engine.session_version(root)?;
+    let fork = |e: &mut Engine, v: &nxrt_engine::SessionVersion| {
+        let plan = e.prepare_session_fork_at_version(v.session_id(), v)?;
+        Ok::<_, anyhow::Error>(e.fork_session(plan)?)
+    };
+    let child = fork(&mut engine, &base)?;
+    let sibling = fork(&mut engine, &base)?;
+    let middle = engine.session_version(child)?;
+    let leaf = fork(&mut engine, &middle)?;
+    let old = engine.session_version(leaf)?;
+    engine.generate_in_session(leaf, tokens(&[5, 7], 2))?;
+    let tip = engine.session_version(leaf)?;
+    let selected = engine.session_conversation(leaf)?;
+    assert_ne!(selected, engine.session_conversation(root)?);
+    assert!(
+        engine
+            .promote_session_at_version(&middle, &old)
+            .unwrap_err()
+            .is::<SessionVersionConflict>()
+    );
+    assert!(engine.promote_session_at_version(&base, &tip).is_err());
+    let mut peer = Engine::from_dir(&decoder_package(), EngineConfig::default())?;
+    let other = peer.create_session()?;
+    assert_eq!(other, root);
+    assert!(
+        engine
+            .promote_session_at_version(&peer.session_version(other)?, &tip)
+            .unwrap_err()
+            .is::<SessionVersionConflict>()
+    );
+    engine.take_committed_workflow_publications();
+    let chosen = engine.promote_session_at_version(&middle, &tip)?;
+    assert_eq!(engine.session_version(leaf)?, tip);
+    engine.close_session(leaf)?;
+    let next = engine.promote_session_at_version(&base, &chosen)?;
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    assert_eq!(engine.session_version(root)?, next);
+    assert_eq!(engine.session_conversation(root)?, selected);
+    assert_eq!(engine.session_version(child)?, chosen);
+    let stale_branch = engine.session_version(sibling)?;
+    assert!(
+        engine
+            .promote_session_at_version(&base, &stale_branch)
+            .unwrap_err()
+            .is::<SessionVersionConflict>()
+    );
+    assert!(
+        engine
+            .promote_session_at_version(&next, &stale_branch)
+            .is_err()
+    );
+    let reset = fork(&mut engine, &next)?;
+    engine.reset_session(reset)?;
+    let detached = engine.session_version(reset)?;
+    assert!(engine.promote_session_at_version(&next, &detached).is_err());
+    assert_eq!(engine.session_version(root)?, next);
+    engine.close_session(child)?;
+    let mut prompt = selected.unwrap();
+    prompt.extend_from_slice(&[9, 8]);
+    let expected = peer.generate_in_session(other, tokens(&prompt, 2))?;
+    let actual = engine.generate_in_session(root, tokens(&[9, 8], 2))?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(
+        engine.session_conversation(root)?,
+        peer.session_conversation(other)?
+    );
+    Ok(())
+}
+
+#[test]
+fn workflow_selection_refunds_failed_kernel_capture_and_resumes_the_chosen_stream()
+-> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut engine = portable_component_engine(package.path())?;
+    let parent = engine.create_session()?;
+    let draw = |e: &mut Engine, id| -> anyhow::Result<_> {
+        Ok(e.generate_in_session(id, tokens(&[2, 4, 3], 1))?.token_ids[0])
+    };
+    assert_eq!(draw(&mut engine, parent)?, expected[0]);
+    let base = engine.session_version(parent)?;
+    let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+    let child = engine.fork_session(plan)?;
+    assert_eq!(draw(&mut engine, child)?, expected[1]);
+    let tip = engine.session_version(child)?;
+    let old = workflow_file(&engine, parent)?;
+    let chosen = workflow_file(&engine, child)?;
+    // The same bytes imported into a sibling grant no live selection right.
+    let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+    let imported = engine.fork_session(plan)?;
+    engine.restore_workflow_session_state(imported, &mut &chosen[..], Default::default())?;
+    let foreign = engine.session_version(imported)?;
+    assert!(engine.promote_session_at_version(&base, &foreign).is_err());
+    engine.close_session(imported)?;
+    let parent_revision = engine.observe_session_revision(parent)?;
+    let child_revision = engine.observe_session_revision(child)?;
+    let manager = engine.governor().process_memory_manager();
+    let baseline = manager.process_used(Tier::Host);
+    let limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, baseline)?;
+    let denied = engine.promote_session_at_version(&base, &tip);
+    manager.set_process_limit(Tier::Host, limit)?;
+    assert!(denied.is_err());
+    assert_eq!(manager.process_used(Tier::Host), baseline);
+    assert_eq!(engine.session_version(parent)?, base);
+    assert_eq!(engine.session_version(child)?, tip);
+    assert_eq!(workflow_file(&engine, parent)?, old);
+    assert_eq!(workflow_file(&engine, child)?, chosen);
+    assert!(parent_revision.is_current() && child_revision.is_current());
+    let next = engine.promote_session_at_version(&base, &tip)?;
+    assert!(!parent_revision.is_current());
+    assert!(child_revision.is_current());
+    assert_ne!(next, base);
+    assert_eq!(workflow_file(&engine, parent)?, chosen);
+    for &token in &expected[2..] {
+        assert_eq!(draw(&mut engine, parent)?, token);
+        assert_eq!(draw(&mut engine, child)?, token);
+    }
+    drop(engine);
+    assert_eq!(manager.process_used(Tier::Host), 0);
     Ok(())
 }

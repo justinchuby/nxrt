@@ -1140,18 +1140,18 @@ impl EngineDriver {
         )?
     }
 
-    /// Select an observed direct child of a named Native session. The
+    /// Select an observed direct child of a named session. The
     /// worker keeps both leases through publication and leaves the child
     /// runnable. A lost reply can follow a commit. Reconcile the parent
     /// version before retrying, never substitute a newer child stamp.
-    pub async fn promote_native_session_at_version(
+    pub async fn promote_session_at_version(
         &self,
         parent: SessionLeaseGuard,
-        expected_parent: nxrt_engine::NativeSessionVersion,
+        expected_parent: nxrt_engine::SessionVersion,
         child: SessionLeaseGuard,
-        selected: nxrt_engine::NativeSessionVersion,
-    ) -> anyhow::Result<nxrt_engine::NativeSessionVersion> {
-        for (lease, version) in [(&parent, expected_parent), (&child, selected)] {
+        selected: nxrt_engine::SessionVersion,
+    ) -> anyhow::Result<nxrt_engine::SessionVersion> {
+        for (lease, version) in [(&parent, &expected_parent), (&child, &selected)] {
             self.validate_session_binding(lease.binding())?;
             let session = lease.placement().engine_session_id;
             if version.session_id() != session {
@@ -1160,11 +1160,11 @@ impl EngineDriver {
         }
         anyhow::ensure!(
             parent.placement().worker == child.placement().worker,
-            "Native promotion requires both sessions on the same worker. Select a direct fork of the parent"
+            "Session promotion requires both sessions on the same worker. Select a direct fork of the parent"
         );
         let (response, rx) = oneshot::channel();
         self.session_commands(parent.placement())?
-            .send(DriverCommand::PromoteNativeSession {
+            .send(DriverCommand::PromoteSession {
                 parent,
                 expected_parent,
                 child,

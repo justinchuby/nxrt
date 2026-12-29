@@ -918,6 +918,66 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
 }
 
 #[test]
+fn managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated()
+-> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedKvStorage;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let archive = temp.path().join("generation.nxrtpackage");
+    pack(&root, &archive)?;
+    let history = |engine: &Engine, id: String| -> anyhow::Result<_> {
+        Ok(engine
+            .export_workflow_kv(&id, "left")?
+            .map(|v| v.to_vec_f32()))
+    };
+    for managed_kv in [ManagedKvStorage::Paged, ManagedKvStorage::Contiguous] {
+        let config = EngineConfig {
+            managed_kv,
+            page_size: 2,
+            ..Default::default()
+        };
+        let mut engine =
+            Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
+        let parent = engine.create_session()?;
+        engine.generate_in_session(parent, input("unused").request)?;
+        let base = engine.session_version(parent)?;
+        let prefix = history(&engine, parent.to_string())?;
+        let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+        let sibling = engine.fork_session(plan)?;
+        let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+        let child = engine.fork_session(plan)?;
+        engine.generate_in_session(child, input("unused").request)?;
+        let tip = engine.session_version(child)?;
+        let chosen = history(&engine, child.to_string())?;
+        assert_ne!(chosen, prefix);
+        let next = engine.promote_session_at_version(&base, &tip)?;
+        assert_eq!(engine.session_version(parent)?, next);
+        assert_eq!(engine.session_version(child)?, tip);
+        assert_eq!(
+            engine.session_position(parent)?,
+            engine.session_position(child)?
+        );
+        assert_eq!(history(&engine, parent.to_string())?, chosen);
+        engine.generate_in_session(parent, input("unused").request)?;
+        assert_ne!(history(&engine, parent.to_string())?, chosen);
+        assert_eq!(history(&engine, child.to_string())?, chosen);
+        assert_eq!(history(&engine, sibling.to_string())?, prefix);
+        engine.close_session(child)?;
+        engine.close_session(sibling)?;
+        let fresh = engine.create_session()?;
+        for _ in 0..3 {
+            engine.generate_in_session(fresh, input("unused").request)?;
+        }
+        assert_eq!(
+            history(&engine, parent.to_string())?,
+            history(&engine, fresh.to_string())?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn generation_storage_policy_follows_live_branches() -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage;
     let temp = tempfile::tempdir()?;

@@ -1080,6 +1080,32 @@ impl ManagedBackend {
         })
     }
 
+    /// Selecting an unstarted child of an unstarted parent has no slot
+    /// entry to publish. A committed frame can never disappear on selection.
+    pub(crate) fn prepare_promotion<'a>(
+        &'a mut self,
+        target: &str,
+        fork: ManagedFork,
+    ) -> Result<impl FnOnce() + 'a> {
+        ensure!(
+            Arc::ptr_eq(&self.program.graphs.policy, &fork.policy),
+            "foreign slot policy for {target:?}, select a child of the same managed program"
+        );
+        ensure!(
+            fork.head.is_some() || !self.histories.contains_key(target),
+            "missing committed slots for {target:?}, select a complete child"
+        );
+        let publish = fork
+            .head
+            .map(|head| self.prepare_restore(target, head))
+            .transpose()?;
+        Ok(move || {
+            if let Some(publish) = publish {
+                publish();
+            }
+        })
+    }
+
     pub(crate) fn capture_fork(&self, source: &str) -> Result<ManagedFork> {
         let policy = &self.program.graphs.policy;
         policy.require_branch()?;

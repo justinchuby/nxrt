@@ -445,7 +445,11 @@ impl Engine {
         })?;
         let child = self.fresh_workflow_session_id();
         self.workflow
-            .install_session_fork(&child.to_string(), prepared.snapshot)
+            .install_session_fork(
+                &child.to_string(),
+                prepared.snapshot,
+                Some(&prepared.source_version),
+            )
             .map_err(|error| SessionForkError::Publication(format!("{error:#}")))?;
         self.workflow_sessions.insert(child, position.get());
         Ok(child)

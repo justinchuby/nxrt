@@ -352,7 +352,12 @@ mod admission_tests {
         let parent = decoder_stamp(driver.session_version(&acquire(a)).await?);
         let child = decoder_stamp(driver.session_version(&acquire(b)).await?);
         let refusal = driver
-            .promote_native_session_at_version(acquire(a), parent, acquire(b), child)
+            .promote_session_at_version(
+                acquire(a),
+                nxrt_engine::SessionVersion::Native(parent),
+                acquire(b),
+                nxrt_engine::SessionVersion::Native(child),
+            )
             .await
             .unwrap_err();
         assert!(refusal.to_string().contains("same worker"), "{refusal:#}");
@@ -4618,22 +4623,34 @@ mod native_fork_publication_tests {
         let (tip, _) = advance(driver, lease(&leaf)?, tip).await?;
         assert!(
             driver
-                .promote_native_session_at_version(lease(&parent)?, base, lease(&leaf)?, tip,)
+                .promote_session_at_version(
+                    lease(&parent)?,
+                    nxrt_engine::SessionVersion::Native(base),
+                    lease(&leaf)?,
+                    nxrt_engine::SessionVersion::Native(tip)
+                )
                 .await
                 .is_err()
         );
-        let selected = driver
-            .promote_native_session_at_version(lease(&child)?, middle, lease(&leaf)?, tip)
-            .await?;
+        let selected = decoder_stamp(
+            driver
+                .promote_session_at_version(
+                    lease(&child)?,
+                    nxrt_engine::SessionVersion::Native(middle),
+                    lease(&leaf)?,
+                    nxrt_engine::SessionVersion::Native(tip),
+                )
+                .await?,
+        );
         assert_ne!(selected, middle);
         assert_eq!(sessions.leases().held(), 0);
         crate::conversation::delete_session(&state, &leaf).await?;
         let choose = |parent_stamp, child_stamp| -> anyhow::Result<_> {
-            Ok(Box::pin(driver.promote_native_session_at_version(
+            Ok(Box::pin(driver.promote_session_at_version(
                 lease(&parent)?,
-                parent_stamp,
+                nxrt_engine::SessionVersion::Native(parent_stamp),
                 lease(&child)?,
-                child_stamp,
+                nxrt_engine::SessionVersion::Native(child_stamp),
             )))
         };
 

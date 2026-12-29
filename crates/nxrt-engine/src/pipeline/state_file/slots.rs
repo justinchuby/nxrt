@@ -581,6 +581,7 @@ impl WorkflowRuntime {
                 managed: None,
                 native_components: None,
             },
+            None,
         )?;
         Ok(slots)
     }

@@ -332,6 +332,38 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
         second_receipt.committed_version(),
         Some(driver.session_version(&lease()).await?)
     );
+    // Selection is local to the fork domain. No file or export permission is needed.
+    let base = driver.session_version(&lease()).await?;
+    fork(base.clone()).await?;
+    let child = || {
+        sessions
+            .acquire(sessions.get("local").unwrap().unwrap(), "local")
+            .unwrap()
+    };
+    let stale = driver.session_version(&child()).await?;
+    let output = session_turn(driver, sessions, "local", vec![1, 2, 3]).await?;
+    let selected = driver.session_version(&child()).await?;
+    assert!(
+        driver
+            .promote_session_at_version(lease(), base.clone(), child(), stale)
+            .await
+            .unwrap_err()
+            .is::<nxrt_engine::SessionVersionConflict>()
+    );
+    let advanced = driver
+        .promote_session_at_version(lease(), base.clone(), child(), selected.clone())
+        .await?;
+    assert_eq!(sessions.leases().held(), 0);
+    assert_eq!(driver.session_version(&lease()).await?, advanced);
+    assert_eq!(driver.session_version(&child()).await?, selected);
+    assert_eq!(
+        driver.session_token_count(binding.placement()).await?,
+        branch.len() + 2 + output.len()
+    );
+    reject(driver, lease(), base).await?;
+    driver
+        .close_session(sessions.take_for_close("local")?)
+        .await?;
     driver
         .close_session(sessions.take_for_close("package")?)
         .await?;

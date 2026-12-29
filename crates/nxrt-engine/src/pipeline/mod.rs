@@ -750,6 +750,9 @@ pub(crate) struct SessionTurnVersion {
     value: u64,
     incarnation: Arc<()>,
     observed: crate::session_revision::RevisionObservers,
+    // Only named, local forks can replace an existing owner. Keep one
+    // identity, never an ancestor chain or the parent's live resources.
+    parent: Option<Arc<session_snapshot::ForkBase>>,
 }
 impl SessionTurnVersion {
     pub(crate) fn value(&self) -> u64 {
@@ -760,6 +763,7 @@ impl SessionTurnVersion {
             value,
             incarnation: Arc::new(()),
             observed: Default::default(),
+            parent: None,
         }
     }
     fn next_value(session_id: &str, value: u64) -> anyhow::Result<u64> {
@@ -2413,6 +2417,7 @@ impl WorkflowRuntime {
         &self,
         session_id: &str,
         snapshot: WorkflowSessionSnapshot,
+        parent: Option<&SessionTurnVersion>,
     ) -> anyhow::Result<()> {
         self.require_session_idle(session_id)?;
         anyhow::ensure!(
@@ -2450,11 +2455,14 @@ impl WorkflowRuntime {
                 "opaque slot ownership differs for session {session_id:?}, fork within the original workflow"
             ),
         };
-        let replacement = PreparedSessionVersionReplacement::prepare(
+        let mut replacement = PreparedSessionVersionReplacement::prepare(
             &self.worker,
             session_id,
             snapshot.maps.turn_version,
         )?;
+        if let Some(base) = parent {
+            replacement.set_fork_base(base);
+        }
         let component_publication = if let Some(state) = snapshot.native_components {
             let set = self.backend.native_components.as_ref()
                 .context("workflow fork has Native component state but destination backend has no Native components; reload the original package")?;

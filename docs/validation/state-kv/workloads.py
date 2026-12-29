@@ -311,6 +311,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::pipeline_generation_counts_only_the_owners_committed_tokens",
         "invoke::slots::workflow::package::generation::managed_session_file_rebinds_history_without_publishing_failed_imports",
         "invoke::slots::workflow::package::generation::managed_handoff_prices_real_rows_and_preserves_forks",
+        "invoke::slots::workflow::package::generation::managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated",
         "invoke::slots::workflow::package::generation::shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut",
         "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",
@@ -400,6 +401,8 @@ CASES = {
     "nxrt-engine-test-workflow_session_continuation": [
         "workflow_file_migration_refusal_preserves_source_and_success_resumes_at_destination",
         "workflow_file_uses_the_restored_conversation_position",
+        "workflow_selection_checks_both_live_turns_and_nested_ancestry",
+        "workflow_selection_refunds_failed_kernel_capture_and_resumes_the_chosen_stream",
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
     ],
     "nxrt-engine-test": [
