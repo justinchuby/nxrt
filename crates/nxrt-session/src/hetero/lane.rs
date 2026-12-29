@@ -79,41 +79,23 @@ impl<'a> SessionExecutionLane<'a> {
             });
         }
         if let Some(sequences) = &mut self.device.fixed_sequences {
-            if sequences.policy == FixedSequencePolicy::Capture {
-                // Explicit capture already includes reuse.
+            // An explicit capture request already includes reuse.
+            if sequences.policy == FixedSequencePolicy::Capture || sequences.policy == policy {
                 return Ok(());
             }
-            if sequences.policy == FixedSequencePolicy::Automatic {
-                // A prepared automatic batch already covers all Device
-                // calls. Only eligibility declines need a wider search.
-                sequences
-                    .starts
-                    .retain(|_, entry| !matches!(entry, FixedSequence::Declined));
-                if let Some(workspace) = &mut self.device.workspace {
-                    workspace.bindings.ports.clear();
-                }
+            let previous = std::mem::replace(&mut sequences.policy, policy);
+            if previous != FixedSequencePolicy::Automatic {
+                return Ok(());
             }
-            if policy != sequences.policy {
-                for entry in sequences.starts.values_mut() {
-                    if let FixedSequence::Prepared { recording, .. } = entry {
-                        match (policy, *recording) {
-                            (FixedSequencePolicy::Capture, FixedRecording::Unrequested) => {
-                                *recording = FixedRecording::Initial;
-                            }
-                            (FixedSequencePolicy::Reuse, FixedRecording::Initial) => {
-                                *recording = FixedRecording::Unrequested;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            sequences.policy = policy;
+            // Explicit policies can search beyond the automatic batch.
+            sequences
+                .starts
+                .retain(|_, entry| !matches!(entry, FixedSequence::Declined));
         } else {
-            if let Some(workspace) = &mut self.device.workspace {
-                workspace.bindings.ports.clear();
-            }
             self.device.fixed_sequences = Some(FixedSequences::new(policy));
+        }
+        if let Some(workspace) = &mut self.device.workspace {
+            workspace.bindings.ports.clear();
         }
         Ok(())
     }
@@ -169,7 +151,7 @@ impl<'a> SessionExecutionLane<'a> {
         else {
             return Ok(false);
         };
-        if !capture_enabled || sequence.is_captured() || recording.pending() {
+        if !capture_enabled || sequence.is_captured() || *recording != FixedRecording::Attempted {
             return Ok(false);
         }
         *recording = FixedRecording::Recapture;
