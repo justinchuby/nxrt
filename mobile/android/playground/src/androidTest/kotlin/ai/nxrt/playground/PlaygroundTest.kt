@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -77,6 +78,28 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    private fun removeExample(download: String) {
+        val action = hasText("Delete from Models") and isEnabled()
+        ui.waitUntil(10000) { ui.onAllNodes(action).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(action).performScrollTo().assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        waitForText(download)
+    }
+
+    @Test fun speech() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Download NeMo").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText("Download NeMo").performScrollTo().performClick()
+        waitForText("Transcribe sample", 90000)
+        ui.onNodeWithText("Transcribe sample").performScrollTo().performClick()
+        waitForText("where is my brother now", 45000)
+        removeExample("Download NeMo")
+    }
+
     @Test fun vision() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()
@@ -91,8 +114,7 @@ class PlaygroundTest {
         ui.waitUntil(30000) { ui.onAllNodesWithContentDescription("Center crop").fetchSemanticsNodes().isNotEmpty() }
         val cats = ui.onAllNodes(hasText("tabby", substring = true) or hasText("cat ·", substring = true))
             .fetchSemanticsNodes()
-        ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
-        waitForText("Download MobileNetV2")
+        removeExample("Download MobileNetV2")
         check(cats.isNotEmpty())
     }
 

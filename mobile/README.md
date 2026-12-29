@@ -54,7 +54,13 @@ tensor editor still handles ordinary tensor graphs only.
    in NCHW order and shows the top three ImageNet labels after softmax.
    This recipe verifies the [bundled pin](catalog/README.md) on each run.
    Other files have no inferred photo recipe. The app does not upload photos.
-6. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
+6. In **Models**, tap **Download NeMo** (27 MB). Choose **Transcribe sample**
+   or **Choose WAV** for a mono, 16 kHz, signed PCM16 recording between 0.1 and
+   10 seconds. The demo uses an English speech recognizer and greedy CTC decoding.
+   It needs no microphone permission. The app reads a selected file locally and
+   clears the transcript when backgrounded. See the [speech recipe](catalog/README.md#english-speech)
+   for model, recording and attribution details.
+7. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
    **Add 2** to reach 5. **Save branch**, add 2 again to reach 7, then
    **Restore branch** and **Subtract 1**. The graph now returns 4. In
    **KV attention**, append [2, 4] and then [0, 0]. The second query has
@@ -102,8 +108,10 @@ Use clean simulators or dedicated test devices. The live tests download the
 pinned public model, draw a vertical stroke, assert the predicted digit before
 and after relaunch (iOS) or activity recreation (Android), then remove the
 download. The photo test downloads MobileNetV2, checks for a cat label in the
-top three on the bundled sample, then deletes the model. Check the system picker
-separately with a portrait photo. Use English device settings. Verify all five
+top three on the bundled sample, then deletes the model. The speech test expects
+“where is my brother now” on the bundled WAV. Check the system pickers separately
+with a portrait photo, a WAV and an unsupported recording. Use English device
+settings. Verify all six
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -120,7 +128,7 @@ xcodebuild -project mobile/apple/Playground/Playground.xcodeproj \
 For offline checks, add both
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph` and
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab`.
-The live test skips an existing installation to preserve the user's copy.
+Each live test skips an existing installation to preserve the user's copy.
 
 With an ARM64 Android device attached, run the following from the same SDK
 and debug signing environment. Repeat on 4 KB and 16 KB devices. Run against
@@ -133,7 +141,7 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```
 
-Omit the liveHub property to skip the two network tests. The app and UI runner must
+Omit the liveHub property to skip the four network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 

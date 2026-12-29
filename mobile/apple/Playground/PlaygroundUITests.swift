@@ -178,3 +178,30 @@ extension PlaygroundUITests {
     XCTAssertTrue(prediction.contains("cat") || prediction.contains("tabby"), prediction)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testSpeech() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let download = app.buttons["Download NeMo"]
+    if !download.waitForExistence(timeout: 4) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+    }
+    if !download.isHittable { app.swipeUp() }
+    download.tap()
+    let sample = app.buttons["Transcribe sample"]
+    XCTAssertTrue(sample.waitForExistence(timeout: 90), app.debugDescription)
+    if !sample.isHittable { app.swipeUp() }
+    sample.tap()
+    let transcript = app.staticTexts["transcript"]
+    if !transcript.waitForExistence(timeout: 5) { app.swipeUp() }
+    XCTAssertTrue(transcript.waitForExistence(timeout: 45), app.debugDescription)
+    let text = transcript.label
+    if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
+    XCTAssertEqual(text, "where is my brother now")
+  }
+}

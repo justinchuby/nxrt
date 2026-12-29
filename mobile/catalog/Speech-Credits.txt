@@ -1,0 +1,16 @@
+English speech recognition
+
+NeMo Conformer CTC Small by NVIDIA. ONNX export, INT8 quantization and
+token list by branchkit. The token list is bundled unchanged. The app
+downloads the unmodified ONNX model only on request.
+https://huggingface.co/nvidia/stt_en_conformer_ctc_small
+https://huggingface.co/branchkit/nemo-ctc-en-conformer-small-onnx/tree/4b77ce39fd7da7f1c6ea3418f97c20a4306b2145
+
+Speech sample from LibriSpeech by Vassil Panayotov, Guoguo Chen,
+Daniel Povey and Sanjeev Khudanpur, dev-clean 1272-135031-0012.
+Converted from FLAC to mono 16 kHz PCM WAV without changing the speech.
+https://www.openslr.org/12/
+https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy
+
+Both sources use Creative Commons Attribution 4.0 International.
+https://creativecommons.org/licenses/by/4.0/

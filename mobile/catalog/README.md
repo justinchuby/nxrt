@@ -1,6 +1,6 @@
 # Playground catalog
 
-The JSON files pin public ONNX Model Zoo artifacts by commit, size and SHA-256.
+The JSON files pin public Hugging Face artifacts by commit, size and SHA-256.
 The apps download weights only on request. Model cards and preprocessing
 instructions are available for [MNIST](https://huggingface.co/onnxmodelzoo/mnist-12)
 and [MobileNetV2](https://huggingface.co/onnxmodelzoo/mobilenetv2-12).
@@ -12,3 +12,26 @@ Both apps bundle the following unmodified files for the MobileNetV2 example.
   Each line corresponds to one output index. Keep the ordering intact.
 - [chelsea.png](https://github.com/scikit-image/scikit-image/blob/v0.24.0/skimage/data/chelsea.png)
   by Stefan van der Walt, [CC0](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea).
+
+## English speech
+
+The [quantized NeMo Conformer CTC Small export](https://huggingface.co/branchkit/nemo-ctc-en-conformer-small-onnx/tree/4b77ce39fd7da7f1c6ea3418f97c20a4306b2145)
+and bundled token list come from the same revision. Both apps check the
+download against the bundled descriptor before transcribing. The 1,025
+tokens are in ID order with the blank at 1,024. Collapse adjacent repeats
+before dropping blanks, then turn SentencePiece word boundaries into spaces.
+
+The apps use platform audio APIs for PCM and a shared ONNX preprocessing graph.
+Its input is a single Float32 waveform normalized by 32,768 from signed PCM16.
+The graph produces normalized log-mel features in [1, 80, frames] and an Int64
+frame count. Its two outputs feed the recognizer directly. To regenerate the
+text fixture with the ONNX checker, run from the repository root.
+
+```sh
+uv run mobile/catalog/nemo_features.py
+git diff --exit-code -- mobile/catalog/nemo_features.onnx.textproto
+```
+
+The bundled [LibriSpeech sample](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy/tree/5be91486e11a2d616f4ec5db8d3fd248585ac07a)
+is clip 1272-135031-0012, converted losslessly to WAV. The UI tests require
+the five reference words in order. See [credits and licenses](Speech-Credits.txt).
