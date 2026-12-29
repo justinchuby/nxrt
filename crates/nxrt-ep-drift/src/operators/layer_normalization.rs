@@ -1651,9 +1651,18 @@ pub(crate) fn packed_source(
     group: Option<[i32; 4]>,
     swish: Option<Swish>,
 ) -> String {
-    // Long group rows have at least 128 iterations per thread. Expose
-    // independent loads without reassociating either FP32 moment.
-    let unroll = if group.is_some() && width >= 32768 {
+    // A complete subgroup stripe assigns the same number of elements to
+    // each lane. Keep a bounded private copy at source precision through
+    // both reductions and the affine pass, preserving the FP32 sum order.
+    // Cap at 128 half values per lane. Longer rows keep streaming, as
+    // do tails that would need a different trip count for some lanes.
+    let keep_row =
+        group.is_none() && threads == 32 && (32..=4096).contains(&width) && width % 32 == 0;
+    let unroll = if keep_row {
+        "#pragma clang loop unroll(full)"
+    } else if group.is_some() && width >= 32768 {
+        // Expose independent loads in long group rows without changing
+        // the reduction order or retaining the entire row.
         "#pragma clang loop unroll_count(8)"
     } else {
         ""
@@ -1678,6 +1687,16 @@ pub(crate) fn packed_source(
             )
         }
         _ => "float(x[col])".to_owned(),
+    };
+    let iterations = if keep_row {
+        format!("for (int i=0; i<{}; ++i)", width / 32)
+    } else {
+        format!("for (int col=lane; col<{width}; col+={threads})")
+    };
+    let column = if keep_row {
+        "int col = lane + i*32;\n    "
+    } else {
+        ""
     };
     let (stats, index, normalized) = if let Some(input) = group {
         (
@@ -1720,21 +1739,36 @@ pub(crate) fn packed_source(
             format!("({load}-mean)/stddev"),
         )
     } else {
+        let (declaration, read, element) = if keep_row {
+            (
+                format!("{ty} cached[{}];", width / 32),
+                "cached[i] = x[lane + i*32];",
+                "float(cached[i])",
+            )
+        } else {
+            (String::new(), "", "float(x[col])")
+        };
         (
             format!(
-                r#"  float sum = 0.0f;
-  for (int col=lane; col<{width}; col+={threads}) sum += float(x[col]);
+                r#"  {declaration}
+  float sum = 0.0f;
+  {unroll}
+  {iterations} {{
+    {read}
+    sum += {element};
+  }}
   float mean = {reduce}(sum) / float({width});
   float ss = 0.0f;
-  for (int col=lane; col<{width}; col+={threads}) {{
-    float v = float(x[col])-mean;
+  {unroll}
+  {iterations} {{
+    float v = {element}-mean;
     ss = fma(v,v,ss);
   }}
   float inv = 1.0f / sqrt({reduce}(ss) / float({width}) + {epsilon:e}f);
 "#
             ),
             "col".to_string(),
-            "(float(x[col])-mean)*inv".to_owned(),
+            format!("({element}-mean)*inv"),
         )
     };
     let store = if let Some(Swish { alpha: bits, .. }) = swish {
@@ -1756,8 +1790,8 @@ MAIN_FUNCTION($0) {{
   device {ty}* out = reinterpret_cast<device {ty}*>(args.output.GetHandle()) + start;
   {stats}
   {unroll}
-  for (int col=lane; col<{width}; col+={threads}) {{
-    int index = {index};
+  {iterations} {{
+    {column}int index = {index};
     float y = float({ty}({normalized})) * float(gamma[index]);
     {bias}
     {store}
@@ -2081,6 +2115,29 @@ fn fp32_row_affine_requires_complete_vectors_and_private_statistics() {
     g.flags = 0;
     g.storage = 1;
     assert!(!fp32_rows(&Kind::Layer, &g));
+}
+
+#[test]
+fn packed_layer_keeps_only_complete_bounded_subgroup_rows() {
+    for ty in ["half", "bfloat"] {
+        for (width, threads, group, keep) in [
+            (32, 32, None, true),
+            (1280, 32, None, true),
+            (4096, 32, None, true),
+            (4128, 32, None, false),
+            (318, 32, None, false),
+            (320, 1, None, false),
+            (1280, 256, Some([1, 1, 4, 320]), false),
+        ] {
+            let source = packed_source(ty, width, 1e-5, true, threads, group, None);
+            assert_eq!(source.contains("cached["), keep);
+            if keep {
+                assert!(source.contains(&format!("{ty} cached[{}]", width / 32)));
+                assert_eq!(source.matches("x[").count(), 1);
+                assert_eq!(source.matches("float(cached[i])").count(), 3);
+            }
+        }
+    }
 }
 
 #[test]
