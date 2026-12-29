@@ -40,7 +40,8 @@ impl Engine {
         control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<GenerateResult> {
         let session = expected.session_id();
-        self.validate_native_turn(expected, &request)?;
+        self.native_state_at_version(expected)?;
+        Self::validate_native_prompt(&request)?;
         // This exclusive borrow spans validation, admission and publication.
         self.generate_in_session_with_tool_policy_callbacks(
             session,
@@ -61,28 +62,18 @@ impl Engine {
         turn: crate::ServingRequest,
         callbacks: crate::ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        if turn.session_id != Some(expected.session_id()) {
-            return Err(SessionVersionConflict {
-                session: expected.session_id(),
-            }
-            .into());
-        }
-        match expected {
-            SessionVersion::Native(stamp) => {
-                self.validate_native_turn(*stamp, &turn.request)?;
-                anyhow::ensure!(turn.media.is_none(), InvalidNativeSessionPrompt);
-            }
-            SessionVersion::Workflow(stamp) => self.check_workflow_version(stamp)?,
+        let session = turn.session_id.ok_or_else(|| SessionVersionConflict {
+            session: expected.session_id(),
+        })?;
+        self.require_session_version(session, expected)?;
+        if matches!(expected, SessionVersion::Native(_)) {
+            Self::validate_native_prompt(&turn.request)?;
+            anyhow::ensure!(turn.media.is_none(), InvalidNativeSessionPrompt);
         }
         self.serve(turn, callbacks)
     }
 
-    fn validate_native_turn(
-        &self,
-        expected: NativeSessionVersion,
-        request: &GenerateRequest,
-    ) -> anyhow::Result<()> {
-        self.native_state_at_version(expected)?;
+    fn validate_native_prompt(request: &GenerateRequest) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
                 (&request.prompt, request.options.session_prompt_mode),

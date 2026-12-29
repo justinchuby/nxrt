@@ -975,7 +975,7 @@ pub(super) fn handle_driver_command(
         }
         DriverCommand::ForkSession {
             source,
-            position,
+            boundary,
             reservation,
             child: slot,
             response,
@@ -985,7 +985,15 @@ pub(super) fn handle_driver_command(
             }
             let result = (|| -> anyhow::Result<()> {
                 let owner = source.placement();
-                let plan = engine.prepare_session_fork(owner.engine_session_id, position)?;
+                let id = owner.engine_session_id;
+                let plan = match boundary {
+                    SessionForkBoundary::Position(position) => {
+                        engine.prepare_session_fork(id, position)?
+                    }
+                    SessionForkBoundary::Version(expected) => {
+                        engine.prepare_session_fork_at_version(id, &expected)?
+                    }
+                };
                 let committed = reservation.commit()?;
                 let child = engine.fork_session(plan)?;
                 let placement = SessionPlacement::new(owner.worker, child, owner.instance());
@@ -1052,6 +1060,7 @@ pub(super) fn handle_driver_command(
             complete_driver_reply(engine, completion, response, result, ());
         }
         DriverCommand::ExportSession {
+            expected,
             registry,
             client_id,
             source,
@@ -1059,9 +1068,12 @@ pub(super) fn handle_driver_command(
             response,
         } => {
             let result = (|| {
+                let id = source.placement().engine_session_id;
+                if let Some(expected) = expected {
+                    engine.require_session_version(id, &expected)?;
+                }
                 let scope = engine.external_host_allocation_scope()?;
                 let prepare = |bytes| CheckpointPayload::new(&scope, limits.storage, bytes);
-                let id = source.placement().engine_session_id;
                 let (payload, archive, revision) = if engine.has_native_decode_session() {
                     let (payload, revision, scope) =
                         engine.write_native_session_checkpoint(id, prepare, limits.native)?;

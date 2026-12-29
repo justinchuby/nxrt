@@ -213,6 +213,19 @@ impl Engine {
         self.prepare_native_session_fork(source, position)
     }
 
+    /// Capture the observed turn only if it still belongs to this source.
+    /// Check before snapshotting and again at publication via the plan.
+    /// An unchanged token position alone cannot identify a workflow turn.
+    pub fn prepare_session_fork_at_version(
+        &mut self,
+        source: SessionId,
+        expected: &SessionVersion,
+    ) -> anyhow::Result<SessionForkPlan> {
+        self.require_session_version(source, expected)?;
+        let position = self.session_position(source)?;
+        Ok(self.prepare_session_fork(source, position)?)
+    }
+
     /// Publish a child from a fully admitted plan.
     pub fn fork_session(&mut self, plan: SessionForkPlan) -> Result<SessionId, SessionForkError> {
         self.validate_session_fork_origin(plan.source, plan.position, plan.prepared.origin())?;

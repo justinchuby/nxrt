@@ -107,19 +107,28 @@ impl Engine {
         }))
     }
 
-    pub(super) fn check_workflow_version(
+    /// Check a stamp against the actual owner selected by a caller or lease.
+    /// Hold exclusive access through the operation. Checking a version does
+    /// not retain state or grant permission to snapshot, fork or write.
+    pub fn require_session_version(
         &self,
-        expected: &WorkflowSessionVersion,
+        session: SessionId,
+        expected: &SessionVersion,
     ) -> Result<(), SessionVersionConflict> {
-        let session = expected.session;
-        if self.workflow_sessions.contains_key(&session)
-            && self
-                .workflow
-                .session_version_matches(&session.to_string(), &expected.turn)
-        {
-            Ok(())
-        } else {
-            Err(SessionVersionConflict { session })
+        if expected.session_id() != session {
+            return Err(SessionVersionConflict { session });
+        }
+        match expected {
+            SessionVersion::Native(stamp) => self.native_state_at_version(*stamp).map(|_| ()),
+            SessionVersion::Workflow(stamp)
+                if self.workflow_sessions.contains_key(&session)
+                    && self
+                        .workflow
+                        .session_version_matches(&session.to_string(), &stamp.turn) =>
+            {
+                Ok(())
+            }
+            SessionVersion::Workflow(_) => Err(SessionVersionConflict { session }),
         }
     }
 }

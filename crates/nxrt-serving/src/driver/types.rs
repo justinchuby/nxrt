@@ -264,7 +264,7 @@ pub enum DriverCommand {
     },
     ForkSession {
         source: SessionLeaseGuard,
-        position: nxrt_engine::SessionPosition,
+        boundary: SessionForkBoundary,
         reservation: SessionPlacementReservation,
         child: crate::session::PendingBinding,
         response: oneshot::Sender<anyhow::Result<()>>,
@@ -283,6 +283,7 @@ pub enum DriverCommand {
     },
     ExportSession {
         source: SessionLeaseGuard,
+        expected: Option<nxrt_engine::SessionVersion>,
         registry: crate::session::SessionRegistry,
         client_id: String,
         limits: super::SessionTransferLimits,

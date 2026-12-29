@@ -2568,6 +2568,7 @@ mod admission_tests {
                 registry.clone(),
                 "moving".into(),
                 registry.acquire(binding.clone(), "moving")?,
+                None,
                 Default::default(),
             )
             .await?;
