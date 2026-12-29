@@ -5624,15 +5624,26 @@ fn compile_graph(
             eprintln!("drift-flat-swiglu count={}", flat_pairs.len());
         }
     }
-    let project_gate = device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
-        && math29::split::projection_fits(device_info.max_workgroup_bytes)
+    let projection_scratch = if device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS)
+        != 0
         && device_info.max_threads_per_group >= 128
-        && device_info.max_group_size[0] >= 128;
-    let mut split_gates = math29::split::find(graph, &mut skipped_views, project_gate);
+        && device_info.max_group_size[0] >= 128
+    {
+        device_info.max_workgroup_bytes as usize
+    } else {
+        0
+    };
+    let mut split_gates = math29::split::find(graph, &mut skipped_views, projection_scratch);
     let mut rotary_views = BTreeSet::new();
     let affine = affine_projection::Plan::find(graph);
-    let residuals = if project_gate {
-        half_projection::residuals(graph, &matcher, &mut skipped_views, &affine)
+    let residuals = if projection_scratch > 0 {
+        half_projection::residuals(
+            graph,
+            &matcher,
+            &mut skipped_views,
+            &affine,
+            projection_scratch,
+        )
     } else {
         HashMap::new()
     };

@@ -40,6 +40,9 @@ enum Epilogue {
 // Four SIMD groups can reuse each input across twice as many outputs on
 // large products. The FP32 epilogue needs one workgroup tile of scratch.
 fn projection_tile(rows: usize, k: usize, n: usize, bytes: usize) -> Option<usize> {
+    if rows < 4 || !k.is_multiple_of(8) || !n.is_multiple_of(8) {
+        return None;
+    }
     [64_usize, 32].into_iter().find(|&tile| {
         (tile == 32 || rows.min(k).min(n) >= 128) && tile * tile * size_of::<f32>() <= bytes
     })
@@ -68,6 +71,7 @@ pub(super) fn residuals(
     matcher: &MatchSession<'_>,
     skipped: &mut std::collections::HashSet<NodeId>,
     affine: &affine_projection::Plan,
+    scratch: usize,
 ) -> HashMap<NodeId, Residual> {
     let mut found = HashMap::new();
     for add in g.nodes().values().filter(|node| node.op_type == "Add") {
@@ -96,15 +100,13 @@ pub(super) fn residuals(
             {
                 return Ok(true);
             }
-            let Some(geo) = Projection::transposed_product(g, g.node(product)) else {
+            let Some((geo, _)) = Projection::transposed_product(g, g.node(product), scratch) else {
                 return Ok(true);
             };
             let Ok(shape) = logical_shape(g, output) else {
                 return Ok(true);
             };
-            if !geo.k.is_multiple_of(8)
-                || !geo.n.is_multiple_of(8)
-                || !channel_bias(g.value(bias), shape.len(), geo.n)
+            if !channel_bias(g.value(bias), shape.len(), geo.n)
                 || [
                     skip,
                     capture_value(&matched, "product")?,
@@ -219,14 +221,19 @@ impl Projection {
         })
     }
 
-    pub(super) fn transposed_product(g: &Graph, node: &Node) -> Option<GemmGeometry> {
+    pub(super) fn transposed_product(
+        g: &Graph,
+        node: &Node,
+        scratch: usize,
+    ) -> Option<(GemmGeometry, usize)> {
         let plan = Self::parse(g, node)?;
         if !plan.trans_b || plan.epilogue != Epilogue::None {
             return None;
         }
         let geo = plan.geometry(g, node, node.outputs()[0]?).ok()?;
         // Preserve the standalone projection tile and reduction order.
-        (projection_tile(geo.rows, geo.k, geo.n, 32768) == Some(64)).then_some(geo)
+        let tile = projection_tile(geo.rows, geo.k, geo.n, scratch)?;
+        Some((geo, tile))
     }
 
     fn geometry(&self, g: &Graph, node: &Node, output: ValueId) -> Result<GemmGeometry> {
@@ -289,20 +296,15 @@ impl Projection {
             }
             ports.push((name, value));
         }
-        let tile = if rows >= 4
-            && k.is_multiple_of(8)
-            && n.is_multiple_of(8)
-            && builder.supports_tensor_ops()?
-            && builder.supports_x_workgroup(128)?
-        {
+        let tile = if builder.supports_tensor_ops()? && builder.supports_x_workgroup(128)? {
             projection_tile(rows, k, n, builder.max_workgroup_bytes()? as usize)
         } else {
             None
         };
-        if self.epilogue == Epilogue::RoundedBiasResidual && tile != Some(64) {
+        if self.epilogue == Epilogue::RoundedBiasResidual && tile.is_none() {
             return Err(unsupported(
                 node,
-                "residual projection requires 64-wide tensor tiles",
+                "residual projection requires tensor tiles",
             ));
         }
         let reduce = tile.is_none()
@@ -553,6 +555,7 @@ mod tests {
                 &MatchSession::new(g).unwrap(),
                 &mut skipped,
                 &Default::default(),
+                16384,
             );
             (found.len(), skipped.len())
         };
@@ -565,7 +568,8 @@ mod tests {
                     exposed.add_output(exposed.node(NodeId(id)).outputs()[0].unwrap());
                     assert_eq!(plan(&exposed), (0, 0));
                 }
-                assert_eq!(plan(&residual_graph(dtype, 127, reverse)), (0, 0));
+                assert_eq!(plan(&residual_graph(dtype, 127, reverse)), (1, 2));
+                assert_eq!(plan(&residual_graph(dtype, 3, reverse)), (0, 0));
             }
         }
     }
@@ -588,28 +592,34 @@ mod tests {
                     half::bf16::from_bits(x).to_f32()
                 }
             };
-            let data = [129 * 128, 136 * 128, 136, 129 * 136].map(|n| {
-                (0..n)
-                    .map(|i| encode(((i * 37 % 151) as f32 - 75.) / 83.))
-                    .collect::<Vec<_>>()
-            });
-            let inputs = data.each_ref().map(Vec::as_slice);
-            let product = run_typed_metal(
-                &graph(dtype, 129, 128, 136, true, false),
-                &inputs[..2],
-                dtype,
-                0xdead,
-            )?;
-            for reverse in [false, true] {
-                let actual =
-                    run_typed_metal(&residual_graph(dtype, 129, reverse), &inputs, dtype, 0xdead)?;
-                for (i, &value) in actual.iter().enumerate() {
-                    let shifted = encode(decode(product[i]) + decode(data[2][i % 136]));
-                    assert_eq!(
-                        value,
-                        encode(decode(shifted) + decode(data[3][i])),
-                        "{dtype:?} element {i}"
-                    );
+            for rows in [31, 129] {
+                let data = [rows * 128, 136 * 128, 136, rows * 136].map(|n| {
+                    (0..n)
+                        .map(|i| encode(((i * 37 % 151) as f32 - 75.) / 83.))
+                        .collect::<Vec<_>>()
+                });
+                let inputs = data.each_ref().map(Vec::as_slice);
+                let product = run_typed_metal(
+                    &graph(dtype, rows, 128, 136, true, false),
+                    &inputs[..2],
+                    dtype,
+                    0xdead,
+                )?;
+                for reverse in [false, true] {
+                    let actual = run_typed_metal(
+                        &residual_graph(dtype, rows, reverse),
+                        &inputs,
+                        dtype,
+                        0xdead,
+                    )?;
+                    for (i, &value) in actual.iter().enumerate() {
+                        let shifted = encode(decode(product[i]) + decode(data[2][i % 136]));
+                        assert_eq!(
+                            value,
+                            encode(decode(shifted) + decode(data[3][i])),
+                            "{dtype:?} element {i}"
+                        );
+                    }
                 }
             }
         }
@@ -641,6 +651,10 @@ mod tests {
     #[test]
     fn projection_tiles_respect_scratch_and_edge_dimensions() {
         for (rows, k, n, bytes, tile) in [
+            (3, 128, 128, 16384, None),
+            (4, 128, 128, 4096, Some(32)),
+            (32, 129, 128, 16384, None),
+            (32, 128, 132, 16384, None),
             (129, 128, 136, 16384, Some(64)),
             (128, 128, 128, 16383, Some(32)),
             (128, 128, 128, 4095, None),

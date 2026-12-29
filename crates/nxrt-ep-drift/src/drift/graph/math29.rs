@@ -522,7 +522,7 @@ mod tests {
                 bias_first(&mut g, shape);
                 g.validate().unwrap();
                 let mut skipped = Default::default();
-                assert_eq!(split::find(&g, &mut skipped, true).len(), 1);
+                assert_eq!(split::find(&g, &mut skipped, 16384).len(), 1);
                 assert_eq!(skipped.len(), if fused { 4 } else { 2 }, "{name} {shape:?}");
             }
         }
@@ -531,22 +531,26 @@ mod tests {
     #[test]
     fn projected_gate_only_absorbs_private_complete_tiles() {
         for (name, biased) in [("GeGLU", true), ("SwiGLU", false)] {
-            let skipped = |g: &Graph, enabled| {
+            let skipped = |g: &Graph, scratch| {
                 let mut skip = std::collections::HashSet::new();
-                assert_eq!(split::find(g, &mut skip, enabled).len(), 1);
+                assert_eq!(split::find(g, &mut skip, scratch).len(), 1);
                 skip.len()
             };
             let base = 2 + usize::from(biased);
             let (mut g, projection, _) =
                 projected_gate(name, DataType::Float16, [128, 128, 64], biased, true);
             g.validate().unwrap();
-            assert_eq!(skipped(&g, split::projection_fits(16384)), base + 1);
-            assert_eq!(skipped(&g, split::projection_fits(16383)), base);
+            assert_eq!(skipped(&g, 16384), base + 1);
+            assert_eq!(skipped(&g, 4096), base + 1);
+            assert_eq!(skipped(&g, 4095), base);
+            let (small, _, _) = projected_gate(name, DataType::Float16, [32, 72, 96], biased, true);
+            assert_eq!(skipped(&small, 4096), base + 1);
+            assert_eq!(skipped(&small, 4095), base);
             g.add_output(projection.outputs()[0]);
-            assert_eq!(skipped(&g, true), base);
+            assert_eq!(skipped(&g, 16384), base);
             let (tail, _, _) =
                 projected_gate(name, DataType::Float16, [129, 128, 64], biased, false);
-            assert_eq!(skipped(&tail, true), base);
+            assert_eq!(skipped(&tail, 16384), base);
         }
     }
 
@@ -573,6 +577,7 @@ mod tests {
                 ("SwiGLU", true, true, [64, 136, 128]),
                 ("GeGLU", true, false, [192, 136, 192]),
                 ("SwiGLU", true, false, [128, 128, 192]),
+                ("GeGLU", true, false, [32, 72, 96]),
             ] {
                 let [rows, k, width] = dims;
                 let x = data(rows * k, 43);
@@ -609,7 +614,7 @@ mod tests {
                 for (starts, bias) in [([0, 5], false), ([5, 0], true)] {
                     let mut g = split_gate(&base, starts, bias);
                     let mut skip = Default::default();
-                    assert_eq!(split::find(&g, &mut skip, false).len(), 1);
+                    assert_eq!(split::find(&g, &mut skip, 0).len(), 1);
                     assert_eq!(skip.len(), 2 + usize::from(bias));
                     #[cfg(target_os = "macos")]
                     crate::drift::tests::assert_single_shader(&g).unwrap();
@@ -625,14 +630,14 @@ mod tests {
                         crate::drift::tests::assert_single_shader(&g).unwrap();
                         g.set_outputs(vec![base.outputs()[0], src]);
                         skip.clear();
-                        assert_eq!(split::find(&g, &mut skip, false).len(), 1);
+                        assert_eq!(split::find(&g, &mut skip, 0).len(), 1);
                         assert_eq!(skip.len(), 2);
                     }
                     g.set_outputs(vec![base.outputs()[0], sliced]);
-                    assert!(split::find(&g, &mut Default::default(), false).is_empty());
+                    assert!(split::find(&g, &mut Default::default(), 0).is_empty());
                 }
                 let overlap = split_gate(&base, [0, 4], true);
-                assert!(split::find(&overlap, &mut Default::default(), false).is_empty());
+                assert!(split::find(&overlap, &mut Default::default(), 0).is_empty());
             }
         }
     }
