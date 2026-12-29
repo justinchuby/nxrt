@@ -32,6 +32,8 @@ fn matmul_integer(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     if let (Some(a), Some(b)) = (a, b) {
         let shape = matmul_shape(ctx, &a, &b, "MatMulInteger")?;
         ctx.set_output(0, DataType::Int32, shape);
+    } else {
+        ctx.set_output_dtype(0, DataType::Int32);
     }
     Ok(())
 }
