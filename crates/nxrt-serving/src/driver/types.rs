@@ -323,6 +323,10 @@ pub enum DriverCommand {
         limits: super::SessionTransferLimits,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, super::SessionRecoveryPoint)>>,
     },
+    MeasureSlotRetention {
+        query: std::sync::Weak<super::pins::RetentionQuery>,
+        response: oneshot::Sender<anyhow::Result<StateStorageRetention>>,
+    },
     EstimateCheckpointRestore {
         probe: RestoreProbe,
         response: oneshot::Sender<anyhow::Result<SlotRestoreEstimate>>,

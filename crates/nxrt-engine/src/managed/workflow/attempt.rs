@@ -70,7 +70,7 @@ impl WorkflowAttempt<'_> {
     /// Provisional outputs and interpreter tables are outside this report.
     pub fn slot_retention(
         &self,
-        scope: SlotScope<'_>,
+        scope: SlotScope<&str>,
     ) -> Result<nxrt_session::state::StateStorageRetention> {
         self.check_active()?;
         let mut earlier = self.cuts.iter();

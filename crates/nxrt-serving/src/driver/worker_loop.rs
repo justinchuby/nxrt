@@ -1134,6 +1134,12 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
+        DriverCommand::MeasureSlotRetention { query, response } => {
+            if let Some(query) = query.upgrade() {
+                let result = query.run(engine, pins);
+                complete_driver_reply(engine, completion, response, result, query);
+            }
+        }
         DriverCommand::EstimateCheckpointRestore { probe, response } => {
             if !response.is_closed() {
                 let result = probe.run(engine);

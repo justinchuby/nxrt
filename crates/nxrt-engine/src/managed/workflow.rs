@@ -33,13 +33,24 @@ const SESSION: &str = "managed";
 /// slot names belong to separate namespaces. Tensor carries, retained outputs
 /// and provider replicas are outside all three scopes.
 #[derive(Clone, Copy, Debug)]
-pub enum SlotScope<'a> {
+pub enum SlotScope<S> {
     /// A single logical slot.
-    Slot(&'a str),
+    Slot(S),
     /// All slots in this declared group, resolved in each selected workflow.
-    Group(&'a str),
+    Group(S),
     /// All declared opaque slots, deduplicating backing across groups.
     All,
+}
+
+impl<S: AsRef<str>> SlotScope<S> {
+    /// Borrow the scope while inspecting an owned request on its worker.
+    pub fn as_borrowed(&self) -> SlotScope<&str> {
+        match self {
+            Self::Slot(name) => SlotScope::Slot(name.as_ref()),
+            Self::Group(name) => SlotScope::Group(name.as_ref()),
+            Self::All => SlotScope::All,
+        }
+    }
 }
 
 /// One saved turn on a generation engine. A version pin and an explicit
@@ -54,7 +65,7 @@ pub enum WorkflowSlotPin<'a> {
 
 type SlotFrameRef<'a> = (&'a WorkflowRuntime, &'a StateSlots);
 
-impl SlotScope<'_> {
+impl SlotScope<&str> {
     pub(crate) fn retention<'a>(
         self,
         live: impl IntoIterator<Item = Result<SlotFrameRef<'a>>>,
@@ -539,7 +550,7 @@ impl ManagedWorkflowState {
     /// reference counts, even when two branches still share one frame.
     pub fn slot_storage(
         branches: &[&Self],
-        scope: SlotScope<'_>,
+        scope: SlotScope<&str>,
     ) -> Result<nxrt_session::state::StateStorageUsage> {
         Ok(Self::slot_retention(branches, &[], scope)?.live)
     }
@@ -549,7 +560,7 @@ impl ManagedWorkflowState {
     pub fn slot_retention(
         branches: &[&Self],
         saved: &[&WorkflowCheckpoint],
-        scope: SlotScope<'_>,
+        scope: SlotScope<&str>,
     ) -> Result<nxrt_session::state::StateStorageRetention> {
         scope.retention(
             branches.iter().map(|branch| Ok(branch.frame())),
