@@ -39,6 +39,16 @@ For diffusion, replay the same saved initial noise across runtimes and verify it
 
 For packaged image workflows, keep one HTTP owner alive. Replay sizes A, A, B, B, A, B with the same initial noise per size. Separate startup, first use of each shape and repeat requests including the return to A. Check that each repeat reproduces its own decoded output. Report HTTP transport and encoding alongside the timing boundaries used by each reference. In stable-diffusion.cpp, load the models once in DGL and repeat the sampling and decode calls. Check conditioning cache hits and report stage sums separately from total process time.
 
+Use a fresh local `nxrt serve` process per placement with `--parallel 1`. Supply a float32 `noise` tensor per file in the package's native layout. From the repository root, run
+
+```sh
+scripts/hostlock.sh run --owner bench --reason diffusion -- uv run \
+    scripts/bench_diffusers_http.py --port 8080 --prompt "mountain lake" \
+    --case 512x512=a.safetensors --case 768x768=b.safetensors --output drift
+```
+
+Change the output directory for each run. Check request hashes across placements and compare the saved images. The script checks exact decoded pixels within a placement and times through the complete HTTP body, excluding client-side decoding. Raise `--rounds` for small differences. The minimum two warm samples per shape are a smoke test.
+
 Record the attention implementation of each reference text encoder. If matched noise gives divergent pictures, rerun with only text encoder attention changed between SDPA and eager. Keep the default result and the controlled diagnostic separate. Compare pixel errors at both sizes before attributing divergence to the denoiser.
 
 Report process wall time, model loading and warm workflow time separately. Check for lazy weight reads inside sampling, synchronize asynchronous devices before stopping the clock, and include decoding and file encoding consistently. Compare speed ratios only across equivalent boundaries. A warm OS file cache can still leave weight loading inside a fresh CLI run.
