@@ -361,6 +361,15 @@ pub(super) fn assemble(
         normalize,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ]);
+    let positive = if guided && assets.is_some() {
+        stages.push(Stage::policy(
+            "prepare_positive",
+            shape.prepare(limits, false, f)?,
+        ));
+        Some(prepare("prepare_positive"))
+    } else {
+        None
+    };
     let (wf, model) = register_stages(wf, primary, stages)?;
     let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
     let state = noise::latent_contract(&request_shape, spatial.batch)?;
@@ -370,11 +379,8 @@ pub(super) fn assemble(
         .output_raw("image", rgb_output(pixels, video))
         .step(first_order_loop(
             prediction,
-            guided.then_some(if assets.is_some() {
-                "effective_scale"
-            } else {
-                "guidance_scale"
-            }),
+            guided.then_some("guidance_scale"),
+            positive,
         )?)
         .step(invoke("normalize", [("x", "state")], [("y", "latent")]))
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))

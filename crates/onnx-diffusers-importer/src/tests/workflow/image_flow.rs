@@ -382,10 +382,16 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
                 .with_negative_prompt("b")
                 .with_input("guidance_scale", Tensor::from_slice_f32(&[scale], &[])?);
             let actual = rgb(&mut engine, request)?;
+            let calls = engine.component_invocations();
+            assert_eq!(calls["prepare_positive"], 2);
+            assert_eq!(calls.get("guidance").copied().unwrap_or(0), 0);
             for (a, b) in actual.iter().zip(&positive) {
                 assert!((a - b).abs() < 2e-5);
             }
         }
+        let replay = rgb(&mut engine, req()?.with_negative_prompt("b"))?;
+        assert_eq!(replay, guided);
+        assert_eq!(engine.component_invocations()["guidance"], 2);
         if with_t5 {
             let doc: Value = read_json(
                 &dir.path().join(if sd3 {
@@ -570,7 +576,7 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             fs::create_dir(&path)?;
             package(&path, import_diffusers(root, Arc::new(Admission), o)?)
         };
-        let generate = |engine: &mut Engine, text: &str| -> Result<Vec<f32>> {
+        let generate = |engine: &mut Engine, text: &str, positive: bool| -> Result<Vec<f32>> {
             let r = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
                 text.into(),
             )))
@@ -582,8 +588,32 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                     &shape.iter().map(|&n| n as i64).collect::<Vec<_>>(),
                 )?,
             );
+            let r = if positive {
+                r.with_input("guidance_scale", Tensor::from_slice_f32(&[1.], &[])?)
+            } else {
+                r
+            };
             let out = engine.run_pipeline_outputs(r)?;
             let calls = engine.component_invocations();
+            assert_eq!(
+                calls[if positive {
+                    "prepare_positive"
+                } else {
+                    "guidance"
+                }],
+                2
+            );
+            assert_eq!(
+                calls
+                    .get(if positive {
+                        "guidance"
+                    } else {
+                        "prepare_positive"
+                    })
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
             for stage in ["t5", "join_text", "vae"] {
                 assert_eq!(calls[stage], 1);
             }
@@ -591,12 +621,14 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
             Ok(out.aggregate("image").unwrap().to_vec_f32()?)
         };
         let mut padded = raw(7)?;
-        let a = generate(&mut padded, " AB ")?;
-        let b = generate(&mut raw(3)?, "ab")?;
+        let a = generate(&mut padded, " AB ", false)?;
+        let b = generate(&mut raw(3)?, "ab", false)?;
         for (x, y) in a.iter().zip(b) {
             assert!((x - y).abs() < 3e-5, "{name}: {x} vs {y}");
         }
-        assert_ne!(a, generate(&mut padded, "ba")?);
+        generate(&mut padded, "ab", true)?;
+        assert_eq!(a, generate(&mut padded, " AB ", false)?);
+        assert_ne!(a, generate(&mut padded, "ba", false)?);
 
         // A checkpoint trained on a 2x2 patch grid can render a 2x3 grid.
         // Keep the original height and account for every decoded frame.

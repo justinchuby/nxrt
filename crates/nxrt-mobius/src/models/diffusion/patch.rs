@@ -611,7 +611,12 @@ impl PatchTransformer {
             check(&[b, *tokens, (*channels).max(d)])?;
         }
         let mut g = GraphBuilder::new(limits);
-        let mut shape = vec![b.into(), grid.channels.into(), h.into(), w.into()];
+        let batch = if spatial {
+            g.symbol("batch")?
+        } else {
+            b.into()
+        };
+        let mut shape = vec![batch, grid.channels.into(), h.into(), w.into()];
         let positions = if spatial {
             if rotation.is_some() {
                 return Err(bad());
@@ -627,12 +632,11 @@ impl PatchTransformer {
             shape.insert(2, frames.into());
         }
         let x = g.input("sample", F, shape)?;
-        let t = g.input("timestep", F, vec![b.into()])?;
+        let t = g.input("timestep", F, vec![batch])?;
         let (input, frequency_shift) = match &self.conditioning {
-            PatchConditioning::Labels { layers, .. } if layers.len() == n => (
-                g.input("class_labels", DataType::Int64, vec![b.into()])?,
-                1.,
-            ),
+            PatchConditioning::Labels { layers, .. } if layers.len() == n => {
+                (g.input("class_labels", DataType::Int64, vec![batch])?, 1.)
+            }
             PatchConditioning::Caption {
                 layers,
                 tokens,
@@ -642,7 +646,7 @@ impl PatchTransformer {
                 g.input(
                     "encoder_hidden_states",
                     F,
-                    vec![b.into(), (*tokens).into(), (*channels).into()],
+                    vec![batch, (*tokens).into(), (*channels).into()],
                 )?,
                 0.,
             ),
@@ -654,11 +658,7 @@ impl PatchTransformer {
             ..
         } = &self.conditioning
         {
-            Some(g.input(
-                "encoder_attention_mask",
-                F,
-                vec![b.into(), (*tokens).into()],
-            )?)
+            Some(g.input("encoder_attention_mask", F, vec![batch, (*tokens).into()])?)
         } else {
             None
         };
@@ -687,10 +687,7 @@ impl PatchTransformer {
                 let hw = op.onnx("Shape", &[(&x).into()], &[("start", Attribute::Int(-2))])?;
                 let dims = concatenate_dims(
                     op,
-                    &[
-                        Input::Ints(&[frame_batch, grid.channels as i64]),
-                        (&hw).into(),
-                    ],
+                    &[Input::Ints(&[-1, grid.channels as i64]), (&hw).into()],
                 )?;
                 op.reshape(&x, &dims)?
             } else {
@@ -700,8 +697,17 @@ impl PatchTransformer {
             x
         };
         let (mut x, restore) = grid.embed_positions(op, x, positions)?;
+        // Restore [batch, frames, patches, width] from the actual projection.
+        // The same row shape folds the two leading axes for spatial attention.
+        let mut spatial_rows = None;
         if temporal.is_some() {
-            x = op.reshape_to(&x, &[b as i64, frames as i64, patches, d as i64])?;
+            if spatial {
+                spatial_rows = Some(op.shape(&x)?);
+                let expanded = unsqueeze(op, &x, &[1])?;
+                x = op.reshape_to(&expanded, &[-1, frames as i64, 0, 0])?;
+            } else {
+                x = op.reshape_to(&x, &[b as i64, frames as i64, patches, d as i64])?;
+            }
         } else if video {
             x = op.reshape_to(&x, &[b as i64, -1, d as i64])?;
         }
@@ -759,6 +765,7 @@ impl PatchTransformer {
             let spatial = BlockLayout {
                 heads,
                 width: d as i64,
+                spatial_rows: spatial_rows.as_ref(),
                 attention_rows: [frame_batch, patches],
                 video: temporal.is_some(),
                 rotation: rotation.as_ref(),
@@ -780,6 +787,7 @@ impl PatchTransformer {
                     x = op.add(&x, &positions)?;
                 }
                 let axis = BlockLayout {
+                    spatial_rows: None,
                     attention_rows: [-1, frames as i64],
                     ..spatial
                 };
@@ -788,12 +796,26 @@ impl PatchTransformer {
             }
         }
         if temporal.is_some() {
-            x = op.reshape_to(&x, &[b as i64, -1, d as i64])?;
+            x = op.reshape_to(&x, &[0, -1, d as i64])?;
         }
         let [shift, scale] = finish.ok_or_else(bad)?;
         let x = affine(op, &x, &shift, &scale, 1e-6)?;
         let y = self.output.forward(op, x)?;
-        let y = if video {
+        let y = if let Some(rows) = spatial_rows {
+            let axes = op.onnx(
+                "Slice",
+                &[(&rows).into(), Input::Ints(&[0]), Input::Ints(&[2])],
+                &[],
+            )?;
+            let dims = concatenate_dims(
+                op,
+                &[
+                    (&axes).into(),
+                    Input::Ints(&[self.output.output_width() as i64]),
+                ],
+            )?;
+            op.reshape(&y, &dims)?
+        } else if video {
             op.reshape_to(
                 &y,
                 &[frame_batch, patches, self.output.output_width() as i64],
@@ -851,6 +873,7 @@ struct BlockLayout<'a> {
     mask: Option<&'a Value>,
     heads: i64,
     width: i64,
+    spatial_rows: Option<&'a Value>,
     attention_rows: [i64; 2],
     video: bool,
     epsilon: f32,
@@ -872,7 +895,9 @@ impl BlockLayout<'_> {
         };
         let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = params;
         let norm = affine(op, &x, &shift, &scale, attention_eps)?;
-        let norm = if self.video {
+        let norm = if let Some(rows) = self.spatial_rows {
+            op.reshape(&norm, rows)?
+        } else if self.video {
             op.reshape_to(
                 &norm,
                 &[self.attention_rows[0], self.attention_rows[1], self.width],

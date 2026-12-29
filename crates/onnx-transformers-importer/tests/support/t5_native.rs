@@ -602,6 +602,13 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
         )
         .unwrap();
         let other = stack(&weights, &[2, 1, 3], &[1, 1, 1], None);
+        let dynamic = onnx_transformers_importer::import_t5_encoder_batch(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            None,
+        )
+        .unwrap();
         for optimization in ["none", "all"] {
             let output = InferenceSession::builder()
                 .model_graph(model.encoder.graph.clone(), model.encoder_weights.clone())
@@ -634,6 +641,37 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
                 ])
                 .unwrap();
             assert_eq!(&batched[0].shape[..2], &[2, 3]);
+            let mut session = InferenceSession::builder()
+                .model_graph(
+                    dynamic.encoder.graph.clone(),
+                    dynamic.encoder_weights.clone(),
+                )
+                .execution_provider(crate::cpu_for_test(optimization))
+                .build()
+                .unwrap();
+            for n in [2, 1, 2] {
+                let active = session
+                    .run(&[
+                        (
+                            "input_ids",
+                            &Tensor::from_i64(&[n, 3], &[1, 3, 0, 2, 1, 3][..n * 3]).unwrap(),
+                        ),
+                        (
+                            "attention_mask",
+                            &Tensor::from_i64(&[n, 3], &[1, 1, 0, 1, 1, 1][..n * 3]).unwrap(),
+                        ),
+                    ])
+                    .unwrap();
+                assert_eq!(&active[0].shape[..2], &[n, 3]);
+                close(
+                    &active[0].to_vec_f32(),
+                    &if n == 1 {
+                        output[0].to_vec_f32()
+                    } else {
+                        batched[0].to_vec_f32()
+                    },
+                );
+            }
             close(
                 &batched[0].to_vec_f32(),
                 &expected

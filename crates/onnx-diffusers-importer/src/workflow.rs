@@ -1622,9 +1622,13 @@ fn solve(base: &str, estimate: &str) -> WorkflowStep {
     )
 }
 
-fn first_order_loop(prediction: WorkflowStep, scale: Option<&str>) -> Result<WorkflowStep> {
+fn first_order_loop(
+    prediction: WorkflowStep,
+    scale: Option<&str>,
+    positive: Option<WorkflowStep>,
+) -> Result<WorkflowStep> {
     let (mut body, estimate) = if let Some(scale) = scale {
-        guided_prediction(prepare("prepare"), prediction, None, scale, [])
+        guided_prediction(prepare("prepare"), prediction, positive, scale, [])
     } else {
         (vec![prepare("prepare"), prediction], "prediction")
     };

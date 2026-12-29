@@ -116,7 +116,7 @@ fn caption_tower(
             graph_limits: limits,
             context_limit: NonZeroUsize::new(len),
         },
-        NonZeroUsize::new(rows).context("missing T5 batch")?,
+        (rows == 1).then_some(NonZeroUsize::MIN),
     )?;
     ensure!(
         t5.encoder.max_sequence_length == len,
@@ -154,6 +154,20 @@ pub(super) fn encode(
     let mut g = GraphBuilder::new(limits);
     let f = DataType::Float32;
     let mut feeds = Vec::new();
+    let mut towers = Vec::new();
+    let mut paired = Vec::new();
+    let active = |name: &str| {
+        if rows == 2 {
+            format!("active_{name}")
+        } else {
+            name.to_owned()
+        }
+    };
+    let groups = if rows == 2 {
+        g.symbol("groups")?
+    } else {
+        1usize.into()
+    };
 
     let mut attention = None;
     let profile = index.profile;
@@ -244,11 +258,14 @@ pub(super) fn encode(
                 seq,
                 width,
                 projection,
-                g.input(hidden, f, vec![rows.into(), seq.into(), width.into()])?,
-                g.input(pool, f, vec![rows.into(), projection.into()])?,
+                g.input(hidden, f, vec![groups, seq.into(), width.into()])?,
+                g.input(pool, f, vec![groups, projection.into()])?,
                 invoke(
                     name,
-                    [("input_ids", ids), ("attention_mask", "clip_mask")],
+                    [
+                        ("input_ids", active(ids).as_str()),
+                        ("attention_mask", active("clip_mask").as_str()),
+                    ],
                     [("hidden_states", hidden), ("text_embeds", pool)],
                 ),
             ))
@@ -273,9 +290,9 @@ pub(super) fn encode(
                 "clip_mask",
                 ids,
                 LiteralValue::Elements(vec![ScalarValue::Integer(1); seq * rows]),
-            )
-            .step(first)
-            .step(second);
+            );
+        paired.extend([("input_ids", seq), ("input_ids_2", seq), ("clip_mask", seq)]);
+        towers.extend([first, second]);
         let clips = concat(&mut g, &h1, &h2, 2)?;
         let pool = concat(&mut g, &a, &b, 1)?;
         let tail = if absent { seq } else { 0 };
@@ -318,31 +335,51 @@ pub(super) fn encode(
         });
         let ids = contract("int64", &[rows, len])?;
         wf = wf.application_input(input, input, ids.clone());
-        wf = if sd3 {
+        paired.push((input, len));
+        let selected = active(input);
+        let mask_name = if sd3 {
+            active("t5_mask")
+        } else {
+            "t5_mask".to_owned()
+        };
+        if sd3 {
+            paired.push(("t5_mask", len));
             // SD3 attends to the complete padded sequence.
-            wf.literal_input(
+            wf = wf.literal_input(
                 "t5_mask",
                 ids,
                 LiteralValue::Elements(vec![ScalarValue::Integer(1); len * rows]),
-            )
+            );
         } else {
             let mut mask = GraphBuilder::new(limits);
-            let ids = mask.input("ids", DataType::Int64, vec![rows.into(), len.into()])?;
+            let groups = if rows == 2 {
+                mask.symbol("groups")?
+            } else {
+                1usize.into()
+            };
+            let ids = mask.input("ids", DataType::Int64, vec![groups, len.into()])?;
             let visible = mask
                 .ops()
                 .onnx("Greater", &[(&ids).into(), Input::I64(0)], &[])?;
             let valid = mask.ops().cast(&visible, DataType::Int64)?;
             mask.output("mask", &valid)?;
             stages.push(Stage::policy("padding", mask.finish()?));
-            wf.step(invoke("padding", [("ids", input)], [("mask", "t5_mask")]))
+            towers.push(invoke(
+                "padding",
+                [("ids", selected.as_str())],
+                [("mask", "t5_mask")],
+            ));
         };
-        wf = wf.step(invoke(
+        towers.push(invoke(
             "t5",
-            [("input_ids", input), ("attention_mask", "t5_mask")],
+            [
+                ("input_ids", selected.as_str()),
+                ("attention_mask", mask_name.as_str()),
+            ],
             [(output.as_str(), "caption")],
         ));
         stages.push(stage);
-        let caption = g.input("caption", f, vec![rows.into(), len.into(), joint.into()])?;
+        let caption = g.input("caption", f, vec![groups, len.into(), joint.into()])?;
         feeds.push(("caption", "caption"));
         if let Some((context, pool, seq)) = clips {
             (
@@ -351,15 +388,19 @@ pub(super) fn encode(
                 seq + len,
             )
         } else {
-            let mask = g.input("mask", DataType::Int64, vec![rows.into(), len.into()])?;
+            let mask = g.input("mask", DataType::Int64, vec![groups, len.into()])?;
             let mask = g.ops().cast(&mask, f)?;
             feeds.push(("mask", "t5_mask"));
             if profile.discrete() {
                 // Latte truncates both captions to the positive prompt's
                 // visible length. Mask those same keys on the fixed grid.
                 attention = Some(if profile == Profile::Latte && rows == 2 {
+                    let shape = g.ops().shape(&mask)?;
+                    let last =
+                        g.ops()
+                            .onnx("Gather", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
                     g.ops()
-                        .onnx("Gather", &[(&mask).into(), Input::Ints(&[1, 1])], &[])?
+                        .onnx("Expand", &[(&last).into(), (&shape).into()], &[])?
                 } else {
                     mask
                 });
@@ -377,15 +418,36 @@ pub(super) fn encode(
         tokens <= MAX_TEXT_TOKENS / rows / o.batch,
         "caption batch exceeds token budget"
     );
+    if rows == 2 {
+        let graph = nxrt_mobius::models::diffusion::policy::caption_groups(limits, &paired)?;
+        stages.push(Stage::policy("caption_groups", graph));
+        let mut inputs = vec![("scale", "guidance_scale")];
+        inputs.extend(paired.iter().map(|&(name, _)| (name, name)));
+        let names = paired
+            .iter()
+            .map(|&(name, _)| active(name))
+            .collect::<Vec<_>>();
+        let mut outputs = vec![("enabled", "cfg_enabled")];
+        outputs.extend(names.iter().map(|name| (name.as_str(), name.as_str())));
+        wf = wf.step(invoke("caption_groups", inputs, outputs));
+    }
+    for tower in towers {
+        wf = wf.step(tower);
+    }
+    let indices = if o.batch > 1 {
+        Some(nxrt_mobius::models::diffusion::policy::conditioning_rows(
+            &mut g.ops(),
+            &context,
+            Input::I64(i64::try_from(o.batch)?),
+        )?)
+    } else {
+        None
+    };
     let mut repeat = |v: GraphValue| -> Result<_> {
-        if o.batch == 1 {
+        let Some(idx) = indices.as_ref() else {
             return Ok(v);
-        }
-        let indices: Vec<i64> = (0..rows)
-            .flat_map(|i| std::iter::repeat_n(i as i64, o.batch))
-            .collect();
-        Ok(g.ops()
-            .onnx("Gather", &[(&v).into(), Input::Ints(&indices)], &[])?)
+        };
+        Ok(g.ops().onnx("Gather", &[(&v).into(), idx.into()], &[])?)
     };
     let context = repeat(context)?;
     let attention = attention.map(&mut repeat).transpose()?;
@@ -399,16 +461,6 @@ pub(super) fn encode(
     if let Some(pool) = pool {
         g.output("pool", &pool)?;
         outputs.push(("pool", "pooled_projections"));
-    }
-    if rows == 2 {
-        // Diffusers uses the positive prediction alone at scales <= 1.
-        let scale = g.input("scale", f, vec![])?;
-        let effective = g
-            .ops()
-            .onnx("Max", &[(&scale).into(), Input::F32(1.)], &[])?;
-        g.output("effective_scale", &effective)?;
-        feeds.push(("scale", "guidance_scale"));
-        outputs.push(("effective_scale", "effective_scale"));
     }
     stages.push(Stage::policy("join_text", g.finish()?));
     wf = wf.step(invoke("join_text", feeds, outputs));
