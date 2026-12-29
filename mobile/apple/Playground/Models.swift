@@ -14,8 +14,13 @@ private struct Entry: Identifiable, Sendable {
   let id: URL
   let label: String
   let source: URL?
+  var assembled = false
 
   func open() async throws -> URL {
+    if assembled {
+      return try HubGroup.open(descriptor: Data(contentsOf: id.appendingPathComponent(Library.groupRecord)),
+                               in: id, maxBytes: Library.limit)
+    }
     if let plan = try Library.storedPlan(in: id) { return try plan.open(in: id) }
     return Library.localFile(in: id)
   }
@@ -54,7 +59,14 @@ private enum Library {
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let title = plan?.url.lastPathComponent
           ?? (try? String(contentsOf: root.appendingPathComponent("title"), encoding: .utf8)) ?? "Local ONNX"
-        entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url))
+        let saved = root.appendingPathComponent(groupRecord)
+        let pending = root.appendingPathComponent("pending.json")
+        if !fm.fileExists(atPath: saved.path), let data = try? Data(contentsOf: pending),
+           (try? HubGroup.open(descriptor: data, in: root, maxBytes: limit)) != nil {
+          try fm.moveItem(at: pending, to: saved)
+        }
+        entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url,
+                             assembled: fm.fileExists(atPath: saved.path)))
       } catch {
         entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", source: nil))
       }
@@ -62,10 +74,57 @@ private enum Library {
     return entries.sorted { $0.label < $1.label }
   }
 
+  static let groupRecord = "group.json"
+
+  static func availableBytes() -> UInt64? {
+    let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+    return values?.volumeAvailableCapacity.flatMap { UInt64(exactly: $0) }
+  }
+
+  // Keep verified blobs across interruption. Publish the library record only
+  // once the complete tree exists, including after a crash during publication.
+  static func complete(_ entry: Entry, group: HubGroup, progress: Progress) async throws {
+    let root = entry.id
+    let saved = root.appendingPathComponent(groupRecord)
+    guard !FileManager.default.fileExists(atPath: saved.path) else {
+      throw LabError("Weights already installed. Reopen the library.")
+    }
+    let pending = root.appendingPathComponent("pending.json")
+    if (try? Data(contentsOf: pending)) == group.descriptor,
+       (try? HubGroup.open(descriptor: group.descriptor, in: root, maxBytes: limit)) != nil {
+      try FileManager.default.moveItem(at: pending, to: saved)
+      return
+    }
+    try group.descriptor.write(to: pending, options: .atomic)
+    var missing: [HubArtifact] = []
+    var seen = Set<URL>()
+    for file in group.files where seen.insert(file.file(in: root)).inserted {
+      try Task.checkCancellation()
+      if (try? file.open(in: root)) == nil { missing.append(file) }
+    }
+    let total = missing.reduce(UInt64(0)) { $0 + $1.bytes }
+    let required = group.additionalPeakBytes - group.downloadBytes + total
+    if let free = availableBytes(), free < required {
+      throw LabError("Free at least \(required - free) more bytes to install weights.")
+    }
+    progress.totalUnitCount = Int64(total)
+    let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
+    var completed: Int64 = 0
+    for file in missing {
+      try Task.checkCancellation()
+      let base = completed
+      try await file.download(to: root, cache: cache) { received, _ in
+        progress.completedUnitCount = base + Int64(received)
+      }
+      completed += Int64(file.bytes)
+    }
+    try Task.checkCancellation()
+    _ = try group.publish(in: root)
+    try FileManager.default.moveItem(at: pending, to: saved)
+  }
+
   static func inspect(_ plan: HubArtifact) async throws -> InstallReport {
-    let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityKey])
-    let budget = values?.volumeAvailableCapacity.flatMap { UInt64(exactly: $0) }
-    return try plan.inspectInstall(availableBytes: budget)
+    try plan.inspectInstall(availableBytes: availableBytes())
   }
 
   static func install(hub: HubArtifact?, localFile: URL?, bundled: Bool = false,
@@ -154,12 +213,18 @@ private func label(_ port: ModelPort) -> String {
   return "\(port.name) · \(type) · \(shape)"
 }
 
-private func feeds(_ signature: ModelSignature, _ edits: [String: String]) throws -> [String: Tensor] {
+private func feeds(_ signature: ModelSignature, _ edits: [String: String], _ firstAxis: String) throws -> [String: Tensor] {
   var remaining: Int64 = 1_000_000
   var tensors: [String: Tensor] = [:]
   for port in signature.inputs {
-    guard port.dataType == 1, let shape = port.shape, shape.allSatisfy({ $0 >= 0 }) else {
-      throw LabError("The editor needs fixed Float32 inputs. Use the SDK for \(port.name).")
+    guard port.dataType == 1, var shape = port.shape, shape.dropFirst().allSatisfy({ $0 >= 0 }) else {
+      throw LabError("Use Float32 inputs with fixed dimensions after the first axis for \(port.name).")
+    }
+    if let dim = shape.first, dim < 0 {
+      guard let n = Int64(firstAxis), (1...1_000_000).contains(n) else {
+        throw LabError("Enter a first dimension from 1 to 1000000.")
+      }
+      shape[0] = n
     }
     var count: Int64 = 1
     for n in shape {
@@ -264,7 +329,7 @@ struct Models: View {
   @State private var hits: [HubModel]?
   @State private var browser: HubSnapshot?
   @State private var filter = ""
-  @State private var link = "https://huggingface.co/onnxmodelzoo/mnist-12/blob/main/mnist-12.onnx"
+  @State private var link = UserDefaults.standard.string(forKey: "initialHubLink") ?? "https://huggingface.co/onnxmodelzoo/mnist-12/blob/main/mnist-12.onnx"
   @State private var repo = "onnxmodelzoo/mnist-12"
   @State private var revision = "main"
   @State private var filename = "mnist-12.onnx"
@@ -277,6 +342,8 @@ struct Models: View {
   @State private var transfer: Progress?
   @State private var job: Task<Void, Never>?
   @State private var message: String?
+  @State private var weights: HubGroup?
+  @State private var firstAxis = "1"
   @State private var declaration: ModelDeclaration?
   @State private var signature: ModelSignature?
   @State private var edits: [String: String] = [:]
@@ -286,8 +353,8 @@ struct Models: View {
     NavigationStack {
       Form {
         Section {
-          Text("Offline library · 64 MiB per file")
-          Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
+          Text("Offline library · 64 MiB per ONNX group")
+          Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
           if job != nil && transfer == nil { Button("Cancel") { job?.cancel() } }
         }
@@ -509,6 +576,8 @@ struct Models: View {
 
   private func select(_ entry: Entry?) {
     selected = entry
+    weights = nil
+    firstAxis = "1"
     browser = nil
     hits = nil
     declaration = nil
@@ -526,6 +595,45 @@ struct Models: View {
     select(items.first { $0.id == preferred } ?? items.first)
   }
 
+  @ViewBuilder private func dependencies(_ entry: Entry, _ count: Int) -> some View {
+    if entry.assembled {
+      Text("External weights verified")
+    } else if entry.source != nil {
+      if count > 0 { Text("External weights required · \(count) tensors") }
+      if let weights {
+        if weights.files.isEmpty {
+          Text("No external tensor files declared.")
+        } else {
+          Text("Files: \(weights.files.count) · \(weights.downloadBytes) bytes to download · reserve up to \(weights.additionalPeakBytes) bytes")
+          ForEach(Array(weights.files.prefix(8).enumerated()), id: \.offset) { _, file in
+            Text("\(file.url.lastPathComponent) · \(file.bytes) bytes")
+          }
+          if weights.files.count > 8 { Text("Plus \(weights.files.count - 8) more files") }
+          Button("Install weights") {
+            start {
+              let progress = Progress(totalUnitCount: Int64(weights.downloadBytes))
+              transfer = progress
+              defer { transfer = nil }
+              try await Library.complete(entry, group: weights, progress: progress)
+              try await refresh(preferred: entry.id)
+            }
+          }
+        }
+      } else {
+        Button("Check Hub weights") {
+          start {
+            guard let graph = try Library.storedPlan(in: entry.id) else { throw LabError("Reinstall the Hub graph.") }
+            let group = try await HubGroup.plan(graph: graph, in: entry.id, maxBytes: Library.limit)
+            try Task.checkCancellation()
+            weights = group
+          }
+        }
+      }
+    } else if count > 0 {
+      Text("Local file needs external weights. Import from Hugging Face or choose a self-contained model.")
+    }
+  }
+
   @ViewBuilder private func library(_ entry: Entry) -> some View {
     if let stories = Stories.pins, entry.source == stories.model.url {
       StoryLab(stories: stories, root: entry.id, admission: admission, start: start)
@@ -533,6 +641,7 @@ struct Models: View {
     Section("On this device") {
       Text(entry.label)
       if let url = entry.source { Text(url.absoluteString).font(.caption).textSelection(.enabled) }
+      if entry.assembled && declaration == nil { Text("External weights installed") }
       Button("Inspect model") { start { try await inspect(run: false) } }
       Button("Delete from Models", role: .destructive) {
         start {
@@ -551,15 +660,18 @@ struct Models: View {
       Section("Source declarations") {
         let opset = declaration.defaultOpset > 0 ? String(declaration.defaultOpset) : "unknown"
         Text("IR \(declaration.irVersion) · opset \(opset)")
-        if declaration.externalInitializerTensors > 0 {
-          Text("Missing external weights (\(declaration.externalInitializerTensors) tensors). Choose a self-contained ONNX file.")
-        } else if result == nil {
+        dependencies(entry, declaration.externalInitializerTensors)
+        if declaration.externalInitializerTensors == 0 && result == nil {
           Text("Operator support and runtime memory remain unknown.")
         }
       }
     }
     if let signature {
       Section("Inputs · leave blank for zeros") {
+        if signature.inputs.contains(where: { ($0.shape?.first ?? 0) < 0 }) {
+          TextField("Dynamic first axis", text: $firstAxis).keyboardType(.numberPad)
+            .onChange(of: firstAxis) { _ in result = nil; report = nil }
+        }
         ForEach(signature.inputs.indices, id: \.self) { i in
           let port = signature.inputs[i]
           Text(label(port) + (port.hasInitializer == true ? " · initializer" : ""))
@@ -580,10 +692,12 @@ struct Models: View {
           Text("This build has no Core ML provider. Prefer allows CPU fallback. Require rejects the run.")
             .font(.footnote)
         }
+        let missing = !entry.assembled && ((declaration?.externalInitializerTensors ?? 0) > 0
+          || !(weights?.files.isEmpty ?? true))
         Button("Run locally") { start { try await inspect(run: true) } }
-          .disabled((declaration?.externalInitializerTensors ?? 0) > 0)
+          .disabled(missing)
         Button("Measure 5 runs") { start { try await inspect(run: true, measure: true) } }
-          .disabled((declaration?.externalInitializerTensors ?? 0) > 0)
+          .disabled(missing)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
       if let report {
@@ -614,7 +728,7 @@ struct Models: View {
       guard let declaration else { throw LabError("Inspect the model before running it.") }
       let ports = try await declaration.usingDefaults(session.signature())
       signature = ports
-      let inputs = try feeds(ports, edits)
+      let inputs = try feeds(ports, edits, firstAxis)
       let names = ports.outputs.map(\.name)
       var outputs: [String: Tensor] = [:]
       var samples: [Int64] = []

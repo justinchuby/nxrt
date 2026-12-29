@@ -3,6 +3,7 @@ package ai.nxrt.playground
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubGroup
 import ai.nxrt.HubFileLink
 import ai.nxrt.HubModel
 import ai.nxrt.HubSnapshot
@@ -49,17 +50,19 @@ private val devicePolicies = listOf(
 
 private const val limit = 64L * 1024 * 1024
 
+private const val groupRecord = "group.json"
 private const val example = "relu.onnx.textproto"
 
 private fun localFile(root: File) = File(root, example).takeIf { it.isFile } ?: File(root, "local.onnx")
 
-private data class Entry(val root: File, val label: String = "", val source: String? = null) {
+private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false) {
     fun storedPlan(): HubArtifact? {
         val pin = File(root, "hub.json")
         return if (pin.isFile) HubArtifact(pin.readText(), limit) else null
     }
 
-    fun open(): File = storedPlan()?.open(root) ?: localFile(root)
+    fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, limit)
+        else storedPlan()?.open(root) ?: localFile(root)
 
     fun delete() {
         check(root.deleteRecursively()) { "Could not delete the local model. Check storage and retry." }
@@ -85,17 +88,64 @@ private class Library(private val context: Context) {
                     if (title.isFile) title.readText() else "Local ONNX"
                 }
                 val payload = plan?.file(root) ?: localFile(root)
-                Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString())
+                // Recover a crash between publishing the tree and committing its record.
+                val saved = File(root, groupRecord)
+                val pending = File(root, "pending.json")
+                if (!saved.exists() && pending.isFile &&
+                    runCatching { HubGroup.open(pending.readText(), root, limit) }.isSuccess) {
+                    Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                }
+                Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile)
             }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
         }
         .sortedBy { it.label }
 
     val transfer = MutableStateFlow<Pair<Long, Long>?>(null)
 
-    fun inspect(plan: HubArtifact) = plan.inspectInstall(
-        try { android.os.StatFs(context.noBackupFilesDir.path).availableBytes }
+    private fun availableBytes() = try { android.os.StatFs(directory.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
-    )
+
+    fun inspect(plan: HubArtifact) = plan.inspectInstall(availableBytes())
+
+    /** Completed blobs survive interruption. Publish the library marker last,
+     * after the private assembly is complete and the selected graph is verified. */
+    suspend fun complete(entry: Entry, group: HubGroup) = withContext(Dispatchers.IO) {
+        val task = currentCoroutineContext()
+        val root = entry.root
+        val saved = File(root, groupRecord)
+        check(!saved.exists()) { "Weights already installed. Reopen the library." }
+        val pending = File(root, "pending.json")
+        val restored = pending.isFile && pending.readText() == group.descriptor &&
+            runCatching { HubGroup.open(group.descriptor, root, limit) }.isSuccess
+        if (!restored) {
+            pending.writeText(group.descriptor)
+            val missing = group.files.distinctBy { it.file(root) }.filter {
+                task.ensureActive()
+                !it.file(root).isFile || runCatching { it.open(root) }.isFailure
+            }
+            val total = missing.sumOf { it.bytes }
+            val required = group.additionalPeakBytes - group.downloadBytes + total
+            val available = availableBytes()
+            check(available == null || available >= required) {
+                "Free at least ${required - (available ?: 0)} more bytes to install weights."
+            }
+            var completed = 0L
+            try {
+                for (file in missing) {
+                    task.ensureActive()
+                    file.download(root, File(context.cacheDir, "HubTransfers"), progress = { received, _ ->
+                        transfer.value = (completed + received) to total
+                    }) { task.ensureActive() }
+                    completed += file.bytes
+                }
+                task.ensureActive()
+                group.publish(root)
+            } finally {
+                transfer.value = null
+            }
+        }
+        Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
+    }
 
     suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: Boolean = false, companions: List<HubArtifact> = emptyList()) = withContext(Dispatchers.IO) {
         if (bundled) check(entries().none { File(it.root, example).exists() }) {
@@ -173,12 +223,16 @@ private fun label(port: ModelPort): String {
     return "${port.name} · $type · $shape"
 }
 
-internal fun feeds(signature: ModelSignature, edits: Map<String, String>): Map<String, Tensor> {
+internal fun feeds(signature: ModelSignature, edits: Map<String, String>, firstAxis: String = "1"): Map<String, Tensor> {
     var remaining = 1_000_000L
     return signature.inputs.associate { port ->
-        val shape = port.shape
-        require(port.dtype == 1 && shape != null && shape.all { it >= 0 }) {
-            "The editor needs fixed Float32 inputs. Use the SDK for ${port.name}."
+        val declared = port.shape
+        require(port.dtype == 1 && declared != null && declared.drop(1).all { it >= 0 }) {
+            "Use Float32 inputs with fixed dimensions after the first axis for ${port.name}."
+        }
+        val shape = declared.map { dim ->
+            if (dim >= 0) dim else firstAxis.toLongOrNull()?.takeIf { it in 1..1_000_000L }
+                ?: error("Enter a first axis size between 1 and 1000000.")
         }
         var count = 1L
         for (n in shape) {
@@ -303,6 +357,8 @@ internal fun Models(lifecycle: Lifecycle) {
     var selectedEntry by remember { mutableStateOf<Entry?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    var weights by remember { mutableStateOf<HubGroup?>(null) }
+    var firstAxis by remember { mutableStateOf("1") }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var ports by remember { mutableStateOf<ModelSignature?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
@@ -318,6 +374,8 @@ internal fun Models(lifecycle: Lifecycle) {
 
     fun select(entry: Entry?) {
         selectedEntry = entry
+        weights = null
+        firstAxis = "1"
         plan = null
         declaration = null
         ports = null
@@ -373,6 +431,7 @@ internal fun Models(lifecycle: Lifecycle) {
         val source = checkNotNull(declaration) { "Inspect the model before running it." }
         val placement = policy.second
         val inputs = edits.toMap()
+        val axis = firstAxis
         val (signature, text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
             ensureActive()
@@ -383,7 +442,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 val route = if (plan.mixed) "Mixed devices" else "Device · ${plan.device}:${plan.deviceIndex}"
                 val detail = plan.fallbackReason?.let { "\nCPU fallback · $it" }.orEmpty()
                 val signature = source.usingDefaults(session.signature())
-                val tensors = feeds(signature, inputs)
+                val tensors = feeds(signature, inputs, axis)
                 val names = signature.outputs.map { it.name }
                 val samples = mutableListOf<Long>()
                 var last: SessionDiagnostics? = null
@@ -418,8 +477,8 @@ internal fun Models(lifecycle: Lifecycle) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
-        Text("Offline library · 64 MiB per file")
-        Text("Use trusted, self-contained ONNX files. Check the license before downloading. File size does not predict runtime memory.")
+        Text("Offline library · 64 MiB per ONNX group")
+        Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
@@ -449,6 +508,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     refresh()
                 }
             }, enabled = idle) { Text("Delete from Models") }
+            if (slot.assembled && declaration == null) Text("External weights installed")
             if (slot.source == speech.url.toString()) {
                 key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, ::start) }
             }
@@ -458,11 +518,42 @@ internal fun Models(lifecycle: Lifecycle) {
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {
                 Text("Source IR ${it.irVersion} · opset ${it.defaultOpset.takeIf { v -> v > 0 } ?: "unknown"}")
-                if (external > 0) Text("Missing external weights ($external tensors). Choose a self-contained ONNX file.")
-                else if (result == null) Text("Declarations only. Operator support and runtime memory remain unknown.")
+                if (slot.assembled) {
+                    Text("External weights verified")
+                } else if (slot.source != null) {
+                    if (external > 0) Text("External weights required · $external tensors")
+                    val group = weights
+                    if (group == null) {
+                        OutlinedButton({
+                            start {
+                                weights = withContext(Dispatchers.IO) {
+                                    val task = currentCoroutineContext()
+                                    HubGroup.plan(checkNotNull(slot.storedPlan()), slot.root, limit) { task.ensureActive() }
+                                }
+                            }
+                        }, enabled = idle) { Text("Check Hub weights") }
+                    } else if (group.files.isEmpty()) {
+                        Text("No external tensor files declared.")
+                    } else {
+                        Text("Files: ${group.files.size} · ${group.downloadBytes} bytes to download · reserve up to ${group.additionalPeakBytes} bytes")
+                        group.files.take(8).forEach { file -> Text("${file.url.path.substringAfterLast('/')} · ${file.bytes} bytes") }
+                        if (group.files.size > 8) Text("Plus ${group.files.size - 8} more files")
+                        Button({
+                            start {
+                                library.complete(slot, group)
+                                refresh(slot.root)
+                            }
+                        }, enabled = idle) { Text("Install weights") }
+                    }
+                } else if (external > 0) Text("Local file needs external weights. Import from Hugging Face or choose a self-contained model.")
+                if (external == 0L && result == null) Text("Declarations only. Operator support and runtime memory remain unknown.")
             }
             ports?.let { signature ->
                 Text("Inputs · leave blank for zeros", style = MaterialTheme.typography.titleMedium)
+                if (signature.inputs.any { (it.shape?.firstOrNull() ?: 0L) < 0 }) {
+                    OutlinedTextField(firstAxis, { firstAxis = it; result = null; report = null },
+                        label = { Text("Dynamic first axis") }, enabled = idle, singleLine = true)
+                }
                 signature.inputs.forEach { port ->
                     Text(label(port) + if (port.hasInitializer == true) " · initializer" else "")
                     if (port.hasInitializer == true) return@forEach
@@ -489,8 +580,8 @@ internal fun Models(lifecycle: Lifecycle) {
                 if (policy.second.device == ExecutionDevice.QNN) {
                     Text("This build has no QNN provider. Prefer allows CPU fallback. Require rejects the run.")
                 }
-                Button({ inspect(true) }, enabled = idle && external == 0L) { Text("Run locally") }
-                OutlinedButton({ inspect(true, measure = true) }, enabled = idle && external == 0L) { Text("Measure 5 runs") }
+                Button({ inspect(true) }, enabled = idle && (slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Run locally") }
+                OutlinedButton({ inspect(true, measure = true) }, enabled = idle && (slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))) { Text("Measure 5 runs") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)

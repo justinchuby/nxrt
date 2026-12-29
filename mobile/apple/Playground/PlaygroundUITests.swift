@@ -278,3 +278,43 @@ extension PlaygroundUITests {
     XCTAssertFalse(app.buttons["Inspect model"].exists)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testExternalWeights() throws {
+    let app = XCUIApplication()
+    app.launchArguments += ["-initialHubLink", "https://huggingface.co/wenyun/cnn-mnist-digit-recognition/blob/70e94ef5c4153fc0490cb0d424c35c435b46a65c/model.onnx"]
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    func tap(_ label: String) {
+      let button = app.buttons[label]
+      XCTAssertTrue(button.waitForExistence(timeout: 30), app.debugDescription)
+      if !button.isHittable { app.swipeUp() }
+      button.tap()
+    }
+    if !app.buttons["Check Hub file"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
+      return XCTFail(app.debugDescription)
+    }
+    tap("Check Hub file")
+    tap("Install model")
+    tap("Inspect model")
+    XCTAssertTrue(app.staticTexts["External weights required · 9 tensors"].waitForExistence(timeout: 10), app.debugDescription)
+    tap("Check Hub weights")
+    XCTAssertTrue(app.staticTexts["model.onnx.data · \(696960.formatted()) bytes"].waitForExistence(timeout: 30), app.debugDescription)
+    tap("Install weights")
+    XCTAssertTrue(app.staticTexts["External weights installed"].waitForExistence(timeout: 30), app.debugDescription)
+    app.terminate()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    tap("Inspect model")
+    XCTAssertTrue(app.staticTexts["External weights verified"].waitForExistence(timeout: 10), app.debugDescription)
+    app.swipeUp()
+    tap("Run locally")
+    let output = app.staticTexts["modelResult"]
+    XCTAssertTrue(output.waitForExistence(timeout: 15), app.debugDescription)
+    XCTAssertTrue(output.label.contains("logits · [1, 10] · 40 bytes"))
+    app.swipeDown()
+    app.buttons["Delete from Models"].tap()
+  }
+}
