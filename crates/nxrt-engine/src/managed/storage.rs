@@ -104,6 +104,22 @@ impl KvRowStore for HistoryPages {
         )?)
     }
 
+    fn imported_append_footprint(
+        &self,
+        h: KvHistory,
+        rows: NonZeroUsize,
+    ) -> Result<nxrt_session::state::KvAppendFootprint, SessionError> {
+        self.geometry(h)?;
+        // The lazy pool already charges at least one page at import.
+        Ok(PagedKvStore::append_cost(
+            h,
+            rows,
+            self.rows.get(),
+            self.initial_pages(h).get(),
+            false,
+        )?)
+    }
+
     fn check_exact_import(&self, history: KvHistory) -> Result<KvImport, SessionError> {
         self.geometry(history)?;
         Ok(KvImport::Blocks(self.rows))

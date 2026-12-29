@@ -3,8 +3,8 @@
 mod payload;
 use super::*;
 use crate::managed::{
-    HandoffLimit, ManagedSessionHandoff, SessionEstimate, SlotGroupEstimate, SwitchBudget,
-    SwitchEstimate, SwitchQuote,
+    HandoffLimit, ManagedSessionHandoff, SessionEstimate, SlotGroupEstimate, SwitchEstimate,
+    SwitchQuote, SwitchWorkload,
 };
 use crate::{SessionRevision, SessionStateFileSummary};
 use payload::CheckpointPayload;
@@ -33,6 +33,19 @@ impl ManagedSessionOffer {
     /// Inspect a copy. Editing it cannot authorize a move.
     pub fn quote(&self) -> SwitchQuote {
         self.estimate.transfer.quote
+    }
+
+    /// Requested KV writes, their row counts and incremental backing.
+    pub fn kv_appends(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &str,
+            std::num::NonZeroUsize,
+            nxrt_session::state::KvAppendFootprint,
+        ),
+    > {
+        self.estimate.transfer.kv_appends()
     }
 
     /// The same forecasts used to compute [Self::quote], grouped by the
@@ -333,12 +346,14 @@ impl Engine {
     /// Includes retained outputs, padded storage and peak transfer scratch.
     /// A changing store must offer an import bound. No session is moved and
     /// no history is exported until [ManagedSessionOffer::install].
-    pub fn quote_managed_session_handoff(
+    /// Pass [SwitchWorkload] to include the next direct KV appends. With
+    /// a plain budget, include all writes in the execution estimate.
+    pub fn quote_managed_session_handoff<'a>(
         &self,
         source: &SessionVersion,
         destination: &Engine,
         target: &SessionVersion,
-        budget: SwitchBudget,
+        workload: impl Into<SwitchWorkload<'a>>,
         estimate: SwitchEstimate,
     ) -> anyhow::Result<ManagedSessionOffer> {
         self.check_managed_handoff(source, destination, target)?;
@@ -346,7 +361,7 @@ impl Engine {
             &target.session_id().to_string(),
             &self.workflow,
             &source.session_id().to_string(),
-            budget,
+            workload.into(),
             estimate,
         )?;
         Ok(ManagedSessionOffer {

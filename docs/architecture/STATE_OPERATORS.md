@@ -2678,7 +2678,7 @@ let (committed, outputs) = plan.run(inputs, control)?;
 `SwitchBudget` gives remaining turns including this one, current time per
 turn, a minimum saving and additional Host headroom with existing pins live.
 `SwitchEstimate` supplies a candidate time per turn, setup cost, effective
-copy rate and `execution_host_bytes`. Budget for private writes, future
+copy rate and `execution_host_bytes`. Budget for unpriced writes, future
 growth, allocator overhead and execution workspace there. Leave storage
 and scratch for the transfer itself to `WorkflowHandoff::host_footprint`.
 The same query on `StateMigration` prices a single bare graph value.
@@ -2693,6 +2693,38 @@ The same query on `StateMigration` prices a single bare graph value.
 - `staging_bytes` is the maximum over serial slot imports. For each slot add
   transfer tensors and private import scratch such as a multi-head gather
   row. `kv_staging_bytes()` alone counts only temporary KV tensors.
+- `write_bytes` covers the private backing for [explicit KV appends](../genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
+  A plain budget leaves this at zero. `SwitchBudget::quote` takes these
+  four fields as `SwitchStorage`. Only `copy_bytes` affects conversion time.
+
+The graph defines state semantics. The caller knows the next workload,
+including which branches coexist. The store knows the physical cost.
+Keep these inputs separate. Token counts cannot predict KV rows in
+general, and a session version alone cannot predict a writable tail.
+
+| Direct append | Independent import | Existing pin |
+| --- | --- | --- |
+| Dense tensors | Full successor | Full successor |
+| Paged | Pages beyond the import | Growth plus one page if the partial tail must split |
+| Contiguous bank | Zero if within capacity | Full bank on divergence, otherwise zero |
+
+`KvRowStore::imported_append_footprint` excludes storage already charged
+by import. `StoredKv::append_footprint` checks the live pin. Both are
+optional and must fail closed for an unknown cost. Report private
+destination bytes and the payload copied on divergence separately.
+A split page copies a page. A split bank copies only the valid prefix.
+Leave unrelated workspace, full tensor fallback and later writes in the
+caller estimate.
+
+For a live tail, first check for longer pins. Only if it is otherwise
+writable, call `KvAppendBatch::first_writer` with the same owner and
+unit index for every alias. One comparison admits at most one first
+writer per unit. Price all further writers as independent splits. Managed
+placement walks slot names in sorted order and retains only the per-slot
+counts and costs. Recheck both costs before staging. A sibling can raise
+them without changing either session stamp. A lower total cannot hide a
+higher per-slot cost. The forecast grants no write access and execution
+must still check actual capacity and sharing.
 
 Custom stores implement `KvRowStore::import_footprint` to give bounds on
 retained storage and private scratch for this geometry. Include the largest
@@ -2702,7 +2734,7 @@ previous offer. Callers can still make an explicit, governed transfer.
 
 ```text
 net saving = turns × (current time − candidate time) − setup − ceil(copy time)
-peak extra = retained_bytes + staging_bytes + execution_host_bytes
+peak extra = retained_bytes + staging_bytes + write_bytes + execution_host_bytes
 ```
 
 Require a strict gain over the margin and a peak within headroom. Choose
@@ -2723,14 +2755,14 @@ For named generation sessions use [one offer per peer](../genai/WORKFLOW_CHECKPO
 pricing rule. An initial or reset session has no committed frame and
 charges only the caller's execution allowance. The offer owns both
 version stamps and keeps its decision private. Installation checks both
-stamps, package identity and all three transfer bounds again. Publish
+stamps, package identity, transfer bounds and requested writes again. Publish
 the transfer before retiring the source. A later generation failure
 does not reverse that ownership change.
 
 For tensor workflow placement the first forward is part of the move.
 Use distinct labels and route the next call by the committed label.
 `None` means the incumbent ran this turn. A quote reserves nothing.
-Recheck copy, retained and staging bounds before moving and enforce grants
+Recheck transfer and write bounds before moving and enforce grants
 during execution. Failure leaves the source in charge. Retry explicitly
 from that cut. The caller owns telemetry and isolation policy.
 

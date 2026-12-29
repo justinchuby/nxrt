@@ -61,12 +61,51 @@ pub struct SlotGroupEstimate {
     pub kv_row_loans: usize,
 }
 
-// Only migration decisions survive the comparison. Never retain state pins,
+/// Optional workload for placement. Each named slot appends one block to
+/// a committed KV history. All results are priced as live together.
+/// A plain SwitchBudget leaves all execution costs with the caller.
+#[derive(Clone, Copy, Debug)]
+pub struct SwitchWorkload<'a> {
+    pub budget: SwitchBudget,
+    /// One nonzero count per selected slot. Price only direct KV backing.
+    /// Include scratch and all other writes in the execution estimate.
+    pub kv_appends: &'a [(&'a str, NonZeroUsize)],
+}
+
+impl From<SwitchBudget> for SwitchWorkload<'_> {
+    fn from(budget: SwitchBudget) -> Self {
+        Self {
+            budget,
+            kv_appends: &[],
+        }
+    }
+}
+
+#[derive(Debug)]
+struct QuotedAppend {
+    rows: NonZeroUsize,
+    cost: nxrt_session::state::KvAppendFootprint,
+}
+
+type QuotedAppends = BTreeMap<Box<str>, QuotedAppend>;
+
+// Only comparison data survives. Never retain state pins,
 // pool identities or access to the target through a generation offer.
 #[derive(Debug)]
 pub(crate) struct QuotedTransfer {
     pub quote: SwitchQuote,
+    appends: QuotedAppends,
     routes: Vec<(Box<str>, Option<nxrt_session::state::KvTransfer>)>,
+}
+
+impl QuotedTransfer {
+    pub(crate) fn kv_appends(
+        &self,
+    ) -> impl Iterator<Item = (&str, NonZeroUsize, nxrt_session::state::KvAppendFootprint)> {
+        self.appends
+            .iter()
+            .map(|(id, a)| (id.as_ref(), a.rows, a.cost))
+    }
 }
 
 #[derive(Debug)]

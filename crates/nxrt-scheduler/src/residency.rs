@@ -24,8 +24,18 @@ pub struct SwitchEstimate {
     /// Effective end-to-end throughput, including any packing.
     pub copy_bytes_per_second: NonZeroU64,
     /// Additional Host headroom for execution, private writes and overhead.
-    /// Exclude the receiving cut and temporary transfer storage priced below.
+    /// Exclude receiving storage, staging and any writes priced by the runtime.
     pub execution_host_bytes: u64,
+}
+
+/// Host footprint supplied by the owners of a candidate placement.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SwitchStorage {
+    pub copy_bytes: u64,
+    pub retained_bytes: u64,
+    pub staging_bytes: u64,
+    /// Additional backing for forecast writes while the cut stays pinned.
+    pub write_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +46,8 @@ pub struct SwitchQuote {
     pub retained_bytes: u64,
     /// Peak transfer scratch, including store-private workspace.
     pub staging_bytes: u64,
+    /// Additional private backing. Already includes split destinations.
+    pub write_bytes: u64,
     pub peak_host_bytes: u128,
     pub conversion_ns: u128,
     /// Signed saving over all turns after paying setup and conversion once.
@@ -46,14 +58,15 @@ pub struct SwitchQuote {
 impl SwitchBudget {
     /// Price a proven transfer without reserving memory. Callers must still
     /// admit actual allocations before replacing the incumbent.
-    pub fn quote(
-        self,
-        estimate: SwitchEstimate,
-        copy_bytes: u64,
-        retained_bytes: u64,
-        staging_bytes: u64,
-    ) -> SwitchQuote {
+    pub fn quote(self, estimate: SwitchEstimate, storage: SwitchStorage) -> SwitchQuote {
+        let SwitchStorage {
+            copy_bytes,
+            retained_bytes,
+            staging_bytes,
+            write_bytes,
+        } = storage;
         let peak_host_bytes = u128::from(retained_bytes)
+            + u128::from(write_bytes)
             + u128::from(staging_bytes)
             + u128::from(estimate.execution_host_bytes);
         // A u64 payload scaled by 1e9 and u64 timings scaled by a u32
@@ -69,6 +82,7 @@ impl SwitchBudget {
             copy_bytes,
             retained_bytes,
             staging_bytes,
+            write_bytes,
             peak_host_bytes,
             conversion_ns,
             savings_ns,
@@ -202,20 +216,59 @@ mod tests {
             copy_bytes_per_second: 2_000_000_000.try_into().unwrap(),
             execution_host_bytes: 5,
         };
-        let tie = budget.quote(offer, 5, 5, 2);
+        let cost = SwitchStorage {
+            copy_bytes: 5,
+            retained_bytes: 5,
+            staging_bytes: 2,
+            write_bytes: 0,
+        };
+        let tie = budget.quote(offer, cost);
         assert_eq!((tie.conversion_ns, tie.savings_ns), (3, 5));
         assert!(!tie.eligible);
         offer.setup_ns -= 1;
-        assert!(budget.quote(offer, 5, 5, 2).eligible);
-        assert!(!budget.quote(offer, 5, 5, 3).eligible);
-        let padded = budget.quote(offer, 5, 6, 2);
+        assert!(budget.quote(offer, cost).eligible);
+        assert!(
+            !budget
+                .quote(
+                    offer,
+                    SwitchStorage {
+                        staging_bytes: 3,
+                        ..cost
+                    }
+                )
+                .eligible
+        );
+        let writing = budget.quote(
+            offer,
+            SwitchStorage {
+                write_bytes: 1,
+                ..cost
+            },
+        );
+        assert_eq!(writing.peak_host_bytes, 13);
+        assert!(!writing.eligible);
+        let padded = budget.quote(
+            offer,
+            SwitchStorage {
+                retained_bytes: 6,
+                ..cost
+            },
+        );
         assert_eq!(padded.peak_host_bytes, 13);
         assert_eq!(padded.conversion_ns, tie.conversion_ns);
         assert!(!padded.eligible);
         offer.copy_bytes_per_second = NonZeroU64::MIN;
         offer.execution_host_bytes = u64::MAX;
-        let huge = budget.quote(offer, u64::MAX, u64::MAX, u64::MAX);
-        assert_eq!(huge.peak_host_bytes, 3 * u128::from(u64::MAX));
+        let huge = budget.quote(
+            offer,
+            SwitchStorage {
+                copy_bytes: u64::MAX,
+                retained_bytes: u64::MAX,
+                staging_bytes: u64::MAX,
+                write_bytes: u64::MAX,
+            },
+        );
+        assert_eq!(huge.peak_host_bytes, 4 * u128::from(u64::MAX));
         assert!(huge.savings_ns < 0 && !huge.eligible);
     }
     fn bytes(bytes: u64) -> ResidencyBudget {

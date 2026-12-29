@@ -42,9 +42,9 @@ pub use replacement::RowReplacement;
 mod value;
 pub(super) use value::SnapshotIdentity;
 pub use value::{
-    ExactKvPrefixes, HostTransferFootprint, KvBlocks, KvDirect, KvExport, KvImport, KvOwner,
-    KvRowAccess, KvRowStore, KvTransfer, ProjectedKv, RowAppend, RowRead, StateStorageUnits,
-    StateStorageUsage, StateUnitBytes, StateValue, StoredKv,
+    ExactKvPrefixes, HostTransferFootprint, KvAppendBatch, KvAppendFootprint, KvBlocks, KvDirect,
+    KvExport, KvImport, KvOwner, KvRowAccess, KvRowStore, KvTransfer, ProjectedKv, RowAppend,
+    RowRead, StateStorageUnits, StateStorageUsage, StateUnitBytes, StateValue, StoredKv,
 };
 
 #[derive(Debug, Clone)]

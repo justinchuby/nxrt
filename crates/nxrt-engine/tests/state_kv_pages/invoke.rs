@@ -633,6 +633,14 @@ fn contiguous_branches_copy_only_the_pinned_prefix_and_reuse_retired_rows() -> a
     drop((empty, prefill));
     let saved = parent.export()?;
     let mut decode = session(graph.clone(), cpu()?, &owner)?;
+    let mut writes = nxrt_session::state::KvAppendBatch::default();
+    let one = std::num::NonZeroUsize::MIN;
+    assert_eq!(writes.estimate(&parent, one)?.private_bytes, 0);
+    let duplicate = writes.estimate(&parent, one)?;
+    assert_eq!(
+        (duplicate.private_bytes, duplicate.cow_bytes),
+        (BANK, 3 * ROW)
+    );
     let first = chunk(&mut decode, &parent, 2, 100.)?;
     assert_eq!(books.used(Tier::Host), BANK);
     assert_eq!(store.fork_bytes_copied(), 0);
@@ -1087,6 +1095,11 @@ fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::R
     let prefix = first.state("next")?;
     // The first child fits without another page. A conflicting sibling
     // must fail instead of overwriting it or switching execution paths.
+    let one = std::num::NonZeroUsize::MIN;
+    let mut writes = nxrt_session::state::KvAppendBatch::default();
+    assert_eq!(writes.estimate(prefix, one)?.private_bytes, 0);
+    let extra = writes.estimate(prefix, 2.try_into()?)?;
+    assert_eq!((extra.private_bytes, extra.cow_bytes), (64, 32));
     let child = step(&mut s, prefix, 9.)?;
     assert!(step(&mut s, prefix, 1.).is_err());
     assert_eq!(

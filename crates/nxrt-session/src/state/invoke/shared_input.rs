@@ -64,6 +64,19 @@ enum MigrationTarget<'a> {
 }
 
 impl StateMigration<'_> {
+    /// Additional backing for an append after this import. The destination
+    /// is fresh, so other writers to the source cannot occupy its tail.
+    pub fn kv_append_footprint(&self, rows: NonZeroUsize) -> Result<KvAppendFootprint> {
+        match self.target {
+            MigrationTarget::Kv { owner, .. } => {
+                owner.imported_append_footprint(self.source.history()?, rows)
+            }
+            MigrationTarget::Bundle(_) => Err(rejected(
+                "expected a KVCache slot for an append forecast, omit TensorBundle slots".into(),
+            )),
+        }
+    }
+
     /// The selected path, independent of the receiver's other capabilities.
     /// None denotes a TensorBundle field copy.
     pub fn kv_transfer(&self) -> Option<KvTransfer> {

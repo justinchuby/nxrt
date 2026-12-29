@@ -677,6 +677,18 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     };
     let empty = source.session_version(from)?;
     let b = bank.session_version(fixed)?;
+    use nxrt_engine::managed::SwitchWorkload;
+    let workload = SwitchWorkload {
+        budget,
+        kv_appends: &[("left", 2.try_into()?)],
+    };
+    let error = source
+        .quote_managed_session_handoff(&empty, &bank, &b, workload, estimate)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no committed slots"),
+        "{error:#}"
+    );
     let earlier = source.quote_managed_session_handoff(&empty, &bank, &b, budget, estimate)?;
     assert_eq!(earlier.quote().peak_host_bytes, 8);
     assert_eq!(earlier.slot_group_estimates().count(), 0);
@@ -724,6 +736,28 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     assert_eq!(padded.quote().retained_bytes - group.host.retained_bytes, 8);
     assert_eq!(padded.quote().savings_ns, 72);
     assert!(!full.quote().eligible && padded.quote().eligible);
+    // The migrated five-row cut has only one spare row. Crossing that
+    // boundary adds one 32-byte page, but a fresh bank has room already.
+    let growing = source.quote_managed_session_handoff(&a, &pages, &c, workload, estimate)?;
+    let price = growing.quote();
+    assert_eq!((price.write_bytes, price.peak_host_bytes), (32, 144));
+    assert_eq!(price.copy_bytes, padded.quote().copy_bytes);
+    assert_eq!(price.savings_ns, padded.quote().savings_ns);
+    assert!(!price.eligible);
+    let (name, rows, cost) = growing.kv_appends().next().unwrap();
+    assert_eq!(
+        (name, rows.get(), cost.private_bytes, cost.cow_bytes),
+        ("left", 2, 32, 0)
+    );
+    assert!(growing.install(&mut source, &mut pages).is_err());
+    let backed = source.quote_managed_session_handoff(&a, &bank, &b, workload, estimate)?;
+    assert_eq!(backed.quote().write_bytes, 0);
+    let single = SwitchWorkload {
+        budget,
+        kv_appends: &[("left", 1.try_into()?)],
+    };
+    let fits = source.quote_managed_session_handoff(&a, &pages, &c, single, estimate)?;
+    assert_eq!(fits.quote(), padded.quote());
     let error = full.install(&mut source, &mut bank).unwrap_err();
     assert!(
         error.to_string().contains("528 peak Host bytes"),
@@ -773,6 +807,14 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     assert_eq!(store.pool.live_page_counts()?, (0, 0));
     volatile.require_session_version(slot, &stamp)?;
 
+    let err = source
+        .quote_managed_session_handoff(&a, &volatile, &stamp, workload, estimate)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("implement imported_append_footprint"),
+        "{err:#}"
+    );
+
     // A whole pair and a five-row block need exactly the same staging.
     let room = SwitchBudget {
         host_headroom: 192,
@@ -808,6 +850,53 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     let next = pages.generate_in_session(to, input("y").request)?;
     let expected = source.generate_in_session(control, input("x").request)?;
     assert_eq!(next.token_ids, expected.token_ids);
+    Ok(())
+}
+
+#[test]
+fn generation_offer_rechecks_writable_tail_across_sessions() -> anyhow::Result<()> {
+    use nxrt_engine::managed::{
+        ManagedKvStorage::Paged, SwitchBudget, SwitchEstimate, SwitchWorkload,
+    };
+    let temp = tempfile::tempdir()?;
+    let package = handoff_package(temp.path())?;
+    let owner = KvOwner::with_store(32.try_into()?, Arc::new(pool(32)?));
+    let mut source = handoff_engine(&package, Paged, 32, Some(owner.clone()))?;
+    let mut target = handoff_engine(&package, Paged, 32, Some(owner))?;
+    let from = source.create_session()?;
+    let to = target.create_session()?;
+    source.generate_in_session(from, input("x").request)?;
+    let a = source.session_version(from)?;
+    let b = target.session_version(to)?;
+    let fork = source.prepare_session_fork_at_version(from, &a)?;
+    let sibling = source.fork_session(fork)?;
+    let workload = SwitchWorkload {
+        budget: SwitchBudget {
+            turns: 1.try_into()?,
+            current_turn_ns: 100.try_into()?,
+            min_savings_ns: 0,
+            host_headroom: 32,
+        },
+        kv_appends: &[("left", 1.try_into()?)],
+    };
+    let estimate = SwitchEstimate {
+        turn_ns: 1.try_into()?,
+        setup_ns: 0,
+        copy_bytes_per_second: 1_000_000_000.try_into()?,
+        execution_host_bytes: 0,
+    };
+    let offer = source.quote_managed_session_handoff(&a, &target, &b, workload, estimate)?;
+    assert_eq!(offer.quote().write_bytes, 0);
+    assert!(offer.quote().eligible);
+    source.generate_in_session(sibling, input("y").request)?;
+    let err = offer.install(&mut source, &mut target).unwrap_err();
+    assert!(format!("{err:#}").contains("KV append"), "{err:#}");
+    source.require_session_version(from, &a)?;
+    target.require_session_version(to, &b)?;
+    let next = source.quote_managed_session_handoff(&a, &target, &b, workload, estimate)?;
+    assert_eq!(next.quote().write_bytes, 32);
+    assert_eq!(next.kv_appends().next().unwrap().2.cow_bytes, 32);
+    assert!(!next.quote().eligible);
     Ok(())
 }
 

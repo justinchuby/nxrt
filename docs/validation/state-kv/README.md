@@ -690,6 +690,15 @@ change only the block row limit. Both stale offers must fail with zero
 imports. For tensor placement, switch to a cheaper block transfer. Check
 the old turn survives and a fresh comparison commits exactly one import.
 
+Run the [write forecast examples](../../genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
+With five rows in two-row pages verify peaks of 112 B for one appended row
+and 144 B for two. A fresh bank stays at 528 B. An unpriced custom store
+must decline an explicit forecast. Advance a sibling after quoting a
+shared owner. Reject both generation handoff and tensor placement before
+staging, retain the original cuts and check the revised split cost.
+Count two writers to the same bare pin in one batch. Only one can reuse
+the partial page or contiguous bank.
+
 The [placement tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
 use synthetic times and a real mixed state transfer. Stay paged at break-even,
 reject insufficient headroom and retry after a denied allocation. Replace

@@ -21,8 +21,8 @@ use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, HostTransferFootprint, KvDirect, KvExport, KvImport, KvRowAccess,
-        KvRowStore, ProjectedKv, RowAppend, RowRead, StoredKv,
+        ExactKvPrefixes, HostTransferFootprint, KvAppendBatch, KvAppendFootprint, KvDirect,
+        KvExport, KvImport, KvRowAccess, KvRowStore, ProjectedKv, RowAppend, RowRead, StoredKv,
     },
 };
 
@@ -229,6 +229,21 @@ fn write(
 }
 
 impl KvRowStore for ContiguousKvStore {
+    fn imported_append_footprint(
+        &self,
+        h: KvHistory,
+        rows: NonZeroUsize,
+    ) -> Result<KvAppendFootprint> {
+        self.bank_bytes(h)?;
+        if rows.get() > self.0.capacity.get() - h.length {
+            return Err(invalid(format!(
+                "contiguous KV bank cannot append {rows} rows at length {}, increase bank capacity",
+                h.length
+            )));
+        }
+        Ok(KvAppendFootprint::default())
+    }
+
     fn supports_chunks(&self) -> bool {
         true
     }
@@ -453,6 +468,30 @@ impl Version {
 }
 
 impl StoredKv for Version {
+    fn append_footprint<'a>(
+        &'a self,
+        h: KvHistory,
+        rows: NonZeroUsize,
+        batch: &mut KvAppendBatch<'a>,
+    ) -> Result<KvAppendFootprint> {
+        if h != self.h {
+            return Err(invalid(
+                "KV forecast differs from the pinned history, rebind the current cut",
+            ));
+        }
+        let store = &self.bank.store;
+        let fresh = store.imported_append_footprint(h, rows)?;
+        let _loan = loan(self.bank.data.try_read())?;
+        if !self.has_longer_pin() && batch.first_writer(&self.bank, 0)? {
+            return Ok(fresh);
+        }
+        let bytes = store.bank_bytes(h)?;
+        Ok(KvAppendFootprint {
+            private_bytes: bytes as u64,
+            cow_bytes: (bytes / store.0.capacity * h.length) as u64,
+        })
+    }
+
     fn record_storage<'a>(
         &'a self,
         units: &mut nxrt_session::state::StateStorageUnits<'a>,

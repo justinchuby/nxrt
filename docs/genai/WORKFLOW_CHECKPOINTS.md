@@ -373,7 +373,9 @@ must **exceed** the margin. Only one candidate fits the available memory.
 
 Request one offer per peer and keep the eligible one with the largest
 `savings_ns`. An offer retains version stamps and a forecast. It reserves
-no memory. Budget for growth and private writes in `execution_host_bytes`.
+no memory. With a plain `SwitchBudget`, include all growth and private
+writes in `execution_host_bytes`. To have the store price a known append,
+use the [write forecast](#budget-for-the-next-kv-append) below.
 If either session advances or the transfer exceeds the quoted bounds,
 inspect both versions and replan. Actual allocation limits still apply.
 
@@ -406,6 +408,94 @@ as a direct handoff applies. To keep the original branch, fork it first.
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=generation_offers_bind --test_output=all --nocache_test_results
+```
+
+#### Budget for the next KV append
+
+A session can fit after migration and still run out of space on its first
+write. If you know how many KV rows the next forward will append, pass a
+`SwitchWorkload` in place of `budget` in the example above. Use committed
+slot names from the package. Count rows per slot, even if several rows
+come from a single token. Leave other execution costs in `estimate`.
+
+```rust
+use nxrt_engine::managed::SwitchWorkload;
+
+let workload = SwitchWorkload {
+    budget,
+    kv_appends: &[("left", 2.try_into()?)],
+};
+let offer = source.quote_managed_session_handoff(&a, &pages, &c, workload, estimate)?;
+for (slot, rows, cost) in offer.kv_appends() {
+    println!("{slot} +{rows} rows needs {} B and copies {} B on divergence",
+             cost.private_bytes, cost.cow_bytes);
+}
+let quote = offer.quote();
+println!("{} B for writes, {} B peak, eligible = {}",
+         quote.write_bytes, quote.peak_host_bytes, quote.eligible);
+```
+
+Here `left` has five rows of 16 B each. Three two-row pages leave room for
+one more row. With the same 112 B headroom and 8 B of other execution
+costs, changing just the count changes the decision.
+
+| Rows to append | Extra pages | `write_bytes` | Peak extra | Eligible |
+| ---: | ---: | ---: | ---: | :--- |
+| 1 | 0 | 0 B | 112 B | yes |
+| 2 | 1 | 32 B | 144 B | no |
+
+The fresh bank already includes all 32 rows. Its peak stays at 528 B.
+The migration still copies 88 B in both layouts. `cow_bytes` reports how
+much existing payload a split would copy into the new backing. Adding it
+to `write_bytes` would count that space twice.
+
+- Request one nonempty append per selected slot. Unknown slots, duplicate
+  names, non-KV values and writes past capacity fail during comparison.
+  Before the first committed frame, or if the store cannot price writes,
+  pass a plain budget and include a conservative estimate yourself.
+- The forecast covers one direct append per named history, even when
+  `turns` spans several calls. Budget separately for other writes, future
+  growth, tensor projections, scratch and allocator overhead. Include
+  write time in `turn_ns`. NXRT neither issues the write nor reserves space.
+- Another branch can consume a shared tail while both session versions
+  remain unchanged. If installation reports `KV append` cost growth, check
+  both versions and quote again with the same workload. The failed check
+  leaves both sessions intact.
+- For tensor workflows pass the workload to `source.placement(&mut state,
+  workload)?`. After `consider`, inspect `plan.kv_appends()` for the current
+  winner. If the incumbent wins the iterator is empty.
+
+For bare graphs, compare writes to opaque pins directly. Use one batch
+for results that must coexist and a fresh batch for each alternative.
+Here both children start at the same `StateValue`. Only one can use the
+last free row of a shared page.
+
+```rust
+use nxrt_session::state::KvAppendBatch;
+
+let mut batch = KvAppendBatch::default();
+let one = std::num::NonZeroUsize::MIN;
+let first = batch.estimate(&parent, one)?;
+let second = batch.estimate(&parent, one)?;
+println!("{} B for the first branch, {} B for the second",
+         first.private_bytes, second.private_bytes);
+```
+
+For a fresh destination use `migration.kv_append_footprint(one)?` on the
+planned `StateMigration` instead. To see what already exists, [measure
+live storage](#measure-live-storage-across-branches).
+
+Run the five examples with the native CPU backend.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=generation_offers_bind \
+  --test_arg=generation_offer_rechecks_writable_tail \
+  --test_arg=placement_rechecks_live_append_cost \
+  --test_arg=pressure_never_substitutes_tensor_execution \
+  --test_arg=contiguous_branches_copy_only_the_pinned_prefix \
+  --test_output=all --nocache_test_results
 ```
 
 #### Find which group needs the memory
@@ -747,6 +837,27 @@ to 56 bytes plus 8. Only dense fits the 48-byte budget. Count future
 growth, private writes and execution overhead in `execution_host_bytes`.
 NXRT includes destination capacity and transfer scratch separately in
 `peak_host_bytes`. See [the accounting rules](../architecture/STATE_OPERATORS.md#when-is-a-move-worth-it).
+
+If `history` will grow by one row, replace the comparison above with
+this one. Keep the same time estimates for illustration. Allow 64 B
+and exclude the forecast write from the 8 B execution allowance.
+
+```rust
+let workload = nxrt_engine::managed::SwitchWorkload {
+    budget: SwitchBudget { host_headroom: 64, ..budget },
+    kv_appends: &[("history", 1.try_into()?)],
+};
+let mut plan = source.placement(&mut state, workload)?;
+let first = plan.consider("dense", &mut dense, estimate)?;
+let padded = plan.consider("paged", &mut paged, estimate)?;
+assert_eq!((first.peak_host_bytes, padded.peak_host_bytes), (80, 64));
+let (chosen, outputs) = plan.run(inputs, GenerationControl::new())?;
+```
+
+The dense successor needs another 32 B. The fresh two-row page holds
+both the imported row and the new one. Only the paged candidate fits.
+See [write forecasts](#budget-for-the-next-kv-append) for limits and
+shared-tail conflicts.
 
 Use `chosen` to route the following turn. `None` keeps the source.
 A quote reserves no memory. If the move fails, the original state
