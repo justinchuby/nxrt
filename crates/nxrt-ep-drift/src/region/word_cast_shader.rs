@@ -82,14 +82,24 @@ pub(crate) fn packed_binary(
             expr
         }
     };
-    // Both operands must span the full innermost block. Outer-axis
-    // broadcasting then preserves alignment for every eight-half slice.
-    if metal && format == WordFormat::Float16 && shape.left[3] % 8 == 0 && shape.right[3] % 8 == 0 {
+    // With complete output slices, each source either provides eight
+    // contiguous halves or broadcasts a single lane across the whole slice.
+    if metal && format == WordFormat::Float16 && shape.output_bhwc[3] % 8 == 0 {
+        let read = |port: &str, dims: [i32; 4]| {
+            let index = offset(dims);
+            if dims[3] == 1 {
+                // 0x00010001 copies the raw half into both lanes of a word.
+                let bits = half_bits(port, &index);
+                format!("int4(as_type<int>(({bits}) * 65537u))")
+            } else {
+                format!("args.{port}.Read(0, 0, ({index}) / 8)")
+            }
+        };
         let body = format!(
             r#"
   int index = slice * 8;
-  int4 lhs = args.left.Read(0, 0, ({}) / 8);
-  int4 rhs = args.right.Read(0, 0, ({}) / 8);
+  int4 lhs = {};
+  int4 rhs = {};
   int4 result;
   for (int i = 0; i < 4; ++i) {{
     float2 a = float2(as_type<half2>(lhs[i]));
@@ -99,8 +109,8 @@ pub(crate) fn packed_binary(
   args.output.Write(result, 0, 0, slice);
 }}
 "#,
-            offset(shape.left),
-            offset(shape.right)
+            read("left", shape.left),
+            read("right", shape.right)
         );
         return Ok((grid, crate::packed_codecs::flat_program(grid, &[&body])));
     }
