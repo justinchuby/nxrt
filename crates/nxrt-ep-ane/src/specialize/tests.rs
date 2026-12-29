@@ -5494,6 +5494,31 @@ fn gemm_packs_widened_immutable_weights_only() {
 }
 
 #[test]
+fn packed_constants_preserve_half_bits_and_validate_lengths() {
+    let values = (0..=u16::MAX)
+        .map(f16::from_bits)
+        .filter(|v| v.is_finite())
+        .collect::<Vec<_>>();
+    let bytes = packed_bytes(&[values.len()], values.iter().map(|v| v.to_f32())).unwrap();
+    assert_eq!(&*bytes, bytemuck::cast_slice::<_, u8>(&values));
+    let graph = Builder::new();
+    lower::shared_source(&graph, &[values.len()], Some(bytes.clone())).unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&bytes), 2);
+    drop(graph);
+    assert_eq!(std::sync::Arc::strong_count(&bytes), 1);
+    // Exercise both early termination and excess values without size hints.
+    for len in [1, 3] {
+        assert!(packed_bytes(&[2], std::iter::repeat_n(1., len).filter(|_| true)).is_err());
+    }
+    assert!(packed_bytes(&[2], [1.].into_iter()).is_err());
+    assert!(packed_bytes(&[2], std::iter::repeat(1.)).is_err());
+    assert!(packed_bytes(&[usize::MAX], std::iter::empty()).is_err());
+    for v in [f32::INFINITY, f32::NAN, -65536.] {
+        assert!(packed_bytes(&[33], std::iter::repeat_n(1., 32).chain([v])).is_err());
+    }
+}
+
+#[test]
 fn borrowed_projections_pack_unaligned_fp32_without_skipping_validation() {
     for kind in ["Gemm", "MatMul"] {
         let mut g = Graph::new();

@@ -195,6 +195,16 @@ impl Graph {
         shape: [usize; RANK],
         dtype: DataType,
     ) -> Result<Tensor, GraphError> {
+        self.constant_with_shared_bytes(data, shape, dtype)
+    }
+
+    /// Retain an existing immutable byte allocation when building a constant.
+    pub fn constant_with_shared_bytes<const RANK: usize>(
+        &self,
+        data: impl Into<std::sync::Arc<[u8]>>,
+        shape: [usize; RANK],
+        dtype: DataType,
+    ) -> Result<Tensor, GraphError> {
         let weight_type = match dtype {
             DataType::Float16 => WeightDataType::Float16,
             DataType::Int8 => WeightDataType::Int8,

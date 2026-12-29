@@ -39,14 +39,22 @@ fn shape(g: &Graph, id: ValueId) -> Result<Vec<usize>> {
 }
 
 pub(super) fn source(b: &Builder, dims: &[usize], bytes: Option<&[u8]>) -> Result<Tensor> {
+    shared_source(b, dims, bytes)
+}
+
+pub(super) fn shared_source(
+    b: &Builder,
+    dims: &[usize],
+    bytes: Option<impl Into<std::sync::Arc<[u8]>>>,
+) -> Result<Tensor> {
     let build = |e| error(format!("creating FP16 tensor {dims:?}: {e}"));
     fn make<const N: usize>(
         b: &Builder,
         dims: [usize; N],
-        bytes: Option<&[u8]>,
+        bytes: Option<impl Into<std::sync::Arc<[u8]>>>,
     ) -> std::result::Result<Tensor, ane::GraphError> {
         match bytes {
-            Some(data) => b.constant_with_bytes(data, dims, Float16),
+            Some(data) => b.constant_with_shared_bytes(data, dims, Float16),
             None => b.placeholder(dims, Float16),
         }
     }
