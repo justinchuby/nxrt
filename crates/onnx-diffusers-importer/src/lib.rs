@@ -53,8 +53,9 @@ pub struct Inventory {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
-    #[serde(rename = "_class_name", deserialize_with = "recipe::read_pipeline")]
-    pipeline: Pipeline,
+    #[serde(rename = "_class_name")]
+    class: String,
+    motion_adapter: Option<Declaration>,
     #[serde(rename = "_diffusers_version")]
     version: Option<String>,
     #[serde(rename = "_name_or_path")]

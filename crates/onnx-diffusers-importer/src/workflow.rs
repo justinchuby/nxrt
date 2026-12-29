@@ -261,6 +261,12 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    if let Some(family) = recipe::motion_family(class) {
+        let xl = family == Pipeline::StableDiffusionXLPipeline;
+        options
+            .guidance_scale
+            .get_or_insert(if xl { 5. } else { 7.5 });
+    }
     if let Some(edit) = recipe::edit_defaults(class) {
         if matches!(options.noise, NoiseInput::Supplied) {
             options.noise = NoiseInput::ImageEdit {
@@ -351,6 +357,16 @@ fn assemble(
     motion: Option<(&Path, VideoCompute)>,
 ) -> Result<ModelArtifact<WeightStore>> {
     let i = inspect_diffusers(root, o.config_limits)?;
+    let saved = root.join("unet");
+    let motion = if i.components[&Role::Denoiser].class == "UNetMotionModel" {
+        ensure!(
+            motion.is_none(),
+            "saved AnimateDiff pipelines already contain a motion UNet"
+        );
+        Some((saved.as_path(), VideoCompute::Checkpoint))
+    } else {
+        motion
+    };
     if motion.is_some() {
         ensure!(
             matches!(
@@ -359,7 +375,7 @@ fn assemble(
             ) && (matches!(o.noise, NoiseInput::Supplied | NoiseInput::Philox)
                 || o.noise.edit().is_some())
                 && (2..=4096).contains(&o.batch),
-            "AnimateDiff requires an SD or SDXL base and supplied or Philox noise for 2 to 4096 frames"
+            "AnimateDiff requires an SD or SDXL base and supplied or Philox noise or editing for 2 to 4096 frames (set --frames when importing a saved pipeline)"
         );
     }
     let flow = i.pipeline == Pipeline::FluxPipeline;

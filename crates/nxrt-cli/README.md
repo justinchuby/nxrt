@@ -153,6 +153,9 @@ Omit the prompt for unconditional generation.
 ### Video frames and audio
 
 ```sh
+# A saved AnimateDiff pipeline already includes a complete motion UNet.
+nxrt import ./saved-animatediff --frames 8 --steps 12 --package-dir saved-motion
+# Alternatively, combine a base snapshot with a separate motion adapter.
 nxrt import ./sd-base --motion-dir ./motion-adapter --frames 8 --latent-height 32 --latent-width 48 --steps 12 --package-dir motion
 nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --output frames
 nxrt generate ./motion "A paper boat drifting downstream" --seed 42 --frames 4 --width 256 --height 384 --guidance-scale 2 --output portrait
