@@ -46,6 +46,7 @@ use regions::Region;
 pub(super) struct Normalization {
     pub(super) group: GroupNorm,
     pub(super) stabilize_short: bool,
+    pub(super) stabilize_attention: bool,
 }
 
 #[cfg(test)]
@@ -387,7 +388,7 @@ fn tiled_time(logical: &[usize], physical: &[usize]) -> bool {
     matches!((logical,physical),([b,c,n],[a,d,h,w]) if b==a && c==d && h.checked_mul(*w)==Some(*n))
 }
 struct Compiler<'a> {
-    stabilize_short: bool,
+    policy: Normalization,
     range: range::RangePlan,
     g: &'a Source<'a>,
     b: Builder,
@@ -681,7 +682,7 @@ impl Compiler<'_> {
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
-                vision::instance_norm(g, b, n, &x, self.stabilize_short)
+                vision::instance_norm(g, b, n, &x, self.policy.stabilize_short)
             }
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
             "Sin" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(b.sin(&x)?),
@@ -996,7 +997,7 @@ impl Compiler<'_> {
                     .map(|v| self.value(v))
                     .collect::<Result<Vec<_>>>()?;
                 if op == "LayerNormalization"
-                    && self.stabilize_short
+                    && self.policy.stabilize_short
                     && let Some(x) = args.first_mut()
                 {
                     *x = vision::stabilize_norm(&self.b, n, x, &[-1])?;
@@ -1018,6 +1019,7 @@ impl Compiler<'_> {
                             DataType::Float32 => lower::Mask::Additive(&args[3]),
                             _ => return Err("expected Bool or FP32 attention mask".into()),
                         },
+                        self.policy.stabilize_attention,
                     )?);
                 }
                 let version = g.effective_opset(n).unwrap_or(0);
@@ -1026,7 +1028,15 @@ impl Compiler<'_> {
                     // Explicit half statistics follow the ordinary lowering.
                     return Ok(lower::group_norm(&self.b, &adjusted, version, &args, true)?);
                 }
-                Ok(lower::op(&self.b, n, version, &args, true)?)
+                Ok(lower::op_with_mask(
+                    &self.b,
+                    n,
+                    version,
+                    &args,
+                    true,
+                    lower::Mask::None,
+                    self.policy.stabilize_attention,
+                )?)
             }
         }
     }
@@ -1695,7 +1705,7 @@ fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
         }
     }
     let mut c = Compiler {
-        stabilize_short: policy.stabilize_short,
+        policy,
         range: range::RangePlan::new(g, policy.group, &regions),
         g,
         b: Builder::new(),

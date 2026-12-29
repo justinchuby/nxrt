@@ -548,7 +548,7 @@ pub(super) fn op(
     args: &[Tensor],
     materialize: bool,
 ) -> Result<Tensor> {
-    op_with_mask(b, n, version, args, materialize, Mask::None)
+    op_with_mask(b, n, version, args, materialize, Mask::None, false)
 }
 
 pub(super) fn op_with_mask(
@@ -558,6 +558,7 @@ pub(super) fn op_with_mask(
     args: &[Tensor],
     materialize: bool,
     mask: Mask<'_>,
+    stabilize_attention: bool,
 ) -> Result<Tensor> {
     if n.domain() == "ai.onnx.ml" && n.op_type == "TreeEnsemble" && n.overload.is_empty() {
         return tree::lower(b, n, version, args);
@@ -691,6 +692,7 @@ pub(super) fn op_with_mask(
                     &split(v, kh)?,
                     scale,
                     mask,
+                    stabilize_attention,
                 )?;
                 let &[batch, _, rows, depth] = y.shape() else {
                     return Err(unsupported());
@@ -706,7 +708,7 @@ pub(super) fn op_with_mask(
                     return Err(unsupported());
                 }
             }
-            return attention(b, q, k, v, scale, mask);
+            return attention(b, q, k, v, scale, mask, stabilize_attention);
         }
         ("Tanh", [x]) if only(&[]) => b.tanh(x),
         ("HardSigmoid", [x]) if only(&["alpha", "beta"]) => {

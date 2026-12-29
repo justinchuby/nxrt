@@ -2567,6 +2567,75 @@ fn visibility_graph(dtype: DataType) -> Graph {
 }
 
 #[test]
+fn attention_value_scaling_requires_opt_in_and_a_long_visible_span() {
+    for (g, eligible) in [
+        (window_attention(29, 1024, 1024, -1, -1, true), true),
+        (window_attention(29, 2048, 2048, 64, 64, false), false),
+        (window_attention(29, 4096, 4096, -1, -1, false), true),
+        (prefix_attention_shape(&[4096], false, 2, 4096), false),
+    ] {
+        for stabilize_attention in [false, true] {
+            let policy = Normalization {
+                stabilize_attention,
+                ..Default::default()
+            };
+            let p = policy.plan(&g).unwrap();
+            let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+            assert_eq!(
+                program.operations().iter().any(|op| op == "reduce_max"),
+                eligible && stabilize_attention
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_long_attention_preserves_small_products_and_large_heads() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let (rows, keys, width) = (1024, 4096, 32);
+    let [q, k, v] = [rows, keys, keys].map(|n| {
+        let id = g.create_value(DataType::Float32, static_shape([1, 2, n, width]));
+        g.add_input(id);
+        id
+    });
+    let out = op(&mut g, "Attention", &[q, k, v], &[1, 2, rows, width], &[]);
+    g.add_output(out);
+    // The first head has many small weighted terms. The second head
+    // would overflow if its values were lifted by the same factor.
+    let query: Vec<_> = (0..width)
+        .map(|i| ((i * 19 % 251) as f32 - 125.) / 128.)
+        .collect();
+    let q = query.repeat(2 * rows);
+    let k: Vec<_> = (0..2 * keys * width)
+        .map(|i| ((i * 19 % 251) as f32 - 125.) / 128.)
+        .collect();
+    let mut v = k.clone();
+    v[keys * width..].fill(-4096.);
+    let policy = Normalization {
+        stabilize_attention: true,
+        ..Default::default()
+    };
+    let y = run_native_policy(g, &[&q, &k, &v], None, policy);
+    let (small, large) = y[0].split_at(rows * width);
+    assert!(large.iter().all(|x| (x + 4096.).abs() < 16.));
+    let mut sum = vec![0.; width];
+    let mut mass = 0.;
+    for row in k[..keys * width].chunks_exact(width) {
+        let dot = row.iter().zip(&query).map(|(x, q)| x * q).sum::<f32>();
+        let weight = (dot / (width as f32).sqrt()).exp();
+        mass += weight;
+        for (acc, x) in sum.iter_mut().zip(row) {
+            *acc += weight * x;
+        }
+    }
+    for (x, acc) in small.iter().zip(sum.iter().cycle()) {
+        assert!((x - acc / mass).abs() < 0.0015, "{x} vs {}", acc / mass);
+    }
+}
+
+#[test]
 fn two_key_attention_widens_only_the_softmax_domain() {
     for keys in [2, 3] {
         let mut g = Graph::new();
@@ -3681,7 +3750,11 @@ fn group_norm_precision_is_opt_in_and_preserves_explicit_stash() {
 fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     use nxrt_ep_api::{EpConfig, ExecutionProvider};
     let mut provider = crate::AneExecutionProvider::default();
-    for key in ["allow_fp16_group_norm", "stabilize_short_norm"] {
+    for key in [
+        "allow_fp16_group_norm",
+        "stabilize_short_norm",
+        "stabilize_attention",
+    ] {
         let config = EpConfig {
             options: [(key.into(), "1".into())].into(),
         };
@@ -3695,6 +3768,7 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     }
     for key in [
         "stabilize_short_norm",
+        "stabilize_attention",
         "allow_fp16_compute",
         "allow_fp16_group_norm",
         "require_cached_model",

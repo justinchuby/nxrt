@@ -54,7 +54,7 @@ impl Device {
         let v = g.placeholder(kv, Float32).map_err(error)?;
         let m = g.placeholder([s, t], Float32).map_err(error)?;
         let qt = g.transpose(&q, [0, 2, 1, 3]).map_err(error)?;
-        let z = lower::attention(&g, &qt, &k, &v, None, lower::Mask::Visible(&m))?;
+        let z = lower::attention(&g, &qt, &k, &v, None, lower::Mask::Visible(&m), false)?;
         let z = g.transpose(&z, [0, 2, 1, 3]).map_err(error)?;
         let z = g.reshape(&z, [rows, a.layout.width]).map_err(error)?;
         let ports = Ports::compile(&g, [q, k, v, m], z)?;

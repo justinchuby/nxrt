@@ -920,6 +920,7 @@ impl Compiler<'_> {
                     &others[1],
                     None,
                     lower::Mask::Window(window, offset),
+                    self.policy.stabilize_attention,
                 )?)
             }
             Region::MaskedSoftmax([scores, mask]) => {
@@ -959,7 +960,13 @@ impl Compiler<'_> {
                 vision::tiled_conv_transpose(g, b, producer(g, out, "ConvTranspose")?, &x, tile)
             }
             Region::QueryTiles { tile, .. } => Ok(lower::tiled_attention(
-                b, &x, &others[0], &others[1], false, tile,
+                b,
+                &x,
+                &others[0],
+                &others[1],
+                false,
+                tile,
+                self.policy.stabilize_attention,
             )?),
             Region::TransposeChannels(_) => {
                 let [batch, rows, outer, inner] =
@@ -985,7 +992,7 @@ impl Compiler<'_> {
                 let grouped = b.reshape(&x, [batch, groups, rows, w])?;
                 reshape(
                     b,
-                    &vision::instance_norm(g, b, norm, &grouped, self.stabilize_short)?,
+                    &vision::instance_norm(g, b, norm, &grouped, self.policy.stabilize_short)?,
                     &shape,
                 )
             }

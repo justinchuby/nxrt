@@ -119,6 +119,7 @@ impl ExecutionProvider for AneExecutionProvider {
             "allow_fp16_compute",
             "allow_fp16_group_norm",
             "stabilize_short_norm",
+            "stabilize_attention",
             "require_cached_model",
         ]
     }
@@ -132,6 +133,7 @@ impl ExecutionProvider for AneExecutionProvider {
             allow_fp16_compute: flag("allow_fp16_compute")?,
             normalization: specialize::Normalization {
                 stabilize_short: flag("stabilize_short_norm")?,
+                stabilize_attention: flag("stabilize_attention")?,
                 group: specialize::GroupNorm::parse(
                     config
                         .options
@@ -142,6 +144,11 @@ impl ExecutionProvider for AneExecutionProvider {
             require_cached_model: flag("require_cached_model")?,
             feedback_funding: self.feedback_funding.clone(),
         };
+        if settings.normalization.stabilize_attention && !settings.allow_fp16_compute {
+            return Err(error(
+                "ep.ane.stabilize_attention requires ep.ane.allow_fp16_compute=1",
+            ));
+        }
         if settings.normalization.stabilize_short && !settings.allow_fp16_compute {
             return Err(error(
                 "ep.ane.stabilize_short_norm requires ep.ane.allow_fp16_compute=1",
