@@ -270,6 +270,28 @@ fn transitions(edges: Edges) -> anyhow::Result<()> {
     assert_eq!(tensor.operations(), expected.operations());
     assert_eq!(tensor.direct_appends().count(), 0);
     assert_eq!(expected.direct_appends().count(), 0);
+    // Only the first layer reads independent embedding rows. Deeper
+    // residuals also read attention. Neither rotary layout has a proof
+    // that the phase inputs are independent of rejected rows.
+    // Inputs are declared in reverse layer order. Check the exact source.
+    let first = roots
+        .iter()
+        .find(|root| src.value(root.input).name.as_deref() == Some("a"))
+        .unwrap()
+        .input;
+    for (plan, source) in [(expected, first), (&tensor, flat.kv_ports[&first][0])] {
+        let mut eligible = plan.prefix_appends();
+        if !rotary {
+            let (past, _, inputs) = eligible.next().expect("first layer prefix");
+            assert_eq!(past.anchor(), source);
+            assert!(
+                inputs
+                    .iter()
+                    .all(|feed| feed.name == "indices" && feed.axis == 1)
+            );
+        }
+        assert!(eligible.next().is_none());
+    }
 
     // Keep the declared shapes intact while invalidating the producer proof.
     let mut changes = vec![

@@ -8,6 +8,9 @@ from pathlib import Path
 # Exact libtest names keep a physical-device variant from entering the default
 # run. Each target must report its own successes, even on a Bazel cache hit.
 CASES = {
+    "nxrt-ir-test": [
+        "state::projection::hidden::shared_input_keeps_its_own_prefix_proof_across_attention_joins",
+    ],
     "nxrt-context-compaction-test": [
         "tests::stale_inputs_never_reach_callbacks_and_stale_pins_refuse_the_plan",
         "tests::delayed_submission_rechecks_summary_origins",
@@ -408,6 +411,9 @@ CASES = {
         "invoke::projected::traffic::eight_branches_copy_a_partial_tail_only_on_conflict",
         "invoke::projected::traffic::tensor_fallback_keeps_all_full_pages_across_32k",
         "invoke::stack::last_store_failure_releases_all_private_layers_without_retry",
+        "invoke::stack::embedded::tensor_feedback_and_opaque_inputs_prove_the_same_transitions",
+        "invoke::projected::embedded_prefixes_match_across_opaque_and_paired_tensor_graphs",
+        "invoke::projected::projected_prefix_matches_a_shorter_run_and_resumes_in_a_second_session",
         "invoke::slots::workflow::package::mixed::failed_mixed_append_never_replays_or_publishes_either_slot",
         "invoke::slots::collections::collections_follow_the_selected_step_without_becoming_feedback",
         "invoke::slots::portable::causal_conv_and_gated_delta",

@@ -2186,13 +2186,27 @@ and [position tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/
 
 `KvPlan::prefix_appends` proves that later feed rows cannot influence earlier
 K/V rows. A direct K/V feed or a row plus immutable bias uses axis 2 of
-`[B,H,T,D]`. A linear projection of a public `[B,T,I]` feed with constant
-weights, optional bias, head split and transpose uses axis 1. Both K and V
-need a proof. The original producers still execute.
+`[B,H,T,D]`. For projected inputs, trace both K and V back to axis 1 of
+a public `[B,T,I]` tensor or a `[B,T]` index feed. Cache the source and
+whether each value depends only on the corresponding row. This is the
+same analysis for native graphs and recognized tensor pairs.
+
+```text
+IDs → embedding → RMSNorm → projection → K/V for A    can cut
+         │           │
+         └─ residual + attention(A) → K/V for B      keep whole
+```
+
+Immutable embedding lookups, feature slices, constant projections,
+last-axis normalization and pointwise operations preserve row independence.
+A join requires both data paths to be independent and share the same feed.
+The original producers still execute. A committed prefix is independent
+of discarded rows. Numerical agreement across execution plans still
+depends on their arithmetic.
 
 For example, two layers can have identical shapes while only the first
 admits a cut. The second layer may project a context that already read
-the rejected suffix. Hidden origins and rotary phase producers with only
+the rejected suffix. Context reads and rotary phase producers with only
 geometry proofs require whole invocations or replay. See the
 [projection](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
 and [stack](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) tests.
@@ -5932,9 +5946,10 @@ recognizing it again yields the same logical operations. Changing the
 Gather or normalization axis invalidates this proof on both paths.
 
 For packed encoder-decoder `Attention`, the query determines the
-batch and token axes; memory can carry a separate sequence length.
+batch and token axes. Memory can carry a separate sequence length.
 Projection proofs also follow literal, unit-step feature-axis slices and
-shape-preserving gated joins. These proofs only establish output geometry.
+shape-preserving gated joins. A path through attention establishes only
+geometry, even if it rejoins a [row-local branch](#selecting-rows-inside-one-invocation).
 The tensor program still evaluates the full operation, including its
 memory, mask, and both gate inputs.
 

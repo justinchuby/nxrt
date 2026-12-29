@@ -2,11 +2,28 @@
 //! The caller still executes the complete computation and checks its outputs.
 use super::*;
 
+/// A feed can determine the batch and time axes even when later rows
+/// influence earlier values. Keep that distinction at every shared node.
+#[derive(Clone, Copy)]
+pub(super) struct Origin {
+    pub(super) feed: ValueId,
+    pub(super) row_local: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Path {
+    Feed(ValueId),
+    Context(ValueId),
+    Rows(ValueId),
+    Join(ValueId, ValueId),
+    PackedAttention(ValueId),
+}
+
 pub(in crate::state) struct Origins {
     // Only contexts of admitted reads can introduce a history dependency.
     queries: HashMap<ValueId, (ValueId, Option<ValueId>)>,
     pub(super) projected: HashMap<ValueId, ValueId>,
-    hidden: HashMap<ValueId, ValueId>,
+    hidden: HashMap<ValueId, Origin>,
 }
 
 impl Origins {
@@ -69,132 +86,159 @@ impl Origins {
     /// All paths through a pointwise join must preserve axes from the
     /// same concrete feed. Equal symbolic declarations alone cannot prove
     /// a broadcast safe. Cache only complete proofs and avoid recursion.
-    pub(super) fn resolve(&mut self, g: &Graph, start: ValueId) -> Option<ValueId> {
-        if let Some(&root) = self.hidden.get(&start) {
-            return Some(root);
+    pub(super) fn resolve(&mut self, g: &Graph, start: ValueId) -> Option<Origin> {
+        if let Some(&origin) = self.hidden.get(&start) {
+            return Some(origin);
         }
-        let mut pending = vec![start];
+        let mut pending = vec![(start, None)];
         let mut visited = HashSet::new();
-        let mut origin = None;
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some((id, finish)) = pending.pop() {
+            if self.hidden.contains_key(&id) {
                 continue;
             }
-            let v = g.value(id);
-            let [b, t, i] = v.tensor_shape()?[..] else {
-                return None;
-            };
-            let width = i.as_static()?;
-            if width == 0 || v.tensor_dtype() != Some(DataType::Float32) || g.is_initializer(id) {
-                return None;
-            }
-            let root = if let Some(&root) = self.hidden.get(&id) {
-                root
-            } else if v.is_graph_input() && v.producer().is_none() {
-                id
+            let path = if let Some(path) = finish {
+                path
             } else {
-                let op = g.node(v.producer()?);
-                if !standard_output(op, id) {
+                if !visited.insert(id) {
                     return None;
                 }
-                match (op.op_type.as_str(), op.inputs()) {
-                    ("Gather", _) => indices(g, op, [b, t], width, DataType::Float32)?,
-                    ("Cast", _) => {
-                        let rows = widened_input(g, id)?;
-                        let x = g.value(rows);
-                        let gather = g.node(x.producer()?);
-                        if x.is_graph_input()
-                            || g.is_initializer(rows)
-                            || gather.op_type != "Gather"
-                            || !standard_output(gather, rows)
-                        {
-                            return None;
-                        }
-                        indices(g, gather, [b, t], width, x.tensor_dtype()?)?
+                let path = self.path(g, id)?;
+                // Resolve each input before its user. A mixed sibling cannot
+                // revoke a separate local proof for their common input.
+                if let Path::Rows(x) | Path::PackedAttention(x) | Path::Join(x, _) = path {
+                    pending.push((id, Some(path)));
+                    pending.push((x, None));
+                    if let Path::Join(_, y) = path {
+                        pending.push((y, None));
                     }
-                    ("Reshape", _) => {
-                        let (split, dims) = reshape(g, id, 3)?;
-                        let [0, 0, n] = dims[..] else {
-                            return None;
-                        };
-                        if usize::try_from(n).ok()? != width {
-                            return None;
-                        }
-                        if let Some(slice) = node(g, split, "Slice") {
-                            pending.push(grouped_features(g, slice, [b, t], width)?);
-                            continue;
-                        }
-                        let context = swap_time_and_heads(g, split)?;
-                        let query = self.context_query(g, context)?;
-                        let [batch, h, time, d] = g.value(context).tensor_shape()?[..] else {
-                            return None;
-                        };
-                        if [batch, time] != [b, t]
-                            || h.as_static()?.checked_mul(d.as_static()?)? != width
-                        {
-                            return None;
-                        }
-                        let [qb, qh, qt, _] = g.value(query).tensor_shape()?[..] else {
-                            return None;
-                        };
-                        if [qb, qh, qt] != [b, h, t] {
-                            return None;
-                        }
-                        *self.projected.get(&query)?
+                    continue;
+                }
+                path
+            };
+            let origin = match path {
+                Path::Feed(feed) | Path::Context(feed) => Origin {
+                    feed,
+                    row_local: matches!(path, Path::Feed(_)),
+                },
+                Path::Rows(x) => *self.hidden.get(&x)?,
+                Path::PackedAttention(q) => Origin {
+                    feed: self.hidden.get(&q)?.feed,
+                    row_local: false,
+                },
+                Path::Join(x, y) => {
+                    let left = self.hidden.get(&x)?;
+                    let right = self.hidden.get(&y)?;
+                    if left.feed != right.feed {
+                        return None;
                     }
-                    ("Gemm", _) => {
-                        let (x, [batch, time, _]) = gemm_input(g, id, width)?;
-                        if [batch, time] != [b, t] {
-                            return None;
-                        }
-                        pending.push(x);
-                        continue;
+                    Origin {
+                        feed: left.feed,
+                        row_local: left.row_local && right.row_local,
                     }
-                    ("Attention", _) => {
-                        pending.push(packed_attention_query(g, op, [b, t], width)?);
-                        continue;
-                    }
-                    ("Slice", _) => {
-                        pending.push(feature_slice(g, op, &[b, t], width)?);
-                        continue;
-                    }
-                    (_, [Some(x), Some(y)]) if pointwise_join(op) => {
-                        let mut has_rows = false;
-                        for &src in [x, y] {
-                            if let Some(dims) = parameter_dims(g, src) {
-                                if dims != [width] {
-                                    return None;
-                                }
-                            } else {
-                                if g.value(src).tensor_shape()? != v.tensor_shape()? {
-                                    return None;
-                                }
-                                has_rows = true;
-                                pending.push(src);
-                            }
-                        }
-                        if !has_rows {
-                            return None;
-                        }
-                        continue;
-                    }
-                    (_, [Some(x), rest @ ..]) if preserves_hidden(g, op, rest, width) => {
-                        if g.value(*x).tensor_shape()? != v.tensor_shape()? {
-                            return None;
-                        }
-                        pending.push(*x);
-                        continue;
-                    }
-                    _ => return None,
                 }
             };
-            if *origin.get_or_insert(root) != root {
-                return None;
-            }
+            self.hidden.insert(id, origin);
         }
-        let root = origin?;
-        self.hidden.extend(visited.into_iter().map(|id| (id, root)));
-        Some(root)
+        self.hidden.get(&start).copied()
+    }
+
+    fn path(&self, g: &Graph, id: ValueId) -> Option<Path> {
+        let v = g.value(id);
+        let [b, t, i] = v.tensor_shape()?[..] else {
+            return None;
+        };
+        let width = i.as_static()?;
+        if width == 0 || v.tensor_dtype() != Some(DataType::Float32) || g.is_initializer(id) {
+            return None;
+        }
+        if v.is_graph_input() && v.producer().is_none() {
+            return Some(Path::Feed(id));
+        }
+        let op = g.node(v.producer()?);
+        if !standard_output(op, id) {
+            return None;
+        }
+        match (op.op_type.as_str(), op.inputs()) {
+            ("Gather", _) => indices(g, op, [b, t], width, DataType::Float32).map(Path::Feed),
+            ("Cast", _) => {
+                let rows = widened_input(g, id)?;
+                let x = g.value(rows);
+                let gather = g.node(x.producer()?);
+                if x.is_graph_input()
+                    || g.is_initializer(rows)
+                    || gather.op_type != "Gather"
+                    || !standard_output(gather, rows)
+                {
+                    return None;
+                }
+                indices(g, gather, [b, t], width, x.tensor_dtype()?).map(Path::Feed)
+            }
+            ("Reshape", _) => {
+                let (split, dims) = reshape(g, id, 3)?;
+                let [0, 0, n] = dims[..] else {
+                    return None;
+                };
+                if usize::try_from(n).ok()? != width {
+                    return None;
+                }
+                if let Some(slice) = node(g, split, "Slice") {
+                    return grouped_features(g, slice, [b, t], width).map(Path::Rows);
+                }
+                let context = swap_time_and_heads(g, split)?;
+                let query = self.context_query(g, context)?;
+                let [batch, h, time, d] = g.value(context).tensor_shape()?[..] else {
+                    return None;
+                };
+                if [batch, time] != [b, t] || h.as_static()?.checked_mul(d.as_static()?)? != width {
+                    return None;
+                }
+                let [qb, qh, qt, _] = g.value(query).tensor_shape()?[..] else {
+                    return None;
+                };
+                if [qb, qh, qt] != [b, h, t] {
+                    return None;
+                }
+                Some(Path::Context(*self.projected.get(&query)?))
+            }
+            ("Gemm", _) => {
+                let (x, [batch, time, _]) = gemm_input(g, id, width)?;
+                if [batch, time] != [b, t] {
+                    return None;
+                }
+                Some(Path::Rows(x))
+            }
+            ("Attention", _) => {
+                packed_attention_query(g, op, [b, t], width).map(Path::PackedAttention)
+            }
+            ("Slice", _) => feature_slice(g, op, &[b, t], width).map(Path::Rows),
+            (_, [Some(x), Some(y)]) if pointwise_join(op) => {
+                let mut rows = [None; 2];
+                for (slot, &src) in rows.iter_mut().zip([x, y]) {
+                    if let Some(dims) = parameter_dims(g, src) {
+                        if dims != [width] {
+                            return None;
+                        }
+                    } else {
+                        if g.value(src).tensor_shape()? != v.tensor_shape()? {
+                            return None;
+                        }
+                        *slot = Some(src);
+                    }
+                }
+                match rows {
+                    [Some(x), Some(y)] => Some(Path::Join(x, y)),
+                    [Some(x), None] | [None, Some(x)] => Some(Path::Rows(x)),
+                    _ => None,
+                }
+            }
+            (_, [Some(x), rest @ ..]) if preserves_hidden(g, op, rest, width) => {
+                if g.value(*x).tensor_shape()? != v.tensor_shape()? {
+                    return None;
+                }
+                Some(Path::Rows(*x))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -425,4 +469,50 @@ fn packed_attention_inherits_only_query_rows() {
     );
     invalid.attributes = node.attributes;
     assert!(packed_attention_query(&graph, &invalid, [batch, text], 12).is_none());
+}
+
+#[test]
+fn shared_input_keeps_its_own_prefix_proof_across_attention_joins() {
+    let mut graph = Graph::new();
+    let mut value = |name| {
+        graph.create_named_value(name, DataType::Float32, vec![1.into(), 3.into(), 4.into()])
+    };
+    let feed = value("feed");
+    let other = value("other");
+    let local = value("local");
+    let context = value("context");
+    let joined = value("joined");
+    let independent = value("independent");
+    let mismatch = value("mismatch");
+    graph.add_input(feed);
+    graph.add_input(other);
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(feed)], vec![local]));
+    let mut reader = Node::new(NodeId(0), "Attention", vec![Some(local); 3], vec![context]);
+    for name in ["q_num_heads", "kv_num_heads"] {
+        reader.attributes.insert(name.into(), Attribute::Int(2));
+    }
+    graph.insert_node(reader);
+    for (x, y, out) in [
+        (context, local, joined),
+        (feed, local, independent),
+        (other, local, mismatch),
+    ] {
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(y)],
+            vec![out],
+        ));
+    }
+
+    for order in [[joined, independent], [independent, joined]] {
+        let mut origins = Origins::new(&[]);
+        for id in order {
+            let proof = origins.resolve(&graph, id).unwrap();
+            assert_eq!(proof.feed, feed);
+            assert_eq!(proof.row_local, id == independent);
+        }
+        assert!(origins.resolve(&graph, mismatch).is_none());
+        assert!(origins.resolve(&graph, local).unwrap().row_local);
+    }
 }

@@ -670,6 +670,15 @@ own starting length. For a recurrent update or another graph without
 that proof, keep [whole calls](#rewind-a-private-trajectory) or rerun
 the shorter input.
 
+For example, you can feed token IDs directly if each row goes through
+an immutable embedding table, feature normalization and a projection.
+There is no need to export K/V or split the graph at the embedding.
+If a later layer also writes a slot and its input reads an attention
+result, that layer can depend on rejected rows. The runtime then declines
+the entire cut. An explicit causal mask alone does not prove this path.
+See the [projection examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
+for both opaque ports and ONNX tensor pairs.
+
 Start with a [bound writer](#bind-named-slots) and a compatible correction
 session. Pass the proposal inputs to
 `writer.stage_append_chunk(head.reserve(&base)?, &proposal)?`, where
@@ -715,6 +724,8 @@ check the next read and exercise a failed correction.
 ```sh
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::projected::embedded_prefixes_ \
+  --test_arg=invoke::stack::embedded::tensor_feedback_and_opaque_inputs_ \
   --test_arg=invoke::slots::chunk:: --test_output=all --nocache_test_results
 ```
 
