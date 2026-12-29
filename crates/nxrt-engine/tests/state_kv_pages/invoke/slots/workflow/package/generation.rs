@@ -337,6 +337,80 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
 }
 
 #[test]
+fn pipeline_generation_counts_only_the_owners_committed_tokens() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let mut engine = open(root.path())?;
+    let parent = engine.create_session()?;
+    let name = parent.to_string();
+    let base = engine.session_version(parent)?;
+
+    // A different raw workflow key can parse to the same scheduler number.
+    engine.generate_with_pipeline_request(input(&format!("0{name}")))?;
+    assert_eq!(engine.session_version(parent)?, base);
+    assert_eq!(engine.session_token_count(parent)?, 0);
+
+    let cancelled = GenerationControl::new().with_checkpoint(|at| {
+        if at == GenerationBoundary::BeforeSemanticCommit {
+            anyhow::bail!("discard staged turn");
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_with_pipeline_request(input(&name).with_generation_control(cancelled))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("discard staged turn"));
+    assert_eq!(engine.session_version(parent)?, base);
+    assert_eq!(engine.session_token_count(parent)?, 0);
+
+    // Delivery starts after the whole turn commits, even if the first
+    // callback fails. Count the complete turn once and fork that exact cut.
+    let mut delivered = 0;
+    let error = engine
+        .generate_with_pipeline_callbacks(
+            input(&name),
+            None,
+            Some(&mut |_| {
+                delivered += 1;
+                anyhow::bail!("receiver gone")
+            }),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("receiver gone"), "{error:#}");
+    assert_eq!(delivered, 1);
+    let committed = engine.session_version(parent)?;
+    assert_ne!(committed, base);
+    assert_eq!(engine.session_token_count(parent)?, 2);
+
+    // A watchdog can propagate a previous delivery error during a later
+    // attempt. Its token count is evidence only for the original commit.
+    let prior = std::sync::Mutex::new(Some(error));
+    let failed = GenerationControl::new().with_checkpoint(move |at| {
+        if at == GenerationBoundary::BeforeSemanticCommit {
+            return Err(prior.lock().unwrap().take().unwrap());
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_with_pipeline_request(input(&name).with_generation_control(failed))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("receiver gone"));
+    assert_eq!(engine.session_version(parent)?, committed);
+    assert_eq!(engine.session_token_count(parent)?, 2);
+    let plan = engine.prepare_session_fork(parent, nxrt_engine::SessionPosition::new(2))?;
+    let child = engine.fork_session(plan)?;
+    assert_eq!(engine.session_token_count(child)?, 2);
+    let a = engine.generate_in_session(parent, input(&name).request)?;
+    let b = engine.generate_with_pipeline_request(input(&child.to_string()))?;
+    assert_eq!(a.token_ids, b.token_ids);
+    assert!(!a.token_ids.is_empty());
+    for id in [parent, child] {
+        assert_eq!(engine.session_token_count(id)?, 2 + a.token_ids.len());
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> anyhow::Result<()> {
     use nxrt_engine::{NativeStateFilePolicy, managed::ManagedKvStorage};
     let temp = tempfile::tempdir()?;
@@ -380,7 +454,7 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
             .is_err()
     );
     assert!(file.is_empty());
-    source.generate_in_session(from, input("x").request)?;
+    source.generate_with_pipeline_request(input(&from.to_string()))?;
     let summary = source.write_workflow_session_state(from, &mut file, Default::default())?;
     assert_eq!(summary.logical_tokens, 2);
     assert_eq!(summary.bytes as usize, file.len());

@@ -1714,6 +1714,33 @@ fn workflow_file(engine: &Engine, owner: nxrt_engine::SessionId) -> anyhow::Resu
 }
 
 #[test]
+fn workflow_file_uses_the_restored_conversation_position() -> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let mut source = portable_component_engine(package.path())?;
+    let owner = source.create_session()?;
+    let name = owner.to_string();
+    source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let saved = source.checkpoint_workflow_session(&name)?;
+    let history = source.session_conversation(owner)?.unwrap();
+    source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    assert!(source.session_token_count(owner)? > history.len());
+    source.restore_workflow_session_checkpoint(&name, &saved)?;
+    assert_eq!(source.session_token_count(owner)?, history.len());
+
+    let bytes = workflow_file(&source, owner)?;
+    let mut destination = portable_component_engine(package.path())?;
+    let target = destination.create_session()?;
+    destination.restore_workflow_session_state(
+        target,
+        &mut bytes.as_slice(),
+        Default::default(),
+    )?;
+    assert_eq!(destination.session_token_count(target)?, history.len());
+    assert_eq!(destination.session_conversation(target)?, Some(history));
+    Ok(())
+}
+
+#[test]
 fn workflow_file_restores_real_component_stream_cells_effects_and_outputs_across_engines()
 -> anyhow::Result<()> {
     let package = native_random_component_package()?;

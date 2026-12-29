@@ -2267,104 +2267,30 @@ impl Engine {
             self.workflow_sessions.contains_key(&session_id),
             "session {session_id} not found"
         );
-        let result = self.generate_with_pipeline_callbacks(
+        self.generate_with_pipeline_callbacks(
             request.with_session_id(session_id.to_string()),
             on_admitted,
             callback,
-        );
-        let delivery_commit = result
-            .as_ref()
-            .err()
-            .and_then(|error| {
-                error.downcast_ref::<crate::pipeline::generation::CommittedOutputDeliveryError>()
-            })
-            .map(|error| error.committed_tokens);
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                if let Some(committed) = delivery_commit
-                    && let Some(count) = self.workflow_sessions.get_mut(&session_id)
-                {
-                    *count = self
-                        .workflow
-                        .session_conversation_len(&session_id.to_string())
-                        .unwrap_or_else(|| count.saturating_add(committed));
-                }
-                return Err(error);
-            }
-        };
-        // A package that declares its conversation knows how long it is; asking
-        // it is what keeps `session_token_count` the same number a decode-core
-        // session reports — prompt and generated tokens both — rather than the
-        // generated ones alone.
-        //
-        // The cost of that conversation is stated rather than hidden: a package
-        // whose lease is a prompt prefix re-prefills every earlier turn on each
-        // new one, because its invocation-scoped cache is released when the
-        // invocation ends. Over a conversation of N tokens that is O(N²) prefill
-        // work, against O(N) for a decode core whose paged KV survives the turn.
-        // It is the cost of continuing a conversation a package can express
-        // rather than one it cannot, and a package that wants the linear cost
-        // declares its cache session-scoped and is executed by a core that keeps
-        // it.
-        let declared = self
-            .workflow
-            .session_conversation_len(&session_id.to_string());
-        if let Some(count) = self.workflow_sessions.get_mut(&session_id) {
-            match declared {
-                Some(length) => *count = length,
-                None => *count += result.token_ids.len(),
-            }
-        }
-        Ok(result)
+        )
     }
 
-    /// Admit a workflow-driven request through the scheduler.
-    ///
-    /// A workflow-driven request still shares this runtime's scheduler, and —
-    /// when the process configured one — its KV byte budget: components own
-    /// their own caches, but the byte accounting a shared budget protects is
-    /// shared regardless of which executor a step names. Called from
-    /// [`crate::engine::workflow_api::Engine::generate_with_pipeline_callbacks`]'s
-    /// workflow branch — the one place every request that runs the declared
-    /// workflow passes through, whether it arrived cold
-    /// ([`Self::generate_with_tool_policy_callbacks`]), through a continuing workflow session
-    /// ([`Self::generate_in_workflow_session`]), or carrying tensors no prompt
-    /// can express — this gives the path
-    /// the same "reject at the door" guarantee
-    /// [`Self::generate_native_cold_with_callback`] already has instead of
-    /// letting the request fail deep inside node execution once a value the
-    /// loop needed never arrives.
-    pub(crate) fn admit_interpreted_generate_request(
+    /// Charge the prompt that the interpreter will bind. The scheduler ID
+    /// may be temporary. Only the exact workflow name identifies its prefix.
+    pub(super) fn admit_interpreted_generate_request(
         &mut self,
-        session_id: SessionId,
-        prompt: &GeneratePrompt,
-        max_new_tokens: usize,
+        scheduler_id: SessionId,
+        request: &PipelineGenerateRequest,
     ) -> anyhow::Result<(Option<GenerationBudgetCap>, usize)> {
-        // What this request costs is its prompt plus whatever the runtime will
-        // put in front of it, which for a package continuing its conversation by
-        // prepending is every earlier turn. Admitting on the request alone
-        // under-reserves for exactly the turns that need the most.
-        //
-        // Read unconditionally, from the map that holds the value. #2251: this
-        // was gated on `workflow_sessions` -- engine-side, keyed by `SessionId`
-        // -- while the value comes from `workflow.worker.session_state`, which
-        // is pipeline-side and keyed by `(String, cell)`. Since
-        // `session_prepended_prompt_len` is total and answers 0 for a session it
-        // does not know, the gate was redundant whenever the two maps agreed and
-        // discarded a real prefix whenever they did not. Its only reachable
-        // effect was to under-reserve, which is the failure this comment warns
-        // about. The sole caller is the workflow path, so nothing on a
-        // non-workflow hot path pays for the removal.
-        let carried = self
-            .workflow
-            .session_prepended_prompt_len(&session_id.to_string());
-        let prompt_tokens = self.interpreted_prompt_token_count(prompt)?.checked_add(carried)
+        let carried = request
+            .session_id
+            .as_deref()
+            .map_or(0, |name| self.workflow.session_prepended_prompt_len(name));
+        let prompt_tokens = self.interpreted_prompt_token_count(&request.request.prompt)?.checked_add(carried)
             .context("interpreted prompt plus carried conversation exceeds addressable token extent; shorten or reset the conversation")?;
         let scheduled = self.admit_generate_request_with_scheduler(
-            session_id,
+            scheduler_id,
             prompt_tokens,
-            max_new_tokens,
+            request.request.options.max_new_tokens,
             Priority::Normal,
         )?;
         Ok((
