@@ -68,7 +68,9 @@ fn an_ordinary_reader_keeps_the_producers_bank_pinned_until_consumption() {
         .unwrap();
     let step = cycle.run(reserve(&first)).unwrap().publish().unwrap();
     let before = copies();
-    let edge = b.plan_input(1, a.stream(), &step.outputs[0]).unwrap();
+    let edge = b
+        .plan_input(1, ResidentFeed::Device(a.stream(), &step.outputs[0]))
+        .unwrap();
     assert_eq!(edge.transfer(), ResidentTransfer::Shared { bytes: 4 });
     let staged = edge.stage(Default::default()).unwrap();
     drop(step);
@@ -96,7 +98,10 @@ fn a_bridge_can_cancel_after_readback_or_outlive_the_producer() {
     let (a, first) = paired_plan(source, true);
     let (b, second) = paired_plan(dest, true);
     let step = produce(&a, &first);
-    let edge = || b.plan_input(1, a.stream(), &step.outputs[0]).unwrap();
+    let edge = || {
+        b.plan_input(1, ResidentFeed::Device(a.stream(), &step.outputs[0]))
+            .unwrap()
+    };
     let before = (reads(), uploads());
     assert_eq!(
         edge().transfer(),
@@ -154,25 +159,31 @@ fn check_compiled_port_and_provenance_before_copying() {
     let value = &vector.outputs[0];
     for input in [0, 2] {
         assert!(
-            b.plan_input(input, b.stream(), value)
+            b.plan_input(input, ResidentFeed::Device(b.stream(), value))
                 .err()
                 .unwrap()
                 .to_string()
                 .contains("ordinary")
         );
     }
-    let error = b.plan_input(1, a.stream(), value).err().unwrap();
+    let error = b
+        .plan_input(1, ResidentFeed::Device(a.stream(), value))
+        .err()
+        .unwrap();
     assert!(
         error.to_string().contains("exact source runtime"),
         "{error}"
     );
     // Same dtype and payload, different rank ([1,1] versus [1]).
     let error = b
-        .plan_input(1, a.stream(), &signal.outputs[0])
+        .plan_input(1, ResidentFeed::Device(a.stream(), &signal.outputs[0]))
         .err()
         .unwrap();
     assert!(error.to_string().contains("[1, 1]"), "{error}");
-    let error = a.plan_input(0, b.stream(), value).err().unwrap();
+    let error = a
+        .plan_input(0, ResidentFeed::Device(b.stream(), value))
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("Int64"), "{error}");
     assert_eq!(copies(), before);
 }
@@ -194,8 +205,14 @@ fn explicit_reshape_pins_the_bank_without_copying_or_changing_the_port() {
         assert!(error.to_string().contains("same element count"), "{error}");
     }
     let scalar = a.stream().reshape_resident(output, &[]).unwrap();
-    assert!(b.plan_input(1, a.stream(), &scalar).is_err());
-    assert!(b.plan_input(1, a.stream(), output).is_ok());
+    assert!(
+        b.plan_input(1, ResidentFeed::Device(a.stream(), &scalar))
+            .is_err()
+    );
+    assert!(
+        b.plan_input(1, ResidentFeed::Device(a.stream(), output))
+            .is_ok()
+    );
     drop(step);
     let ResidentCycleRun::Pinned { output: 0, ticket } = cycle.try_run(reserve(&first)).unwrap()
     else {
@@ -203,7 +220,9 @@ fn explicit_reshape_pins_the_bank_without_copying_or_changing_the_port() {
     };
     let vector = a.stream().reshape_resident(&scalar, &[1]).unwrap();
     drop(scalar);
-    let edge = b.plan_input(1, a.stream(), &vector).unwrap();
+    let edge = b
+        .plan_input(1, ResidentFeed::Device(a.stream(), &vector))
+        .unwrap();
     let staged = edge.stage(Default::default()).unwrap();
     drop(vector);
     let input = staged.finish().unwrap();
@@ -230,10 +249,16 @@ fn explicit_reshape_bridges_only_the_checked_payload() {
         error.to_string().contains("exact source runtime"),
         "{error}"
     );
-    assert!(b.plan_input(1, a.stream(), output).is_err());
+    assert!(
+        b.plan_input(1, ResidentFeed::Device(a.stream(), output))
+            .is_err()
+    );
     let vector = a.stream().reshape_resident(output, &[1]).unwrap();
     let before = uploads();
-    let edge = || b.plan_input(1, a.stream(), &vector).unwrap();
+    let edge = || {
+        b.plan_input(1, ResidentFeed::Device(a.stream(), &vector))
+            .unwrap()
+    };
     assert!(edge().stage(Default::default()).is_err());
     drop(edge().stage(COPY).unwrap());
     let staged = edge().stage(COPY).unwrap();
@@ -256,11 +281,17 @@ fn an_ambiguous_upload_quarantines_only_the_consumer() {
     // Both routes pause before a different transfer loses its fence.
     let saved = second.pin().unwrap();
     let shared = b
-        .plan_input(1, b.stream(), saved.get().get("x").unwrap())
+        .plan_input(
+            1,
+            ResidentFeed::Device(b.stream(), saved.get().get("x").unwrap()),
+        )
         .unwrap()
         .stage(Default::default())
         .unwrap();
-    let bridge = || b.plan_input(1, a.stream(), &step.outputs[0]).unwrap();
+    let bridge = || {
+        b.plan_input(1, ResidentFeed::Device(a.stream(), &step.outputs[0]))
+            .unwrap()
+    };
     let paused = bridge().stage(COPY).unwrap();
     let staged = bridge().stage(COPY).unwrap();
     let error = staged.finish().err().unwrap();
@@ -294,7 +325,9 @@ fn cuda_independent_feedback_consumes_a_published_output() {
     let (a, first) = paired_plan(cuda_plugin(), true);
     let (b, second) = paired_plan(cuda_plugin(), true);
     let step = produce(&a, &first);
-    let edge = b.plan_input(1, a.stream(), &step.outputs[0]).unwrap();
+    let edge = b
+        .plan_input(1, ResidentFeed::Device(a.stream(), &step.outputs[0]))
+        .unwrap();
     assert!(matches!(edge.transfer(), ResidentTransfer::ViaHost { .. }));
     let staged = edge.stage(COPY).unwrap();
     drop((a, first, step));

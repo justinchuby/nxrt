@@ -763,6 +763,21 @@ pub(super) struct TensorSpec {
 }
 
 impl TensorSpec {
+    pub(super) fn check_geometry(
+        &self,
+        slot: usize,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<()> {
+        if self.dtype != dtype || self.shape != shape {
+            return Err(kernel_error(format!(
+                "Device input {slot} requires {:?} {:?}, got {dtype:?} {shape:?}. Supply a matching tensor or convert explicitly",
+                self.dtype, self.shape
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn new(graph: &Graph, id: ValueId) -> Result<Self> {
         TensorShape::new(graph, id)?.resolve(&HashMap::new(), false)
     }
@@ -2461,14 +2476,11 @@ fn checked_upload_spec(contract: &Partition, slot: usize, len: usize) -> Result<
     Ok(spec)
 }
 
-pub(super) fn upload_retained_input(
-    shared: &Arc<PluginKernelShared>,
-    contract: &Partition,
+pub(super) fn check_retained_input<'a>(
+    contract: &'a Partition,
     slot: usize,
-    bytes: crate::HostOutputBytes,
-    storage: ResidentUploadStorage<'_>,
-    stream: Option<&PluginDeviceStream>,
-) -> Result<PluginDeviceTensor> {
+    bytes: &[u8],
+) -> Result<&'a TensorSpec> {
     let spec = checked_upload_spec(contract, slot, bytes.len())?;
     let alignment = spec.dtype.byte_size();
     if !bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(alignment) {
@@ -2477,6 +2489,18 @@ pub(super) fn upload_retained_input(
             spec.dtype
         )));
     }
+    Ok(spec)
+}
+
+pub(super) fn upload_retained_input(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    bytes: crate::HostOutputBytes,
+    storage: ResidentUploadStorage<'_>,
+    stream: Option<&PluginDeviceStream>,
+) -> Result<PluginDeviceTensor> {
+    let spec = check_retained_input(contract, slot, &bytes)?;
     upload_prepared(
         shared,
         spec,
