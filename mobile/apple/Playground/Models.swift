@@ -990,8 +990,7 @@ private struct PackageGeneration: View {
     do {
       let url = try await entry.open()
       try checkAdmission()
-      let model = try await GenerationModel.load(url)
-      do {
+      try await GenerationModel.withModel(url) { model in
         try checkAdmission()
         status = "Generating…"
         for try await event in model.generate(prompt, maxNewTokens: 128) {
@@ -1003,11 +1002,7 @@ private struct PackageGeneration: View {
           case .finished(let reason): status = "Finished · " + (reason == .eos ? "EOS" : String(describing: reason))
           }
         }
-      } catch {
-        await model.close()
-        throw error
       }
-      await model.close()
       try Task.checkCancellation()
       timing = measured
     } catch {

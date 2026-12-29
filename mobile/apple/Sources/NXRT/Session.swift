@@ -127,7 +127,6 @@ public final class Session: Sendable {
       guard let handle else { throw NXRTError("Loading \(path) returned no session.") }
       return handle
     }
-    try Task.checkCancellation()
     return session
   }
 
@@ -208,6 +207,12 @@ package final class Worker: @unchecked Sendable {
       thread.name = "NXRT Session"
       thread.stackSize = 4 * 1024 * 1024
       thread.start()
+    }
+    // A cancelled load cannot hand the owner to the caller. Drain before
+    // unwinding so the caller can release its model files immediately.
+    if Task.isCancelled {
+      await withCheckedContinuation { stop($0) }
+      throw CancellationError()
     }
   }
 

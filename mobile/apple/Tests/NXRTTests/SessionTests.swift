@@ -240,3 +240,31 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   await session.close()
   #expect(try result["Y"]?.floats() == [5])
 }
+
+@Test(.timeLimit(.minutes(1)))
+func cancelledConstructionReleasesBeforeThrowing() async throws {
+  let worker = Worker()
+  let (entered, signal) = AsyncStream<Void>.makeStream()
+  let resume = DispatchSemaphore(value: 0)
+  let (events, record) = AsyncStream<String>.makeStream()
+  let task = Task {
+    try await worker.start(release: { handle in
+      UnsafeMutablePointer<UInt8>(handle).deallocate()
+      record.yield("released")
+    }) {
+      signal.finish()
+      resume.wait()
+      return OpaquePointer(UnsafeMutablePointer<UInt8>.allocate(capacity: 1))
+    }
+  }
+  for await _ in entered {}
+  task.cancel()
+  resume.signal()
+  await #expect(throws: CancellationError.self) { try await task.value }
+  record.yield("returned")
+  await withCheckedContinuation { worker.stop($0) }
+  record.finish()
+  var order: [String] = []
+  for await event in events { order.append(event) }
+  #expect(order == ["released", "returned"])
+}

@@ -252,7 +252,7 @@ import ai.nxrt.GenerationModel
 import java.io.File
 
 suspend fun run(file: File, prompt: String) {
-    GenerationModel.load(file).use { model ->
+    GenerationModel.withModel(file) { model ->
         model.generate(prompt, maxNewTokens = 64).collect { event ->
             when (event) {
                 is GenerationEvent.Token -> print(event.text)
@@ -262,6 +262,13 @@ suspend fun run(file: File, prompt: String) {
     }
 }
 ```
+
+Keep the file available for the whole `withModel` call. Collect one or more
+turns inside the block. The scope waits for native teardown on success,
+failure and cancellation, so a surrounding file lease can end when the call
+returns or throws. Returning an uncollected flow would leave it bound to a
+closed model. For a longer lifetime use `GenerationModel.load(file)` and
+manage closure explicitly.
 
 Pass a formatted prompt. Each collection is a fresh request. A model accepts
 one active collection. The native callback waits for downstream demand.
