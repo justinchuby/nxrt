@@ -1025,6 +1025,72 @@ fn projected_keys(rows: usize, heads: usize, width: usize) -> Graph {
     g
 }
 
+fn key_product(batch: usize, rows: usize, width: usize) -> (Graph, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([batch, rows, 16]));
+    let v = g.create_value(DataType::Float32, static_shape([batch, 2, rows, width]));
+    g.set_inputs(vec![x, v]);
+    let k = op(&mut g, "Relu", &[x], &[batch, rows, 16], &[]);
+    let shape = weight(
+        &mut g,
+        DataType::Int64,
+        &[4],
+        &[batch as i64, rows as i64, 2, 8],
+    );
+    let heads = op(&mut g, "Reshape", &[k, shape], &[batch, rows, 2, 8], &[]);
+    let keys = op(
+        &mut g,
+        "Transpose",
+        &[heads],
+        &[batch, 2, 8, rows],
+        &[("perm", Attribute::Ints(vec![0, 2, 3, 1]))],
+    );
+    let y = op(&mut g, "MatMul", &[keys, v], &[batch, 2, 8, width], &[]);
+    g.add_output(y);
+    (g, keys)
+}
+
+#[test]
+fn batched_products_keep_the_head_split_before_transpose() {
+    for (batch, rows) in [(1, 4), (2, 4), (2, 1)] {
+        let (g, keys) = key_product(batch, rows, 9);
+        let tr = producer(&g, keys, "Transpose").unwrap();
+        assert_eq!(
+            matches!(
+                Region::detect(&Source::from(&g), tr).unwrap(),
+                Some(Region::TransposeChannels(_))
+            ),
+            batch == 1
+        );
+        plan(&g).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_batched_key_products_preserve_heads_and_samples() {
+    for (rows, width) in [(4, 9), (8, 8)] {
+        let x = (0..2 * rows * 16)
+            .map(|i| (i as f32 - 5.) / 16.)
+            .collect::<Vec<_>>();
+        let mut v = vec![0.; 4 * rows * width];
+        for (bank, values) in v.chunks_mut(rows * width).enumerate() {
+            for col in 0..width {
+                values[((bank + col) % rows) * width + col] = 1.;
+            }
+        }
+        let y = run_native(key_product(2, rows, width).0, &[&x, &v]);
+        for (i, &actual) in y[0].iter().enumerate() {
+            let bank = i / (8 * width);
+            let row = (bank + i % width) % rows;
+            let channel = (bank % 2) * 8 + i / width % 8;
+            let expected = x[(bank / 2 * rows + row) * 16 + channel].max(0.);
+            assert_eq!(actual, expected, "rows={rows}, index={i}");
+        }
+    }
+}
+
 #[test]
 fn transpose_channels_keeps_shared_views_and_checks_permutation() {
     let mut g = projected_keys(32, 3, 8);
