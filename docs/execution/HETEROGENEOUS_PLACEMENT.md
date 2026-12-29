@@ -2127,8 +2127,13 @@ the copy path. Caller inputs and initializers retain their original owners.
   16 bytes each with one Flush. The split plan transfers 32 bytes each way
   with two Flush calls. These are plugin ABI counts. Separate fixtures cover
   failed readback, capture and refusal to share opaque peer storage.
-  Streamed calls share one binding pass for geometry, uploads and output
-  loans. Retained lanes reuse the empty Host tables for output slots and
+  Streamed calls bind completed tensors into their final input slots.
+  Forwarded and resident inputs use the same runtime, descriptor and geometry
+  checks. Only nonempty Host inputs need upload storage. A single external
+  producer stays alive through the fence, including on acquisition failure.
+  The runtime registry checks all new allocations for duplicate addresses.
+  Calls also check their own bindings for conflicts with borrowed storage.
+  Retained lanes reuse the empty Host tables for output slots and
   eager ordered calls. Binding moves exclusive loans into the pending work.
   Reusing a table never releases a Device allocation before its fence.
   A dynamic scratch list belongs to its region and contains only the loans

@@ -102,9 +102,7 @@ impl DeviceScratch {
                 "no retained scratch authorizes this Compute call; use a prepared replay slot",
             )),
             (ScratchBacking::Borrowed(loans), None) => loans.allocate(bytes),
-            (ScratchBacking::Dynamic(scratch), None) => {
-                scratch.allocate(self.info, bytes, &mut self.live)
-            }
+            (ScratchBacking::Dynamic(scratch), None) => scratch.allocate(bytes, &mut self.live),
         }
     }
 }

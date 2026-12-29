@@ -486,7 +486,6 @@ impl DynamicScratch {
 
     pub(super) fn allocate(
         &mut self,
-        info: *const ort::OrtMemoryInfo,
         bytes: usize,
         live: &mut HashSet<*mut c_void>,
     ) -> Result<*mut c_void> {
@@ -508,7 +507,7 @@ impl DynamicScratch {
                 live.remove(&stale.0.token);
             }
             self.loans.push(PluginDeviceAllocation(
-                self.allocator.allocate_scratch(info, bytes, live)?,
+                self.allocator.allocate_bytes(bytes, Some(live))?,
             ));
         }
         let token = self.loans[self.next].0.token;
@@ -665,7 +664,7 @@ impl PluginDeviceStream {
         let Some(stream) = InvocationStream::create(runtime, boundary)? else {
             return Ok(None);
         };
-        let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+        let allocator = DeviceAllocator::create(runtime)?;
         Ok(Some(Self {
             stream,
             allocator,
@@ -702,13 +701,8 @@ impl PluginDeviceStream {
         let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
         let _reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        let spec = TensorSpec {
-            dtype: DataType::Uint8,
-            shape: vec![bytes],
-            len: bytes,
-        };
         self.allocator
-            .allocate(&spec, boundary.info, &mut HashSet::new())
+            .allocate_bytes(bytes, None)
             .map(PluginDeviceAllocation)
     }
 
@@ -924,7 +918,9 @@ impl PluginDeviceStream {
                 let HostOrtValueStorage::BoundDeviceOutput(buffer) = &output.storage else {
                     unreachable!("bound output owns its Device backing");
                 };
-                if !matches_device_input(runtime, boundary.info, &link.spec, output, buffer)? {
+                let Some(input) =
+                    bind_device_input(runtime, boundary.info, &link.spec, output, buffer)?
+                else {
                     return Err(kernel_error(format!(
                         "{} expects {:?} {:?} ({} bytes); select a matching output on this Device runtime instead of call {} output {}",
                         prefix(),
@@ -934,16 +930,13 @@ impl PluginDeviceStream {
                         link.call,
                         link.output,
                     )));
-                }
+                };
                 if scratch.live.contains(&buffer.token) || !forwarded_tokens.insert(buffer.token) {
                     return Err(kernel_error(format!(
                         "{} aliases another binding; use distinct Device backing for every port of a call",
                         prefix(),
                     )));
                 }
-                let input = link
-                    .spec
-                    .value(HostOrtValueStorage::Resident(buffer.clone()))?;
                 forwarding.push((index, link.input, buffer.token, input));
             }
         }
@@ -1058,7 +1051,7 @@ impl PluginDeviceStream {
     ) -> Result<()> {
         let spec = upload_spec(contract, slot)?;
         let buffer = self.source_buffer(tensor)?;
-        if !matches_port(spec, &tensor.0, buffer)? {
+        if matching_port(spec, &tensor.0, buffer)?.is_none() {
             let actual = bound_tensor_spec(&tensor.0, buffer.len)?;
             return Err(kernel_error(format!(
                 "Device input {slot} requires {:?} {:?}, got {:?} {:?}. Supply a matching tensor or convert explicitly",
@@ -1120,9 +1113,7 @@ impl PluginDeviceStream {
         }
         let action = "resident handoff upload";
         let transfer = self.transfers.take_upload(runtime, action)?;
-        let backing = self
-            .allocator
-            .allocate(&spec, boundary.info, &mut HashSet::new())?;
+        let backing = self.allocator.allocate(&spec, None)?;
         let mut device = spec.value(HostOrtValueStorage::Device(backing))?;
         // The importing stream pays for the bridge, even if the source
         // session uses an independent or ungoverned Host allocator.
@@ -1821,7 +1812,7 @@ pub(super) fn run_inline(
         None => ports
             .inline
             .insert(Rc::new(InlineResources {
-                allocator: DeviceAllocator::create(runtime, boundary.info)?,
+                allocator: DeviceAllocator::create(runtime)?,
                 transfers: SyncTransfers::new(&shared.host_provider),
             }))
             .clone(),
@@ -1834,7 +1825,7 @@ pub(super) fn run_inline(
             }
             None => resources
                 .allocator
-                .allocate(spec, boundary.info, &mut HashSet::new())
+                .allocate(spec, None)
                 .map(PluginDeviceAllocation),
         }
     };
@@ -1955,10 +1946,7 @@ fn prepare_call<'a>(
         .enumerate()
         .map(|(slot, (spec, input))| match input {
             DeviceDispatchInput::Resident(input) => {
-                let buffer =
-                    check_resident_input(runtime, boundary.info, spec, &input.0, &mut live)?;
-                spec.value(HostOrtValueStorage::Resident(buffer.clone()))
-                    .map(Some)
+                bind_resident_input(runtime, boundary.info, spec, input, &mut live).map(Some)
             }
             DeviceDispatchInput::EarlierOutput { call, output } => {
                 forwarded.push(ForwardedInput {
