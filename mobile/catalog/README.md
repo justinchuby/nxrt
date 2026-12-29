@@ -80,3 +80,41 @@ outputs and only the newest token. Greedy decoding stops at EOS (50256) or
 The session and cache live for one request. The UI tests expect “Once upon a
 time” to continue with “, there was a little girl”. This small CPU example
 copies tensor state through the SDK on each step and makes no zero-copy claim.
+
+## Foreground segmentation
+
+[U²-Net small](https://huggingface.co/nfa04/u2netp-onnx/tree/8e72726f035efc3d1918c96b020d536f2b69ba0c)
+is a [pinned](u2netp.json) Apache-2.0 ONNX mirror. The publisher attributes the
+weights to [U-2-Net](https://github.com/xuebinqin/U-2-Net) and the export to
+[rembg](https://github.com/danielgatis/rembg). The download is optional.
+
+Keep the full oriented image, scale to fit a 320 × 320 black canvas, divide
+RGB by the largest channel value in the frame (at least one), then apply
+the RGB means and standard deviations from the table in the mobile guide.
+Feed Float32 NCHW to `input.1`. Request the fused foreground output `1959`
+with shape [1,1,320,320]. Display its continuous scores as grayscale. Tint
+pixels at or above 0.5 in the overlay and count them across the padded frame.
+Coverage is an area fraction, not a probability of a correct prediction.
+The sample reuses Chelsea, credited above. Expect roughly 40% coverage.
+Resampling differs across platforms. The live tests accept 30–50%.
+
+## Image generation
+
+[Kolam Kala DCGAN](https://huggingface.co/ai-journey-india/kolam-kala-dcgan/tree/dad01789a1556f33089fe2f6ef81536c067b75e6)
+is an optional [pinned](kolam.json) MIT-licensed generator. It draws
+dot-grid patterns from noise. Generated images may break traditional
+drawing rules. No prompt, tokenizer or weights are bundled.
+
+Both apps start from the same positive seed. For each of 100 samples draw
+two uniforms by advancing the Park–Miller state with multiplier 48271 and
+modulus 2147483647, then take the cosine branch of Box–Muller. Feed Float32
+`z` [1,100]. This ONNX export already rescales the final tanh to [0,1].
+Clamp small floating point excursions before rendering `picture` [1,64,64].
+An independent ONNX Runtime CPU run counted 1738 and 1736 pixels above 0.5
+for seeds 1 and 2. The live tests return to seed 1 to check replay.
+
+Run the network tests on clean simulators with an empty Playground library.
+Use `testKolam` and `testSegmentation` in PlaygroundUITests, or
+`PlaygroundTest#kolam` and `PlaygroundTest#segment` with
+`-e liveHub true` on Android. Each test downloads and then removes its own
+example. Check for explicit passes since tests may skip to preserve installs.

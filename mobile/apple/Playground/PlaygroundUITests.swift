@@ -803,3 +803,62 @@ extension PlaygroundUITests {
     XCTAssertTrue(add.waitForExistence(timeout: 5) || app.buttons["Add bundled ReLU"].exists)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testSegmentation() throws {
+    try visionExample("Download U²-Net") { app, tap in
+      try tap("Segment sample", true)
+      let coverage = app.staticTexts["foreground"]
+      if !coverage.waitForExistence(timeout: 5) { app.swipeUp() }
+      XCTAssertTrue(coverage.waitForExistence(timeout: 60), app.debugDescription)
+      let percent = try XCTUnwrap(Int(coverage.label.filter(\.isNumber)))
+      XCTAssertTrue((30...50).contains(percent), coverage.label)
+      try tap("Show mask", true)
+      XCTAssertTrue(app.images["Mask"].waitForExistence(timeout: 5))
+    }
+  }
+
+  @MainActor
+  func testKolam() throws {
+    try visionExample("Download Kolam Kala") { app, tap in
+      for (action, expected, up) in [
+        ("Generate pattern", "Seed 1 · 1738 bright pixels", true),
+        ("Next pattern", "Seed 2 · 1736 bright pixels", false),
+        ("Previous pattern", "Seed 1 · 1738 bright pixels", true)
+      ] {
+        try tap(action, up)
+        let summary = app.staticTexts["patternSummary"]
+        let match = NSPredicate(format: "label == %@", expected)
+        let check = XCTNSPredicateExpectation(predicate: match, object: summary)
+        XCTAssertEqual(XCTWaiter.wait(for: [check], timeout: 15), .completed, app.debugDescription)
+      }
+    }
+  }
+
+  @MainActor
+  private func visionExample(_ download: String, check: (XCUIApplication, (String, Bool) throws -> Void) throws -> Void) throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    func tap(_ label: String, up: Bool = true) throws {
+      let button = app.buttons[label]
+      for _ in 0..<6 {
+        if button.exists && button.isHittable { button.tap(); return }
+        if up { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
+      }
+      XCTFail("Missing " + label + app.debugDescription)
+    }
+    if !app.buttons["Check Hub file"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+    }
+    try tap(download)
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90), app.debugDescription)
+    try check(app, tap)
+    app.swipeDown(velocity: .slow)
+    try tap("Delete from Models", up: false)
+    XCTAssertTrue(app.buttons["Delete from Models"].waitForNonExistence(timeout: 10), app.debugDescription)
+    app.swipeDown()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 10), app.debugDescription)
+  }
+}

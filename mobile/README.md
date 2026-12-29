@@ -44,6 +44,23 @@ and any failures. Include a constrained device in the hardware matrix.
 
 ## Try Playground
 
+Open **Models** (then **Add model** if an installation is selected). Scroll
+to a catalog entry to download its pinned weights. Once installed, find
+the example controls on the selected model, above its raw tensor details.
+
+| Demo | Try this |
+| --- | --- |
+| [Image generation](catalog/README.md#image-generation) | Download Kolam Kala. Generate a pattern, step forward, then return to the same seed. |
+| [Foreground segmentation](catalog/README.md#foreground-segmentation) | Download U²-Net. Segment the sample or choose a photo. Switch among overlay, mask and original. |
+| [Speech recognition](catalog/README.md#english-speech) | Download NeMo. Transcribe the English sample, then try an audio file. |
+| [Photo classification](catalog/README.md#two-stage-image-inference) | Download MobileNetV2. Classify the sample or choose a photo. |
+| Text generation | Download TinyStories and its tokenizer. Continue a story from a prompt, a photo label or a transcript. |
+
+See the [showcase plan](SHOWCASE.md) for additional model families, their
+interaction designs and acceptance tests.
+
+### Explore the tools
+
 1. **Digits** uses a [pinned MNIST model](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5)
    from Hugging Face. Check the repository, license and download size.
    Draw a digit in the center and tap **Download from Hugging Face**.

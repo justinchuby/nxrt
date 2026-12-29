@@ -186,6 +186,38 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun kolam() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Download Kolam Kala")
+        ui.onNodeWithText("Download Kolam Kala").performScrollTo().performClick()
+        waitForText("Generate pattern", 90000)
+        fun draw(button: String, expected: String) {
+            ui.onNodeWithText(button).performScrollTo().performClick()
+            waitForText(expected)
+            ui.onNodeWithContentDescription("Generated kolam").assertExists()
+        }
+        draw("Generate pattern", "Seed 1 · 1738 bright pixels")
+        draw("Next pattern", "Seed 2 · 1736 bright pixels")
+        draw("Previous pattern", "Seed 1 · 1738 bright pixels")
+        removeExample("Download Kolam Kala")
+    }
+
+    @Test fun segment() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Download U²-Net")
+        ui.onNodeWithText("Download U²-Net").performScrollTo().performClick()
+        waitForText("Segment sample", 90000)
+        ui.onNodeWithText("Segment sample").performScrollTo().performClick()
+        waitForText("Foreground · ", 60000, substring = true)
+        val label = ui.onNodeWithText("Foreground · ", substring = true).fetchSemanticsNode().config[SemanticsProperties.Text].first().text
+        check(label.substringAfter("· ").substringBefore("%").toInt() in 30..50) { label }
+        ui.onNodeWithText("Show mask").performScrollTo().performClick()
+        ui.onNodeWithContentDescription("Mask").assertExists()
+        removeExample("Download U²-Net")
+    }
+
     @Test fun stories() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

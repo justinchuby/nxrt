@@ -36,7 +36,7 @@ private const val area = edge * edge
 
 // Read the picker stream once. Bounds, orientation and pixels must come from the same bytes.
 private class EncodedPhoto : ByteArrayOutputStream() {
-    fun crop(): Bitmap {
+    fun crop(edge: Int, fit: Boolean): Bitmap {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(buf, 0, count, opts)
         require(opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth.toLong() * opts.outHeight <= 50_000_000) {
@@ -49,7 +49,7 @@ private class EncodedPhoto : ByteArrayOutputStream() {
         val orientation = ExifInterface(ByteArrayInputStream(buf, 0, count))
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val image = requireNotNull(BitmapFactory.decodeByteArray(buf, 0, count, opts)) { "Cannot decode image." }
-        val scale = edge.toFloat() / minOf(image.width, image.height)
+        val scale = edge.toFloat() / (if (fit) maxOf(image.width, image.height) else minOf(image.width, image.height))
         val transform = Matrix().apply {
             setTranslate(-image.width / 2f, -image.height / 2f)
             when (orientation) {
@@ -73,7 +73,7 @@ private class EncodedPhoto : ByteArrayOutputStream() {
     }
 }
 
-internal suspend fun Context.photo(uri: Uri?): Bitmap {
+internal suspend fun Context.photo(uri: Uri?, size: Int = edge, fit: Boolean = false): Bitmap {
     val data = EncodedPhoto()
     val input = if (uri == null) assets.open("chelsea.png") else requireNotNull(contentResolver.openInputStream(uri))
     input.use {
@@ -86,7 +86,7 @@ internal suspend fun Context.photo(uri: Uri?): Bitmap {
             data.write(buffer, 0, n)
         }
     }
-    return data.crop()
+    return data.crop(size, fit)
 }
 
 internal fun Bitmap.input(): Tensor {
@@ -222,5 +222,128 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
             Text("Install TinyStories first to write a story from the top label.")
         }
         Image(preview.asImageBitmap(), "Center crop", Modifier.size(224.dp))
+    }
+}
+
+private const val maskEdge = 320
+private data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int)
+
+private suspend fun segment(photo: Bitmap, model: File, host: ai.nxrt.HostAdmission): Segmentation {
+    val count = maskEdge * maskEdge
+    val pixels = IntArray(count)
+    photo.getPixels(pixels, 0, maskEdge, 0, 0, maskEdge, maskEdge)
+    val peak = pixels.maxOf { maxOf(Color.red(it), Color.green(it), Color.blue(it)) }.coerceAtLeast(1).toFloat()
+    val input = FloatArray(3 * count)
+    pixels.forEachIndexed { i, p ->
+        input[i] = (Color.red(p) / peak - .485f) / .229f
+        input[count + i] = (Color.green(p) / peak - .456f) / .224f
+        input[count * 2 + i] = (Color.blue(p) / peak - .406f) / .225f
+    }
+    currentCoroutineContext().ensureActive()
+    val tensor = Tensor.floats(longArrayOf(1, 3, 320, 320), input)
+    val output = Session.open(model.absolutePath, maxLoadBytes = 5_000_000, admission = host).use {
+        it.run(mapOf("input.1" to tensor), listOf("1959")).getValue("1959")
+    }
+    currentCoroutineContext().ensureActive()
+    val scores = output.toFloatArray()
+    require(output.shape.contentEquals(longArrayOf(1, 1, 320, 320)) && scores.size == count &&
+        scores.all { it in 0f..1f }) { "Expected a finite 320 × 320 foreground mask." }
+    val mask = IntArray(count)
+    var selected = 0
+    scores.forEachIndexed { i, score ->
+        val value = (score * 255).toInt()
+        mask[i] = Color.rgb(value, value, value)
+        if (score >= .5f) {
+            selected++
+            val p = pixels[i]
+            pixels[i] = Color.rgb(Color.red(p) / 2, (Color.green(p) + 230) / 2, (Color.blue(p) + 210) / 2)
+        }
+    }
+    fun bitmap(data: IntArray) = Bitmap.createBitmap(data, maskEdge, maskEdge, Bitmap.Config.ARGB_8888)
+    return Segmentation(photo, bitmap(mask), bitmap(pixels), selected * 100 / count)
+}
+
+@Composable
+internal fun SegmentLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
+                        start: (suspend () -> Unit) -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
+    var result by remember { mutableStateOf<Segmentation?>(null) }
+    var mode by remember { mutableIntStateOf(0) }
+    fun run(uri: Uri?) = start {
+        result = null
+        mode = 0
+        val prediction = withContext(Dispatchers.IO) {
+            segment(context.photo(uri, maskEdge, fit = true), pin.open(root), host)
+        }
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) result = prediction
+    }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) result = null }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val picker = rememberLauncherForActivityResult(PickVisualMedia()) { if (it != null) run(it) }
+    Text("Foreground segmentation · CPU", style = MaterialTheme.typography.titleMedium)
+    Text("Highlight the main subject in teal. The entire photo stays on this device.")
+    Button({ run(null) }, enabled = idle) { Text("Segment sample") }
+    OutlinedButton({ picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }, enabled = idle) {
+        Text("Choose photo to segment")
+    }
+    result?.let {
+        Text("Foreground · ${it.percent}% of padded frame")
+        val labels = listOf("Overlay", "Mask", "Original")
+        Image(listOf(it.overlay, it.mask, it.photo)[mode].asImageBitmap(), labels[mode], Modifier.size(280.dp))
+        TextButton({ mode = (mode + 1) % 3 }) { Text("Show ${labels[(mode + 1) % 3].lowercase(Locale.ROOT)}") }
+    }
+}
+
+// Park–Miller followed by Box–Muller. The same seed is replayable across both apps.
+private fun kolamInput(seed: Int): Tensor {
+    var state = seed.toLong()
+    fun uniform(): Double {
+        state = state * 48271 % 2147483647
+        return state / 2147483647.0
+    }
+    return Tensor.floats(longArrayOf(1, 100), FloatArray(100) {
+        (Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform())).toFloat()
+    })
+}
+
+private data class Pattern(val image: Bitmap, val summary: String)
+
+private suspend fun generatePattern(seed: Int, model: File, host: ai.nxrt.HostAdmission): Pattern {
+    val output = Session.open(model.absolutePath, maxLoadBytes = 3_000_000, admission = host).use {
+        it.run(mapOf("z" to kolamInput(seed)), listOf("picture")).getValue("picture")
+    }
+    currentCoroutineContext().ensureActive()
+    val values = output.toFloatArray()
+    require(output.shape.contentEquals(longArrayOf(1, 64, 64)) && values.size == 4096 &&
+        values.all { it in -0.001f..1.001f }) { "Expected a 64 × 64 grayscale image." }
+    val pixels = IntArray(4096) {
+        val gray = (values[it] * 255).toInt().coerceIn(0, 255)
+        Color.rgb(gray, gray, gray)
+    }
+    return Pattern(Bitmap.createBitmap(pixels, 64, 64, Bitmap.Config.ARGB_8888),
+        "Seed $seed · ${values.count { it > .5f }} bright pixels")
+}
+
+@Composable
+internal fun KolamLab(pin: HubArtifact, root: File, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+    val host = LocalAdmission.current
+    var seed by remember { mutableIntStateOf(0) }
+    var result by remember { mutableStateOf<Pattern?>(null) }
+    fun draw(next: Int) = start {
+        result = withContext(Dispatchers.IO) { generatePattern(next, pin.open(root), host) }
+        seed = next
+    }
+    Text("Image generation · CPU", style = MaterialTheme.typography.titleMedium)
+    Text("Generate a 64 × 64 dot-grid pattern from noise. Replay a seed to compare devices.")
+    Button({ draw(seed % 9999 + 1) }, enabled = idle) { Text(if (seed == 0) "Generate pattern" else "Next pattern") }
+    result?.let {
+        Text(it.summary)
+        Image(it.image.asImageBitmap(), "Generated kolam", Modifier.size(256.dp),
+            filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
+        OutlinedButton({ draw(if (seed == 1) 9999 else seed - 1) }, enabled = idle) { Text("Previous pattern") }
     }
 }
