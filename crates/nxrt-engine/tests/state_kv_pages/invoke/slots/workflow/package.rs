@@ -222,7 +222,18 @@ fn package_group_shares_mappings_but_transfers_history_only_on_install() -> anyh
 fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("stages");
-    with_consumer(&root)?;
+    let mut doc = with_consumer(&root)?;
+    // The consumer combines the two source groups. Attribute copies to
+    // the original owners even though their group names change.
+    let groups = &mut doc["pipeline"]["workflow"]["slot_groups"];
+    groups["peer"] = groups["history"].clone();
+    for (group, remove) in [("history", "right"), ("peer", "left")] {
+        groups[group]["binding"]["slots"]
+            .as_object_mut()
+            .unwrap()
+            .remove(remove);
+    }
+    save(&root, &doc)?;
     let shared = KvOwner::dense(16.try_into()?);
     let counts = Arc::new(StoreCounts::default());
     let pages = pool(8)?;
@@ -268,6 +279,29 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
     let plan = consumer.plan_migration(&mut state, 40)?;
     assert_eq!(plan.migrated_slots().collect::<Vec<_>>(), [("left", 32)]);
     assert_eq!(plan.host_copy_bytes(), 40);
+    use nxrt_engine::managed::SlotGroupTransfer;
+    assert_eq!(
+        plan.slot_group_transfers()
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        [
+            (
+                "history",
+                SlotGroupTransfer {
+                    migrated_slots: 1,
+                    host_copy_bytes: 32,
+                    ..Default::default()
+                }
+            ),
+            (
+                "peer",
+                SlotGroupTransfer {
+                    shared_slots: 1,
+                    shared_bytes: 32,
+                    ..Default::default()
+                }
+            ),
+        ]
+    );
     drop(plan);
     assert_eq!(state.turn(), 1);
     assert_eq!(counts.exported_bytes(), before);
@@ -1430,6 +1464,17 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
     assert_eq!(
         plan.migrated_slots().collect::<Vec<_>>(),
         [("left", 0), ("right", 0)]
+    );
+    assert_eq!(
+        plan.slot_group_transfers()
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        [(
+            "history",
+            nxrt_engine::managed::SlotGroupTransfer {
+                migrated_slots: 2,
+                ..Default::default()
+            }
+        ),]
     );
     plan.install()?;
     assert_eq!(empty.turn(), 0);

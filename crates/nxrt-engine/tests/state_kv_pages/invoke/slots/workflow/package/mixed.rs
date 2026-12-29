@@ -1257,6 +1257,18 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     assert_eq!(plan.host_copy_bytes(), 0);
     assert_eq!(plan.migrated_slots().count(), 0);
     assert_eq!(plan.kv_staging_bytes(), 0);
+    assert_eq!(
+        plan.slot_group_transfers()
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        [(
+            "coupled",
+            nxrt_engine::managed::SlotGroupTransfer {
+                shared_slots: 2,
+                shared_bytes: 32,
+                ..Default::default()
+            }
+        )]
+    );
     plan.install()?;
     assert_eq!(pages.live_page_counts()?, (1, 0));
     assert!(first.fork(&state).is_err());
@@ -1291,6 +1303,19 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
     );
     let plan = blocked.plan_resume(&mut state, 56)?;
     assert_eq!(plan.kv_staging_bytes(), 32);
+    assert_eq!(
+        plan.slot_group_transfers()
+            .collect::<anyhow::Result<Vec<_>>>()?,
+        [(
+            "coupled",
+            nxrt_engine::managed::SlotGroupTransfer {
+                migrated_slots: 2,
+                host_copy_bytes: 48,
+                kv_staging_bytes: 32,
+                ..Default::default()
+            }
+        ),]
+    );
     assert_eq!(
         plan.migrated_slots().collect::<Vec<_>>(),
         [("carry", 16), ("history", 32)]
