@@ -334,7 +334,8 @@ impl WorkflowRuntime {
         let value = nxrt_model_io::Value::from_slice_i64(prefix, &shape)?;
         drop(live);
         let current = self.bind_session_turn_version(session)?;
-        let version = self.prepare_session_version_advance(session, &current)?;
+        let mut version = self.prepare_session_replacement_version(session)?;
+        version.keep_rewound_owner(&current, position);
         let scope = &self.worker.session_allocation_scope;
         let mut staged = super::session_tables::StagedSessionWrites::new(scope);
         staged.push(
@@ -346,7 +347,7 @@ impl WorkflowRuntime {
             .borrow_mut()
             .prepare(staged)?
             .publish();
-        version.commit();
+        version.publish();
         Ok(())
     }
 }

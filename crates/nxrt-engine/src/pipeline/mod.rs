@@ -573,7 +573,7 @@ mod dflash_constructor_admission_tests {
 pub struct WorkflowSessionCheckpoint {
     snapshot: WorkflowSessionSnapshot,
     worker: std::rc::Rc<()>,
-    origin: Arc<()>,
+    pub(crate) turn: SessionTurnVersion,
     pub(crate) counted_tokens: usize,
 }
 
@@ -773,7 +773,7 @@ impl SessionTurnVersion {
         ))
     }
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.value == other.value && Arc::ptr_eq(&self.incarnation, &other.incarnation)
+        self.value == other.value && self.same_owner(other)
     }
 }
 
@@ -800,7 +800,7 @@ impl PreparedSessionVersionAdvance<'_> {
     }
 }
 
-/// One fresh local incarnation, including its destination slot and named lease.
+/// One replacement version, including its destination slot and named lease.
 /// Unpublished drop removes only a placeholder this token introduced; an old
 /// committed slot is never changed by preparation or by a failed replacement.
 pub(crate) struct PreparedSessionVersionReplacement<'a> {
@@ -867,7 +867,7 @@ impl<'a> PreparedSessionVersionReplacement<'a> {
         let stamp = self
             .pending
             .take()
-            .expect("replacement token publishes its fresh incarnation exactly once");
+            .expect("replacement token publishes its prepared version exactly once");
         let mut versions = self.versions.borrow_mut();
         let slot = versions.get_mut(&self.session).expect(
             "replacement's exclusive lease retains its pre-admitted version slot until publication",
@@ -2333,7 +2333,7 @@ impl WorkflowRuntime {
         &self,
         session_id: &str,
         snapshot: WorkflowSessionSnapshot,
-        parent: Option<&SessionTurnVersion>,
+        parent: Option<(&SessionTurnVersion, usize)>,
     ) -> anyhow::Result<()> {
         self.require_session_idle(session_id)?;
         anyhow::ensure!(
@@ -2376,8 +2376,8 @@ impl WorkflowRuntime {
             session_id,
             snapshot.maps.turn_version,
         )?;
-        if let Some(base) = parent {
-            replacement.set_fork_base(base);
+        if let Some((base, position)) = parent {
+            replacement.set_fork_base(base, position);
         }
         let component_publication = if let Some(state) = snapshot.native_components {
             let set = self.backend.native_components.as_ref()

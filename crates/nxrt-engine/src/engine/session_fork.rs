@@ -448,7 +448,7 @@ impl Engine {
             .install_session_fork(
                 &child.to_string(),
                 prepared.snapshot,
-                Some(&prepared.source_version),
+                Some((&prepared.source_version, position.get())),
             )
             .map_err(|error| SessionForkError::Publication(format!("{error:#}")))?;
         self.workflow_sessions.insert(child, position.get());

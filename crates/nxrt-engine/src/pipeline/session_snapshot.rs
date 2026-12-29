@@ -20,6 +20,7 @@ impl WorkflowSessionSnapshot {
 
 pub(super) struct ForkBase {
     incarnation: Arc<()>,
+    position: usize,
     value: u64,
 }
 
@@ -30,15 +31,39 @@ impl PreparedSessionVersionReplacement<'_> {
             .expect("an unpublished replacement owns its version")
     }
 
-    pub(super) fn set_fork_base(&mut self, parent: &SessionTurnVersion) {
+    fn keep_owner(&mut self, owner: &SessionTurnVersion) {
+        let next = self.pending_turn();
+        next.incarnation = owner.incarnation.clone();
+        next.parent = owner.parent.clone();
+    }
+
+    pub(super) fn keep_rewound_owner(&mut self, owner: &SessionTurnVersion, position: usize) {
+        self.keep_owner(owner);
+        // Truncating inherited history breaks descent even if later turns
+        // happen to bring the length back to the original fork point.
+        if owner
+            .parent
+            .as_ref()
+            .is_some_and(|base| position < base.position)
+        {
+            self.pending_turn().parent = None;
+        }
+    }
+
+    pub(super) fn set_fork_base(&mut self, parent: &SessionTurnVersion, position: usize) {
         self.pending_turn().parent = Some(Arc::new(ForkBase {
             incarnation: parent.incarnation.clone(),
             value: parent.value,
+            position,
         }));
     }
 }
 
 impl SessionTurnVersion {
+    pub(crate) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.incarnation, &other.incarnation)
+    }
+
     pub(crate) fn branches_from(&self, parent: &Self) -> bool {
         self.parent.as_ref().is_some_and(|base| {
             base.value == parent.value && Arc::ptr_eq(&base.incarnation, &parent.incarnation)
@@ -69,33 +94,30 @@ impl WorkflowRuntime {
         }
         let snapshot =
             self.capture_session_state(session_id, &self.worker.session_allocation_scope)?;
-        let origin = self.bind_session_turn_version(session_id)?.incarnation;
+        let turn = self.bind_session_turn_version(session_id)?;
         Ok(super::WorkflowSessionCheckpoint {
             snapshot,
             worker: self.worker.publication_origin.clone(),
-            origin,
+            turn,
             counted_tokens: 0,
         })
     }
 
     /// Restore every participant from one cut. A distinct owner also needs
     /// permission to branch, even if its logical position happens to match.
-    pub fn restore_session_checkpoint(
+    pub(crate) fn restore_session_checkpoint(
         &mut self,
         session_id: &str,
         checkpoint: &super::WorkflowSessionCheckpoint,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SessionTurnVersion> {
         self.require_session_idle(session_id)?;
-        anyhow::ensure!(
-            std::rc::Rc::ptr_eq(&self.worker.publication_origin, &checkpoint.worker),
-            "workflow checkpoint belongs to a different plan or worker, restore on the original engine or use a portable state file"
-        );
+        self.require_local_checkpoint(checkpoint)?;
         let same_owner = self
             .worker
             .session_turn_versions
             .borrow()
             .get(session_id)
-            .is_some_and(|stamp| Arc::ptr_eq(&checkpoint.origin, &stamp.incarnation));
+            .is_some_and(|stamp| stamp.same_owner(&checkpoint.turn));
         let snapshot = &checkpoint.snapshot;
         if self.plan.decode_backend == crate::EngineDecodeBackend::Native
             && self.has_session_encoder_source()
@@ -111,10 +133,37 @@ impl WorkflowRuntime {
         }
         let mut version = self.prepare_session_replacement_version(session_id)?;
         if same_owner {
-            // Advance the revision while preserving same-owner restore rights.
-            // A replacement never inherits a child's right to select into a parent.
-            version.pending_turn().incarnation = checkpoint.origin.clone();
+            // Only a retained cut of this exact owner can prove its fork
+            // point. An independent import never acquires a parent edge.
+            version.keep_owner(&checkpoint.turn);
         }
+        let copy = self.copy_session_snapshot(snapshot)?;
+        self.replace_session_snapshot(session_id, version, copy, false)
+    }
+
+    pub(crate) fn copy_local_checkpoint(
+        &self,
+        checkpoint: &super::WorkflowSessionCheckpoint,
+    ) -> anyhow::Result<WorkflowSessionSnapshot> {
+        self.require_local_checkpoint(checkpoint)?;
+        self.copy_session_snapshot(&checkpoint.snapshot)
+    }
+
+    fn require_local_checkpoint(
+        &self,
+        checkpoint: &super::WorkflowSessionCheckpoint,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::rc::Rc::ptr_eq(&self.worker.publication_origin, &checkpoint.worker),
+            "workflow checkpoint belongs to a different plan or worker, restore on the original engine or use a portable state file"
+        );
+        Ok(())
+    }
+
+    fn copy_session_snapshot(
+        &self,
+        snapshot: &WorkflowSessionSnapshot,
+    ) -> anyhow::Result<WorkflowSessionSnapshot> {
         let maps = snapshot
             .maps
             .try_clone(&self.worker.session_allocation_scope)?;
@@ -133,13 +182,11 @@ impl WorkflowRuntime {
                     .copy_fork_snapshot(saved)
             })
             .transpose()?;
-        let copy = WorkflowSessionSnapshot {
+        Ok(WorkflowSessionSnapshot {
             maps,
             native_components,
             managed: snapshot.managed.clone(),
-        };
-        self.replace_session_snapshot(session_id, version, copy, false)?;
-        Ok(())
+        })
     }
 
     /// Both live versions and the direct edge were checked under exclusive
@@ -153,7 +200,7 @@ impl WorkflowRuntime {
         let mut version = self.prepare_session_replacement_version(target)?;
         // A nested choice advances this owner, preserving only its own
         // outgoing right. Never copy the selected child's edge back to it.
-        version.pending_turn().parent = base.parent.clone();
+        version.keep_owner(base);
         self.replace_session_snapshot(target, version, selected, true)
     }
 

@@ -1401,6 +1401,23 @@ graph {
         assert_eq!(host.invocations, calls);
         assert_eq!(host.node_boundaries - boundaries, usize::from(internal));
         assert_eq!(runtime.session_conversation_len("a"), Some(3));
+        let parent = runtime.bind_session_turn_version("a")?;
+        let snapshot =
+            runtime.capture_session_state("a", &runtime.worker.session_allocation_scope)?;
+        runtime.install_session_fork("child", snapshot, Some((&parent, 3)))?;
+        let can_select = |runtime: &WorkflowRuntime| -> anyhow::Result<bool> {
+            Ok(runtime
+                .bind_session_turn_version("child")?
+                .branches_from(&parent))
+        };
+        runtime.rewind_encoder_session_decoder("child", 3)?;
+        assert!(can_select(&runtime)?);
+        let pin = runtime.checkpoint_session("child")?;
+        runtime.rewind_encoder_session_decoder("child", 1)?;
+        assert!(!can_select(&runtime)?);
+        runtime.restore_session_checkpoint("child", &pin)?;
+        assert!(can_select(&runtime)?);
+
         runtime.rewind_encoder_session_decoder("a", 1)?;
         assert_eq!(runtime.session_conversation_len("a"), Some(1));
         assert_eq!(
@@ -1437,6 +1454,7 @@ graph {
         assert!(
             runtime
                 .restore_session_checkpoint("a", &checkpoint)
+                .map(drop)
                 .unwrap_err()
                 .to_string()
                 .contains("source identity")
@@ -1456,6 +1474,7 @@ graph {
         assert!(
             runtime
                 .restore_session_checkpoint("a", &checkpoint)
+                .map(drop)
                 .unwrap_err()
                 .to_string()
                 .contains("reset epoch")

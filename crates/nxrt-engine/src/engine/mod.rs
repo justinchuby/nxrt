@@ -88,8 +88,8 @@ pub use session_transfer::{
 };
 mod session_version;
 pub use session_version::{
-    InvalidNativeSessionPrompt, NativeSessionVersion, SessionVersion, SessionVersionConflict,
-    WorkflowSessionVersion,
+    InvalidNativeSessionPrompt, NativeSessionVersion, SessionCheckpoint, SessionVersion,
+    SessionVersionConflict, WorkflowSessionVersion,
 };
 mod token_history;
 pub(crate) use crate::TokenIds;

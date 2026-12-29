@@ -252,8 +252,9 @@ Local opaque slots share their immutable committed frame. A checkpoint taken
 before the first turn restores the empty frame. Restoring a checkpoint leaves
 advisory values alone and never redelivers an output.
 
-A checkpoint can be used repeatedly. Each successful restore issues a new
-revision and clears any right to promote the restored branch into its parent.
+Each restore issues a new revision. A repeated restore on the same owner
+retains the fork point proven by that checkpoint. Restoring into a different
+owner never grants the original branch's right to replace its parent.
 A different owner or reset incarnation needs branch access for every recovery
 dependency. Managed slots also require permission to pin a branch at capture.
 A frozen encoder stays bound to its source and reset epoch. A missing state
@@ -994,6 +995,37 @@ cache keys cannot prove descent from the parent version. The branch can
 still publish a new checkpoint for other readers at commit. An edit that
 replaces the inherited prefix can reuse an external hit because committing
 the edit also gives up promotion rights.
+
+## Retaining an exact version on one engine
+
+A version lets a caller detect a race. A `SessionCheckpoint` also keeps
+the committed data alive. Use it when scoring a candidate may take longer
+than the lifetime of its session, or to explore beyond a promising turn.
+
+```rust,ignore
+let base = engine.session_version(parent)?;
+let original = engine.checkpoint_session_at_version(&base)?;
+let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+let child = engine.fork_session(plan)?;
+// Run the candidate and retain the turn that was scored.
+let tip = engine.session_version(child)?;
+let winner = engine.checkpoint_session_at_version(&tip)?;
+engine.close_session(child)?;
+let chosen = winner.promote_at_version(&mut engine, &base)?;
+// Optional undo, only if the parent is still at the chosen revision.
+let restored = original.restore_at_version(&mut engine, &chosen)?;
+```
+
+Clones share one pin. Closing or advancing the candidate leaves the pin
+intact. Selection checks the direct fork point and branch permissions.
+Rollback requires the same owner and reset epoch. Both check the expected
+destination revision and return a fresh one on success. A failed reservation
+leaves the destination and pin usable. A hosted decoder rewind before the
+fork point breaks the live edge even if the child later regrows. A saved
+cut that still contains the inherited prefix can prove descent independently.
+
+Pins stay on their issuing worker. Use a transfer or file for another worker.
+Portable data cannot grant authority to select into a local parent.
 
 ## Selecting a live branch on an engine or serving worker
 

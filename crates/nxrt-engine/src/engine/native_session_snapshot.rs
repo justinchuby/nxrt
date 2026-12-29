@@ -229,6 +229,13 @@ impl Engine {
         &mut self,
         checkpoint: &NativeSessionCheckpoint,
     ) -> anyhow::Result<()> {
+        self.restore_native_checkpoint_turn(checkpoint).map(drop)
+    }
+
+    pub(super) fn restore_native_checkpoint_turn(
+        &mut self,
+        checkpoint: &NativeSessionCheckpoint,
+    ) -> anyhow::Result<NativeSessionVersion> {
         self.require_native_snapshot_backend()?;
         let target = checkpoint.session_id();
         anyhow::ensure!(
@@ -299,7 +306,11 @@ impl Engine {
             logical.publish_revision(next_revision);
             logical.last_access = stamp;
             self.native_active_session = Some(target);
-            return Ok(());
+            return Ok(NativeSessionVersion::capture(
+                self.session_fork_origin,
+                target,
+                logical,
+            ));
         }
         if matches!(&checkpoint.boundary, NativeCheckpointBoundary::Cuda(_)) {
             self.require_active_cuda_checkpoint_owner(target)?;
@@ -348,11 +359,11 @@ impl Engine {
         logical.publish_revision(next_revision);
         logical.last_access = stamp;
         self.native_active_session = Some(target);
+        let version = NativeSessionVersion::capture(self.session_fork_origin, target, logical);
         if let NativeCheckpointBoundary::Host(boundary) = &checkpoint.boundary {
-            let version = NativeSessionVersion::capture(self.session_fork_origin, target, logical);
             self.native_active_cut.remember(version, boundary);
         }
-        Ok(())
+        Ok(version)
     }
 
     /// Publish a live child's exact observed turn while retaining the child.
