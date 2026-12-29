@@ -5631,6 +5631,14 @@ fn compile_graph(
     let mut split_gates = math29::split::find(graph, &mut skipped_views, project_gate);
     let mut rotary_views = BTreeSet::new();
     let affine = affine_projection::Plan::find(graph);
+    let residuals = if project_gate {
+        half_projection::residuals(graph, &matcher, &mut skipped_views, &affine)
+    } else {
+        HashMap::new()
+    };
+    if !residuals.is_empty() && graph_timer().is_some() {
+        eprintln!("drift-half-residual count={}", residuals.len());
+    }
     for id in order {
         if affine.skip.contains(&id) {
             continue;
@@ -6168,6 +6176,11 @@ MAIN_FUNCTION($0) {{
                         || half_conv_casts.contains_key(output)
             )
         {
+            continue;
+        }
+        if let Some(plan) = residuals.get(&id) {
+            let value = plan.emit(graph, &mut builder, &mut values)?;
+            values.insert(plan.output, value);
             continue;
         }
         if let Some(gate) = split_gates.remove(&id) {

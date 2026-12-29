@@ -17,7 +17,14 @@ pub(super) fn is_product(graph: &Graph, node: &Node) -> bool {
 pub(super) struct Projection {
     dtype: DataType,
     trans_b: bool,
-    bias: bool,
+    epilogue: Epilogue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Epilogue {
+    None,
+    GemmBias,
+    RoundedBiasResidual,
 }
 
 // Four SIMD groups can reuse each input across twice as many outputs on
@@ -26,6 +33,111 @@ fn projection_tile(rows: usize, k: usize, n: usize, bytes: usize) -> Option<usiz
     [64_usize, 32].into_iter().find(|&tile| {
         (tile == 32 || rows.min(k).min(n) >= 128) && tile * tile * size_of::<f32>() <= bytes
     })
+}
+
+pub(super) struct Residual {
+    product: NodeId,
+    bias: ValueId,
+    skip: ValueId,
+    pub output: ValueId,
+}
+
+static RESIDUAL: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(x, w, bias, skip) => {
+            product = Gemm(x, w)
+            shifted = Add(product, bias) | Add(bias, product)
+            out = Add(shifted, skip) | Add(skip, shifted)
+            return out
+        }",
+    )
+});
+
+pub(super) fn residuals(
+    g: &Graph,
+    matcher: &MatchSession<'_>,
+    skipped: &mut std::collections::HashSet<NodeId>,
+    affine: &affine_projection::Plan,
+) -> HashMap<NodeId, Residual> {
+    let mut found = HashMap::new();
+    for add in g.nodes().values().filter(|node| node.op_type == "Add") {
+        if skipped.contains(&add.id())
+            || crate::elementwise::narrow_add_ports(add, g, g.effective_opset(add).unwrap_or(0))
+                .is_none()
+        {
+            continue;
+        }
+        let _ = matcher.visit_at(&RESIDUAL, add.id(), closed_options(), |matched| {
+            let product = capture_node(&matched, "product")?;
+            let shifted = capture_node(&matched, "shifted")?;
+            let bias = capture_value(&matched, "bias")?;
+            let skip = capture_value(&matched, "skip")?;
+            let output = capture_value(&matched, "out")?;
+            let bias_add = g.node(shifted);
+            if !no_artifacts_or_overload(g, &matched)
+                || matched.nodes().iter().any(|id| skipped.contains(id))
+                || affine.products.contains_key(&product)
+                || crate::elementwise::narrow_add_ports(
+                    bias_add,
+                    g,
+                    g.effective_opset(bias_add).unwrap_or(0),
+                )
+                .is_none()
+            {
+                return Ok(true);
+            }
+            let Some(geo) = Projection::transposed_product(g, g.node(product)) else {
+                return Ok(true);
+            };
+            let Ok(shape) = logical_shape(g, output) else {
+                return Ok(true);
+            };
+            if !geo.k.is_multiple_of(8)
+                || !geo.n.is_multiple_of(8)
+                || logical_shape(g, bias).ok().as_deref() != Some(&[geo.n])
+                || [
+                    skip,
+                    capture_value(&matched, "product")?,
+                    capture_value(&matched, "shifted")?,
+                ]
+                .iter()
+                .any(|&id| logical_shape(g, id).ok().as_ref() != Some(&shape))
+            {
+                return Ok(true);
+            }
+            skipped.extend([product, shifted]);
+            found.insert(
+                add.id(),
+                Residual {
+                    product,
+                    bias,
+                    skip,
+                    output,
+                },
+            );
+            Ok(false)
+        });
+    }
+    found
+}
+
+impl Residual {
+    pub(super) fn emit(
+        &self,
+        g: &Graph,
+        builder: &mut Builder,
+        values: &mut HashMap<ValueId, Value>,
+    ) -> Result<Value> {
+        let node = g.node(self.product);
+        let mut projection = Projection::parse(g, node).expect("matched projection");
+        projection.epilogue = Epilogue::RoundedBiasResidual;
+        let inputs = node
+            .input_values()
+            .chain([self.bias, self.skip])
+            .map(|id| bind_value(g, builder, values, id))
+            .collect::<Result<Vec<_>>>()?;
+        projection.emit(g, node, builder, &inputs, self.output, true)
+    }
 }
 
 impl Projection {
@@ -97,13 +209,17 @@ impl Projection {
         Some(Self {
             dtype,
             trans_b,
-            bias: bias.is_some(),
+            epilogue: if bias.is_some() {
+                Epilogue::GemmBias
+            } else {
+                Epilogue::None
+            },
         })
     }
 
     pub(super) fn transposed_product(g: &Graph, node: &Node) -> Option<GemmGeometry> {
         let plan = Self::parse(g, node)?;
-        if !plan.trans_b || plan.bias {
+        if !plan.trans_b || plan.epilogue != Epilogue::None {
             return None;
         }
         let geo = plan.geometry(g, node, node.outputs()[0]?).ok()?;
@@ -147,7 +263,12 @@ impl Projection {
         output: ValueId,
         subgroup: bool,
     ) -> Result<Value> {
-        if inputs.len() != 2 + usize::from(self.bias) {
+        let arity = match self.epilogue {
+            Epilogue::None => 2,
+            Epilogue::GemmBias => 3,
+            Epilogue::RoundedBiasResidual => 4,
+        };
+        if inputs.len() != arity {
             return Err(unsupported(
                 node,
                 "expected the declared projection operands",
@@ -156,11 +277,10 @@ impl Projection {
         let geo = self.geometry(g, node, output)?;
         let GemmGeometry { rows, k, n, .. } = geo;
         let mut ports = Vec::new();
-        for ((name, value), count) in
-            [c"x", c"weights", c"bias"]
-                .into_iter()
-                .zip(inputs)
-                .zip([rows * k, n * k, n])
+        for ((name, value), count) in [c"x", c"weights", c"bias", c"residual"]
+            .into_iter()
+            .zip(inputs)
+            .zip([rows * k, n * k, n, geo.elements])
         {
             if value.shape() != [1, 1, 1, count.div_ceil(2) as i32] {
                 return Err(unsupported(node, "expected a flat packed matrix port"));
@@ -177,6 +297,12 @@ impl Projection {
         } else {
             None
         };
+        if self.epilogue == Epilogue::RoundedBiasResidual && tile != Some(64) {
+            return Err(unsupported(
+                node,
+                "residual projection requires 64-wide tensor tiles",
+            ));
+        }
         let reduce = tile.is_none()
             && self.trans_b
             && subgroup
@@ -215,7 +341,7 @@ impl Projection {
         } else {
             "bfloat"
         };
-        let bias = if self.bias {
+        let bias = if self.epilogue == Epilogue::GemmBias {
             format!(" + float(reinterpret_cast<device const {elem}*>(args.bias.GetHandle())[col])")
         } else {
             String::new()
@@ -242,6 +368,36 @@ MAIN_FUNCTION($0) {{
                     "auto bank = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w, dextents<int32_t, 2>(cols, {k})); auto rhs = bank.slice(col0, 0);"
                 )
             };
+            // Each explicit ONNX result rounds to its declared type. Reassociation
+            // across either narrowing changes a diffusion trajectory. Pairs fit
+            // even on the last tile because this path requires N divisible by 8.
+            let store = if self.epilogue == Epilogue::RoundedBiasResidual {
+                format!(
+                    r#"
+  device const {elem}2* bias = reinterpret_cast<device const {elem}2*>(args.bias.GetHandle());
+  device const {elem}2* residual = reinterpret_cast<device const {elem}2*>(args.residual.GetHandle());
+  for (int i = ucl::GetLocalId<0>() * 2; i < {area}; i += 256) {{
+    int row = row0 + i / {tile};
+    int col = col0 + i % {tile};
+    if (row < rows && col < cols) {{
+      #pragma clang fp reassociate(off)
+      #pragma clang fp contract(off)
+      int index = (row * cols + col) / 2;
+      {elem}2 product = {elem}2(float2(tile[i], tile[i+1]));
+      {elem}2 shifted = {elem}2(float2(product) + float2(bias[col/2]));
+      reinterpret_cast<device {elem}2*>(y)[index] = {elem}2(float2(shifted) + float2(residual[index]));
+    }}
+  }}"#
+                )
+            } else {
+                format!(
+                    r#"  for (int i = ucl::GetLocalId<0>(); i < {area}; i += 128) {{
+    int row = row0 + i / {tile};
+    int col = col0 + i % {tile};
+    if (row < rows && col < cols) y[row * cols + col] = {elem}(tile[i]{bias});
+  }}"#
+                )
+            };
             let trans = self.trans_b;
             let src = format!(
                 r#"{prefix}
@@ -262,11 +418,7 @@ MAIN_FUNCTION($0) {{
       tile, dextents<int32_t, 2>({tile}, {tile}));
   acc.store(dst);
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int i = ucl::GetLocalId<0>(); i < {area}; i += 128) {{
-    int row = row0 + i / {tile};
-    int col = col0 + i % {tile};
-    if (row < rows && col < cols) y[row * cols + col] = {elem}(tile[i]{bias});
-  }}
+{store}
 }}
 "#
             );
@@ -354,13 +506,106 @@ mod tests {
         g
     }
 
+    fn residual_graph(dtype: DataType, rows: usize, reverse: bool) -> Graph {
+        let mut g = graph(dtype, rows, 128, 136, true, false);
+        let product = g.outputs()[0];
+        let bias = g.create_value(dtype, static_shape([136]));
+        let [skip, shifted, output] =
+            std::array::from_fn(|_| g.create_value(dtype, static_shape([1, rows, 136])));
+        g.add_input(bias);
+        g.add_input(skip);
+        let add = |id, a, b, out| {
+            let mut inputs = vec![Some(a), Some(b)];
+            if reverse {
+                inputs.reverse();
+            }
+            Node::new(NodeId(id), "Add", inputs, vec![out])
+        };
+        g.insert_node(add(1, product, bias, shifted));
+        g.insert_node(add(2, shifted, skip, output));
+        g.set_outputs(vec![output]);
+        g
+    }
+
+    #[test]
+    fn residual_projection_requires_two_private_results() {
+        let plan = |g: &Graph| {
+            let mut skipped = Default::default();
+            let found = residuals(
+                g,
+                &MatchSession::new(g).unwrap(),
+                &mut skipped,
+                &Default::default(),
+            );
+            (found.len(), skipped.len())
+        };
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for reverse in [false, true] {
+                let g = residual_graph(dtype, 129, reverse);
+                assert_eq!(plan(&g), (1, 2));
+                for id in [0, 1] {
+                    let mut exposed = residual_graph(dtype, 129, reverse);
+                    exposed.add_output(exposed.node(NodeId(id)).outputs()[0].unwrap());
+                    assert_eq!(plan(&exposed), (0, 0));
+                }
+                assert_eq!(plan(&residual_graph(dtype, 127, reverse)), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_residual_projection_keeps_both_rounding_points() -> anyhow::Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let encode = |x: f32| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(x).to_bits()
+                } else {
+                    half::bf16::from_f32(x).to_bits()
+                }
+            };
+            let decode = |x: u16| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_bits(x).to_f32()
+                } else {
+                    half::bf16::from_bits(x).to_f32()
+                }
+            };
+            let data = [129 * 128, 136 * 128, 136, 129 * 136].map(|n| {
+                (0..n)
+                    .map(|i| encode(((i * 37 % 151) as f32 - 75.) / 83.))
+                    .collect::<Vec<_>>()
+            });
+            let inputs = data.each_ref().map(Vec::as_slice);
+            let product = run_typed_metal(
+                &graph(dtype, 129, 128, 136, true, false),
+                &inputs[..2],
+                dtype,
+                0xdead,
+            )?;
+            for reverse in [false, true] {
+                let actual =
+                    run_typed_metal(&residual_graph(dtype, 129, reverse), &inputs, dtype, 0xdead)?;
+                for (i, &value) in actual.iter().enumerate() {
+                    let shifted = encode(decode(product[i]) + decode(data[2][i % 136]));
+                    assert_eq!(
+                        value,
+                        encode(decode(shifted) + decode(data[3][i])),
+                        "{dtype:?} element {i}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn tiled_projection_reuses_source_across_outer_dimensions() {
         for trans_b in [false, true] {
             let projection = Projection {
                 dtype: DataType::Float16,
                 trans_b,
-                bias: true,
+                epilogue: Epilogue::GemmBias,
             };
             let shader = |rows, k, n| {
                 let b = if trans_b { [n, k] } else { [k, n] };
@@ -392,7 +637,7 @@ mod tests {
             let projection = Projection {
                 dtype: DataType::Float16,
                 trans_b: true,
-                bias: true,
+                epilogue: Epilogue::GemmBias,
             };
             let (src, grid, group) = projection.shader(geo, tile, false);
             assert_eq!(
