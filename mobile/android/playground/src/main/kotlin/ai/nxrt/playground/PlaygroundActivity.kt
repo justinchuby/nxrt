@@ -33,7 +33,8 @@ class PlaygroundActivity : ComponentActivity() {
                         NavigationBar {
                             NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎") }, label = { Text("Digits") })
                             NavigationBarItem(tab == 1, { tab = 1 }, { Text("□") }, label = { Text("Models") })
-                            NavigationBarItem(tab == 2, { tab = 2 }, { Text("∑") }, label = { Text("Tensor Lab") })
+                            NavigationBarItem(tab == 2, { tab = 2 }, { Text("⑂") }, label = { Text("State Lab") })
+                            NavigationBarItem(tab == 3, { tab = 3 }, { Text("∑") }, label = { Text("Tensor Lab") })
                         }
                     }
                 ) { insets ->
@@ -41,6 +42,7 @@ class PlaygroundActivity : ComponentActivity() {
                         when (tab) {
                             0 -> Handwriting()
                             1 -> Models(this@PlaygroundActivity.lifecycle)
+                            2 -> StateLab(this@PlaygroundActivity.lifecycle)
                             else -> TensorLab()
                         }
                     }
