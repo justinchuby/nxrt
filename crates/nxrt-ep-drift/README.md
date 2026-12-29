@@ -147,6 +147,12 @@ publish just the new block from the GPU. The host still supplies and
 receives dense logical histories. Online softmax accumulates in FP32.
 A local left window requires exact positions and skips padded reuse.
 
+For short queries over at least 256 keys, Metal can partition the key axis
+and merge FP32 partials for value heads up to 512 elements wide. This
+includes single-token causal decoding with history. Above 256 elements,
+the grid uses at most 1024 partials to stay within the same scratch budget.
+Local windows skip this split. The merge can change rounding slightly.
+
 For dense, unmasked FP16 and BF16 attention on Metal 4, a SIMD group
 can stream blocks of 32 keys across eight queries. Both matrix products
 accumulate in FP32. The blockwise softmax changes reduction order, so

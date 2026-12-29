@@ -45,12 +45,13 @@ pub(super) fn admits(g: &Graph, node: &Node) -> bool {
 
 // Short queries leave only a handful of SIMD groups busy. Partition
 // long key axes until each group has at least 32 positions or the grid
-// already supplies 2048 groups. Cap scratch at 2048 * (256 + 2) floats.
+// already supplies enough groups. Cap scratch at 2048 * (256 + 2) floats.
 fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
-    if keys < 256 || vd > 256 {
+    if keys < 256 || vd > 512 {
         return 1;
     }
-    (2048 / rows).clamp(1, 128).min(keys / 32)
+    let groups = if vd > 256 { 1024 } else { 2048 };
+    (groups / rows).clamp(1, 128).min(keys / 32)
 }
 
 // Bound the number of live 8-column fragments per SIMD group to 24.
@@ -441,11 +442,6 @@ pub(super) fn emit(
     } else {
         ""
     };
-    // Keep at most eight FP32 accumulators per lane, even for very wide
-    // values and devices without subgroup reductions.
-    let chunks = ((vd - 1) / lanes + 1).min(8);
-    let tile = chunks * lanes;
-    let tiles = (vd - 1) / tile + 1;
     let scale = node
         .attr("scale")
         .and_then(|a| a.as_float())
@@ -560,11 +556,19 @@ pub(super) fn emit(
         }
         _ => return Err(fail()),
     };
-    let splits = if parallel && (flags & 1 == 0 || history_len > 0) && window <= 0 {
+    let splits = if parallel
+        && (flags & 1 == 0 || history_len > 0 || (queries == 1 && past > 0 && vd > 256))
+        && window <= 0
+    {
         key_splits(rows, history_len + keys, vd)
     } else {
         1
     };
+    // A split must cover the entire value head in one pass. Keep the
+    // smaller register footprint for unsplit rows and scalar devices.
+    let chunks = ((vd - 1) / lanes + 1).min(if splits > 1 { 16 } else { 8 });
+    let tile = chunks * lanes;
+    let tiles = (vd - 1) / tile + 1;
     let (out_type, group, store, target) = if splits == 1 {
         (
             elem,
@@ -618,7 +622,13 @@ pub(super) fn emit(
     };
     // Overlap independent key and value reads across a small block. Keep
     // the online softmax in key order, with at most 32 half values per lane.
-    let block = if splits > 1 { 4 } else { 1 };
+    let block = if splits == 1 {
+        1
+    } else if chunks > 8 {
+        2
+    } else {
+        4
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -907,12 +917,19 @@ mod tests {
     fn split_keys_bound_work_and_scratch() {
         assert_eq!(key_splits(16, 4096, 256), 128);
         assert_eq!(key_splits(16, 255, 256), 1);
-        assert_eq!(key_splits(16, 4096, 257), 1);
+        assert_eq!(key_splits(16, 4096, 257), 64);
+        assert_eq!(key_splits(16, 4096, 512), 64);
+        assert_eq!(key_splits(16, 4096, 513), 1);
+        assert_eq!(key_splits(512, 4096, 512), 2);
+        assert_eq!(key_splits(513, 4096, 512), 1);
         assert_eq!(key_splits(2048, 4096, 256), 1);
         for rows in [1, 7, 128, 512, 1025, 2048] {
             for keys in [256, 257, 513, 4096, 24576] {
-                let chunks = key_splits(rows, keys, 128);
-                assert!(rows * chunks <= 2048 && keys / chunks >= 32);
+                for width in [128, 256, 257, 512, 513] {
+                    let splits = key_splits(rows, keys, width);
+                    assert!(keys / splits >= 32);
+                    assert!(splits == 1 || rows * splits * (width + 2) <= 2048 * 258);
+                }
             }
         }
     }
@@ -1021,6 +1038,8 @@ mod tests {
                 ([1, 4, 2, 3, 259, 128, 129], false),
                 ([1, 4, 2, 3, 513, 16, 65], false),
                 ([1, 8, 2, 2, 4096, 256, 256], false),
+                ([1, 8, 2, 1, 513, 512, 512], false),
+                ([1, 2, 1, 1, 259, 512, 257], false),
                 ([1, 1, 1, 1, 257, 7, 3], false),
                 ([2, 4, 2, 5, 5, 7, 9], true),
                 ([1, 3, 1, 3, 7, 5, 3], false),

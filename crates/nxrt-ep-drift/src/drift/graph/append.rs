@@ -1208,7 +1208,7 @@ fn early_publication_requires_disjoint_dense_views() {
 }
 
 #[cfg(test)]
-fn half_append_graph(dtype: DataType, width: Option<usize>) -> Graph {
+fn half_append_graph(dtype: DataType, width: Option<usize>, depth: usize) -> Graph {
     use nxrt_ir::{Attribute, Dim};
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -1216,11 +1216,11 @@ fn half_append_graph(dtype: DataType, width: Option<usize>) -> Graph {
     let total = Dim::Symbolic(g.intern_symbol("total"));
     let width = width.map_or_else(|| Dim::Symbolic(g.intern_symbol("width")), Dim::Static);
     let [q, x, k, v, y] =
-        [(); 5].map(|_| g.create_value(dtype, vec![Dim::Static(1), width, Dim::Static(8)]));
+        [(); 5].map(|_| g.create_value(dtype, vec![Dim::Static(1), width, Dim::Static(2 * depth)]));
     let [pk, pv, nk, nv] = [past, past, total, total].map(|t| {
         g.create_value(
             dtype,
-            vec![Dim::Static(1), Dim::Static(2), t, Dim::Static(4)],
+            vec![Dim::Static(1), Dim::Static(2), t, Dim::Static(depth)],
         )
     });
     g.set_inputs(vec![q, x, pk, pv]);
@@ -1238,13 +1238,18 @@ fn half_append_graph(dtype: DataType, width: Option<usize>) -> Graph {
     }
     node.attributes
         .insert("is_causal".into(), Attribute::Int(1));
+    // Keep the score gap constant across head widths.
+    if depth != 4 {
+        node.attributes
+            .insert("scale".into(), Attribute::Float(2. / depth as f32));
+    }
     g.insert_node(node);
     g
 }
 
 #[test]
 fn half_append_checks_cache_precision_and_rank() {
-    let mut g = half_append_graph(DataType::Float16, Some(3));
+    let mut g = half_append_graph(DataType::Float16, Some(3), 4);
     let id = g
         .nodes()
         .values()
@@ -1274,23 +1279,32 @@ fn metal_half_append_causal_cache() -> anyhow::Result<()> {
                 half::bf16::from_f32(v).to_bits()
             }
         };
-        for fixed in [Some(1), Some(3), Some(33), None] {
-            let g = half_append_graph(f, fixed);
+        for (fixed, depth) in [
+            (Some(1), 4),
+            (Some(3), 4),
+            (Some(33), 4),
+            (None, 4),
+            (Some(1), 512),
+        ] {
+            let hidden = 2 * depth;
+            let g = half_append_graph(f, fixed, depth);
             let kernel = prepare(backend.primitive_api.clone(), &g)?;
             let mut history = None;
             for (t, block) in [(0, 3), (2, 5), (7, 3), (1, 1), (4, 5), (1024, 3)] {
                 let width = fixed.unwrap_or(block);
-                let one = [1, width, 8];
-                let prev = [1, 2, t, 4];
-                let next = [1, 2, t + width, 4];
+                let one = [1, width, hidden];
+                let prev = [1, 2, t, depth];
+                let next = [1, 2, t + width, depth];
                 let stride = compute_contiguous_strides(&prev)?;
                 let dst_stride = compute_contiguous_strides(&next)?;
                 let row = compute_contiguous_strides(&one)?;
                 let data = [
-                    vec![encode(1.); 8 * width],
-                    (1..=8 * width).map(|i| encode((i % 61) as f32)).collect(),
-                    vec![encode(3.); t * 8],
-                    vec![encode(-1.); t * 8],
+                    vec![encode(1.); hidden * width],
+                    (1..=hidden * width)
+                        .map(|i| encode((i % 61) as f32))
+                        .collect(),
+                    vec![encode(3.); t * hidden],
+                    vec![encode(-1.); t * hidden],
                 ];
                 let feeds: Vec<_> = data
                     .iter()
@@ -1306,9 +1320,9 @@ fn metal_half_append_causal_cache() -> anyhow::Result<()> {
                     })
                     .collect();
                 let mut dst = [
-                    vec![0xffffu16; 8 * width],
-                    vec![0xffffu16; (t + width) * 8],
-                    vec![0xffffu16; (t + width) * 8],
+                    vec![0xffffu16; hidden * width],
+                    vec![0xffffu16; (t + width) * hidden],
+                    vec![0xffffu16; (t + width) * hidden],
                 ];
                 let mut outs: Vec<_> = dst
                     .iter_mut()
@@ -1325,17 +1339,17 @@ fn metal_half_append_causal_cache() -> anyhow::Result<()> {
                     .collect();
                 kernel.execute(&feeds, &mut outs)?;
                 for h in 0..2 {
-                    for d in 0..4 {
+                    for d in 0..depth {
                         // Scaled QK scores are 6 for past keys and 4 for new keys.
                         let mass = t as f32 * 2f32.exp();
                         let mut sum = -mass;
                         for j in 0..t + width {
-                            let idx = (h * (t + width) + j) * 4 + d;
+                            let idx = (h * (t + width) + j) * depth + d;
                             if j < t {
                                 assert_eq!(dst[1][idx], encode(3.));
                                 assert_eq!(dst[2][idx], encode(-1.));
                             } else {
-                                let i = (j - t) * 8 + h * 4 + d;
+                                let i = (j - t) * hidden + h * depth + d;
                                 let value = ((i + 1) % 61) as f32 + 1.;
                                 sum += value;
                                 assert_eq!(dst[1][idx], encode(2.));
