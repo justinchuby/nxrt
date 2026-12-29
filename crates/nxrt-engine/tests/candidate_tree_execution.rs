@@ -2676,6 +2676,13 @@ fn committed_outputs_are_ordered_exactly_once_and_callback_failure_is_delivery_o
         .expect_err("callback failure must be post-commit");
     assert!(format!("{error:#}").contains("after semantic commit"));
     assert_eq!(delivered, vec![2]);
+    assert_eq!(
+        error
+            .downcast_ref::<nxrt_engine::CommittedOutputDeliveryError>()
+            .expect("typed delivery failure")
+            .committed_tokens,
+        3
+    );
     assert_eq!(engine.session_token_count(session)?, 3);
     assert_eq!(
         engine

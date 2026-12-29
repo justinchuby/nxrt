@@ -1491,6 +1491,13 @@ fn native_component_postcommit_delivery_failure_keeps_the_advanced_stream() -> a
     let error = engine
         .generate_in_session_with_callbacks(owner, tokens(&[2, 4, 3], 1), None, Some(&mut callback))
         .expect_err("postcommit delivery failure must remain visible to the caller");
+    assert_eq!(
+        error
+            .downcast_ref::<nxrt_engine::CommittedOutputDeliveryError>()
+            .expect("typed delivery failure")
+            .committed_tokens,
+        1
+    );
     assert_eq!(delivered, vec![expected[0]]);
     assert!(
         format!("{error:#}").contains("injected component postcommit delivery failure"),

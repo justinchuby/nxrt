@@ -1426,6 +1426,70 @@ fn cancellation_at_semantic_precommit_restores_same_session_and_retries_determin
 }
 
 #[test]
+fn committed_delivery_failure_advances_only_the_named_session() -> anyhow::Result<()> {
+    let root = package("1", true, &[0, 0, 0, 0, 0, 0, 0, 0])?;
+    let request = controlled_request();
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
+    let reference = engine.create_session()?;
+    let first = engine.generate_in_session(reference, request.clone())?;
+    let second = engine.generate_in_session(reference, request.clone())?;
+    assert_eq!(first.token_ids.len(), 4);
+    for fail_at in [Some(2), None] {
+        let session = engine.create_session()?;
+        let before = engine.session_version(session)?;
+        let control = if fail_at.is_some() {
+            GenerationControl::new()
+        } else {
+            fault_at(GenerationBoundary::BeforeOutputPublication)
+        };
+        let mut delivered = Vec::new();
+        let mut receive = |token: nxrt_engine::GenerateToken| {
+            delivered.push(token.token_id);
+            anyhow::ensure!(Some(delivered.len()) != fail_at, "injected receiver fault");
+            Ok(())
+        };
+        let error = engine
+            .generate_in_session_with_control_callbacks(
+                session,
+                request.clone(),
+                control,
+                None,
+                Some(&mut receive),
+            )
+            .expect_err("delivery failure must reach the caller");
+        assert_eq!(
+            delivered,
+            &first.token_ids.as_slice()[..fail_at.unwrap_or(0)]
+        );
+        assert!(engine.require_session_version(session, &before).is_err());
+        assert_eq!(
+            engine.session_token_count(session)?,
+            first.token_ids.len(),
+            "{error:#}"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<nxrt_engine::CommittedOutputDeliveryError>()
+                .expect("typed delivery failure")
+                .committed_tokens,
+            first.token_ids.len()
+        );
+        assert_eq!(
+            engine
+                .generate_in_session(session, request.clone())?
+                .token_ids,
+            second.token_ids
+        );
+        assert_eq!(
+            engine.session_token_count(session)?,
+            first.token_ids.len() + second.token_ids.len()
+        );
+        engine.close_session(session)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cancellation_after_commit_is_delivery_only_and_cannot_roll_back() -> anyhow::Result<()> {
     let root = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
     let mut engine = Engine::from_dir(&root, fixture_config())?;

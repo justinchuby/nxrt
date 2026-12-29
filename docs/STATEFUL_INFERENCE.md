@@ -19,6 +19,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
+| A callback failed while delivering a reply | [Check what the workflow committed](#check-what-the-workflow-committed) before retrying |
 | Features prepared while a session could change | [Submit tensors at the observed version](#submit-tensors-at-the-observed-version) and reject a late result |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
@@ -854,3 +855,44 @@ you still own the Engine. A stream may have published a prefix, and a
 workflow may have committed its entire turn before the callback failed.
 On a serving worker, retain the [individual turn receipt](RUST_SERVING.md#check-what-survived-an-interrupted-stream)
 before disconnecting so that a later edit cannot obscure the failed turn's position.
+
+### Check what the workflow committed
+
+A buffered workflow can commit four generated tokens and then lose the
+connection during the second callback. The next turn continues after all
+four tokens. Repeating the request could advance the same session twice.
+
+For a named session, keep the original error and inspect the version
+before releasing the Engine. Given `engine`, `id`, `request` and a token
+callback `receive`, handle the failure at the call site.
+
+```rust
+let before = engine.session_version(id)?;
+let result = engine.generate_in_session_with_callback(id, request, Some(&mut receive));
+if let Err(error) = &result {
+    let current = engine.session_version(id)?;
+    if let Some(delivery) = error.downcast_ref::<nxrt_engine::CommittedOutputDeliveryError>() {
+        eprintln!("workflow committed {} generated tokens", delivery.committed_tokens);
+    }
+    // Reconcile the session revision and your delivery receipts before retrying.
+    let advanced = current != before;
+    eprintln!("session version changed: {advanced}");
+}
+let reply = result?;
+```
+
+`committed_tokens` counts generated tokens for this turn. It excludes the
+prompt and says nothing about how much the client received. Track client
+acknowledgements separately. The total session position can include prompt
+tokens. Other streaming paths may commit a prefix, so the absence of this
+error alone does not prove rollback.
+
+The [DFlash test](../crates/nxrt-engine/tests/dflash_flat_block.rs) injects
+failures before the first callback and during the second, then compares
+the next turn with uninterrupted generation. To run it on CPU, use
+
+```sh
+bazelisk test //:nxrt-engine-test-dflash_flat_block \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=committed_delivery_failure_advances_only_the_named_session
+```

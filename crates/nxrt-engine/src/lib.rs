@@ -276,6 +276,7 @@ pub struct VmmArenaStats {
 }
 
 pub use nxrt_session::DecodePrecision;
+pub use pipeline::generation::CommittedOutputDeliveryError;
 pub use pipeline::{
     AdapterActivation, AdapterLifecycleDiagnostic, AdapterSelection, AudioOutputFormat,
     EncodedAudio, GenerationBoundary, GenerationCancelled, GenerationControl, GenerationStopReason,

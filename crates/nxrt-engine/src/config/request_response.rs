@@ -1539,5 +1539,6 @@ pub struct GenerateToken {
     pub finish_reason: Option<FinishReason>,
 }
 
-/// Streaming callback shape. Returning an error aborts generation.
+/// Returning an error stops delivery. A buffered workflow can already have
+/// committed the turn. See [crate::CommittedOutputDeliveryError].
 pub type GenerateTokenCallback<'a> = dyn FnMut(GenerateToken) -> anyhow::Result<()> + Send + 'a;
