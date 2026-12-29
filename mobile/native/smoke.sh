@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 out="${CARGO_TARGET_DIR:-target}/debug"
-cargo rustc --locked -p nxrt-capi --lib --crate-type staticlib
+cargo rustc --locked -p nxrt-capi --features hub --lib --crate-type staticlib
 case "$(uname -s)" in
     Darwin) libs=(-framework Accelerate -lc++ -liconv) ;;
     Linux) libs=(-lpthread -ldl -lm -lstdc++) ;;

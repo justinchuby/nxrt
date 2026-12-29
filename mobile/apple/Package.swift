@@ -5,6 +5,7 @@ let package = Package(
   name: "NXRT",
   platforms: [.iOS(.v16), .macOS(.v13)],
   products: [
+    .library(name: "NXRTHub", targets: ["NXRTHub"]),
     .library(name: "NXRT", targets: ["NXRT"]),
     .library(name: "PlaygroundKit", targets: ["PlaygroundKit"]),
   ],
@@ -15,7 +16,8 @@ let package = Package(
       linkerSettings: [
         .linkedFramework("Accelerate"), .linkedLibrary("c++"),
       ]),
-    .target(name: "PlaygroundKit", dependencies: ["NXRT"]),
-    .testTarget(name: "NXRTTests", dependencies: ["NXRT", "PlaygroundKit"]),
+    .target(name: "NXRTHub", dependencies: ["CNXRT"]),
+    .target(name: "PlaygroundKit", dependencies: ["NXRT", "NXRTHub"]),
+    .testTarget(name: "NXRTTests", dependencies: ["NXRT", "PlaygroundKit", "NXRTHub"]),
   ]
 )

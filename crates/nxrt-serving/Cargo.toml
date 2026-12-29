@@ -15,6 +15,7 @@ workflow-test-support = ["nxrt-engine/workflow-test-support"]
 default = []
 
 [dependencies]
+nxrt-hub.workspace = true
 nxrt-tracer = { workspace = true }
 nxrt-model-io = { workspace = true }
 cap-std = "4.0.3"

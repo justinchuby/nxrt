@@ -1,4 +1,4 @@
-ir_version: 10
+ir_version: 11
 opset_import { version: 29 }
 graph {
   name: "mobile_cpu_smoke"

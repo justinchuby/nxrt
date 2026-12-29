@@ -19,7 +19,7 @@ open Playground/Playground.xcodeproj
 The script assembles the three development slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.
-Run the Playground scheme. The [Digits tab](../README.md) offers an optional
+Run the PlaygroundDeviceTests scheme. The [Digits tab](../README.md) offers an optional
 Hugging Face download. To test the live download, integrity check, offline recognition
 and deletion from SwiftPM, run `NXRT_MNIST_MODEL=download swift test`.
 Set the variable to an absolute path to test using a previously downloaded model.
@@ -30,7 +30,7 @@ Move a slider and tap **Run on device**. Inference is local and needs no downloa
 To verify the device build without signing, run
 
 ```sh
-xcodebuild -project Playground/Playground.xcodeproj -scheme Playground \
+xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
   -destination 'generic/platform=iOS' -configuration Debug \
   -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
 ```
@@ -66,3 +66,24 @@ Dropping the last reference also initiates shutdown, including on a thrown error
 This initial CPU example covers local numeric ONNX inference. Hub downloads, managed
 `.nxrtpackage` workflows, generation, accelerator selection and remote binary distribution
 are separate milestones. Only run trusted local models.
+
+## Optional public Hub files
+
+Link the NXRTHub product for explicit downloads. The base NXRT Swift module
+does not initiate network access.
+
+```swift
+import NXRTHub
+
+let plan = try await HubArtifact.resolve(repository: "onnxmodelzoo/mnist-12",
+                                         filename: "mnist-12.onnx", maxBytes: 1_000_000)
+// Show plan.url and plan.bytes before accepting the transfer.
+let model = try await plan.download(to: directory)
+let saved = plan.descriptor
+// Later, even offline, on a worker thread
+let verified = try HubArtifact(descriptor: saved, maxBytes: 1_000_000).open(in: directory)
+```
+
+For your own transport use synchronous `install(transfer:in:)` on a worker.
+See [storage and verification limits](../README.md). `file(in:)` only computes
+the destination. Use `open` to check integrity.

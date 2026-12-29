@@ -2664,6 +2664,7 @@ name = "nxrt-capi"
 version = "0.1.0-dev.9"
 dependencies = [
  "nxrt-ep-api",
+ "nxrt-hub",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-session",
@@ -3199,6 +3200,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-hub"
+version = "0.1.0-dev.9"
+dependencies = [
+ "anyhow",
+ "hex",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "nxrt-ir"
 version = "0.1.0-dev.9"
 dependencies = [
@@ -3671,6 +3685,7 @@ dependencies = [
  "libc",
  "nxrt-engine",
  "nxrt-fancy-regex",
+ "nxrt-hub",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",

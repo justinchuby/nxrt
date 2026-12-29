@@ -1,5 +1,6 @@
 nxrt-cuda-version-guard
 nxrt-tracer
+nxrt-hub
 nxrt-runtime-config
 nxrt-api
 nxrt-ort-sys

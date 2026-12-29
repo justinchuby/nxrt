@@ -34,6 +34,9 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+#[cfg(feature = "hub")]
+pub mod hub;
+
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
 
 // ---------------------------------------------------------------------------

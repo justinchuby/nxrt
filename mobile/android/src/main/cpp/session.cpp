@@ -192,3 +192,65 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_Native_run(
 extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_Native_close(JNIEnv *, jobject, jlong ptr) {
     nxrt_release_session(reinterpret_cast<NxrtSession *>(ptr));
 }
+
+#ifdef NXRT_HUB
+#include <nxrt_hub.h>
+
+namespace {
+template <typename Fn> jbyteArray hubResult(JNIEnv *env, Fn operation) {
+    return guarded<jbyteArray>(env, [&] {
+        char *out = nullptr;
+        check(env, operation(&out));
+        std::unique_ptr<char, decltype(&nxrt_hub_release_string)> owned(out, nxrt_hub_release_string);
+        return bytes(env, required(out), std::strlen(out));
+    });
+}
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_metadata(JNIEnv *env, jobject, jbyteArray repo, jbyteArray rev) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_metadata_url(utf8(env, repo).c_str(), utf8(env, rev).c_str(), out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_resolve(JNIEnv *env, jobject, jbyteArray repo, jbyteArray rev, jbyteArray file,
+                               jbyteArray listing, jlong limit, jint count) {
+    return hubResult(env, [&](char **out) {
+        auto body = utf8(env, listing);
+        return nxrt_hub_resolve(utf8(env, repo).c_str(), utf8(env, rev).c_str(), utf8(env, file).c_str(),
+                                reinterpret_cast<const uint8_t *>(body.data()), body.size(), limit, count, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_url(JNIEnv *env, jobject, jbyteArray json, jlong limit) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_file_url(utf8(env, json).c_str(), limit, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_basename(JNIEnv *env, jobject, jbyteArray json, jlong limit) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_basename(utf8(env, json).c_str(), limit, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_open(JNIEnv *env, jobject, jbyteArray json, jlong limit, jbyteArray root) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_open(utf8(env, json).c_str(), limit, utf8(env, root).c_str(), out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_install(JNIEnv *env, jobject, jbyteArray json, jlong limit,
+                               jbyteArray root, jbyteArray transfer) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_install(utf8(env, json).c_str(), limit, utf8(env, root).c_str(),
+                                utf8(env, transfer).c_str(), out);
+    });
+}
+#endif

@@ -26,8 +26,16 @@ SDK has no network dependency.
 
 The curated example loads one tiny, self-contained ONNX file. The descriptor
 is trusted application data. It supplies the revision, hash and typed example's
-port names. Do not use the in-memory sample download for large files or remote
-descriptors. Repository search, arbitrary model installs, managed workflows from
+port names. The optional Hub SDK can resolve an exact public repository file
+with LFS SHA-256 metadata, or use an app-supplied pin. Transport streams to
+disk. Allow space for the transfer plus a second verified copy during install.
+Store the returned descriptor with your app and call open for offline validation.
+The digest checks the bytes against the chosen source. It does not establish
+publisher trust, graph safety or runtime compatibility. Use app-private storage
+and serialize deletion with active readers. Single-file installation does not
+resolve external data, resume after process death or load a package automatically.
+
+Repository search, multi-file installs, managed workflows from
 `.nxrtpackage` archives and text streaming have separate integration work in
 [SDK](https://github.com/justinchuby/nxrt/issues/6383),
 [Hub](https://github.com/justinchuby/nxrt/issues/6384) and
@@ -69,7 +77,7 @@ one test target at a time.
 
 ```sh
 adb shell getconf PAGE_SIZE
-mobile/android/build-aar.sh :connectedDebugAndroidTest \
+mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   :playground:connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```

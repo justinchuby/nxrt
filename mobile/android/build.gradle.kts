@@ -22,6 +22,14 @@ android {
         consumerProguardFiles("consumer-rules.pro")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    flavorDimensions += "capabilities"
+    productFlavors {
+        create("core") { dimension = "capabilities" }
+        create("hub") {
+            dimension = "capabilities"
+            externalNativeBuild { cmake { arguments += "-DNXRT_HUB=ON" } }
+        }
+    }
     externalNativeBuild {
         cmake {
             path = file("CMakeLists.txt")
