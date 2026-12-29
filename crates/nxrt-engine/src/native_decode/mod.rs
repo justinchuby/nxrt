@@ -4891,8 +4891,24 @@ pub(crate) struct NativeHostPastCheckpoint {
     replaced_cpu: Option<Box<DecodeCpuKvState>>,
     origin: Arc<()>,
     len: usize,
+    // A peer checkpoint brings its own funding. Keep the original grant
+    // alive until the old map is either restored or released at commit.
+    funding: Option<NativeSnapshotFundingOwner>,
 }
 impl NativeHostPastCheckpoint {
+    /// A complete immutable map can undo a map exchange. A cursor or
+    /// addresses into mutable bindings cannot undo overwritten rows.
+    pub(crate) fn covers_map_replacement(&self, native: &NativeDecodeSession) -> bool {
+        native.cpu_kv.is_none()
+            && self.replaced_cpu.is_none()
+            && Arc::ptr_eq(&self.origin, native.physical_output_origin())
+            && self.len == native.current_len()
+            && self
+                .full_past()
+                .and_then(NativePastMap::version)
+                .is_some_and(|version| version.matches(&native.past))
+    }
+
     pub(in crate::native_decode) fn full_past(&self) -> Option<&NativePastMap> {
         match &self.state {
             HostPastCheckpointState::Full(past) => Some(past),
@@ -4940,6 +4956,7 @@ impl NativeDecodeSession {
             replaced_cpu: None,
             origin: Arc::clone(&self.physical_output_origin),
             len: self.current_len,
+            funding: self.snapshot_funding(),
         })
     }
     pub(crate) fn restore_host_past_checkpoint(
@@ -4968,6 +4985,7 @@ impl NativeDecodeSession {
                     cpu.set_logical_len(checkpoint.len)?;
                 }
                 self.past = past;
+                self.snapshot_funding = checkpoint.funding;
                 self.current_len = checkpoint.len;
                 self.kv_dirty_rows = usize::MAX;
                 Ok(())

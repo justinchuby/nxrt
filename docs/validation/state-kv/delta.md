@@ -271,10 +271,13 @@ still apply. The Host reservation includes the full key even if its token
 spans are currently shared in the index.
 
 An append can become a physical replacement. Before switching from three
-live rows to five saved by another session, Native pins the exact original
-cut or reserves a complete undo snapshot. If Host capacity is exhausted it
-keeps the three rows and their append undo. Cancellation or failed restore
-must leave the original version, bytes and storage ownership intact. A
+live rows to five saved by another session, Native checks whether the
+turn holds the exact Host tensor map for the original decoder and length.
+If so, it can retain that map and its funding for rollback. Separate
+writable CPU KV bindings or an address-only checkpoint still require a
+pin or complete undo snapshot. If that reservation fails, the live rows
+remain usable. Cancellation or failed restore must leave the original
+version, bytes and storage ownership intact. A
 successful seven-row request with a boundary at six evaluates two rows.
 Only commit exposes the new six-row checkpoint to another stream.
 

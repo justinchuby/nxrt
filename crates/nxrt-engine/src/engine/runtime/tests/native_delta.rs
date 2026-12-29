@@ -2202,8 +2202,8 @@ fn recurrent_radix_releases_multiple_idle_cuts_for_a_host_claim_but_keeps_pins()
 }
 
 #[test]
-fn recurrent_live_prefix_keeps_append_undo_under_pressure_and_can_use_a_pin() -> anyhow::Result<()>
-{
+fn recurrent_live_prefix_reuses_append_undo_under_pressure_with_or_without_a_pin()
+-> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;
     let original = [1, 2, 3, 4, 5, 6, 7];
@@ -2244,16 +2244,27 @@ fn recurrent_live_prefix_keeps_append_undo_under_pressure_and_can_use_a_pin() ->
             &full.options,
             None,
         )?;
-        assert_eq!(prepared.prefix.tokens(), if pinned { 5 } else { 3 });
-        assert_eq!(
-            matches!(turn.baseline, NativeTurnBaseline::Pinned { .. }),
-            pinned
-        );
+        assert_eq!(prepared.prefix.tokens(), 5);
+        assert!(matches!(
+            turn.baseline,
+            NativeTurnBaseline::PreservedPrefix { .. }
+        ));
+        let native = engine.native_session.as_ref().unwrap();
+        assert!(peer.snapshot.shares_past_with(native));
+        assert!(native.snapshot_funding().is_some());
         assert!(prepared.pending_prefix.is_none());
         drop(pressure);
         turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
         drop(pin);
         assert_eq!(engine.native_session_version(id)?, version);
+        assert!(
+            engine
+                .native_session
+                .as_ref()
+                .unwrap()
+                .snapshot_funding()
+                .is_none()
+        );
         assert!(
             engine
                 .native_session
@@ -2265,6 +2276,90 @@ fn recurrent_live_prefix_keeps_append_undo_under_pressure_and_can_use_a_pin() ->
         );
         assert_eq!(peer.snapshot.len(), 5);
     }
+    Ok(())
+}
+
+#[test]
+fn recurrent_live_prefix_requires_the_exact_map_and_no_mutable_bank() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(vec![1, 2, 3], SessionPromptMode::Full))?;
+    let native = engine.native_session.as_mut().unwrap();
+    let undo = native.capture_host_past_checkpoint().unwrap();
+    assert!(undo.covers_map_replacement(native));
+    let saved = native.snapshot_past()?;
+    native.restore_past_snapshot(&saved)?;
+    assert_eq!(native.current_len(), saved.len());
+    assert!(
+        !undo.covers_map_replacement(native),
+        "different map at the same length"
+    );
+
+    // A Host map alone cannot roll back an independent writable CPU bank.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let mut engine = Engine::from_dir(
+        &source,
+        EngineConfig {
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            native_decode_batch: Some(1),
+            ..EngineConfig::default()
+        },
+    )?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(vec![1, 2, 3], SessionPromptMode::Full))?;
+    let native = engine.native_session.as_mut().unwrap();
+    assert!(native.snapshot_past()?.cpu_kv_snapshot().is_some());
+    let undo = native.capture_host_past_checkpoint().unwrap();
+    assert!(!undo.covers_map_replacement(native));
+    Ok(())
+}
+
+#[test]
+fn recurrent_live_prefix_keeps_both_grants_until_the_turn_decides() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut engine = compressed_native_engine(dir.path(), true)?;
+    let tokens = [1, 2, 3, 4, 5, 6, 7];
+    let mut full = request(tokens.to_vec(), SessionPromptMode::Full);
+    full.options.semantic_prefix_len = Some(5);
+    let source = engine.create_session()?;
+    let reference = engine.generate_in_session(source, full.clone())?;
+    engine.close_session(source)?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request(tokens[..3].to_vec(), SessionPromptMode::Full))?;
+    let version = engine.native_session_version(id)?;
+    let memory = engine.governor.memory().clone();
+    let native = engine.native_session.as_mut().unwrap();
+    let key = native_semantic_prefix_key(native, None, &tokens[..5]);
+    let (_, peer) = engine.prefix_cache.lookup(&key).unwrap();
+    // Start with an already funded live boundary. The fixture's Host
+    // tensors have a retention quota independent of the radix key.
+    let live_key = native_semantic_prefix_key(native, None, &tokens[..3]);
+    let live = NativePrefixSnapshot::capture(native, &memory, &live_key)?;
+    let live_bytes = live.snapshot.exclusive_snapshot_quota();
+    let peer_bytes = peer.snapshot.exclusive_snapshot_quota();
+    assert!(live_bytes > 0 && peer_bytes > 0);
+    native.restore_affine_host_snapshot(&live.snapshot, &live.origin)?;
+    let target = NativeSessionTarget::Conversation(id);
+    let mut turn = NativeDecoderTurnParticipant::admit(&mut engine, target, &tokens)?;
+    let prepared =
+        engine.prepare_native_session_prompt(target, &mut turn, &tokens, &full.options, None)?;
+    assert_eq!(prepared.prefix.tokens(), 5);
+    assert_eq!(live.snapshot.exclusive_snapshot_quota(), 0);
+    assert_eq!(peer.snapshot.exclusive_snapshot_quota(), 0);
+    turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
+    assert_eq!(engine.native_session_version(id)?, version);
+    assert!(
+        live.snapshot
+            .shares_past_with(engine.native_session.as_ref().unwrap())
+    );
+    assert_eq!(live.snapshot.exclusive_snapshot_quota(), 0);
+    assert_eq!(peer.snapshot.exclusive_snapshot_quota(), peer_bytes);
+
+    let result = engine.generate_native_at_version(version, full, None)?;
+    assert_eq!(result.prefix_cache_hit_len, 5);
+    assert_eq!(result.token_ids, reference.token_ids);
+    assert_eq!(live.snapshot.exclusive_snapshot_quota(), live_bytes);
     Ok(())
 }
 
