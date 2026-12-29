@@ -14,6 +14,13 @@ parameter shared across rows as a scalar or a full vector. It corrects
 the residual mean before scaling, so rounding can differ from the
 multi-dispatch path. Requests for separate statistics keep that path.
 
+For FP16 and BF16 LayerNormalization with dense per-feature parameters,
+one 32-lane subgroup can keep the input row in private storage through
+both FP32 reductions and the affine step. This applies to complete
+stripes of 32 elements through width 4096. Wider and uneven rows
+continue to stream. Both paths use the same accumulation order and
+rounding points.
+
 On supported Metal devices, dense FP16 and BF16 3×3 convolutions with
 unit stride and dilation, one-pixel padding and channel counts divisible by 32
 read the original OIHW filter in blocks of 16 input channels. The kernel

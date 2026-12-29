@@ -16086,47 +16086,64 @@ fn strict_narrow_add() -> anyhow::Result<()> {
 fn strict_layer_projection_rounding() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     for dtype in [DataType::Float16, DataType::BFloat16] {
-        let mut g = Graph::new();
-        g.set_opset_import("", 29);
-        let shape = [3, 32];
-        let x = g.create_named_value("x", dtype, static_shape(shape));
-        let scale = g.create_named_value("scale", dtype, static_shape([32]));
-        let bias = g.create_named_value("bias", dtype, static_shape([32]));
-        let w = g.create_named_value("w", dtype, static_shape([32, 32]));
-        let h = g.create_value(dtype, static_shape(shape));
-        let y = g.create_named_value("y", dtype, static_shape(shape));
-        g.set_inputs(vec![x, scale, bias, w]);
-        g.set_outputs(vec![y]);
-        let mut norm = Node::new(
-            NodeId(0),
-            "LayerNormalization",
-            vec![Some(x), Some(scale), Some(bias)],
-            vec![h],
-        );
-        norm.attributes
-            .insert("epsilon".into(), Attribute::Float(0.0));
-        g.insert_node(norm);
-        g.insert_node(Node::new(
-            NodeId(1),
-            "Gemm",
-            vec![Some(h), Some(w)],
-            vec![y],
-        ));
-        let mut session = build(g)?;
-        let values: Vec<_> = (0..96)
-            .map(|i| (i / 32) as f32 + if i % 2 == 0 { 1. } else { -1. })
-            .collect();
-        let x = elementary_contrib_tensor(dtype, &shape, &values)?;
-        let scale = elementary_contrib_tensor(dtype, &[32], &[2.; 32])?;
-        let bias = elementary_contrib_tensor(dtype, &[32], &[0.25; 32])?;
-        let mut identity = [0.; 1024];
-        for i in 0..32 {
-            identity[i * 33] = 1.;
+        for width in [32, 320, 1280] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let shape = [3, width];
+            let x = g.create_named_value("x", dtype, static_shape(shape));
+            let scale = g.create_named_value("scale", dtype, static_shape([width]));
+            let bias = g.create_named_value("bias", dtype, static_shape([width]));
+            let w = g.create_named_value("w", dtype, static_shape([width, width]));
+            let h = g.create_value(dtype, static_shape(shape));
+            let y = g.create_named_value("y", dtype, static_shape(shape));
+            g.set_inputs(vec![x, scale, bias, w]);
+            g.set_outputs(vec![y]);
+            let mut norm = Node::new(
+                NodeId(0),
+                "LayerNormalization",
+                vec![Some(x), Some(scale), Some(bias)],
+                vec![h],
+            );
+            norm.attributes
+                .insert("epsilon".into(), Attribute::Float(0.0));
+            g.insert_node(norm);
+            g.insert_node(Node::new(
+                NodeId(1),
+                "Gemm",
+                vec![Some(h), Some(w)],
+                vec![y],
+            ));
+            let mut session = build(g)?;
+            // Reverse signs on alternating stripes so a lane that reuses its
+            // first element for every iteration cannot pass.
+            let sign = |i: usize| {
+                if (i + i / 32).is_multiple_of(2) {
+                    1.0f32
+                } else {
+                    -1.0f32
+                }
+            };
+            let values: Vec<_> = (0..3 * width)
+                .map(|i| (i / width) as f32 + sign(i))
+                .collect();
+            let x = elementary_contrib_tensor(dtype, &shape, &values)?;
+            let scale = elementary_contrib_tensor(dtype, &[width], &vec![2.; width])?;
+            let bias = elementary_contrib_tensor(dtype, &[width], &vec![0.25; width])?;
+            let mut identity = vec![0.; width * width];
+            for i in 0..width {
+                identity[i * (width + 1)] = 1.;
+            }
+            let w = elementary_contrib_tensor(dtype, &[width, width], &identity)?;
+            let out = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias), ("w", &w)])?;
+            let expected = elementary_contrib_tensor(
+                dtype,
+                &shape,
+                &(0..3 * width)
+                    .map(|i| sign(i) * 2. + 0.25)
+                    .collect::<Vec<_>>(),
+            )?;
+            assert_eq!(out[0].as_bytes(), expected.as_bytes());
         }
-        let w = elementary_contrib_tensor(dtype, &[32, 32], &identity)?;
-        let out = session.run(&[("x", &x), ("scale", &scale), ("bias", &bias), ("w", &w)])?;
-        let expected = elementary_contrib_tensor(dtype, &shape, &[2.25, -1.75].repeat(48))?;
-        assert_eq!(out[0].as_bytes(), expected.as_bytes());
     }
     Ok(())
 }
