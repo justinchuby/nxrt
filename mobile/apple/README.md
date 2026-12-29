@@ -19,6 +19,12 @@ swift test
 open Playground/Playground.xcodeproj
 ```
 
+After building the XCFramework, run `./check-hub-storage.sh` to test storage
+recovery on macOS. It mounts a temporary 32 MiB HFS+ image, exhausts it
+during transfer and again during verified publication, checks the old
+install and resumes with a reduced space budget. No network is needed.
+The script detaches and removes the image on exit.
+
 Playground uses the optional NXRTGenAI product for packaged text generation.
 Omit `--genai` when building the base SDK alone. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.

@@ -181,15 +181,30 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
                  progress: (Long, Long) -> Unit = { _, _ -> }, checkCancelled: () -> Unit = {}): File =
         downloadWithConnection(directory, cache, progress, checkCancelled) { it.openConnection() as HttpsURLConnection }
 
+    /** Check free space for the remaining payload with the default cache on the installation volume.
+     * Supply a fresh estimate or null to skip this check. */
+    fun download(directory: File, availableBytes: Long?,
+                 progress: (Long, Long) -> Unit = { _, _ -> }, checkCancelled: () -> Unit = {}): File =
+        downloadWithConnection(directory, progress = progress, checkCancelled = checkCancelled,
+            availableBytes = availableBytes) { it.openConnection() as HttpsURLConnection }
+
     internal fun downloadWithConnection(directory: File, cache: File = File(directory, ".transfers"),
                                         progress: (Long, Long) -> Unit = { _, _ -> },
                                         checkCancelled: () -> Unit = {},
+                                        availableBytes: Long? = null,
                                         connect: (URL) -> HttpsURLConnection): File {
+        require(availableBytes == null || availableBytes >= 0) { "Provide a nonnegative disk budget or null" }
         checkCancelled()
         val position = LongArray(1)
         val handle = HubNative.begin(json, maxBytes, cache.absolutePath.encoded(), position)
         try {
             var offset = position[0]
+            if (availableBytes != null) {
+                val needed = inspectInstall().peakPayloadBytes - offset
+                check(availableBytes >= needed) {
+                    "Insufficient disk space. Free another ${needed - availableBytes} B and retry."
+                }
+            }
             progress(offset, bytes)
             if (offset < bytes) {
                 read(url, bytes, checkCancelled, offset, connect, accept = { status, range ->

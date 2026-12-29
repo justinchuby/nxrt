@@ -78,9 +78,7 @@ internal class Downloads(private val directory: File) {
                 task.ensureActive()
                 if (runCatching { artifact.open(root) }.isFailure) {
                     val free = runCatching { StatFs(root.path).availableBytes }.getOrNull()
-                    val report = artifact.inspectInstall(free)
-                    check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
-                    artifact.download(root, progress = { received, _ ->
+                    artifact.download(root, availableBytes = free, progress = { received, _ ->
                         progress(completed + received, total)
                     }) { task.ensureActive() }
                 }

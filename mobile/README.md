@@ -161,7 +161,15 @@ restarts the file at zero. A complete cached file goes straight to verification.
 NXRT checks the whole digest before atomic publication and resets corrupt data.
 A successful install releases the partial payload and retains a zero-byte
 lock file. Evict the private cache only when no downloads are active.
-Budget for a full transfer even on retry. The preflight remains conservative.
+A fresh `inspectInstall` budgets a full transfer and a verified copy. For
+resumes on one volume, use Swift `pin.download(to: root, availableBytes: free)`
+or Kotlin `pin.download(root, availableBytes = free)`. These overloads use
+the default cache and check the remaining payload after locking the file.
+An 8 MiB download with 3 MiB saved needs 13 MiB more. When only publication
+remains, it needs 8 MiB. Supply current free space, excluding any reserved
+headroom. This check cannot reserve space against other writers. If the
+volume fills, free space and retry with the same cache. A completed transfer
+survives publication errors. Allow extra space for filesystem overhead.
 
 In Swift and Kotlin, `HubFileLink.parse(link)` extracts `repository`,
 `revision` and `filename` offline. Pass these fields to `HubArtifact.resolve`
