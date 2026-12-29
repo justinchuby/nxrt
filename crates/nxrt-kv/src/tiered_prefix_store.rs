@@ -166,6 +166,13 @@ pub struct TieredPrefixConfig {
     pub max_pending_write_bytes: u64,
 }
 
+impl TieredPrefixConfig {
+    /// Whether the opened store can reuse blocks across independent loads.
+    pub fn persists(&self) -> bool {
+        self.cache_dir.is_some() && self.ssd_max_bytes > 0
+    }
+}
+
 impl Default for TieredPrefixConfig {
     fn default() -> Self {
         Self {
@@ -561,7 +568,7 @@ impl TieredPrefixStore {
             stats: TieredPrefixStats::default(),
         };
 
-        let ssd_enabled = config.cache_dir.is_some() && config.ssd_max_bytes > 0;
+        let ssd_enabled = config.persists();
         let ssd_root = if let Some(dir) = config.cache_dir.as_ref().filter(|_| ssd_enabled) {
             let root = open_confined_cache_root(dir)?;
             scan_existing_ssd_dir(&root, &mut initial);

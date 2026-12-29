@@ -40,6 +40,23 @@ longest blocks. Both a named turn and a continuous batch slot must read
 three blocks, restore six rows and produce the cold reference tokens.
 The KV case checks lazy lookup, length, signature and the exclusive floor.
 
+## Check model identity across reloads
+
+Test [persistent block identity](../../NATIVE_SESSION_STATE.md#reusing-blocks-across-model-loads)
+with the repository's tiny CPU decoder.
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=persistent_prefix_ --test_output=all --nocache_test_results
+```
+
+Expect two passes. Change one external embedding between engine lifetimes.
+The new weights get zero reused rows. Reopen each version to recover six
+matching rows. The second case writes a prefix from a named session and
+reads it in a batch slot with state files disabled. Its RAM-only control
+starts cold and then reuses six rows within that engine.
+
 ## What ran
 
 The benchmark tables below record historical measurements. “Explicit”

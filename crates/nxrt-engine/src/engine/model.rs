@@ -107,9 +107,8 @@ pub struct Engine {
     /// Optional two-tier RAM + SSD block-chained prefix & recurrent-sidecar
     /// cache store (active-trimmed KV + exact-boundary GDN/Conv/PLE sidecars).
     pub(crate) tiered_prefix_store: Option<Arc<nxrt_kv::TieredPrefixStore>>,
-    /// Stable model source hint used to namespace tiered prefix blocks when
-    /// `state_identity` is not computed.
-    pub(crate) tiered_prefix_model_hint: Vec<u8>,
+    /// Kept independent of the opt-in authority to export state files.
+    pub(crate) tiered_prefix_identity: crate::native_decode::TieredPrefixIdentity,
     /// Exactly one separately mutable Native proposer is loaded at a time.
     pub(crate) native_proposer: Option<NativeProposerModel>,
     /// Zero-reload hot-switchable speculative proposer pool (MTP, DFlash2, EAGLE-3).
@@ -198,7 +197,7 @@ impl Engine {
             native_retention: crate::engine::NativeSessionRetention::Lru(0),
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store: None,
-            tiered_prefix_model_hint: Vec::new(),
+            tiered_prefix_identity: Default::default(),
             native_proposer: None,
             proposer_pool: Arc::new(std::sync::Mutex::new(
                 crate::speculative::pool::ProposerPool::new(),

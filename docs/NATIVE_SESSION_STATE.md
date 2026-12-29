@@ -4,10 +4,10 @@ The Native engine can save and restore its committed host-owned decoder state,
 including across engine instances and server restarts. Enable
 `EngineConfig.native_state_files = NativeStateFilePolicy::Required` when loading
 the model. `WhenSupported` enables files only for supported decoder or ordinary Native CPU
-workflow profiles and lets unsupported workflow/reference models load normally; `Disabled` is the default. This opts into a
-load-time SHA-256 content identity; the default remains disabled and does not
-hash model weights for this feature. Model package artifacts must remain
-immutable during loading, as required by the runtime's weight mappings.
+workflow profiles and lets unsupported workflow/reference models load normally.
+`Disabled` is the default. State files and [persistent prefix caching](#reusing-blocks-across-model-loads)
+share a load-time decoder identity. Each is enabled independently. Keep
+model artifacts immutable while the runtime holds their weight mappings.
 
 `Engine::write_native_session_state(session, writer, limits)` writes the
 selected conversation's complete executable cache and logical history.
@@ -263,6 +263,35 @@ bazelisk test //:nxrt-engine-test \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=recurrent_joint_prefix_ --test_output=all --nocache_test_results
 ```
+
+#### Reusing blocks across model loads
+
+For a Native decoder with Host snapshots, setting a cache directory and
+a positive disk budget opts into a full content check at load. The first
+load may take longer for large external weights. The engine reads the
+declared weight regions and binds the model, decoder metadata, tokenizer
+and precision. A sealed prepared model supplies its admitted source and
+product identity. Execution-specific packing and K/V types also participate
+when the prepared model supplies an execution identity.
+
+| Configuration | What can survive a reload? |
+| --- | --- |
+| RAM only, state files disabled | No shared blocks across loads. No decoder content scan for either feature. |
+| SSD enabled, state files disabled | Compatible prefix blocks. Session export stays disabled. |
+| SSD and state files enabled | Compatible prefix blocks and separately saved sessions. The decoder identity is computed once. |
+
+To reuse a prefix after reload, use the same private directory, block
+width and session scope. Call `engine.flush_tiered_prefix_cache()` to wait
+for queued writes before opening a second engine. A changed external
+embedding invalidates the old prefix even if the ONNX file and every
+tensor shape stayed the same. Reloading the original weights can reuse
+their blocks while they remain in the store.
+
+The new Native cache namespace ignores blocks written with the old
+sampled file identity. Expect a cold first request after upgrading.
+No manual purge is required. To avoid persistent caching, set
+`config.kv_cache_disk_bytes = Some(0)` and give RAM its own positive
+budget. [Verify isolation across reloads](validation/state-kv/README.md#check-model-identity-across-reloads).
 
 #### Storage and publication
 

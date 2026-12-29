@@ -1992,7 +1992,7 @@ impl Engine {
             self.reusable_tiered_prefix_store()?
                 .map(|store| SlotPrefixes {
                     store,
-                    model_hint: self.tiered_prefix_model_hint.clone(),
+                    identity: self.tiered_prefix_identity,
                     memory: self.governor.memory().clone(),
                     rows: (0..max_batch).map(|_| None).collect(),
                 })
@@ -2584,7 +2584,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeBatchedDecodeSession<'a> {
 /// most one private checkpoint per request until its row commits.
 struct SlotPrefixes {
     store: std::sync::Arc<nxrt_kv::TieredPrefixStore>,
-    model_hint: Vec<u8>,
+    identity: crate::native_decode::TieredPrefixIdentity,
     memory: crate::memory_authority::EngineMemoryGovernor,
     rows: Vec<Option<SlotPrefix>>,
 }
@@ -2895,7 +2895,7 @@ impl<'a> BatchedDecodeSession<'a> for NativeSlotBatchedDecodeSession<'a> {
             return Ok(0);
         }
         let (chain, sidecar) = self.session.tiered_prefix_block_chain(
-            &cache.model_hint,
+            cache.identity,
             None, // Anonymous rows have no named session scope.
             prompt_tokens,
             cache.store.block_tokens(),

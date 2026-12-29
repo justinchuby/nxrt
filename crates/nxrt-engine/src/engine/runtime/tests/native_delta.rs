@@ -1270,6 +1270,140 @@ fn tiered_store(
 }
 
 #[test]
+fn persistent_prefix_tracks_external_weights_without_enabling_state_files() -> anyhow::Result<()> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let dir = tempfile::tempdir()?;
+    for name in ["tokenizer.json", "inference_metadata.yaml"] {
+        std::fs::copy(source.join(name), dir.path().join(name))?;
+    }
+    // Keep the model file and all port facts identical across loads. Only
+    // change a token embedding inside the separately stored weight range.
+    let mut graph = std::fs::read_to_string(source.join("model.onnx.textproto"))?;
+    let start = graph.find("name: \"transformer.wte.weight\"").unwrap();
+    let raw = start + graph[start..].find("raw_data:").unwrap();
+    let end = raw + graph[raw..].find('\n').unwrap();
+    graph.replace_range(
+        raw..end,
+        r#"external_data { key: "location" value: "embedding.bin" }
+    external_data { key: "length" value: "2048" }
+    data_location: EXTERNAL"#,
+    );
+    std::fs::write(dir.path().join("model.onnx.textproto"), graph)?;
+    let load = |weight: f32| -> anyhow::Result<GenerateResult> {
+        let mut data = vec![0u8; 2048];
+        data[64..68].copy_from_slice(&weight.to_le_bytes());
+        std::fs::write(dir.path().join("embedding.bin"), data)?;
+        let mut engine = Engine::from_dir(
+            dir.path(),
+            EngineConfig {
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                native_state_files: crate::NativeStateFilePolicy::Disabled,
+                native_decode_batch: Some(2),
+                kv_cache_dir: Some(dir.path().join("blocks")),
+                kv_cache_block_tokens: Some(3),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            engine
+                .native_session
+                .as_ref()
+                .unwrap()
+                .state_identity
+                .is_none()
+        );
+        assert!(
+            engine
+                .native_session
+                .as_mut()
+                .unwrap()
+                .supports_tiered_prefix_blocks()
+        );
+        let id = engine.create_session()?;
+        let result =
+            engine.generate_in_session(id, request((1..=7).collect(), SessionPromptMode::Full))?;
+        let mut output = Vec::new();
+        let error = engine
+            .write_native_session_state(id, &mut output, Default::default())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("state files are disabled"),
+            "{error:#}"
+        );
+        assert!(output.is_empty());
+        engine.flush_tiered_prefix_cache();
+        let stats = engine.tiered_prefix_cache_stats().unwrap();
+        assert!(stats.ssd_blocks > 0, "{stats:?}");
+        Ok(result)
+    };
+    let a = load(1.)?;
+    assert_eq!(a.prefix_cache_hit_len, 0);
+    assert_eq!(load(1.)?.prefix_cache_hit_len, 6);
+    let b = load(-1.)?;
+    assert_eq!(
+        b.prefix_cache_hit_len, 0,
+        "the old weights cannot supply this prefix"
+    );
+    for (weight, expected) in [(1., a), (-1., b)] {
+        let warm = load(weight)?;
+        assert_eq!(warm.prefix_cache_hit_len, 6);
+        assert_eq!(warm.token_ids, expected.token_ids);
+    }
+    Ok(())
+}
+
+#[test]
+fn persistent_prefix_shares_content_proof_across_file_policies_and_batch_slots()
+-> anyhow::Result<()> {
+    use crate::NativeStateFilePolicy::{Disabled, Required};
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let dir = tempfile::tempdir()?;
+    let open = |policy, bytes| {
+        Engine::from_dir(
+            &source,
+            EngineConfig {
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                native_decode_batch: Some(2),
+                native_state_files: policy,
+                kv_cache_dir: Some(dir.path().join("blocks")),
+                kv_cache_disk_bytes: Some(bytes),
+                kv_cache_block_tokens: Some(3),
+                ..Default::default()
+            },
+        )
+    };
+    let req = || request((1..=7).collect(), SessionPromptMode::Full);
+    let mut writer = open(Required, 4 << 20)?;
+    let id = writer.create_session()?;
+    let expected = writer.generate_in_session(id, req())?;
+    let content = writer
+        .native_session
+        .as_ref()
+        .unwrap()
+        .state_identity
+        .unwrap();
+    assert_eq!(writer.tiered_prefix_identity.content, Some(content));
+    writer.flush_tiered_prefix_cache();
+    drop(writer);
+
+    // With no disk tier, an engine-local RAM store needs no content scan.
+    for (bytes, expected_hit) in [(0, 0), (4 << 20, 6)] {
+        let mut reader = open(Disabled, bytes)?;
+        assert_eq!(
+            reader.tiered_prefix_identity.content,
+            (bytes > 0).then_some(content)
+        );
+        let mut manager = reader.continuous_batch_manager(2)?;
+        let actual = crate::batched::finish_tiered_row(&mut manager, req())?;
+        assert_eq!(actual.prefix_cache_hit_len, expected_hit);
+        assert_eq!(actual.token_ids, expected.token_ids);
+        let next = crate::batched::finish_tiered_row(&mut manager, req())?;
+        assert_eq!(next.prefix_cache_hit_len, 6);
+    }
+    Ok(())
+}
+
+#[test]
 fn prefix_scope_partitions_recurrent_cuts_and_survives_fork_and_reset() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut engine = compressed_native_engine(dir.path(), true)?;
@@ -1575,7 +1709,7 @@ fn verify_tiered_recovery(batched: bool) -> anyhow::Result<()> {
         .as_ref()
         .unwrap()
         .tiered_prefix_block_chain(
-            &engine.tiered_prefix_model_hint,
+            engine.tiered_prefix_identity,
             None,
             &prompt,
             store.block_tokens(),

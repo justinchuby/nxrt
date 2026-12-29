@@ -1864,27 +1864,42 @@ impl Engine {
         native_session.configure_retained_host_kv_allocator(|| {
             governor.managed_cpu_memory_resources(cache_retention.clone())
         })?;
-        if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
-            anyhow::ensure!(
-                config.native_state_files != crate::NativeStateFilePolicy::Required
-                    || native_session.supports_past_snapshots(),
-                "native_state_files requires host-owned decoder state; select a host-state executor or disable Native state files"
-            );
-            if native_session.supports_past_snapshots() {
-                native_session.state_identity = Some(
-                    crate::state_identity::decoder_identity(
-                        &model_directory,
-                        &metadata,
-                        &tokenizer,
-                        config.decode_precision,
-                        native_session.inference_session().graph(),
-                        &graph_weights,
-                        &config.onnx_load_limits,
-                    )
-                    .context("resolve Native state file identity at model load")?,
-                );
-            }
+        // Durable prefix blocks and state files need the same artifact
+        // proof. Cache admission grants no authority to export a session.
+        let tiered_config = config
+            .tiered_prefix_config()?
+            .filter(|_| native_session.supports_past_snapshots());
+        let persistent = tiered_config
+            .as_ref()
+            .is_some_and(nxrt_kv::TieredPrefixConfig::persists);
+        let state_files = config.native_state_files != crate::NativeStateFilePolicy::Disabled;
+        anyhow::ensure!(
+            config.native_state_files != crate::NativeStateFilePolicy::Required
+                || native_session.supports_past_snapshots(),
+            "native_state_files requires host-owned decoder state; select a host-state executor or disable Native state files"
+        );
+        let content = if persistent || (state_files && native_session.supports_past_snapshots()) {
+            let digest = crate::state_identity::decoder_identity(
+                &model_directory,
+                &metadata,
+                &tokenizer,
+                config.decode_precision,
+                native_session.inference_session().graph(),
+                &graph_weights,
+                &config.onnx_load_limits,
+            )
+            .context("identify the Native decoder for state files or persistent prefixes, check model assets and external weight ranges")?;
+            Some(digest)
+        } else {
+            None
+        };
+        if state_files {
+            native_session.state_identity = content;
         }
+        let tiered_prefix_identity = crate::native_decode::TieredPrefixIdentity {
+            content,
+            execution: prepared.execution_identity(),
+        };
         // #1362: a prefill forward's activations scale with the tokens in it, so
         // an unchunked prompt makes peak device memory a function of prompt
         // On Native CPU, default to 1024-token prefill chunks (overridable via
@@ -2350,28 +2365,10 @@ impl Engine {
             trunk_supports_dflash2,
             &governor,
         )?;
-        let tiered_prefix_store = config
-            .tiered_prefix_config()?
+        let tiered_prefix_store = tiered_config
             .map(|cfg| governor.open_tiered_prefix_store(cfg).map(Arc::new))
             .transpose()
             .context("open tiered prefix cache under the engine Host budget")?;
-        let mut tiered_prefix_model_hint = if prepared.is_configured_cuda_gguf() {
-            b"nxrt.configured-cuda-gguf.v1".to_vec()
-        } else {
-            compute_model_artifact_fingerprint(
-                &model_directory.model_path,
-                metadata
-                    .model
-                    .as_ref()
-                    .and_then(|m| m.vocab_size)
-                    .unwrap_or(0) as u64,
-            )
-        };
-        // Include packed arithmetic and both physical cache types. A logical
-        // source can back multiple incompatible tiered prefix stores.
-        if let Some(identity) = prepared.execution_identity() {
-            tiered_prefix_model_hint.extend_from_slice(&identity);
-        }
         if let Some(ref store) = tiered_prefix_store {
             let s = store.stats();
             tracing::info!(
@@ -2413,7 +2410,7 @@ impl Engine {
             ),
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             tiered_prefix_store,
-            tiered_prefix_model_hint,
+            tiered_prefix_identity,
             native_proposer,
             proposer_pool,
             sidecar_load_context,
@@ -2505,43 +2502,6 @@ fn build_sidecar_proposer_pool(
         trunk_supports_dflash2,
     )?;
     Ok(Arc::new(std::sync::Mutex::new(pool)))
-}
-
-/// Content-backed fingerprint of the model artifact (size + mtime + SHA-256 of
-/// head and tail 64 KiB) so replacing weights in place at the same filesystem
-/// path never collides with stale SSD checkpoints. Uses a heap-allocated 64 KiB
-/// read buffer to keep `Engine::from_native_model_directory`'s stack frame small.
-#[inline(never)]
-fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec<u8> {
-    use sha2::Digest as _;
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut h = sha2::Sha256::new();
-    h.update(b"nxrt-model-artifact-fp-v1");
-    h.update(model_path.to_string_lossy().as_bytes());
-    h.update(vocab_size.to_le_bytes());
-    if let Ok(mut f) = std::fs::File::open(model_path)
-        && let Ok(meta) = f.metadata()
-    {
-        let len = meta.len();
-        h.update(len.to_le_bytes());
-        if let Ok(mtime) = meta.modified()
-            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
-        {
-            h.update(dur.as_secs().to_le_bytes());
-            h.update(dur.subsec_nanos().to_le_bytes());
-        }
-        let mut buf = vec![0u8; 65536];
-        if let Ok(n) = f.read(&mut buf) {
-            h.update(&buf[..n]);
-        }
-        if len > buf.len() as u64
-            && f.seek(SeekFrom::End(-(buf.len() as i64))).is_ok()
-            && let Ok(n) = f.read(&mut buf)
-        {
-            h.update(&buf[..n]);
-        }
-    }
-    h.finalize().to_vec()
 }
 
 #[derive(Clone, Debug, Default)]

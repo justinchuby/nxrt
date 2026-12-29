@@ -542,6 +542,8 @@ CASES = {
         "engine::prepared_import::tests::dormant_lora_fork_reuses_only_matching_conditioning",
         "connector_bridge::tests::prefix_scope_only_narrows_connector_isolation",
         "engine::runtime::tests::native_delta::prefix_scope_partitions_recurrent_cuts_and_survives_fork_and_reset",
+        "engine::runtime::tests::native_delta::persistent_prefix_tracks_external_weights_without_enabling_state_files",
+        "engine::runtime::tests::native_delta::persistent_prefix_shares_content_proof_across_file_policies_and_batch_slots",
         "engine::runtime::tests::native_delta::prefix_scope_partitions_ram_and_reopened_ssd_blocks",
         "packaged_context::tests::captured_device_stage_reloads_from_one_archive_in_a_fresh_process",
         "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
