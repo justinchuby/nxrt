@@ -679,6 +679,7 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     let b = bank.session_version(fixed)?;
     let earlier = source.quote_managed_session_handoff(&empty, &bank, &b, budget, estimate)?;
     assert_eq!(earlier.quote().peak_host_bytes, 8);
+    assert_eq!(earlier.slot_group_estimates().count(), 0);
     source.generate_in_session(from, input("x").request)?;
     assert!(
         earlier
@@ -707,6 +708,20 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
         (padded.quote().copy_bytes, padded.quote().peak_host_bytes),
         (88, 112)
     );
+    // The output is copied separately from the opaque group.
+    let [(name, bank_group)] = full.slot_group_estimates().collect::<Vec<_>>()[..] else {
+        panic!("expected one committed group")
+    };
+    assert_eq!(name, "history");
+    assert_eq!(bank_group.kv_direct, 1);
+    assert_eq!(bank_group.host.retained_bytes, 512);
+    let (_, group) = padded.slot_group_estimates().next().unwrap();
+    assert_eq!(group.transfer, bank_group.transfer);
+    assert_eq!(group.transfer.host_copy_bytes, 80);
+    assert_eq!(group.kv_row_loans, 1);
+    assert_eq!(group.host.retained_bytes, 96);
+    assert_eq!(group.host.scratch_bytes, 0);
+    assert_eq!(padded.quote().retained_bytes - group.host.retained_bytes, 8);
     assert_eq!(padded.quote().savings_ns, 72);
     assert!(!full.quote().eligible && padded.quote().eligible);
     let error = full.install(&mut source, &mut bank).unwrap_err();
@@ -730,6 +745,7 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
         pool: pool(32)?,
         blocks: true.into(),
         grown: false.into(),
+        forecasts: AtomicUsize::default(),
     });
     let owner = KvOwner::with_store(32.try_into()?, store.clone());
     let mut volatile = handoff_engine(&package, ManagedKvStorage::Paged, 32, Some(owner))?;
@@ -743,6 +759,10 @@ fn generation_offers_bind_both_versions_and_price_physical_storage() -> anyhow::
     let pair = source.quote_managed_session_handoff(&a, &volatile, &stamp, room, estimate)?;
     assert_eq!(grow.quote().peak_host_bytes, 128);
     store.grown.store(true, Ordering::Relaxed);
+    let (_, group) = grow.slot_group_estimates().next().unwrap();
+    assert_eq!((group.kv_blocks, group.host.scratch_bytes), (1, 16));
+    assert_eq!(group.host.retained_bytes, 96);
+    assert_eq!(store.forecasts.load(Ordering::Relaxed), 2, "one per offer");
     let err = grow.install(&mut source, &mut volatile).unwrap_err();
     assert!(err.to_string().contains("destination storage"), "{err:#}");
     store.grown.store(false, Ordering::Relaxed);

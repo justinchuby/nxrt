@@ -1440,6 +1440,12 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
         plan.migrated_slots().collect::<Vec<_>>(),
         [("carry", 16), ("history", 32)]
     );
+    let (name, group) = plan.slot_group_estimates().next().unwrap()?;
+    assert_eq!(name, "coupled");
+    assert_eq!((group.bundle_copies, group.kv_row_loans), (1, 1));
+    assert_eq!(group.host.retained_bytes, 48);
+    assert_eq!(group.host.scratch_bytes, 0);
+    assert_eq!(plan.host_footprint()?.retained_bytes, 56);
     let error = plan.install().expect_err("full pool must reject import");
     assert!(format!("{error:#}").contains("history"), "{error:#}");
     assert_eq!(full.live_page_counts()?, (1, 0));

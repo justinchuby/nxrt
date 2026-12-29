@@ -64,6 +64,15 @@ enum MigrationTarget<'a> {
 }
 
 impl StateMigration<'_> {
+    /// The selected path, independent of the receiver's other capabilities.
+    /// None denotes a TensorBundle field copy.
+    pub fn kv_transfer(&self) -> Option<KvTransfer> {
+        match self.target {
+            MigrationTarget::Kv { route, .. } => Some(route),
+            MigrationTarget::Bundle(_) => None,
+        }
+    }
+
     /// Logical Host payload, excluding staging and physical store overhead.
     pub fn payload_bytes(&self) -> usize {
         self.bytes

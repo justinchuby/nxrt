@@ -2434,6 +2434,24 @@ for (slot, bytes) in plan.migrated_slots() {
 plan.install()?;
 ```
 
+For a physical forecast, use the same plan before installation.
+
+```rust,ignore
+for entry in plan.slot_group_estimates() {
+    let (name, group) = entry?;
+    let cost = group.host;
+    println!("{name} retains {} B with up to {} B scratch", cost.retained_bytes, cost.scratch_bytes);
+}
+```
+
+Sum the retained bytes and take the maximum scratch across serial groups.
+Add the copied tensor carries and retained outputs outside opaque groups.
+A named generation [offer](../genai/WORKFLOW_CHECKPOINTS.md#find-which-group-needs-the-memory)
+captures each migration forecast once to derive its totals and diagnostics.
+A tensor plan queries current store capabilities when inspected. The route
+counts describe the negotiated plan. An offer grants no lease and installation
+checks current costs. Report only approved group labels and aggregate numbers.
+
 The report follows the source groups even if the destination combines them.
 For example, one group can keep 32 bytes under the same owner while another
 copies 32. If `host_copy_bytes()` is 40, the remaining 8 are tensor carries

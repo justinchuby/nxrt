@@ -687,6 +687,14 @@ merges two source groups into one destination group. Check 32 shared bytes,
 check two empty histories changing owners and a mixed group with 48 bytes
 to copy, zero KV tensor staging between pools and an 8-byte retained output.
 
+Inspect the [group estimates](../../genai/WORKFLOW_CHECKPOINTS.md#find-which-group-needs-the-memory)
+before import. Compare 80 B of identical logical history with a 512 B
+direct bank and a 96 B paged destination using a row loan. Each offer
+samples the changing store once. Read it after the store grows, verify
+that its original 16 B scratch forecast remains visible and reject the
+move. Cover dense pairs, shared owners and a mixed KV and bundle group
+without exporting the source for diagnostics.
+
 The [two-program package tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/transfer.rs)
 stage a consumer forward before transferring the writer. Cancel after
 inspection, publish a local prefix without the switch, then switch and

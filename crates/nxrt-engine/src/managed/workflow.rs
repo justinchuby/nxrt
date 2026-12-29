@@ -15,7 +15,7 @@ use nxrt_metadata::{
 };
 use nxrt_session::{
     InferenceSession,
-    state::{HostTransferFootprint, SlotFrame},
+    state::{HostTransferFootprint, KvImport, KvTransfer, SlotFrame, StateMigration},
 };
 pub use package::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
@@ -87,21 +87,33 @@ pub struct WorkflowHandoff<'a> {
 
 struct SlotTransfer<'a> {
     host_copy_bytes: u64,
-    migrations: BTreeMap<&'a str, nxrt_session::state::StateMigration<'a>>,
+    migrations: BTreeMap<&'a str, StateMigration<'a>>,
 }
 
 impl SlotTransfer<'_> {
     fn host_footprint(&self) -> Result<HostTransferFootprint> {
-        let mut tensors = self.host_copy_bytes;
-        let mut total = HostTransferFootprint::default();
-        for (id, migration) in &self.migrations {
-            tensors = tensors
-                .checked_sub(u64::try_from(migration.payload_bytes())?)
-                .context("slot payload exceeds the planned transfer, replan the workflow")?;
+        self.total_footprint(self.migrations.iter().map(|(id, migration)| {
             let cost = migration
                 .host_footprint()
                 .with_context(|| format!("cannot price destination slot {id:?}"))?;
-            total.include_serial(cost)?;
+            Ok((u64::try_from(migration.payload_bytes())?, cost))
+        }))
+    }
+
+    // Replace logical slot bytes with receiving costs. The remainder is
+    // tensor carries and retained outputs, copied once across scopes.
+    fn total_footprint(
+        &self,
+        costs: impl Iterator<Item = Result<(u64, HostTransferFootprint)>>,
+    ) -> Result<HostTransferFootprint> {
+        let mut tensors = self.host_copy_bytes;
+        let mut total = HostTransferFootprint::default();
+        for cost in costs {
+            let (bytes, host) = cost?;
+            tensors = tensors
+                .checked_sub(bytes)
+                .context("slot payload exceeds the planned transfer, replan the workflow")?;
+            total.include_serial(host)?;
         }
         total.retained_bytes = total
             .retained_bytes
@@ -110,14 +122,75 @@ impl SlotTransfer<'_> {
         Ok(total)
     }
 
-    fn quote(&self, budget: SwitchBudget, estimate: SwitchEstimate) -> Result<SwitchQuote> {
-        let cost = self.host_footprint()?;
-        Ok(budget.quote(
+    fn group_transfer(
+        &self,
+        slots: &StateSlots,
+        group: &nxrt_metadata::OpaqueStateBinding,
+        mut inspect: impl FnMut(&str, &StateMigration<'_>) -> Result<()>,
+    ) -> Result<SlotGroupTransfer> {
+        let mut report = SlotGroupTransfer::default();
+        for id in group.slots.keys() {
+            let (total, bytes) = match self.migrations.get(id.as_str()) {
+                Some(plan) => {
+                    inspect(id, plan)?;
+                    report.migrated_slots += 1;
+                    report.kv_staging_bytes = report.kv_staging_bytes.max(plan.kv_staging_bytes());
+                    (&mut report.host_copy_bytes, plan.payload_bytes())
+                }
+                None => {
+                    report.shared_slots += 1;
+                    (&mut report.shared_bytes, slots.get(id)?.export_bytes()?)
+                }
+            };
+            *total = total.checked_add(u64::try_from(bytes)?).with_context(|| {
+                format!("opaque payload exceeds u64 at slot {id:?}, inspect individual slots")
+            })?;
+        }
+        Ok(report)
+    }
+
+    fn group_estimates<'a>(
+        &'a self,
+        runtime: &'a WorkflowRuntime,
+        slots: &'a StateSlots,
+    ) -> impl Iterator<Item = Result<(&'a str, SlotGroupEstimate)>> {
+        runtime
+            .resolved_state_plan()
+            .opaque_slots()
+            .groups()
+            .iter()
+            .map(|(name, group)| {
+                let mut cost = SlotGroupEstimate::default();
+                cost.transfer = self.group_transfer(slots, &group.binding, |id, plan| {
+                    match plan.kv_transfer() {
+                        None => cost.bundle_copies += 1,
+                        Some(KvTransfer::BorrowRows) => cost.kv_row_loans += 1,
+                        Some(KvTransfer::Import(KvImport::Pair)) => cost.kv_pairs += 1,
+                        Some(KvTransfer::Import(KvImport::Direct)) => cost.kv_direct += 1,
+                        Some(KvTransfer::Import(KvImport::Blocks(_))) => cost.kv_blocks += 1,
+                    }
+                    let host = plan.host_footprint().with_context(|| {
+                        format!("cannot price destination slot {id:?} in group {name:?}")
+                    })?;
+                    cost.host.include_serial(host)?;
+                    Ok(())
+                })?;
+                Ok((name.as_str(), cost))
+            })
+    }
+
+    fn quote(
+        &self,
+        budget: SwitchBudget,
+        estimate: SwitchEstimate,
+        cost: HostTransferFootprint,
+    ) -> SwitchQuote {
+        budget.quote(
             estimate,
             self.host_copy_bytes,
             cost.retained_bytes,
             cost.scratch_bytes,
-        ))
+        )
     }
 
     // plan_slots has already bounded logical copies by quote.copy_bytes.
@@ -208,28 +281,19 @@ impl<'a> WorkflowHandoff<'a> {
             .groups()
             .iter()
             .map(|(name, group)| {
-                let mut report = SlotGroupTransfer::default();
-                for id in group.binding.slots.keys() {
-                    let (total, bytes) = match self.slot_plan.migrations.get(id.as_str()) {
-                        Some(plan) => {
-                            report.migrated_slots += 1;
-                            report.kv_staging_bytes =
-                                report.kv_staging_bytes.max(plan.kv_staging_bytes());
-                            (&mut report.host_copy_bytes, plan.payload_bytes())
-                        }
-                        None => {
-                            report.shared_slots += 1;
-                            (&mut report.shared_bytes, self.state.export_bytes(id)?)
-                        }
-                    };
-                    *total = total.checked_add(u64::try_from(bytes)?).with_context(|| {
-                        format!(
-                            "opaque group {name:?} payload exceeds u64, inspect individual slots"
-                        )
-                    })?;
-                }
+                let report =
+                    self.slot_plan
+                        .group_transfer(&self.state.slots, &group.binding, |_, _| Ok(()))?;
                 Ok((name.as_str(), report))
             })
+    }
+
+    /// Price each source group and inspect its negotiated transfer paths.
+    /// Custom destinations must offer an import footprint. For logical
+    /// payloads alone use [Self::slot_group_transfers].
+    pub fn slot_group_estimates(&self) -> impl Iterator<Item = Result<(&str, SlotGroupEstimate)>> {
+        self.slot_plan
+            .group_estimates(&self.state.runtime, &self.state.slots)
     }
 
     /// Stage all tensor carries and owner changes before transferring authority.
@@ -1176,13 +1240,36 @@ impl ManagedBackend {
         session: &str,
         budget: SwitchBudget,
         estimate: SwitchEstimate,
-    ) -> Result<SwitchQuote> {
+    ) -> Result<SessionEstimate> {
         let Some(slots) = source.committed_slots(session) else {
-            return Ok(budget.quote(estimate, 0, 0, 0));
+            return Ok(SessionEstimate {
+                quote: budget.quote(estimate, 0, 0, 0),
+                groups: Vec::new(),
+            });
         };
-        self.program
-            .plan_slots(runtime, session, slots, Transfer::Resume(u64::MAX))?
-            .quote(budget, estimate)
+        let plan = self
+            .program
+            .plan_slots(runtime, session, slots, Transfer::Resume(u64::MAX))?;
+        // Sample each store exactly once. A second query could observe a
+        // changed offer and disagree with the figures shown to the caller.
+        let mut groups =
+            Vec::with_capacity(runtime.resolved_state_plan().opaque_slots().groups().len());
+        let mut priced = 0;
+        let cost = plan.total_footprint(plan.group_estimates(runtime, slots).map(|entry| {
+            let (name, group) = entry?;
+            priced += group.transfer.migrated_slots;
+            groups.push((name.to_owned(), group));
+            Ok((group.transfer.host_copy_bytes, group.host))
+        }))?;
+        ensure!(
+            priced == plan.migrations.len(),
+            "source groups cover {priced} of {} migrations, check the package slot contracts",
+            plan.migrations.len()
+        );
+        Ok(SessionEstimate {
+            quote: plan.quote(budget, estimate, cost),
+            groups,
+        })
     }
 
     pub(crate) fn stage_handoff(

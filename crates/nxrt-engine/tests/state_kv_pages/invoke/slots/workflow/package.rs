@@ -23,6 +23,7 @@ struct ChangingStore {
     pool: PagedKvStore,
     blocks: AtomicBool,
     grown: AtomicBool,
+    forecasts: AtomicUsize,
 }
 
 impl KvRowStore for ChangingStore {
@@ -30,6 +31,7 @@ impl KvRowStore for ChangingStore {
         true
     }
     fn import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint, SessionError> {
+        self.forecasts.fetch_add(1, Ordering::Relaxed);
         let mut cost = self.pool.import_footprint(h)?;
         if self.grown.load(Ordering::Relaxed) {
             cost.retained_bytes += 32;
@@ -342,6 +344,16 @@ fn migration_charges_foreign_slots_and_carries_before_reading_pages() -> anyhow:
             ),
         ]
     );
+    let groups = plan
+        .slot_group_estimates()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(groups.len(), 2);
+    assert_eq!((groups[0].0, groups[0].1.kv_pairs), ("history", 1));
+    assert_eq!(groups[0].1.host.retained_bytes, 32);
+    assert_eq!(groups[1].0, "peer");
+    assert_eq!(groups[1].1.transfer.shared_bytes, 32);
+    assert_eq!(groups[1].1.host, HostTransferFootprint::default());
+    assert_eq!(plan.host_footprint()?.retained_bytes, 40);
     drop(plan);
     assert_eq!(state.turn(), 1);
     assert_eq!(counts.exported_bytes(), before);

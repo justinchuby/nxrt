@@ -43,7 +43,7 @@ mod value;
 pub(super) use value::SnapshotIdentity;
 pub use value::{
     ExactKvPrefixes, HostTransferFootprint, KvBlocks, KvDirect, KvExport, KvImport, KvOwner,
-    KvRowAccess, KvRowStore, ProjectedKv, RowAppend, RowRead, StateValue, StoredKv,
+    KvRowAccess, KvRowStore, KvTransfer, ProjectedKv, RowAppend, RowRead, StateValue, StoredKv,
 };
 
 #[derive(Debug, Clone)]

@@ -20,9 +20,10 @@ pub enum KvImport {
     Blocks(NonZeroUsize),
 }
 
-/// Pin the negotiated path independently of the destination's offer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum KvTransfer {
+/// Negotiated KV path for an exact migration. A row loan still writes a
+/// new destination. Sharing an immutable owner needs no migration at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvTransfer {
     Import(KvImport),
     BorrowRows,
 }
