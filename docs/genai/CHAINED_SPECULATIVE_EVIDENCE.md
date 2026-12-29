@@ -146,8 +146,10 @@ aliases: the port *is* the cell another component owns. The chain bound those
 ports from the value the pass started with — for a pass over a fresh context, an
 empty cache — so the drafter conditioned on nothing. The fixture's target writes
 zeros into its cache, so the fixture cannot tell the difference. The chain now
-binds a read-only alias from the value the owning component's declared `output`
-port produced.
+binds a read-only alias from the cell's final writer in the
+[retained verification pass](../STATEFUL_INFERENCE.md#use-one-retained-pass-for-drafting-and-recovery).
+The same rule selects recurrent seeds and rollback values even when a
+different session has run in between.
 
 **4. The declared embedding was the unscaled table.**
 The target's graph multiplies a gathered row by `sqrt(hidden_size)` before its

@@ -258,8 +258,7 @@ fn failed_recovery_preserves_the_entire_pass_and_can_retry() -> anyhow::Result<(
     Ok(())
 }
 
-#[test]
-fn dense_recovery_rejects_retention_and_missing_companions() -> anyhow::Result<()> {
+fn editable_fixture() -> anyhow::Result<tempfile::TempDir> {
     let root = fixture_root();
     let scratch = tempfile::tempdir()?;
     let dir = scratch.path();
@@ -271,6 +270,93 @@ fn dense_recovery_rejects_retention_and_missing_companions() -> anyhow::Result<(
     for file in ["tokenizer.json", "input_embedding.f32"] {
         std::fs::copy(root.join(file), dir.join(file))?;
     }
+    Ok(scratch)
+}
+
+#[test]
+fn chained_recurrence_belongs_to_the_retained_pass() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+    use nxrt_model_io::Value;
+    use serde_json::json;
+    use std::fs;
+
+    // Give the proposer a real recurrent port. Its sign alternates on
+    // every call so reading the input seed or a newer turn changes drafts.
+    let scratch = editable_fixture()?;
+    let dir = scratch.path();
+    let path = dir.join("assistant/model.onnx.textproto");
+    let graph = fs::read_to_string(&path)?
+        .replacen("output: \"logits\"", "output: \"raw_logits\"", 1)
+        .replacen("  name: \"tiny_gemma4_assistant\"", r#"
+  node { input: "raw_logits" input: "prior" output: "logits" op_type: "Add" }
+  node { input: "prior" output: "next" op_type: "Neg" }
+  input { name: "prior" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_value: 32 } } } } }
+  output { name: "next" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 1 } dim { dim_value: 32 } } } } }
+  name: "tiny_gemma4_assistant""#, 1);
+    fs::write(path, graph)?;
+    let file = "inference_metadata.yaml";
+    let mut doc: serde_json::Value =
+        serde_yaml::from_str(&fs::read_to_string(fixture_root().join(file))?)?;
+    let w = &mut doc["pipeline"]["workflow"];
+    let ty = json!({"dtype":"float32","shape":["batch",1,32],"batch_layout":{"kind":"request_aligned","axis":0}});
+    w["inputs"]["seed"] = json!({"contract":ty,"role":{"kind":"opaque"},"source":{"kind":"application","name":"seed"},"required":true});
+    w["state"]["memory"] = json!({"contract":ty,"scope":"session","initializer":"seed",
+        "recurrence":{"kind":"invariant"},"management":"runtime","release_boundary":"session","service_group":"draft"});
+    w["components"]["assistant"]["ports"]["inputs"]["prior"] = ty.clone();
+    w["components"]["assistant"]["ports"]["outputs"]["next"] = ty;
+    w["steps"][0]["inputs"]["prior"] = json!("seed");
+    w["steps"][0]["outputs"]["next"] = json!("after");
+    w["serving"]["state_service"]["groups"]["draft"] = json!({"binding":{"kind":"recurrent","layout":"scalar",
+        "update":{"kind":"replace"},"ports":{"assistant":{"memory":{"input":"prior","output":"next"}}}}});
+    doc["speculative"]["proposal_execution"]["recurrent"] =
+        json!([{"state":"memory","input":"prior","output":"next"}]);
+    doc["speculative"]["rollback_state"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("memory"));
+    fs::write(dir.join(file), serde_yaml::to_string(&doc)?)?;
+    let mut e = engine(dir)?;
+    let request = |session: &str, positive: usize, negative: usize| -> anyhow::Result<_> {
+        let mut scores = vec![0.; 32];
+        scores[positive] = 1000.;
+        scores[negative] = -1000.;
+        Ok(
+            chained::verification_request(PROMPT_TOKENS, 0, chained::HOMOGENEOUS)?
+                .with_input("seed", Value::from_vec_f32(scores, &[1, 1, 32])?)
+                .with_session_id(session.to_owned()),
+        )
+    };
+    let mut a = e.run_pipeline_retained(request("a", 7, 8)?)?;
+    let b = e.run_pipeline_retained(request("b", 9, 10)?)?;
+    let newer = e.run_pipeline_retained(request("a", 7, 8)?)?;
+    let propose = |run: &nxrt_engine::PipelineTensors| {
+        e.propose_chained(
+            run,
+            ChainedProposalOptions {
+                seed_token: 1,
+                guaranteed_token: 2,
+                width: 3,
+            },
+        )
+    };
+    assert_eq!(propose(&a)?.tokens, [2, 7, 8]);
+    assert_eq!(propose(&b)?.tokens, [2, 9, 10]);
+    assert_eq!(propose(&newer)?.tokens, [2, 8, 7]);
+    let mut saved = e.speculative_rollback_state(&a)?;
+    assert_eq!(saved.len(), 5);
+    assert_eq!(saved["memory"].to_vec_f32()?, a["after"].to_vec_f32()?);
+    assert!(e.rollback_speculative_state(&mut saved, 1).is_err());
+    a.remove("after").unwrap();
+    assert!(propose(&a).is_err());
+    assert!(e.speculative_rollback_state(&a).is_err());
+    Ok(())
+}
+
+#[test]
+fn dense_recovery_rejects_retention_and_missing_companions() -> anyhow::Result<()> {
+    let root = fixture_root();
+    let scratch = editable_fixture()?;
+    let dir = scratch.path();
     let file = "inference_metadata.yaml";
     let source = std::fs::read_to_string(root.join(file))?;
     let mut fixture = ChainedFixture::new(engine(&root)?)?;
