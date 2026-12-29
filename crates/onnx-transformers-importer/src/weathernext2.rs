@@ -1,11 +1,11 @@
 //! Resolve the data-only Transformers WeatherNext 2 forecast checkpoint.
 use crate::{
-    CONFIG, ComponentArtifact, Roles, TensorBinding, bind_component,
-    family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
+    ComponentArtifact, Roles, TensorBinding, bind_component, family_registry::FamilyRegistration,
+    open_checkpoint_weights,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::{AdmittedSafeTensors, WeightStore};
+use nxrt_loader::AdmittedSafeTensors;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::{Limits, Parameter},
@@ -15,9 +15,8 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("weathernext2")
-    .with_explicit_component("import_weathernext2_checkpoint")
-    .with_export(export);
+pub(crate) const REGISTRATION: FamilyRegistration =
+    FamilyRegistration::new("weathernext2").with_export(export);
 const F: DataType = DataType::Float32;
 
 #[derive(Deserialize)]
@@ -59,27 +58,6 @@ struct Config {
     sigmoid_shifted_outputs: Option<BTreeMap<String, f32>>,
 }
 
-/// One normalized forecast step. The feature extractor supplies the static
-/// attention mask and performs physical-unit conversion and state advancement.
-pub struct WeatherForecast {
-    pub graph: Graph,
-    pub weights: Arc<WeightStore>,
-}
-
-/// Import one FP32 forecast step from a local Transformers snapshot.
-pub fn import_weathernext2_checkpoint(
-    directory: &Path,
-    admission: Arc<dyn ExternalMappingAdmission>,
-    limits: Limits,
-) -> Result<WeatherForecast> {
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        crate::resolver::checkpoint_identity(&bytes)?.model_type == REGISTRATION.model_type,
-        "expected a WeatherNext 2 checkpoint, check config.json model_type"
-    );
-    from_config(directory, admission, limits, &bytes)
-}
-
 fn export(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -87,21 +65,6 @@ fn export(
     bytes: &[u8],
     artifact: Option<&str>,
 ) -> Result<crate::CheckpointExport> {
-    let step = from_config(directory, admission, limits, bytes)?;
-    let metadata = artifact.map(|name| step.metadata(name)).transpose()?;
-    Ok(crate::CheckpointExport {
-        graph: step.graph,
-        weights: step.weights,
-        metadata,
-    })
-}
-
-fn from_config(
-    directory: &Path,
-    admission: Arc<dyn ExternalMappingAdmission>,
-    limits: Limits,
-    bytes: &[u8],
-) -> Result<WeatherForecast> {
     let cfg: Config = serde_json::from_slice(bytes).context(
         "read WeatherNext 2 config.json, supply the original Transformers forecast config",
     )?;
@@ -116,9 +79,12 @@ fn from_config(
         &source,
         admission,
     )?;
-    Ok(WeatherForecast {
-        graph: component.into_parts().0,
+    let graph = component.into_parts().0;
+    let metadata = artifact.map(|name| metadata(&graph, name)).transpose()?;
+    Ok(crate::CheckpointExport {
+        graph,
         weights,
+        metadata,
     })
 }
 
@@ -441,48 +407,44 @@ impl Config {
     }
 }
 
-impl WeatherForecast {
-    /// Declare a stateless step. The shared mesh mask has no ensemble axis.
-    pub fn metadata(&self, artifact: &str) -> Result<nxrt_metadata::InferenceMetadata> {
-        use nxrt_metadata::{
-            BatchLayout, ComponentPorts, MetadataBuilder, WorkflowBuilder, WorkflowEmitMode,
-            WorkflowOutputRole,
-        };
-        use nxrt_mobius::assembly::tensor_contract;
-        let mut ports = ComponentPorts::default();
-        let mut builder = WorkflowBuilder::new();
-        let mut inputs = BTreeMap::new();
-        for &id in self.graph.inputs() {
-            let name = self
-                .graph
-                .value(id)
-                .name
-                .clone()
-                .context("forecast graph input missing name")?;
-            let contract = tensor_contract(&self.graph, id, BatchLayout::Shared)?;
-            builder = builder.application_input(&name, &name, contract.clone());
-            ports.inputs.insert(name.clone(), contract);
-            inputs.insert(name.clone(), name);
-        }
-        let &id = self
-            .graph
-            .outputs()
-            .first()
-            .context("missing forecast prediction")?;
-        let contract = tensor_contract(&self.graph, id, BatchLayout::Shared)?;
-        ports.outputs.insert("prediction".into(), contract.clone());
-        let flow = builder
-            .onnx_component("forecast", artifact, ports)
-            .output("prediction", WorkflowOutputRole::Tensor, contract)
-            .invoke(
-                "forecast",
-                inputs,
-                [("prediction".into(), "result".into())].into(),
-            )
-            .emit("prediction", "result", WorkflowEmitMode::Replace)
-            .build()?;
-        Ok(MetadataBuilder::new().workflow(flow).build()?)
+/// Declare a stateless step. The shared mesh mask has no ensemble axis.
+fn metadata(graph: &Graph, artifact: &str) -> Result<nxrt_metadata::InferenceMetadata> {
+    use nxrt_metadata::{
+        BatchLayout, ComponentPorts, MetadataBuilder, WorkflowBuilder, WorkflowEmitMode,
+        WorkflowOutputRole,
+    };
+    use nxrt_mobius::assembly::tensor_contract;
+    let mut ports = ComponentPorts::default();
+    let mut builder = WorkflowBuilder::new();
+    let mut inputs = BTreeMap::new();
+    for &id in graph.inputs() {
+        let name = graph
+            .value(id)
+            .name
+            .clone()
+            .context("forecast graph input missing name")?;
+        let contract = tensor_contract(graph, id, BatchLayout::Shared)?;
+        builder = builder.application_input(&name, &name, contract.clone());
+        ports.inputs.insert(name.clone(), contract);
+        inputs.insert(name.clone(), name);
     }
+    let &id = graph
+        .outputs()
+        .first()
+        .context("missing forecast prediction")?;
+    let contract = tensor_contract(graph, id, BatchLayout::Shared)?;
+    ports.outputs.insert("prediction".into(), contract.clone());
+    let flow = builder
+        .onnx_component("forecast", artifact, ports)
+        .output("prediction", WorkflowOutputRole::Tensor, contract)
+        .invoke(
+            "forecast",
+            inputs,
+            [("prediction".into(), "result".into())].into(),
+        )
+        .emit("prediction", "result", WorkflowEmitMode::Replace)
+        .build()?;
+    Ok(MetadataBuilder::new().workflow(flow).build()?)
 }
 
 fn validate_indices(
@@ -512,6 +474,19 @@ fn validate_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_identity_selects_the_shared_export_interface() -> Result<()> {
+        let config = br#"{"model_type":"weathernext2"}"#;
+        let identity = crate::resolver::checkpoint_identity(config)?;
+        assert!(crate::family_registry::task_export(&identity.model_type).is_some());
+        let error = crate::resolver::select(config, None, None)
+            .err()
+            .context("forecast accepted as a causal decoder")?;
+        assert!(error.to_string().contains("import_for_export"));
+        Ok(())
+    }
+
     #[test]
     fn geometry_validates_receiver_layout_and_sender_bounds() {
         let check = |ids: &[i64], grid| {

@@ -16,7 +16,7 @@ fn model_format(value: &str) -> Result<ModelFormat, String> {
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
-    /// PT2 file, GGUF decoder, Transformers decoder or WeatherNext 2 directory, or Diffusers pipeline (model_index.json).
+    /// PT2 file, GGUF decoder, Transformers checkpoint directory or Diffusers pipeline (model_index.json).
     #[arg(value_name = "SOURCE")]
     archive: PathBuf,
     /// Output .onnx, .onnx.textproto or .onnx.json file.

@@ -19,8 +19,8 @@ python -m pip install transformers==5.27.1 torch numpy "onnx>=1.24" xarray scipy
 hf download weathernext-community/weathernext2-mini --revision d6dc14db73874d36285b9cfd34c4e1fd8723605c --local-dir mini
 curl -fL 'https://storage.googleapis.com/dm_graphcast/weathernext2/dataset/source-hres_forecast_init-2024-10-07%2000%3A00%3A00_res-1.0_levels-13_steps-01.nc' -o hres.nc
 curl -fL https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_land.geojson -o land.json
-nxrt import mini -o mini/step.onnx
-python examples/weathernext2/forecast.py mini hres.nc mini/step.onnx fields.npz --check
+nxrt import mini -o mini/model.onnx
+python examples/weathernext2/forecast.py mini hres.nc mini/model.onnx fields.npz --check
 python examples/weathernext2/render.py fields.npz land.json milton.mp4
 ```
 

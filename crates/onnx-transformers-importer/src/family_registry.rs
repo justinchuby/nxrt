@@ -114,7 +114,7 @@ impl FamilyRegistration {
 
     pub const fn with_export(mut self, export: TaskExport) -> Self {
         self.export = Some(export);
-        self
+        self.with_explicit_component("import_for_export")
     }
 
     pub const fn with_explicit_component(mut self, entry_point: &'static str) -> Self {

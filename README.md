@@ -64,14 +64,14 @@ limits still apply. For larger models use binary ONNX with external data.
 
 ## Importing a model
 
-Import a PyTorch Export archive, a local Transformers decoder,
-a GGUF decoder, a [WeatherNext 2 forecast step](examples/weathernext2/) or a Diffusers pipeline. A file destination selects its encoding. A new package directory defaults to binary.
+Import a PyTorch Export archive, a supported local Transformers checkpoint,
+a GGUF decoder or a Diffusers pipeline. The output filename selects the
+encoding. A new package directory defaults to binary.
 
 ```sh
-nxrt import ./checkpoint -o ./checkpoint/decoder.onnx.json
-nxrt import ./checkpoint --package-dir decoder-package --model-format textproto
+nxrt import ./checkpoint -o ./checkpoint/model.onnx.json
+nxrt import ./checkpoint --package-dir model-package --model-format textproto
 nxrt import model.gguf -o decoder.onnx
-nxrt import ./weathernext2-mini -o ./weathernext2-mini/step.onnx
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 nxrt import model.gguf --package-dir graph-only --exclude-weights
 nxrt import model.gguf --package-dir gguf-package --model-format json
@@ -81,8 +81,10 @@ nxrt import model.pt2 -o decoder.onnx.json --metadata-out inference_metadata.jso
 nxrt import model.pt2 --package-dir exported --model-format json
 ```
 
-For [Transformers decoders](crates/onnx-transformers-importer/README.md), save
-a new graph beside the checkpoint to reference the original SafeTensors.
+For [Transformers checkpoints](crates/onnx-transformers-importer/README.md),
+pass the directory containing `config.json`. The importer reads `model_type`
+to select the graph. Save a loose graph beside the checkpoint to reference
+the original SafeTensors.
 For [GGUF decoders](crates/onnx-gguf-importer/README.md), pass a `.gguf` file
 or any canonically numbered member of a complete split set. Save a loose graph
 beside the source. Packed weights retain their original byte ranges. The writer
@@ -122,8 +124,8 @@ For SafeTensors, supply each shard via `KeyedWeightFile::safetensors`. For
 split GGUF, supply all entries from `AdmittedGgufGroup::keyed_files()` to
 retain the validated group encoding. Keep the files immutable while mapped.
 
-Package and metadata export use `eos_token_id` in `config.json` for Transformers
-and the embedded tokenizer facts for GGUF.
+Decoder workflows use `eos_token_id` from `config.json` for Transformers
+and embedded tokenizer metadata for GGUF.
 A loose graph without workflow metadata needs no tokenizer facts. Decoder exports omit tokenizer files and chat templates. Imports admit up to 1 TiB
 of aggregate mapped checkpoint files per job.
 

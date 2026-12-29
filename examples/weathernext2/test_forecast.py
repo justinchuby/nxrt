@@ -51,7 +51,7 @@ def test_weather_step(tmp_path: Path):
     # Some Transformers versions omit default settings on save. Export the
     # full manifest, as in the public checkpoint.
     cfg.to_json_file(tmp_path / "config.json", use_diff=False)
-    graph = tmp_path / "step.onnx"
+    graph = tmp_path / "model.onnx"
     cli = os.environ.get("NXRT_BIN", "nxrt")
     subprocess.run([cli, "import", tmp_path, "-o", graph], check=True)
     onnx.checker.check_model(str(graph))

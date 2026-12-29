@@ -90,7 +90,6 @@ pub use voxtral::{
     import_voxtral_realtime_projector_checkpoint, import_voxtral_realtime_stem_checkpoint,
     import_voxtral_realtime_text_checkpoint, import_voxtral_text_checkpoint,
 };
-pub use weathernext2::{WeatherForecast, import_weathernext2_checkpoint};
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;

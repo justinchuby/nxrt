@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md), especially Rule 7.
 
 ## Owns
-- Validate WeatherNext 2 geometry, channel layouts and graph roles, and declare the normalized forecast step.
+- Select export graphs from checkpoint configuration and supply task-specific workflow metadata.
 - Resolve decoder export token IDs from the local configuration and delegate workflow construction to Mobius.
 - Resolve explicitly supported local Transformers configuration and SafeTensors tensor roles into source-neutral Mobius declarations.
 - Admit app-selected architecture/config revisions and validate their returned bindings against the same SafeTensors index as the built-in frontend.

@@ -1,6 +1,12 @@
 # onnx-transformers-importer
 
-Use `import_weathernext2_checkpoint` for a normalized FP32 forecast step. See the [WeatherNext 2 example](../../examples/weathernext2/) for the four inputs, historical sample and video renderer.
+Use `nxrt import ./checkpoint -o ./checkpoint/model.onnx` to export a
+supported local checkpoint. The Rust entry point `import_for_export` reads
+`model_type` from `config.json` and selects the registered graph builder.
+Supply an artifact name to include workflow metadata for the graph.
+See the [examples](../../examples/) for input preparation and inference.
+
+## Causal decoders
 
 Build a portable ONNX opset-29 decoder from a **local** Transformers
 `ApertusForCausalLM`, `ArceeForCausalLM`, `BloomForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`,

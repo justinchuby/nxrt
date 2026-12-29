@@ -1,6 +1,6 @@
 # Examples
 
-## WeatherNext 2
+## Weather forecasting
 
 [Run a forecast and render a wind map](weathernext2/) using an imported graph and the Native CPU session.
 
