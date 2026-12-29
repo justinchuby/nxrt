@@ -26888,13 +26888,19 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
 
     // FP32 activations and narrow filters. Exercise both sides of the
     // tile boundary, the outer halo and partial channel blocks.
-    for (dtype, pad, ic, oc) in [DataType::BFloat16, DataType::Float16]
+    for (dtype, pad, ic, oc, stride) in [DataType::BFloat16, DataType::Float16]
         .into_iter()
-        .flat_map(|dt| [(dt, 0usize, 64usize, 64usize), (dt, 1, 35, 33)])
+        .flat_map(|dt| {
+            [
+                (dt, 0usize, 64usize, 64usize, 1usize),
+                (dt, 1, 35, 33, 1),
+                (dt, 1, 35, 33, 2),
+            ]
+        })
     {
         let (kd, kh, kw) = (3usize, 3usize, 3usize);
-        let (id, ih, iw) = (3usize, 4usize, 66 - 2 * pad);
-        let (od, oh, ow) = (1usize, 2usize, 64usize);
+        let (id, ih, iw) = (3usize, 4usize, if stride == 2 { 69 } else { 66 - 2 * pad });
+        let (od, oh, ow) = (1usize, 2usize, (iw + 2 * pad - kw) / stride + 1);
         let x_vals: Vec<f32> = (0..(ic * id * ih * iw))
             .map(|i| (((i * 29 + 7) % 61) as f32 - 30.0) * 0.05)
             .collect();
@@ -26945,6 +26951,8 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
             "pads".into(),
             Attribute::Ints(vec![0, 0, pad as i64, 0, 0, pad as i64]),
         );
+        conv.attributes
+            .insert("strides".into(), Attribute::Ints(vec![1, 1, stride as i64]));
         g.insert_node(conv);
         let mut session = InferenceSession::builder()
             .model_graph(g, Arc::new(Default::default()))
@@ -26962,8 +26970,9 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
                             for fd in 0..kd {
                                 for fh in 0..kh {
                                     for fw in 0..kw {
-                                        let Some(ix) =
-                                            (w_i + fw).checked_sub(pad).filter(|&ix| ix < iw)
+                                        let Some(ix) = (w_i * stride + fw)
+                                            .checked_sub(pad)
+                                            .filter(|&ix| ix < iw)
                                         else {
                                             continue;
                                         };
