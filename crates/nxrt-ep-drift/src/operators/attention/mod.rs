@@ -381,6 +381,34 @@ impl AttentionSpec {
                     value_layout,
                 )?
             }
+        } else if metal_subgroup
+            && batch > 1
+            && mask.is_none()
+            && right.is_none()
+            && past == 0
+            && !self.present
+            && flat_key.is_none()
+            && flat_value.is_none()
+            && window <= 0
+            && f32::from_bits(softcap as u32) == 0.
+            && scalar == 0
+            && queries >= 1024
+            && queries % 2 == 0
+            && (1024..=4096).contains(&keys)
+            && keys % 4 == 0
+            && depth % 4 == 0
+            && depth <= 128
+            && vd % 4 == 0
+            && vd <= 64
+            && builder.supports_x_workgroup(128)?
+        {
+            lowering::dense_row_attention(
+                builder,
+                &query,
+                &key,
+                &value,
+                f32::from_bits(scale as u32),
+            )?
         } else if flash_prefill {
             let mask_info = mask.as_ref().map(|m| {
                 (
