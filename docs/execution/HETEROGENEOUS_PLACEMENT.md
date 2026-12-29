@@ -321,9 +321,10 @@ for additional accelerators. CPU-only and exclusive-provider sessions still
 use a single provider. An exclusive Host plugin must cover every node the
 executor does not own before any of its offers are compiled.
 
-When the selected executor prepares a candidate, it checks source structure
-and ownership of model-local function calls before provider passes. A provider
-may replace an ordinary source operation for which it has no standalone kernel.
+The selected executor checks source structure before provider passes.
+A provider may replace an ordinary operation or a model-local function call
+even if it has no standalone kernel for the original node. The executor
+can expand remaining portable calls within the model's load limits.
 After private preparation, EPContext restoration and function expansion, the
 executor checks the remaining kernels using the prepared graph's input
 metadata. Graph claims own their private bodies. An ordered candidate that

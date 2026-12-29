@@ -420,20 +420,20 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         assert!(error.to_string().contains("Cast"), "{error}");
         let before = ORDERED_REGION_DISCOVERY_CALLS.get();
         let device_attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
-        let result = with_fallback(&graph, fallback.clone(), &limits);
+        // Unlike the implicit CPU above, the caller explicitly authorized
+        // this provider. It can compile a region or expand the portable call.
+        let mut session = with_fallback(&graph, fallback.clone(), &limits).unwrap();
         if expected_to_compile {
-            let mut session = result.unwrap();
             assert_host_owner(&session.routing().unwrap().program.plan, EpId(2));
-            assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
-            assert_eq!(
-                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-                [-0., -1., -5., -80.]
-            );
         } else {
-            assert!(
-                matches!(result, Err(SessionError::UnsupportedOp { op_type, .. }) if op_type == "OuterFusedAddRelu")
-            );
+            assert!(Arc::ptr_eq(session.single().unwrap().provider(), &fallback));
+            assert_eq!(op_count(session.graph(), "OuterFusedAddRelu"), 0);
         }
+        assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0., -1., -5., -80.]
+        );
         assert_eq!(ORDERED_REGION_DISCOVERY_CALLS.get(), before);
         assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), device_attempts);
     }

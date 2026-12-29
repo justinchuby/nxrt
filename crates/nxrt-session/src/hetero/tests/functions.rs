@@ -1527,3 +1527,78 @@ fn closed_host_regions_reject_malformed_calls_and_decline_graph_bodies() {
         assert!(offers.offers().is_empty());
     }
 }
+
+#[test]
+fn whole_region_legalizes_local_calls_before_kernel_admission() {
+    let source = kept_fused_add_relu_graph(true);
+    let x = Tensor::from_f32(&[4], &[2., 4., -2., 5.]).unwrap();
+    let expected = reference(&primitive_add_relu_graph(), &[("x", &x)]);
+    for probe in [true, false] {
+        for ordered in [false, true] {
+            let mut provider = AcceleratorEp::new(vec!["Add", "Relu"]);
+            provider.probe_kernels = probe;
+            let provider: Arc<dyn ExecutionProvider> = Arc::new(provider);
+            let mut session = if ordered {
+                crate::session_build::build_ordered_with_mode(
+                    source.clone(),
+                    weights(),
+                    crate::ExecutionProviderOrder::new(provider.clone()).then(cpu_slot(1).provider),
+                    false,
+                    false,
+                    None,
+                    None,
+                    &OnnxLoadLimits::default(),
+                )
+            } else {
+                crate::session_build::build_with_mode(
+                    source.clone(),
+                    weights(),
+                    provider.clone(),
+                    false,
+                    false,
+                    None,
+                    None,
+                    &OnnxLoadLimits::default(),
+                )
+            }
+            .unwrap_or_else(|e| panic!("ordered={ordered} probe={probe}: {e}"));
+            assert!(
+                Arc::ptr_eq(session.single().unwrap().provider(), &provider),
+                "a portable local function must not force fallback (ordered={ordered}, probe={probe})"
+            );
+            assert_eq!(op_count(session.graph(), "Add"), 1);
+            assert_eq!(op_count(session.graph(), "Relu"), 1);
+            assert_byte_identical(&session.run(&[("x", &x)]).unwrap(), &expected);
+        }
+    }
+}
+
+#[test]
+fn whole_region_preserves_expansion_budget_for_portable_calls() {
+    let limits = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..OnnxLoadLimits::default()
+    };
+    let error = crate::session_build::build_with_mode(
+        kept_fused_add_relu_graph(true),
+        weights(),
+        Arc::new(AcceleratorEp::new(vec!["Add", "Relu"])),
+        false,
+        false,
+        None,
+        None,
+        &limits,
+    )
+    .err()
+    .expect("the expanded body exceeds one node");
+    assert!(
+        matches!(
+            &error,
+            SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            })
+        ),
+        "{error}"
+    );
+}

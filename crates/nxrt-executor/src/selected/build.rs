@@ -118,7 +118,7 @@ pub(super) fn validate_if_branch_outputs(graph: &Graph, node: &Node) -> Result<(
     Ok(())
 }
 
-pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
+fn validate_source_structure(graph: &Graph, provider: &str) -> Result<()> {
     // ONNX control-flow formals receive actual node inputs. In modern IR
     // they cannot also have initializer defaults; lexical captures are
     // separate values and remain supported. Custom graph attributes retain
@@ -143,38 +143,47 @@ pub(super) fn validate_control_flow_signatures(graph: &Graph) -> Result<()> {
             });
         }
     }
-    for (_, node) in graph.nodes().iter() {
+    // Preserve the operator and node identity before passes inspect malformed IR.
+    let has_zero_import = graph.opset_imports().values().any(|&version| version == 0);
+    for (id, node) in graph.nodes().iter() {
+        if has_zero_import && graph.effective_opset(node) == Some(0) {
+            return Err(RuntimeError::unsupported_op(
+                node,
+                id,
+                0,
+                provider,
+                "opset 0 is invalid. Declare a positive opset version",
+            ));
+        }
+        if let Some(output) = node.output_values().find(|&v| graph.try_value(v).is_none()) {
+            return Err(RuntimeError::unsupported_op(
+                node,
+                id,
+                graph.effective_opset(node).unwrap_or(0),
+                provider,
+                format!(
+                    "output value #{} is missing. Define the value before creating a session",
+                    output.0
+                ),
+            ));
+        }
         if node.op_type == "If" && matches!(node.domain(), "" | "ai.onnx") {
             validate_if_branch_outputs(graph, node)?;
         }
     }
     for subgraph in graph.subgraphs().values() {
-        validate_control_flow_signatures(subgraph)?;
+        validate_source_structure(subgraph, provider)?;
     }
     Ok(())
 }
 
 pub(super) enum Coverage {
-    SourceDeclarations,
     Prepared,
     Factories {
         artifact_config: ArtifactScope,
         probe: FactoryProbe,
         issues: Vec<ExecutionProviderDecline>,
     },
-}
-
-// A malformed source must keep its operator diagnostic even when a debug
-// pass would first report an invalid opset or dangling output. A model-local
-// call also needs a retention decision before function expansion.
-fn needs_source_diagnostics(graph: &Graph) -> bool {
-    !graph.model_functions.is_empty()
-        || graph.opset_imports().values().any(|&version| version == 0)
-        || graph
-            .nodes()
-            .values()
-            .any(|node| node.output_values().any(|id| graph.try_value(id).is_none()))
-        || graph.subgraphs().values().any(needs_source_diagnostics)
 }
 
 type WorkspaceDecisions = SmallVec<(NodeId, nxrt_ep_api::WorkspacePlanning), 4>;
@@ -226,15 +235,7 @@ impl Coverage {
             leaves,
             workspace: WorkspaceDecisions::new(),
         };
-        let prepared = !matches!(self, Self::SourceDeclarations);
-        let claims = self.visit(
-            graph,
-            graph,
-            ep,
-            ordered_probe,
-            "graph",
-            prepared.then_some(&mut probes),
-        )?;
+        let claims = self.visit(graph, graph, ep, ordered_probe, "graph", Some(&mut probes))?;
         if let Self::Factories { issues, .. } = self
             && !issues.is_empty()
         {
@@ -311,43 +312,8 @@ impl Coverage {
                 continue;
             }
             let opset = effective_opset(opset_graph, node);
-            let function = if matches!(self, Self::SourceDeclarations) {
-                let key = nxrt_ir::ModelFunctionKey::from_node(node);
-                let function = graph
-                    .model_functions
-                    .get(&key)
-                    .or_else(|| opset_graph.model_functions.get(&key));
-                if function.is_none()
-                    && opset != 0
-                    && node.output_values().all(|id| graph.try_value(id).is_some())
-                {
-                    continue;
-                }
-                function
-            } else {
-                None
-            };
             let (shapes, input_dtypes, layouts) =
                 nxrt_ep_api::capability::node_capability_inputs(graph, node);
-            if function.is_some_and(|function| {
-                let has_local_calls = nxrt_ir::function_has_local_calls(
-                    &function.declaration,
-                    |domain, name, overload| {
-                        let key = nxrt_ir::ModelFunctionKey::new(domain, name, overload);
-                        graph.model_functions.contains_key(&key)
-                            || opset_graph.model_functions.contains_key(&key)
-                    },
-                );
-                ep.retains_model_function(
-                    node,
-                    opset,
-                    &input_dtypes,
-                    &function.declaration,
-                    has_local_calls,
-                )
-            }) {
-                continue;
-            }
             match ep.supports_op(node, opset, &shapes, &input_dtypes, &layouts) {
                 KernelMatch::Supported {
                     workspace_planning, ..
