@@ -1678,6 +1678,89 @@ fn check_qwen(qwen3: bool, qwen3_bias: bool) {
 }
 
 #[test]
+fn tiny_jev_reuses_qwen_hidden_rows_without_a_language_head() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = oracle::qwen(true, false);
+    let mut config = qwen_config(true, false);
+    config["model_type"] = json!("tiny_jev");
+    config["architectures"] = json!(["TinyJevModel"]);
+    config["tie_word_embeddings"] = json!(true);
+    config["cue"] = json!(" - correct?");
+    config["opt_token"] = json!("<opt>");
+    config["temperature"] = json!(0.75);
+    let mut tensors = hf_tensors(&fixture, false, "F32");
+    tensors.retain(|t| t.name != HEAD_KEY);
+    let mut row = vec![0f32; HIDDEN];
+    row[0] = 1.;
+    for (name, shape, values) in [
+        ("head.weight", vec![1, HIDDEN], row),
+        ("head.bias", vec![1], vec![0.25]),
+    ] {
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape,
+            bytes: values.into_iter().flat_map(f32::to_le_bytes).collect(),
+            dtype: "F32",
+        });
+    }
+    write_checkpoint(root.path(), &config, &tensors, false);
+    let import = || {
+        onnx_transformers_importer::import_tiny_jev_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+    };
+    let model = import().unwrap();
+    assert_eq!(
+        model
+            .graph
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.op_type == "Gemm")
+            .count(),
+        7 * LAYERS + 1
+    );
+    let ids = Tensor::from_i64(&[1, 3], &[1, 3, 2]).unwrap();
+    let reference =
+        fixture.reference_positions(&[1, 3, 2], &[0, 1, 2], 1., DataType::Float32.to_onnx());
+    let scores: Vec<_> = reference["last_hidden_state"]
+        .chunks_exact(HIDDEN)
+        .map(|h| {
+            let mean = h.iter().sum::<f32>() / HIDDEN as f32;
+            let var = h.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / HIDDEN as f32;
+            ((h[0] - mean) / (var + 1e-5).sqrt() + 0.25) / 0.75
+        })
+        .collect();
+    for mode in ["none", "all"] {
+        let mut session = session(model.graph.clone(), model.weights.clone(), mode);
+        for order in [vec![2, 0], vec![1, 2, 0]] {
+            let positions = Tensor::from_i64(&[1, order.len()], &order).unwrap();
+            let mask =
+                Tensor::from_raw(DataType::Bool, vec![1, order.len()], &vec![1; order.len()])
+                    .unwrap();
+            let result = session
+                .run(&[
+                    ("input_ids", &ids),
+                    ("opt_positions", &positions),
+                    ("opt_mask", &mask),
+                ])
+                .unwrap();
+            let expected: Vec<_> = order.iter().map(|&i| scores[i as usize]).collect();
+            near(&result[0].to_vec_f32(), &expected, "Tiny-Jev cue scores");
+        }
+    }
+    config["cue"] = json!("");
+    fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let err = import().err().expect("reject an empty cue");
+    assert!(format!("{err:#}").contains("nonempty cue"));
+}
+
+#[test]
 fn qwen2_preserves_separate_query_key_value_biases() {
     check_qwen(false, false);
 }

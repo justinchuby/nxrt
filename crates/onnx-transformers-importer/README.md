@@ -2299,23 +2299,32 @@ unpruned keypoint indices. This does not run detection or the matching transform
 
 ## Decision readout
 
-`import_tiny_jev_decision_head_checkpoint` reads the original
+`import_tiny_jev_checkpoint` builds one graph from the original
 [Tiny-Jev](https://huggingface.co/lostargon/Tiny-Jev/tree/62449fb3272d68fb8c8fe8a33082566643a76d0b)
-config and maps the two Float32 scalar head tensors from SafeTensors.
-It does not execute Python or import the Qwen3 backbone. Supply Float32
+configuration and SafeTensors. It keeps the BF16 Qwen3 parameters and FP32
+scalar head. No checkpoint Python runs. Feed one unpadded Int64
+`input_ids [1, tokens]` prompt, Int64 `opt_positions [1, options]` and Bool
+`opt_mask [1, options]`. The only output is Float32 `logits [1, options]`.
+The model computes a full causal pass without a vocabulary projection or
+persistent KV ports. The caller formats the prompt using the returned
+`cue` and `opt_token` with the original tokenizer. Enforce the returned
+`max_sequence_length` and any smaller application limit before running.
+
+`import_tiny_jev_decision_head_checkpoint` maps just the two scalar head
+tensors when a caller already has hidden states. Supply Float32
 `last_hidden_state [batch, tokens, hidden]`, Int64 `opt_positions [batch, options]`
 and Bool `opt_mask [batch, options]`. Use the zero-based index of the final
 cue token immediately before each marker. Each row must have at least one
 valid position. Apply softmax over the last axis of `logits [batch, options]`
 once. Logits already include temperature scaling and masked entries are −∞.
 
-Check the published projection against deterministic hidden states with
+Check both the isolated projection and the complete refund prompt with
 the unmodified config and weights in `NXRT_TINY_JEV_DIR`.
 
 ```sh
 bazelisk test //:onnx-transformers-importer-test-bert_native \
   --test_env=NXRT_TINY_JEV_DIR --test_arg=--ignored \
-  --test_arg=tiny_jev_published_weights_match_scalar_reference
+  --test_arg=tiny_jev_published_
 ```
 
 `import_jev_decision_head_checkpoint` imports a consolidated `JevForDecision`

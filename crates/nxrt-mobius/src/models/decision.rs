@@ -49,6 +49,16 @@ pub(crate) fn build_prefill_positions(
     input_ids: &Value,
     pos_dtype: DataType,
 ) -> Result<(Value, Value, Value)> {
+    let (seq_len_1d, positions) = prefill_positions(op, input_ids, pos_dtype)?;
+    let last_idx_1d = op.onnx("Sub", &[Input::Value(&seq_len_1d), Input::Ints(&[1])], &[])?;
+    Ok((seq_len_1d, last_idx_1d, positions))
+}
+
+pub(super) fn prefill_positions(
+    op: &mut OpBuilder<'_>,
+    input_ids: &Value,
+    pos_dtype: DataType,
+) -> Result<(Value, Value)> {
     let shape = op.onnx("Shape", &[Input::Value(input_ids)], &[])?;
     let seq_len_1d = op.onnx(
         "Slice",
@@ -60,7 +70,6 @@ pub(crate) fn build_prefill_positions(
         ],
         &[],
     )?;
-    let last_idx_1d = op.onnx("Sub", &[Input::Value(&seq_len_1d), Input::Ints(&[1])], &[])?;
     let seq_len_scalar = op.onnx(
         "Squeeze",
         &[Input::Value(&seq_len_1d), Input::Ints(&[0])],
@@ -83,7 +92,7 @@ pub(crate) fn build_prefill_positions(
     } else {
         op.cast(&range_2d, pos_dtype)?
     };
-    Ok((seq_len_1d, last_idx_1d, positions))
+    Ok((seq_len_1d, positions))
 }
 
 /// Emit a zero-filled tensor of static `shape` and `dtype` using `ConstantOfShape`
@@ -334,7 +343,31 @@ impl MarkedScalarDecision {
     /// Each row requires at least one valid zero-based position. Padded
     /// positions are ignored and receive negative infinity before softmax.
     pub fn build(&self, limits: crate::builder::Limits) -> Result<Graph> {
-        use crate::builder::{GraphBuilder, Module};
+        use crate::builder::GraphBuilder;
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let tokens = graph.symbol("tokens")?;
+        let options = graph.symbol("options")?;
+        let hidden = graph.input(
+            "last_hidden_state",
+            DataType::Float32,
+            vec![batch, tokens, self.projection.input_width().into()],
+        )?;
+        let positions = graph.input("opt_positions", DataType::Int64, vec![batch, options])?;
+        let valid = graph.input("opt_mask", DataType::Bool, vec![batch, options])?;
+        let logits = self.forward(&mut graph.ops(), &hidden, &positions, &valid)?;
+        graph.output("logits", &logits)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: &Value,
+        positions: &Value,
+        valid: &Value,
+    ) -> Result<Value> {
+        use crate::builder::Module;
         use crate::nn::LayerNorm;
         if self.projection.output_width() != 1 {
             return Err(MobiusError::InvalidArgument(
@@ -347,27 +380,15 @@ impl MarkedScalarDecision {
                 self.temperature
             )));
         }
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let tokens = graph.symbol("tokens")?;
-        let options = graph.symbol("options")?;
-        let hidden = graph.input(
-            "last_hidden_state",
-            DataType::Float32,
-            vec![batch, tokens, self.projection.input_width().into()],
-        )?;
-        let positions = graph.input("opt_positions", DataType::Int64, vec![batch, options])?;
-        let valid = graph.input("opt_mask", DataType::Bool, vec![batch, options])?;
-        let op = &mut graph.ops();
         let safe = op.onnx(
             "Where",
-            &[(&valid).into(), (&positions).into(), Input::I64(0)],
+            &[valid.into(), positions.into(), Input::I64(0)],
             &[],
         )?;
         let indices = op.onnx("Unsqueeze", &[(&safe).into(), Input::Ints(&[-1])], &[])?;
         let selected = op.onnx(
             "GatherND",
-            &[(&hidden).into(), (&indices).into()],
+            &[hidden.into(), (&indices).into()],
             &[("batch_dims", Attribute::Int(1))],
         )?;
         let norm = LayerNorm::without_affine(self.epsilon, DataType::Float32)?;
@@ -382,13 +403,12 @@ impl MarkedScalarDecision {
         let logits = op.onnx(
             "Where",
             &[
-                (&valid).into(),
+                valid.into(),
                 (&scaled).into(),
                 Input::F32(f32::NEG_INFINITY),
             ],
             &[],
         )?;
-        graph.output("logits", &logits)?;
-        graph.finish()
+        Ok(logits)
     }
 }
