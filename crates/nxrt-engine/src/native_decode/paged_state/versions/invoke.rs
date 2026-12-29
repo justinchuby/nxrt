@@ -496,9 +496,16 @@ impl StoredKv for PagedHistory {
     }
 
     fn check_projected_growth(&self, next: KvHistory) -> Result<()> {
-        // Both a full import and a verified extension must write at least
-        // one private page. Only complete, unchanged pages can be shared.
         let loan = self.store.read().map_err(failure)?;
+        // No new page is necessary if the result preserves this partial
+        // tail and the same space remains free at publication.
+        let spare = loan
+            .cache()
+            .row_tail_capacity(self.sequence)
+            .map_err(failure)?;
+        if next.length.saturating_sub(self.length) <= spare {
+            return Ok(());
+        }
         loan.cache().page_table.check_hot_page_budget().map_err(|error| failure(
             anyhow::Error::new(error).context(format!(
                 "cannot retain projected KV growth from {} to {} rows, release a page or raise the pool budget",
@@ -508,8 +515,6 @@ impl StoredKv for PagedHistory {
     }
 
     fn try_extend(&self, projection: ProjectedKv<'_>) -> Result<Option<Box<dyn StoredKv>>> {
-        // A partial last page would need a private copy anyway. Rebuild it
-        // from the result and compare only the complete pages we can keep.
         let size = self
             .store
             .read()
@@ -517,25 +522,34 @@ impl StoredKv for PagedHistory {
             .cache()
             .page_table
             .page_size();
-        let Some(prefix) = std::num::NonZeroUsize::new(self.length - self.length % size) else {
+        let full = self.length - self.length % size;
+        let Some((mut prefix, h, pair)) = projection.verified_prefix_or(self.length, full)? else {
             return Ok(None);
         };
-        let Some((h, pair)) = projection.verified_prefix(prefix.get())? else {
+        if prefix == 0 {
             return Ok(None);
-        };
+        }
         let (Some(k), Some(v)) = (pair[0].try_as_slice_f32(), pair[1].try_as_slice_f32()) else {
             return Ok(None);
         };
         let mut loan = self.store.write().map_err(failure)?;
         let cache = loan.cache();
         check(cache, h).map_err(failure)?;
+        // An occupied tail can be rebuilt directly from the result. Avoid
+        // copying a whole page just to overwrite its new rows.
+        if prefix > full && cache.row_tail_capacity(self.sequence).map_err(failure)? == 0 {
+            if full == 0 {
+                return Ok(None);
+            }
+            prefix = full;
+        }
         cache
-            .validate_attention_cut(self.sequence, prefix.get(), 0, 0)
+            .validate_attention_cut(self.sequence, prefix, 0, 0)
             .map_err(failure)?;
-        let child = Candidate::fork(cache, self.sequence, prefix.get()).map_err(failure)?;
+        let child = Candidate::fork(cache, self.sequence, prefix).map_err(failure)?;
         let seq = child.sequence();
         RowScratch::default()
-            .append(child.cache, seq, h, [k, v], prefix.get())
+            .append(child.cache, seq, h, [k, v], prefix)
             .map_err(failure)?;
         Ok(Some(Box::new(PagedHistory {
             store: self.store.clone(),

@@ -145,11 +145,12 @@ bazel-bin/_nxrt-engine-test-state_kv_pages --ignored --exact \
 ```
 
 The [bounded pool test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
-`projected_chunks_keep_full_pages_and_rebuild_only_the_tail` starts with
-two or three rows and one free two-row page. A five-row result exhausts
-the pool after staging private data. A four-row retry fits while the
-parent stays pinned. Both heads and unequal K/V widths match dense
-execution, and dropping both branches releases every page.
+`projected_chunks_reuse_verified_rows_and_retry_after_pressure` starts
+with two or three rows and one free two-row page. Five rows in the
+first case and seven in the second exhaust the pool. Appending two
+rows on retry fits while the parent stays pinned. Both heads and unequal
+K/V widths match dense execution. Holding the result blocks another
+writer. Dropping it allows an exact retry.
 
 The [imported Attention tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/extents.rs)
 read three keys with one causal query. Signed Shape slices and Gather indices
@@ -158,15 +159,22 @@ share a private extent. An overridable index, a different source or a public
 intermediate prevents this whole-region optimization.
 
 The [32K tensor fallback test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
-keeps the parent pinned during each append. With 16 rows per page the
-pool records one page allocation at each length. This counts physical
-KV pages only. The projected graph still receives full Host tensors.
+keeps the parent pinned during each append. With 16 rows per page an
+unchanged result prefix allows the first writer to fill a spare row.
+The projected graph still receives full Host tensors. The counts below
+cover physical KV pages with the parent and first successor alive.
 
-|Prior rows|Shared pages|Live pages with both versions|Rows written to the new page|
+|Prior rows|Shared pages|Live pages|New page checkouts|
 |---:|---:|---:|---:|
-|32,767|2,047|2,049|16|
+|32,767|2,048|2,048|0|
 |32,768|2,048|2,049|1|
-|32,769|2,048|2,050|2|
+|32,769|2,049|2,049|0|
+
+At 32,767 and 32,769 rows a second writer from the same parent checks
+out one page and fills it directly from the projected result. The page
+copy counter stays at zero. Inspect the first child's K/V after the
+second write to detect accidental aliasing. See the
+[reproduction commands](../../genai/WORKFLOW_CHECKPOINTS.md#check-whether-tensor-fallback-can-reuse-a-page).
 
 ## Import baselines on the same host
 
@@ -814,10 +822,12 @@ This check covers mixed execution only.
 
 The [mixed workflow](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 saves the first CPU turn, closes the producer and relocates the ZIP. Restore
-two independent heads in a two-page pool. A private append cannot fit.
-Check both K/V pairs, both recurrent fields and both turn numbers after
-refusal. Drop the peer, retry, serialize the second turn, then release the
-projected session and all its pages. Restore into a fresh CPU row executor.
+two independent heads in a two-page pool. Fork the first head and fill
+its spare row. Keep that child pinned. A conflicting append from the
+original head cannot fit. Check both K/V pairs, both recurrent fields
+and both turn numbers after refusal. Drop the peer, retry, verify the
+longer child remains unchanged and serialize the second turn. Release
+the projected session and all its pages. Restore into a fresh CPU row executor.
 Compare both slots at turns two and three and the next output against a
 separate dense CPU run. Check that the last call borrowed paged rows.
 
@@ -833,21 +843,20 @@ NXRT_DRIFT_COMPILE_PARTITION=1 NXRT_DRIFT_METAL_TIMING=1 \
   --test-threads=1 --nocapture
 ```
 
-Require one passing test and one `drift-metal inputs=` record for the
-successful retry. On M5 Ultra the same refusal and retry produced two
-Metal runs before the budget check and one afterwards. Each run reported
-40 Host input bytes and 56 direct output bytes. The CPU storage probe
-`invoke::impossible_projection_never_exports_the_history` separately
-checks zero additional exports or imports on refusal. These are logical
-payloads for a synthetic FP32 stage. KV storage stays on the Host.
+Require one passing test. Check for Metal dispatch on the fork and on
+the successful retry, with no dispatch for the refused step. The CPU
+storage probe `invoke::impossible_projection_never_exports_the_history`
+separately checks zero additional exports or imports on refusal.
+KV storage stays on the Host.
 
 #### Resume an active package without a checkpoint file
 
 The [live resume test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 starts on CPU in a directory and resumes from a separate load of the ZIP.
 Sharing the slot owners and processor allocation scope costs zero logical
-payload bytes at the first move. Pin the original branch and verify a
-private second page after the next call. When moving back, refuse a 55 B
+payload bytes at the first move. Pin the original branch and verify
+both versions share a page after the next append. When moving back,
+refuse a 55 B
 budget for 32 B of KV, 16 B of recurrent fields and 8 B of retained output.
 Fill the receiving page pool and fail the last import with a 56 B budget.
 Check the original state and retry on a fresh CPU row store. Compare turns,

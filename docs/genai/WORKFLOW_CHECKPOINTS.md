@@ -521,8 +521,8 @@ banks or pools never count as shared.
 
 Use `open(package, ManagedKvStorage::Paged)` from [step 2](#2-open-the-package).
 For a bare graph, bind a `PagedKvStore` through `KvOwner::with_store`.
-Tail reuse is automatic when the execution provider appends logical
-rows directly. You do not need to change the graph or the package.
+Tail reuse is automatic for direct row appends and for tensor results
+with an unchanged prefix. You do not need to change the graph or the package.
 
 ```text
 Parent, length 5       [1 2] [3 4] [5 ·]
@@ -553,8 +553,37 @@ Expect three passes. The [32K checks](../../crates/nxrt-engine/tests/state_kv_pa
 cover a single growing history and eight distinct branches from a
 32,767-row prefix. The [one-page check](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
 keeps a longer child live, observes refusal, then drops it and retries.
-Tensor fallback can still allocate a replacement for a partial page.
-See the [page counts](../validation/state-kv/README.md) for both paths.
+
+#### Check whether tensor fallback can reuse a page
+
+For a bare graph, `session.has_tensor_projection()` tells you whether
+the session has prepared full-history tensor execution. A session can
+keep that plan for wider inputs and still run direct rows on other calls.
+With a tensor projection the provider receives full Host tensors. Allow
+Host staging space for them even when the KV pool needs no extra page.
+The store compares the returned keys and values bit for bit. If the old
+tail changed or a sibling already filled it, the store must rebuild that
+page. If earlier complete pages changed, allow space for the whole result.
+
+For example, restore a one-row checkpoint into a single two-row page.
+The next step can fit. Keep that two-row child and another write from
+the checkpoint needs a second page. Drop the child before retrying if
+you no longer need it. A page refusal leaves the checkpoint usable.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=projected_tail_rechecks_occupied_rows_before_export \
+  --test_arg=projected_chunks_reuse_verified_rows_and_retry_after_pressure \
+  --test_arg=tensor_fallback_keeps_all_full_pages_across_32k \
+  --test_arg=mixed_checkpoint_survives_projection_pressure_and_returns_to_rows \
+  --test_output=all --nocache_test_results
+```
+
+Expect four passes. The last case restores a package with both KV and
+recurrent state and retries a refused turn after freeing a page.
+See the [page counts](../validation/state-kv/README.md#two-sessions-from-one-opaque-package)
+and [recovery checks](../validation/state-kv/README.md#mixed-checkpoint-recovery-under-page-pressure).
 
 #### Inspect one group or the whole opaque state
 

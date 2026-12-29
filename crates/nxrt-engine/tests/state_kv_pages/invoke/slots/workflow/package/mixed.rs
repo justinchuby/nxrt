@@ -1659,7 +1659,13 @@ fn round_trip_under_pressure(providers: ExecutionProviderOrder) -> anyhow::Resul
     let peer = projected.read_checkpoint(digest, &mut first.as_slice(), limits)?;
     assert_eq!(pages.live_page_counts()?, (2, 0));
 
-    // Both tails are pinned. Reject before staging the projection.
+    // The first writer can fill the free row without another page.
+    // Keep it pinned so the next writer really needs a private tail.
+    let mut longer = projected.fork(&head)?;
+    let other = [8., -1.];
+    let advanced = projected.run_tensors(&mut longer, feeds(other)?)?;
+    close(&advanced["result"].to_vec_f32()?, second(other));
+    assert_eq!(pages.live_page_counts()?, (2, 1));
     let x = [3., 4.];
     let failure = projected
         .run_tensors(&mut head, feeds(x)?)
@@ -1669,7 +1675,7 @@ fn round_trip_under_pressure(providers: ExecutionProviderOrder) -> anyhow::Resul
         format!("{failure:#}").contains("release a page"),
         "{failure:#}"
     );
-    assert_eq!(pages.live_page_counts()?, (2, 0));
+    assert_eq!(pages.live_page_counts()?, (2, 1));
     for old in [&head, &peer] {
         assert_eq!(old.turn(), 1);
         for (_, value) in old.export_fields("carry")? {
@@ -1683,6 +1689,12 @@ fn round_trip_under_pressure(providers: ExecutionProviderOrder) -> anyhow::Resul
     let output = projected.run_tensors(&mut head, feeds(x)?)?;
     close(&output["result"].to_vec_f32()?, second(x));
     assert_eq!(head.turn(), 2);
+    assert_eq!(pages.live_page_counts()?, (2, 0));
+    assert_eq!(
+        longer.export_kv("history")?[1].to_vec_f32(),
+        [1., 2., other[0], other[1]]
+    );
+    drop((advanced, longer));
     let mut saved = Vec::new();
     projected.write_checkpoint(&projected.checkpoint(&head)?, digest, &mut saved, limits)?;
     drop((output, head, projected));
