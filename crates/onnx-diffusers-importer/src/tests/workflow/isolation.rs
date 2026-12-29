@@ -238,6 +238,26 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
             let mut bound = open_engine(&keyed(format))?;
             for text in [&mut primary, &mut bound] {
                 let edited = render(text, Default)?;
+                let latent = || -> Result<_> {
+                    let mut req = request(Default)?;
+                    req.inputs.remove("source_image");
+                    let [b, _, h, w] = dimensions(Default);
+                    Ok(req.with_input(
+                        "source_latent",
+                        Tensor::from_slice_f32(
+                            &vec![0.; (b * h * w) as usize],
+                            &[b, 4, h / 2, w / 2],
+                        )?,
+                    ))
+                };
+                let a = text.run_named_pipeline_outputs(Some("latent2image"), latent()?)?;
+                assert_eq!(a.aggregate("image").unwrap().shape(), dimensions(Default));
+                assert_eq!(render(text, Default)?, edited);
+                let b = text.run_named_pipeline_outputs(Some("latent2image"), latent()?)?;
+                assert_eq!(
+                    a.aggregate("image").unwrap().to_vec_f32()?,
+                    b.aggregate("image").unwrap().to_vec_f32()?
+                );
                 for case in [Default, Resized, Default] {
                     let actual = text.run_named_pipeline_outputs(
                         Some("text2image"),

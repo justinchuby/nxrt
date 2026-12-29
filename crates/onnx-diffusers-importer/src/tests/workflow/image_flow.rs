@@ -477,11 +477,20 @@ fn flow_text_towers_are_shared_across_steps_and_images() -> Result<()> {
                 latent_dir.path(),
                 build_mode(None, NoiseInput::Edit { strength: 0.25 })?,
             )?;
-            let latent_req = req(2)?.with_input(
-                "source_latent",
-                Tensor::from_slice_f32(&[0.; 96], &[2, 2, 4, 6])?,
+            let latent_req = || -> Result<_> {
+                Ok(req(2)?.with_input(
+                    "source_latent",
+                    Tensor::from_slice_f32(&[0.; 96], &[2, 2, 4, 6])?,
+                ))
+            };
+            let expected = rgb(&mut latent, latent_req()?)?;
+            let actual = edit.run_named_pipeline_outputs(Some("latent2image"), latent_req()?)?;
+            assert_eq!(actual.aggregate("image").unwrap().to_vec_f32()?, expected);
+            assert!(
+                edit.run_named_pipeline_outputs(Some("latent2image"), source()?)
+                    .is_err()
             );
-            rgb(&mut latent, latent_req)?;
+            assert_eq!(rgb(&mut edit, source()?)?, edited);
             assert_eq!(latent.component_invocations()["transformer"], 1);
         } else {
             assert!(build_mode(None, mode).is_err());

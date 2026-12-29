@@ -96,8 +96,8 @@ pub(super) fn latent_contract(latent: &[usize; 4], batch: ImageBatch) -> Result<
     Ok(port)
 }
 
-/// The edit and text programs have different input contracts but draw
-/// through one component. Only the edit program derives geometry from a source.
+/// All programs draw through one component. Each edit derives geometry
+/// from its own source before selecting or allocating noise.
 pub(super) fn spatial_requests(
     base: WorkflowBuilder,
     options: &TokenPipelineOptions,
@@ -105,7 +105,7 @@ pub(super) fn spatial_requests(
     profile: ImageGeometry,
     text_grid: impl FnOnce() -> Result<nxrt_mobius::models::diffusion::policy::schedule::Grid>,
     stages: &mut Vec<Stage>,
-) -> Result<(WorkflowBuilder, Option<WorkflowBuilder>)> {
+) -> Result<ImageRequests> {
     let limits = options.graph_limits;
     let source = options.noise.edit().map(|(source, _)| source);
     let sibling = if source.is_some() {
@@ -120,9 +120,25 @@ pub(super) fn spatial_requests(
     } else {
         None
     };
+    let latent_request = if matches!(source, Some(EditSource::Rgb)) {
+        Some(spatial(
+            base.clone(),
+            limits,
+            latent,
+            profile,
+            Some(EditSource::Latent),
+            stages,
+        )?)
+    } else {
+        None
+    };
     let request = spatial(base, limits, latent, profile, source, stages)?;
     stages.push(Stage::policy("draw_noise", profile.draw(limits)?));
-    Ok((request, sibling))
+    Ok(ImageRequests {
+        primary: request,
+        text: sibling,
+        latent: latent_request,
+    })
 }
 
 pub(super) fn spatial(
@@ -202,7 +218,11 @@ pub(super) fn spatial(
                 ],
             ),
         };
-        let stage = Stage::policy("source_geometry", profile.source_geometry(limits, source)?);
+        let geometry = match source {
+            EditSource::Rgb => "source_geometry",
+            EditSource::Latent => "latent_geometry",
+        };
+        let stage = Stage::policy(geometry, profile.source_geometry(limits, source)?);
         inputs.insert("source".into(), name.into());
         wf = wf
             .application_input(name, name, spatial_contract(&dims, "source", true)?)

@@ -337,8 +337,15 @@ Use `NoiseInput::ImageEdit { strength: 0.6 }` for an FP32 `source_image`
 in [0,1] with shape [batch,3,height,width] at the decoded resolution.
 Supply a `seed` or independent `noise` at latent resolution. The workflow normalizes
 the input and uses the deterministic VAE posterior mean. Both directions
-share the admitted original VAE files. Text-only generation omits the encoder.
+share the admitted original VAE files.
 
+An RGB edit export also declares `latent2image` and `text2image` in the
+same package. All three workflows use the same component registry and
+weights. Both named workflows skip the VAE encoder. For `latent2image`,
+pass `source_latent` in scheduler coordinates as described below.
+The CLI reads it from a SafeTensors file with a tensor named `source_latent`.
+Select `text2image` to omit the source and strength. Use the latent-only
+export below when the source snapshot has no encoder weights.
 
 Use `NoiseInput::Edit { strength: 0.6 }` with DDIM, skipped-PRK PNDM, discrete Euler, or flow
 matching. DDIM supports leading and linspace spacing. It rounds linspace
@@ -908,8 +915,8 @@ positions once per request, before denoising.
 Each request can enable guidance with `--guidance-scale` above 1, even if
 the flag was omitted at import. Values at or below 1 encode and denoise
 only the positive prompt. Use `--edit-strength` when exporting a
-`StableDiffusion3Pipeline` snapshot to include RGB editing and a shared
-`text2image` workflow. Both accept a seed or explicit noise and runtime
+`StableDiffusion3Pipeline` snapshot to include RGB editing, `latent2image` and
+`text2image`. All three accept a seed or explicit noise and runtime
 `steps`. Editing uses the VAE posterior mean and the shifted training
 endpoints of the original scheduler. See [editing](#editing-rgb-or-an-existing-latent).
 

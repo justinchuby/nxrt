@@ -32,6 +32,7 @@ pub enum NoiseInput {
     /// Seed or supplied noise and a clean, scaled NCHW source_latent in scheduler space.
     Edit { strength: f64 },
     /// Also exposes the source-free `text2image` workflow.
+    /// Also exposes latent editing through `latent2image`.
     /// FP32 source_image in [0,1] and a seed or supplied noise. Use the VAE posterior mode.
     ImageEdit { strength: f64 },
     /// A request-local UINT32[6] Philox stream. One normal draw covers the batch.
@@ -668,7 +669,7 @@ fn assemble(
     stages.extend(checker);
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
-    let (request, mut text_request) = if let Some(profile) = profile {
+    let requests = if let Some(profile) = profile {
         let wf = flow_text_inputs(
             WorkflowBuilder::new(),
             &o,
@@ -688,21 +689,28 @@ fn assemble(
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
         let wf = flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?;
         stages.push(noise);
-        (wf, None)
+        ImageRequests {
+            primary: wf,
+            text: None,
+            latent: None,
+        }
     };
-    let mut request = scheduled(
-        request,
-        o.steps,
-        &grid,
-        profile,
-        edit.map(|(_, value)| value),
-        "sampling_grid",
-    )?;
+    let mut requests = requests.map_primary_and_latent(|request| {
+        scheduled(
+            request,
+            o.steps,
+            &grid,
+            profile,
+            edit.map(|(_, value)| value),
+            "sampling_grid",
+        )
+    })?;
     if let Some(scale) = o.guidance_scale {
-        request = guidance_control(request, scale)?;
+        requests = requests.map_primary_and_latent(|request| guidance_control(request, scale))?;
     }
     if let Some(scale) = text_guidance {
-        text_request = text_request
+        requests.text = requests
+            .text
             .map(|text| guidance_control(text, scale))
             .transpose()?;
     }
@@ -799,16 +807,16 @@ fn assemble(
     };
     body.push(solve(base, estimate));
     if let Some(capacity) = frame_limit.filter(|_| dynamic_rows) {
-        request = select_output_frames(request, &mut stages, limits, capacity)?;
+        requests.primary = select_output_frames(requests.primary, &mut stages, limits, capacity)?;
     }
     // Append the common prompt steps after validation and before VAE encoding.
     for step in conditioned.steps {
-        text_request = text_request.map(|wf| wf.step(step.clone()));
-        request = request.step(step);
+        requests.text = requests.text.map(|wf| wf.step(step.clone()));
+        requests = requests.step_primary_and_latent(step);
     }
     if edit.is_some() {
-        request = edit_initialization(
-            request,
+        requests = edit_initialization(
+            requests,
             &mut stages,
             limits,
             latent,
@@ -828,12 +836,12 @@ fn assemble(
             }
             invoke("pack", feeds, packed_outputs)
         };
-        request = request.step(pack(if edit.is_some() {
+        requests = requests.step_primary_and_latent(pack(if edit.is_some() {
             "noised"
         } else {
             "initial_noise"
         }));
-        text_request = text_request.map(|wf| wf.step(pack("initial_noise")));
+        requests.text = requests.text.map(|wf| wf.step(pack("initial_noise")));
     } else {
         stages.push(Stage::policy(
             "initialize",
@@ -844,10 +852,10 @@ fn assemble(
             [("noise", "initial_noise"), ("noise_gain", "sigma")],
             [("mixed", "initial")],
         );
-        if let Some(text) = text_request {
-            text_request = Some(text.step(init));
+        if let Some(text) = requests.text {
+            requests.text = Some(text.step(init));
         } else {
-            request = request.step(init);
+            requests.primary = requests.primary.step(init);
         }
     }
     let (mut workflow, model) = register_stages(workflow, clip, stages)?;
@@ -917,7 +925,7 @@ fn assemble(
     }
     let mut shared = workflow.build()?;
     shared.inputs = conditioned.inputs;
-    let builder = image_programs(shared, request, text_request)?;
+    let builder = image_programs(shared, requests)?;
     let assets = assets.map(|files| PromptAssets {
         files,
         copies: if dynamic_rows { 1 } else { prompt_batch },
@@ -953,13 +961,13 @@ impl EditEncoder {
 }
 
 fn edit_initialization(
-    mut request: WorkflowBuilder,
+    mut requests: ImageRequests,
     stages: &mut Vec<Stage>,
     limits: GraphLimits,
     latent: [usize; 4],
     output: &str,
     encoder: Option<EditEncoder>,
-) -> Result<WorkflowBuilder> {
+) -> Result<ImageRequests> {
     stages.push(Stage::policy(
         "add_noise",
         nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, true)?,
@@ -983,7 +991,8 @@ fn edit_initialization(
                 false,
             )?,
         ]);
-        request = request
+        requests.primary = requests
+            .primary
             .step(invoke(
                 "scale_rgb",
                 [("x", "source_image")],
@@ -1000,7 +1009,7 @@ fn edit_initialization(
                 [("y", "source_latent")],
             ));
     }
-    request = request.step(invoke(
+    requests = requests.step_primary_and_latent(invoke(
         "add_noise",
         [
             ("source", "source_latent"),
@@ -1010,7 +1019,7 @@ fn edit_initialization(
         ],
         [("mixed", output)],
     ));
-    Ok(request)
+    Ok(requests)
 }
 
 struct PromptAssets {
@@ -1076,13 +1085,32 @@ fn finish_image(
     Ok(model.metadata(metadata)?.finish()?)
 }
 
-/// Both entry points execute the same sampler and output checks. Each
-/// request prefix owns only input declarations and steps producing `initial`.
-fn image_programs(
-    mut shared: WorkflowSpec,
-    request: WorkflowBuilder,
-    text_request: Option<WorkflowBuilder>,
-) -> Result<MetadataBuilder> {
+/// RGB and latent editing share the schedule and the entire denoising loop.
+/// Only the RGB prefix runs the encoder. Text generation has its own grid.
+struct ImageRequests {
+    primary: WorkflowBuilder,
+    latent: Option<WorkflowBuilder>,
+    text: Option<WorkflowBuilder>,
+}
+
+impl ImageRequests {
+    fn map_primary_and_latent(
+        mut self,
+        f: impl Fn(WorkflowBuilder) -> Result<WorkflowBuilder>,
+    ) -> Result<Self> {
+        self.primary = f(self.primary)?;
+        self.latent = self.latent.map(f).transpose()?;
+        Ok(self)
+    }
+
+    fn step_primary_and_latent(mut self, step: WorkflowStep) -> Self {
+        self.latent = self.latent.map(|wf| wf.step(step.clone()));
+        self.primary = self.primary.step(step);
+        self
+    }
+}
+
+fn image_programs(mut shared: WorkflowSpec, requests: ImageRequests) -> Result<MetadataBuilder> {
     fn prepend(request: WorkflowBuilder, mut tail: WorkflowSpec) -> Result<WorkflowSpec> {
         let mut prefix = request.build()?;
         for (name, input) in prefix.inputs {
@@ -1096,14 +1124,18 @@ fn image_programs(
         Ok(tail)
     }
     let mut builder = MetadataBuilder::new();
-    if let Some(text) = text_request {
-        const NAME: &str = "text2image";
+    for (name, request) in [
+        ("text2image", requests.text),
+        ("latent2image", requests.latent),
+    ] {
+        let Some(request) = request else { continue };
         let mut sibling = shared.clone();
         sibling.components = Default::default();
-        builder = builder.additional_workflow(NAME, prepend(text, sibling)?);
-        shared.manifest.resident_programs.insert(NAME.into());
+        sibling.manifest.resident_programs.clear();
+        builder = builder.additional_workflow(name, prepend(request, sibling)?);
+        shared.manifest.resident_programs.insert(name.into());
     }
-    Ok(builder.workflow(prepend(request, shared)?))
+    Ok(builder.workflow(prepend(requests.primary, shared)?))
 }
 
 const MAX_TEXT_TOKENS: usize = 1_048_576;

@@ -265,7 +265,7 @@ pub(super) fn assemble(
         max_side,
         time_id_rows: None,
     };
-    let (request, text_request) = noise::spatial_requests(
+    let requests = noise::spatial_requests(
         WorkflowBuilder::new(),
         &o,
         request_shape,
@@ -277,14 +277,16 @@ pub(super) fn assemble(
         Stage::policy("prepare", shape.prepare(limits, guided, f)?),
         Stage::policy("solver", shape.solver(limits, f)?),
     ]);
-    let mut request = scheduled(
-        request,
-        o.steps,
-        &grid,
-        Some(spatial),
-        edit.map(|(_, s)| s),
-        "sampling_grid",
-    )?;
+    let mut requests = requests.map_primary_and_latent(|request| {
+        scheduled(
+            request,
+            o.steps,
+            &grid,
+            Some(spatial),
+            edit.map(|(_, s)| s),
+            "sampling_grid",
+        )
+    })?;
     stages.push(Stage::policy(
         "sampling_grid",
         grid.build_with_geometry(
@@ -419,8 +421,8 @@ pub(super) fn assemble(
         Some(f),
     )?;
     if edit.is_some() {
-        request = edit_initialization(
-            request,
+        requests = edit_initialization(
+            requests,
             &mut stages,
             limits,
             request_shape,
@@ -517,9 +519,5 @@ pub(super) fn assemble(
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
         .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
-    finish_image(
-        model,
-        image_programs(wf.build()?, request, text_request)?,
-        assets,
-    )
+    finish_image(model, image_programs(wf.build()?, requests)?, assets)
 }

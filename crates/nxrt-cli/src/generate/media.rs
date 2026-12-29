@@ -24,6 +24,14 @@ pub(crate) struct MediaArgs {
     /// RGB edit input. Repeat for a batch of equal-sized images.
     #[arg(long, requires = "output", value_name = "PATH")]
     source_image: Vec<PathBuf>,
+    /// Scaled NCHW source_latent in an FP32 SafeTensors file for latent editing.
+    #[arg(
+        long,
+        requires = "output",
+        conflicts_with = "source_image",
+        value_name = "PATH"
+    )]
+    source_latent: Option<PathBuf>,
     /// Edit denoising strength in (0, 1]. Defaults to the package setting.
     #[arg(long, requires = "output")]
     strength: Option<f32>,
@@ -169,22 +177,33 @@ impl MediaArgs {
         if let Some(text) = &self.negative_prompt {
             request = request.with_negative_prompt(text);
         }
-        if let Some(path) = &self.noise {
-            let name = control(spec, None, "noise")?.context("workflow does not accept --noise")?;
-            let noise = nxrt_model_io::read_safetensors_input(
+        for (path, key, flag) in [
+            (&self.noise, "noise", "--noise"),
+            (&self.source_latent, "source_latent", "--source-latent"),
+        ] {
+            let declared = control(spec, None, key)?;
+            let Some(path) = path else {
+                ensure!(
+                    !declared.is_some_and(|name| spec.inputs[name].required),
+                    "workflow requires {flag}"
+                );
+                continue;
+            };
+            let name = declared.with_context(|| format!("workflow does not accept {flag}"))?;
+            let tensor = nxrt_model_io::read_safetensors_input(
                 std::fs::File::open(path)
-                    .with_context(|| format!("open --noise {}", path.display()))?,
-                "noise",
+                    .with_context(|| format!("open {flag} {}", path.display()))?,
+                key,
                 &spec.inputs[name].contract,
                 256 * 1024 * 1024,
             )
-            .with_context(|| format!("load --noise {}", path.display()))?;
-            let samples = noise.as_slice_f32()?;
+            .with_context(|| format!("load {flag} {}", path.display()))?;
+            let samples = tensor.as_slice_f32()?;
             ensure!(
                 !samples.is_empty() && samples.iter().all(|x| x.is_finite()),
-                "--noise requires nonempty finite FP32 values"
+                "{flag} requires nonempty finite FP32 values"
             );
-            request = request.with_input(name, noise);
+            request = request.with_input(name, tensor);
         }
         if let Some(name) = control(spec, None, "class_labels")? {
             ensure!(
@@ -528,6 +547,55 @@ mod tests {
                 assert!(bind(&workflow).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn latent_source_binds_independently_of_the_noise_seed() -> Result<()> {
+        use clap::Parser;
+        let argv = [
+            "nxrt",
+            "generate",
+            "./model",
+            "--workflow",
+            "latent2image",
+            "--output",
+            "out.png",
+            "--source-latent",
+            "latent.safetensors",
+            "--seed",
+            "7",
+        ];
+        crate::Cli::try_parse_from(argv)?;
+        assert!(
+            crate::Cli::try_parse_from(argv.into_iter().chain(["--source-image", "in.png"]))
+                .is_err()
+        );
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("latent.safetensors");
+        let header = br#"{"source_latent":{"dtype":"F32","shape":[1,1,1,1],"data_offsets":[0,4]}}"#;
+        let mut file = std::fs::File::create(&path)?;
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(header)?;
+        file.write_all(&(-0.125f32).to_le_bytes())?;
+        let workflow = WorkflowBuilder::new()
+            .application_input(
+                "clean",
+                "source_latent",
+                TensorContract::new("float32", [1; 4].map(Dim::Fixed)),
+            )
+            .application_input("key", "seed", TensorContract::new("uint64", []))
+            .build_unexpanded();
+        let mut args = MediaArgs {
+            seed: Some(7),
+            ..Default::default()
+        };
+        let prompt = || GeneratePrompt::TokenIds(vec![]);
+        assert!(args.bind(&workflow, &[], prompt()).is_err());
+        args.source_latent = Some(path);
+        let req = args.bind(&workflow, &[], prompt())?;
+        assert_eq!(req.inputs["clean"].as_slice_f32()?, &[-0.125]);
+        assert!(req.inputs.contains_key("key"));
         Ok(())
     }
 
