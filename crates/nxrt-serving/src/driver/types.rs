@@ -260,6 +260,13 @@ impl ForkSource {
     }
 }
 
+// A queued request must not retain a potentially large checkpoint or
+// prevent a live turn, park or resume while waiting for the target.
+pub struct RestoreProbe {
+    pub(super) point: std::sync::Weak<SavedSession>,
+    pub(super) instance: ModelInstanceId,
+}
+
 pub enum DriverCommand {
     Shutdown,
     SpeculativeControl {
@@ -315,6 +322,10 @@ pub enum DriverCommand {
         client_id: String,
         limits: super::SessionTransferLimits,
         response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, super::SessionRecoveryPoint)>>,
+    },
+    EstimateCheckpointRestore {
+        probe: RestoreProbe,
+        response: oneshot::Sender<anyhow::Result<SlotRestoreEstimate>>,
     },
     ImportSession {
         action: SessionImport,

@@ -31,6 +31,15 @@ async fn failed_single_worker_recovers_across_reloads_without_rebinding_stale_po
     assert!(old_worker.upgrade().is_none());
 
     let wrong = models.load("b").await?;
+    let denial = wrong
+        .engine
+        .estimate_checkpoint_restore(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(
+        denial.to_string().contains("belongs to model"),
+        "{denial:#}"
+    );
     let error = wrong
         .engine
         .recover_session(&point, worker)
@@ -129,6 +138,15 @@ async fn orderly_shutdown_never_authorizes_failover() -> anyhow::Result<()> {
     let must_refuse = async || -> anyhow::Result<()> {
         let err = second
             .engine
+            .estimate_checkpoint_restore(&point, worker)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("has not failed and exited"),
+            "{err:#}"
+        );
+        let err = second
+            .engine
             .recover_session(&point, worker)
             .await
             .unwrap_err();
@@ -192,6 +210,13 @@ async fn workflow_reload_keeps_the_failed_binding_leased_after_disconnect() -> a
     runtime.registry.unload("workflow")?;
     let second = runtime.registry.load("workflow").await?;
     let driver = &second.engine;
+    assert!(
+        driver
+            .estimate_checkpoint_restore(&damaged, worker)
+            .await
+            .is_err()
+    );
+    assert_eq!(sessions.leases().held(), 0);
     assert!(matches!(
         driver.recover_session(&damaged, worker).await,
         Err(SessionMigrationError::Refused(_))
@@ -211,6 +236,9 @@ async fn workflow_reload_keeps_the_failed_binding_leased_after_disconnect() -> a
         point.retained_bytes()
     );
 
+    let quote = driver.estimate_checkpoint_restore(&point, worker).await?;
+    assert_eq!(quote.groups["history"].import_bytes, 80);
+    assert_eq!(sessions.leases().held(), 0);
     let gate = block_worker(driver).await;
     tokio::select! {
         biased;
@@ -330,6 +358,15 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     // Same artifacts and model key but a different process memory authority.
     let foreign = crate::Runtime::load_with_config(&archive, Some("workflow".into()), settings())?;
     let other = foreign.registry.load("workflow").await?;
+    let denial = other
+        .engine
+        .estimate_checkpoint_restore(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{denial:#}").contains("memory authority"),
+        "{denial:#}"
+    );
     let error = other
         .engine
         .resume_checkpoint(&point, worker)
@@ -342,6 +379,12 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     fs::rename(&archive, &original)?;
     fs::rename(&changed, &archive)?;
     let wrong = models.load("workflow").await?;
+    let denial = wrong
+        .engine
+        .estimate_checkpoint_restore(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(format!("{denial:#}").contains("identity"), "{denial:#}");
     let error = wrong
         .engine
         .resume_checkpoint(&point, worker)
@@ -357,6 +400,22 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     fs::rename(&archive, &changed)?;
     fs::rename(&original, &archive)?;
     let second = models.load("workflow").await?;
+    let low = second
+        .engine
+        .estimate_checkpoint_restore(&short, worker)
+        .await?;
+    let ok = second
+        .engine
+        .estimate_checkpoint_restore(&point, worker)
+        .await?;
+    assert_eq!(low.host.peak_bytes(), 96);
+    assert_eq!(low.groups, ok.groups);
+    assert_eq!(ok.groups["history"].import_bytes, 80);
+    assert!(!low.fits_limit() && ok.fits_limit());
+    assert!(short.is_parked()? && point.is_parked()?);
+    assert_eq!(sessions.leases().held(), 0);
+    assert!(sessions.is_empty());
+    assert_eq!(second.engine.worker_statuses()[0].worker.live_sessions, 0);
     let error = second
         .engine
         .resume_checkpoint(&short, worker)
@@ -378,6 +437,12 @@ async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Re
     models.unload("workflow")?;
     let third = models.load("workflow").await?;
     let driver = &third.engine;
+    let retry = driver.estimate_checkpoint_restore(&point, worker).await?;
+    assert_eq!(retry.groups, ok.groups);
+    assert_eq!(
+        sessions.inspect_placement("agent")?.unwrap().placement(),
+        moved
+    );
     let restored = driver.recover_session(&point, worker).await?;
     assert_ne!(moved.instance(), restored.instance());
     assert_eq!(driver.session_token_count(restored).await?, one.len());

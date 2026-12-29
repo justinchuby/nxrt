@@ -212,6 +212,7 @@ CASES = {
         "driver::tests::admission_tests::version::local_pin_concurrent_release_reclaims_all_slots_with_a_full_queue",
         "driver::tests::admission_tests::version::local_pin_disconnect_respects_lease_and_publication_boundary",
         "driver::tests::admission_tests::version::package_turn_receipts_track_opaque_slots_without_persistence",
+        "driver::tests::admission_tests::version::queued_restore_estimate_rechecks_the_cut_without_pinning_or_reserving",
         "driver::tests::admission_tests::version::shared_slots_fork_move_and_survive_owner_exit",
         "driver::tests::admission_tests::version::migratable_slots_fork_move_and_survive_owner_exit",
         "driver::tests::admission_tests::reload::pinned_history_survives_parking_and_last_worker_failure",

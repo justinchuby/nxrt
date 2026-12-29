@@ -497,6 +497,13 @@ workflow case truncates a Disk checkpoint and then loses the reply while
 restoring a valid one. Verify exclusive publication, release the Disk
 grant and match the second turn of an uninterrupted session.
 
+Run the [serving restore estimates](../../NATIVE_SESSION_STATE.md#estimate-restore-costs-on-serving-workers).
+Hold the target queue while a parent advances on a peer. Its old point
+must be stale when the target starts work. Cancel a second queued query
+and release its last checkpoint handle before unblocking the worker.
+Check that neither query reserves a target session or a source lease
+while queued. Repeat pricing after parking, reload and owner failure.
+
 The pinned package test parks 80 logical slot bytes without encoding the
 pages. Reject a 95 B restore cap without publishing a binding, then use a
 96 B point for the three occupied pages. Sibling restores share the original

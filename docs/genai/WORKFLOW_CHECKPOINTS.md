@@ -242,6 +242,7 @@ destination session, even if the original worker has exited.
 | Managed generation file | `engine.estimate_workflow_slot_restore(&mut file, limits)?` | Rewind or reopen the file |
 | Explicit tensor workflow file | `program.estimate_checkpoint_restore(digest, &mut file, limits)?` | Rewind and reuse the same trusted deployment digest |
 | `SessionTransfer` on Host, Disk or pinned slots | `point.estimate_slot_restore(&peer)?` | The point handles its own reader |
+| Serving `SessionRecoveryPoint` | `driver.estimate_checkpoint_restore(&point, worker).await?` | [Choose a worker](../NATIVE_SESSION_STATE.md#estimate-restore-costs-on-serving-workers) and recheck placement on restore |
 
 The file methods read the header and bounded manifest. They check the
 deployment identity and slot contracts without reading tensor data,

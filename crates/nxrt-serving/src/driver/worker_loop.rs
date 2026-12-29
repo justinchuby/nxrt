@@ -1134,6 +1134,12 @@ pub(super) fn handle_driver_command(
             })();
             complete_driver_reply(engine, completion, response, result, ());
         }
+        DriverCommand::EstimateCheckpointRestore { probe, response } => {
+            if !response.is_closed() {
+                let result = probe.run(engine);
+                complete_driver_reply(engine, completion, response, result, ());
+            }
+        }
         DriverCommand::ImportSession {
             action,
             source,
@@ -1164,8 +1170,7 @@ pub(super) fn handle_driver_command(
                             "cannot transfer a live session across model instances, park it first"
                         ),
                     }
-                    point.0.require_portable()?;
-                    point.0.transfer.check_funding(engine)?;
+                    point.0.check_reload(engine)?;
                 }
                 let worker = reservation.worker();
                 let committed = reservation.commit()?;

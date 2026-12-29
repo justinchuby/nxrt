@@ -162,7 +162,7 @@ async fn migratable_slots_fork_move_and_survive_owner_exit() -> anyhow::Result<(
     exercise_pinned_peers(SessionTransferStorage::MigratableSlots).await
 }
 
-async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Result<()> {
+fn checkpoint_workers() -> anyhow::Result<(tempfile::TempDir, crate::Runtime)> {
     use nxrt_engine::test_support::workflow_package::{fixture, pack, save};
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("src");
@@ -180,6 +180,96 @@ async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Resul
     config.engine_config.managed_kv = nxrt_engine::managed::ManagedKvStorage::Paged;
     config.engine_config.page_size = 2;
     let runtime = crate::Runtime::load_with_config(&archive, Some("workflow".into()), config)?;
+    Ok((dir, runtime))
+}
+
+#[tokio::test]
+async fn queued_restore_estimate_rechecks_the_cut_without_pinning_or_reserving()
+-> anyhow::Result<()> {
+    let (_dir, runtime) = checkpoint_workers()?;
+    let model = runtime.registry.load("workflow").await?;
+    let driver = &model.engine;
+    let sessions = &runtime.sessions;
+    let target = WorkerId::PRIMARY;
+    let live = driver
+        .register_session(sessions, "active".into(), Some(WorkerId::new(1)), None)
+        .await?
+        .binding;
+    let step = || session_turn(driver, sessions, "active", vec![1, 2, 3]);
+    step().await?;
+    let save = || {
+        driver.checkpoint_session(
+            sessions.clone(),
+            "active".into(),
+            SessionTransferLimits {
+                storage: SessionTransferStorage::MigratableSlots,
+                ..Default::default()
+            },
+        )
+    };
+    let point = save().await?;
+    let shared = driver.estimate_checkpoint_restore(&point, target).await?;
+    assert_eq!(shared.host.peak_bytes(), 0);
+    assert_eq!(shared.groups["history"].shared_bytes, 80);
+    let held = sessions.acquire(live.clone(), "active")?;
+    assert!(
+        driver
+            .estimate_checkpoint_restore(&point, target)
+            .await
+            .is_err()
+    );
+    drop(held);
+    assert!(
+        driver
+            .estimate_checkpoint_restore(&point, WorkerId::new(2))
+            .await
+            .is_err()
+    );
+    let cancelled = save().await?;
+    let weak = Arc::downgrade(&cancelled.0);
+    let release = block_worker(driver).await;
+    let commands = driver.workers.sender_for(target)?;
+    let free = commands.capacity();
+    tokio::select! {
+        biased;
+        result = driver.estimate_checkpoint_restore(&cancelled, target) => panic!("blocked estimate replied: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(commands.capacity() + 1, free, "probe reached the queue");
+    drop(cancelled);
+    assert!(
+        weak.upgrade().is_none(),
+        "an abandoned request pinned a checkpoint"
+    );
+    let mut estimate = Box::pin(driver.estimate_checkpoint_restore(&point, target));
+    tokio::select! {
+        biased;
+        result = &mut estimate => panic!("blocked estimate replied: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(sessions.leases().held(), 0);
+    assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+    assert_eq!(
+        commands.capacity() + 2,
+        free,
+        "both probes reached the queue"
+    );
+    // Advance the parent on the other thread before the probe gets to run.
+    step().await?;
+    release.send(())?;
+    let err = estimate.await.unwrap_err();
+    assert!(format!("{err:#}").contains("stale"), "{err:#}");
+    assert_eq!(sessions.inspect_placement("active")?, Some(live));
+    assert_eq!(sessions.leases().held(), 0);
+    assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+    driver
+        .close_session(sessions.take_for_close("active")?)
+        .await?;
+    Ok(())
+}
+
+async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Result<()> {
+    let (_dir, runtime) = checkpoint_workers()?;
     let model = runtime.registry.load("workflow").await?;
     let driver = &model.engine;
     let sessions = &runtime.sessions;
@@ -200,6 +290,13 @@ async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Resul
         .checkpoint_session_at_version(sessions.clone(), "parent".into(), start, limits)
         .await?;
     assert_eq!(initial.pinned_slot_bytes(), 0);
+    assert!(
+        driver
+            .estimate_checkpoint_restore(&initial, peer)
+            .await?
+            .groups
+            .is_empty()
+    );
     let fresh = driver
         .fork_checkpoint(&initial, peer, "fresh".into())
         .await?;
