@@ -774,6 +774,15 @@ struct Models: View {
         }
       }
     }
+    if let decision = Decision.pins {
+      Section("Decision · English") {
+        Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
+        Link("Review MobileBERT model card", destination: URL(string: "https://huggingface.co/Xenova/mobilebert-uncased-mnli")!)
+        Button("Download MobileBERT") {
+          start { try await download(decision.model, companions: [decision.tokenizer]) }
+        }
+      }
+    }
     if let stories = Stories.pins {
       Section("Story completion") {
         Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
@@ -907,6 +916,10 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
+    if let decision = Decision.pins, entry.source == decision.model.url {
+      DecisionLab(decision: decision, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+        .id(entry.id)
+    }
     if let stories = Stories.pins, entry.source == stories.model.url {
       if let declaration {
         Text(Stories.cacheEstimate(declaration.signature, from: 0, to: Stories.maxRows))

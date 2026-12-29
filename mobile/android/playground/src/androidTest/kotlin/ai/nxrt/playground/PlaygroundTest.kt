@@ -186,6 +186,22 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun decision() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Download MobileBERT")
+        ui.onNodeWithText("Download MobileBERT").performScrollTo().performClick()
+        waitForText("Analyze ticket", 120000)
+        for (team in listOf("Billing", "Technical")) {
+            ui.onNodeWithText("Analyze ticket").performScrollTo().performClick()
+            waitForText("Suggested team · $team", 60000)
+            ui.onNodeWithText("Claim support · ", substring = true).assertExists()
+            ui.onNodeWithText("Switch example").performScrollTo().performClick()
+            ui.onNodeWithText("Suggested team · $team").assertDoesNotExist()
+        }
+        removeExample("Download MobileBERT")
+    }
+
     @Test fun kolam() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

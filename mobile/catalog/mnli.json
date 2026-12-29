@@ -1,0 +1,7 @@
+{
+  "revision": "8b0ea66ab7b190bba77418ba03b67d69cfc9a1ee",
+  "repository": "Xenova/mobilebert-uncased-mnli",
+  "filename": "onnx/model_quantized.onnx",
+  "sha256": "1dc36bc1f41b1d1da9e8f28f69f8dc6fa316410b2cde057756ddfb7083a48021",
+  "bytes": 26967165
+}

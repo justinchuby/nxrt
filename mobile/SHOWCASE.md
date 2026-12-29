@@ -22,7 +22,13 @@ The current Kolam example generates unconditioned patterns. The photo-to-story
 example sends a label to TinyStories. Neither exercises an image-conditioned
 language decoder or a diffusion pipeline.
 
-## Decision example first
+## Decision models
+
+[MobileBERT](catalog/README.md#english-decisions) is available now for English
+ticket routing and claim evaluation. The next model adds arbitrary criteria
+and ordinal scores. Keep each model’s own encoding and score semantics.
+
+### Tiny-Jev conversion plan
 
 [Tiny-Jev](https://huggingface.co/lostargon/Tiny-Jev/tree/62449fb3272d68fb8c8fe8a33082566643a76d0b)
 has a Qwen3 backbone and a scalar head. Its publisher provides safetensors and
