@@ -24065,13 +24065,17 @@ fn check_shared_boundary(
         if verify {
             let byte = start + 7;
             let other = Tensor::from_raw(DataType::Uint8, shape.to_vec(), &vec![byte; width])?;
-            let outputs =
-                session.run_verify_sibling_with_device_bindings(&[("x", &other)], &mut [])?;
+            let outputs = session
+                .bound_program(nxrt_session::ProgramTarget::Verify)?
+                .run(
+                    nxrt_session::RegionInputs::Tensors(&[("x", &other)]),
+                    &mut [],
+                )?;
             assert_eq!(
                 outputs[0].as_ref().unwrap().as_bytes(),
                 (-i32::from(byte).pow(2)).to_le_bytes().repeat(width)
             );
-            assert!(!session.reset_verify_sibling_device_graph()?);
+            assert!(!session.reset_program_graph(nxrt_session::ProgramTarget::Verify)?);
             assert_eq!(reservations()?, prepared);
         }
     }

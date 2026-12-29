@@ -77,7 +77,9 @@ mod session_build;
 mod session_plan;
 mod shape_specialization;
 pub use shape_specialization::apply_dimension_overrides;
+mod bound_program;
 mod sibling_storage;
+pub use bound_program::{BoundProgram, ProgramTarget};
 pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
 #[cfg(test)]
@@ -3442,8 +3444,8 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        self.exec
-            .prepare_with_device_bindings(inputs, bindings, None)
+        self.bound_program(ProgramTarget::Main)?
+            .prepare(inputs, bindings)
     }
 
     pub fn prepare_mapped_growth(
@@ -3472,11 +3474,9 @@ impl InferenceSession {
     /// A hidden generator or unknown inventory leaves the original plan intact.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
         if self.decode_inline_exec.is_none() {
-            self.decode_inline_exec = session_build::build_decode_inline_sibling(
-                &mut self.exec,
-                self.runtime_policy,
-                self.sibling_storage.as_ref(),
-            )?;
+            self.decode_inline_exec = self
+                .exec
+                .decode_inline_sibling(self.runtime_policy, self.sibling_storage.as_ref())?;
         }
         Ok(self.decode_inline_exec.is_some())
     }
@@ -3484,110 +3484,6 @@ impl InferenceSession {
     /// Whether a decode-inline sibling executor is built and ready to run.
     pub fn decode_inline_ready(&self) -> bool {
         self.decode_inline_exec.is_some()
-    }
-
-    /// Run one decode step through the decode-inline sibling executor (eager),
-    /// binding the identical persistent device buffers `bindings` supplies so
-    /// recurrent-state continuity across the prefill→decode boundary is
-    /// preserved. Only valid for a **single-trip** (scan-axis
-    /// extent 1) decode step: the caller must route any extent≠1 step to
-    /// [`Self::run_with_device_bindings`] (the main exec) instead — the
-    /// decode-inline graph is specialized to one iteration and would otherwise
-    /// run a wrongly-collapsed graph.
-    ///
-    /// Errors if [`Self::enable_decode_inline`] has not built a sibling.
-    pub fn run_decode_inline_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, &Tensor)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceBindingOutputs> {
-        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "decode-inline executor requested but not built; call enable_decode_inline first"
-                    .into(),
-            )
-        })?;
-        exec.run_with_device_bindings(inputs, bindings)
-    }
-
-    /// Scoped Host-input counterpart of the eager decode-inline entry point.
-    /// It preserves the same persistent KV/state owners and never captures a
-    /// temporary Host address. Enable the sibling before choosing this API.
-    pub fn run_decode_inline_host_inputs_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceBindingOutputs> {
-        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| SessionError::Internal("decode-inline scoped Host executor is not built; call enable_decode_inline before selecting this entry point".into()))?;
-        exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)
-    }
-
-    /// Record the decode-inline program on its own executor after
-    /// [Self::enable_decode_inline]. Sharing a provider with the main
-    /// program does not share an installed recording.
-    pub fn try_capture_decode_inline_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, &Tensor)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceGraphCaptureResult> {
-        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "decode-inline capture requested but no sibling built; call enable_decode_inline first"
-                    .into(),
-            )
-        })?;
-        exec.try_capture_with_device_bindings(inputs, bindings)
-    }
-
-    /// Replay the decode-inline sibling's installed device graph. Mirrors
-    /// [`Self::replay_device_graph`] on the sibling executor.
-    ///
-    /// Errors if [`Self::enable_decode_inline`] has not built a sibling.
-    pub fn replay_decode_inline_device_graph(
-        &mut self,
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceGraphReplayResult> {
-        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "decode-inline replay requested but no sibling built; call enable_decode_inline first"
-                    .into(),
-            )
-        })?;
-        exec.replay_device_graph(bindings)
-    }
-
-    /// Retire only the decode-inline recording. Returns false when the
-    /// sibling has not been built or has no installation.
-    pub fn reset_decode_inline_device_graph(&mut self) -> Result<bool> {
-        match self.decode_inline_exec.as_deref_mut() {
-            Some(exec) => exec.reset_device_graph(),
-            None => Ok(false),
-        }
-    }
-
-    /// Number of captured device-graph segments installed by the most recent
-    /// [`Self::try_capture_decode_inline_with_device_bindings`] call on the
-    /// sibling (`0` when no sibling, or nothing captured; `>= 1` once the
-    /// inlined body folds; `>= 2` when eager seams split it). Backs the PR-3
-    /// capture-engagement test.
-    pub fn decode_inline_captured_graph_segment_count(&self) -> usize {
-        self.decode_inline_exec
-            .as_deref()
-            .and_then(|plan| plan.single())
-            .map(|exec| exec.captured_segment_count())
-            .unwrap_or(0)
-    }
-
-    /// Structured segment boundaries from the sibling's most recent capture (one
-    /// entry per eager seam node between captured segments, with its seam kind and
-    /// `CaptureSupport` decline reason). Empty for a whole-subgraph capture or no
-    /// sibling.
-    pub fn decode_inline_capture_segmentation(&self) -> &[CaptureDecline] {
-        self.decode_inline_exec
-            .as_deref()
-            .and_then(|plan| plan.single())
-            .map(|exec| exec.capture_segmentation())
-            .unwrap_or(&[])
     }
 
     /// Prepare private execution resources for speculative verification.
@@ -3599,11 +3495,9 @@ impl InferenceSession {
     /// Repeated calls reuse the same prepared context.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
         if self.verify_exec.is_none() {
-            let mut sibling = session_build::build_verify_sibling(
-                &mut self.exec,
-                self.runtime_policy,
-                self.sibling_storage.as_ref(),
-            )?;
+            let mut sibling = self
+                .exec
+                .verify_sibling(self.runtime_policy, self.sibling_storage.as_ref())?;
             sibling.pin_fixed_capacity_kv_capture_symbols();
             self.verify_exec = Some(sibling);
         }
@@ -3613,74 +3507,6 @@ impl InferenceSession {
     /// Whether the verify-dedicated sibling executor is built and ready to run.
     pub fn verify_sibling_ready(&self) -> bool {
         self.verify_exec.is_some()
-    }
-
-    /// Execute one verify step with the sibling's private workspace.
-    /// Requires [Self::enable_verify_sibling]. Routed plans validate each
-    /// binding against the corresponding writer in this context.
-    pub fn run_verify_sibling_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, &Tensor)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceBindingOutputs> {
-        let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "verify sibling requested but not built; call enable_verify_sibling first".into(),
-            )
-        })?;
-        exec.run_with_device_bindings(inputs, bindings)
-    }
-
-    /// Try to record one verification step after [Self::enable_verify_sibling].
-    /// Routed plans return [DeviceGraphCaptureResult::NotCapturable] before
-    /// executing the step. Use [Self::execution_lanes_with_verify] to retain
-    /// eligible region recordings across interleaved runs.
-    pub fn try_capture_verify_sibling_with_device_bindings(
-        &mut self,
-        inputs: &[(&str, &Tensor)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceGraphCaptureResult> {
-        let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "verify sibling capture requested but no sibling built; call enable_verify_sibling first".into(),
-            )
-        })?;
-        exec.try_capture_with_device_bindings(inputs, bindings)
-    }
-
-    /// Replay the verification executor's installed graph.
-    /// Only [`DeviceGraphReplayResult::NotExecuted`] permits an eager retry.
-    /// Errors if
-    /// [`Self::enable_verify_sibling`] has not built a sibling.
-    pub fn replay_verify_sibling_device_graph(
-        &mut self,
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<DeviceGraphReplayResult> {
-        let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "verify sibling replay requested but no sibling built; call enable_verify_sibling first".into(),
-            )
-        })?;
-        exec.replay_device_graph(bindings)
-    }
-
-    /// Invalidate the verify-dedicated sibling's installed device graph. A no-op
-    /// returning `false` when no sibling has been built.
-    pub fn reset_verify_sibling_device_graph(&mut self) -> Result<bool> {
-        match self.verify_exec.as_deref_mut() {
-            Some(exec) => exec.reset_device_graph(),
-            None => Ok(false),
-        }
-    }
-
-    /// Number of captured device-graph segments installed by the most recent
-    /// verify-sibling capture (`0` when no sibling or nothing captured).
-    pub fn verify_sibling_captured_graph_segment_count(&self) -> usize {
-        self.verify_exec
-            .as_deref()
-            .and_then(|plan| plan.single())
-            .map(|exec| exec.captured_segment_count())
-            .unwrap_or(0)
     }
 
     /// Allocate through the region that consumes this input. See
@@ -3867,7 +3693,7 @@ impl InferenceSession {
     /// or binding destruction. Routed plans check outstanding completion
     /// and return `false` because no session-owned graph was installed.
     pub fn reset_device_graph(&mut self) -> Result<bool> {
-        self.exec.reset_device_graph()
+        self.reset_program_graph(ProgramTarget::Main)
     }
 
     /// Whether all Native regions of this session retain their workspace
@@ -3933,12 +3759,7 @@ impl InferenceSession {
     /// poll this at the per-step logits sync to fail before consuming a token
     /// produced from an out-of-range captured replay.
     pub fn check_device_capture_error(&self) -> Result<u32> {
-        // Only a capture owner can have recorded a replay error. Polling
-        // unrelated regions here would synchronize each provider.
-        match self.exec.single() {
-            Some(exec) => Ok(exec.check_device_capture_error()?),
-            None => Ok(0),
-        }
+        self.exec.check_device_capture_error()
     }
 
     pub fn device_allocation_counts(&self) -> Option<DeviceAllocationCounts> {
@@ -4388,7 +4209,9 @@ mod device_binding_tests {
         assert_eq!(read_bound_f32(&mut primary[1]), 3.0);
         input_write(&mut verify[0], 7);
         session
-            .run_verify_sibling_with_device_bindings(&[], &mut verify)
+            .bound_program(crate::ProgramTarget::Verify)
+            .unwrap()
+            .run(crate::RegionInputs::Tensors(&[]), &mut verify)
             .unwrap();
         assert_eq!(read_bound_f32(&mut verify[1]), 7.0);
 
@@ -4403,7 +4226,9 @@ mod device_binding_tests {
         input_write(&mut verify[0], 13);
         assert!(matches!(
             session
-                .try_capture_verify_sibling_with_device_bindings(&[], &mut verify)
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .try_capture(&[], &mut verify)
                 .unwrap(),
             DeviceGraphCaptureResult::Captured(_)
         ));
@@ -4419,13 +4244,19 @@ mod device_binding_tests {
         input_write(&mut verify[0], 23);
         assert_eq!(
             session
-                .replay_verify_sibling_device_graph(&mut verify)
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .replay(&mut verify)
                 .unwrap(),
             DeviceGraphReplayResult::Replayed
         );
         assert_eq!(read_bound_f32(&mut verify[1]), 23.0);
         assert_eq!(session.device_allocation_counts().unwrap(), before);
-        assert!(session.reset_verify_sibling_device_graph().unwrap());
+        assert!(
+            session
+                .reset_program_graph(crate::ProgramTarget::Verify)
+                .unwrap()
+        );
 
         input_write(&mut primary[0], 47);
         assert_eq!(
@@ -4577,9 +4408,9 @@ mod device_binding_tests {
 
     /// Inc-1b PR-3 capture-engagement (Harry #588 rec #2, #3): the
     /// decode-inline sibling folds its inlined body ops into a captured device
-    /// graph (`decode_inline_captured_graph_segment_count() >= 1`) while staying
+    /// graph (`captured_segment_count() >= 1`) while staying
     /// byte-exact with the eager sibling run — and the shared-EP invalidation path
-    /// (`reset_decode_inline_device_graph`) drops that graph cleanly. Distinct
+    /// (`reset_program_graph`) drops that graph cleanly. Distinct
     /// (non-aliased) present/past bindings, so each run is idempotent
     /// for a fixed input and the eager vs captured comparison is exact.
     #[cfg(feature = "cuda")]
@@ -4719,7 +4550,9 @@ mod device_binding_tests {
 
         // Eager warmup (also warms the shape-keyed kernels capture requires).
         session
-            .run_decode_inline_with_device_bindings(&[], &mut bindings)
+            .bound_program(crate::ProgramTarget::DecodeInline)
+            .unwrap()
+            .run(crate::RegionInputs::Tensors(&[]), &mut bindings)
             .unwrap();
         let eager_present = read_f32(&mut bindings[2]);
         let eager_scan = read_f32(&mut bindings[3]);
@@ -4732,7 +4565,9 @@ mod device_binding_tests {
         // staying byte-exact with the eager reference (Harry #3: the inlined
         // interior shapes were warm-seeded so capture engages).
         match session
-            .try_capture_decode_inline_with_device_bindings(&[], &mut bindings)
+            .bound_program(crate::ProgramTarget::DecodeInline)
+            .unwrap()
+            .try_capture(&[], &mut bindings)
             .unwrap()
         {
             DeviceGraphCaptureResult::Captured(outputs) => {
@@ -4746,7 +4581,11 @@ mod device_binding_tests {
             }
         }
         assert!(
-            session.decode_inline_captured_graph_segment_count() >= 1,
+            session
+                .bound_program(crate::ProgramTarget::DecodeInline)
+                .unwrap()
+                .captured_segment_count()
+                >= 1,
             "the inlined body must fold into at least one captured segment (engagement proof)"
         );
         assert_eq!(
@@ -4763,7 +4602,9 @@ mod device_binding_tests {
         // Replay stays byte-exact for the same inputs.
         assert_eq!(
             session
-                .replay_decode_inline_device_graph(&mut bindings)
+                .bound_program(crate::ProgramTarget::DecodeInline)
+                .unwrap()
+                .replay(&mut bindings)
                 .unwrap(),
             DeviceGraphReplayResult::Replayed
         );
@@ -4771,9 +4612,16 @@ mod device_binding_tests {
         assert_eq!(read_f32(&mut bindings[3]), eager_scan);
 
         // Shared-EP invalidation drops the sibling graph cleanly.
-        assert!(session.reset_decode_inline_device_graph().unwrap());
+        assert!(
+            session
+                .reset_program_graph(crate::ProgramTarget::DecodeInline)
+                .unwrap()
+        );
         assert_eq!(
-            session.decode_inline_captured_graph_segment_count(),
+            session
+                .bound_program(crate::ProgramTarget::DecodeInline)
+                .unwrap()
+                .captured_segment_count(),
             0,
             "reset must clear the sibling's captured schedule"
         );

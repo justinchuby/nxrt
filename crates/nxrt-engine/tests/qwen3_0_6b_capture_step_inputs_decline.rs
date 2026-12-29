@@ -12,7 +12,7 @@
 //!   1. `Engine::from_pipeline_dir` refuses it (no multi-component pipeline), and
 //!   2. its native-CUDA single-graph decode leaves the captured-step-inputs
 //!      counter at 0 even with the flag ON (it captures via the *token-id*
-//!      `run_one_token` path, a different mechanism — the Part A 612/220/443
+//!      `run_bound_step` path, a different mechanism — the Part A 612/220/443
 //!      lever — not the step-inputs path).
 //!
 //! The capture-step-inputs win therefore applies to multi-component

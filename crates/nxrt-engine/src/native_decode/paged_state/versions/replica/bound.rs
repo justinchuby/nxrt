@@ -4,9 +4,10 @@ use super::dispatch::{POOL_PORTS, ReaderPorts, Refresh, Staged};
 use super::{
     PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_rows,
 };
-use crate::native_decode::bound_graph::{GraphPhase, Target};
+use crate::native_decode::bound_graph::GraphPhase;
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
+use nxrt_session::ProgramTarget;
 use nxrt_session::{DeviceIoBinding, InferenceSession, Tensor};
 
 pub(super) struct BoundPools {
@@ -253,7 +254,7 @@ impl BoundPools {
         self.phase = None;
         let result = phase
             .run(
-                Target::Main,
+                ProgramTarget::Main,
                 session,
                 &mut self.ports,
                 Some(self.downloads.len()),

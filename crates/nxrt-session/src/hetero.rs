@@ -89,6 +89,7 @@ use transfers::{Materialization, RegionTransfers, TransferBatch, TransferRecover
 mod fixed_append;
 pub use fixed_append::FixedAppendLane;
 mod host_bindings;
+mod sibling;
 use host_bindings::{BoundaryPorts, HostBindings};
 
 /// Exhaustive source classification for a value with no producing node.
@@ -8382,6 +8383,56 @@ impl RegionProgram {
     }
 }
 
+/// The mapping is local to one selected program. Opaque Device steps
+/// contribute no Native executor and must not shift Native indices.
+struct MappedRegion<'a> {
+    program: &'a RegionProgram,
+    partition: &'a Partition,
+    step: &'a RegionStep,
+}
+
+impl RegionRouting {
+    /// Match each executor to its source before using it. State access and
+    /// verification must agree even when the program has no Native steps.
+    fn fold_native<'a, R, T>(
+        routes: Option<&'a Self>,
+        native: impl Iterator<Item = R>,
+        mut value: T,
+        mut apply: impl FnMut(T, usize, R, Option<MappedRegion<'a>>) -> Result<T>,
+    ) -> Result<T> {
+        if routes.is_some_and(|r| r.program.steps.len() != r.program.plan.partitions.len()) {
+            return Err(SessionError::Internal(
+                "region steps no longer match the selected partitions. Rebuild the session".into(),
+            ));
+        }
+        let mut mapping = routes.map(|r| (&*r.program, r.program.native_steps()));
+        for (index, region) in native.enumerate() {
+            let source = if let Some((program, steps)) = &mut mapping {
+                let Some((partition, step, _)) = steps.next().filter(|(_, _, id)| id.0 == index)
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "region program has no matching source for Native executor {index}. Rebuild the session"
+                    )));
+                };
+                Some(MappedRegion {
+                    program,
+                    partition,
+                    step,
+                })
+            } else {
+                None
+            };
+            value = apply(value, index, region, source)?;
+        }
+        if mapping.is_some_and(|(_, mut steps)| steps.next().is_some()) {
+            return Err(SessionError::Internal(
+                "region program is missing Native executors. Rebuild the session".into(),
+            ));
+        }
+        Ok(value)
+    }
+}
+
 /// Keep the exact compiler policy, fallback and resource authority of
 /// the selected cover. Never run placement again for a verify context.
 struct NativeRegionBuild {
@@ -8563,35 +8614,27 @@ impl RegionRouting {
         native: impl Iterator<Item = nxrt_executor::RegionStateAccess<'a>>,
         visitor: &mut nxrt_executor::StateVisitor<'_>,
     ) -> Result<()> {
-        let mut states = nxrt_executor::RegionNodeStates::default();
-        let mut mapping = routes.map(|r| (&r.program.graph, r.program.native_steps()));
-        for (index, region) in native.enumerate() {
-            if let Some((graph, steps)) = &mut mapping {
-                let Some((partition, _, _)) = steps.next().filter(|(_, _, id)| id.0 == index)
-                else {
-                    return Err(SessionError::Internal(
-                        "region state inventory lost Native executor order. Rebuild the session"
-                            .into(),
-                    ));
+        let states = Self::fold_native(
+            routes,
+            native,
+            nxrt_executor::RegionNodeStates::default(),
+            |states, index, region, source| {
+                let Some(source) = source else {
+                    return Ok(states.with_identity(region)?);
                 };
-                states = states
+                states
                     .with_mapped(region, |local, prepared| {
-                        partition.state_source(graph, local, prepared)
+                        source
+                            .partition
+                            .state_source(&source.program.graph, local, prepared)
                     })
                     .map_err(|error| SessionError::UnsupportedExecutionState {
                         reason: format!(
                             "Native executor {index} cannot map its semantic state: {error}"
                         ),
-                    })?;
-            } else {
-                states = states.with_identity(region)?;
-            }
-        }
-        if mapping.is_some_and(|(_, mut steps)| steps.next().is_some()) {
-            return Err(SessionError::Internal(
-                "region state inventory omitted Native executors. Rebuild the session".into(),
-            ));
-        }
+                    })
+            },
+        )?;
         Ok(states.visit(visitor)?)
     }
 
@@ -9097,70 +9140,6 @@ impl RegionRouting {
             #[cfg(test)]
             last_release_counts: Vec::new(),
         })
-    }
-
-    /// Reuse validated Device calls and routing. Each Native executor owns a
-    /// fresh generation, its private compiler products and its own workspace.
-    pub(crate) fn verify_context(
-        &self,
-        primary: &[Executor],
-        header: crate::sibling_storage::SiblingHeaderCredit,
-    ) -> Result<crate::sibling_storage::OwnedSibling> {
-        let program = &self.program;
-        let mut native = smallvec::SmallVec::<Executor, 1>::with_capacity(primary.len());
-        let mut host_preparation = None;
-        for (partition, part, index) in program.native_steps() {
-            let provider = &program.providers[&partition.ep];
-            let offer = partition.selected_source_offer(&program.graph, provider)?;
-            let original = primary.get(index.0).filter(|_| index.0 == native.len()).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "verify region {} has no matching primary executor. Rebuild the selected region schedule",
-                    index.0
-                ))
-            })?;
-            // A shared source has the exact ordered ports validated at
-            // selection. Rebuild only its lane-local resources and kernels.
-            if let Some(verify) = original.try_build_verify_context()? {
-                native.push(verify);
-                continue;
-            }
-            let built = match program.build.compile(
-                &program.graph,
-                &program.weights,
-                partition,
-                provider,
-                offer,
-                &mut host_preparation,
-            )? {
-                ControlFlow::Continue(region) => region,
-                ControlFlow::Break(error) => return Err(error),
-            };
-            if built.outputs != part.output_values
-                || !built
-                    .inputs
-                    .iter()
-                    .map(|(id, name)| (*id, name))
-                    .eq(part.input_feeds.iter().map(|feed| (feed.value, &feed.name)))
-            {
-                return Err(SessionError::Internal(format!(
-                    "verify region {} changed its ordered boundary ports. Rebuild the session with stable provider offers",
-                    index.0
-                )));
-            }
-            native.push(built.executor);
-        }
-        let routes = Self::new(program.clone(), &native, self.host_output_allocator.clone())?;
-        let mut sibling = crate::sibling_storage::OwnedSibling::try_new(
-            SessionPlan::routed(native, routes),
-            header,
-        )?;
-        if self.leases.warmed() {
-            let (routes, _) = sibling
-                .routed_mut()
-                .expect("just constructed a routed plan");
-            routes.warmup_boundaries(None)?;
-        }
-        Ok(sibling)
     }
 
     pub(crate) fn validate_private_outputs(

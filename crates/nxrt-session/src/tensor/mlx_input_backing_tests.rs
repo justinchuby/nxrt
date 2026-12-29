@@ -2089,7 +2089,10 @@ fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
         let feeds = [("x", &x)];
         let ports = std::slice::from_mut(&mut binding);
         let result = if verify {
-            session.run_verify_sibling_with_device_bindings(&feeds, ports)
+            session
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .run(crate::RegionInputs::Tensors(&feeds), ports)
         } else {
             session.run_with_device_bindings(&feeds, ports)
         }
@@ -2482,14 +2485,18 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
             let feeds = [("data", &state), ("raw", &raw), ("start", &position)];
             let cpu = reference.run(&feeds).unwrap();
             let verify = session
-                .run_verify_sibling_with_device_bindings(&feeds, &mut [])
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .run(crate::RegionInputs::Tensors(&feeds), &mut [])
                 .unwrap();
             assert_eq!(verify[0].as_ref().unwrap().as_bytes(), cpu[0].as_bytes());
             assert_eq!(verify[1].as_ref().unwrap().as_bytes(), raw.as_bytes());
         }
         let error = session
-            .run_verify_sibling_with_device_bindings(
-                &[("raw", &raw), ("start", &start)],
+            .bound_program(crate::ProgramTarget::Verify)
+            .unwrap()
+            .run(
+                crate::RegionInputs::Tensors(&[("raw", &raw), ("start", &start)]),
                 std::slice::from_mut(&mut persistent),
             )
             .unwrap_err();

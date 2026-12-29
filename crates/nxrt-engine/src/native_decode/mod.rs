@@ -2189,7 +2189,8 @@ impl NativeDecodeSession {
             let retain = state.retain_graph_on_rewind
                 || (state.retain_decode_graph_across_spec && target_len != 0);
             if target_len == 0 {
-                self.session.reset_verify_sibling_device_graph()?;
+                self.session
+                    .reset_program_graph(nxrt_session::ProgramTarget::Verify)?;
                 state.reset_verify_graph_phase();
             }
             state.restore_fixed_states_and_rewind(
@@ -3930,24 +3931,19 @@ impl NativeDecodeSession {
         };
     }
 
-    /// Whether this decode step should route to the decode-inline sibling exec
-    /// (Inc-1b PR-2/PR-3). Guard #2 (runtime scan-axis extent==1 fallback): only a
-    /// single-token step is single-trip; any multi-token step falls back to the
-    /// main (Scan) executor so a wrongly-collapsed graph is never run.
-    ///
-    /// Scope-lock (Harry #588 PR-3 rec #4): never route a decoder that declares
-    /// `inputs_embeds`/routed ports. Those ports are uploaded per step and are
-    /// served by the eager/captured step-input paths, not the token fast path the
-    /// decode-inline sibling specializes; excluding them here locks the author's
-    /// stated scope by construction on every entry path (both `decode_cuda` and
-    /// the `decode_cuda_greedy` fast path), independent of the caller's dispatch.
-    fn route_decode_inline(&self, token_ids: &[TokenId]) -> bool {
-        route_decode_inline_decision(
+    /// Only a single token without per-step uploads may use the
+    /// single-trip Scan specialization. Keep prefill on the main plan.
+    fn decode_program(&self, token_ids: &[TokenId]) -> nxrt_session::ProgramTarget {
+        if route_decode_inline_decision(
             self.decode_inline,
             self.session.decode_inline_ready(),
             token_ids.len(),
             self.has_eager_step_inputs(),
-        )
+        ) {
+            nxrt_session::ProgramTarget::DecodeInline
+        } else {
+            nxrt_session::ProgramTarget::Main
+        }
     }
 
     /// Rewind by prefix-slicing every carried host KV tensor.

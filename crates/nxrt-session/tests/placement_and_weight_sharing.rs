@@ -719,7 +719,9 @@ fn host_root_moves_the_admitted_lowering_into_optimization_once() {
         let output = session.run(&inputs).unwrap();
         assert_eq!(output[0].to_vec_f32(), [sign + 9.; 4]);
         let verify = session
-            .run_verify_sibling_with_device_bindings(&inputs, &mut [])
+            .bound_program(nxrt_session::ProgramTarget::Verify)
+            .unwrap()
+            .run(nxrt_session::RegionInputs::Tensors(&inputs), &mut [])
             .unwrap();
         assert_eq!(verify[0].as_ref().unwrap().as_bytes(), output[0].as_bytes());
     }
@@ -769,7 +771,9 @@ fn shared_host_roots_use_the_admitted_weight_namespace() {
     assert_eq!(decode.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [10.; 4]);
     assert!(decode.enable_verify_sibling().unwrap());
     let verified = decode
-        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .bound_program(nxrt_session::ProgramTarget::Verify)
+        .unwrap()
+        .run(nxrt_session::RegionInputs::Tensors(&[("x", &x)]), &mut [])
         .unwrap();
     assert_eq!(verified[0].as_ref().unwrap().to_vec_f32(), [10.; 4]);
     drop(verified);

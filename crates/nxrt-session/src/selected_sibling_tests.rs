@@ -91,8 +91,7 @@ fn cuda_verify_sibling_preserves_logical_narrow_attention() {
             })
         };
         assert!(uses_storage_attention(primary.graph()));
-        let mut sibling =
-            session_build::build_verify_sibling(&mut primary, Default::default(), None).unwrap();
+        let mut sibling = primary.verify_sibling(Default::default(), None).unwrap();
         assert!(uses_storage_attention(sibling.graph()));
         let mut observed = build(observed);
         assert!(!uses_storage_attention(observed.graph()));
@@ -304,9 +303,7 @@ fn decode_inline_refuses_to_fork_the_scan_body_random_stream() {
     let next =
         |plan: &mut crate::session_plan::SessionPlan| plan.run(&feeds).unwrap()[1].to_vec_f32();
     assert_eq!(next(&mut main), next(&mut reference));
-    let Err(error) =
-        session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
-    else {
+    let Err(error) = main.decode_inline_sibling(Default::default(), None) else {
         panic!("an inline sibling would start its own random stream");
     };
     assert!(error.to_string().contains("implicit node state"), "{error}");
@@ -320,7 +317,8 @@ fn decode_inline_refuses_to_fork_the_scan_body_random_stream() {
 fn decode_inline_sibling_is_byte_exact_with_scan_and_preserves_state() {
     const W: usize = 3;
     let mut main = build_main_exec(recurrent_state_graph());
-    let mut sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
+    let mut sib = main
+        .decode_inline_sibling(Default::default(), None)
         .unwrap()
         .expect("recurrent single-trip Scan must yield a decode-inline sibling");
 
@@ -405,7 +403,8 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
 
     // Handoff: prefill on main, decode on the sibling — same persistent buffer.
     let mut main = build_main_exec(recurrent_state_graph());
-    let mut sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
+    let mut sib = main
+        .decode_inline_sibling(Default::default(), None)
         .unwrap()
         .unwrap();
     let mut binding = allocate_state(&main);
@@ -439,7 +438,8 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
 #[test]
 fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
     let mut main = build_main_exec(recurrent_state_graph());
-    let sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
+    let sib = main
+        .decode_inline_sibling(Default::default(), None)
         .unwrap()
         .unwrap();
 
@@ -496,7 +496,7 @@ fn decode_inline_sibling_none_for_dense_graph() {
 
     let mut main = build_main_exec(g);
     assert!(
-        session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
+        main.decode_inline_sibling(Default::default(), None)
             .unwrap()
             .is_none(),
         "a dense decoder must not build a decode-inline sibling"

@@ -3744,7 +3744,8 @@ impl NativeDecodeSession {
         let uses_decode_pool = self.uses_decode_pool;
         // Inc-1b PR-2: decide decode-inline routing before borrowing `cpu_kv`
         // mutably (the decision reads `self.session`/`self.decode_inline`).
-        let route_inline = self.route_decode_inline(token_ids);
+        let target = self.decode_program(token_ids);
+        let route_inline = target == nxrt_session::ProgramTarget::DecodeInline;
         let scoped_inputs = (self.has_request_static_inputs()
             || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then(|| scoped_native_host_inputs(&bindings))
@@ -3775,47 +3776,23 @@ impl NativeDecodeSession {
                         &mut state.bindings,
                     )
                     .map_err(anyhow::Error::from)
-            } else if route_inline {
-                // Route this single-token decode step to the decode-specialized
-                // inlined-body sibling exec (eager), binding the identical
-                // persistent KV/state buffers so recurrent-state continuity is
-                // preserved across the prefill→decode boundary.
-                nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
-                    match &scoped_inputs {
-                        Some(inputs) => self
-                            .session
-                            .run_decode_inline_host_inputs_with_device_bindings(
-                                inputs,
-                                &mut state.bindings,
-                            ),
-                        None => self
-                            .session
-                            .run_decode_inline_with_device_bindings(&bindings, &mut state.bindings),
-                    }
-                    .map_err(anyhow::Error::from)
-                })
-            } else if sequence_rows == 1 && !self.has_plugin_fused {
-                nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
-                    match &scoped_inputs {
-                        Some(inputs) => self
-                            .session
-                            .run_host_inputs_with_device_bindings(inputs, &mut state.bindings),
-                        None => self
-                            .session
-                            .run_with_device_bindings(&bindings, &mut state.bindings),
-                    }
-                    .map_err(anyhow::Error::from)
-                })
             } else {
-                match &scoped_inputs {
-                    Some(inputs) => self
+                use nxrt_session::RegionInputs;
+                let inputs = match &scoped_inputs {
+                    Some(inputs) => RegionInputs::ScopedHost(inputs),
+                    None => RegionInputs::Tensors(&bindings),
+                };
+                let mut run = || -> anyhow::Result<_> {
+                    Ok(self
                         .session
-                        .run_host_inputs_with_device_bindings(inputs, &mut state.bindings),
-                    None => self
-                        .session
-                        .run_with_device_bindings(&bindings, &mut state.bindings),
+                        .bound_program(target)?
+                        .run(inputs, &mut state.bindings)?)
+                };
+                if route_inline || (sequence_rows == 1 && !self.has_plugin_fused) {
+                    nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, run)
+                } else {
+                    run()
                 }
-                .map_err(anyhow::Error::from)
             }
         };
         let outputs = match run_result {

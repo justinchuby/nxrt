@@ -9,7 +9,7 @@
 //! uncaptured kernel-launch cost (measured ~2.8x below the graph-captured ceiling
 //! and ~2x below ORT-CUDA on qwen3-0.6b). Inc3c writes those one-token per-step
 //! tensors into *persistent* device bindings and reuses the captured
-//! `run_one_token` graph. This is now **default-on**;
+//! `run_bound_step` graph. This is now **default-on**;
 //! `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS=0` is the opt-out escape hatch
 //! that forces the eager owned path (which stays byte-identical).
 //!
