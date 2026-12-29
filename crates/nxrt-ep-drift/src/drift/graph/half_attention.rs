@@ -58,6 +58,34 @@ fn key_splits(rows: i32, keys: i32, vd: i32) -> i32 {
 // The cooperative variant needs at most 24 KiB for rows plus 32 factors.
 const MAX_TILED_WIDTH: i32 = 192;
 
+// One SIMD group can own all 512 values without repeating the dot
+// products. Require enough independent rows to cover the extra registers.
+fn wide_prefill(geometry: [i32; 16]) -> bool {
+    let [
+        batch,
+        heads,
+        _,
+        queries,
+        keys,
+        _,
+        width,
+        vd,
+        _,
+        _,
+        _,
+        _,
+        _,
+        window,
+        ..,
+    ] = geometry;
+    width == 512
+        && vd == 512
+        && window <= 0
+        && queries >= 256
+        && keys >= 256
+        && batch * heads * queries >= 4096
+}
+
 // Dense, noncausal attention only. Preserve the ordered reduction for
 // decode, cache writes, masking, clipping and fewer than eight queries.
 fn can_tile(geometry: [i32; 16]) -> bool {
@@ -593,8 +621,9 @@ pub(super) fn emit(
         1
     };
     // A split must cover the entire value head in one pass. Keep the
-    // smaller register footprint for unsplit rows and scalar devices.
-    let chunks = ((vd - 1) / lanes + 1).min(if splits > 1 { 16 } else { 8 });
+    // smaller register footprint for low occupancy and scalar devices.
+    let full_head = splits > 1 || (parallel && wide_prefill(geometry));
+    let chunks = ((vd - 1) / lanes + 1).min(if full_head { 16 } else { 8 });
     let tile = chunks * lanes;
     let tiles = (vd - 1) / tile + 1;
     let (out_type, group, store, target) = if splits == 1 {
@@ -650,7 +679,7 @@ pub(super) fn emit(
     };
     // Overlap independent key and value reads across a small block. Keep
     // the online softmax in key order, with at most 32 half values per lane.
-    let block = if splits == 1 {
+    let block = if !full_head {
         1
     } else if chunks > 8 {
         2
@@ -813,6 +842,51 @@ mod tests {
         g.set_outputs(vec![out]);
         g.insert_node(node);
         g
+    }
+
+    #[test]
+    fn wide_prefill_needs_long_rows_and_sufficient_parallelism() {
+        let shape = [1, 16, 2, 256, 256, 0, 512, 512, 1, 0, 0, 0, 0, 0, 0, 0];
+        assert!(wide_prefill(shape));
+        for (axis, value) in [(1, 8), (3, 1), (4, 255), (6, 256), (7, 513), (13, 64)] {
+            let mut other = shape;
+            other[axis] = value;
+            assert!(!wide_prefill(other));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the Metal backend"]
+    fn metal_wide_prefill_matches_two_value_stripes() -> anyhow::Result<()> {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            for seq in [false, true] {
+                let make = |batch| {
+                    let mut g = graph(dtype, [batch, 8, 2, 257, 257, 512, 512], false, seq);
+                    g.node_mut(NodeId(0))
+                        .attributes_mut()
+                        .insert("is_causal".into(), Attribute::Int(1));
+                    g
+                };
+                let data = [8, 2, 2].map(|heads| {
+                    (0..heads * 257 * 512)
+                        .map(|i| 0x3b00u16 + ((i * 17) % 1021) as u16)
+                        .collect::<Vec<_>>()
+                });
+                let run = |batch, inputs: &[Vec<u16>; 3]| {
+                    run_typed_metal(
+                        &make(batch),
+                        &inputs.each_ref().map(Vec::as_slice),
+                        dtype,
+                        0xdead,
+                    )
+                };
+                let single = run(1, &data)?;
+                let paired = run(2, &data.map(|x| x.repeat(2)))?;
+                assert_eq!(paired.len(), single.len() * 2);
+                assert!(paired.iter().eq(single.iter().cycle().take(paired.len())));
+            }
+        }
+        Ok(())
     }
 
     #[test]
