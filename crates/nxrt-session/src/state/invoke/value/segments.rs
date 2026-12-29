@@ -8,6 +8,12 @@ struct Chunk {
     previous: Option<Arc<Chunk>>,
 }
 
+impl Chunk {
+    fn newest_first(&self) -> impl Iterator<Item = &Chunk> {
+        std::iter::successors(Some(self), |c| c.previous.as_deref())
+    }
+}
+
 impl Drop for Chunk {
     fn drop(&mut self) {
         // A long stream must not recurse once per token. Stop when another
@@ -84,6 +90,48 @@ impl Segments {
         Ok(StateValue(Arc::new(Snapshot::Segments(Box::new(prefix)))))
     }
 
+    // The wire order is the dense Concat order, even when the append axis
+    // follows several outer dimensions. Reverse the links in small runs.
+    // Only index every RUNth chunk, even for single-byte steps. Never
+    // recurse or retain another version.
+    fn visit_bytes(&self, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        const RUN: usize = 128;
+        let mut runs = Vec::new();
+        for first in self.tail.newest_first().step_by(RUN) {
+            runs.try_reserve(1).map_err(|err| rejected(format!(
+                "cannot index TensorBundle segments on axis {}: {err}, free Host memory before exporting",
+                self.axis
+            )))?;
+            runs.push(first);
+        }
+
+        let base = self.base.dense().expect("dense base")[0].try_as_host_bytes()?;
+        let lanes = self.shape[..self.axis].iter().product::<usize>();
+        let mut parts = [&[][..]; RUN];
+        for lane in 0..lanes {
+            let slice = |bytes: &[u8]| {
+                let width = bytes.len() / lanes;
+                lane * width..(lane + 1) * width
+            };
+            visit(&base[slice(base)])?;
+            for first in runs.iter().rev() {
+                let mut start = RUN;
+                for chunk in first.newest_first().take(RUN) {
+                    let bytes = chunk.step.try_as_host_bytes()?;
+                    start -= 1;
+                    parts[start] = &bytes[slice(bytes)];
+                }
+                for part in &parts[start..] {
+                    visit(part)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Concat interleaves the segments once per outer lane. Walk newest
     // first, writing backwards within each lane, without a staging Vec.
     pub(super) fn materialize(&self, allocator: Option<&HostTensorAllocator>) -> Result<Tensor> {
@@ -103,8 +151,7 @@ impl Segments {
                 let lanes = self.shape[..self.axis].iter().product::<usize>();
                 let width = dst.len() / lanes;
                 let mut end = width;
-                let chunks =
-                    std::iter::successors(Some(self.tail.as_ref()), |c| c.previous.as_deref());
+                let chunks = self.tail.newest_first();
                 let base = &self.base.dense().expect("dense base")[0];
                 for t in chunks.map(|c| &c.step).chain([base]) {
                     let src = t.try_as_host_bytes()?;
@@ -125,6 +172,36 @@ impl Segments {
 }
 
 impl StateValue {
+    /// Write the dense Host bytes of each TensorBundle field in schema order.
+    /// No names, shapes or framing are included. The caller owns the stream
+    /// and must discard partial writes. Use a buffered writer for small steps.
+    /// The source stays immutable, including across forks and failed writes.
+    pub fn write_bundle_fields(&self, writer: &mut dyn std::io::Write) -> Result<()> {
+        let binding = self.bundle().ok_or_else(|| {
+            rejected("expected TensorBundle, use write_kv_rows for KVCache".into())
+        })?;
+        let mut write = |index: usize, bytes: &[u8]| {
+            writer
+                .write_all(bytes)
+                .map_err(|source| crate::SessionError::BundleFieldIo {
+                    operation: "write",
+                    schema: binding.spec.schema.clone(),
+                    field: binding.spec.fields[index].name.clone(),
+                    source,
+                })
+        };
+        match self.0.as_ref() {
+            Snapshot::Segments(parts) => parts.visit_bytes(|bytes| write(0, bytes)),
+            Snapshot::Bundle(_, fields) => {
+                for (i, field) in fields.iter().enumerate() {
+                    write(i, field.try_as_host_bytes()?)?;
+                }
+                Ok(())
+            }
+            Snapshot::Kv(_) => unreachable!("checked bundle"),
+        }
+    }
+
     pub(in super::super) fn bind_fields(
         &self,
         spec: &state::BundleSpec,

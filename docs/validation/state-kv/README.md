@@ -430,6 +430,16 @@ also injects a short write followed by an error and checks that there is
 no implicit retry. A fresh export of the pinned cut must match the full
 original file after a dense-to-paged restore.
 
+[TensorBundle streaming](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+saves recurrence and RNG with the Host tensor grant fully occupied.
+Truncate the last field, check that no earlier allocation remains, then
+restore and re-encode byte for byte. Reject inconsistent shared dimensions
+before consuming input and invalid Bool bytes before publication.
+[Segmented history](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+compares 389 uneven appends on two axes with a dense export and restores
+the bytes through the bare graph API. The write allocation check excludes
+the preallocated output buffer and the dense reference.
+
 [Local workflow checkpoints](../../../crates/nxrt-engine/tests/workflow_session_continuation.rs)
 compare the complete file bytes before and after an in-memory restore, then
 continue a seeded component stream across owners. One draw can coincide

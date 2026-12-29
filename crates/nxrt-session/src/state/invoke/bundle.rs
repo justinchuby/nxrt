@@ -122,6 +122,40 @@ impl BundleBinding {
         Ok(())
     }
 
+    fn check_field(&self, i: usize, dtype: DataType, shape: &[usize]) -> Result<()> {
+        let f = &self.spec.fields[i];
+        if dtype != f.dtype
+            || shape.len() != f.shape.len()
+            || f.shape
+                .iter()
+                .zip(shape)
+                .any(|(&d, &n)| d.as_static().is_some_and(|k| k != n))
+        {
+            return Err(rejected(format!(
+                "bundle {:?} field {:?} requires {:?} {:?}, got {dtype:?} {shape:?}",
+                self.spec.schema, f.name, f.dtype, f.shape
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_shapes(&self, shapes: &[&[usize]]) -> Result<()> {
+        self.check_count(shapes.len())?;
+        for (i, (field, &shape)) in self.spec.fields.iter().zip(shapes).enumerate() {
+            self.check_field(i, field.dtype, shape)?;
+            if shape.iter().any(|&n| i64::try_from(n).is_err())
+                || nxrt_ir::checked_expected_bytes(field.dtype, shape)
+                    .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                return Err(rejected(format!(
+                    "bundle {:?} field {:?} exceeds Host limits for {:?} {shape:?}, restore a smaller tensor",
+                    self.spec.schema, field.name, field.dtype
+                )));
+            }
+        }
+        bind_symbols(&self.spec, shapes.iter().copied(), &mut HashMap::new())
+    }
+
     pub(super) fn check<'a>(
         &self,
         fields: impl ExactSizeIterator<Item = Input<'a>>,
@@ -129,23 +163,7 @@ impl BundleBinding {
     ) -> Result<()> {
         self.check_count(fields.len())?;
         for (i, (f, t)) in self.spec.fields.iter().zip(fields).enumerate() {
-            if t.dtype() != f.dtype
-                || t.shape().len() != f.shape.len()
-                || f.shape
-                    .iter()
-                    .zip(t.shape())
-                    .any(|(&d, &n)| d.as_static().is_some_and(|k| k != n))
-            {
-                return Err(rejected(format!(
-                    "bundle {:?} field {:?} requires {:?} {:?}, got {:?} {:?}",
-                    self.spec.schema,
-                    f.name,
-                    f.dtype,
-                    f.shape,
-                    t.dtype(),
-                    t.shape()
-                )));
-            }
+            self.check_field(i, t.dtype(), t.shape())?;
             if let Some(old) = &prior {
                 for (axis, &actual) in t.shape().iter().enumerate() {
                     let expected = match old.append {
@@ -184,8 +202,14 @@ impl BundleBinding {
                 &mut HashMap::new(),
             )?;
         }
+        self.retain_checked(fields.into_iter())
+    }
+
+    pub(super) fn retain_checked(
+        &self,
+        fields: impl Iterator<Item = Tensor>,
+    ) -> Result<StateValue> {
         let fields = fields
-            .into_iter()
             .map(Tensor::into_owned_host_contiguous)
             .collect::<std::result::Result<Box<[_]>, _>>()?;
         Ok(StateValue::from_bundle(self.clone(), fields))
