@@ -2498,7 +2498,10 @@ impl Rotary {
                 match &self.factors {
                     Some(factors) => {
                         let factors = nn::read_parameter(op, factors, DataType::Float32)?;
-                        op.div(&base, &factors)
+                        // Different position blocks can use the same scaled frequencies.
+                        let mut key = b"rotary.factored_frequencies".to_vec();
+                        key.extend_from_slice(&self.frequencies.data);
+                        op.memo_value(&factors, key, |op| op.div(&base, &factors))
                     }
                     None => Ok(base),
                 }
@@ -3506,26 +3509,34 @@ impl CausalBlock {
                 query = op.with_scope("temp_tuning", |op| {
                     // Llama 4 temperature tuning:
                     //   scale(pos) = log(floor((pos + 1) / floor_scale) + 1) * attn_scale + 1
-                    let pos_f32 = op.float_positions(&input.positions)?;
-                    let pos_p1 = op.onnx("Add", &[Input::Value(&pos_f32), Input::F32(1.)], &[])?;
-                    let bucket = op.onnx(
-                        "Div",
-                        &[Input::Value(&pos_p1), Input::F32(tuning.floor_scale)],
-                        &[],
-                    )?;
-                    let bucket = op.unary("Floor", &bucket)?;
-                    let log_term = op.unary("Log1p", &bucket)?;
-                    let scaled = op.onnx(
-                        "Mul",
-                        &[Input::Value(&log_term), Input::F32(tuning.scale)],
-                        &[],
-                    )?;
-                    let factor = op.onnx("Add", &[Input::Value(&scaled), Input::F32(1.)], &[])?;
-                    let factor = op.onnx(
-                        "Unsqueeze",
-                        &[Input::Value(&factor), Input::Ints(&[-1])],
-                        &[],
-                    )?;
+                    let mut key = b"llama4.temperature".to_vec();
+                    key.extend_from_slice(&tuning.floor_scale.to_bits().to_le_bytes());
+                    key.extend_from_slice(&tuning.scale.to_bits().to_le_bytes());
+                    let factor = op.memo_value(&input.positions, key, |op| {
+                        let pos_f32 = op.float_positions(&input.positions)?;
+                        let pos_p1 =
+                            op.onnx("Add", &[Input::Value(&pos_f32), Input::F32(1.)], &[])?;
+                        let bucket = op.onnx(
+                            "Div",
+                            &[Input::Value(&pos_p1), Input::F32(tuning.floor_scale)],
+                            &[],
+                        )?;
+                        let bucket = op.unary("Floor", &bucket)?;
+                        let log_term = op.unary("Log1p", &bucket)?;
+                        let scaled = op.onnx(
+                            "Mul",
+                            &[Input::Value(&log_term), Input::F32(tuning.scale)],
+                            &[],
+                        )?;
+                        let factor =
+                            op.onnx("Add", &[Input::Value(&scaled), Input::F32(1.)], &[])?;
+                        let factor = op.onnx(
+                            "Unsqueeze",
+                            &[Input::Value(&factor), Input::Ints(&[-1])],
+                            &[],
+                        )?;
+                        Ok(factor)
+                    })?;
                     op.mul(&query, &factor)
                 })?;
             }

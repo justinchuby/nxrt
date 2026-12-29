@@ -40,12 +40,10 @@ impl GroupedCausalSelection {
 fn unsqueeze(op: &mut OpBuilder<'_>, value: &Value, axis: i64) -> Result<Value> {
     op.onnx("Unsqueeze", &[value.into(), Input::Ints(&[axis])], &[])
 }
-fn range(op: &mut OpBuilder<'_>, end: i64) -> Result<Value> {
-    op.onnx(
-        "Range",
-        &[Input::I64(0), Input::I64(end), Input::I64(1)],
-        &[],
-    )
+fn range(op: &mut OpBuilder<'_>, end: &Value) -> Result<Value> {
+    op.memo_value(end, b"grouped.range".to_vec(), |op| {
+        op.onnx("Range", &[Input::I64(0), end.into(), Input::I64(1)], &[])
+    })
 }
 fn pad_invalid(op: &mut OpBuilder<'_>, value: &Value, count: i64) -> Result<Value> {
     if count == 0 {
@@ -137,11 +135,7 @@ impl Module for GroupedCausalSelection {
                     &[("axis", Attribute::Int(0))],
                 )?
             };
-            let candidates = op.onnx(
-                "Range",
-                &[Input::I64(0), (&length).into(), Input::I64(1)],
-                &[],
-            )?;
+            let candidates = range(op, &length)?;
             let after_start = op.onnx(
                 "GreaterOrEqual",
                 &[(&candidates).into(), (&first).into()],
@@ -196,7 +190,8 @@ impl Module for GroupedCausalSelection {
             )?;
             let ids = unsqueeze(op, &ids, -1)?;
             let base = op.onnx("Mul", &[(&ids).into(), Input::I64(self.group_size)], &[])?;
-            let offsets = range(op, self.group_size)?;
+            let extent = op.literal_value(Input::I64(self.group_size))?;
+            let offsets = range(op, &extent)?;
             let expanded = op.add(&base, &offsets)?;
             let expanded = op.onnx("Max", &[(&expanded).into(), Input::I64(-1)], &[])?;
             let expanded = op.reshape_to(&expanded, &[0, 0, group_budget * self.group_size])?;
@@ -207,7 +202,8 @@ impl Module for GroupedCausalSelection {
             &[(&complete).into(), Input::I64(self.group_size)],
             &[],
         )?;
-        let offsets = range(op, self.group_size - 1)?;
+        let extent = op.literal_value(Input::I64(self.group_size - 1))?;
+        let offsets = range(op, &extent)?;
         let tail = op.add(&tail_base, &offsets)?;
         let valid = op.onnx("Less", &[(&tail).into(), (&query_counts).into()], &[])?;
         let tail = op.onnx(

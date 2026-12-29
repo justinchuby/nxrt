@@ -71,6 +71,14 @@ fn pure(n: &Node) -> bool {
                 | "Abs"
                 | "Exp"
                 | "Log"
+                | "Log1p"
+                | "Floor"
+                | "Ceil"
+                | "Round"
+                | "Mod"
+                | "Sinh"
+                | "Cosh"
+                | "RotaryEmbedding"
                 | "Sqrt"
                 | "Reciprocal"
                 | "Relu"
@@ -140,6 +148,18 @@ fn identity_view(g: &Graph, n: &Node, x: ValueId) -> bool {
     let Some(shape) = g.value(x).tensor_shape() else {
         return false;
     };
+    // A direct Shape of this exact value preserves every extent, including
+    // symbolic zeroes. An equally ranked peer can have different extents.
+    if let Some(id) = g.value(*target).producer() {
+        let source = g.node(id);
+        if plain(source)
+            && source.op_type == "Shape"
+            && source.inputs() == [Some(x)]
+            && span(g, source).is_some_and(|dims| dims.len() == shape.len())
+        {
+            return true;
+        }
+    }
     let Some((sizes, 1)) = literal(g, *target) else {
         return false;
     };

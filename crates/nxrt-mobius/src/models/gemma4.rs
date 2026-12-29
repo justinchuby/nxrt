@@ -406,6 +406,7 @@ impl Gemma4 {
         let mut layer_ple = ple_all.clone();
         let mut logits_rows = logits_indices.clone();
         let mut row_shift: Option<Value> = None;
+        let mut shifted_length: Option<(Value, Value, Value)> = None;
         let hidden = op.with_scope("model", |op| {
             for (il, (layer, past_kv)) in self.0.layers.iter().zip(past_caches).enumerate() {
                 let (next_hidden, out_kv) = op.with_scope(format!("layers.{il}"), |op| {
@@ -442,12 +443,17 @@ impl Gemma4 {
                                     }
                                 };
                                 let q = norm_head(op, q_raw, a.heads, &a.q_norm)?;
-                                let k = norm_head(op, k_raw, a.kv_heads, k_norm)?;
-                                // Gemma 4 applies weightless per-head RMSNorm to V (`gemma4.cpp:334`)
-                                let v_4d = op.reshape_to(
-                                    &v_raw,
-                                    &[0, 0, a.kv_heads as i64, a.head_width as i64],
-                                )?;
+                                // A tied V reads the same projected heads before K normalization.
+                                let shape = [0, 0, a.kv_heads as i64, a.head_width as i64];
+                                let k_4d = op.reshape_to(&k_raw, &shape)?;
+                                let v_4d = if k_raw == v_raw {
+                                    k_4d.clone()
+                                } else {
+                                    op.reshape_to(&v_raw, &shape)?
+                                };
+                                let k = k_norm.forward(op, k_4d)?;
+                                let k = op.reshape_to(&k, &[0, 0, -1])?;
+                                // Gemma 4 applies weightless per-head RMSNorm to V.
                                 let v_norm = crate::nn::unit_rms_norm(op, &v_4d, a.epsilon)?;
                                 let v = op.reshape_to(&v_norm, &[0, 0, -1])?;
                                 let (cos, sin) = a.rotary.phases(op, &layer_positions)?;
@@ -510,12 +516,17 @@ impl Gemma4 {
                                 // already has an empty causal window.
                                 let valid_len = match &row_shift {
                                     Some(shift) => {
-                                        let shifted = op.add(&valid_len, shift)?;
-                                        op.onnx(
-                                            "Max",
-                                            &[(&shifted).into(), Input::I64(0)],
-                                            &[],
-                                        )?
+                                        // A local source may have a different retained length.
+                                        if let Some((length, offset, result)) = &shifted_length
+                                            && length == &valid_len && offset == shift
+                                        {
+                                            result.clone()
+                                        } else {
+                                            let shifted = op.add(&valid_len, shift)?;
+                                            let clipped = op.onnx("Max", &[(&shifted).into(), Input::I64(0)], &[])?;
+                                            shifted_length = Some((valid_len, shift.clone(), clipped.clone()));
+                                            clipped
+                                        }
                                     }
                                     None => valid_len,
                                 };

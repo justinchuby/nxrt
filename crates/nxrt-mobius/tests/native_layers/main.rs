@@ -275,10 +275,23 @@ fn graph_quality_checks_broadcast_inference_and_partial_shape_constants() {
         ));
         g.add_output(y);
     }
+    let other_dim = Dim::Symbolic(g.intern_symbol("other"));
+    let other = g.create_value(DataType::Float32, vec![other_dim, 4.into()]);
+    g.add_input(other);
+    for (op, input) in [("Reshape", x), ("Expand", x), ("Expand", other)] {
+        let y = g.create_value(DataType::Float32, dims.clone());
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            vec![Some(input), Some(shape)],
+            vec![y],
+        ));
+        g.add_output(y);
+    }
     g.validate().unwrap();
     let mut issues = vec![];
     quality::inspect(&g, &mut issues, false);
-    assert_eq!(issues.len(), 3, "{issues:?}");
+    assert_eq!(issues.len(), 5, "{issues:?}");
     for message in ["Gather: use a literal", "Expand: reuse", "Reshape: reuse"] {
         assert!(issues.iter().any(|s| s.contains(message)), "{issues:?}");
     }
