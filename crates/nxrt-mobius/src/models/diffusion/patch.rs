@@ -21,6 +21,33 @@ pub(super) fn modulate<const N: usize>(
         .map_err(|_| invalid("unexpected modulation width"))
 }
 
+/// Select only the modulation slots the readout consumes. Keep the packed
+/// source projection intact and validate its full width before slicing.
+pub(super) fn selected_modulation<const N: usize>(
+    op: &mut OpBuilder<'_>,
+    linear: &Linear,
+    conditioning: &Value,
+    width: usize,
+    total: usize,
+    slots: [usize; N],
+) -> Result<[Value; N]> {
+    if width == 0
+        || width.checked_mul(total) != Some(linear.output_width())
+        || slots.iter().any(|&s| s >= total)
+        || i64::try_from(linear.output_width()).is_err()
+    {
+        return Err(invalid("invalid packed modulation width or slot"));
+    }
+    let y = linear.forward(op, conditioning.clone())?;
+    let y = unsqueeze(op, &y, &[1])?;
+    slots
+        .into_iter()
+        .map(|s| super::flow::slice_axis(op, &y, (s * width) as i64, ((s + 1) * width) as i64, -1))
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| invalid("unexpected modulation count"))
+}
+
 pub(super) fn affine(
     op: &mut OpBuilder<'_>,
     x: &Value,

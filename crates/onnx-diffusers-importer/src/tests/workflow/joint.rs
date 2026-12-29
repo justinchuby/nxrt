@@ -207,6 +207,7 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
             )
         };
         let graph = build()?;
+        crate::tests::quality::assert_clean(&graph.graph);
         let count = |op: &str| {
             graph
                 .graph

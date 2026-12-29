@@ -282,24 +282,39 @@ impl Editor {
         let time = op.reshape_to(&time, &[0, 6, d as i64])?;
         let mut text = self.caption.forward(op, text)?;
         let attention = self.attention(op, [b, n, groups], extent, mask)?;
-        for [img, txt] in &self.layers {
+        for (index, [img, txt]) in self.layers.iter().enumerate() {
             let a = table::<6>(op, &img.table, &time, d, false)?;
-            let z = table::<6>(op, &txt.table, &time, d, false)?;
             let xi = affine(op, &x, &a[0], &a[1], 1e-6)?;
-            let xt = affine(op, &text, &z[0], &z[1], 1e-6)?;
+            // The final caption contributes to joint attention but no
+            // subsequent block consumes its residual or MLP.
+            let (xt, update) = if index + 1 == self.layers.len() {
+                let table = read_parameter(op, &txt.table, F)?;
+                let rows = op.add(&time, &table)?;
+                let shift = super::super::flow::slice_axis(op, &rows, 0, 1, 1)?;
+                let scale = super::super::flow::slice_axis(op, &rows, 1, 2, 1)?;
+                (affine(op, &text, &shift, &scale, 1e-6)?, None)
+            } else {
+                let z = table::<6>(op, &txt.table, &time, d, false)?;
+                (affine(op, &text, &z[0], &z[1], 1e-6)?, Some(z))
+            };
             let y = attention
                 .fused_streams(op, [(&img.qkv, &img.norms, xi), (&txt.qkv, &txt.norms, xt)])?;
-            let [yi, yt] = op
-                .onnx_multi(
-                    "Split",
-                    2,
-                    &[(&y).into(), Input::Ints(&[n as i64, t as i64])],
-                    &[("axis", Attribute::Int(1))],
-                )?
-                .try_into()
-                .map_err(|_| bad())?;
+            let yi = if let Some(z) = update {
+                let [yi, yt] = op
+                    .onnx_multi(
+                        "Split",
+                        2,
+                        &[(&y).into(), Input::Ints(&[n as i64, t as i64])],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                    .try_into()
+                    .map_err(|_| bad())?;
+                text = txt.finish(op, text, yt, &z)?;
+                yi
+            } else {
+                super::super::flow::slice_axis(op, &y, 0, n as i64, 1)?
+            };
             x = img.finish(op, x, yi, &a)?;
-            text = txt.finish(op, text, yt, &z)?;
         }
         let x = LayerNorm::without_affine(1e-6, F)?.forward(op, x)?;
         let x = self.output.forward(op, x)?;

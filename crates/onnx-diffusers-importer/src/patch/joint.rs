@@ -314,6 +314,19 @@ impl JointClip {
             output: b.linear("proj_out", d, output, true)?,
         }
         .build(budget)?;
-        b.finish(graph, inspected, admission)
+        if dual < c.num_layers {
+            return b.finish(graph, inspected, admission);
+        }
+        let last = format!("transformer_blocks.{}", c.num_layers - 1);
+        b.finish_without_text_update(
+            graph,
+            inspected,
+            admission,
+            [
+                format!("{last}.attn1.to_add_out"),
+                format!("{last}.txt_ff.net.0.proj"),
+                format!("{last}.txt_ff.net.2"),
+            ],
+        )
     }
 }

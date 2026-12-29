@@ -243,6 +243,55 @@ impl<'a, C: SourceProfile> Bindings<'a, C> {
     ) -> Result<ComponentGraph> {
         self.finish_with_auxiliary(graph, None, inspected, admission)
     }
+    /// The full source block has already been bound and shape-checked.
+    /// Image-only readouts omit exactly the last caption output and MLP.
+    /// Check names as well as count so an extra tensor cannot substitute
+    /// for an omitted or missing projection.
+    pub fn finish_without_text_update(
+        &self,
+        graph: Graph,
+        inspected: InspectedSafeTensors,
+        admission: Arc<dyn ExternalMappingAdmission>,
+        projections: [String; 3],
+    ) -> Result<ComponentGraph> {
+        let mut expected = self
+            .tensors
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        for stem in projections {
+            for suffix in ["weight", "bias"] {
+                let key = format!("{stem}.{suffix}");
+                ensure!(
+                    expected.remove(key.as_str()),
+                    "missing validated terminal text parameter {key}"
+                );
+            }
+        }
+        for (&id, w) in graph.initializers() {
+            if matches!(w, WeightRef::Unresolved { .. }) {
+                let key = graph
+                    .value(id)
+                    .name
+                    .as_deref()
+                    .context("unnamed diffusion parameter")?;
+                ensure!(
+                    expected.remove(key),
+                    "unexpected prediction parameter {key}, check the terminal text projection layout"
+                );
+            }
+        }
+        ensure!(
+            expected.is_empty(),
+            "unused diffusion parameter {:?}, check the original prediction checkpoint",
+            expected.first()
+        );
+        Ok(ComponentGraph {
+            graph,
+            weights: inspected.admit(admission)?,
+        })
+    }
+
     /// The predictor and its request-time position crop use disjoint keys
     /// from one checkpoint. Admit the backing files only once.
     pub fn finish_with_auxiliary(

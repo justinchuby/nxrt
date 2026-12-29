@@ -488,6 +488,12 @@ fn bind<const N: usize>(
             vision: vision(image_tokens)?,
         })))?,
     };
+    // Decoder blocks restart from image tokens and never read the text stream.
+    let decoder = match &prompt {
+        VideoPrompt::Projected(p) => p.decoder_layers,
+        VideoPrompt::Refined { .. } => 0,
+    };
+    let omit_text = single == decoder;
     let (dual, single) = b.flow_blocks([c.num_layers, single], d, head, 4 * d, |key, count| {
         linear(key, d, count * d)
     })?;
@@ -534,5 +540,18 @@ fn bind<const N: usize>(
         output: linear("proj_out", d, width)?,
     }
     .build(budget)?;
-    b.finish(graph, inspected, admission)
+    if !omit_text {
+        return b.finish(graph, inspected, admission);
+    }
+    let last = format!("transformer_blocks.{}", c.num_layers - 1);
+    b.finish_without_text_update(
+        graph,
+        inspected,
+        admission,
+        [
+            format!("{last}.attn.to_add_out"),
+            format!("{last}.ff_context.net.0.proj"),
+            format!("{last}.ff_context.net.2"),
+        ],
+    )
 }
