@@ -1,7 +1,12 @@
 use std::{env, path::Path};
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("emscripten") {
+    let target = env::var("CARGO_CFG_TARGET_OS");
+    if target.as_deref() == Ok("android") {
+        // Cover the cdylib and on-device test executables, including NDK r27.
+        println!("cargo:rustc-link-arg=-Wl,-z,max-page-size=16384");
+    }
+    if target.as_deref() != Ok("emscripten") {
         return;
     }
 
