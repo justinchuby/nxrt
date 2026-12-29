@@ -289,6 +289,24 @@ template <typename Fn> jbyteArray hubResult(JNIEnv *env, Fn operation) {
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_planExternal(JNIEnv *env, jobject, jbyteArray graph, jbyteArray root,
+                                    jbyteArray listing, jlong limit, jint count) {
+    return hubResult(env, [&](char **out) {
+        auto body = utf8(env, listing);
+        return nxrt_hub_plan_external(utf8(env, graph).c_str(), utf8(env, root).c_str(),
+                                      reinterpret_cast<const uint8_t *>(body.data()), body.size(), limit, count, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_groupPath(JNIEnv *env, jobject, jbyteArray plan, jbyteArray root,
+                                 jlong limit, jint count, jboolean publish) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_group_path(utf8(env, plan).c_str(), utf8(env, root).c_str(), limit, count, publish, out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_ai_nxrt_HubNative_parseLink(JNIEnv *env, jobject, jbyteArray link) {
     return hubResult(env, [&](char **out) {
         return nxrt_hub_parse_link(utf8(env, link).c_str(), out);

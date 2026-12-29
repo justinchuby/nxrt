@@ -23,7 +23,8 @@ after session teardown. Swift and Android tests can use the same
 
 The optional Hub API in [nxrt_hub.h](../../crates/nxrt-capi/include/nxrt_hub.h)
 uses an application-private directory for each installation. Keep it on a
-volume that supports hard links and atomic directory renames.
+volume that supports atomic directory renames. If private storage denies
+hard links, publication copies and verifies each payload instead.
 
 1. Install the verified graph blob first. Supply its descriptor, directory,
    pinned repository listing, total payload byte limit and repository file
@@ -33,6 +34,9 @@ volume that supports hard links and atomic directory renames.
    resources. This scan cannot establish execution support.
 2. Review the returned JSON. It contains the original `entry` descriptor
    and an array of `files` descriptors, one per distinct relative dependency.
+   `downloadBytes` covers the sidecars. `additionalPeakBytes` covers those
+   downloads plus a complete assembled copy, beyond the existing graph.
+   Allow extra space for filesystem overhead and concurrent transfers.
    Obtain consent and recheck free space for the transfers. Use the ordinary
    transfer API to install each blob into the same directory. Persist the
    plan in trusted app storage. Never accept a downloaded group as proof of
