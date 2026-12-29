@@ -3,10 +3,11 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Optional Hub C ABI marshaling delegates artifact selection, validation and installation to nxrt-hub. Keep the default runtime free of Hub dependencies.
 - C ABI surface for the standalone native ONNX runtime (`nxrt_*`) with strict FFI panic fences and retrievable error messages.
 
 ## Does not own
 - GenAI product policies (tokenization, chat templates, KV scheduling, HTTP serving), operator kernel implementations, or the ORT `OrtGetApiBase` C vtable.
 
 ## Dependency boundary
-- Runtime surface; production dependencies flow downward to `nxrt-session`, `nxrt-loader`, and `nxrt-ir`. Must not depend on `onnx-genai-*`.
+- Runtime surface; production dependencies flow downward to `nxrt-session`, `nxrt-loader`, `nxrt-ir`, and optional `nxrt-hub`. Must not depend on `onnx-genai-*`.

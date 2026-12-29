@@ -15,7 +15,7 @@ case "$(uname -s)" in
     Linux) os=linux; ext=so; libs=(-lpthread -ldl -lm) ;;
     *) echo "Use a Linux or macOS host" >&2; exit 2 ;;
 esac
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -shared -fPIC -I"$include" -I"$include/$os" \
+"${CXX:-c++}" -DNXRT_HUB=1 -std=c++17 -Wall -Wextra -Werror -shared -fPIC -I"$include" -I"$include/$os" \
     -Icrates/nxrt-capi/include mobile/android/src/main/cpp/session.cpp "$archive" \
     "${libs[@]}" -o "$out/libnxrt_jni.$ext"
 kotlinc mobile/android/src/{main,check}/kotlin/ai/nxrt/*.kt -include-runtime -d "$out/nxrt-android-smoke.jar"

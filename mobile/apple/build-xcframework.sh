@@ -9,10 +9,11 @@ target_dir="$(cd "$target_dir" && pwd)"
 work="$(mktemp -d "$root/mobile/apple/Artifacts/build.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/Headers"
-cp crates/nxrt-capi/include/nxrt.h "$work/Headers/"
+cp crates/nxrt-capi/include/nxrt{,_hub}.h "$work/Headers/"
 cat > "$work/Headers/module.modulemap" <<'MAP'
 module CNXRT {
     header "nxrt.h"
+    header "nxrt_hub.h"
     export *
 }
 MAP
@@ -22,7 +23,7 @@ export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_INCREMENTAL=0
 args=()
 for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim; do
-    cargo rustc --locked -p nxrt-capi --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
+    cargo rustc --locked -p nxrt-capi --features hub --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
     args+=(-library "$target_dir/$target/debug/libnxrt_capi.a" -headers "$work/Headers")
 done
 xcodebuild -create-xcframework "${args[@]}" -output "$work/CNXRT.xcframework"

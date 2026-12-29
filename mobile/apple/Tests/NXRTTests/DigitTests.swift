@@ -1,4 +1,5 @@
 import Foundation
+import NXRTHub
 @testable import PlaygroundKit
 import Testing
 
@@ -15,8 +16,10 @@ private func descriptor() throws -> DigitModel {
   defer { try? FileManager.default.removeItem(at: dir) }
   let original = Data([1, 2, 3])
   try original.write(to: model.file(in: dir))
+  let bad = dir.appendingPathComponent("bad")
+  try Data(repeating: 0, count: model.bytes).write(to: bad)
   #expect(throws: (any Error).self) {
-    try model.install(Data(repeating: 0, count: model.bytes), in: dir)
+    try model.artifact.install(transfer: bad, in: dir)
   }
   #expect(try Data(contentsOf: model.file(in: dir)) == original)
   #expect(throws: (any Error).self) { try model.checkLocal(in: dir) }
@@ -29,9 +32,13 @@ func classifyStroke() async throws {
   defer { try? FileManager.default.removeItem(at: dir) }
   let model = try descriptor()
   if path == "download" {
-    try await model.download(to: dir)
+    let resolved = try await HubArtifact.resolve(repository: model.repository, revision: model.revision,
+                                                 filename: model.filename, maxBytes: UInt64(model.bytes))
+    #expect(resolved.url == model.source)
+    #expect(resolved.file(in: dir) == model.file(in: dir))
+    try await resolved.download(to: dir)
   } else {
-    try model.install(Data(contentsOf: URL(fileURLWithPath: path)), in: dir)
+    try model.artifact.install(transfer: URL(fileURLWithPath: path), in: dir)
   }
   var pixels = [Float](repeating: 0, count: 784)
   for y in 4...23 {

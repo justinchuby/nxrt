@@ -28,6 +28,7 @@ members = [
     "crates/nxrt-fancy-regex",
     "crates/nxrt-toktrie-hf-tokenizers",
     "crates/nxrt-ort",
+    "crates/nxrt-hub",
     "crates/nxrt-model-io",
     "crates/nxrt-serving",
     "crates/nxrt-server",
@@ -122,6 +123,7 @@ default-members = [
     "crates/nxrt-scheduler",
     "crates/nxrt-decode",
     "crates/nxrt-engine",
+    "crates/nxrt-hub",
     "crates/nxrt-model-io",
     "crates/nxrt-serving",
     "crates/nxrt-server",
@@ -224,6 +226,7 @@ uninlined_format_args = "warn"
 chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
+nxrt-hub = { path = "crates/nxrt-hub", version = "=0.1.0-dev.9" }
 nxrt-model-io = { path = "crates/nxrt-model-io", version = "=0.1.0-dev.9" }
 minijinja = { package = "nxrt-minijinja", path = "crates/nxrt-minijinja", version = "=0.1.0-dev.9" }
 minijinja-contrib = { package = "nxrt-minijinja-contrib", path = "crates/nxrt-minijinja-contrib", version = "=0.1.0-dev.9" }

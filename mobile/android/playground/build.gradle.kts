@@ -14,6 +14,7 @@ android {
     }
     defaultConfig {
         applicationId = "ai.nxrt.playground"
+        missingDimensionStrategy("capabilities", "hub")
         minSdk = 26
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 35

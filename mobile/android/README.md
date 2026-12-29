@@ -3,7 +3,7 @@
 This first library exposes the Native CPU session. It reads a local ONNX graph,
 accepts named dense tensors, and returns the requested outputs with owned bytes.
 There is no server, network permission, Hub dependency or embedded model in the
-SDK. Applications supply the model and associated external data files.
+core AAR. Applications supply the model and associated external data files.
 
 Run the complete block on one worker thread, including opening and closing.
 For example, with an app-provided Kotlin coroutines dependency, keep the body of
@@ -42,13 +42,13 @@ Run from the repository root on macOS or Linux.
 ```sh
 mobile/android/build-aar.sh
 # With an attached arm64 device, also exercise the real JNI library.
-mobile/android/build-aar.sh connectedDebugAndroidTest
+mobile/android/build-aar.sh :connectedCoreDebugAndroidTest
 ```
 
 The script builds the Native Rust static archive and then links it into
 `libnxrt_jni.so` in the AAR under `mobile/android/build/outputs/aar/`. Rerun
 the script when changing Rust code. A local Kotlin Android app can consume
-the AAR with `implementation(files("libs/nxrt-release.aar"))` after copying it.
+the AAR with `implementation(files("libs/nxrt-core-release.aar"))` after copying it.
 The release AAR has consumer rules for JNI names. Before distribution, test
 a minified app and verify ELF and APK alignment on 4 KB and 16 KB devices
 using the [Android page size checklist](https://developer.android.com/guide/practices/page-sizes).
@@ -81,3 +81,22 @@ After building the host JNI library with the smoke commands, run
 `NXRT_MNIST_MODEL=download gradle -p mobile/android :playground:testDebugUnitTest`.
 Replace `download` with an absolute path to the pinned model to run offline.
 With this variable unset, the model-dependent test is skipped.
+
+## Optional public Hub files
+
+Choose `nxrt-hub-release.aar` instead of the core AAR for the same Session API
+plus `ai.nxrt.HubArtifact`. Grant Internet access in the app for remote operations.
+Run the blocking methods on an I/O worker. Pass a cancellation check to interrupt
+between network reads. Use `install(transfer, directory)` for your own transport.
+
+```kotlin
+val plan = HubArtifact.resolve("onnxmodelzoo/mnist-12", "mnist-12.onnx", maxBytes = 1_000_000)
+// Show plan.url and plan.bytes before accepting the transfer.
+val model = plan.download(directory)
+val saved = plan.descriptor
+// Later, even offline
+val verified = HubArtifact(saved, 1_000_000).open(directory)
+```
+
+See [storage and verification limits](../README.md). `file(directory)` only
+computes the destination. Use `open` to check integrity.

@@ -8,7 +8,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-const INFO_BYTES: usize = 8 * 1024 * 1024;
+pub use nxrt_hub::HubLimits;
+use nxrt_hub::{
+    DownloadFile, INFO_BYTES, RepositoryFile, RepositoryInfo, admit_lfs, valid_component,
+    valid_file, validate_commit,
+};
 pub const STORED_PLAN_BYTES: u64 = INFO_BYTES as u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,11 +65,7 @@ impl HubModel {
                 "model variant {variant:?} must be a nonempty package variant or GGUF quant identifier using letters, digits, '.', '_' or '-'; use an explicitly published manifest variant or GGUF filename quant"
             );
         }
-        let parts = repository.split('/').collect::<Vec<_>>();
-        ensure!(
-            (1..=2).contains(&parts.len()) && parts.iter().all(|part| valid_component(part)),
-            "model {repository:?} must be a Hugging Face repository or owner/repository identifier; URLs and local paths are not package identifiers; use owner/repository[:variant] with an explicitly published model-package variant or GGUF filename quant"
-        );
+        nxrt_hub::validate_repository(&repository)?;
         ensure!(
             !revision.is_empty()
                 && revision.len() <= 255
@@ -208,29 +208,6 @@ impl HubModel {
             ..Default::default()
         }
     }
-}
-fn valid_component(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 96
-        && value != "."
-        && value != ".."
-        && !value.starts_with('.')
-        && !value.ends_with('.')
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct HubLimits {
-    pub bytes: u64,
-    pub files: usize,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DownloadFile {
-    name: String,
-    bytes: u64,
-    sha256: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(tag = "kind", content = "artifacts", rename_all = "snake_case")]
@@ -448,39 +425,12 @@ impl DownloadPlan {
         limits: HubLimits,
         purpose: DownloadPurpose,
     ) -> anyhow::Result<Self> {
-        validate_commit(&info.sha, model.id())?;
-        ensure!(
-            !info.siblings.is_empty() && info.siblings.len() <= limits.files,
-            "Hub model '{}' contains {} files; require 1..={} files under the configured download limit",
-            model.id(),
-            info.siblings.len(),
-            limits.files
-        );
-        let mut names = BTreeSet::new();
-        let mut files = Vec::new();
-        let mut bytes = 0_u64;
-        for file in info.siblings {
-            let name = file.rfilename;
-            ensure!(
-                valid_file(&name) && names.insert(name.clone()),
-                "Hub file {name:?} has an unsafe, reserved or duplicate relative path; publish regular files beneath the package root"
-            );
-            let size = file.size.context(format!("Hub file {name:?} omits its size; request file metadata with blobs=true before downloading"))?;
-            bytes = bytes
-                .checked_add(size)
-                .context("Hub download byte count overflow; select a smaller package")?;
-            ensure!(
-                bytes <= limits.bytes,
-                "Hub package exceeds configured download limit {} bytes; choose a smaller package or raise --model-cache-max-bytes",
-                limits.bytes
-            );
-            let sha256 = admit_lfs(&name, size, file.lfs.as_ref())?;
-            files.push(DownloadFile {
-                name,
-                bytes: size,
-                sha256,
-            });
-        }
+        let nxrt_hub::Selection {
+            names,
+            files,
+            bytes,
+            commit,
+        } = nxrt_hub::admit_files(model.id(), info, limits)?;
         if let DownloadPurpose::GgufArtifacts(artifacts)
         | DownloadPurpose::FileArtifact(artifacts) = &purpose
         {
@@ -534,55 +484,12 @@ impl DownloadPlan {
         Ok(Self {
             purpose,
             model,
-            commit: info.sha,
+            commit,
             files,
             bytes,
         })
     }
 }
-fn admit_lfs(name: &str, size: u64, lfs: Option<&LfsFile>) -> anyhow::Result<Option<String>> {
-    lfs.map(|lfs| {
-        ensure!(lfs.size == size && lfs.sha256.len() == 64 && lfs.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "Hub file {name:?} has inconsistent LFS size/hash metadata; repair the repository before downloading");
-        Ok(lfs.sha256.to_ascii_lowercase())
-    }).transpose()
-}
-
-fn validate_commit(commit: &str, model: &str) -> anyhow::Result<()> {
-    ensure!(
-        commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Hub model {model:?} returned an invalid immutable Git commit; retry or repair the Hub endpoint"
-    );
-    Ok(())
-}
-
-fn valid_file(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 4096
-        && !name.contains(['\\', ':'])
-        && !name.chars().any(char::is_control)
-        && name.split('/').all(|part| {
-            !part.is_empty() && part != "." && part != ".." && !part.starts_with(".nxrt-")
-        })
-}
-
-#[derive(Deserialize)]
-struct RepositoryInfo {
-    sha: String,
-    siblings: Vec<RepositoryFile>,
-}
-#[derive(Deserialize)]
-struct RepositoryFile {
-    rfilename: String,
-    size: Option<u64>,
-    lfs: Option<LfsFile>,
-}
-#[derive(Deserialize)]
-struct LfsFile {
-    size: u64,
-    sha256: String,
-}
-
 #[derive(Clone)]
 pub struct HubClient {
     client: reqwest::Client,
@@ -667,8 +574,11 @@ impl HubClient {
             );
             data.extend_from_slice(&chunk);
         }
-        let mut info: RepositoryInfo = serde_json::from_slice(&data)
-            .context("parse Hub repository metadata; expected sha and sized file siblings")?;
+        let mut info = RepositoryInfo::parse(
+            &data,
+            model.repository(),
+            commit.or_else(|| nxrt_hub::commit_pin(&model.revision)),
+        )?;
         if info
             .siblings
             .iter()

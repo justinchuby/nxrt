@@ -11,7 +11,11 @@ categories = ["science", "api-bindings"]
 [lib]
 crate-type = ["lib"]
 
+[features]
+hub = ["dep:nxrt-hub"]
+
 [dependencies]
+nxrt-hub = { workspace = true, optional = true }
 nxrt-session = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }

@@ -7,3 +7,4 @@
     <init>(int, long[], byte[]);
 }
 -keep class ai.nxrt.NxrtException { <init>(int, byte[]); }
+-keep class ai.nxrt.HubNative { native <methods>; }
