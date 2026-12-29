@@ -77,5 +77,5 @@ jobs:
           CXX_aarch64_linux_android="$tools/aarch64-linux-android26-clang++" \
           AR_aarch64_linux_android="$tools/llvm-ar" \
           cargo check --locked -p nxrt-genai-capi --target aarch64-linux-android
-          mobile/android/stage-maven.sh
+          mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest
           mobile/android/check-maven.sh

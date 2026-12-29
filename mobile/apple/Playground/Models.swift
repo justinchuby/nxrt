@@ -1,3 +1,4 @@
+import NXRTGenAI
 import Foundation
 import NXRT
 import NXRTHub
@@ -36,6 +37,7 @@ private enum Library {
   static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
 
+  static let generation = "generation.nxrtpackage"
   static let package = "external.nxrtpackage"
 
   static func supported(_ name: String) -> Bool {
@@ -44,7 +46,7 @@ private enum Library {
   }
 
   static func localFile(in root: URL) -> URL {
-    for name in [package, "local.nxrtpackage"] {
+    for name in [package, generation, "local.nxrtpackage"] {
       let url = root.appendingPathComponent(name)
       if FileManager.default.fileExists(atPath: url.path) { return url }
     }
@@ -578,6 +580,12 @@ struct Models: View {
     }
     Section {
       Button("Choose local ONNX or package") { picker = true }
+      Button("Add text generation example") {
+        start {
+          let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.generation)
+          try await refresh(preferred: root)
+        }
+      }
       Button("Add bundled .nxrtpackage") {
         start {
           let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.package)
@@ -672,6 +680,9 @@ struct Models: View {
           try await refresh()
         }
       }
+    }
+    if entry.packaged {
+      PackageGeneration(entry: entry, admission: admission, start: start)
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
       SpeechLab(pin: pin, root: entry.id, admission: admission, start: start)
@@ -802,6 +813,74 @@ struct Models: View {
       do { try await operation() }
       catch is CancellationError { return }
       catch { message = error.localizedDescription }
+    }
+  }
+}
+
+private struct PackageGeneration: View {
+  let entry: Entry
+  let admission: HostAdmission
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var expanded = false
+  @State private var prompt = ""
+  @State private var response = ""
+  @State private var status = ""
+
+  var body: some View {
+    Section("Text generation") {
+      if expanded {
+        Text(demo ? "Synthetic decoder · the sample prompt produces “reply”."
+          : "Requires a packaged text decoder and tokenizer. Use the model’s prompt format.").font(.footnote)
+        TextField("Raw prompt", text: $prompt, axis: .vertical)
+          .textInputAutocapitalization(.never).autocorrectionDisabled()
+        Button("Generate up to 128 tokens") { start { try await generate() } }
+          .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if !response.isEmpty { Text(response).textSelection(.enabled) }
+        if !status.isEmpty { Text(status).font(.caption) }
+      } else {
+        Button("Try text generation") { expanded = true }
+      }
+    }.onAppear {
+      if demo && !expanded {
+        expanded = true
+        prompt = "user hello assistant"
+      }
+    }
+  }
+
+  private var demo: Bool { Library.localFile(in: entry.id).lastPathComponent == Library.generation }
+
+  private func checkAdmission() throws {
+    try Task.checkCancellation()
+    guard try admission.snapshot().limit > 0 else {
+      throw LabError("Generation paused. Return to the foreground and retry.")
+    }
+  }
+
+  @MainActor private func generate() async throws {
+    response = ""
+    status = "Loading decoder…"
+    do {
+      let url = try await entry.open()
+      try checkAdmission()
+      let model = try await GenerationModel.load(url)
+      do {
+        try checkAdmission()
+        status = "Generating…"
+        for try await event in model.generate(prompt, maxNewTokens: 128) {
+          try checkAdmission()
+          switch event {
+          case .token(_, let text): response += text
+          case .finished(let reason): status = "Finished · " + (reason == .eos ? "EOS" : String(describing: reason))
+          }
+        }
+      } catch {
+        await model.close()
+        throw error
+      }
+      await model.close()
+    } catch {
+      status = Task.isCancelled ? "Stopped" : error.localizedDescription
     }
   }
 }

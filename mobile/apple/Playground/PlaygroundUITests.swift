@@ -321,6 +321,29 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testPackagedGeneration() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    if !app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
+      return XCTFail(app.debugDescription)
+    }
+    app.swipeUp()
+    app.buttons["Add text generation example"].tap()
+    let generate = app.buttons["Generate up to 128 tokens"]
+    XCTAssertTrue(generate.waitForExistence(timeout: 5))
+    for _ in 0..<2 {
+      generate.tap()
+      XCTAssertTrue(app.staticTexts["Finished · EOS"].waitForExistence(timeout: 10), app.debugDescription)
+      XCTAssertTrue(app.staticTexts["reply"].exists)
+    }
+    app.swipeDown()
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5))
+  }
+
+  @MainActor
   func testPackagedGraph() throws {
     let app = XCUIApplication()
     app.launch()

@@ -14,12 +14,13 @@ From `mobile/apple` on an Apple Silicon Mac, run
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-./build-xcframework.sh
+./build-xcframework.sh --release --genai
 swift test
 open Playground/Playground.xcodeproj
 ```
 
-The script assembles the three development slices in `Artifacts/CNXRT.xcframework`.
+Playground uses the optional NXRTGenAI product for packaged text generation.
+Omit `--genai` when building the base SDK alone. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.
 Run the PlaygroundDeviceTests scheme. The [Digits tab](../README.md) offers an optional

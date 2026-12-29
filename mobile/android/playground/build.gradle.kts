@@ -14,7 +14,7 @@ android {
     }
     defaultConfig {
         applicationId = "ai.nxrt.playground"
-        missingDimensionStrategy("capabilities", "hubText")
+        missingDimensionStrategy("capabilities", "genai")
         minSdk = 26
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 35
@@ -29,6 +29,7 @@ android {
 
 val copyFixture by tasks.registering(Sync::class) {
     from("../../native/relu.onnx.textproto")
+    from("../../native/generation.nxrtpackage")
     from("../../native/external.nxrtpackage")
     from("../../native/accumulator.onnx.textproto")
     from("../../native/history.onnx.textproto")

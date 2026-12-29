@@ -1,5 +1,7 @@
 package ai.nxrt.playground
 
+import ai.nxrt.GenerationModel
+import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
@@ -53,9 +55,10 @@ private const val limit = 64L * 1024 * 1024
 private const val groupRecord = "group.json"
 private const val example = "relu.onnx.textproto"
 
+private const val generationExample = "generation.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
 private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
-private fun localFile(root: File) = listOf(example, packagedExample, "local.nxrtpackage")
+private fun localFile(root: File) = listOf(example, packagedExample, generationExample, "local.nxrtpackage")
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
 private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
@@ -514,6 +517,9 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
+            if (slot.packaged) {
+                key(slot.root) { PackageGeneration(slot, idle, ::start) { job?.cancel() } }
+            }
             if (slot.source == speech.url.toString()) {
                 key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, ::start) }
             }
@@ -664,6 +670,9 @@ internal fun Models(lifecycle: Lifecycle) {
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
+            OutlinedButton({ start { refresh(library.install(null, null, bundled = generationExample)) } }, enabled = idle) {
+                Text("Add text generation example")
+            }
             OutlinedButton({ start { refresh(library.install(null, null, bundled = packagedExample)) } }, enabled = idle) {
                 Text("Add bundled .nxrtpackage")
             }
@@ -749,4 +758,61 @@ private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose
             }
         }
     }
+}
+
+@Composable
+private fun PackageGeneration(slot: Entry, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
+    val host = LocalAdmission.current
+    val demo = File(slot.root, generationExample).isFile
+    var expanded by remember { mutableStateOf(demo) }
+    var prompt by remember { mutableStateOf(if (demo) "user hello assistant" else "") }
+    var response by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    var running by remember { mutableStateOf(false) }
+    if (!expanded) {
+        OutlinedButton({ expanded = true }, enabled = idle) { Text("Try text generation") }
+        return
+    }
+    Text(if (demo) "Synthetic decoder · the sample prompt produces “reply”."
+        else "Requires a packaged text decoder and tokenizer. Use the model’s prompt format.")
+    OutlinedTextField(prompt, { prompt = it }, enabled = idle, label = { Text("Raw prompt") })
+    if (running) {
+        OutlinedButton(stop) { Text("Stop generation") }
+    } else {
+        Button({
+            start {
+                response = ""
+                running = true
+                status = "Loading decoder…"
+                try {
+                    val file = withContext(Dispatchers.IO) { slot.open() }
+                    check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
+                    val model = GenerationModel.load(file)
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        status = "Generating…"
+                        model.generate(prompt, maxNewTokens = 128).collect { event ->
+                            check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
+                            when (event) {
+                                is GenerationEvent.Token -> response += event.text
+                                is GenerationEvent.Finished -> status = "Finished · ${event.reason}"
+                            }
+                        }
+                    } finally {
+                        model.close()
+                        withContext(NonCancellable) { model.awaitClosed() }
+                    }
+                } catch (error: CancellationException) {
+                    status = "Stopped"
+                    throw error
+                } catch (error: Exception) {
+                    status = error.message ?: "Could not generate. Check the package and prompt."
+                } finally {
+                    running = false
+                }
+            }
+        }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to 128 tokens") }
+    }
+    if (response.isNotEmpty()) Text(response, Modifier.testTag("generation-output"))
+    if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
 }
