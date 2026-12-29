@@ -108,3 +108,147 @@ fn jev_reads_only_original_sidecar_and_compacts_marked_options() {
     let error = import().err().expect("overlapping slot ranges are invalid");
     assert!(format!("{error:#}").contains("must partition"));
 }
+
+fn tiny_head(
+    path: &std::path::Path,
+) -> anyhow::Result<onnx_transformers_importer::ImportedJevDecisionHead> {
+    onnx_transformers_importer::import_tiny_jev_decision_head_checkpoint(
+        path,
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+}
+
+#[test]
+fn tiny_jev_scores_each_batch_independently_and_masks_padding() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = json!({
+        "model_type": "tiny_jev", "architectures": ["TinyJevModel"],
+        "hidden_size": 2, "temperature": 0.5, "dtype": "bfloat16"
+    });
+    let weights = Weights::from([
+        (
+            "head.weight".into(),
+            SourceTensor {
+                shape: vec![1, 2],
+                values: vec![1., -0.5],
+            },
+        ),
+        (
+            "head.bias".into(),
+            SourceTensor {
+                shape: vec![1],
+                values: vec![0.25],
+            },
+        ),
+    ]);
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |key| Some(key.to_owned()),
+        &[],
+    );
+    let model = tiny_head(root.path()).unwrap();
+    assert_eq!(model.graph.opset_import(""), Some(29));
+    assert!(
+        model
+            .graph
+            .nodes()
+            .iter()
+            .all(|(_, n)| n.is_default_domain())
+    );
+    let mut session = crate::checked_model(model.graph, model.weights)
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let hidden = Tensor::from_f32(
+        &[2, 3, 2],
+        &[0., 2., 4., 4., 3., 1., 2., 2., 0., 2., 8., 6.],
+    )
+    .unwrap();
+    let positions = Tensor::from_i64(&[2, 3], &[2, 0, 1, 0, 1, 99]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 3], &[1, 1, 1, 1, 1, 0]).unwrap();
+    let output = session
+        .run(&[
+            ("last_hidden_state", &hidden),
+            ("opt_positions", &positions),
+            ("opt_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(output[0].shape, [2, 3]);
+    let scores = output[0].to_vec_f32();
+    let delta = 3. / 1.00001f32.sqrt();
+    for (actual, expected) in scores
+        .iter()
+        .zip([0.5 + delta, 0.5 - delta, 0.5, 0.5, 0.5 - delta])
+    {
+        assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+    }
+    assert_eq!(scores[5], f32::NEG_INFINITY);
+    for (key, bad, diagnostic) in [
+        ("temperature", json!(0), "temperature"),
+        ("architectures", json!(["JevForDecision"]), "TinyJevModel"),
+        ("hidden_size", json!(5), "head.weight"),
+    ] {
+        let previous = config[key].take();
+        config[key] = bad;
+        fs::write(
+            root.path().join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let error = tiny_head(root.path()).err().expect("invalid config");
+        assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        config[key] = previous;
+    }
+}
+
+#[test]
+#[ignore = "requires NXRT_TINY_JEV_DIR pointing at lostargon/Tiny-Jev revision 62449fb"]
+fn tiny_jev_published_weights_match_scalar_reference() {
+    let root = std::env::var("NXRT_TINY_JEV_DIR").unwrap();
+    let model = tiny_head(std::path::Path::new(&root)).unwrap();
+    assert_eq!(model.hidden_size, 1024);
+    assert!(
+        model
+            .weights
+            .named_initializer("model.embed_tokens.weight")
+            .is_none()
+    );
+    for name in ["head.weight", "head.bias"] {
+        let weight = model.weights.named_initializer(name).unwrap();
+        assert!(
+            model
+                .weights
+                .external_mmap_provenance(weight.weight())
+                .is_some()
+        );
+    }
+    let mut session = crate::checked_model(model.graph, model.weights)
+        .execution_provider(super::cpu_for_test("all"))
+        .build()
+        .unwrap();
+    let values: Vec<_> = (0..3)
+        .flat_map(|r| (0..1024).map(move |i| (((i + 3) * (r + 7)) % 17) as f32 - 8.))
+        .collect();
+    let hidden = Tensor::from_f32(&[1, 3, 1024], &values).unwrap();
+    let positions = Tensor::from_i64(&[1, 3], &[2, 0, 1]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 3], &[1, 1, 1]).unwrap();
+    let output = session
+        .run(&[
+            ("last_hidden_state", &hidden),
+            ("opt_positions", &positions),
+            ("opt_mask", &mask),
+        ])
+        .unwrap();
+    // Float64 reference from the checkpoint bytes: (bias + W * (x - mean) / sqrt(var + 1e-5)) / 0.95.
+    assert_eq!(output[0].shape, [1, 3]);
+    for (actual, expected) in output[0]
+        .to_vec_f32()
+        .iter()
+        .zip([1.1612316, -4.3046894, -2.5307705])
+    {
+        assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+    }
+}

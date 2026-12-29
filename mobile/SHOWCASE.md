@@ -33,6 +33,10 @@ and ordinal scores. Keep each model’s own encoding and score semantics.
 [Tiny-Jev](https://huggingface.co/lostargon/Tiny-Jev/tree/62449fb3272d68fb8c8fe8a33082566643a76d0b)
 has a Qwen3 backbone and a scalar head. Its publisher provides safetensors and
 [custom Python](https://huggingface.co/lostargon/Tiny-Jev/blob/62449fb3272d68fb8c8fe8a33082566643a76d0b/modeling_tiny_jev.py).
+The [host importer](../crates/onnx-transformers-importer/README.md#decision-readout)
+can build the scalar head from the original checkpoint. It takes final hidden
+states, cue positions and an option mask. The backbone and prompt encoder
+still need to be connected before exposing this model in either app.
 Convert the weights on a trusted build host. Ship a data-only
 `.nxrtpackage` with the graph, tokenizer, ordered criteria, template,
 temperature convention, licenses and reference cases. Never execute downloaded

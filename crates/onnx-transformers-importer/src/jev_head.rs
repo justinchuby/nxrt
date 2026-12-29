@@ -207,3 +207,66 @@ pub fn import_jev_decision_head_checkpoint(
         hidden_size: hidden,
     })
 }
+
+pub(crate) const TINY_REGISTRATION: FamilyRegistration = FamilyRegistration::new("tiny_jev")
+    .with_explicit_component("import_tiny_jev_decision_head_checkpoint");
+
+/// Import Tiny-Jev's scalar readout without executing checkpoint Python.
+/// Feed final Float32 hidden states, zero-based cue positions and a boolean
+/// option mask. Logits already include temperature. Softmax once per row.
+pub fn import_tiny_jev_decision_head_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedJevDecisionHead> {
+    #[derive(Deserialize)]
+    struct TinyConfig {
+        model_type: String,
+        architectures: Vec<String>,
+        hidden_size: usize,
+        temperature: f32,
+    }
+    ensure!(
+        options.context_limit.is_none(),
+        "Tiny-Jev head takes no context_limit; set it on the backbone"
+    );
+    let cfg: TinyConfig =
+        serde_json::from_slice(&read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?)
+            .context("read Tiny-Jev config.json with hidden_size and temperature")?;
+    ensure!(
+        cfg.model_type == "tiny_jev" && cfg.architectures == ["TinyJevModel"],
+        "Tiny-Jev scalar head requires model_type tiny_jev and architecture TinyJevModel; check config.json"
+    );
+    let hidden = cfg.hidden_size;
+    ensure!(
+        hidden > 0 && i64::try_from(hidden).is_ok(),
+        "Tiny-Jev hidden_size must be a positive Int64, got {hidden}"
+    );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    // The checkpoint's global dtype describes the backbone. The published
+    // readout is independently stored in Float32 and normalizes in Float32.
+    let mut roles = Roles::new(&source, "head.weight", Some(DataType::Float32))?;
+    let projection = Linear::new(
+        roles.take_parameter("head.weight", &[1, hidden])?,
+        Some(roles.take_parameter("head.bias", &[1])?),
+        DataType::Float32,
+    )?;
+    let graph = nxrt_mobius::models::decision::MarkedScalarDecision {
+        projection,
+        temperature: cfg.temperature,
+        epsilon: 1e-5,
+    }
+    .build(options.graph_limits)
+    .context("build Tiny-Jev scalar decision head")?;
+    let (artifact, weights) = bind_component(
+        "tiny_jev_decision_head",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedJevDecisionHead {
+        graph: artifact.into_parts().0,
+        weights,
+        hidden_size: hidden,
+    })
+}

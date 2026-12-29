@@ -2299,6 +2299,25 @@ unpruned keypoint indices. This does not run detection or the matching transform
 
 ## Decision readout
 
+`import_tiny_jev_decision_head_checkpoint` reads the original
+[Tiny-Jev](https://huggingface.co/lostargon/Tiny-Jev/tree/62449fb3272d68fb8c8fe8a33082566643a76d0b)
+config and maps the two Float32 scalar head tensors from SafeTensors.
+It does not execute Python or import the Qwen3 backbone. Supply Float32
+`last_hidden_state [batch, tokens, hidden]`, Int64 `opt_positions [batch, options]`
+and Bool `opt_mask [batch, options]`. Use the zero-based index of the final
+cue token immediately before each marker. Each row must have at least one
+valid position. Apply softmax over the last axis of `logits [batch, options]`
+once. Logits already include temperature scaling and masked entries are −∞.
+
+Check the published projection against deterministic hidden states with
+the unmodified config and weights in `NXRT_TINY_JEV_DIR`.
+
+```sh
+bazelisk test //:onnx-transformers-importer-test-bert_native \
+  --test_env=NXRT_TINY_JEV_DIR --test_arg=--ignored \
+  --test_arg=tiny_jev_published_weights_match_scalar_reference
+```
+
 `import_jev_decision_head_checkpoint` imports a consolidated `JevForDecision`
 projection or the original JEV-9B `judge_config.json` and `head.safetensors`
 sidecar. Feed batch-one Float32 `last_hidden_state`, one-based `marks`,
