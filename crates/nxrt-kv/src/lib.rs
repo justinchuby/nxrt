@@ -5,7 +5,7 @@
 //! - Copy-on-Write forking (cheap session branching)
 //! - Tiered storage (GPU → CPU → Disk)
 //! - Prefix sharing via radix trie
-//! - Rewind/checkpoint operations for speculative decoding
+//! - Rewind and copy-on-write forks for speculative decoding
 //!
 //! ## Sliding-window attention (SWA) & attention sinks
 //!
@@ -228,14 +228,10 @@ pub trait KvCacheOps {
     /// Truncate cache to position. O(pages_removed).
     fn rewind_to(&mut self, seq: SequenceId, position: usize) -> Result<(), KvError>;
 
-    /// Fork a sequence with CoW semantics.
+    /// Retain a prefix as an independent sequence with copy-on-write semantics.
+    /// Keep the returned sequence alive to pin the KV rows across rewrites.
+    /// Call [Self::remove] when the branch is no longer needed.
     fn fork(&mut self, source: SequenceId, position: usize) -> Result<SequenceId, KvError>;
-
-    /// Save cache state for later restore.
-    fn checkpoint(&self, seq: SequenceId) -> Result<CacheCheckpoint, KvError>;
-
-    /// Restore from a checkpoint.
-    fn restore(&mut self, seq: SequenceId, checkpoint: CacheCheckpoint) -> Result<(), KvError>;
 
     /// Append new KV entries after a forward pass.
     fn append(&mut self, seq: SequenceId, num_tokens: usize) -> Result<(), KvError>;
@@ -269,14 +265,6 @@ pub trait KvCacheOps {
 
     /// What a backend can be handed without a copy.
     fn view(&self) -> KvViewKind;
-}
-
-/// A saved cache state for checkpoint/restore.
-#[derive(Debug, Clone)]
-pub struct CacheCheckpoint {
-    pub seq: SequenceId,
-    pub position: usize,
-    pub page_ids: Vec<PageId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -315,27 +303,12 @@ pub enum KvError {
     OutOfMemory { needed: usize, available: usize },
     #[error("Invalid position {position} for sequence length {length}")]
     InvalidPosition { position: usize, length: usize },
-    #[error("Position {position} was evicted; first retained position is {retained_start}")]
+    #[error(
+        "Position {position} was evicted before the retained window at {retained_start}. Restore a covering checkpoint or rebuild the missing history"
+    )]
     PositionEvicted {
         position: usize,
         retained_start: usize,
-    },
-    /// A read at a rewind target below the pinned attention-sink prefix.
-    ///
-    /// The rewind itself is legal, but it resets the sequence's window
-    /// bookkeeping, and a read that does not mutate cannot reproduce the result.
-    /// Refused rather than answered with a view the rewind would not produce.
-    #[error(
-        "cannot materialize sequence at position {position} without rewinding: it is inside the \
-         {sink_len} pinned attention-sink tokens, and rewinding there resets the window \
-         bookkeeping this read cannot reproduce. Fix by rewinding first and then materializing, \
-         or by choosing a position at or above {sink_len}"
-    )]
-    RewindBelowSinkNotMaterializable {
-        /// The requested read position.
-        position: usize,
-        /// The pinned sink prefix length.
-        sink_len: usize,
     },
     #[error("Sliding-window size must be greater than zero")]
     InvalidWindowSize,
@@ -397,6 +370,10 @@ pub enum KvError {
     },
     #[error("Page {0} not found")]
     PageNotFound(PageId),
+    #[error(
+        "Cannot fork sequence {seq} at page {page}. Check that the page is live and release excess branches before retrying"
+    )]
+    PageRetainFailed { seq: SequenceId, page: PageId },
     /// The KV `page_size` cannot serve as a PagedAttention `block_size`.
     ///
     /// `com.microsoft::PagedAttention` requires `block_size` to be a power of

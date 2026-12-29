@@ -1,7 +1,7 @@
 //! Paged KV cache implementation.
 
 use crate::{
-    CacheCheckpoint, Device, EvictionPolicy, KvCacheOps, KvError, KvKind, SequenceId,
+    Device, EvictionPolicy, KvCacheOps, KvError, KvKind, SequenceId,
     page_table::{
         KvQuantConfig, KvQuantPolicy, LayerTensorConfig, PageId, PageTable, PageTensorConfig,
     },
@@ -48,6 +48,15 @@ pub struct MaterializedKv {
 pub struct PagedKvCache {
     pub page_table: PageTable,
     next_seq_id: SequenceId,
+}
+
+/// A logical cut and its physical view. Ending at or inside the pinned
+/// prefix discards the entire suffix, so the result is contiguous.
+struct RetainedPrefix<'a> {
+    pages: &'a [PageId],
+    len: usize,
+    sink: usize,
+    start: usize,
 }
 
 impl LayerKv<'_> {
@@ -482,13 +491,8 @@ impl PagedKvCache {
     /// page pool to rewind a copy, which duplicates every page's storage —
     /// transiently doubling KV memory to answer a question about one sequence.
     ///
-    /// **Mirrors only rewinds that stay at or above the pinned sink prefix.**
-    /// A real [`KvCacheOps::rewind_to`] below the sink resets the sequence's
-    /// window bookkeeping and returns tokens `[0, end)`; this function refuses
-    /// that case rather than reporting a view it would not produce. Refusing is
-    /// the safe direction — it never green-lights a position a rewind would
-    /// reject — but it is a narrower contract than the name suggests, so it is
-    /// stated rather than left to be discovered.
+    /// A cut through the pinned prefix yields a contiguous prefix. A cut
+    /// strictly inside the missing interval requires recovering history first.
     pub fn materialize_sequence_to(
         &self,
         seq: SequenceId,
@@ -499,36 +503,12 @@ impl PagedKvCache {
         }
         let layer_configs = &self.page_table.layer_configs;
         let page_size = self.page_table.page_size;
-        let start = self.retained_start(seq)?;
-        let sink = self.sink_len(seq)?;
-        let current = self.len(seq)?;
-        if end > current {
-            return Err(KvError::InvalidPosition {
-                position: end,
-                length: current,
-            });
-        }
-        // Rewinding below the pinned sink prefix resets the sequence's window
-        // bookkeeping, which this read cannot reproduce without mutating. Say so
-        // rather than returning a view that does not match what the rewind would
-        // leave behind.
-        if sink > 0 && end < sink {
-            return Err(KvError::RewindBelowSinkNotMaterializable {
-                position: end,
-                sink_len: sink,
-            });
-        }
-        // Reading below the retained window would silently produce zeros for
-        // tokens that were evicted, so it is refused the same way a rewind to
-        // that position is.
-        if end < start {
-            return Err(KvError::PositionEvicted {
-                position: end,
-                retained_start: start,
-            });
-        }
-        // Contiguous buffer holds the pinned sink prefix followed by the window.
-        let (pages, len) = self.prefix_pages(seq, end)?;
+        let RetainedPrefix {
+            pages,
+            len,
+            sink,
+            start,
+        } = self.prefix_pages(seq, end)?;
         let mut layers = layer_configs
             .iter()
             .map(|&geometry| MaterializedLayerKv {
@@ -584,18 +564,20 @@ impl PagedKvCache {
         self.materialize_sequence(seq)
     }
 
-    /// Absolute range of KV positions currently retained for `seq`.
+    /// Absolute range of the recent window, excluding separate sink pages.
     pub fn retained_range(&self, seq: SequenceId) -> Result<std::ops::Range<usize>, KvError> {
         Ok(self.retained_start(seq)?..self.len(seq)?)
     }
 
-    /// Number of KV tokens currently retained for `seq`.
+    /// Recent window length. Use [Self::retained_buffer_len] to include sinks.
     pub fn retained_len(&self, seq: SequenceId) -> Result<usize, KvError> {
         let range = self.retained_range(seq)?;
         Ok(range.end - range.start)
     }
 
-    /// Free complete leading pages that are older than the sliding window.
+    /// Release complete leading pages older than the sliding window,
+    /// including any previous sink pages. A wider window cannot restore
+    /// rows that have already been evicted.
     ///
     /// The logical sequence length remains absolute, while the retained start
     /// advances by page-sized increments. At most `window_size + page_size - 1`
@@ -605,36 +587,7 @@ impl PagedKvCache {
         seq: SequenceId,
         window_size: usize,
     ) -> Result<usize, KvError> {
-        if window_size == 0 {
-            return Err(KvError::InvalidWindowSize);
-        }
-        let start = self.retained_start(seq)?;
-        let end = self.len(seq)?;
-        let keep_from = end.saturating_sub(window_size);
-        let pages_to_free = keep_from
-            .saturating_sub(start)
-            .checked_div(self.page_table.page_size)
-            .unwrap_or(0);
-        if pages_to_free == 0 {
-            return Ok(0);
-        }
-
-        let removed = {
-            let pages = self
-                .page_table
-                .sequences
-                .get_mut(&seq)
-                .ok_or(KvError::SequenceNotFound(seq))?;
-            pages
-                .drain(..pages_to_free.min(pages.len()))
-                .collect::<Vec<_>>()
-        };
-        for page_id in &removed {
-            self.page_table.free(*page_id);
-        }
-        self.page_table
-            .set_sequence_start(seq, start + removed.len() * self.page_table.page_size);
-        Ok(removed.len())
+        self.apply_sliding_window_with_sinks(seq, window_size, 0)
     }
 
     /// Sink-aware sliding window: retain a pinned prefix of attention-sink
@@ -642,10 +595,14 @@ impl PagedKvCache {
     /// between (StreamingLLM).
     ///
     /// Sink retention is page-granular: the first `ceil(sink_tokens/page_size)`
-    /// pages are pinned and never evicted. The retained set becomes the disjoint
+    /// pages stay pinned while this policy applies. The retained set is the disjoint
     /// union `[0, sink_len) ∪ [window_start, len)`, stored contiguously as
     /// `[sink pages | window pages]`. With `sink_tokens == 0` this is exactly
-    /// [`apply_sliding_window`]. Returns the number of pages freed.
+    /// [Self::apply_sliding_window]. Returns the number of page references
+    /// released. Other branches can still retain those pages.
+    ///
+    /// Changing either extent requires the requested rows to remain live.
+    /// Recover a covering checkpoint before widening across an evicted gap.
     ///
     /// The absolute positions of the two runs are discontinuous; RoPE models
     /// remain correct because each token's positional embedding derives from its
@@ -662,82 +619,45 @@ impl PagedKvCache {
         if window_size == 0 {
             return Err(KvError::InvalidWindowSize);
         }
-        if sink_tokens == 0 {
-            return self.apply_sliding_window(seq, window_size);
-        }
-
-        let page_size = self.page_table.page_size;
-        let sink_pages = sink_tokens.div_ceil(page_size);
-        let sink_len_target = sink_pages * page_size;
+        let size = self.page_table.page_size;
         let end = self.len(seq)?;
+        let gap = self.evicted_gap(seq, end)?;
         let keep_from = end.saturating_sub(window_size);
+        Self::check_row_coverage(&gap, end, sink_tokens.min(end), keep_from)?;
 
-        // Window abuts or overlaps the sink prefix: everything is retained
-        // contiguously, so there is no gap to open.
-        if keep_from <= sink_len_target {
+        // Work in absolute page coordinates. The omitted interval can only
+        // grow. Removing the old hole maps both newly evicted runs to one
+        // contiguous range in the compact table, even when dropping sinks.
+        let first = sink_tokens.div_ceil(size);
+        let last = keep_from / size;
+        if first >= last {
             return Ok(0);
         }
-
-        let sink_active = self.sink_len(seq)? > 0;
-        let cur_window_start = if sink_active {
-            self.retained_start(seq)?
-        } else {
-            // First activation: window pages currently begin right after the
-            // soon-to-be-pinned sink pages.
-            //
-            // Validate the first-activation invariant (debug builds only):
-            //  1. The sequence must already hold at least `sink_pages` allocated
-            //     pages so the sink prefix can be pinned without additional
-            //     allocation.
-            //  2. The candidate window start must not regress into the sink
-            //     region (already guaranteed by the `keep_from <= sink_len_target`
-            //     guard above, but made explicit here for auditing).
-            let page_count = self.page_table.get_sequence(seq).map_or(0, |p| p.len());
-            debug_assert!(
-                page_count >= sink_pages,
-                "SWA sink first-activation: sequence has only {page_count} page(s) \
-                 but sink_tokens={sink_tokens} requires {sink_pages} sink page(s) \
-                 (page_size={page_size}); the sequence must have advanced past the \
-                 sink boundary before sinks can activate"
-            );
-            debug_assert!(
-                keep_from >= sink_len_target,
-                "SWA sink first-activation: window keep_from ({keep_from}) precedes \
-                 the pinned sink boundary ({sink_len_target}); this case must be \
-                 caught by the no-gap guard above \
-                 (sink_tokens={sink_tokens}, page_size={page_size})"
-            );
-            sink_len_target
-        };
-        let new_window_start = (keep_from / page_size) * page_size;
-        if new_window_start <= cur_window_start {
-            // Ensure sink bookkeeping is set even when nothing new is evicted.
-            self.page_table.set_sequence_sink_len(seq, sink_len_target);
-            self.page_table.set_sequence_start(seq, cur_window_start);
+        let old_gap = gap.len() / size;
+        let stop = last - old_gap;
+        if first == stop {
             return Ok(0);
         }
-
-        let evict_pages = (new_window_start - cur_window_start) / page_size;
-        let removed = {
-            let pages = self
-                .page_table
-                .sequences
-                .get_mut(&seq)
-                .ok_or(KvError::SequenceNotFound(seq))?;
-            let window_page_count = pages.len().saturating_sub(sink_pages);
-            // Always keep at least the final window page.
-            let evict = evict_pages.min(window_page_count.saturating_sub(1));
-            pages
-                .drain(sink_pages..sink_pages + evict)
-                .collect::<Vec<_>>()
-        };
-        for page_id in &removed {
-            self.page_table.free(*page_id);
+        let pages = self
+            .page_table
+            .sequences
+            .get_mut(&seq)
+            .ok_or(KvError::SequenceNotFound(seq))?;
+        if pages.len() < end.div_ceil(size) - old_gap {
+            return Err(KvError::InvalidTensorShape(
+                "incomplete KV window, restore all retained pages before changing the policy",
+            ));
         }
-        self.page_table.set_sequence_sink_len(seq, sink_len_target);
-        self.page_table
-            .set_sequence_start(seq, cur_window_start + removed.len() * page_size);
-        Ok(removed.len())
+
+        // Drain in place without allocating an ID list or decoding any rows.
+        let mut ids = std::mem::take(pages);
+        for id in ids.drain(first..stop) {
+            self.page_table.free(id);
+        }
+        self.page_table.sequences.insert(seq, ids);
+        self.page_table.set_sequence_sink_len(seq, first * size);
+        self.page_table.set_sequence_start(seq, last * size);
+        Ok(stop - first)
     }
 
     /// Evict pages to free memory. Returns number of pages freed.
@@ -940,17 +860,41 @@ impl PagedKvCache {
                 length: len,
             });
         }
-        let sink_end = self.sink_len(seq)?;
-        let window_start = self.retained_start(seq)?;
+        let gap = self.evicted_gap(seq, len)?;
+        Self::check_row_coverage(&gap, cut, required_sinks, required_window_start)
+    }
+
+    fn evicted_gap(&self, seq: SequenceId, len: usize) -> Result<std::ops::Range<usize>, KvError> {
+        let size = self.page_table.page_size;
+        if size == 0 {
+            return Err(KvError::InvalidTensorShape("KV page size must be positive"));
+        }
+        let sink = self.sink_len(seq)?;
+        let start = self.retained_start(seq)?;
+        if sink > start || start > len || !start.is_multiple_of(size) || !sink.is_multiple_of(size)
+        {
+            return Err(KvError::InvalidTensorShape(
+                "KV sink and window boundaries must be ordered, page-aligned and within the sequence",
+            ));
+        }
+        Ok(sink..start)
+    }
+
+    fn check_row_coverage(
+        gap: &std::ops::Range<usize>,
+        cut: usize,
+        required_sinks: usize,
+        required_window_start: usize,
+    ) -> Result<(), KvError> {
         // The middle gap is the only unavailable run below the live cursor.
         // Both required intervals must avoid it, including a rollback window
         // that starts before the gap even if its end is still retained.
         for (start, end) in [(0, required_sinks), (required_window_start, cut)] {
-            let first_missing = start.max(sink_end);
-            if first_missing < end.min(window_start) {
+            let first_missing = start.max(gap.start);
+            if first_missing < end.min(gap.end) {
                 return Err(KvError::PositionEvicted {
                     position: first_missing,
-                    retained_start: window_start,
+                    retained_start: gap.end,
                 });
             }
         }
@@ -1069,83 +1013,61 @@ impl PagedKvCache {
 
     /// Validate that `seq` can rewind to `position` without mutating page state.
     pub fn validate_rewind_to(&self, seq: SequenceId, position: usize) -> Result<(), KvError> {
-        self.rewind_prefix(seq, position).map(|_| ())
+        self.prefix_pages(seq, position).map(|_| ())
     }
 
-    fn rewind_prefix(
-        &self,
-        seq: SequenceId,
-        position: usize,
-    ) -> Result<(&[PageId], usize), KvError> {
-        let retained_start = self.retained_start(seq)?;
-        let sink = self.sink_len(seq)?;
-        let length = self.len(seq)?;
-        if position < retained_start && (sink == 0 || position >= sink) {
-            return Err(KvError::PositionEvicted {
-                position,
-                retained_start,
-            });
-        }
-        if position > length {
-            return Err(KvError::InvalidPosition { position, length });
-        }
-        self.prefix_pages(seq, position)
+    /// Validate a fork against the same physical cut as a rewind.
+    pub fn validate_fork(&self, source: SequenceId, position: usize) -> Result<(), KvError> {
+        self.prefix_pages(source, position).map(|_| ())
     }
 
-    // The caller has already checked that the cut is outside any evicted gap.
     fn prefix_pages(
         &self,
         seq: SequenceId,
         position: usize,
-    ) -> Result<(&[PageId], usize), KvError> {
-        let page_size = self.page_table.page_size;
-        if page_size == 0 {
-            return Err(KvError::InvalidTensorShape("KV page size must be positive"));
-        }
-        let retained = self.buffer_index(seq, position)?;
-        let ids = self
-            .page_table
-            .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?;
-        let prefix = ids
-            .get(..retained.div_ceil(page_size))
-            .ok_or(KvError::InvalidTensorShape(
-                "KV page list is too short for this cut, restore the complete prefix before retrying",
-            ))?;
-        Ok((prefix, retained))
-    }
-
-    /// Validate that a semantic fork can reference the exact retained prefix
-    /// without creating a child sequence or changing page reference counts.
-    pub fn validate_fork(&self, source: SequenceId, position: usize) -> Result<(), KvError> {
-        self.fork_prefix(source, position).map(|_| ())
-    }
-
-    fn fork_prefix(
-        &self,
-        source: SequenceId,
-        position: usize,
-    ) -> Result<(&[PageId], usize), KvError> {
-        let retained_start = self.retained_start(source)?;
-        let length = self.len(source)?;
-        if position < retained_start {
-            return Err(KvError::PositionEvicted {
-                position,
-                retained_start,
-            });
-        }
+    ) -> Result<RetainedPrefix<'_>, KvError> {
+        let length = self.len(seq)?;
         if position > length {
             return Err(KvError::InvalidPosition { position, length });
         }
-        self.prefix_pages(source, position)
+        let page_size = self.page_table.page_size;
+        let gap = self.evicted_gap(seq, length)?;
+        let (sink, start) = (gap.start, gap.end);
+        let (sink, start) = if position <= sink {
+            (0, 0)
+        } else if position < start {
+            return Err(KvError::PositionEvicted {
+                position,
+                retained_start: start,
+            });
+        } else {
+            (sink, start)
+        };
+        let len = sink + (position - start);
+        let pages = self.page_table.get_sequence(seq)
+            .ok_or(KvError::SequenceNotFound(seq))?
+            .get(..len.div_ceil(page_size))
+            .ok_or(KvError::InvalidTensorShape(
+                "KV page list is too short for this cut, restore the complete prefix before retrying",
+            ))?;
+        Ok(RetainedPrefix {
+            pages,
+            len,
+            sink,
+            start,
+        })
     }
 }
 
 impl KvCacheOps for PagedKvCache {
     fn rewind_to(&mut self, seq: SequenceId, position: usize) -> Result<(), KvError> {
-        let (prefix, retained_position) = self.rewind_prefix(seq, position)?;
-        let pages_needed = prefix.len();
-        let sink = self.sink_len(seq)?;
+        let RetainedPrefix {
+            pages,
+            len: retained_position,
+            sink,
+            start,
+        } = self.prefix_pages(seq, position)?;
+        let pages_needed = pages.len();
         let page_size = self.page_table.page_size;
 
         let pages = self
@@ -1172,22 +1094,19 @@ impl KvCacheOps for PagedKvCache {
         }
         self.page_table.set_sequence_len(seq, position);
 
-        // Rewinding into the pinned sink prefix discards the entire window and
-        // any remaining sink pages beyond `position`. Reset gap bookkeeping so
-        // the truncated sequence is treated as a plain contiguous prefix.
-        if position < sink {
-            self.page_table.set_sequence_sink_len(seq, 0);
-            self.page_table.set_sequence_start(seq, 0);
-        }
-
+        self.page_table.set_sequence_sink_len(seq, sink);
+        self.page_table.set_sequence_start(seq, start);
         Ok(())
     }
 
     fn fork(&mut self, source: SequenceId, position: usize) -> Result<SequenceId, KvError> {
-        let (prefix, retained) = self.fork_prefix(source, position)?;
-        let retained_start = self.retained_start(source)?;
+        let RetainedPrefix {
+            pages: prefix,
+            len: retained,
+            sink,
+            start: retained_start,
+        } = self.prefix_pages(source, position)?;
         let page_size = self.page_table.page_size;
-        let sink = self.sink_len(source)?;
         // Move the ID vector into the child. Leave room for the next slot at
         // a full page boundary so the first append need not copy it again.
         let mut child_pages = Vec::with_capacity(
@@ -1195,40 +1114,22 @@ impl KvCacheOps for PagedKvCache {
         );
         child_pages.extend_from_slice(prefix);
 
+        // Publish a branch only after it owns every page of the cut.
+        for (index, &page) in child_pages.iter().enumerate() {
+            if !self.page_table.retain(page) {
+                for &previous in &child_pages[..index] {
+                    self.page_table.free(previous);
+                }
+                return Err(KvError::PageRetainFailed { seq: source, page });
+            }
+        }
         let new_seq = self.create_sequence();
         self.page_table.set_sequence_start(new_seq, retained_start);
         self.page_table.set_sequence_sink_len(new_seq, sink);
-        for page_id in &child_pages {
-            self.page_table.retain(*page_id);
-        }
         self.page_table.sequences.insert(new_seq, child_pages);
         self.page_table.set_sequence_len(new_seq, position);
 
         Ok(new_seq)
-    }
-
-    fn checkpoint(&self, seq: SequenceId) -> Result<CacheCheckpoint, KvError> {
-        let pages = self
-            .page_table
-            .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?;
-
-        Ok(CacheCheckpoint {
-            seq,
-            position: self.len(seq)?,
-            page_ids: pages.to_vec(),
-        })
-    }
-
-    fn restore(&mut self, seq: SequenceId, checkpoint: CacheCheckpoint) -> Result<(), KvError> {
-        let retained_start = self.retained_start(seq)?;
-        if checkpoint.position < retained_start {
-            return Err(KvError::PositionEvicted {
-                position: checkpoint.position,
-                retained_start,
-            });
-        }
-        self.rewind_to(seq, checkpoint.position)
     }
 
     fn append(&mut self, seq: SequenceId, num_tokens: usize) -> Result<(), KvError> {
@@ -2196,7 +2097,7 @@ mod tests {
                 .append_token_kv(seq, &borrowed_layers(&token))
                 .unwrap();
         }
-        // len=10, keep_from=7 → sinks=[0,2), window=[8,10) (page-aligned).
+        // len=10, keep_from=7 → sinks=[0,2), window=[6,10) (page-aligned).
         cache.apply_sliding_window_with_sinks(seq, 3, 2).unwrap();
         assert_eq!(cache.page_table.sequence_sink_len(seq), Some(2));
         let retained_start = cache.retained_start(seq).unwrap();
@@ -2248,6 +2149,177 @@ mod tests {
             .unwrap();
         assert_eq!(cache.len(seq).unwrap(), 2);
         assert_materialized_order(&cache, seq, &[0.0, 99000.0]);
+    }
+
+    #[test]
+    fn changing_window_policy_keeps_absolute_rows_and_forked_scales() -> Result<(), KvError> {
+        let mut cache = PagedKvCache::new_with_layer_quant_config(
+            2,
+            config().to_layer_configs(),
+            KvQuantConfig::paired(KvDType::Int8, KvDType::Fp8E4M3Fn, 2),
+            12,
+        )?;
+        let parent = cache.create_sequence();
+        for i in 0..13 {
+            cache.append_token_kv(parent, &borrowed_layers(&layers(i as f32 * 123.4)))?;
+        }
+        let child = cache.fork(parent, 13)?;
+        let original = cache.materialize_sequence(parent)?;
+        let ids = cache.page_table.get_sequence(parent).unwrap().to_vec();
+        assert_eq!(cache.apply_sliding_window_with_sinks(child, 5, 3)?, 2);
+        let saved = cache.materialize_sequence(child)?;
+        for (window, sinks, missing) in [(5, 5, 4), (6, 2, 7)] {
+            assert!(matches!(
+                cache.apply_sliding_window_with_sinks(child, window, sinks),
+                Err(KvError::PositionEvicted { position, .. }) if position == missing
+            ));
+            assert_eq!(cache.materialize_sequence(child)?, saved);
+            assert_eq!(cache.page_table.live_page_counts(), (7, 5));
+        }
+        // Drop the second sink page and advance the window by one page.
+        assert_eq!(cache.apply_sliding_window_with_sinks(child, 3, 1)?, 2);
+        assert_eq!(
+            cache.page_table.get_sequence(child).unwrap(),
+            [ids[0], ids[5], ids[6]]
+        );
+        assert_eq!(cache.apply_sliding_window(child, 3)?, 1);
+        assert_eq!(cache.page_table.get_sequence(child).unwrap(), &ids[5..]);
+        assert_eq!(cache.page_table.live_page_counts(), (7, 2));
+        let tail = cache.materialize_sequence(child)?;
+        assert_eq!(
+            (tail.sink_len, tail.start_position, tail.sequence_len),
+            (0, 10, 3)
+        );
+        for (actual, all) in tail.layers.iter().zip(&original.layers) {
+            for (got, full) in [(&actual.key, &all.key), (&actual.value, &all.value)] {
+                for (kept, rows) in got.chunks_exact(9).zip(full.chunks_exact(39)) {
+                    assert_eq!(kept, &rows[30..]);
+                }
+            }
+        }
+        // A tail page cannot be reinterpreted as the original prefix.
+        assert!(matches!(
+            cache.apply_sliding_window_with_sinks(child, 3, 1),
+            Err(KvError::PositionEvicted { position: 0, .. })
+        ));
+        assert_eq!(
+            cache.append_token_kv(child, &borrowed_layers(&layers(9000.)))?,
+            13
+        );
+        assert_eq!(cache.page_table.live_page_counts(), (8, 1));
+        assert_eq!(cache.materialize_sequence(parent)?, original);
+        cache.remove(parent)?;
+        cache.remove(child)?;
+        assert_eq!(cache.page_table.live_page_counts(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn sink_only_cuts_fork_and_rewind_as_contiguous_prefixes() -> Result<(), KvError> {
+        let mut cache = PagedKvCache::new_with_tensor_config(config(), 16);
+        let root = cache.create_sequence();
+        for i in 0..10 {
+            cache.append_token_kv(root, &borrowed_layers(&layers(i as f32)))?;
+        }
+        cache.apply_sliding_window_with_sinks(root, 3, 3)?;
+        let saved = cache.materialize_sequence(root)?;
+        assert_eq!((saved.sink_len, saved.start_position), (4, 6));
+        for cut in 0..=4 {
+            cache.validate_attention_cut(root, cut, cut, cut)?;
+            cache.validate_fork(root, cut)?;
+            let a = cache.fork(root, cut)?;
+            let b = cache.fork(root, 10)?;
+            cache.validate_rewind_to(b, cut)?;
+            cache.rewind_to(b, cut)?;
+            let view = cache.materialize_sequence(a)?;
+            assert_eq!(
+                (view.sink_len, view.start_position, view.sequence_len),
+                (0, 0, cut)
+            );
+            assert_eq!(cache.materialize_sequence(b)?, view);
+            assert_eq!(cache.materialize_sequence_to(root, cut)?, view);
+            let mut order: Vec<_> = (0..cut).map(|i| i as f32).collect();
+            order.push(99.);
+            cache.append_token_kv(a, &borrowed_layers(&layers(99.)))?;
+            assert_materialized_order(&cache, a, &order);
+            assert_eq!(cache.materialize_sequence(root)?, saved);
+            cache.remove(a)?;
+            cache.remove(b)?;
+        }
+        assert!(matches!(
+            cache.fork(root, 5),
+            Err(KvError::PositionEvicted { .. })
+        ));
+        assert!(matches!(
+            cache.rewind_to(root, 5),
+            Err(KvError::PositionEvicted { .. })
+        ));
+        assert_eq!(cache.materialize_sequence(root)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn window_transitions_match_full_page_intersections() -> Result<(), KvError> {
+        let policies = [1, 3, 7, usize::MAX].into_iter().flat_map(|window| {
+            [0, 1, 3, 5, usize::MAX]
+                .into_iter()
+                .map(move |sinks| (window, sinks))
+        });
+        for size in 1..=5 {
+            for end in [0usize, 1, 6, 13] {
+                let mut cache = PagedKvCache::new(size, 16);
+                let root = cache.create_sequence();
+                cache.append(root, end)?;
+                let ids = cache.page_table.get_sequence(root).unwrap().to_vec();
+                // Independent oracle over the original absolute token ranges.
+                let select = |window, sinks: usize| {
+                    ids.iter()
+                        .copied()
+                        .enumerate()
+                        .filter_map(|(i, id)| {
+                            (i * size < sinks.min(end)
+                                || (i + 1) * size > end.saturating_sub(window))
+                            .then_some(id)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for (window, sinks) in policies.clone() {
+                    let parent = cache.fork(root, end)?;
+                    cache.apply_sliding_window_with_sinks(parent, window, sinks)?;
+                    let old = select(window, sinks);
+                    assert_eq!(cache.page_table.get_sequence(parent).unwrap(), old);
+                    let original = (cache.sink_len(parent)?, cache.retained_start(parent)?);
+                    for (window, sinks) in policies.clone() {
+                        let child = cache.fork(parent, end)?;
+                        let expected = select(window, sinks);
+                        let result = cache.apply_sliding_window_with_sinks(child, window, sinks);
+                        if expected.iter().all(|id| old.contains(id)) {
+                            assert_eq!(result?, old.len() - expected.len());
+                            assert_eq!(cache.page_table.get_sequence(child).unwrap(), expected);
+                            let missing = (ids.len() - expected.len()) * size;
+                            assert_eq!(cache.retained_buffer_len(child)?, end - missing);
+                            if missing > 0 {
+                                assert_eq!(
+                                    cache.retained_start(child)?,
+                                    end.saturating_sub(window) / size * size
+                                );
+                            }
+                        } else {
+                            assert!(matches!(result, Err(KvError::PositionEvicted { .. })));
+                            assert_eq!(cache.page_table.get_sequence(child).unwrap(), old);
+                            assert_eq!(
+                                (cache.sink_len(child)?, cache.retained_start(child)?),
+                                original
+                            );
+                        }
+                        cache.remove(child)?;
+                    }
+                    cache.remove(parent)?;
+                }
+                assert_eq!(cache.page_table.live_page_counts(), (ids.len(), 0));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2382,6 +2454,53 @@ mod tests {
                 .contains("page size must be positive")
         );
         assert!(cache.rewind_to(seq, 0).is_err());
+        assert!(cache.apply_sliding_window(seq, 1).is_err());
+        assert!(cache.apply_sliding_window_with_sinks(seq, 1, 1).is_err());
+    }
+
+    #[test]
+    fn failed_fork_releases_the_acquired_prefix_before_publication() -> Result<(), KvError> {
+        let mut cache = PagedKvCache::new(2, 4);
+        let root = cache.create_sequence();
+        cache.append(root, 6)?;
+        let ids = cache.page_table.get_sequence(root).unwrap().to_vec();
+        let tail = ids[2];
+        let next = cache.next_seq_id;
+        cache.page_table.pages.get_mut(&tail).unwrap().ref_count = u32::MAX;
+        assert!(matches!(cache.fork(root, 6),
+            Err(KvError::PageRetainFailed { seq, page }) if seq == root && page == tail));
+        assert_eq!(cache.next_seq_id, next);
+        assert_eq!(cache.page_table.sequences.len(), 1);
+        assert_eq!(cache.page_table.pages[&tail].ref_count, u32::MAX);
+        cache.page_table.pages.get_mut(&tail).unwrap().ref_count = 1;
+        assert_eq!(cache.page_table.live_page_counts(), (3, 0));
+        let retained = cache.fork(root, 6)?;
+        cache.rewind_to(root, 0)?;
+        assert_eq!(cache.page_table.get_sequence(retained).unwrap(), ids);
+        cache.remove(retained)?;
+        assert_eq!(cache.page_table.live_page_counts(), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_window_boundaries_are_rejected_before_page_arithmetic() -> Result<(), KvError> {
+        let mut cache = PagedKvCache::new(2, 4);
+        let seq = cache.create_sequence();
+        cache.append(seq, 6)?;
+        for (sink, start) in [(4, 2), (0, 8), (0, 3), (1, 4)] {
+            cache.page_table.set_sequence_start(seq, start);
+            cache.page_table.set_sequence_sink_len(seq, sink);
+            assert!(matches!(
+                cache.apply_sliding_window(seq, 1),
+                Err(KvError::InvalidTensorShape(_))
+            ));
+            assert!(cache.validate_attention_cut(seq, 6, 0, 5).is_err());
+            assert!(cache.fork(seq, 6).is_err());
+            assert!(cache.rewind_to(seq, 0).is_err());
+            assert_eq!(cache.page_table.live_page_counts(), (3, 0));
+            assert_eq!(cache.len(seq)?, 6);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2397,6 +2516,8 @@ mod tests {
             .pop()
             .unwrap();
         let next = cache.next_seq_id;
+        assert!(cache.apply_sliding_window(seq, 2).is_err());
+        assert_eq!(cache.retained_start(seq).unwrap(), 0);
         let error = cache.validate_fork(seq, 5).unwrap_err();
         assert!(error.to_string().contains("restore the complete prefix"));
         assert!(cache.fork(seq, 5).is_err());
@@ -4397,35 +4518,20 @@ mod materialize_to_tests {
             "a refused read changed the sequence length"
         );
     }
-    /// A read below the pinned sink prefix is refused with a reason.
-    ///
-    /// The rewind itself would be legal, but it resets the window bookkeeping,
-    /// so a non-mutating read cannot reproduce its result. Refusing is the safe
-    /// direction -- this function never green-lights a position a rewind would
-    /// reject -- but a generic "evicted" error would misdescribe it, since
-    /// nothing was evicted.
-    #[test]
-    fn a_read_below_the_pinned_sink_prefix_says_why_it_cannot_be_answered() {
-        // Sinks only activate once the window has moved clear of the pinned
-        // prefix, so the sequence has to be long enough for a gap to open.
-        let (mut cache, seq) = filled_cache(16);
-        cache
-            .apply_sliding_window_with_sinks(seq, 4, 4)
-            .expect("window applies to a 16 token sequence");
-        let sink = cache.sink_len(seq).expect("sequence exists");
-        assert!(sink > 0, "test needs a sequence with a pinned sink prefix");
 
-        let error = cache
-            .materialize_sequence_to(seq, sink - 1)
-            .expect_err("a read inside the sink prefix must be refused");
-        assert!(
-            matches!(error, KvError::RewindBelowSinkNotMaterializable { .. }),
-            "expected a sink-specific refusal, got {error}"
-        );
-        assert!(
-            !error.to_string().contains("evicted"),
-            "the message calls it an eviction, but nothing was evicted: {error}"
-        );
+    #[test]
+    fn read_across_sink_and_window_boundaries_matches_original_rows() -> Result<(), KvError> {
+        let (mut cache, seq) = filled_cache(16);
+        let before = cache.materialize_sequence_to(seq, 3)?;
+        cache.apply_sliding_window_with_sinks(seq, 4, 4)?;
+        let saved = cache.materialize_sequence(seq)?;
+        assert_eq!(cache.materialize_sequence_to(seq, 3)?, before);
+        assert!(matches!(
+            cache.materialize_sequence_to(seq, 5),
+            Err(KvError::PositionEvicted { .. })
+        ));
+        assert_eq!(cache.materialize_sequence(seq)?, saved);
+        Ok(())
     }
 
     /// Delegating at the sequence's own length is never refused.
