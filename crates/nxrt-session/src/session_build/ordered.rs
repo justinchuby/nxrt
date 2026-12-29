@@ -49,15 +49,10 @@ pub(super) fn build(
     };
 
     if split_eligible && needs_host_string_split(&graph, primary.as_ref()) {
-        return mixed::build_with_placement(
-            Arc::unwrap_or_clone(graph),
-            weights,
-            primary,
-            environment,
-        );
+        return mixed::build_prepared(graph, weights, primary, environment);
     }
     let mut coverage = probes[0].coverage.take();
-    if split_eligible && mode.hetero_enabled {
+    let searched_cpu = if split_eligible && mode.hetero_enabled {
         let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
         let slots = std::iter::once(primary.clone())
             .chain(additional)
@@ -79,7 +74,10 @@ pub(super) fn build(
         if let Some(plan) = regions.search(&mut coverage)? {
             return Ok(plan);
         }
-    }
+        Some(cpu)
+    } else {
+        None
+    };
 
     let mut terminal = SessionBuildEnvironment {
         placement_mode: mode.whole(Selection::Automatic),
@@ -87,7 +85,11 @@ pub(super) fn build(
     };
     if let Some(report) = coverage {
         // The primary transaction has drained. Only the replacement compiles.
-        return terminal.replace_declined(graph, weights, primary, report);
+        let cpu = match searched_cpu {
+            Some(cpu) => cpu,
+            None => resolve_cpu_fallback(terminal.selected.fallback_ep.as_ref())?,
+        };
+        return terminal.replace_declined(graph, weights, cpu, report);
     }
     let cpu = terminal
         .selected

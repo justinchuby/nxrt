@@ -39,7 +39,6 @@ struct BuildPlacement {
     require_cuda: bool,
     log_growing_symbols: bool,
     hetero_enabled: bool,
-    unclaimed_host_discovery: bool,
     selection: Selection,
     preserve_single_opset: bool,
 }
@@ -329,7 +328,7 @@ pub(crate) fn build(
         false,
         hetero_placement_env_enabled(true),
         fallback_ep,
-        execution_resources.clone(),
+        execution_resources,
         limits,
     )
     .and_then(|plan| plan.into_selected(heterogeneous_api_error_for_test))
@@ -363,7 +362,7 @@ pub(crate) fn build_ordered(
         preparation,
         preserve_single_opset,
         fallback_ep,
-        execution_resources.clone(),
+        execution_resources,
         limits,
         model_path,
         shared_weights,
@@ -437,7 +436,6 @@ fn build_ordered_with_policy(
         require_cuda,
         log_growing_symbols,
         hetero_enabled,
-        unclaimed_host_discovery: false,
         selection: Selection::Automatic,
         preserve_single_opset,
     };
@@ -476,23 +474,24 @@ fn build_ordered_with_policy(
         )));
     }
 
-    if additional.is_empty() || require_cuda {
-        if let Some(exec) = environment.probe_root(try_host_root, &graph, &weights, &primary)? {
-            return Ok(exec);
-        }
-        return mixed::build_with_placement(graph, weights, primary, environment);
+    let single = additional.is_empty() || require_cuda;
+    if single
+        && let Some(exec) = environment.probe_root(try_host_root, &graph, &weights, &primary)?
+    {
+        return Ok(exec);
     }
     // EPContext artifacts belong to the primary registration.
-    if nxrt_loader::ep_context_nodes(&graph).next().is_some() {
+    let primary_only = !single && nxrt_loader::ep_context_nodes(&graph).next().is_some();
+    prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
+    let graph = Arc::new(graph);
+    if primary_only {
         environment.placement_mode.hetero_enabled = false;
-        return mixed::build_with_placement(graph, weights, primary, environment);
     }
-    if let Some(fallback) = &environment.selected.fallback_ep {
-        validate_cpu_fallback(fallback.as_ref())?;
+    if single || primary_only {
+        return mixed::build_prepared(graph, weights, primary, environment);
     }
-    prepare_execution(&mut graph)?;
     ordered::build(
-        Arc::new(graph),
+        graph,
         weights,
         primary,
         additional,
@@ -611,7 +610,7 @@ impl SessionBuildEnvironment {
                 ));
             }
             let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
-            mixed::prepare_for_placement(&mut effective_graph, self.selected.fallback_ep.as_ref())?;
+            prepare_for_placement(&mut effective_graph, self.selected.fallback_ep.as_ref())?;
             if assigned.is_some()
                 && let Some(exec) =
                     self.probe_root(try_host_root, &effective_graph, &weights, &chosen)?
@@ -666,7 +665,7 @@ pub(crate) fn build_with_heterogeneous_enabled(
         false,
         true,
         None,
-        execution_resources.clone(),
+        execution_resources,
         limits,
     )
 }
@@ -718,29 +717,21 @@ pub(crate) fn build_with_mode(
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<SessionPlan> {
-    mixed::build_with_placement(
+    build_ordered_with_policy(
         graph,
         weights,
-        ep,
-        SessionBuildEnvironment {
-            placement_mode: BuildPlacement {
-                preparation: crate::PreparationOptions::Fixed,
-                require_cuda,
-                log_growing_symbols: false,
-                hetero_enabled,
-                unclaimed_host_discovery: false,
-                selection: Selection::Automatic,
-                preserve_single_opset: false,
-            },
-            selected: BuildEnvironment {
-                load_limits: *limits,
-                fallback_ep,
-                node_state_scope: None,
-                execution_resources,
-                model_path: None,
-                shared_weights: None,
-            },
-        },
+        crate::ExecutionProviderOrder::new(ep),
+        crate::SessionRuntimePolicy::default().with_require_cuda(require_cuda),
+        hetero_enabled,
+        crate::PreparationOptions::Fixed,
+        false,
+        fallback_ep,
+        execution_resources,
+        limits,
+        None,
+        None,
+        None,
+        false,
     )
 }
 
@@ -753,6 +744,7 @@ impl SessionBuildEnvironment {
         weights: Arc<WeightStore>,
         ep: crate::Provider,
         probe: Option<&mut mixed::WholeProbe>,
+        split: mixed::SplitSearch,
     ) -> Result<SessionPlan> {
         let mode = self.placement_mode;
         let admission = match mode.selection {
@@ -796,7 +788,9 @@ impl SessionBuildEnvironment {
             });
         }
         if let Some((environment, source, weights, primary)) = retry {
-            return environment.replace_declined(source, weights, primary, report);
+            let cpu =
+                split.fallback(&source, primary, &environment.selected, mode.hetero_enabled)?;
+            return environment.replace_declined(source, weights, cpu, report);
         }
         let reason = report.to_string();
         if let Some(probe) = probe {
@@ -811,12 +805,11 @@ impl SessionBuildEnvironment {
         self,
         graph: Arc<Graph>,
         weights: Arc<WeightStore>,
-        requested: crate::Provider,
+        cpu: crate::Provider,
         report: Box<nxrt_executor::selected::CoverageDecline>,
     ) -> Result<SessionPlan> {
-        let mode = self.placement_mode;
-        let cpu = mixed::authorize_whole_fallback(&graph, requested, &self.selected, mode)?;
-        let exec = mode
+        let exec = self
+            .placement_mode
             .compile(
                 Arc::unwrap_or_clone(graph),
                 weights,
@@ -834,6 +827,16 @@ impl SessionBuildEnvironment {
     }
 }
 
+fn prepare_for_placement(
+    graph: &mut Graph,
+    fallback: Option<&crate::Provider>,
+) -> nxrt_executor::RuntimeResult<()> {
+    if let Some(fallback) = fallback {
+        validate_cpu_fallback(fallback.as_ref())?;
+    }
+    prepare_execution(graph)
+}
+
 /// A finalized placement owns its provider. Do not enter placement again or
 /// substitute another provider behind the parent plan's transfer bindings.
 pub(super) fn build_region(
@@ -844,10 +847,7 @@ pub(super) fn build_region(
     log_growing_symbols: bool,
     environment: BuildEnvironment,
 ) -> nxrt_executor::RuntimeResult<Executor> {
-    if let Some(fallback) = &environment.fallback_ep {
-        validate_cpu_fallback(fallback.as_ref())?;
-    }
-    prepare_execution(&mut graph)?;
+    prepare_for_placement(&mut graph, environment.fallback_ep.as_ref())?;
     let options = selected_options(
         preparation,
         log_growing_symbols,

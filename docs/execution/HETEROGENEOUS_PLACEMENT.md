@@ -1542,7 +1542,12 @@ stops selection. Session retains the primary coverage report while trying
 later providers. If whole fallback wins, Session compiles the replacement
 from the original graph in a new transaction and records the actual
 provider and assigned operators. It never recompiles the primary for its
-report. Ordered search shares the source graph, automatic CUDA selection
+report. When placement already considered the same candidates, replacement
+reuses the resolved CPU without repeating source discovery. A provider's
+choice of Host for split completion cannot authorize whole-graph replacement.
+If the actual fallback was not considered, the split guard still applies.
+Ordered search shares the prepared source graph, including when managed
+strings need Host routing. Automatic CUDA selection
 saves a private copy before provider preparation, and strict CUDA selection
 needs no fallback snapshot.
 
