@@ -2825,6 +2825,10 @@ impl WorkflowRuntime {
         })
     }
 
+    pub(crate) fn package_prompt_template(&self) -> Option<&nxrt_model_io::ChatTemplate> {
+        self.backend.models.assets.prompt_template.as_ref()
+    }
+
     /// The tokenizer this package ships, when it ships one.
     ///
     /// A workflow package need not: an image-generation pipeline has no text to

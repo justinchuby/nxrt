@@ -261,6 +261,22 @@ enum OgeFinish oge_engine_stream(struct OgeEngine *engine,
                                  OgeTokenFn callback,
                                  void *user_data);
 
+/*
+ Stream a complete JSON array of text messages using package.prompt_template.
+ Each message must contain only role (system, user or assistant) and content
+ (a string). Supply 1 to 4096 messages in at most 1 MiB of UTF-8.
+ # Safety
+ The engine, request, input bytes and callback obey oge_engine_stream's
+ lifetime, exclusivity and cancellation requirements.
+ */
+enum OgeFinish oge_engine_stream_chat(struct OgeEngine *engine,
+                                      const struct OgeGeneration *request,
+                                      const uint8_t *prompt,
+                                      size_t prompt_len,
+                                      size_t max_new_tokens,
+                                      OgeTokenFn callback,
+                                      void *user_data);
+
 #ifdef __cplusplus
 }
 #endif
