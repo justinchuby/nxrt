@@ -179,6 +179,45 @@ class PlaygroundTest {
         ui.onNodeWithText("Inspect model").assertDoesNotExist()
     }
 
+    @Test fun externalWeights() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        fun tap(title: String) {
+            val button = hasText(title) and isEnabled() and hasClickAction()
+            ui.waitUntil(30000) { ui.onAllNodes(button).fetchSemanticsNodes().size == 1 }
+            ui.onNode(button).performScrollTo().performClick()
+        }
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Check Hub file").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNode(hasSetTextAction()).performTextReplacement("https://huggingface.co/wenyun/cnn-mnist-digit-recognition/blob/70e94ef5c4153fc0490cb0d424c35c435b46a65c/model.onnx")
+        tap("Check Hub file")
+        tap("Install model")
+        tap("Inspect model")
+        waitForText("External weights required · 9 tensors")
+        ui.onNodeWithText("Run locally").assertIsNotEnabled()
+        tap("Check Hub weights")
+        waitForText("model.onnx.data · 696960 bytes", 30000)
+        tap("Install weights")
+        waitForText("External weights installed", 45000)
+        // Simulate process death after publication, before committing the record.
+        val root = ui.activity.noBackupFilesDir.listFiles()!!.single { it.name.startsWith("ModelLab-") }
+        check(root.resolve("group.json").renameTo(root.resolve("pending.json")))
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("Models").performClick()
+        tap("Inspect model")
+        waitForText("External weights verified")
+        check(root.resolve("group.json").isFile && !root.resolve("pending.json").exists())
+        tap("Run locally")
+        ui.waitUntil(30000) {
+            ui.onAllNodesWithText("logits · [1, 10] · 40 bytes", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        tap("Delete from Models")
+        waitForText("Check Hub file")
+    }
+
     @Test fun publicModel() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         fun click(text: String) {

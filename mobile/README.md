@@ -27,9 +27,9 @@ tensor editor still handles ordinary tensor graphs only.
 2. Tap **Recognize**. A three-pixel-wide vertical stroke centered in the
    28 × 28 grid should give 1. Restart in airplane mode and try another digit.
    Delete the model to return to the download screen.
-3. **Models** keeps an offline library of trusted, self-contained binary
-   ONNX models up to 64 MiB each. Start offline with **Add bundled ReLU**,
-   use **Choose local ONNX** with the system
+3. **Models** keeps an offline library of trusted ONNX models up to
+   64 MiB each including external weights. Local files must be self-contained.
+   Start offline with **Add bundled ReLU**, use **Choose local ONNX** with the system
    file picker or paste a public Hugging Face file link. Select **Repository**
    to enter the repository, revision and exact path separately. Or select
    **Search**, enter a name or owner and tap **Search Hugging Face**. Choose
@@ -38,15 +38,18 @@ tensor editor still handles ordinary tensor graphs only.
    **Check Hub file** fetches metadata only. Review the resolved commit URL
    and size, check the license with the publisher and tap **Install model**.
    A transfer never runs the graph. Relaunch and tap **Inspect model** to
-   read its declarations without creating a session.
-4. Enter comma-separated finite values for each fixed Float32 input or leave
+   read its declarations without creating a session. For a Hub graph that needs
+   [external weights](#install-an-onnx-graph-with-external-weights), check
+   and approve those separately.
+4. Enter comma-separated finite values for each Float32 input or leave
    it blank for zeros. **Run locally** returns actual output shapes, byte
    counts and up to eight Float32 values per output. The editor admits up to
-   one million input elements in total. Use the SDK for dynamic or non-Float32
-   inputs. All requested outputs are materialized before preview. The file
+   one million input elements in total. Dynamic first axes share one editable size
+   (default 1). Use the SDK for other dynamic shapes or non-Float32 inputs.
+   All requested outputs are materialized before preview. The file
    limit does not bound model memory. Use small trusted graphs only.
    **Add model** keeps earlier installations. Open **Library** to switch
-   files. Each entry shows the payload size and a short local identifier.
+   files. Each entry shows the graph file size and a short local identifier.
    Switching clears inputs, results and measurements. **Delete from Models**
    removes only the selected copy. The original local file is untouched.
    Each installation has a private directory. This library has no overall
@@ -162,7 +165,15 @@ matches.firstOrNull { !it.restricted && it.repository == "onnxmodelzoo/mnist-12"
 
 ### Install an ONNX graph with external weights
 
-After installing a pinned graph into a fresh private directory, ask for
+In Playground, tap **Inspect model**, then **Check Hub weights**. This
+explicit network step checks the entire graph, including nested tensors
+that the top-level initializer count may miss. Review the download and
+staging estimates, then tap **Install weights**. Inspect again to verify
+the assembly and enable local execution. After interruption, repeat the
+check and installation. Verified complete files are reused. Deleting the
+library entry also removes its weights.
+
+In the SDK, after installing a pinned graph into a fresh private directory, ask for
 its external dependencies. Planning fetches the listing at the graph's
 commit, checks the graph digest and validates the required byte ranges.
 Pass a saved sized listing to the synchronous overload to avoid network
@@ -203,8 +214,7 @@ the assembled graph and weights on offline restart. Supply only trusted
 app-owned descriptors. Keep each installation on a private volume with
 atomic renames. Keep it immutable through session use.
 See the [native contract](native/README.md#hub-groups-for-onnx-external-data)
-for lifecycle and failure handling. The Playground library still supports
-self-contained ONNX selection and its curated examples.
+for lifecycle and failure handling.
 
 Managed workflows from
 `.nxrtpackage` archives and text streaming have separate integration work in
@@ -255,7 +265,9 @@ top three on the bundled sample, then deletes the model. The speech test expects
 “where is my brother now” on the bundled WAV. The story test checks the first six generated tokens.
 Check the system pickers separately
 with a portrait photo, a WAV and an unsupported recording. Use English device
-settings. Verify all nine
+settings. The external weights test downloads a pinned
+[MNIST graph and sidecar](https://huggingface.co/wenyun/cnn-mnist-digit-recognition/tree/70e94ef5c4153fc0490cb0d424c35c435b46a65c)
+and checks the output shape after reopening the library. Verify all ten
 tests ran without skips. A separate cold start in airplane mode checks that
 the installed model really works without a connection.
 
@@ -285,7 +297,7 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.liveHub=true
 ```
 
-Omit the liveHub property to skip the six network tests. The app and UI runner must
+Omit the liveHub property to skip the seven network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 
