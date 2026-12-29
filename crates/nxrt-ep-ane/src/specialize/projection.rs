@@ -575,14 +575,10 @@ pub(super) fn rms_norm(
     scale: Option<&Tensor>,
     stabilize: bool,
 ) -> Result<Tensor> {
-    let mut epsilon = 1e-5;
+    let mut epsilon = lower::norm_epsilon(n)?;
     for (name, a) in &n.attributes {
         match name.as_str() {
-            "epsilon" => {
-                epsilon = a
-                    .as_float()
-                    .ok_or("expected floating point RMSNormalization epsilon")?
-            }
+            "epsilon" => {}
             "axis"
                 if a.as_int()
                     .is_some_and(|v| v == -1 || v == x.shape().len() as i64 - 1) => {}
@@ -596,9 +592,6 @@ pub(super) fn rms_norm(
         }
     }
     let eps = f16::from_f32(epsilon);
-    if !eps.is_finite() || eps <= f16::ZERO {
-        return Err("RMSNormalization requires positive finite FP16 epsilon".into());
-    }
     let lifted;
     // Relative rounding error above 2^-10 implies epsilon < 2^-15.
     // RMS(16x, 256 epsilon) = RMS(x, epsilon). On rows too large to

@@ -91,7 +91,7 @@ impl RangePlan {
         node.attributes
             .insert("stash_type".into(), Attribute::Int(10));
         if self.scaled.contains(&x) {
-            let eps = n.attr("epsilon").map_or(Some(1e-5), Attribute::as_float)?;
+            let eps = lower::norm_epsilon(n).ok()?;
             // Var(s*x) = s² Var(x). Preserve a positive denominator for
             // constant groups even when s² epsilon rounds to zero.
             let scaled = (eps * SCALE * SCALE).max(f16::from_bits(1).to_f32());
@@ -157,8 +157,8 @@ fn closed(
             let m = g.node(user);
             match m.op_type.as_str() {
                 "GroupNormalization" if slot == 0 && implicit(g, m) == Some(v) => {
-                    let eps = m.attr("epsilon").map_or(Some(1e-5), Attribute::as_float)?;
-                    if eps <= 0. || !f16::from_f32(eps).is_finite() {
+                    let eps = lower::norm_epsilon(m).ok()?;
+                    if eps == 0. {
                         return None;
                     }
                 }

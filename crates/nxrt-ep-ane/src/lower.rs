@@ -10,6 +10,26 @@ pub(super) use transformer::{Activation, Mask, attention, query_tile, tiled_atte
 mod tree;
 pub(super) use tree::needs_nan_restore;
 
+// MIL stores normalization epsilon in FP16. Never silently remove the
+// variance floor from constant rows. Keep the source value for rescaling.
+pub(super) fn norm_epsilon(n: &Node) -> Result<f32> {
+    let kind = &n.op_type;
+    let eps = n
+        .attr("epsilon")
+        .map_or(Some(1e-5), |a| a.as_float())
+        .ok_or_else(|| error(format!("{kind} epsilon must be FLOAT")))?;
+    let half = half::f16::from_f32(eps);
+    if kind == "GroupNormalization" && eps == 0. {
+        return Ok(eps);
+    }
+    if !half.is_finite() || half <= half::f16::ZERO {
+        return Err(error(format!(
+            "{kind} epsilon {eps} must round to a positive finite Float16 on ANE"
+        )));
+    }
+    Ok(eps)
+}
+
 pub(super) struct Plan {
     pub graph: Builder,
     pub inputs: HashMap<Tensor, (usize, Option<super::specialize::Transform>)>,
@@ -858,12 +878,7 @@ pub(super) fn op_with_mask(
             {
                 return Err(unsupported());
             }
-            let eps = n
-                .attr("epsilon")
-                .map_or(Ok(1e-5), |a| a.as_float().ok_or_else(unsupported))?;
-            if !eps.is_finite() || eps <= 0. || eps > 65504. {
-                return Err(unsupported());
-            }
+            let eps = norm_epsilon(n)?;
             b.layer_norm(x, &[-1], None, None, eps)
                 .and_then(|v| b.multiplication(&v, scale))
                 .and_then(|v| match rest.first() {
@@ -990,6 +1005,29 @@ mod tests {
         }
         let normalization = g.insert_node(node);
         (g, indices, normalization)
+    }
+
+    #[test]
+    fn group_norm_distinguishes_zero_from_half_underflow() {
+        for opset in [18, 29] {
+            let (mut g, _, id) = group_graph(opset);
+            for (epsilon, admitted) in [
+                (0., true),
+                (f32::from_bits(1), false),
+                (half::f16::from_bits(1).to_f32(), true),
+            ] {
+                g.node_mut(id)
+                    .attributes_mut()
+                    .insert("epsilon".into(), Attribute::Float(epsilon));
+                for materialize in [false, true] {
+                    assert_eq!(
+                        plan(&g, materialize).is_ok(),
+                        admitted,
+                        "opset={opset} epsilon={epsilon}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
