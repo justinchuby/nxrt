@@ -5,7 +5,8 @@ cd "$(dirname "$0")"
 repo="$PWD/build/maven"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 python3 ../sdk_inventory.py android "$repo" "$version"
-if [[ -n "${NXRT_REPLAY_REPORT:-}" && -z "${ANDROID_SERIAL:-}" ]]; then
+window=$(python3 ../replay.py --window)
+if [[ ( "$window" != 0 || -n "${NXRT_REPLAY_REPORT:-}" ) && -z "${ANDROID_SERIAL:-}" ]]; then
     echo "Select a target for Lab replay." >&2
     exit 2
 fi
@@ -60,9 +61,10 @@ for variant in core hub text hubText genai; do
         grep -q 'nxrt=passed' <<<"$result"
         python3 ../check-startup.py "android/$variant" <<<"$result"
         if [[ "$variant" == core ]]; then
-            result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e replay "$replay" ai.nxrt.consumer/.Check)
+            result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e replay "$replay" -e window "$window" ai.nxrt.consumer/.Check)
             echo "$result"
             grep -q 'nxrtReplay=passed' <<<"$result"
+            python3 ../check-sustained.py "$window" "$replay" <<<"$result"
         fi
         if [[ "$variant" == hub ]]; then
             for phase in install reopen; do

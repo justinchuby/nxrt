@@ -16,7 +16,9 @@ import ai.nxrt.historySmoke
 import ai.nxrt.accumulatorSmoke
 import android.app.Activity
 import android.app.Instrumentation
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,9 +26,12 @@ import org.json.JSONObject
 /** Keep real calls in the minified APK so R8 has to preserve the JNI contract. */
 class Check : Instrumentation() {
     private var replay: String? = null
+    private var seconds = 0
 
     override fun onCreate(arguments: Bundle?) {
         replay = arguments?.getString("replay")
+        seconds = arguments?.getString("window")?.toInt() ?: 0
+        require(seconds in 0..30)
         start()
     }
 
@@ -65,6 +70,60 @@ class Check : Instrumentation() {
         check(means.size == 3 && means.indices.all { kotlin.math.abs(means[it] - expected[it]) < 0.002f })
     }
 
+    private fun conditions(): JSONObject {
+        val power = checkNotNull(targetContext.getSystemService(PowerManager::class.java))
+        val thermal = if (Build.VERSION.SDK_INT < 29) "unavailable" else when (power.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "none"
+            PowerManager.THERMAL_STATUS_LIGHT -> "light"
+            PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+            PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+            PowerManager.THERMAL_STATUS_CRITICAL, PowerManager.THERMAL_STATUS_EMERGENCY,
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "critical"
+            else -> "unavailable"
+        }
+        val sample = JSONObject().put("thermal", thermal).put("lowPower", power.isPowerSaveMode)
+        val rss = try {
+            File("/proc/self/status").useLines { lines ->
+                lines.firstOrNull { it.startsWith("VmRSS:") }?.substringAfter(':')?.trim()
+                    ?.removeSuffix(" kB")?.trim()?.toLongOrNull()
+            }
+        } catch (_: java.io.IOException) { null } catch (_: SecurityException) { null }
+        if (rss != null && rss in 1..(Long.MAX_VALUE / 1024)) sample.put("rss", rss * 1024)
+        return sample
+    }
+
+    private fun sustain(config: String, route: String, checkedRun: () -> Long): String {
+        val windows = JSONArray()
+        val before = conditions()
+        var endpoint = before
+        for (index in 0 until 10) {
+            if (endpoint.getString("thermal") == "critical") break
+            val start = System.nanoTime()
+            var count = 0L
+            var mean = 0.0
+            var m2 = 0.0
+            var elapsed: Long
+            do {
+                val ns = checkedRun().toDouble()
+                count++
+                val delta = ns - mean
+                mean += delta / count
+                m2 += delta * (ns - mean)
+                elapsed = System.nanoTime() - start
+            } while (elapsed < seconds * 1_000_000_000L)
+            endpoint = conditions()
+            windows.put(JSONObject().put("elapsedNs", elapsed).put("checked", count).put("meanNs", mean)
+                .put("stdDevNs", kotlin.math.sqrt(m2 / count)).put("after", endpoint))
+        }
+        val emulator = Build.HARDWARE in setOf("goldfish", "ranchu", "cutf_cvm") ||
+            Build.PRODUCT.startsWith("sdk_gphone") || Build.PRODUCT.startsWith("aosp_cf_")
+        return JSONObject().put("schema", "nxrt.sustained.v1").put("os", Build.VERSION.RELEASE)
+            .put("environment", if (emulator) "emulator" else "unknown")
+            .put("recipe", if (config.endsWith("-mnist")) "mnist-zero-v1" else "external-zero-v1")
+            .put("windowSeconds", seconds).put("before", before).put("windows", windows).put("config", config)
+            .put("runtime", Session.runtimeVersion).put("route", route).toString()
+    }
+
     private fun compare(config: String, result: Bundle) {
         val fields = config.split("-")
         val (policy, limit, calls) = fields
@@ -86,11 +145,13 @@ class Check : Instrumentation() {
         val cpu = PlacementPolicy.Require(ExecutionDevice.CPU)
         val candidate = if (policy == "auto") PlacementPolicy.Automatic else cpu
         HostAdmission(calls.toInt()).use { host ->
-            for ((role, placement) in listOf("candidate" to candidate, "reference" to cpu)) {
+            val runs = mutableListOf("candidate" to candidate, "reference" to cpu)
+            if (seconds > 0) runs.add("sustained" to candidate)
+            for ((role, placement) in runs) {
                 Session.open(file.absolutePath, diagnostics = true, maxLoadBytes = limit.toLong(),
                     placement = placement, admission = host).use { session ->
                     val route = session.preparationReport().routeSummary
-                    val samples = List(5) {
+                    fun checkedRun(): Long {
                         val y = session.run(inputs, listOf(output)).getValue(output)
                         check(y.shape.contentEquals(if (mnist) longArrayOf(1, 10) else longArrayOf(1)))
                         val values = y.toFloatArray()
@@ -98,8 +159,10 @@ class Check : Instrumentation() {
                         check(values.size == expected.size && values.indices.all {
                             kotlin.math.abs(values[it] - expected[it]) <= tolerance
                         })
-                        checkNotNull(session.diagnostics().lastRunNanoseconds)
+                        return checkNotNull(session.diagnostics().lastRunNanoseconds)
                     }
+                    val samples = List(5) { checkedRun() }
+                    if (role == "sustained") result.putString("nxrtSustained", sustain(config, route, ::checkedRun))
                     val warm = samples.drop(1).sorted()
                     val median = (warm[1] + warm[2]) / 2.0
                     result.putString(role, "$route ns $samples warm median $median")
