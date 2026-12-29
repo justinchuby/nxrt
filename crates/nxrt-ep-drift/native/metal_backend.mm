@@ -62,21 +62,29 @@ namespace nxrt_drift {
 namespace {
 
 // A concurrent encoder trades explicit barriers for overlapping independent
-// dispatches. Reserve automatic scheduling for small, dispatch-bound graphs.
-// Cap the lookahead work and avoid changing large weight or image workloads.
+// dispatches. Keep the small-buffer policy separate from long graphs
+// so only compact graphs request extended scratch lifetimes.
 constexpr bool CompactGraphSize(size_t nodes) {
   return nodes >= 64 && nodes <= 1024;
 }
 
-// At least one in four serial dispatch boundaries must disappear for
-// overlapping work to pay for the explicit inter-batch memory barriers.
-constexpr bool CompactSchedule(size_t nodes, size_t batches) {
-  return CompactGraphSize(nodes) && batches <= nodes * 3 / 4;
+constexpr bool LongGraphSize(size_t nodes) {
+  return nodes > 1024 && nodes <= 4096;
 }
-static_assert(CompactSchedule(100, 75));
-static_assert(!CompactSchedule(100, 76));
-static_assert(!CompactSchedule(63, 1));
-static_assert(!CompactSchedule(1025, 1));
+
+// Longer graphs can amortize planning across more independent branches.
+// Keep nearly serial chains off the explicit barrier path.
+constexpr bool AutomaticSchedule(size_t nodes, size_t batches) {
+  if (CompactGraphSize(nodes)) return batches <= nodes * 3 / 4;
+  return LongGraphSize(nodes) && batches <= nodes * 17 / 20;
+}
+static_assert(AutomaticSchedule(100, 75));
+static_assert(!AutomaticSchedule(100, 76));
+static_assert(!AutomaticSchedule(63, 1));
+static_assert(!AutomaticSchedule(1024, 769));
+static_assert(AutomaticSchedule(1200, 1020));
+static_assert(!AutomaticSchedule(1200, 1021));
+static_assert(!AutomaticSchedule(4097, 1));
 
 bool MetalTimingEnabled() {
   static const bool enabled = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
@@ -1449,12 +1457,23 @@ public:
         return entry.second.GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
                entry.second.GetMemorySizeInBytes() <= 256 * 1024;
       };
-      const bool compact =
-          !want_concurrent && !known_dispatches.empty() && CompactGraphSize(model.nodes.size()) &&
+      const bool automatic =
+          !want_concurrent && !known_dispatches.empty() &&
           std::all_of(known_dispatches.begin(), known_dispatches.end(),
-                      [](bool known) { return known; }) &&
+                      [](bool known) { return known; });
+      const bool compact =
+          automatic && CompactGraphSize(model.nodes.size()) &&
           std::all_of(model.tensors.begin(), model.tensors.end(), small_buffer) &&
           std::all_of(model.const_tensors.begin(), model.const_tensors.end(), small_buffer);
+      // Tiny dispatches can lose more CPU encoding time than they save
+      // on the GPU. Require a large activation, not just a large weight.
+      const bool long_graph =
+          automatic && LongGraphSize(model.nodes.size()) &&
+          std::any_of(model.tensors.begin(), model.tensors.end(), [&](const auto &entry) {
+            return !compile_options.external_mutable_tensors.contains(entry.first) &&
+                   entry.second.GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
+                   !small_buffer(entry);
+          });
       Check("Compile ML Drift Metal graph",
             inference_.InitFromGpuModel(compile_options, &model, &environment_,
                                         nullptr, compact));
@@ -1467,8 +1486,8 @@ public:
       }
       if (!known_dispatches.empty()) {
         FindStableInputStorage(model, known_dispatches);
-        if (want_concurrent || compact)
-          PlanConcurrentRanges(model, known_dispatches, compact);
+        if (want_concurrent || compact || long_graph)
+          PlanConcurrentRanges(model, known_dispatches, automatic);
       }
     }
   }
@@ -2453,7 +2472,7 @@ private:
     }
     flush_window();
     finish(model.nodes.size());
-    if (automatic && !CompactSchedule(model.nodes.size(), batches)) {
+    if (automatic && !AutomaticSchedule(model.nodes.size(), batches)) {
       concurrent_order_.clear();
       concurrent_ends_.clear();
       return;
