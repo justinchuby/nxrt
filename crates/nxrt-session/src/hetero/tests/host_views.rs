@@ -803,7 +803,6 @@ fn extracted_partitions_keep_port_order_and_model_metadata() {
         .unwrap();
     assert_eq!(partition.outputs, [y, z]);
     let extraction = extract_subgraph(&graph, partition);
-    assert_eq!(extraction.output_values, [y, z]);
     let extracted = &extraction.graph;
     let output_names: Vec<_> = extracted
         .outputs()

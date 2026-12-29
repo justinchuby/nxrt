@@ -21,6 +21,7 @@ pub(super) fn public_output_host_mirrors(
 
 pub(super) fn plan_outputs(
     graph: &Graph,
+    partitions: &[Partition],
     parts: &[RegionStep],
     slots: &RegionSlots,
 ) -> Result<Box<[OutputSlot]>> {
@@ -36,8 +37,8 @@ pub(super) fn plan_outputs(
         }),
     );
     let mut owners = HashMap::new();
-    for part in parts {
-        for &value in &part.output_values {
+    for (part, partition) in parts.iter().zip(partitions) {
+        for &value in &partition.outputs {
             if graph.value(value).is_graph_output() {
                 let owner = match part.runner {
                     RegionTarget::Device(_) => {
@@ -76,10 +77,10 @@ pub(super) fn plan_outputs(
 
 /// Use the eager port map to bound fixed submissions once per program.
 /// A later stream decline can shorten the submission only at a closed cut.
-pub(super) fn plan_fixed_spans(parts: &mut [RegionStep]) {
+pub(super) fn plan_fixed_spans(partitions: &[Partition], parts: &mut [RegionStep]) {
     let mut produced = HashMap::<ValueId, (EpId, ProducerPort)>::new();
     let mut uploads = HashMap::new();
-    for index in 0..parts.len() {
+    for (index, partition) in partitions.iter().enumerate() {
         let (prior, rest) = parts.split_at_mut(index);
         let step = &mut rest[0];
         for input in &mut step.input_feeds {
@@ -132,7 +133,7 @@ pub(super) fn plan_fixed_spans(parts: &mut [RegionStep]) {
             }
         }
         if matches!(step.runner, RegionTarget::Device(_)) {
-            for (output, &value) in step.output_values.iter().enumerate() {
+            for (output, &value) in partition.outputs.iter().enumerate() {
                 produced.insert(
                     value,
                     (
@@ -195,7 +196,11 @@ pub(super) fn plan_device_submissions(
 
 /// Track each realization through its last consumer. Publication extends
 /// only the selected backing, which can be a Host mirror of a Device output.
-pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) -> FixedPorts {
+pub(super) fn plan_releases(
+    outputs: &[OutputSlot],
+    partitions: &[Partition],
+    parts: &mut [RegionStep],
+) -> FixedPorts {
     let mut ports = FixedPorts::default();
     let mut last = HashMap::new();
     for (index, part) in parts.iter_mut().enumerate() {
@@ -261,7 +266,7 @@ pub(super) fn plan_releases(outputs: &[OutputSlot], parts: &mut [RegionStep]) ->
             && let DevicePorts::Streamed(stream) = &mut call.ports
         {
             let start = ports.readbacks.len();
-            for (slot, &value) in part.output_values.iter().enumerate() {
+            for (slot, &value) in partitions[index].outputs.iter().enumerate() {
                 if !matches!(last.get(&(value, part.ep)), Some((_, true, _))) {
                     ports.readbacks.push((index, slot));
                 }

@@ -208,7 +208,7 @@ impl RegionRouting {
             }
         }
         batch.before_consumer(&consumer)?;
-        let output_values = &part.output_values;
+        let output_values = &self.program.plan.partitions[partition_index].outputs;
         let mut normal_inputs = smallvec::SmallVec::<(&str, RegionFeed<'_>), 4>::new();
         let mut loans = smallvec::SmallVec::<(&str, crate::HostTensorRef<'_>), 4>::new();
         for RegionInput {

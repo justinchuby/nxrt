@@ -248,7 +248,7 @@ impl RegionRouting {
                 .inputs()
                 .iter()
                 .copied())
-            || part.output_values.as_slice() != self.program.graph.outputs()
+            || self.program.plan.partitions[0].outputs.as_slice() != self.program.graph.outputs()
         {
             return None;
         }

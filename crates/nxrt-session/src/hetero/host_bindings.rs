@@ -27,7 +27,9 @@ pub(super) struct BoundaryPorts {
 }
 
 impl BoundaryPorts {
-    fn index(graph: &Graph, parts: &[RegionStep]) -> Self {
+    fn index(program: &RegionProgram) -> Self {
+        let graph = &program.graph;
+        let parts = &program.steps;
         let mut ports = Self::default();
         let mut shared = HashSet::new();
         let mut consumed = HashSet::new();
@@ -47,7 +49,7 @@ impl BoundaryPorts {
                     shared.insert(feed.value);
                 }
             }
-            for &id in &part.output_values {
+            for &id in &program.plan.partitions[index].outputs {
                 let value = graph.value(id);
                 if value.is_graph_output()
                     && let Some(name) = &value.name
@@ -341,7 +343,7 @@ impl RegionRouting {
     pub(super) fn boundary_ports(&self) -> &BoundaryPorts {
         self.program
             .boundary_ports
-            .get_or_init(|| BoundaryPorts::index(&self.program.graph, &self.program.steps))
+            .get_or_init(|| BoundaryPorts::index(&self.program))
     }
 
     fn host_writer<'a>(&self, native: &'a [Executor], region: usize) -> Option<&'a Executor> {

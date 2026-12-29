@@ -1,8 +1,8 @@
 //! Physical backing for private values shared by compiled Host regions.
 use super::{
     BoundaryLayout, BoundaryLayouts, DataType, DeviceBuffer, EpId, ExecutionProvider, Graph,
-    HeterogeneousPlan, RegionRelease, RegionStep, RegionTarget, ResidentStorage, ResidentValue,
-    Result, SessionError, TensorLayout, ValueId,
+    HeterogeneousPlan, Partition, RegionRelease, RegionStep, RegionTarget, ResidentStorage,
+    ResidentValue, Result, SessionError, TensorLayout, ValueId,
 };
 use crate::{DeviceIoBinding, PersistentInputBacking, tensor::DeviceBindingSpec};
 use nxrt_ep_api::{
@@ -237,15 +237,20 @@ impl SharedBoundaryPlan {
                 );
             }
         }
-        Ok(Self::schedule(layouts, steps, &peers, |pair| {
-            allocators[&pair].as_ref()
-        }))
+        Ok(Self::schedule(
+            layouts,
+            &plan.partitions,
+            steps,
+            &peers,
+            |pair| allocators[&pair].as_ref(),
+        ))
     }
 
     /// Assign outputs before retiring inputs. A reader and its writer can
     /// never alias in the same call, even for identical storage geometry.
     fn schedule<'a>(
         layouts: &BoundaryLayouts,
+        partitions: &[Partition],
         steps: &[RegionStep],
         peers: &BTreeMap<ValueId, (EpId, EpId)>,
         allocator: impl Fn((EpId, EpId)) -> Option<&'a Arc<Allocator>>,
@@ -261,13 +266,13 @@ impl SharedBoundaryPlan {
             let layout = layouts.planned(slot)?;
             Some(((pair, layout.dtype, layout.shape.as_slice()), layout))
         };
-        for step in steps {
+        for (step, partition) in steps.iter().zip(partitions) {
             // A Device batch may overlap later Host work. Only a completed
             // synchronous Host reader can recycle shared storage here.
             if !matches!(step.runner, RegionTarget::Native(_)) {
                 continue;
             }
-            for (&value, &slot) in step.output_values.iter().zip(&step.output_slots) {
+            for (&value, &slot) in partition.outputs.iter().zip(&step.output_slots) {
                 let Some((geometry @ (pair, _, _), layout)) = key(value, slot) else {
                     continue;
                 };
@@ -459,7 +464,10 @@ mod tests {
 
     #[test]
     fn reuse_follows_last_reader_and_exact_provider_pair_and_geometry() {
-        use super::super::{InputSource, NativeRegionId, RegionInput, RegionSlot, plan_releases};
+        use super::super::{
+            DeviceId, InputSource, NativeRegionId, PartitionExecution, RegionInput, RegionSlot,
+            plan_releases,
+        };
         use nxrt_ir::static_shape;
         let mut g = Graph::new();
         let ty = DataType::Float32;
@@ -470,9 +478,26 @@ mod tests {
         let (p, q) = (EpId(0), EpId(1));
         let mut peers: BTreeMap<_, _> = [a, b, c, d, matrix, int].map(|id| (id, (p, q))).into();
         peers.insert(reverse, (q, p));
-        let region = |ep, reads: &[ValueId], writes: &[ValueId]| RegionStep {
+        let region = |ep, reads: &[ValueId], writes: &[ValueId]| Partition {
+            execution: PartitionExecution::Extracted,
             ep,
-            input_feeds: reads
+            device: DeviceId::cpu(),
+            nodes: vec![],
+            inputs: reads.to_vec(),
+            outputs: writes.to_vec(),
+        };
+        let partitions = [
+            region(p, &[], &[a]),
+            region(q, &[a], &[]),
+            region(p, &[a], &[b]),
+            region(q, &[b], &[reverse]),
+            region(p, &[reverse], &[matrix, int, c, d]),
+            region(q, &[matrix, int, c, d], &[]),
+        ];
+        let mut steps = partitions.each_ref().map(|part| RegionStep {
+            ep: part.ep,
+            input_feeds: part
+                .inputs
                 .iter()
                 .map(|&value| RegionInput {
                     slot: RegionSlot(value.0 as usize),
@@ -483,28 +508,25 @@ mod tests {
                 })
                 .collect(),
             string_slots: Box::default(),
-            output_values: writes.to_vec(),
-            output_slots: writes.iter().map(|v| RegionSlot(v.0 as usize)).collect(),
+            output_slots: part
+                .outputs
+                .iter()
+                .map(|v| RegionSlot(v.0 as usize))
+                .collect(),
             runner: RegionTarget::Native(NativeRegionId(0)),
             release_after: Vec::new(),
-        };
-        let mut steps = [
-            region(p, &[], &[a]),
-            region(q, &[a], &[]),
-            region(p, &[a], &[b]),
-            region(q, &[b], &[reverse]),
-            region(p, &[reverse], &[matrix, int, c, d]),
-            region(q, &[matrix, int, c, d], &[]),
-        ];
-        plan_releases(&[], &mut steps);
+        });
+        plan_releases(&[], &partitions, &mut steps);
         let (manager, owner, funding) = governed_host();
         let storage = Arc::new(Storage::default());
         let allocator = Arc::new(Allocator::External {
             storage: storage.clone(),
             funding,
         });
-        let layouts = BoundaryLayouts::plan(&g, &steps, g.values().len()).unwrap();
-        let plan = SharedBoundaryPlan::schedule(&layouts, &steps, &peers, |_| Some(&allocator));
+        let layouts = BoundaryLayouts::plan(&g, &partitions, &steps, g.values().len()).unwrap();
+        let plan = SharedBoundaryPlan::schedule(&layouts, &partitions, &steps, &peers, |_| {
+            Some(&allocator)
+        });
         let ids: BTreeMap<_, _> = plan.assignments.iter().copied().collect();
         assert_eq!(plan.slots.len(), 5);
         assert!(Arc::ptr_eq(
