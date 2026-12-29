@@ -1570,3 +1570,44 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
 }
 
 include!("support/position_distance_native.rs");
+
+#[test]
+fn unit_spatial_fold_preserves_batch_and_patch_order_without_reordering() {
+    let fixture = Fixture::new(DataType::Float32);
+    let graph = nxrt_mobius::models::spatial_fold_projection::SpatialFoldProjection {
+        channels: 2,
+        factor: 1,
+        projection: Linear::new(fixture.parameter("up"), None, DataType::Float32).unwrap(),
+        dtype: DataType::Float32,
+    }
+    .build(Limits {
+        max_nodes: 16,
+        max_inline_bytes: 1024,
+    })
+    .unwrap();
+    assert!(
+        !graph
+            .nodes()
+            .values()
+            .any(|node| matches!(node.op_type.as_str(), "Shape" | "Div" | "Transpose"))
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("projection.safetensors");
+    fixture.write(&path);
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::safetensors(path)])
+        .execution_provider(CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let pixels: Vec<_> = (0..16).map(|i| i as f32 / 16.).collect();
+    let x = Tensor::from_f32(&[2, 2, 2, 2], &pixels).unwrap();
+    let result = session.run(&[("vision_features", &x)]).unwrap();
+    assert_eq!(result[0].shape, [2, 4, 3]);
+    for (actual, expected) in result[0]
+        .to_vec_f32()
+        .iter()
+        .zip(fixture.linear(&pixels, "up", None))
+    {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+}

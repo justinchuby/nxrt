@@ -1110,8 +1110,13 @@ impl OpBuilder<'_> {
         id
     }
     pub fn constant(&mut self, tensor: &TensorData) -> Result<Value> {
-        let c = literal(Input::Tensor(tensor), self.builder.limits.max_inline_bytes)?
-            .expect("tensor literal");
+        self.literal_value(Input::Tensor(tensor))
+    }
+    /// Reuse the same bitwise-interned initializer as a literal operand, even
+    /// when a helper needs an SSA handle rather than an inline input.
+    pub(crate) fn literal_value(&mut self, input: Input<'_>) -> Result<Value> {
+        let c = literal(input, self.builder.limits.max_inline_bytes)?
+            .ok_or_else(|| invalid("expected a numeric literal for a constant value"))?;
         if let Some(id) = self.existing_constant(&c) {
             return Ok(self.builder.handle(id));
         }
@@ -1554,14 +1559,42 @@ impl OpBuilder<'_> {
         )
     }
     pub fn cast(&mut self, x: &Value, dtype: DataType) -> Result<Value> {
-        if dtype == DataType::Float32 && self.type_info(x)?.is_some_and(|info| info.dtype == dtype)
-        {
+        // Only the immediate input can prove this is a no-op. A narrowing
+        // followed by widening must retain both conversions.
+        if self.type_info(x)?.is_some_and(|info| info.dtype == dtype) {
             return Ok(x.clone());
         }
         self.op(
             Operator::onnx("Cast"),
             &[x.into()],
             &[("to", Attribute::Int(i64::from(dtype.to_onnx())))],
+        )
+    }
+    /// A rank-one shape fragment. Shape already supports slicing at opset 29.
+    /// Keep dynamic axes tied to the tensor that actually supplies them.
+    pub(crate) fn shape_span(&mut self, x: &Value, axes: std::ops::Range<usize>) -> Result<Value> {
+        if let Some(ty) = self.type_info(x)? {
+            let dims = ty.shape.get(axes.clone()).ok_or_else(|| {
+                invalid(format!(
+                    "Shape axes {axes:?} exceed rank {}. Select a valid axis range",
+                    ty.rank()
+                ))
+            })?;
+            if let Some(values) = dims
+                .iter()
+                .map(DimExpr::as_const)
+                .collect::<Option<Vec<_>>>()
+            {
+                return self.literal_value(Input::Ints(&values));
+            }
+        }
+        self.onnx(
+            "Shape",
+            &[x.into()],
+            &[
+                ("start", Attribute::Int(axes.start as i64)),
+                ("end", Attribute::Int(axes.end as i64)),
+            ],
         )
     }
     pub fn shape(&mut self, x: &Value) -> Result<Value> {
@@ -1649,13 +1682,14 @@ mod tests {
     }
 
     #[test]
-    fn known_f32_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
+    fn same_dtype_cast_reuses_edge_and_preserves_narrowing_round_trip() -> Result<()> {
         let mut graph = builder();
         let x = graph.input("x", DataType::Float32, vec![3.into()])?;
         let mut op = graph.ops();
         assert_eq!(op.cast(&x, DataType::Float32)?, x);
 
         let narrow = op.cast(&x, DataType::BFloat16)?;
+        assert_eq!(op.cast(&narrow, DataType::BFloat16)?, narrow);
         let widened = op.cast(&narrow, DataType::Float32)?;
         assert_ne!(widened, x);
         assert_eq!(op.type_info(&narrow)?.unwrap().dtype, DataType::BFloat16);

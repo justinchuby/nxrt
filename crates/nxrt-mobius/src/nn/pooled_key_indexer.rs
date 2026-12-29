@@ -97,17 +97,7 @@ fn slice(op: &mut OpBuilder<'_>, x: &Value, start: i64, end: i64, axis: i64) -> 
 fn unsqueeze(op: &mut OpBuilder<'_>, x: &Value, axis: i64) -> Result<Value> {
     op.onnx("Unsqueeze", &[x.into(), Input::Ints(&[axis])], &[])
 }
-fn dim(op: &mut OpBuilder<'_>, shape: &Value, index: i64) -> Result<Value> {
-    op.onnx(
-        "Gather",
-        &[shape.into(), Input::Ints(&[index])],
-        &[("axis", Attribute::Int(0))],
-    )
-}
-fn cat_shape(op: &mut OpBuilder<'_>, values: &[&Value]) -> Result<Value> {
-    let inputs = values.iter().map(|v| Input::Value(v)).collect::<Vec<_>>();
-    op.onnx("Concat", &inputs, &[("axis", Attribute::Int(0))])
-}
+
 impl PooledKeyIndexer {
     pub fn group_size(&self) -> usize {
         self.config.group_size
@@ -388,26 +378,26 @@ impl PooledKeyIndexer {
         )?;
         let q = self.query_norm.forward(op, q)?;
         let q = self.rotary(op, &q, &input.cos, &input.sin)?;
-        // Broadcast actual position producer's singleton batch, preserving content.
-        let shape = op.shape(&input.hidden)?;
-        let batch = dim(op, &shape, 0)?;
-        let time = dim(op, &shape, 1)?;
-        let r = op.onnx(
-            "Identity",
-            &[Input::Ints(&[self.config.rotary_width as i64])],
-            &[],
-        )?;
-        let position_shape = cat_shape(op, &[&batch, &time, &r])?;
-        let cos = op.onnx(
-            "Expand",
-            &[(&input.cos).into(), (&position_shape).into()],
-            &[],
-        )?;
-        let sin = op.onnx(
-            "Expand",
-            &[(&input.sin).into(), (&position_shape).into()],
-            &[],
-        )?;
+        // Validation above requires aligned sequence axes. Only a singleton
+        // position batch may need broadcasting to the actual hidden batch.
+        let (cos, sin) =
+            if cos.shape[0].as_const() == Some(1) && hidden.shape[0].as_const() != Some(1) {
+                let prefix = op.shape_span(&input.hidden, 0..2)?;
+                let shape = op.onnx(
+                    "Concat",
+                    &[
+                        (&prefix).into(),
+                        Input::Ints(&[self.config.rotary_width as i64]),
+                    ],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                (
+                    op.onnx("Expand", &[(&input.cos).into(), (&shape).into()], &[])?,
+                    op.onnx("Expand", &[(&input.sin).into(), (&shape).into()], &[])?,
+                )
+            } else {
+                (input.cos, input.sin)
+            };
         // A narrow index cache rounds raw keys before pooling. Keep
         // the adjacent position sine/cosine in their original compute dtype.
         let k = if let Some(target_dtype) = narrow_pool_dtype {
@@ -473,19 +463,17 @@ impl PooledKeyIndexer {
         let keys = self.rotary(op, &keys, &cos, &sin)?;
         let keys = op.onnx("Squeeze", &[(&keys).into(), Input::Ints(&[2])], &[])?;
         // Original completed prefix stays; replace candidate pools from query START.
-        let old_shape = op.shape(input.pooled_keys.value())?;
-        let old_len = dim(op, &old_shape, 1)?;
         let growing = if fixed_pool {
             None
         } else {
+            let old_len = op.shape_span(input.pooled_keys.value(), 1..2)?;
             let full_len = if let Some(length) = logical_length {
                 // Keep capacity derived from the shape scalar, not a value read
                 // back out of the query boundary tensor.
                 let length = unsqueeze(op, length, 0)?;
                 op.onnx("Add", &[(&length).into(), Input::I64(1)], &[])?
             } else {
-                let full_shape = op.shape(&input.boundary_counts)?;
-                dim(op, &full_shape, count_axis as i64)?
+                op.shape_span(&input.boundary_counts, count_axis..count_axis + 1)?
             };
             let groups = op.onnx(
                 "Add",
@@ -502,13 +490,15 @@ impl PooledKeyIndexer {
             )?;
             let capacity = op.onnx("Max", &[(&capacity).into(), (&old_len).into()], &[])?;
             let pad = op.sub(&capacity, &old_len)?;
-            let zero = op.onnx("Identity", &[Input::Ints(&[0])], &[])?;
-            let pads = cat_shape(op, &[&zero, &zero, &zero, &zero, &pad, &zero])?;
+            let pads = op.onnx(
+                "Concat",
+                &[Input::Ints(&[0, 0, 0, 0]), (&pad).into(), Input::Ints(&[0])],
+                &[("axis", Attribute::Int(0))],
+            )?;
             Some((capacity, input.pooled_keys.pad(op, &pads)?))
         };
-        let key_shape = op.shape(&keys)?;
-        let n = dim(op, &key_shape, 1)?;
         let pooled = if let Some((capacity, pooled)) = growing {
+            let n = op.shape_span(&keys, 1..2)?;
             let capacity_scalar =
                 op.onnx("Squeeze", &[(&capacity).into(), Input::Ints(&[0])], &[])?;
             let rows = op.onnx(
@@ -539,7 +529,8 @@ impl PooledKeyIndexer {
         } else {
             // For contiguous queries, floor(start / G) + ceil(query / G)
             // is at most ceil(end / G), so every candidate row fits the pool.
-            let count = op.onnx("Squeeze", &[(&n).into(), Input::Ints(&[0])], &[])?;
+            let key_shape = op.shape(&keys)?;
+            let count = op.onnx("Gather", &[(&key_shape).into(), Input::I64(1)], &[])?;
             let rows = op.onnx(
                 "Range",
                 &[Input::I64(0), (&count).into(), Input::I64(1)],

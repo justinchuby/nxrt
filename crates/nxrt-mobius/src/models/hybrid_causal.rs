@@ -460,18 +460,21 @@ impl HybridCausalLMTask {
                 &[("axis", Attribute::Int(1))],
             )?;
             op.onnx("Squeeze", &[(&start).into(), Input::Ints(&[0])], &[])?
-        } else if let Some(key) = first_key {
-            let shape = op.shape(&key)?;
+        } else if let Some(key) = &first_key {
+            let shape = op.shape(key)?;
             op.onnx(
                 "Gather",
                 &[(&shape).into(), Input::I64(2)],
                 &[("axis", Attribute::Int(0))],
             )?
         } else {
-            op.onnx("Identity", &[Input::I64(0)], &[])?
+            op.literal_value(Input::I64(0))?
         };
-        let total = op.add(&start, &length)?;
-        let end = op.onnx("Add", &[(&total).into(), Input::I64(1)], &[])?;
+        let total = if fixed_sparse_qsa || first_key.is_some() {
+            op.add(&start, &length)?
+        } else {
+            length.clone()
+        };
         let counts = if fixed_sparse_qsa {
             let extent = op.onnx("Add", &[(&length).into(), Input::I64(1)], &[])?;
             let local = op.onnx(
@@ -486,6 +489,7 @@ impl HybridCausalLMTask {
             };
             op.add(&local, &start)?
         } else {
+            let end = op.onnx("Add", &[(&total).into(), Input::I64(1)], &[])?;
             op.onnx(
                 "Range",
                 &[(&start).into(), (&end).into(), Input::I64(1)],

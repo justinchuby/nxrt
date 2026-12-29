@@ -2,7 +2,7 @@
 
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder},
+    builder::{GraphBuilder, Input, Limits, Module},
     nn::Linear,
 };
 use nxrt_ir::{Attribute, DataType, Graph};
@@ -48,33 +48,28 @@ impl SpatialFoldProjection {
             vec![batch, side, side, self.channels.into()],
         )?;
         let mut op = graph.ops();
-        let shape = op.shape(&input)?;
-        let axis = |op: &mut OpBuilder<'_>, index| {
-            op.onnx("Gather", &[(&shape).into(), Input::Ints(&[index])], &[])
+        // Position zero copies the batch dimension in both Reshapes.
+        // A 1x1 fold already has the desired row order.
+        let x = if f == 1 {
+            input
+        } else {
+            let side = op.shape_span(&input, 1..2)?;
+            let outer = op.onnx("Div", &[(&side).into(), Input::I64(f)], &[])?;
+            let split = op.onnx(
+                "Concat",
+                &[
+                    Input::Ints(&[0]),
+                    (&outer).into(),
+                    Input::Ints(&[f]),
+                    (&outer).into(),
+                    Input::Ints(&[f, c]),
+                ],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            let x = op.reshape(&input, &split)?;
+            op.transpose(&x, &[0, 1, 3, 2, 4, 5])?
         };
-        let batch = axis(&mut op, 0)?;
-        let side = axis(&mut op, 1)?;
-        let outer = op.onnx("Div", &[(&side).into(), Input::I64(f)], &[])?;
-        let axes = [("axis", Attribute::Int(0))];
-        let split = op.onnx(
-            "Concat",
-            &[
-                (&batch).into(),
-                (&outer).into(),
-                Input::Ints(&[f]),
-                (&outer).into(),
-                Input::Ints(&[f, c]),
-            ],
-            &axes,
-        )?;
-        let x = op.reshape(&input, &split)?;
-        let x = op.transpose(&x, &[0, 1, 3, 2, 4, 5])?;
-        let shape = op.onnx(
-            "Concat",
-            &[(&batch).into(), Input::Ints(&[-1, packed])],
-            &axes,
-        )?;
-        let x = op.reshape(&x, &shape)?;
+        let x = op.reshape_to(&x, &[0, -1, packed])?;
         let x = op.cast(&x, DataType::Float32)?;
         let x = self.projection.forward(&mut op, x)?;
         let x = op.cast(&x, self.dtype)?;

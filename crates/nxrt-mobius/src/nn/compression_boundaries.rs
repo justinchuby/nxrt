@@ -33,26 +33,35 @@ fn fill(op: &mut OpBuilder<'_>, shape: &Value, value: i64) -> Result<Value> {
         )],
     )
 }
-fn tail(op: &mut OpBuilder<'_>, value: &Value, length: &Value) -> Result<Value> {
-    // Use actual right endpoint instead of -S: when S=0, -0 would
-    // incorrectly select the entire history rather than an empty query.
-    let shape = op.shape(value)?;
-    let end = op.onnx(
-        "Gather",
-        &[(&shape).into(), Input::Ints(&[1])],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    let start = op.sub(&end, length)?;
-    op.onnx(
-        "Slice",
-        &[
-            value.into(),
-            (&start).into(),
-            (&end).into(),
-            Input::Ints(&[1]),
-        ],
-        &[],
-    )
+/// Compute one suffix for all aligned tables. An explicit endpoint keeps
+/// an empty query empty (a negative start of -0 would select every row).
+struct QueryTail {
+    start: Value,
+    end: Value,
+    shape: Value,
+}
+impl QueryTail {
+    fn new(op: &mut OpBuilder<'_>, scores: &Value, table: &Value) -> Result<Self> {
+        let shape = op.shape_span(scores, 0..2)?;
+        let length = op.shape_span(scores, 1..2)?;
+        let end = op.shape_span(table, 1..2)?;
+        let start = op.sub(&end, &length)?;
+        Ok(Self { shape, start, end })
+    }
+    fn select(&self, op: &mut OpBuilder<'_>, value: &Value) -> Result<Value> {
+        let rows = op.onnx(
+            "Slice",
+            &[
+                value.into(),
+                (&self.start).into(),
+                (&self.end).into(),
+                Input::Ints(&[1]),
+            ],
+            &[],
+        )?;
+        // Retain the runtime element-count check for a short dynamic mask.
+        op.reshape(&rows, &self.shape)
+    }
 }
 // The canonical contiguous decoder emits exactly [0, 1, ..., history + query].
 pub(super) fn contiguous_query_boundaries(
@@ -60,20 +69,9 @@ pub(super) fn contiguous_query_boundaries(
     scores: &Value,
     full: Value,
 ) -> Result<CompressionQueryOutputs> {
-    let shape = op.shape(scores)?;
-    let query_length = op.onnx(
-        "Gather",
-        &[(&shape).into(), Input::Ints(&[1])],
-        &[("axis", Attribute::Int(0))],
-    )?;
-    let query_shape = op.onnx(
-        "Slice",
-        &[(&shape).into(), Input::Ints(&[0]), Input::Ints(&[2])],
-        &[],
-    )?;
-    let counts = tail(op, &full, &query_length)?;
-    let counts = op.reshape(&counts, &query_shape)?;
-    let starts = fill(op, &query_shape, 0)?;
+    let tail = QueryTail::new(op, scores, &full)?;
+    let counts = tail.select(op, &full)?;
+    let starts = fill(op, &tail.shape, 0)?;
     Ok(CompressionQueryOutputs {
         query_counts: counts,
         sequence_starts: starts,
@@ -189,27 +187,11 @@ impl Module for CompressionQueryBoundaries {
             &[(&start_table).into(), (&ordinal).into()],
             &[("axis", Attribute::Int(1))],
         )?;
-        let score_shape = op.shape(&input.scores)?;
-        let queries = op.onnx(
-            "Gather",
-            &[(&score_shape).into(), Input::Ints(&[1])],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        // The module's valid full-boundary contract requires at least S+1
-        // entries. Materialize that actual B,S shape on the sliced values:
-        // this is an identity for valid masks and a runtime element-count
-        // check for a too-short dynamic mask, not a guessed Slice annotation.
-        let query_shape = op.onnx(
-            "Slice",
-            &[(&score_shape).into(), Input::Ints(&[0]), Input::Ints(&[2])],
-            &[],
-        )?;
-        let increments = tail(op, &increments, &queries)?;
-        let increments = op.reshape(&increments, &query_shape)?;
-        let counts = tail(op, &next, &queries)?;
-        let counts = op.reshape(&counts, &query_shape)?;
-        let starts = tail(op, &starts, &queries)?;
-        let starts = op.reshape(&starts, &query_shape)?;
+        // All three tables cover adjacent pairs of the same boundary array.
+        let tail = QueryTail::new(op, &input.scores, &next)?;
+        let increments = tail.select(op, &increments)?;
+        let counts = tail.select(op, &next)?;
+        let starts = tail.select(op, &starts)?;
         let valid = op.onnx("Greater", &[(&increments).into(), Input::I64(0)], &[])?;
         let counts = op.onnx(
             "Where",
