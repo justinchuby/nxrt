@@ -1,7 +1,9 @@
 //! Single-lane reads, functional appends, or both at one history version.
 mod group;
 mod mask;
-pub use mask::{KvIndexRule, KvMaskKeys, KvPositionRule, KvRowMask, KvScore, KvScoreKind};
+pub use mask::{
+    KvIndexRule, KvMaskKeys, KvPositionRule, KvRangeMask, KvRowMask, KvScore, KvScoreKind,
+};
 use mask::{RowTerm, ScoreSource};
 mod schedule;
 pub use schedule::KvRowWave;
@@ -12,7 +14,7 @@ pub use stage::KvTensorStage;
 use std::{num::NonZeroUsize, sync::Arc};
 pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowWiring};
 
-/// Named, contiguous inputs for a row program. Preserve the original mask
+/// Named rows and score inputs for a row program. Preserve the original mask
 /// axes even when the flattened size also fits a different broadcast.
 #[derive(Clone, Copy)]
 pub struct KvRowInputs<'a> {
@@ -791,7 +793,7 @@ impl KvRowRegion {
                     .find(|f| f.root == root && f.index == index)?;
                 tensor(&field.name)
             },
-            plan::Boundary::Rows,
+            plan::Boundary::Rows(inputs.masks),
             HashMap::new(),
             |_, _| {},
         )?;

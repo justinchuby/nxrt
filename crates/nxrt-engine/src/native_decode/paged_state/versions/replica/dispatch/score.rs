@@ -29,9 +29,10 @@ pub(super) fn visible_pages(
         return None;
     }
     for q in readers {
-        let KvScore::Mask(KvRowMask::Boolean(shape, _) | KvRowMask::Additive(shape, _)) = q.score
-        else {
-            return None;
+        let shape = match q.score {
+            KvScore::Mask(KvRowMask::Boolean(shape, _) | KvRowMask::Additive(shape, _)) => shape,
+            KvScore::Mask(KvRowMask::Ranges(mask)) => mask.shape(),
+            _ => return None,
         };
         if shape[3] != length || q.options.visibility != KvVisibility::default() {
             return None;
@@ -42,15 +43,29 @@ pub(super) fn visible_pages(
     if readers.len() > 1 && identical(region.reader_score_sources()) {
         readers = std::slice::from_ref(readers.iter().max_by_key(|q| q.valid_keys)?);
     }
-    Some((0..end).step_by(page).filter_map(move |start| {
-        let stop = end.min(start + page);
-        readers
-            .iter()
-            .any(|q| {
+    let mut start = 0;
+    Some(std::iter::from_fn(move || {
+        while start < end {
+            let stop = end.min(start + page);
+            let mut next = end;
+            let visible = readers.iter().any(|q| {
                 let limit = stop.min(q.valid_keys);
                 if start >= limit {
                     return false;
                 }
+                // Jump directly to the next occupied page for interval
+                // bindings. A dense sibling still needs its next page checked.
+                if let KvScore::Mask(KvRowMask::Ranges(mask)) = q.score {
+                    return mask.rows().iter().any(|row| {
+                        let i = row.partition_point(|r| r.end <= start);
+                        let Some(r) = row.get(i) else { return false };
+                        if r.start < q.valid_keys {
+                            next = next.min(r.start);
+                        }
+                        r.start < limit
+                    });
+                }
+                next = next.min(stop);
                 match q.score {
                     KvScore::Mask(KvRowMask::Boolean(_, data)) => data
                         .chunks_exact(length)
@@ -64,8 +79,15 @@ pub(super) fn visible_pages(
                     }
                     _ => unreachable!("checked explicit score masks"),
                 }
-            })
-            .then_some(start..stop)
+            });
+            if visible {
+                let range = start..stop;
+                start = stop;
+                return Some(range);
+            }
+            start = if next == end { end } else { next - next % page };
+        }
+        None
     }))
 }
 
@@ -512,6 +534,21 @@ pub(super) fn fill_repeated(
         head * u + row
     };
     match score {
+        KvScore::Mask(KvRowMask::Ranges(mask))
+            if mask.shape()[3] == 1 && dst.len() == heads * rows * mask.dtype().byte_size() =>
+        {
+            let [_, h, u, _] = mask.shape();
+            let visible = |i| !mask.rows()[offset(i, h, u)].is_empty();
+            if mask.dtype() == DataType::Bool {
+                for (i, value) in dst.iter_mut().enumerate() {
+                    *value = u8::from(visible(i));
+                }
+            } else {
+                for (i, value) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *value = if visible(i) { 0f32 } else { f32::NEG_INFINITY }.to_le_bytes();
+                }
+            }
+        }
         KvScore::Mask(KvRowMask::Boolean([_, h, u, 1], keep)) if dst.len() == heads * rows => {
             for (i, value) in dst.iter_mut().enumerate() {
                 *value = keep[offset(i, h, u)];
@@ -562,6 +599,25 @@ pub(super) fn fill_mask(
         let track = changes.is_some();
         let row_bytes = out.len();
         let touched = match query.score {
+            KvScore::Mask(KvRowMask::Ranges(mask)) => {
+                let Some(runs) = mask.row(head, row) else {
+                    anyhow::bail!(
+                        "missing mask for head {head} query {row}, check the bound mask axes"
+                    );
+                };
+                let visible = |key| {
+                    let i = runs.partition_point(|r| r.end <= key);
+                    runs.get(i).is_some_and(|r| r.start <= key)
+                };
+                if mask.dtype() == DataType::Bool {
+                    let start = span.start;
+                    write_row(out, span, 0, track, |k| {
+                        u8::from(visible(range.absolute(start + k)))
+                    })
+                } else {
+                    bias_row(out, span, range, track, |k| visible(k).then_some(0.))
+                }
+            }
             KvScore::Indices { visible: None, .. } => write_row(out, span, 0, track, |_| 1),
             KvScore::Mask(KvRowMask::Boolean([_, h, u, l], data))
             | KvScore::Indices {

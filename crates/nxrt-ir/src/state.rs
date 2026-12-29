@@ -38,9 +38,9 @@ pub use plan::{Binding, BoundKvTransitions, KvPlan, KvRowCounts, KvRowFeed};
 pub use recognize::{KvBinding, recognize_kv};
 
 pub use rows::{
-    BoundKvRows, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow, KvReaderOptions, KvRowField,
-    KvRowInputs, KvRowMask, KvRowOperand, KvRowPartition, KvRowRegion, KvRowWave, KvRowWiring,
-    KvScore, KvScoreKind, KvScoreRows, KvTensorStage,
+    BoundKvRows, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow, KvRangeMask, KvReaderOptions,
+    KvRowField, KvRowInputs, KvRowMask, KvRowOperand, KvRowPartition, KvRowRegion, KvRowWave,
+    KvRowWiring, KvScore, KvScoreKind, KvScoreRows, KvTensorStage,
 };
 
 /// Align a score operand to [batch, head, query, key]. A scalar stores

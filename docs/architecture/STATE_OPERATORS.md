@@ -7843,17 +7843,26 @@ allocators that require an exact port size. The original shape keeps using
 the original table. Every dispatch compares the table with the current
 placement, including after another reader moved or evicted pages.
 
-For a sparse read, compile fewer columns and pass the original Boolean
-mask or FP32 additive bias in chronological order. If ordinary placement
+For a sparse read, compile fewer columns. Pass the original Boolean
+mask or FP32 additive bias in chronological order, or bind
+[`KvRangeMask`](../validation/state-kv/README.md#pass-visible-key-ranges)
+when visibility is already known. Ranges encode true/false or zero/negative
+infinity on an explicit row input. The raw graph still takes tensors.
+Direct CPU attention intersects each list with the reader's live window
+and visits only the resulting keys. The replica projects visibility into
+its compiled score buffer, whose width still depends on the table.
+
+If ordinary placement
 cannot fit, the reader can skip a page only when **every** reader, head
 and query row excludes all its live keys. Boolean false and additive
 negative infinity exclude a key. Finite biases, NaNs and positive infinity
 never prove exclusion. Each reader keeps its own valid prefix, mask and
 scores. Shared mask inputs need only the longest live prefix for page
-selection. The reader scans the stored rows without broadcasting them
-into a dense matrix, and gathers scores by original key position.
+selection. For range inputs the reader can jump across hidden pages.
+Dense inputs still require a scan of the stored rows. Both paths gather
+scores by original key position without expanding broadcast axes first.
 
-This optimization requires a read-only region with full key-axis masks
+Skipping whole pages requires a read-only region with full key-axis masks
 and no causal, window or position-dependent rules. A different mask,
 missing proof or too many visible pages can require a wider table.
 See [per-head and per-query bias at 32K](../validation/state-kv/README.md#fit-a-sparse-additive-bias-in-two-pages).

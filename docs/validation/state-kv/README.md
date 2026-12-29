@@ -3142,16 +3142,60 @@ key. The reader takes the union across readers, heads and query rows.
 If it spans three pages, retry with a wider table before consuming any
 output. Keep a full reader for unrestricted verification.
 
+#### Pass visible key ranges
+
+If the application already knows the visible keys, skip the allocation
+and scan of the original bias. For example, let each query see just
+the last key of the 32,768-key history. With the same two-page reader
+and pinned history [as above](#fit-a-sparse-additive-bias-in-two-pages),
+pass six borrowed lists to the existing `bias` port.
+
+```rust
+use nxrt_ir::{DataType, state::{KvRangeMask, KvRowInputs, KvRowMask}};
+
+let last = 32767..32768;
+let lists = [std::slice::from_ref(&last); 6];
+let mask = KvRangeMask::new(DataType::Float32, [1, 2, 3, 32768], &lists)
+    .map_err(anyhow::Error::msg)?;
+let masks = [("bias", KvRowMask::Ranges(mask))];
+let rows = [("q", &[0.; 12][..])];
+let (out, writes) = reader.read(&[(pin.get(), KvRowInputs { rows: &rows, masks: &masks })])?;
+```
+
+- Match the declared input name and type. Use `DataType::Bool` for a
+  Boolean mask. Inside a range the value is true or FP32 zero. Outside
+  it is false or negative infinity. Use `KvRowMask::Additive` if any
+  key needs a different bias, including a finite penalty.
+- For `[1,H,U,L]`, list all U queries for head zero, then head one,
+  and so on. Use one list for `[1,1,1,L]` if the graph allows both
+  axes to broadcast. L is the logical read length including any append,
+  independent of page size, live prefix or table width.
+- Give each row sorted, non-overlapping, nonempty half-open intervals
+  in `0..L`. For example, `&[0..1, 32767..32768]` keeps both ends.
+  Use `&[]` to hide every key in a row. Rebuild the mask when L changes.
+- Use this encoding for explicit masks in `KvRowInputs`. Raw ONNX
+  feeds still take tensors. The CPU row kernel clips ranges to the live
+  window. A replica still stages the compiled mask width. It can skip
+  whole hidden pages only on a read-only path without position-dependent
+  rules when ordinary placement would exceed the table or pool.
+
 The [32K CPU fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
 uses one KV head, key and value widths of two, and FP32 storage.
+See `bank` for graph construction and `sparse_bias_updates` for both
+readers. Inspect `out.contexts[0][0]` for the first batch item and
+first graph reader. With only the last key visible, all six rows return
+its value `[17., -17.]`. After hiding rows 0 and 2 and giving row 3
+both ends, the hidden rows return zeros and row 3 returns `[9., -9.]`.
 The 1,392-byte binding budget covers two pages and their table (520),
 the projected bias (768), one length (8), Q and context (96).
 On the first call only the last key is visible. The narrow reader uploads
 768 bias bytes, versus 786,432 for the full table. The next call also
 needs key zero and writes one new KV page (256 bytes). An identical
-third call writes no KV or bias bytes. Both readers return the same
-contexts. These counts exclude the caller's original bias, the CPU scan
-to identify hidden pages and provider workspace.
+third call writes no KV or bias bytes. The test compares the range
+result to a full dense reader and then replays the same request with
+dense inputs on the narrow reader. Switching encodings writes no new KV
+pages. These are binding transfer counts, excluding caller storage,
+CPU work and provider workspace.
 
 The standard ONNX tests cover distinct Boolean and FP32 masks, a shared
 bias with unequal valid lengths and a changed mask that exceeds the grant.
@@ -3159,6 +3203,7 @@ bias with unequal valid lengths and a changed mask that exceeds the grant.
 ```sh
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=visible_ranges_ \
   --test_arg=two_slots_span_a_32k_boundary --test_arg=compact_shared_bias_ \
   --test_arg=compact_pages_cover_ --test_arg=mixed_reads_fit_ \
   --test_output=all --nocache_test_results

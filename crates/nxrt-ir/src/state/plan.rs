@@ -84,11 +84,11 @@ enum Source {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Boundary {
+pub(super) enum Boundary<'a> {
     Static,
     Graph,
     Invocation,
-    Rows,
+    Rows(&'a [(&'a str, KvRowMask<'a>)]),
 }
 
 enum Role {
@@ -676,7 +676,7 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
         fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
         mut symbols: HashMap<crate::SymbolId, usize>,
         mut successor: impl FnMut(ValueId, KvHistory),
     ) -> Result<Option<KvRowCounts>, String> {
@@ -729,7 +729,7 @@ impl KvPlan {
                 let (name, dtype, declared): (&str, _, &[Dim]) = match &p.source {
                     Source::Lengths(name) => (name, DataType::Int64, &p.shape[..1]),
                     Source::Feed { name, dtype } => {
-                        let declared = if matches!(boundary, Boundary::Rows) {
+                        let declared = if matches!(boundary, Boundary::Rows(_)) {
                             p.shape.as_slice()
                         } else {
                             &p.shape[4 - p.rank..]
@@ -739,7 +739,7 @@ impl KvPlan {
                     // The same operand is checked twice. At the graph boundary
                     // prove the source axes. At the kernel boundary bind the
                     // actual projected row under its own SSA name.
-                    Source::Coordinates(info) if matches!(boundary, Boundary::Rows) => (
+                    Source::Coordinates(info) if matches!(boundary, Boundary::Rows(_)) => (
                         info.output.as_deref().ok_or_else(|| {
                             error(format!("unnamed coordinate projection {id:?}"))
                         })?,
@@ -752,15 +752,19 @@ impl KvPlan {
                         facts.insert(id, actual);
                         continue;
                     }
-                    Source::Projected { output, proof } if matches!(boundary, Boundary::Rows) => (
-                        output.as_deref().ok_or_else(|| {
-                            error(format!(
-                                "unnamed projected row {id:?}, preserve its SSA name"
-                            ))
-                        })?,
-                        proof.output_dtype(),
-                        p.shape.as_slice(),
-                    ),
+                    Source::Projected { output, proof }
+                        if matches!(boundary, Boundary::Rows(_)) =>
+                    {
+                        (
+                            output.as_deref().ok_or_else(|| {
+                                error(format!(
+                                    "unnamed projected row {id:?}, preserve its SSA name"
+                                ))
+                            })?,
+                            proof.output_dtype(),
+                            p.shape.as_slice(),
+                        )
+                    }
                     Source::Projected { proof, .. } => proof.binding(&p.shape),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
                     Source::Produced(_) | Source::ScoreRule(_) => {
@@ -804,7 +808,14 @@ impl KvPlan {
                 if shape.contains(&None) {
                     return Err(error(format!("unresolved KV geometry from {name:?}")));
                 }
-                if dtype == DataType::Bool || matches!(p.source, Source::Lengths(_)) {
+                // Only a checked row range binding proves Boolean contents
+                // without bytes. Keep dtype, axis and symbol checks above
+                // and the per-reader broadcast checks below.
+                let ranged = dtype == DataType::Bool
+                    && feed.data.is_none()
+                    && matches!(boundary, Boundary::Rows(masks) if masks.iter().any(|(n, m)|
+                        *n == name && matches!(m, KvRowMask::Ranges(_))));
+                if (dtype == DataType::Bool && !ranged) || matches!(p.source, Source::Lengths(_)) {
                     controls.insert(
                         id,
                         (
