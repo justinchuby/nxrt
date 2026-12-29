@@ -503,14 +503,20 @@ struct Models: View {
       .safeAreaInset(edge: .bottom) {
         if let speechControl {
           VStack(alignment: .leading, spacing: 8) {
-            if case .active(_, _, let captions) = speechControl, !captions.isEmpty {
-              Text(captions).lineLimit(6).truncationMode(.head)
-                .accessibilityIdentifier("captions")
+            if case .active(_, _, let captions, let timing) = speechControl {
+              if !timing.isEmpty {
+                Text(timing).font(.footnote).monospacedDigit()
+                  .accessibilityIdentifier("captionTiming")
+              }
+              if !captions.isEmpty {
+                Text(captions).lineLimit(6).truncationMode(.head)
+                  .accessibilityIdentifier("captions")
+              }
             }
             HStack {
               switch speechControl {
               case .preparing: Text("Preparing audio…")
-              case .active(let label, let finish, _):
+              case .active(let label, let finish, _, _):
                 Button(label) {
                   self.speechControl = .finishing
                   finish()
@@ -526,9 +532,17 @@ struct Models: View {
             .buttonStyle(.borderedProminent).padding().frame(maxWidth: .infinity).background(.regularMaterial)
         } else if let transfer {
           HStack {
-            VStack(alignment: .leading) {
-              Text(transfer.isFinished ? "Verifying files…" : "Downloading · retry to resume").font(.caption)
-              ProgressView(transfer)
+            // Progress is updated by download workers. Sample on the UI clock so SwiftUI
+            // never receives a background KVO notification while tearing down the view.
+            TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+              let total = max(0, transfer.totalUnitCount)
+              let done = min(total, max(0, transfer.completedUnitCount))
+              VStack(alignment: .leading) {
+                Text(done == total ? "Verifying files…" : "Downloading · retry to resume").font(.caption)
+                ProgressView(value: Double(done), total: Double(max(1, total)))
+                  .accessibilityLabel("Download progress")
+                Text("\(done) of \(total) bytes").font(.caption).monospacedDigit()
+              }
             }
             Button("Pause") { job?.cancel() }
           }.padding().background(.regularMaterial)

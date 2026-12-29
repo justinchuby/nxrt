@@ -37,7 +37,35 @@ final class CaptionResampler {
   }
 }
 
+// The overlapping lookahead is read again on the next step. Only the hop advances audio.
+struct CaptionTiming: Sendable {
+  static let hopSamples = 5120
+  private static let hop = Duration.seconds(Double(hopSamples) / 16000)
+  private(set) var steps = 0
+  private(set) var slow = 0
+  private(set) var longest = Duration.zero
+  private var total = Duration.zero
+
+  mutating func record(_ elapsed: Duration) {
+    steps += 1
+    total += elapsed
+    longest = max(longest, elapsed)
+    if elapsed > Self.hop { slow += 1 }
+  }
+
+  var factor: Double? { steps == 0 ? nil : (total / Self.hop) / Double(steps) }
+
+  var summary: String {
+    guard let factor else { return "" }
+    let ratio = String(format: "%.3f", factor)
+    let peak = Int((longest / .milliseconds(1)).rounded())
+    return "Compute RTF \(ratio) · \(steps) steps\n\(slow) over 320 ms · slowest \(peak) ms"
+  }
+}
+
 private struct Starling {
+  typealias Update = @MainActor @Sendable (String, CaptionTiming) -> Void
+  private var timing = CaptionTiming()
   let front, encoder, decoder, joiner: Session
   let tokens: [String]
   let outputs: [String]
@@ -72,7 +100,7 @@ private struct Starling {
   }
 
   // 45 fbank frames per pass, advancing by 32. Retain the lookahead for the next pass.
-  mutating func push(_ block: [Float], update: @MainActor @Sendable (String) -> Void) async throws {
+  mutating func push(_ block: [Float], flushing: Bool = false, update: Update) async throws {
     pcm.append(contentsOf: block)
     while pcm.count >= 7440 {
       try Task.checkCancellation()
@@ -81,8 +109,10 @@ private struct Starling {
         first = false
       }
       let before = text
-      let input = Tensor(Array(pcm.prefix(7440)), shape: [7440])
-      pcm.removeFirst(5120)
+      let window = Array(pcm.prefix(7440))
+      pcm.removeFirst(CaptionTiming.hopSamples)
+      let start = ContinuousClock.now
+      let input = Tensor(window, shape: [7440])
       let x = try await front.run(["pcm": input], outputs: ["x"])
       let result = try await encoder.run(state.merging(x) { _, new in new }, outputs: outputs)
       for key in state.keys { state[key] = result["new_" + key] }
@@ -109,12 +139,13 @@ private struct Starling {
           blanks = 0
         }
       }
-      if before != text { await update(text) }
+      if !flushing { timing.record(start.duration(to: .now)) }
+      if !flushing || before != text { await update(text, timing) }
     }
   }
 
   static func run(_ selection: HubSelection, root: URL, admission: HostAdmission, sample: Bool,
-                  ready: SpeechStream.Ready, update: @MainActor @Sendable (String) -> Void) async throws {
+                  ready: SpeechStream.Ready, update: Update) async throws {
     let files = try selection.open(in: root)
     // Only the first 16,000 IDs are joiner classes. The last 16 are disambiguation symbols.
     let tokens = try String(contentsOf: files[3], encoding: .utf8).split(separator: "\n").prefix(16000).map {
@@ -139,7 +170,7 @@ private struct Starling {
         }
         try Task.checkCancellation()
         let tail = try converter?.convert([]) ?? []
-        try await model.push(tail + [Float](repeating: 0, count: 16000), update: update)
+        try await model.push(tail + [Float](repeating: 0, count: 16000), flushing: true, update: update)
       }
     } catch {
       for session in sessions { await session.close() }
@@ -159,6 +190,7 @@ struct StarlingLab: View {
   @Environment(\.scenePhase) private var phase
   @State private var text = ""
   @State private var status = ""
+  @State private var metrics = ""
 
   var body: some View {
     Section("Continuous captions · Starling") {
@@ -168,15 +200,19 @@ struct StarlingLab: View {
         Button("Start continuous captions") { begin(sample: false) }
       }
       if !status.isEmpty { Text(status) }
+      if control == nil && !metrics.isEmpty {
+        Text(metrics).font(.footnote).monospacedDigit().accessibilityIdentifier("captionTiming")
+      }
       if control == nil && !text.isEmpty { Text(text).textSelection(.enabled).accessibilityIdentifier("captions") }
     }
-    .onChange(of: phase) { if $0 == .background { text = ""; status = "" } }
+    .onChange(of: phase) { if $0 == .background { text = ""; status = ""; metrics = "" } }
   }
 
   private func begin(sample: Bool) {
     start {
       text = ""
       status = ""
+      metrics = ""
       if !sample {
         try await SpeechStream.authorize()
         while phase == .inactive { try await Task.sleep(for: .milliseconds(50)) }
@@ -189,16 +225,18 @@ struct StarlingLab: View {
           guard !Task.isCancelled else { return }
           control = .active("Finish captions", finish)
           status = sample ? "Streaming Chinese, English and Japanese…" : "Listening…"
-        } update: { value in
+        } update: { value, timing in
           guard !Task.isCancelled && phase == .active else { return }
+          metrics = timing.summary
           text = value
-          if case .active(let label, let finish, _) = control {
-            control = .active(label, finish, captions: String(value.suffix(200)))
+          if case .active(let label, let finish, _, _) = control {
+            control = .active(label, finish, captions: String(value.suffix(200)), timing: metrics)
           }
         }
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"
       } catch {
+        metrics = ""
         status = ""
         throw error
       }

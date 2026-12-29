@@ -871,6 +871,7 @@ For Starling, select `PlaygroundUITests/PlaygroundUITests/testMultilingualCaptio
 or Android `PlaygroundTest#multilingualCaptions` with `liveHub=true` on an empty
 Playground install. Allow about 340 MB for the download. Both tests check for
 Chinese before the stream ends, English and Japanese in the completed transcript,
+validate the [100 measured streaming steps](catalog/README.md#reading-the-live-caption-timings),
 then restart, finish early and remove the install. They use paced PCM without
 microphone access. See the [hardware checklist](catalog/README.md#continuous-multilingual-captions).
 

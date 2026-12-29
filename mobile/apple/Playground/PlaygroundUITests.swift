@@ -825,7 +825,10 @@ extension PlaygroundUITests {
       let partial = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "研究"), object: captions)
       XCTAssertEqual(XCTWaiter.wait(for: [partial], timeout: 90), .completed)
       XCTAssertTrue(app.buttons["Finish captions"].exists)
+      let timing = app.staticTexts["captionTiming"]
+      XCTAssertTrue(timing.label.contains("Compute RTF"), timing.label)
       XCTAssertTrue(app.staticTexts["Captions complete"].waitForExistence(timeout: 150))
+      XCTAssertTrue(timing.label.contains("100 steps"), timing.label)
       for phrase in ["研究", "LIGHT", "看板"] { XCTAssertTrue(captions.label.contains(phrase), captions.label) }
       try tap("Stream three languages", false)
       XCTAssertTrue(app.buttons["Finish captions"].waitForExistence(timeout: 90))
@@ -834,6 +837,7 @@ extension PlaygroundUITests {
       // An early finish can still decode the first few hundred milliseconds.
       XCTAssertTrue(app.buttons["Stream three languages"].waitForExistence(timeout: 30))
       XCTAssertFalse(captions.exists && captions.label.contains("看板"))
+      XCTAssertFalse(timing.exists && timing.label.contains("100 steps"))
       XCTAssertTrue(app.staticTexts["No speech detected"].exists || app.staticTexts["Captions complete"].exists)
     }
   }

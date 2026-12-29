@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.Tensor
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -10,6 +11,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechStreamTest {
+    @Test fun captionTiming() {
+        val timing = CaptionTiming()
+        assertNull(timing.factor)
+        assertEquals("", timing.summary())
+        timing.record(160.milliseconds)
+        assertEquals(0.5, timing.factor!!, 1e-12)
+        timing.record(320.milliseconds)
+        timing.record(480.milliseconds)
+        assertEquals(1.0, timing.factor!!, 1e-12)
+        assertEquals(480.milliseconds, timing.longest)
+        assertEquals(1L, timing.slow)
+        assertEquals(3L, timing.steps)
+    }
+
     @Test fun shortReadsKeepFinalPartialBlock() = runBlocking {
         var source = 0
         val blocks = captureBlocks { samples, offset, requested ->

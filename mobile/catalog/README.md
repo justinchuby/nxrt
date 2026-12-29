@@ -76,6 +76,23 @@ Android, 64 microphone callbacks on iOS) stops capture with an overrun error.
 Retry after reducing device load. Memory usage is bounded
 independently of recording duration. There is no diarization or translation.
 
+### Reading the live caption timings
+
+**Compute RTF** is the total time spent processing complete streaming steps
+divided by the audio they advance. Each step advances 5,120 samples at 16 kHz
+(320 ms). Counting all 7,440 input samples would count the overlap twice.
+An RTF of 0.5 means the recognizer averaged 160 ms of work per step. Check
+the number of steps over 320 ms and the slowest step to spot stalls that the
+average can hide. A slow step can be absorbed by the queue.
+
+Both apps use a monotonic clock from the feature input tensor through greedy
+decoding, including the first inference. The measurement excludes model
+loading, capture, resampling, waiting for audio, UI updates and the synthetic
+end-of-stream drain. It does not measure microphone-to-screen latency. The
+three-language example feeds 515,179 samples including recorded pauses and
+inserted silence, yielding 100 measured steps. Counters stay in memory and
+reset on restart, cancellation or backgrounding. They contain no audio or text.
+
 ## English speech
 
 The [quantized NeMo Conformer CTC Small export](https://huggingface.co/branchkit/nemo-ctc-en-conformer-small-onnx/tree/4b77ce39fd7da7f1c6ea3418f97c20a4306b2145)
