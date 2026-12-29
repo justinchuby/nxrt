@@ -51,8 +51,8 @@ pub use invoke::{
     KvExport, KvImport, KvOwner, KvRowAccess, KvRowStore, KvTransfer, PendingAppendChunk,
     PendingInvocation, ProjectedKv, RowAppend, RowRead, RowReplacement, SharedStateInput,
     SlotBinding, SlotFrame, SlotRecovery, SlotResults, SlotTrajectory, StateMigration, StateOwner,
-    StateRequirements, StateSlots, StateStorageUnits, StateStorageUsage, StateValue, StoredKv,
-    TensorKvBinding, TensorLink,
+    StateRequirements, StateSlots, StateStorageUnits, StateStorageUsage, StateUnitBytes,
+    StateValue, StoredKv, TensorKvBinding, TensorLink,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};

@@ -17,12 +17,30 @@ pub struct StateStorageUsage {
     pub shared_bytes: u64,
     pub unique_units: usize,
     pub shared_units: usize,
+    /// Unique live units initialized by a nonempty copy-on-write split.
+    pub cow_units: usize,
+    /// Payload copied to initialize those units. Count each split once
+    /// while its destination remains selected. Excludes ordinary imports,
+    /// exports, tier moves and retired copies. Do not add to unique_bytes.
+    pub cow_bytes: u64,
+}
+
+/// Describe one live allocation in a storage query. Use the same values
+/// for every alias, even when the pins expose different logical lengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateUnitBytes {
+    /// Current capacity in bytes, including padding.
+    pub allocated: u64,
+    /// Bytes copied from the original allocation on a write conflict.
+    /// Zero for fresh units, including those filled by tensor import.
+    pub copied_on_write: u64,
 }
 
 /// A store contributes only the units reachable from its borrowed pin.
 /// The caller never receives addresses, page IDs or the identity map.
+#[derive(Default)]
 pub struct StateStorageUnits<'a> {
-    seen: HashMap<(usize, u64), (u64, bool)>,
+    seen: HashMap<(usize, u64), (StateUnitBytes, bool)>,
     usage: StateStorageUsage,
     // Keys cannot outlive any of the owners that supplied them.
     owners: std::marker::PhantomData<&'a ()>,
@@ -39,17 +57,18 @@ impl<'a> StateStorageUnits<'a> {
     /// Use the same live pool authority for every pin sharing its pages.
     /// Each index must name a stable unit with a fixed size for the borrow.
     /// Report each unit once per value. A dedicated bank can use index zero.
-    pub fn record<T>(&mut self, owner: &'a Arc<T>, index: u64, bytes: u64) -> Result<()> {
-        if bytes == 0 {
+    pub fn record<T>(&mut self, owner: &'a Arc<T>, index: u64, unit: StateUnitBytes) -> Result<()> {
+        let bytes = unit.allocated;
+        if bytes == 0 && unit.copied_on_write == 0 {
             return Ok(());
         }
         let key = (Arc::as_ptr(owner) as usize, index);
         let usage = &mut self.usage;
         add(&mut usage.referenced_bytes, bytes)?;
-        if let Some((size, shared)) = self.seen.get_mut(&key) {
-            if *size != bytes {
+        if let Some((previous, shared)) = self.seen.get_mut(&key) {
+            if *previous != unit {
                 return Err(rejected(format!(
-                    "one state storage unit reported both {size} and {bytes} bytes, check the store's backing identities"
+                    "one state storage unit reported both {previous:?} and {unit:?}, check the store's backing identities and copy counts"
                 )));
             }
             if !*shared {
@@ -61,8 +80,12 @@ impl<'a> StateStorageUnits<'a> {
             self.seen.try_reserve(1).map_err(|_| {
                 rejected("cannot track state storage units, inspect fewer branches together".into())
             })?;
-            self.seen.insert(key, (bytes, false));
+            self.seen.insert(key, (unit, false));
             add(&mut usage.unique_bytes, bytes)?;
+            if unit.copied_on_write != 0 {
+                usage.cow_units += 1;
+                add(&mut usage.cow_bytes, unit.copied_on_write)?;
+            }
         }
         Ok(())
     }
@@ -72,11 +95,7 @@ impl StateStorageUsage {
     /// Count every supplied reference, even when multiple branches still
     /// hold the identical snapshot. No persistent pins or payload exports.
     pub fn measure<'a>(values: impl IntoIterator<Item = &'a StateValue>) -> Result<Self> {
-        let mut units = StateStorageUnits {
-            seen: HashMap::new(),
-            usage: Self::default(),
-            owners: std::marker::PhantomData,
-        };
+        let mut units = StateStorageUnits::default();
         for value in values {
             add(&mut units.usage.logical_bytes, value.export_bytes()? as u64)?;
             value.record_storage(&mut units)?;
@@ -106,9 +125,41 @@ impl StateValue {
             units.record(
                 &self.0,
                 index as u64,
-                field.try_as_host_bytes()?.len() as u64,
+                StateUnitBytes {
+                    allocated: field.try_as_host_bytes()?.len() as u64,
+                    copied_on_write: 0,
+                },
             )?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_must_agree_on_the_copy_that_created_the_unit() -> Result<()> {
+        let owner = Arc::new(());
+        let mut units = StateStorageUnits::default();
+        let copy = StateUnitBytes {
+            allocated: 128,
+            copied_on_write: 32,
+        };
+        units.record(&owner, 0, copy)?;
+        units.record(&owner, 0, copy)?;
+        assert_eq!((units.usage.cow_units, units.usage.cow_bytes), (1, 32));
+        assert_eq!(
+            (units.usage.shared_units, units.usage.shared_bytes),
+            (1, 128)
+        );
+        let changed = StateUnitBytes {
+            copied_on_write: 16,
+            ..copy
+        };
+        let err = units.record(&owner, 0, changed).unwrap_err();
+        assert!(err.to_string().contains("copy counts"), "{err}");
         Ok(())
     }
 }

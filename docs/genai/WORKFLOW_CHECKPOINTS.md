@@ -482,6 +482,7 @@ engine.generate_in_session(child, next_request)?;
 let after = engine.workflow_slot_storage(&names, SlotScope::Slot("left"))?;
 println!("shared {} -> {} B", before.shared_bytes, after.shared_bytes);
 println!("together {} B, saved {} B", after.unique_bytes, after.saved_bytes());
+println!("{} live splits, {} B copied", after.cow_units, after.cow_bytes);
 engine.close_session(child)?;
 ```
 
@@ -498,6 +499,7 @@ parent alone reports zero shared bytes even while its child is live.
 | What do these branches hold together, counting each unit once? | `unique_bytes` and `unique_units` |
 | How much of that union do at least two branches use? | `shared_bytes` and `shared_units` |
 | How much duplication does sharing avoid? | `saved_bytes()` equals `referenced_bytes - unique_bytes` |
+| Which copies are still held by these branches? | `cow_units` counts live split destinations and `cow_bytes` counts the bytes copied to create them. |
 
 For example, fork twice from five 16 B rows. The three branches have
 240 B of logical payload. With two rows per page they reference 288 B
@@ -516,6 +518,58 @@ the selections below. A shared page can contain different visible lengths.
 The first contiguous writer can extend the bank beyond the protected
 prefix. The second needs its own bank. Equal contents in independent
 banks or pools never count as shared.
+
+#### Find the cost of a branch write
+
+Keep the original branch and the first child alive. Fork a second child
+from the same parent and advance it. In the example above, insert this
+before `engine.close_session(child)?` and provide a new `GenerateRequest`
+named `sibling_request`. Use a parent that allows two independent forks.
+
+```rust
+let plan = engine.prepare_session_fork(id, engine.session_position(id)?)?;
+let sibling = engine.fork_session(plan)?;
+engine.generate_in_session(sibling, sibling_request)?;
+let s = sibling.to_string();
+let scope = SlotScope::Group("history");
+let original = engine.workflow_slot_storage(&names, scope)?;
+let combined = engine.workflow_slot_storage(&[&p, &c, &s], scope)?;
+let added = combined.cow_bytes - original.cow_bytes;
+println!("the sibling retains {added} B of additional copy-on-write payload");
+engine.close_session(sibling)?;
+```
+
+Use the group name from your package. Keep the branches unchanged
+between these two queries. Both measurements include the same original
+pins, so a split inherited from the parent cancels out. A copied page
+shared by three descendants counts once. Other sessions in the pool
+do not enter the calculation.
+
+In the five-row fixture the second writer copies one 32 B page with
+paged storage. With a contiguous bank it copies the five live rows
+(80 B), even though the new bank occupies 512 B. Dense tensor results
+report zero splits. Producing a new tensor or rebuilding a page from
+tensor output can still move data.
+
+These counters describe the selected **live allocations**. Closing the
+last branch that holds a split removes it from the result. Later writes
+can also replace an earlier copy. To measure cumulative traffic across
+a pool, use `KvTelemetry::page_traffic()` or
+`ContiguousKvStore::fork_bytes_copied()`. Do not add `cow_bytes` to
+`unique_bytes` when sizing memory.
+
+Run these four CPU checks to see the same counters on named sessions,
+indexed writes, contiguous banks and eight branches sharing a long prefix.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=live_slot_storage_counts_only_selected_branches_and_backing \
+  --test_arg=guarded_writes_match_dense_and_detach_each_page_once \
+  --test_arg=contiguous_branches_copy_only_the_pinned_prefix_and_reuse_retired_rows \
+  --test_arg=eight_branches_copy_a_partial_tail_only_on_conflict \
+  --test_output=all --nocache_test_results
+```
 
 #### Budget for concurrent branches
 

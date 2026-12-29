@@ -496,6 +496,11 @@ fn guarded_writes_match_dense_and_detach_each_page_once() -> anyhow::Result<()> 
         )?;
         let expected = dense.invoke(&inputs, &[("bank", &reference)])?;
         assert_eq!(pool.live_page_counts()?, (4 + detached, 4 - detached));
+        let next = actual.state("next")?;
+        let usage = nxrt_session::state::StateStorageUsage::measure([&old, next, next])?;
+        assert_eq!(usage.cow_units, detached);
+        // Two rows, two heads, widths one and two in FP32.
+        assert_eq!(usage.cow_bytes, detached as u64 * 48);
         for (a, b) in [
             (actual.state("next")?, expected.state("next")?),
             (&old, &reference),

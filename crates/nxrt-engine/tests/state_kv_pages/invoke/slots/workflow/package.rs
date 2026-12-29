@@ -324,11 +324,19 @@ fn live_storage_deduplicates_aliases_across_opaque_groups() -> anyhow::Result<()
         (both.unique_bytes, both.shared_bytes, both.saved_bytes()),
         (32, 32, 32)
     );
-    // Each writer detaches the same partial page and fills its own history.
+    // The first writer fills the partial page. Only the second must detach.
     program.run_tensors(&mut state, inputs(1.)?)?;
     let after = ManagedWorkflowState::slot_storage(&[&state], All)?;
     assert_eq!((after.logical_bytes, after.unique_bytes), (96, 128));
     assert_eq!(after.shared_units, 0);
+    assert_eq!((after.cow_units, after.cow_bytes), (1, 32));
+    let left = ManagedWorkflowState::slot_storage(&[&state], Group("history"))?;
+    let right = ManagedWorkflowState::slot_storage(&[&state], Group("peer"))?;
+    assert_eq!(left.cow_units + right.cow_units, 1);
+    assert_eq!(left.cow_bytes + right.cow_bytes, 32);
+    let fork = program.fork(&state)?;
+    let union = ManagedWorkflowState::slot_storage(&[&state, &fork], All)?;
+    assert_eq!((union.cow_units, union.cow_bytes), (1, 32));
     assert_eq!(state.turn(), 1);
     Ok(())
 }

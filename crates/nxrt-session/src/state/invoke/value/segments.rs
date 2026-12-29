@@ -39,7 +39,14 @@ impl Segments {
         self.base.record_storage(units)?;
         let mut tail = Some(&self.tail);
         while let Some(chunk) = tail {
-            units.record(chunk, 0, chunk.step.try_as_host_bytes()?.len() as u64)?;
+            units.record(
+                chunk,
+                0,
+                StateUnitBytes {
+                    allocated: chunk.step.try_as_host_bytes()?.len() as u64,
+                    copied_on_write: 0,
+                },
+            )?;
             tail = chunk.previous.as_ref();
         }
         Ok(())

@@ -201,6 +201,20 @@ fn eight_branches_copy_a_partial_tail_only_on_conflict() -> anyhow::Result<()> {
     assert!(!s.has_tensor_projection());
     let usage = StateStorageUsage::measure(std::iter::once(&prefix).chain(&children))?;
     assert_eq!(usage.shared_units, PAGES);
+    assert_eq!(usage.cow_units, BRANCHES - 1);
+    assert_eq!(
+        usage.cow_bytes,
+        meter.page_traffic().cow_bytes - before.cow_bytes
+    );
+    assert_eq!(
+        StateStorageUsage::measure([&prefix, &children[0]])?.cow_bytes,
+        0
+    );
+    let selected = StateStorageUsage::measure([&children[1], &children[1], &children[7]])?;
+    assert_eq!(
+        (selected.cow_units, selected.cow_bytes),
+        (2, 2 * BYTES as u64)
+    );
     assert_eq!(usage.unique_units, PAGES + BRANCHES - 1);
     assert_eq!(usage.unique_bytes, (usage.unique_units * BYTES) as u64);
     assert_eq!(
@@ -269,7 +283,11 @@ fn tensor_fallback_keeps_all_full_pages_across_32k() -> anyhow::Result<()> {
             // The same row is now occupied. Keep the complete pages and
             // rebuild the conflicting tail from the projected tensors.
             let sibling = step(&mut s, &state, -x)?;
-            let [sk, sv] = sibling.state("next")?.export()?;
+            let rebuilt = sibling.state("next")?;
+            // The tensor result supplied every row in this new page.
+            let usage = nxrt_session::state::StateStorageUsage::measure([next, rebuilt])?;
+            assert_eq!((usage.cow_units, usage.cow_bytes), (0, 0));
+            let [sk, sv] = rebuilt.export()?;
             assert_eq!(&sk.to_vec_f32()[prefix * 2..], &[-x, 1.]);
             assert_eq!(&sv.to_vec_f32()[prefix * 2..], &[-x, -2. * x]);
             assert_eq!(meter.snapshot().allocations - allocated, 1);
