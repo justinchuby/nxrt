@@ -1833,8 +1833,14 @@ fn workflow_file_migration_refusal_preserves_source_and_success_resumes_at_desti
     let mut wrong_worker = portable_component_engine(incompatible.path())?;
     let wrong_owner = wrong_worker.create_session()?;
     let before = workflow_file(&wrong_worker, wrong_owner)?;
+    let wrong_version = wrong_worker.session_version(wrong_owner)?;
     let error = source
-        .migrate_workflow_session_state(owner, &mut wrong_worker, wrong_owner, Default::default())
+        .migrate_session_at_version(
+            &source.session_version(owner)?,
+            &mut wrong_worker,
+            &wrong_version,
+            Default::default(),
+        )
         .expect_err("incompatible destination cannot admit migrated state");
     assert!(
         format!("{error:#}").contains("package identity"),
@@ -1850,10 +1856,11 @@ fn workflow_file_migration_refusal_preserves_source_and_success_resumes_at_desti
     let mut destination = portable_component_engine(package.path())?;
     let target = destination.create_session()?;
     let saved = workflow_file(&source, owner)?;
-    let moved = source.migrate_workflow_session_state(
-        owner,
+    let destination_version = destination.session_version(target)?;
+    let moved = source.migrate_session_at_version(
+        &source.session_version(owner)?,
         &mut destination,
-        target,
+        &destination_version,
         Default::default(),
     )?;
     assert!(source.session_token_count(owner).is_err());

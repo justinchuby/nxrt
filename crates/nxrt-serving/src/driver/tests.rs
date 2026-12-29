@@ -993,7 +993,10 @@ mod admission_tests {
             );
             if !tight {
                 limit = bytes;
-                Arc::get_mut(&mut point.0).unwrap().payload.truncate(1)?;
+                Arc::get_mut(&mut point.0)
+                    .unwrap()
+                    .transfer
+                    .truncate_for_test(1)?;
                 assert!(
                     driver
                         .migrate_checkpoint(&point, WorkerId::PRIMARY)
@@ -1375,7 +1378,7 @@ mod admission_tests {
         let saved = driver
             .checkpoint_session(sessions.clone(), "idle".into(), Default::default())
             .await?;
-        assert!(matches!(saved.0.archive, SessionArchive::Native {scope: s, ..} if s == scope));
+        assert!(saved.0.transfer.prefix_scope() == scope);
         assert_eq!(
             driver.resource_snapshot().await?.disk_spill.unwrap().used,
             retained
@@ -1741,9 +1744,7 @@ mod admission_tests {
                 let saved = driver
                     .checkpoint_session(registry.clone(), "child".into(), Default::default())
                     .await?;
-                assert!(
-                    matches!(saved.0.archive, SessionArchive::Native{scope:Some(s),..} if s==expected)
-                );
+                assert!(saved.0.transfer.prefix_scope() == Some(expected));
             }
             assert!(branch("full").await.is_err());
             assert!(registry.inspect_placement("full")?.is_none());
@@ -1842,7 +1843,10 @@ mod admission_tests {
             || driver.checkpoint_session(registry.clone(), "parent".into(), Default::default());
         let point = save().await?;
         let mut broken = save().await?;
-        Arc::get_mut(&mut broken.0).unwrap().payload.truncate(2)?;
+        Arc::get_mut(&mut broken.0)
+            .unwrap()
+            .transfer
+            .truncate_for_test(2)?;
         let branch = |point| driver.fork_checkpoint(point, WorkerId::PRIMARY, "child".into());
         assert!(branch(&broken).await.is_err());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
@@ -2192,7 +2196,10 @@ mod admission_tests {
         let retained = point.clone();
         let unrelated = save().await?;
         let mut damaged = save().await?;
-        Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(1)?;
+        Arc::get_mut(&mut damaged.0)
+            .unwrap()
+            .transfer
+            .truncate_for_test(1)?;
         assert!(matches!(
             driver.migrate_checkpoint(&damaged, target).await,
             Err(SessionMigrationError::Refused(_))
@@ -2414,9 +2421,7 @@ mod admission_tests {
         let saved = driver
             .checkpoint_session(registry.clone(), "moving".into(), Default::default())
             .await?;
-        assert!(
-            matches!(saved.0.archive, SessionArchive::Native { scope: Some(s), .. } if s == scope)
-        );
+        assert!(saved.0.transfer.prefix_scope() == Some(scope));
         let current = driver.session_version(&lease()).await?;
         assert_ne!(current, old);
         let (stale, rejected) = submit(old).await?;
@@ -2474,7 +2479,10 @@ mod admission_tests {
         fail_owner(&driver, failed).await?;
         let err = driver.recover_session(&old, target).await.unwrap_err();
         assert!(err.to_string().contains("checkpoint is stale"));
-        Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(1)?;
+        Arc::get_mut(&mut damaged.0)
+            .unwrap()
+            .transfer
+            .truncate_for_test(1)?;
         assert!(matches!(
             driver.recover_session(&damaged, target).await,
             Err(SessionMigrationError::Refused(_))
@@ -2572,7 +2580,10 @@ mod admission_tests {
                 Default::default(),
             )
             .await?;
-        Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(0)?;
+        Arc::get_mut(&mut damaged.0)
+            .unwrap()
+            .transfer
+            .truncate_for_test(0)?;
         assert!(matches!(
             driver
                 .import_session(

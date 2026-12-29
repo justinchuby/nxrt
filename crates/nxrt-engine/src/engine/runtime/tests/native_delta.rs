@@ -425,6 +425,81 @@ fn portable_decoder_cut_preserves_scope_and_refuses_destination_eviction() -> an
 }
 
 #[test]
+fn migration_checks_both_live_versions_and_scope_before_funding() -> anyhow::Result<()> {
+    use crate::{SessionTransferLimits, SessionTransferStorage};
+    let dir = long_fixture(causal_graph)?;
+    let new = || cpu_engine_with_files(dir.path(), crate::NativeStateFilePolicy::Required);
+    let (mut source, mut destination) = (new()?, new()?);
+    let scope = crate::PrefixCacheScope::new([7; 32]);
+    let from = source.create_native_session_in_scope(scope)?;
+    let to = destination.create_native_session_in_scope(scope)?;
+    assert_eq!(from, to);
+    let prompt = vec![1, 0, 0];
+    let rewrite = |engine: &mut Engine, id, tokens: Vec<TokenId>| -> anyhow::Result<_> {
+        engine.generate_in_session(id, request(vec![0, 0, 1], SessionPromptMode::Full))?;
+        let stale = engine.session_version(id)?;
+        let position = engine.session_position(id)?;
+        engine.generate_in_session(id, request(tokens, SessionPromptMode::Full))?;
+        assert_eq!(engine.session_position(id)?, position);
+        Ok((
+            stale,
+            engine.session_version(id)?,
+            engine.observe_session_revision(id)?,
+        ))
+    };
+    let (old, base, live) = rewrite(&mut source, from, prompt.clone())?;
+    let (other, current, peer) = rewrite(&mut destination, to, vec![0, 1, 0])?;
+    let disk = SessionTransferLimits {
+        storage: SessionTransferStorage::Disk,
+        ..Default::default()
+    };
+    for (a, b) in [
+        (&old, &current),
+        (&base, &other),
+        (&base, &base),
+        (&current, &current),
+    ] {
+        let err = source
+            .migrate_session_at_version(a, &mut destination, b, disk)
+            .unwrap_err();
+        assert!(err.is::<SessionVersionConflict>(), "{err:#}");
+    }
+    let mut different = new()?;
+    let foreign =
+        different.create_native_session_in_scope(crate::PrefixCacheScope::new([9; 32]))?;
+    let wrong = different.session_version(foreign)?;
+    let error = source
+        .migrate_session_at_version(&base, &mut different, &wrong, disk)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("prefix scope"), "{error:#}");
+    different.require_session_version(foreign, &wrong)?;
+    // Neither owner authorizes Disk, so a valid pair must refuse, never
+    // retry silently on Host or bypass the budget with a temporary file.
+    let error = source
+        .migrate_session_at_version(&base, &mut destination, &current, disk)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("disk_spill_limit"),
+        "{error:#}"
+    );
+    assert!(live.is_current() && peer.is_current());
+    assert_causal_state(&source, from, &prompt, 0);
+    assert_causal_state(&destination, to, &[0, 1, 0], 0);
+    let report =
+        source.migrate_session_at_version(&base, &mut destination, &current, Default::default())?;
+    assert_eq!(
+        (report.logical_tokens, report.materialized_tokens),
+        (4, Some(3))
+    );
+    assert!(report.bytes > 0);
+    assert!(!live.is_current() && !peer.is_current());
+    assert!(source.session_version(from).is_err());
+    assert_ne!(destination.session_version(to)?, current);
+    assert_causal_state(&destination, to, &prompt, 0);
+    Ok(())
+}
+
+#[test]
 fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<()> {
     let dir = long_fixture(content_dependent_kv_fixture)?;
     for route in [Route::Fresh, Route::Full, Route::Delta, Route::Stream] {

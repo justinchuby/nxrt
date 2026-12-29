@@ -1,0 +1,209 @@
+//! A portable cut carries its codec bounds and the grant for its backing.
+//! The caller owns routing, branch rights and publication of a new name.
+mod payload;
+use super::*;
+use crate::{SessionRevision, SessionStateFileSummary};
+use payload::CheckpointPayload;
+pub use payload::SessionTransferStorage;
+
+/// Storage and encoded bounds for either execution path. The source
+/// chooses the applicable contract from the loaded session.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionTransferLimits {
+    pub storage: SessionTransferStorage,
+    pub native: crate::NativeStateFileLimits,
+    pub workflow: crate::WorkflowStateFileLimits,
+}
+
+enum Archive {
+    Workflow(crate::WorkflowStateFileLimits),
+    Native {
+        limits: crate::NativeStateFileLimits,
+        scope: Option<crate::PrefixCacheScope>,
+    },
+}
+
+/// Complete, immutable bytes from one committed session. This is a portable
+/// file in governed storage. It does not prove the source is still current
+/// or grant authority to branch, retire or publish a session.
+pub struct SessionTransfer {
+    payload: CheckpointPayload,
+    archive: Archive,
+}
+
+impl SessionTransfer {
+    pub fn retained_bytes(&self) -> u64 {
+        self.payload.retained_bytes()
+    }
+
+    pub fn storage(&self) -> SessionTransferStorage {
+        self.payload.storage()
+    }
+
+    pub fn prefix_scope(&self) -> Option<crate::PrefixCacheScope> {
+        match self.archive {
+            Archive::Native { scope, .. } => scope,
+            Archive::Workflow(_) => None,
+        }
+    }
+
+    /// Required when a retained recovery point follows a reloaded worker.
+    pub fn check_funding(&self, engine: &Engine) -> anyhow::Result<()> {
+        self.payload.check_funding(engine)
+    }
+
+    /// Create an unpublished, non-evicting destination. The caller owns
+    /// cleanup if import or subsequent registry publication fails.
+    pub fn create_destination(&self, engine: &mut Engine) -> anyhow::Result<SessionId> {
+        match self.archive {
+            Archive::Native { scope, .. } => engine.create_native_session_for_restore(scope),
+            Archive::Workflow(_) => {
+                anyhow::ensure!(
+                    !engine.holds_decode_core(),
+                    "workflow checkpoint requires a workflow worker. Choose a matching destination"
+                );
+                engine.create_session()
+            }
+        }
+    }
+
+    /// Replace exactly the observed destination. The file supplies neither
+    /// local version authority nor permission to change the prefix scope.
+    pub fn restore_at_version(
+        &self,
+        engine: &mut Engine,
+        target: &SessionVersion,
+    ) -> anyhow::Result<SessionStateFileSummary> {
+        let id = target.session_id();
+        engine.require_session_version(id, target)?;
+        if let Archive::Native { scope, .. } = self.archive {
+            require_scope(engine, id, scope)?;
+        }
+        self.payload.read_with(|mut reader| match self.archive {
+            Archive::Workflow(limits) => {
+                engine.restore_workflow_session_state(id, &mut reader, limits)
+            }
+            Archive::Native { limits, .. } => {
+                let restored = engine.restore_native_session_state(id, &mut reader, limits)?;
+                Ok(SessionStateFileSummary {
+                    logical_tokens: restored.logical_tokens,
+                    materialized_tokens: Some(restored.materialized_tokens),
+                    bytes: restored.bytes,
+                })
+            }
+        })
+    }
+
+    #[cfg(feature = "workflow-test-support")]
+    #[doc(hidden)]
+    pub fn truncate_for_test(&mut self, size: usize) -> std::io::Result<()> {
+        self.payload.truncate(size)
+    }
+}
+
+fn require_scope(
+    engine: &Engine,
+    target: SessionId,
+    scope: Option<crate::PrefixCacheScope>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        engine
+            .native_sessions
+            .get(&target)
+            .is_some_and(|state| state.prefix_scope == scope),
+        "Native transfer requires a decoder destination in the same prefix scope as the source. Create a matching session before migrating to {target}"
+    );
+    Ok(())
+}
+
+/// A downcastable post-publication error. The destination owns the new
+/// state even when cleanup fails. Never retry the move as a new operation.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "migration committed destination session {destination}, but source session {original} could not be closed. Use the destination and resolve source cleanup without retrying migration"
+)]
+pub struct SessionRetirementFailure {
+    pub original: SessionId,
+    pub destination: SessionId,
+}
+
+impl Engine {
+    /// Capture the current committed cut and a non-owning freshness witness.
+    /// Use an exclusive lease through publication or revalidate the witness
+    /// after fencing the source. Retaining the file does not pin the worker.
+    pub fn capture_session_transfer(
+        &mut self,
+        id: SessionId,
+        limits: SessionTransferLimits,
+    ) -> anyhow::Result<(SessionTransfer, SessionRevision)> {
+        let scope = self.external_host_allocation_scope()?;
+        let prepare = |bytes| CheckpointPayload::new(&scope, limits.storage, bytes);
+        let (payload, archive, revision) = if self.holds_decode_core() {
+            let (payload, revision, scope) =
+                self.write_native_session_checkpoint(id, prepare, limits.native)?;
+            (
+                payload,
+                Archive::Native {
+                    limits: limits.native,
+                    scope,
+                },
+                revision,
+            )
+        } else {
+            let (payload, revision) =
+                self.write_workflow_session_checkpoint(id, prepare, limits.workflow)?;
+            (payload, Archive::Workflow(limits.workflow), revision)
+        };
+        Ok((
+            SessionTransfer {
+                payload: payload.complete()?,
+                archive,
+            },
+            revision,
+        ))
+    }
+
+    /// Bind a recovery witness to the installed cut without exporting again.
+    pub fn observe_session_revision(&mut self, id: SessionId) -> anyhow::Result<SessionRevision> {
+        if self.holds_decode_core() {
+            self.observe_native_session_revision(id)
+        } else {
+            self.observe_workflow_session_revision(id)
+        }
+    }
+
+    /// Move between two exclusively borrowed engines. Check both observed
+    /// cuts before any encoding or backing reservation. Temporary storage is
+    /// charged to the source and released before source retirement.
+    /// A SessionRetirementFailure means publication already succeeded.
+    pub fn migrate_session_at_version(
+        &mut self,
+        source: &SessionVersion,
+        destination: &mut Engine,
+        target: &SessionVersion,
+        limits: SessionTransferLimits,
+    ) -> anyhow::Result<SessionStateFileSummary> {
+        let original = source.session_id();
+        let id = target.session_id();
+        destination.require_session_version(id, target)?;
+        match source {
+            SessionVersion::Native(stamp) => {
+                let state = self.native_state_at_version(*stamp)?;
+                require_scope(destination, id, state.prefix_scope)?;
+            }
+            SessionVersion::Workflow(_) => {
+                self.require_session_version(original, source)?;
+                destination.workflow_file_identity()?;
+            }
+        }
+        let (transfer, _) = self.capture_session_transfer(original, limits)?;
+        let summary = transfer.restore_at_version(destination, target)?;
+        drop(transfer);
+        self.close_session(original)
+            .context(SessionRetirementFailure {
+                original,
+                destination: id,
+            })?;
+        Ok(summary)
+    }
+}

@@ -1,8 +1,8 @@
 //! Private, finite transport for a single observed session revision.
-use super::SessionRecoveryPoint;
+use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
 use anyhow::Context;
-use nxrt_engine::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
 use std::io::{Read, Seek, Write};
+use std::sync::Mutex;
 
 /// Where a migration or recovery point retains its encoded state.
 /// Refusal never changes tiers or starts a second capture.
@@ -17,7 +17,7 @@ pub enum SessionTransferStorage {
 
 enum Backing {
     Host(Vec<u8>),
-    Disk(std::fs::File),
+    Disk(Mutex<std::fs::File>),
 }
 
 pub(super) struct CheckpointPayload {
@@ -52,7 +52,7 @@ impl CheckpointPayload {
             SessionTransferStorage::Disk => {
                 let admission = scope.reserve_checkpoint_disk(bytes)?;
                 let file = tempfile::tempfile().context("open private session checkpoint, check temporary directory permissions or select Host storage")?;
-                (Backing::Disk(file), admission)
+                (Backing::Disk(Mutex::new(file)), admission)
             }
         };
         Ok(Self {
@@ -62,16 +62,18 @@ impl CheckpointPayload {
         })
     }
 
-    pub(super) fn complete(self) -> anyhow::Result<Self> {
+    pub(super) fn complete(mut self) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.remaining == 0,
             "checkpoint is missing {} bytes, discard the transfer and check the encoder",
             self.remaining
         );
+        self.flush()
+            .context("flush complete checkpoint before admitting a reader")?;
         Ok(self)
     }
 
-    pub(super) fn check_funding(&self, engine: &nxrt_engine::Engine) -> anyhow::Result<()> {
+    pub(super) fn check_funding(&self, engine: &crate::Engine) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.admission.is_funded_by(engine),
             "checkpoint belongs to another memory authority, reload under the original Host, Disk and process budgets"
@@ -79,26 +81,54 @@ impl CheckpointPayload {
         Ok(())
     }
 
-    pub(super) fn reader(&self) -> anyhow::Result<Box<dyn Read + '_>> {
+    pub(super) fn retained_bytes(&self) -> u64 {
+        self.admission.bytes()
+    }
+
+    pub(super) fn storage(&self) -> SessionTransferStorage {
         match &self.backing {
-            Backing::Host(data) => Ok(Box::new(data.as_slice())),
-            Backing::Disk(file) => {
-                let mut file = file;
-                file.rewind()
-                    .context("rewind session checkpoint before import")?;
-                Ok(Box::new(file))
-            }
+            Backing::Host(_) => SessionTransferStorage::Host,
+            Backing::Disk(_) => SessionTransferStorage::Disk,
         }
     }
 
-    #[cfg(test)]
+    // A retained file has one seek position. Keep rewind and the entire
+    // decode under one guard, even outside a serving worker's lease.
+    pub(super) fn read_with<T>(
+        &self,
+        decode: impl FnOnce(&mut dyn Read) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match &self.backing {
+            Backing::Host(data) => decode(&mut data.as_slice()),
+            Backing::Disk(file) => read_disk(file, decode),
+        }
+    }
+
+    #[cfg(feature = "workflow-test-support")]
     pub(super) fn truncate(&mut self, size: usize) -> std::io::Result<()> {
         match &mut self.backing {
             Backing::Host(data) => data.truncate(size),
-            Backing::Disk(file) => file.set_len(size as u64)?,
+            Backing::Disk(file) => disk_writer(file)?.set_len(size as u64)?,
         }
         Ok(())
     }
+}
+
+fn read_disk<T>(
+    file: &Mutex<std::fs::File>,
+    decode: impl FnOnce(&mut dyn Read) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut file = file.try_lock().map_err(|_| anyhow::anyhow!(
+        "checkpoint Disk reader busy or poisoned, finish the previous restore or capture a fresh checkpoint"
+    ))?;
+    file.rewind()
+        .context("rewind session checkpoint before import")?;
+    decode(&mut *file)
+}
+
+fn disk_writer(file: &mut Mutex<std::fs::File>) -> std::io::Result<&mut std::fs::File> {
+    file.get_mut()
+        .map_err(|_| std::io::Error::other("checkpoint file lock poisoned, discard the transfer"))
 }
 
 impl Write for CheckpointPayload {
@@ -110,7 +140,7 @@ impl Write for CheckpointPayload {
         }
         let written = match &mut self.backing {
             Backing::Host(buffer) => buffer.write(data)?,
-            Backing::Disk(file) => file.write(data)?,
+            Backing::Disk(file) => disk_writer(file)?.write(data)?,
         };
         self.remaining -= written as u64;
         Ok(written)
@@ -118,22 +148,7 @@ impl Write for CheckpointPayload {
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.backing {
             Backing::Host(_) => Ok(()),
-            Backing::Disk(file) => file.flush(),
-        }
-    }
-}
-
-impl SessionRecoveryPoint {
-    /// Encoded bytes retained once across all clones, excluding filesystem
-    /// blocks, allocator metadata and transient codec workspace.
-    pub fn retained_bytes(&self) -> u64 {
-        self.0.payload.admission.bytes()
-    }
-
-    pub fn storage(&self) -> SessionTransferStorage {
-        match self.0.payload.backing {
-            Backing::Host(_) => SessionTransferStorage::Host,
-            Backing::Disk(_) => SessionTransferStorage::Disk,
+            Backing::Disk(file) => disk_writer(file)?.flush(),
         }
     }
 }
@@ -152,8 +167,31 @@ fn incomplete_host_checkpoint_refunds_capacity_before_retry() -> anyhow::Result<
     let point = retry.complete()?;
     for _ in 0..2 {
         let mut data = Vec::new();
-        point.reader()?.read_to_end(&mut data)?;
+        point.read_with(|reader| Ok(reader.read_to_end(&mut data)?))?;
         assert_eq!(data, b"healthy");
     }
+    Ok(())
+}
+
+#[test]
+fn disk_restore_holds_one_cursor_and_rewinds_after_failure() -> anyhow::Result<()> {
+    let mut backing = tempfile::tempfile()?;
+    backing.write_all(b"previous turn")?;
+    let file = Mutex::new(backing);
+    let failed: anyhow::Result<()> = read_disk(&file, |reader| {
+        let mut first = [0; 8];
+        reader.read_exact(&mut first)?;
+        assert_eq!(&first, b"previous");
+        let busy = read_disk(&file, |_| Ok(())).unwrap_err();
+        assert!(busy.to_string().contains("busy"), "{busy:#}");
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest)?;
+        assert_eq!(rest, b" turn");
+        anyhow::bail!("refused after decode")
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "refused after decode");
+    let mut retry = Vec::new();
+    read_disk(&file, |reader| Ok(reader.read_to_end(&mut retry)?))?;
+    assert_eq!(retry, b"previous turn");
     Ok(())
 }

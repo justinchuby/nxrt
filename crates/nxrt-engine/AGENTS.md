@@ -28,6 +28,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Predict all tracks in one frame from a single pinned bank. Apply caller-owned mask policy, then encode propagated masks and initialize external masks before publishing a shared frame-bank version.
 - Return prepared frame output only after publication; do not keep display tensors in pinned history.
 - Run prepared frame detectors and validate query-axis alignment. Leave score interpretation, suppression, and track association with the caller.
+- Own portable session transfers for both Native decoders and workflows. Check the observed owners, charge the chosen backing to the source and install a new local version before retirement. Leave named worker placement and failover authority to serving.
 - Keep one Native decoder owner per engine. Use complete committed boundaries for named forks and checkpoint restore. Keep ORT page mirroring and reference state under cfg(test).
 - Explicit trusted AMD aggregate replay is named buffered text only. Bare GGUF preparation pins the same trusted factory, original keyed sources, and operator byte ceiling, and proves FP16 append roles before loading. Keep the compiled allocation recipe Send and the authorized turn owner thread-affine; publish the logical cursor only when the owning buffered turn commits.
 - Bind indexed static-cache writes to the committed cursor and pass the valid post-write length separately. Never count these complete replacement tensors as paged KV.

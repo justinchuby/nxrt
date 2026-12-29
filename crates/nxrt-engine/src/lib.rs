@@ -83,7 +83,7 @@ pub(crate) mod native_speculative;
 mod packaged_context;
 pub use packaged_context::{EpContextApproval, StagePreparation};
 pub mod pipeline;
-pub use pipeline::{WorkflowStateFileLimits, WorkflowStateFileSummary};
+pub use pipeline::{SessionStateFileSummary, WorkflowStateFileLimits};
 mod session_revision;
 pub use session_revision::SessionRevision;
 pub mod pipeline_cache;
@@ -110,6 +110,7 @@ pub mod transcription;
 pub use engine::{
     InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionLimit, NativeSessionSnapshot,
     NativeSessionVersion, NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
+    SessionRetirementFailure, SessionTransfer, SessionTransferLimits, SessionTransferStorage,
     SessionVersion, SessionVersionConflict, WorkflowSessionVersion,
 };
 pub use native_decode::NativeStateFileLimits;

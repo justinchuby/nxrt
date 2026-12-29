@@ -47,26 +47,7 @@ pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
 pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
-mod checkpoint;
-use checkpoint::CheckpointPayload;
-pub use checkpoint::SessionTransferStorage;
-
-/// Storage and encoded bounds for either execution path. The source worker
-/// chooses the applicable contract from the loaded session.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SessionTransferLimits {
-    pub storage: SessionTransferStorage,
-    pub native: nxrt_engine::NativeStateFileLimits,
-    pub workflow: nxrt_engine::WorkflowStateFileLimits,
-}
-
-enum SessionArchive {
-    Workflow(nxrt_engine::WorkflowStateFileLimits),
-    Native {
-        limits: nxrt_engine::NativeStateFileLimits,
-        scope: Option<nxrt_engine::PrefixCacheScope>,
-    },
-}
+pub use nxrt_engine::{SessionTransferLimits, SessionTransferStorage};
 
 enum LiveMigration {
     Export {
@@ -108,8 +89,7 @@ pub struct SessionRecoveryPoint(Arc<SavedSession>);
 struct SavedSession {
     registry: crate::session::SessionRegistry,
     client_id: String,
-    payload: CheckpointPayload,
-    archive: SessionArchive,
+    transfer: nxrt_engine::SessionTransfer,
     // Hold only for lease acquisition or the final routing decision.
     // Always lock the point before the registry, never during I/O.
     owner: Mutex<RecoveryOwner>,
@@ -139,6 +119,16 @@ struct RecoveryOwner {
 }
 
 impl SessionRecoveryPoint {
+    /// Encoded bytes retained once across all clones, excluding filesystem
+    /// blocks, allocator metadata and transient codec workspace.
+    pub fn retained_bytes(&self) -> u64 {
+        self.0.transfer.retained_bytes()
+    }
+
+    pub fn storage(&self) -> SessionTransferStorage {
+        self.0.transfer.storage()
+    }
+
     /// True after detachment until successful resume, shared by all clones.
     /// A false result does not prove that a live revision is still current.
     pub fn is_parked(&self) -> anyhow::Result<bool> {

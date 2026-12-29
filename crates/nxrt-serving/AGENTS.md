@@ -11,6 +11,7 @@ Follow the repository [rules](../../RULES.md), especially the layer boundaries i
 - Engine owner threads, worker selection, admission and backfill, session placement and leases, cancellation, streaming and execution snapshots.
 - Publish session forks on the worker holding the source lease. For a checkpoint fork, pass that lease to the peer through private restore and publication. Keep registry decisions synchronous and release unpublished children before reporting refusal.
 - Detach an idle session only under its live lease. A parked checkpoint owns the cut without reserving a name or worker. Resume through non-evicting publication. After model reload require the same key and funding domain, let Engine validate content and bind the new instance.
+- Let Engine stage and restore portable session transfers. Keep source fencing, branch rights, binding publication, and retirement under serving leases.
 - Publish recovery on the destination worker. Only the restored point follows placement, even if its caller disconnects. Across reloads require either a parked cut or the exact registered revision and proof that its worker failed and exited. Keep the same model key, funding and Engine identity checks.
 - Shared generation defaults, request preparation, tool constraints, multimodal contracts and realtime state transitions.
 
