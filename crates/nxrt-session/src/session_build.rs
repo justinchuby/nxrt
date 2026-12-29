@@ -1005,16 +1005,7 @@ fn build_ordered_with_policy(
         }
         let discovery = (|| {
             if let Some(plan) = retained {
-                if let Some(reason) = crate::hetero::standalone_claim_conflict(
-                    plan.legalized_graph.as_deref().unwrap_or(&graph),
-                    &plan.partitions,
-                    &slots,
-                )? {
-                    return Ok(ControlFlow::Break(reason));
-                }
-                return Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(
-                    plan,
-                )));
+                return plan.admit_ordered_split(std::borrow::Cow::Borrowed(&graph), false, &slots);
             }
             #[cfg(test)]
             crate::hetero::note_ordered_region_search();
@@ -1060,13 +1051,7 @@ fn build_ordered_with_policy(
                 }
                 only_implicit_cpu
             }
-            Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(plan)))
-                if plan.transfers.iter().all(|edge| {
-                    (edge.from.is_host_accessible() && edge.to.is_host_accessible())
-                        || edge.from.device_type == DeviceType::Cpu
-                        || edge.to.device_type == DeviceType::Cpu
-                }) =>
-            {
+            Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(plan))) => {
                 match (RegionPlanBuilder {
                     weights: &weights,
                     providers: &slots,
@@ -1085,9 +1070,7 @@ fn build_ordered_with_policy(
             }
             // Closed regions can prove their own cuts for symbolic interiors,
             // indivisible graph claims and unsupported peer transfers.
-            Ok(
-                ControlFlow::Break(_) | ControlFlow::Continue(PlacementDecision::Heterogeneous(_)),
-            ) => no_terminal_whole_fallback,
+            Ok(ControlFlow::Break(_)) => no_terminal_whole_fallback,
             Err(error @ SessionError::UnsupportedOp { .. }) => {
                 unclaimed = Some(error);
                 true
