@@ -216,6 +216,19 @@ not the capture/reset lifecycle mutex. Reset, rewind, multi-token/prefill shape
 changes, incompatible bindings, and session drop destroy graphs before their
 referenced buffers; repeated capture mints a fresh generation.
 
+A whole graph can launch directly without rebuilding its port table.
+The executor attaches replay outputs once for either schedule. Eager work,
+recording and replay enter the same region submission boundary. The lease
+and route policy come from one artifact admission. The lease stays live
+through synchronization and is released before the validation result can
+authorize a route update. A lexical child uses the parent's receipt.
+
+A failed launch, failed fence or unwind during launch revokes replay
+permission for the entire schedule. The registration keeps addresses pinned
+until retirement succeeds. If validation reports bad data after a successful
+fence, the call fails but the recording can serve a new request with valid
+inputs. A partially executed call must never be retried automatically.
+
 Deferred validation follows the same ownership discipline without sharing the
 graph lifecycle lock. Each executor or persistent binding receives one
 setup-allocated registration slot. A provider-wide atomic coordinator moves

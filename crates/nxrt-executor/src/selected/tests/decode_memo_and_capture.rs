@@ -3678,6 +3678,13 @@ fn segmented_replay_retires_failed_launch_after_one_fence() {
 }
 
 #[test]
+fn replay_unwind_after_launch_blocks_resubmission_until_recapture() {
+    for whole in [true, false] {
+        replay_fixture(ReplayProbe::PanicAfterLaunch { whole });
+    }
+}
+
+#[test]
 fn failed_replay_fence_keeps_storage_but_revokes_the_schedule() {
     for whole in [false, true] {
         for launch_failed in [false, true] {
@@ -3700,6 +3707,7 @@ enum ReplayProbe {
     FailedFence { whole: bool, launch_failed: bool },
     Validation { whole: bool },
     FailedLaunch { whole: bool },
+    PanicAfterLaunch { whole: bool },
 }
 
 fn replay_fixture(probe: ReplayProbe) {
@@ -3717,6 +3725,7 @@ fn replay_fixture(probe: ReplayProbe) {
     struct SealedGraph {
         segments: Mutex<Option<Vec<Vec<RecordedOp>>>>,
         fail_after_launch: Mutex<bool>,
+        panic_after_launch: AtomicBool,
         extra_segment: bool,
     }
 
@@ -3741,6 +3750,10 @@ fn replay_fixture(probe: ReplayProbe) {
                 .expect("only live sealed segments can replay");
             for op in segment {
                 op();
+            }
+            drop(segments);
+            if self.panic_after_launch.swap(false, Ordering::Relaxed) {
+                panic!("injected replay unwind after launch");
             }
             if std::mem::take(&mut *self.fail_after_launch.lock().unwrap()) {
                 return Err(EpError::KernelFailed("injected post-launch failure".into()));
@@ -4052,6 +4065,7 @@ fn replay_fixture(probe: ReplayProbe) {
             let executable = Arc::new(SealedGraph {
                 segments: Mutex::new(Some(segments)),
                 fail_after_launch: Mutex::new(false),
+                panic_after_launch: AtomicBool::new(false),
                 extra_segment: std::mem::take(&mut *self.0.report_extra_segment.lock().unwrap()),
             });
             *self.0.sealed.lock().unwrap() = Some(executable.clone());
@@ -4083,6 +4097,7 @@ fn replay_fixture(probe: ReplayProbe) {
         ReplayProbe::Views | ReplayProbe::Branch => false,
         ReplayProbe::Validation { whole }
         | ReplayProbe::FailedFence { whole, .. }
+        | ReplayProbe::PanicAfterLaunch { whole }
         | ReplayProbe::FailedLaunch { whole } => whole,
     };
     let mut graph = Graph::new();
@@ -4227,6 +4242,32 @@ fn replay_fixture(probe: ReplayProbe) {
             return;
         }
         let before = *state.syncs.lock().unwrap();
+        if matches!(probe, ReplayProbe::PanicAfterLaunch { .. }) {
+            sealed.panic_after_launch.store(true, Ordering::Relaxed);
+            let launches = state.additions.load(Ordering::Relaxed);
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = exec.replay_device_graph(&mut bindings);
+            }));
+            assert!(panic.is_err());
+            assert_eq!(state.additions.load(Ordering::Relaxed), launches + 1);
+            assert_eq!(*state.syncs.lock().unwrap(), before + 1);
+            assert_eq!(
+                exec.replay_device_graph(&mut bindings).unwrap(),
+                DeviceGraphReplayResult::NotExecuted,
+                "a partially submitted recording must never replay, whole={whole}"
+            );
+            assert_eq!(state.additions.load(Ordering::Relaxed), launches + 1);
+            assert!(sealed.segments.lock().unwrap().is_none());
+            assert!(matches!(
+                exec.try_capture_with_device_bindings(&[], &mut bindings).unwrap(),
+                DeviceGraphCaptureResult::Captured(_)
+            ));
+            assert_eq!(
+                exec.replay_device_graph(&mut bindings).unwrap(),
+                DeviceGraphReplayResult::Replayed
+            );
+            return;
+        }
         if matches!(probe, ReplayProbe::Validation { .. }) {
             *state.validation.lock().unwrap() = Some(0x40);
             let error = exec.replay_device_graph(&mut bindings).unwrap_err();
