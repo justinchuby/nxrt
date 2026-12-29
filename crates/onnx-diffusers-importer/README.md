@@ -630,8 +630,12 @@ Seeded requests default to that limit. Supplied NCTHW noise determines the
 frame count and must agree with any explicit override. Each request uses
 the corresponding prefix of the sinusoidal time positions, skipping the
 offset for one frame. The transformer and decoder process only those frames.
-Use a directory as `--output`
-to save individual PNG frames.
+To preserve the full denoising context while reducing VAE work, set
+`--output-frames` to a count between 2 and the requested frame count.
+For example, `--frames 16 --output-frames 8` denoises all 16 frames, then
+decodes eight evenly spaced frames including both endpoints. Omit
+`--output-frames` or request the full count to skip latent selection.
+Use a directory as `--output` to save individual PNG frames.
 
 ### Caption states to images or video with DDIM
 

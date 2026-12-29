@@ -746,6 +746,35 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
                 .is_err()
         );
         if frames > 1 {
+            let selected = |n| -> Result<_> {
+                Ok(request()?.with_input("output_frames", Tensor::from_slice_i64(&[n], &[])?))
+            };
+            let all = engine.run_pipeline_outputs(selected(3)?)?;
+            assert_eq!(all.aggregate("image").unwrap().to_vec_f32()?, first);
+            assert_eq!(
+                engine
+                    .component_invocations()
+                    .get("latent_frames")
+                    .copied()
+                    .unwrap_or(0),
+                0
+            );
+            let preview = engine.run_pipeline_outputs(selected(2)?)?;
+            let rgb = preview.aggregate("image").unwrap();
+            assert_eq!(rgb.shape(), [2, 3, 8, 12]);
+            let row = first.len() / frames;
+            for (a, b) in rgb
+                .to_vec_f32()?
+                .iter()
+                .zip(first[..row].iter().chain(&first[2 * row..]))
+            {
+                assert!((a - b).abs() < 3e-5);
+            }
+            assert_eq!(engine.component_invocations()["latent_frames"], 1);
+            assert_eq!(engine.component_invocations()["vae"], 1);
+            for n in [0, 1, 4, i64::MAX] {
+                assert!(engine.run_pipeline_outputs(selected(n)?).is_err());
+            }
             let clip = |t| -> Result<_> {
                 Ok(size(12, 12)?.with_input("batch", Tensor::from_slice_i64(&[t], &[])?))
             };

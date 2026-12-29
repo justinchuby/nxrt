@@ -797,29 +797,8 @@ fn assemble(
         ("state", estimate)
     };
     body.push(solve(base, estimate));
-    if decode_rows {
-        stages.push(Stage::policy(
-            "frame_selection",
-            nxrt_mobius::models::diffusion::policy::frame_selection(limits)?,
-        ));
-        request = request
-            .optional_application_input(
-                "output_frames",
-                "output_frames",
-                contract("int64", &[])?,
-                "output_frames_present",
-            )
-            .step(choose(
-                "output_frames_present",
-                vec![],
-                vec![],
-                [("requested_frames", "output_frames", "actual_batch")],
-            ))
-            .step(invoke(
-                "frame_selection",
-                [("frames", "actual_batch"), ("count", "requested_frames")],
-                [("selected", "selected_frames"), ("length", "decode_count")],
-            ));
+    if let Some(capacity) = frame_limit.filter(|_| dynamic_rows) {
+        request = select_output_frames(request, &mut stages, limits, capacity)?;
     }
     // Append the common prompt steps after validation and before VAE encoding.
     for step in conditioned.steps {
@@ -1514,6 +1493,44 @@ fn image_expansion(
 mod image_flow;
 pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
 pub(super) mod pixel;
+fn select_output_frames(
+    request: WorkflowBuilder,
+    stages: &mut Vec<Stage>,
+    limits: GraphLimits,
+    capacity: usize,
+) -> Result<WorkflowBuilder> {
+    stages.push(Stage::policy(
+        "frame_selection",
+        nxrt_mobius::models::diffusion::policy::frame_selection(limits, capacity)?,
+    ));
+    Ok(request
+        .optional_application_input(
+            "output_frames",
+            "output_frames",
+            contract("int64", &[])?,
+            "output_frames_present",
+        )
+        .step(choose(
+            "output_frames_present",
+            vec![],
+            vec![],
+            [("requested_frames", "output_frames", "actual_batch")],
+        ))
+        .step(invoke(
+            "frame_selection",
+            [
+                ("frames", "actual_batch"),
+                ("count", "requested_frames"),
+                ("present", "output_frames_present"),
+            ],
+            [
+                ("selected", "selected_frames"),
+                ("length", "decode_count"),
+                ("subset", "decode_subset"),
+            ],
+        )))
+}
+
 fn scheduled(
     wf: WorkflowBuilder,
     default_steps: usize,

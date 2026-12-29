@@ -245,6 +245,13 @@ pub(super) fn assemble(
         "sampling_grid",
         grid.build_with_geometry(limits, None, Some(spatial))?,
     ));
+    if video {
+        wf = select_output_frames(wf, &mut stages, limits, frames)?;
+        stages.push(Stage::policy(
+            "latent_frames",
+            nxrt_mobius::models::diffusion::policy::latent_frames(limits, channels)?,
+        ));
+    }
     for step in caption_steps {
         wf = wf.step(step);
     }
@@ -384,7 +391,10 @@ pub(super) fn assemble(
     let (wf, model) = register_stages(wf, primary, stages)?;
     let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
     let state = noise::latent_contract(&request_shape, spatial.batch)?;
-    let pixels = spatial_contract(&image, "image", spatial.batch.dynamic())?;
+    let mut pixels = spatial_contract(&image, "image", spatial.batch.dynamic())?;
+    if video {
+        pixels.shape[0] = TensorDimension::Symbol("decoded_frames".into());
+    }
     let wf = wf
         .state("state", state_cell(state, "initial_noise"))
         .output_raw("image", rgb_output(pixels, video))
@@ -392,8 +402,29 @@ pub(super) fn assemble(
             prediction,
             guided.then_some("guidance_scale"),
             positive,
-        )?)
-        .step(invoke("normalize", [("x", "state")], [("y", "latent")]))
+        )?);
+    let (wf, source) = if video {
+        // Keep the complete state for all temporal attention. Avoid a full
+        // latent gather when the decoder consumes every frame.
+        let select = invoke(
+            "latent_frames",
+            [("latent", "state"), ("selected", "selected_frames")],
+            [("frames", "selected_latent")],
+        );
+        (
+            wf.step(choose(
+                "decode_subset",
+                vec![select],
+                vec![],
+                [("decode_latent", "selected_latent", "state")],
+            )),
+            "decode_latent",
+        )
+    } else {
+        (wf, "state")
+    };
+    let wf = wf
+        .step(invoke("normalize", [("x", source)], [("y", "latent")]))
         .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
         .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
         .emit("image", "rgb", WorkflowEmitMode::Replace);
