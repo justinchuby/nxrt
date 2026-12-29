@@ -71,14 +71,10 @@ pub async fn create_session(
 
     Ok(client_id)
 }
-/// Fork a committed conversation on its owner without evicting another
-/// session. Cancellation before the worker's publication decision discards
-/// the child. Losing a reply after that decision does not undo a fork.
-pub async fn fork_session(
+fn lease_owner(
     state: &Runtime,
     source_id: &str,
-    position: nxrt_engine::SessionPosition,
-) -> Result<String, Error> {
+) -> Result<(Arc<ModelHandle>, SessionLeaseGuard), Error> {
     let binding = state
         .sessions
         .get(source_id)
@@ -102,17 +98,45 @@ pub async fn fork_session(
         .engine
         .validate_session_binding(&binding)
         .map_err(|error| Error::Conflict(format!("session {source_id}: {error:#}")))?;
+    Ok((handle, lease))
+}
+
+/// Observe the current owner before waiting for input. This stamp retains
+/// neither a lease nor the model state. It cannot recover an evicted session.
+pub async fn session_version(
+    state: &Runtime,
+    id: &str,
+) -> Result<nxrt_engine::SessionVersion, Error> {
+    let (handle, lease) = lease_owner(state, id)?;
+    handle.engine.session_version(&lease).await.map_err(|error| Error::Unavailable(
+        format!("cannot observe session {id} on its current worker: {error:#}. Check worker health and session placement")
+    ))
+}
+
+/// Fork a committed conversation on its owner without evicting another
+/// session. Supply a version after an external wait or a position to branch
+/// from the current owner. Cancellation before the worker's publication decision discards
+/// the child. Losing a reply after that decision does not undo a fork.
+pub async fn fork_session(
+    state: &Runtime,
+    source_id: &str,
+    boundary: impl Into<crate::driver::SessionForkBoundary>,
+) -> Result<String, Error> {
+    let (handle, lease) = lease_owner(state, source_id)?;
     let child_id = state.sessions.next_client_id().map_err(|error| {
         Error::Internal(format!("forked session id generation failed: {error}"))
     })?;
     handle
         .engine
-        .fork_session(state.sessions.clone(), lease, position, child_id.clone())
+        .fork_session(state.sessions.clone(), lease, boundary, child_id.clone())
         .await
         .map_err(|error| match error.downcast::<SessionRegistryError>() {
             Ok(refusal) => Error::Session(refusal),
             Err(error) if error.is::<tokio::sync::oneshot::error::RecvError>() => {
                 Error::Unavailable(format!("{error:#}"))
+            }
+            Err(error) if error.is::<nxrt_engine::SessionVersionConflict>() => {
+                Error::Conflict(error.to_string())
             }
             Err(error) => Error::Fork(error),
         })?;
@@ -136,6 +160,8 @@ pub enum ChatTarget<'a> {
     Standalone(Option<nxrt_engine::PrefixCacheScope>),
     /// Require a registered name. No implicit creation after eviction.
     Existing(&'a str),
+    /// Reject a superseded or replaced owner before model execution.
+    AtVersion(&'a str, &'a nxrt_engine::SessionVersion),
     /// Allow a first turn to create an unscoped conversation after admission.
     OpenOrResume(&'a str),
 }
@@ -163,7 +189,9 @@ impl<'a> SessionAdmission<'a> {
     ) -> Result<Self, Error> {
         let client_id = match target {
             ChatTarget::Standalone(_) => return Ok(Self::Standalone),
-            ChatTarget::Existing(id) | ChatTarget::OpenOrResume(id) => id,
+            ChatTarget::Existing(id)
+            | ChatTarget::AtVersion(id, _)
+            | ChatTarget::OpenOrResume(id) => id,
         };
         let Some(binding) = sessions.get(client_id)? else {
             return match target {
@@ -360,7 +388,6 @@ use crate::{
     driver::{DriverGeneration, GenerationDelivery},
     prompt::{self, ChannelGate, ChatProjection, PreparedChatInput},
     types::{ChatCompletionRequest, ChatMessageContent, ChatMessageContentPart},
-    worker::SessionPlacement,
 };
 
 /// An enqueued turn. Keep the registration alive through the final event.
@@ -371,7 +398,8 @@ pub struct SubmittedChat {
     pub initial_gate: ChannelGate,
     pub registration: Registration,
     pub usage: ChatPromptUsage,
-    pub placement: Option<SessionPlacement>,
+    /// Present for named chats. Pair with this submission’s Finished event.
+    pub receipt: Option<crate::driver::TurnReceipt>,
 }
 
 /// Ordinary Chat usage is known before dispatch. The explicit audio and
@@ -543,36 +571,60 @@ pub async fn submit_chat(
     let policy = crate::tool_protocol::request_policy(request, handle.tool_protocol.as_ref())
         .map_err(|e| Error::Invalid(format!("admit declared tool call policy: {e}")))?;
     let session = admission.finish(runtime, handle, worker).await?;
-    let placement = session.as_ref().map(SessionLeaseGuard::placement);
-    let generation = match prefix_scope {
-        Some(scope) => {
-            handle
+    let (generation, receipt) = match session {
+        Some(lease) => {
+            // Chat renders a complete decoder prompt, including after an edit.
+            // Workflow inputs retain the package's declared semantics.
+            generation_request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Full;
+            let expected = match target {
+                ChatTarget::AtVersion(_, base) => Some(base.clone()),
+                _ => None,
+            };
+            let (generation, receipt) = handle
                 .engine
-                .submit_in_scope(scope, generation_request, policy, delivery, worker)
-                .await
-        }
-        None => {
-            handle
-                .engine
-                .submit_generation(
-                    session,
+                .observe_generation(
+                    lease,
+                    expected,
                     generation_request,
                     policy,
                     pipeline_input,
                     delivery,
-                    worker,
                 )
-                .await
+                .await?;
+            (generation, Some(receipt))
         }
-    }
-    .map_err(Error::Submission)?;
+        None => {
+            let generation = match prefix_scope {
+                Some(scope) => {
+                    handle
+                        .engine
+                        .submit_in_scope(scope, generation_request, policy, delivery, worker)
+                        .await?
+                }
+                None => {
+                    handle
+                        .engine
+                        .submit_generation(
+                            None,
+                            generation_request,
+                            policy,
+                            pipeline_input,
+                            delivery,
+                            worker,
+                        )
+                        .await?
+                }
+            };
+            (generation, None)
+        }
+    };
     Ok(SubmittedChat {
         generation,
         projection,
         initial_gate,
         registration,
         usage,
-        placement,
+        receipt,
     })
 }
 

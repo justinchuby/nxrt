@@ -201,33 +201,54 @@ pub enum SpeculativeControlOp {
 /// Use it only with the matching Finished result. Dropping this handle
 /// never cancels execution or pins any conversation data.
 #[derive(Clone)]
-pub struct TurnReceipt(Arc<CheckedTurn>);
+pub struct TurnReceipt(Arc<ObservedTurn>);
 
-struct CheckedTurn {
-    expected: nxrt_engine::SessionVersion,
-    committed: std::sync::OnceLock<nxrt_engine::SessionVersion>,
+struct ObservedTurn {
+    expected: Option<nxrt_engine::SessionVersion>,
+    committed: std::sync::OnceLock<CommittedTurn>,
+}
+
+/// One observation of the same owner, before its next turn or retirement.
+struct CommittedTurn {
+    version: Option<nxrt_engine::SessionVersion>,
+    tokens: Result<usize, String>,
 }
 
 impl TurnReceipt {
-    pub(super) fn new(expected: nxrt_engine::SessionVersion) -> Self {
-        Self(Arc::new(CheckedTurn {
+    pub(super) fn new(expected: Option<nxrt_engine::SessionVersion>) -> Self {
+        Self(Arc::new(ObservedTurn {
             expected,
             committed: Default::default(),
         }))
     }
 
-    pub(super) fn expected(&self) -> &nxrt_engine::SessionVersion {
-        &self.0.expected
+    pub(super) fn expected(&self) -> Option<&nxrt_engine::SessionVersion> {
+        self.0.expected.as_ref()
     }
 
-    pub(super) fn record(&self, version: nxrt_engine::SessionVersion) {
-        let _ = self.0.committed.set(version);
+    pub(super) fn record(&self, engine: &nxrt_engine::Engine, id: nxrt_engine::SessionId) {
+        // Observation failure cannot undo a successful turn. Never substitute
+        // the base version or look up a later owner's position.
+        let _ = self.0.committed.set(CommittedTurn {
+            version: engine.session_version(id).ok(),
+            tokens: engine.session_token_count(id).map_err(|e| format!("{e:#}")),
+        });
     }
 
     /// None before completion or when no reusable version was captured.
     /// Reconcile with the current owner before sending another delta.
     pub fn committed_version(&self) -> Option<nxrt_engine::SessionVersion> {
-        self.0.committed.get().cloned()
+        self.0.committed.get()?.version.clone()
+    }
+
+    /// Logical position of this turn. Read only with its Finished event.
+    pub fn committed_token_count(&self) -> anyhow::Result<usize> {
+        let observation = self.0.committed.get().ok_or_else(|| anyhow::anyhow!(
+            "no committed session count available. Wait for this turn's Finished event or reconcile the session after failure"
+        ))?;
+        observation.tokens.as_ref().copied().map_err(|cause| anyhow::anyhow!(
+            "session token count unavailable after commit: {cause}. Reconcile the session before retrying"
+        ))
     }
 }
 

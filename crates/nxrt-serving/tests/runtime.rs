@@ -336,3 +336,136 @@ async fn session_admission_native_chat_reconciles_full_history_after_an_edit() -
     delete_session(&runtime, &session).await?;
     runtime.shutdown().await
 }
+
+fn assert_stale_turn(error: anyhow::Error) {
+    use nxrt_serving::driver::{DriverFailure, DriverFailureKind};
+    assert!(
+        matches!(error.downcast_ref::<DriverFailure>(), Some(failure) if failure.kind == DriverFailureKind::SessionConflict),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn chat_revision_fences_edits_streams_and_forks() -> anyhow::Result<()> {
+    use nxrt_serving::conversation::{
+        ConversationError, create_session, delete_session, fork_session, session_version,
+    };
+    let runtime = runtime().await?;
+    let id = create_session(&runtime, "", None).await?;
+    let chat = |text: &str| runtime.chat(vec![ChatMessage::user(text)]).max_tokens(2);
+    let empty = session_version(&runtime, &id).await?;
+    let first = chat("tok1")
+        .session(&id)
+        .if_version(&empty)
+        .generate()
+        .await?;
+    let receipt = first.receipt.unwrap();
+    let base = receipt.committed_version().unwrap();
+    let count = first.prompt_tokens + first.generation.result.token_ids.len();
+    assert_eq!(receipt.committed_token_count()?, count);
+    assert_eq!(session_version(&runtime, &id).await?, base);
+    assert_ne!(base, empty);
+    let child = fork_session(&runtime, &id, base.clone()).await?;
+    assert_stale_turn(
+        chat("tok2")
+            .session(&child)
+            .if_version(&base)
+            .generate()
+            .await
+            .err()
+            .unwrap(),
+    );
+    delete_session(&runtime, &child).await?;
+
+    let mut next = chat("tok1 tok2 tok3 tok4")
+        .if_version(&base)
+        .session(&id)
+        .stream()
+        .await?;
+    assert!(next.receipt().is_none());
+    while let Some(delta) = next.next().await {
+        delta?;
+    }
+    let after = next.receipt().unwrap();
+    let current = after.committed_version().unwrap();
+    assert_ne!(current, base);
+    assert_eq!(
+        after.committed_token_count()?,
+        next.prompt_tokens + next.result().unwrap().token_ids.len()
+    );
+    assert!(after.committed_token_count()? > count);
+    // This receipt belongs to its original output even after later publication.
+    assert_eq!(receipt.committed_token_count()?, count);
+    assert_eq!(receipt.committed_version().unwrap(), base);
+    assert_stale_turn(
+        chat("tok5")
+            .session(&id)
+            .if_version(&base)
+            .stream()
+            .await
+            .err()
+            .unwrap(),
+    );
+    assert_stale_turn(
+        chat("tok5")
+            .session(&id)
+            .if_version(&base)
+            .generate()
+            .await
+            .err()
+            .unwrap(),
+    );
+    assert!(matches!(
+        fork_session(&runtime, &id, base.clone()).await,
+        Err(ConversationError::Conflict(_))
+    ));
+    assert_eq!(session_version(&runtime, &id).await?, current);
+    assert!(chat("tok5").if_version(&base).generate().await.is_err());
+    let fresh = chat("tok5").generate().await?;
+    assert!(fresh.receipt.is_none());
+    let retry = chat("tok5")
+        .session(&id)
+        .if_version(&current)
+        .generate()
+        .await?;
+    assert_eq!(
+        retry.generation.result.token_ids,
+        fresh.generation.result.token_ids
+    );
+    delete_session(&runtime, &id).await?;
+    assert_eq!(after.committed_version().unwrap(), current);
+    runtime.shutdown().await
+}
+
+#[tokio::test]
+async fn chat_revision_rejects_reused_name_on_reloaded_owner() -> anyhow::Result<()> {
+    use nxrt_serving::conversation::{create_session, delete_session, session_version};
+    let original = runtime().await?;
+    let id = create_session(&original, "", None).await?;
+    let stamp = session_version(&original, &id).await?;
+    delete_session(&original, &id).await?;
+    original.shutdown().await?;
+    let replacement = runtime().await?;
+    let handle = replacement.registry.resolve("")?.unwrap();
+    let registration = handle
+        .engine
+        .register_session(&replacement.sessions, id.clone(), None, None)
+        .await?;
+    assert!(registration.evicted.is_none());
+    let now = session_version(&replacement, &id).await?;
+    assert_eq!(stamp.session_id(), now.session_id());
+    assert_ne!(stamp, now);
+    let err = replacement
+        .chat(vec![ChatMessage::user("tok1")])
+        .session(&id)
+        .if_version(&stamp)
+        .max_tokens(2)
+        .stream()
+        .await
+        .err()
+        .unwrap();
+    assert_stale_turn(err);
+    assert_eq!(session_version(&replacement, &id).await?, now);
+    delete_session(&replacement, &id).await?;
+    replacement.shutdown().await
+}

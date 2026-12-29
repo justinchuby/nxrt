@@ -25,3 +25,7 @@ See the [Axum service](examples/chat_server.rs) and [serving guide](../../docs/R
 To share committed prefixes across independent requests within an authorized
 group, run `cargo run -p nxrt-serving --example scoped_prefixes` and follow
 the [partitioning guide](../../docs/RUST_SERVING.md#partition-prefix-reuse-across-requests).
+
+To reject late tool results after a conversation edit, run
+`cargo run -p nxrt-serving --example versioned_chat` and follow
+the [versioned chat guide](../../docs/RUST_SERVING.md#resume-after-a-tool-wait).

@@ -6210,6 +6210,78 @@ fn session_tokens(body: &Value) -> u64 {
         .unwrap_or_else(|| panic!("a session response reports its token count: {body}"))
 }
 
+#[tokio::test]
+async fn chat_revision_delayed_response_keeps_its_workflow_count_after_close() -> anyhow::Result<()>
+{
+    use nxrt_serving::{
+        ChatMessage,
+        conversation::{ChatTarget, create_session, delete_session, session_version, submit_chat},
+        driver::{DriverFailure, DriverFailureKind, GenerationDelivery},
+    };
+    let scratch = tempfile::tempdir()?;
+    let state = AppState::load_with_config(
+        &workflow_session_package(&scratch),
+        Some("workflow-multi-turn".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )?;
+    let runtime = &state.runtime;
+    let handle = runtime.registry.resolve("")?.unwrap();
+    let id = create_session(runtime, "", None).await?;
+    let base = session_version(runtime, &id).await?;
+    let mut request = ChatCompletionRequest::new(vec![ChatMessage::user("hello world")]);
+    request.model = handle.id.clone();
+    request.max_completion_tokens = Some(2);
+    let turn = submit_chat(
+        runtime,
+        &handle,
+        &request,
+        ChatTarget::AtVersion(&id, &base),
+        "chatcmpl-delayed",
+        GenerationDelivery::Buffered,
+    )
+    .await?;
+    turn.generation.admission.await??;
+    // Queue a read behind this turn on its owner, leaving the response unread.
+    let placement = runtime
+        .sessions
+        .inspect_placement(&id)?
+        .unwrap()
+        .placement();
+    let original_count = handle.engine.session_token_count(placement).await?;
+    let original = session_version(runtime, &id).await?;
+    assert_ne!(base, original);
+    let delayed = runtime
+        .chat(vec![ChatMessage::user("the quick")])
+        .session(&id)
+        .if_version(&base)
+        .max_tokens(2)
+        .stream()
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(delayed.downcast_ref::<DriverFailure>(), Some(e) if e.kind == DriverFailureKind::SessionConflict),
+        "{delayed:#}"
+    );
+    let (status, body) = chat_turn(app(state.clone()), Some(&id), "the quick").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(session_tokens(&body) > original_count as u64);
+    delete_session(runtime, &id).await?;
+
+    let result = collect_generation_result(turn.generation.events).await?;
+    let receipt = turn.receipt.unwrap();
+    assert_eq!(receipt.committed_version().unwrap(), original);
+    assert_eq!(receipt.committed_token_count()?, original_count);
+    assert_eq!(
+        original_count,
+        turn.usage.prepared().unwrap().0 + result.token_ids.len()
+    );
+    Ok(())
+}
+
 /// Three turns in one session accumulate one conversation; a fourth id does not
 /// see it; deleting the session releases it.
 ///

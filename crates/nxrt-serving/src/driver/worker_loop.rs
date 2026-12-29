@@ -1605,16 +1605,14 @@ pub(super) fn run_generation(
         GenerationTarget::Request(Some(scope)) => engine.serve_in_scope(*scope, turn, callbacks),
         GenerationTarget::Session(GenerationSession {
             receipt: Some(receipt),
-            ..
+            lease,
         }) => {
-            let expected = receipt.expected();
-            let result = engine.serve_at_version(expected, turn, callbacks);
-            // A failed observation cannot undo a committed result. Never
-            // substitute the base stamp or observe again after lease release.
-            if result.is_ok()
-                && let Ok(version) = engine.session_version(expected.session_id())
-            {
-                receipt.record(version);
+            let result = match receipt.expected() {
+                Some(expected) => engine.serve_at_version(expected, turn, callbacks),
+                None => engine.serve(turn, callbacks),
+            };
+            if result.is_ok() {
+                receipt.record(engine, lease.placement().engine_session_id);
             }
             result
         }
