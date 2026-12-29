@@ -688,14 +688,18 @@ fn range_needs_value_sized_standalone(graph: &Graph, node: &Node) -> bool {
         })
 }
 
-fn packed_swish_alpha(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
+fn packed_swish(graph: &Graph, node: &Node, version: u64) -> Option<(f32, &'static str)> {
     let alpha = crate::elementwise::swish_alpha(node, version)?;
     let x = node.input_values().next()?;
     let y = node.output_values().next()?;
     let input = graph.value(x);
     let output = graph.value(y);
+    let ty = match input.dtype() {
+        DataType::Float16 => "half",
+        DataType::BFloat16 => "bfloat",
+        _ => return None,
+    };
     if !cfg!(target_endian = "little")
-        || input.dtype() != DataType::Float16
         || output.dtype() != input.dtype()
         || input.tensor_shape()? != output.tensor_shape()?
         || input
@@ -705,7 +709,7 @@ fn packed_swish_alpha(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
     {
         return None;
     }
-    Some(alpha)
+    Some((alpha, ty))
 }
 
 // Shape inference can assign unrelated symbols to temporary reshape
@@ -833,7 +837,7 @@ fn admits_source_node<'g>(
                 });
     }
     if effective.op_type == "Swish" {
-        return packed_swish_alpha(graph, effective, version).is_some()
+        return packed_swish(graph, effective, version).is_some()
             || crate::elementwise::swish_alpha(effective, version).is_some()
                 && effective
                     .input_values()
@@ -11259,7 +11263,7 @@ fn emit(
             node.is_default_domain() && node.overload.is_empty() && !node.has_runtime_artifact()
         })
         .ok_or_else(|| unsupported(node, "requires a standard ONNX operator"))?;
-    if let Some(alpha) = packed_swish_alpha(graph, node, version) {
+    if let Some((alpha, ty)) = packed_swish(graph, node, version) {
         let [x] = inputs else {
             return Err(unsupported(node, "Swish requires one operand"));
         };
@@ -11268,7 +11272,7 @@ fn emit(
             return Err(unsupported(node, "Swish requires matching packed shapes"));
         }
         let (grid, source) =
-            crate::elementary_contrib::packed_swish_source(x.shape()[3], "half", alpha.to_bits());
+            crate::elementary_contrib::packed_swish_source(x.shape()[3], ty, alpha.to_bits());
         // SAFETY: The flat grid bounds-checks each four-word slice and
         // reads and writes the same index in identically sized buffers.
         let values = unsafe {
@@ -17591,8 +17595,16 @@ fn concrete_group_swish_uses_one_shader_without_partition_rewrites() -> anyhow::
 }
 
 #[test]
-fn packed_group_requires_even_channel_groups_and_float_statistics() {
+fn packed_group_requires_even_rows_and_float_statistics() {
     for dtype in [DataType::Float16, DataType::BFloat16] {
+        // One channel per group can still fill complete packed words.
+        for (shape, accepted) in [([2, 4, 3, 2], true), ([2, 4, 3, 3], false)] {
+            let mut g = group_graph(dtype, &shape, 1e-5);
+            g.node_mut(NodeId(0))
+                .attributes_mut()
+                .insert("num_groups".into(), nxrt_ir::Attribute::Int(4));
+            assert_eq!(admits_source(&g), accepted, "{dtype:?} {shape:?}");
+        }
         let mut g = normalized_conv(dtype, false);
         assert!(admits_source(&g));
         assert!(admits_source(&normalized_conv(dtype, true)));
@@ -18159,36 +18171,46 @@ fn standalone_value_sized_range_does_not_take_shape_specialization() {
 
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
-fn metal_packed_swish_matches_intermediate_half_rounding() -> anyhow::Result<()> {
-    use half::f16;
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
-    let count = 8195;
-    let [x, y] = std::array::from_fn(|_| {
-        graph.create_value(DataType::Float16, nxrt_ir::static_shape([count]))
-    });
-    graph.add_input(x);
-    graph.add_output(y);
-    let alpha = -1.7033_f32;
-    let mut node = Node::new(NodeId(0), "Swish", vec![Some(x)], vec![y]);
-    node.attributes
-        .insert("alpha".into(), nxrt_ir::Attribute::Float(alpha));
-    graph.insert_node(node);
-    let data = (0..count)
-        .map(|i| f16::from_f32(((i % 257) as f32 - 128.) / 16.).to_bits())
-        .collect::<Vec<_>>();
-    let out = run_typed_metal(&graph, &[&data], DataType::Float16, 0xdead)?;
-    let round = |v| f16::from_f32(v).to_f32();
-    for (bits, actual) in data.into_iter().zip(out) {
-        let value = f16::from_bits(bits).to_f32();
-        let z = round(round(alpha) * value);
-        let e = (-z.abs()).exp();
-        let gate = (if z < 0. { e } else { 1. }) / (1. + e);
-        assert_eq!(
-            actual,
-            f16::from_f32(value * round(gate)).to_bits(),
-            "x={value}"
-        );
+fn metal_packed_swish_matches_intermediate_rounding() -> anyhow::Result<()> {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let encode = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        let decode = |v| {
+            if dtype == DataType::Float16 {
+                half::f16::from_bits(v).to_f32()
+            } else {
+                half::bf16::from_bits(v).to_f32()
+            }
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let count = 8195;
+        let [x, y] =
+            std::array::from_fn(|_| graph.create_value(dtype, nxrt_ir::static_shape([count])));
+        graph.add_input(x);
+        graph.add_output(y);
+        let alpha = -1.7033_f32;
+        let mut node = Node::new(NodeId(0), "Swish", vec![Some(x)], vec![y]);
+        node.attributes
+            .insert("alpha".into(), nxrt_ir::Attribute::Float(alpha));
+        graph.insert_node(node);
+        let data = (0..count)
+            .map(|i| encode(((i % 257) as f32 - 128.) / 16.))
+            .collect::<Vec<_>>();
+        let out = run_typed_metal(&graph, &[&data], dtype, 0xdead)?;
+        let round = |v| decode(encode(v));
+        for (bits, actual) in data.into_iter().zip(out) {
+            let value = decode(bits);
+            let z = round(round(alpha) * value);
+            let e = (-z.abs()).exp();
+            let gate = (if z < 0. { e } else { 1. }) / (1. + e);
+            assert_eq!(actual, encode(value * round(gate)), "{dtype:?} x={value}");
+        }
     }
     Ok(())
 }
@@ -18199,7 +18221,8 @@ fn whole_graph_swish_admission_preserves_the_typed_execution_boundary() {
     for (dtype, accepted) in [
         (DataType::Float32, true),
         (DataType::Float16, true),
-        (DataType::BFloat16, false),
+        (DataType::BFloat16, true),
+        (DataType::Int32, false),
     ] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 24);
