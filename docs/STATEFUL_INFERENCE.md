@@ -373,6 +373,24 @@ so the first output is (2 + 4 + 12) / 3 = 6. Omitting that input on
 this graph gives 2. The masked example feeds three flags
 `[false, false, true]` and gets 12.
 
+**Choose the length input.** Suppose Q has one query and the cache has
+three rows. Both K and V give the history length 3, even when a value
+has a different feature width from a key. Use the K or V edge consumed
+by this Attention node. For a fully valid history, these ONNX expressions
+give the seventh input.
+
+| Batch | INT64 length vector | Example |
+| --- | --- | --- |
+| Fixed at one | `Shape(V, start=2, end=3)` | `[3]` |
+| Variable or larger | `Expand(Shape(V, start=2, end=3), Shape(Q, start=0, end=1))` | `[3, 3]` for two lanes |
+| Padded | Supply the actual valid lengths as a graph input | `[3, 1]` if the second lane has one valid row |
+
+You can reuse the one-element V length in a mask shape
+`Concat(Shape(Q, end=3), Shape(V, start=2, end=3), axis=0)`.
+The resulting axes are batch, query heads, queries and history rows.
+Keep the expansion private so the row reader can use the original
+flags. Query axis 2 would give 1 here and hide two rows.
+
 **Check the execution path.** For this example, `reader.row_provider()`
 identifies the row kernel and `reader.has_tensor_projection()` stays
 false after the call. The private broadcast can consume the flags

@@ -93,11 +93,19 @@ fn private_broadcasts_read_only_the_original_score_row() -> anyhow::Result<()> {
 
 #[test]
 fn long_history_does_not_allocate_the_broadcast_or_selected_grid() -> anyhow::Result<()> {
-    check_long_history(false)?;
-    check_long_history(true)
+    for source in [Grid::Literal, Grid::Key, Grid::Value] {
+        check_long_history(source)?;
+    }
+    Ok(())
 }
 
-fn check_long_history(live: bool) -> anyhow::Result<()> {
+enum Grid {
+    Literal,
+    Key,
+    Value,
+}
+
+fn check_long_history(source: Grid) -> anyhow::Result<()> {
     const L: usize = 32 * 1024;
     const H: usize = 4;
     const U: usize = 16;
@@ -113,6 +121,7 @@ fn check_long_history(live: bool) -> anyhow::Result<()> {
     )?;
     let keys = g.symbol("live_keys")?;
     let mask = g.input("mask", DataType::Bool, vec![keys])?;
+    let live = !matches!(source, Grid::Literal);
     let grid = if live {
         history.broadcast_mask(&mut g.ops(), &q, &mask)?
     } else {
@@ -125,7 +134,10 @@ fn check_long_history(live: bool) -> anyhow::Result<()> {
     let bias = select(&mut g, grid)?;
     let context = history.attention(&mut g.ops(), &q, Some(&bias))?;
     g.output("context", &context)?;
-    let graph = g.finish()?;
+    let mut graph = g.finish()?;
+    if matches!(source, Grid::Value) {
+        use_value_extent(&mut graph);
+    }
     // A symbolic width must keep space for both the singleton below
     // and the full binding on the same admitted graph.
     {
@@ -300,9 +312,21 @@ fn live_readers(dtype: DataType) -> anyhow::Result<Graph> {
 }
 
 #[test]
+fn value_based_grid_survives_native_and_tensor_execution() -> anyhow::Result<()> {
+    check_live_grid(true)
+}
+
+#[test]
 fn live_grid_tracks_both_dynamic_axes_without_materializing_keys() -> anyhow::Result<()> {
+    check_live_grid(false)
+}
+
+fn check_live_grid(from_value: bool) -> anyhow::Result<()> {
     for dtype in [DataType::Bool, DataType::Float32] {
-        let graph = live_readers(dtype)?;
+        let mut graph = live_readers(dtype)?;
+        if from_value {
+            use_value_extent(&mut graph);
+        }
         let cap = 8.try_into()?;
         let counts = StoreCounts::chunks();
         let owner = KvOwner::with_store(cap, counts.observe(pool(12)?));

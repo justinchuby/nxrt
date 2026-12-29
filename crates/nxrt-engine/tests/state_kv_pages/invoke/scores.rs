@@ -304,6 +304,19 @@ fn additive_rows_borrow_the_declared_slice_and_validate_before_dispatch() -> any
     Ok(())
 }
 
+fn use_value_extent(g: &mut Graph) {
+    let read = g.nodes().values().find(|n| n.op_type == "KVRead").unwrap();
+    let key = read.outputs()[0].unwrap();
+    let value = read.outputs()[1].unwrap();
+    let shape = g
+        .nodes()
+        .iter()
+        .find(|(_, n)| n.op_type == "Shape" && n.inputs() == [Some(key)])
+        .unwrap()
+        .0;
+    g.replace_input(shape, 0, Some(value));
+}
+
 fn projected(graph: Graph, owner: KvOwner) -> anyhow::Result<InvocationSession> {
     use nxrt_ir::state::{NativeKvInput, lower_kv};
     use nxrt_session::state::TensorKvBinding;
@@ -515,9 +528,13 @@ fn compare_linear(axes: Option<[usize; 2]>, rank: usize) -> anyhow::Result<()> {
     }
     let owner = KvOwner::with_store(cap, counts.observe(pool(8)?));
     let query = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 2])?;
+    let mut via_value = graph.clone();
+    use_value_extent(&mut via_value);
     for (paged, mut s) in [
         (true, session(graph.clone(), cpu()?, &owner)?),
         (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
+        (true, session(via_value.clone(), cpu()?, &owner)?),
+        (true, projected(via_value, owner.clone())?),
         (true, projected(graph, owner)?),
     ] {
         for len in [4, 6] {

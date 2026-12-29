@@ -1567,10 +1567,12 @@ input can provide a frontier in two ways.
   on every binding, even when shapes are unchanged. Other computed lengths
   still require the original tensor operators.
 
-For a standard reader without past inputs, the following expressions
-also describe a full bank. Both dimensions must come from the **same
-K value** consumed by the reader. For K of shape `[B,Hkv,L,D]`, use
-immutable scalar indices and one-element INT64 axes.
+For a standard reader without past inputs, binding checks the batch
+axis across Q, K and V and the history axis across K and V. Derive B
+from any of these three inputs and L from either field of the observed
+version. A different version with the same declared length cannot prove
+this frontier. For K of shape `[B,Hkv,L,D]`, use immutable scalar indices
+and one-element INT64 axes.
 
 ```text
 shape   = Shape(K)
@@ -1579,6 +1581,11 @@ batch   = Unsqueeze(Gather(shape, 0), [0])   # vector [B]
 lengths = Expand(length, batch)       # B copies of L
 y       = Attention(Q, K, V, "", "", "", lengths, is_causal=1)
 ```
+
+When the key batch is statically one, `Shape(V, start=2, end=3)` or a
+vector gather of the same axis already supplies the entire length vector.
+A scalar still needs `Expand`. For a symbolic batch, keep the expansion
+even if the first invocation has only one lane.
 
 `Expand` accepts a scalar or a one-element vector as data. Its shape
 input and each `Concat` operand for a [mask grid](#broadcast-masks-in-row-plans)
@@ -5708,9 +5715,11 @@ keep [L] ───────────────────────�
   └────────────────────────────────────────────────────────────────→ row reader
 ```
 
-The query slices must cover its first three axes in order. The key
-slice must read this exact version through `KVRead`, the corresponding
-tensor key or its identity projection. GQA uses the query head count.
+The query slices must cover its first three axes in order. The last
+extent can come from axis 2 of either `KVRead` field, the corresponding
+tensor K or V, or its identity projection. Both fields must describe
+the observed version. This proof also applies to the limit of a key
+index range. GQA uses the query head count.
 Check the declared grid against the live shapes even if a dimension
 was assigned a new symbol on reload.
 

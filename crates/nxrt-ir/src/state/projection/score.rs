@@ -109,26 +109,22 @@ fn interval(g: &Graph, id: ValueId) -> Option<(ValueId, ValueId)> {
 }
 
 fn key_length(g: &Graph, limit: ValueId, state: KvSource) -> Option<()> {
-    observed_key(g, extent::scalar_length(g, limit)?, state)
+    observed_history(g, extent::scalar_length(g, limit)?, state)
 }
 
-fn observed_key(g: &Graph, key: ValueId, state: KvSource) -> Option<()> {
-    match state {
-        KvSource::Native(id) => {
-            // Native admission independently validates every KVRead.
-            let read = g.node(g.value(key).producer()?);
-            (read.domain() == DOMAIN
-                && read.op_type == "KVRead"
-                && read.inputs() == [Some(id)]
-                && read.outputs().first() == Some(&Some(key)))
-            .then_some(())
-        }
-        KvSource::Tensors([k, _]) if k == key => Some(()),
-        KvSource::Tensors([k, _]) => {
-            let alias = node(g, key, "Identity")?;
-            (alias.attributes.is_empty() && alias.inputs() == [Some(k)]).then_some(())
-        }
+fn observed_history(g: &Graph, source: ValueId, state: KvSource) -> Option<()> {
+    if extent::history_field(g, source, state) {
+        return Some(());
     }
+    // Tensor export projects a KVRead field through a private Identity.
+    let KvSource::Tensors(pair) = state else {
+        return None;
+    };
+    let alias = node(g, source, "Identity")?;
+    let [Some(field)] = alias.inputs() else {
+        return None;
+    };
+    (alias.attributes.is_empty() && pair.contains(field)).then_some(())
 }
 
 fn binary(g: &Graph, id: ValueId, op: &str, dtype: DataType) -> Option<(ValueId, ValueId)> {

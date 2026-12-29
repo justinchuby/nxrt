@@ -26,6 +26,10 @@ fn constant(g: &mut Graph, name: &str, value: i64, scalar: bool) -> ValueId {
 }
 
 fn reader(form: Form) -> Graph {
+    build_reader(form, true)
+}
+
+fn build_reader(form: Form, expand: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let [q, y] = ["q", "y"]
@@ -40,6 +44,9 @@ fn reader(form: Form) -> Graph {
         let shape = g.create_named_value("shape", DataType::Int64, static_shape([4]));
         g.insert_node(Node::new(NodeId(0), "Shape", vec![Some(k)], vec![shape]));
         for (name, axis, out) in [("seq", -2i64, len), ("outer", 0, batch)] {
+            if !expand && out == batch {
+                continue;
+            }
             let wrap = matches!(form, Form::Unsqueezed);
             let scalar = wrap || (out == len && matches!(form, Form::Scalar));
             let i = constant(&mut g, name, axis, scalar);
@@ -71,6 +78,9 @@ fn reader(form: Form) -> Graph {
         }
     } else {
         for (end, out) in [(-1, len), (-3, batch)] {
+            if !expand && out == batch {
+                continue;
+            }
             let mut n = Node::new(NodeId(0), "Shape", vec![Some(k)], vec![out]);
             if out == len {
                 n.attributes.insert("start".into(), Int(-2));
@@ -90,12 +100,17 @@ fn reader(form: Form) -> Graph {
         ));
         len = scalar;
     }
-    g.insert_node(Node::new(
-        NodeId(0),
-        "Expand",
-        vec![Some(len), Some(batch)],
-        vec![lengths],
-    ));
+    let lengths = if expand {
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(len), Some(batch)],
+            vec![lengths],
+        ));
+        lengths
+    } else {
+        len
+    };
     let mut n = Node::new(
         NodeId(0),
         "Attention",
@@ -182,8 +197,11 @@ fn reject_unproven_lengths_and_preserve_observable_extents() {
     let index = g.node(gather).inputs()[1].unwrap();
     let shape = g.node(gather).inputs()[0].unwrap();
     let mut foreign = g.clone();
-    // V has exactly the same dimensions, but it is not this K.
-    foreign.replace_input(g.value(shape).producer().unwrap(), 0, Some(b.past[1]));
+    // A matching shape on another history cannot prove this reader's length.
+    let unrelated =
+        foreign.create_named_value("other", DataType::Float32, static_shape([1, 1, 3, 2]));
+    foreign.add_input(unrelated);
+    foreign.replace_input(g.value(shape).producer().unwrap(), 0, Some(unrelated));
     assert!(recognize_kv(&foreign, &[b]).is_none());
     let mut variable = g.clone();
     variable.add_input(index);
@@ -250,6 +268,111 @@ fn one_live_extent_drives_both_lengths_and_mask() -> anyhow::Result<()> {
     let mask = Tensor::from_raw(DataType::Bool, vec![3], &[0, 0, 1])?;
     for form in [Form::Vector, Form::Unsqueezed] {
         check_pages(masked(form), Some(&mask), [12., 1.])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn full_lengths_and_mask_share_the_bound_value_extent() -> anyhow::Result<()> {
+    let mask = Tensor::from_raw(DataType::Bool, vec![3], &[0, 0, 1])?;
+    for batch_source in 0..3 {
+        let mut graph = masked(Form::Slice);
+        let attention = graph.value(graph.outputs()[0]).producer().unwrap();
+        let lengths = graph.node(attention).inputs()[6].unwrap();
+        let expand = graph.value(lengths).producer().unwrap();
+        let len = graph.node(expand).inputs()[0].unwrap();
+        let batch = graph.node(expand).inputs()[1].unwrap();
+        let length_source = graph.value(len).producer().unwrap();
+        graph.replace_input(length_source, 0, Some(graph.inputs()[2]));
+        graph.replace_input(
+            graph.value(batch).producer().unwrap(),
+            0,
+            Some(graph.inputs()[batch_source]),
+        );
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
+        let reloaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+        check_pages(reloaded, Some(&mask), [12., 1.])?;
+        // The query supplies B but cannot supply L.
+        graph.replace_input(length_source, 0, Some(graph.inputs()[0]));
+        assert!(recognize_kv(&graph, &[binding(&graph)]).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn value_length_matches_query_batch_with_distinct_widths() -> anyhow::Result<()> {
+    let mut g = reader(Form::Slice);
+    let (q, k, v, y) = (g.inputs()[0], g.inputs()[1], g.inputs()[2], g.outputs()[0]);
+    let attention = g.value(y).producer().unwrap();
+    let lengths = g.node(attention).inputs()[6].unwrap();
+    let expand = g.value(lengths).producer().unwrap();
+    let len = g.node(expand).inputs()[0].unwrap();
+    let batch = g.node(expand).inputs()[1].unwrap();
+    g.replace_input(g.value(len).producer().unwrap(), 0, Some(v));
+    g.replace_input(g.value(batch).producer().unwrap(), 0, Some(q));
+    let lanes = Dim::Symbolic(g.intern_symbol("B"));
+    for (id, dims) in [
+        (q, [1, 2, 1, 2]),
+        (k, [1, 1, 3, 2]),
+        (v, [1, 1, 3, 1]),
+        (y, [1, 2, 1, 1]),
+    ] {
+        let mut shape = static_shape(dims);
+        shape[0] = lanes;
+        g.value_mut(id).set_shape(shape);
+    }
+    g.value_mut(lengths).set_shape(vec![lanes]);
+    // Expose the original helper to exercise the tensor path and check B
+    // on each invocation. Hq, D and Dv do not determine the frontier.
+    g.add_output(lengths);
+    let b = binding(&g);
+    let mut session = open(
+        g,
+        TensorKvBinding {
+            input: "memory",
+            past: b.past,
+            present: None,
+            owner: KvOwner::dense(b.capacity),
+        },
+    )?;
+    for n in [1, 2] {
+        let history = session.initial(
+            "memory",
+            [
+                Tensor::zeros(DataType::Float32, vec![n, 1, 3, 2])?,
+                Tensor::from_f32(&[n, 1, 3, 1], &[2., 4., 12., 1., 2., 6.][..3 * n])?,
+            ],
+        )?;
+        let query = Tensor::zeros(DataType::Float32, vec![n, 2, 1, 2])?;
+        let out = session.invoke(&[("q", &query)], &[("memory", &history)])?;
+        assert_eq!(out.tensor("lengths")?.to_vec_i64(), vec![3; n]);
+        assert_eq!(out.tensor("y")?.to_vec_f32(), [6., 6., 3., 3.][..2 * n]);
+        let wrong = Tensor::zeros(DataType::Float32, vec![3 - n, 2, 1, 2])?;
+        assert!(
+            session
+                .invoke(&[("q", &wrong)], &[("memory", &history)])
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unexpanded_length_requires_a_single_lane_and_a_vector() -> anyhow::Result<()> {
+    for form in [Form::Slice, Form::Vector, Form::Scalar, Form::Unsqueezed] {
+        let mut g = build_reader(form, false);
+        if matches!(form, Form::Scalar) {
+            assert!(recognize_kv(&g, &[binding(&g)]).is_none());
+            continue;
+        }
+        check_pages(g.clone(), None, [6., 1.])?;
+        let batch = Dim::Symbolic(g.intern_symbol("B"));
+        for id in [g.inputs()[0], g.inputs()[1], g.inputs()[2], g.outputs()[0]] {
+            let mut shape = g.value(id).tensor_shape().unwrap().clone();
+            shape[0] = batch;
+            g.value_mut(id).set_shape(shape);
+        }
+        assert!(recognize_kv(&g, &[binding(&g)]).is_none());
     }
     Ok(())
 }

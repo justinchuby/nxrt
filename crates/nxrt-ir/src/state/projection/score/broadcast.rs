@@ -123,7 +123,7 @@ fn unexpand(
     (expected == kv_mask_axes(after, Dim::Static(1))?).then_some((*input, target))
 }
 
-/// Accept a partition of Shape(Q)[0..3] followed by Shape(K)[2..3].
+/// Accept a partition of Shape(Q)[0..3] followed by Shape(K or V)[2..3].
 /// A matching annotation or a same-sized sibling is insufficient.
 fn live_grid(g: &Graph, id: ValueId, query: ValueId, state: KvSource) -> Option<()> {
     let concat = derived(g, id, "Concat", DataType::Int64)?;
@@ -143,9 +143,9 @@ fn live_grid(g: &Graph, id: ValueId, query: ValueId, state: KvSource) -> Option<
         }
         next = end;
     }
-    let (key, 2, 3) = slice((*keys)?)? else {
+    let (field, 2, 3) = slice((*keys)?)? else {
         return None;
     };
     (next == 3).then_some(())?;
-    observed_key(g, key, state)
+    observed_history(g, field, state)
 }
