@@ -1521,6 +1521,21 @@ fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Resu
         let both = engine.workflow_slot_storage(&[&c, &s], left)?;
         assert_eq!(both.shared_bytes, if storage == Paged { 64 } else { 0 });
         assert_eq!(both.shared_units, if storage == Paged { 2 } else { 0 });
+        assert_eq!((first.cow_units, first.cow_bytes), (0, 0));
+        let copied = match storage {
+            Dense => (0, 0),
+            Paged => (1, 32),
+            Contiguous => (1, 80),
+        };
+        assert_eq!((both.cow_units, both.cow_bytes), copied, "{storage:?}");
+        let original = engine.workflow_slot_storage(&[&p, &c], All)?;
+        assert_eq!((original.cow_units, original.cow_bytes), (0, 0));
+        let scope = Group("history");
+        let baseline = engine.workflow_slot_storage(&[&p, &c], scope)?;
+        let combined = engine.workflow_slot_storage(&[&p, &c, &s], scope)?;
+        assert_eq!(combined.cow_bytes - baseline.cow_bytes, copied.1);
+        let isolated = engine.workflow_slot_storage(&[&s], scope)?;
+        assert_eq!((isolated.cow_units, isolated.cow_bytes), copied);
         assert_eq!(both.referenced_bytes, both.unique_bytes + both.shared_bytes);
         engine.close_session(parent)?;
         assert_eq!(engine.workflow_slot_storage(&[&c, &s], left)?, both);

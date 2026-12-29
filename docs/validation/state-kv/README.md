@@ -2338,9 +2338,19 @@ The [eight-branch test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 keeps the 32,767-row parent and all eight successors alive. The first
 writer shares the last page with the shorter parent. Seven conflicts
 copy seven pages (1,792 bytes). The nine references span 2,055 unique
-pages, of which 2,048 are shared. The test exports each branch after
-the last write to verify isolation, then releases all pages. See
+pages, of which 2,048 are shared. Compare the pool traffic with
+`StateStorageUsage::measure` across the nine pins. Both report 1,792 B
+copied. Selecting the parent and first writer reports zero. Selecting
+two divergent writers and repeating one of them reports two splits
+and 512 B. The test exports each branch after the last write to verify
+isolation, then releases all pages. See
 [how to run it](../../genai/WORKFLOW_CHECKPOINTS.md#budget-for-concurrent-branches).
+
+The [copy accounting checks](../../genai/WORKFLOW_CHECKPOINTS.md#find-the-cost-of-a-branch-write)
+also exercise indexed updates and contiguous banks. Two updates within
+one page cost 48 B. Updates across two pages cost 96 B. A contiguous
+fork of three 40 B rows copies 120 B into a 320 B bank. Tier migration
+preserves the original split count. Reusing the released page clears it.
 
 The single-history test verifies shared page counts, unchanged peak page-store bytes,
 zero migration or rollback snapshots and zero internal imports or exports.

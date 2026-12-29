@@ -139,6 +139,7 @@ impl ContiguousKvStore {
             store: self.clone(),
             data: RwLock::new(fields),
             pins: Mutex::default(),
+            cow_bytes: 0,
             _lease: lease,
         })
     }
@@ -147,6 +148,7 @@ impl ContiguousKvStore {
 type Fields = [Vec<f32>; 2];
 struct Bank {
     store: ContiguousKvStore,
+    cow_bytes: u64,
     data: RwLock<Fields>,
     // No provider calls under this lock. Pins can disappear in any order.
     pins: Mutex<BTreeMap<usize, usize>>,
@@ -440,7 +442,11 @@ impl Version {
                 * self.h.heads
                 * (self.h.key_width + self.h.value_width)
                 * size_of::<f32>();
-            store.0.copies.fetch_add(bytes as u64, Ordering::Relaxed);
+            private.cow_bytes = bytes as u64;
+            store
+                .0
+                .copies
+                .fetch_add(private.cow_bytes, Ordering::Relaxed);
         }
         Ok(Arc::new(private))
     }
@@ -451,7 +457,14 @@ impl StoredKv for Version {
         &'a self,
         units: &mut nxrt_session::state::StateStorageUnits<'a>,
     ) -> Result<()> {
-        units.record(&self.bank, 0, self.bank.store.bank_bytes(self.h)? as u64)
+        units.record(
+            &self.bank,
+            0,
+            nxrt_session::state::StateUnitBytes {
+                allocated: self.bank.store.bank_bytes(self.h)? as u64,
+                copied_on_write: self.bank.cow_bytes,
+            },
+        )
     }
 
     fn supports_exact_export(&self) -> bool {

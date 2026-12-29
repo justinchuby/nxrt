@@ -637,6 +637,10 @@ fn contiguous_branches_copy_only_the_pinned_prefix_and_reuse_retired_rows() -> a
     assert_eq!(books.used(Tier::Host), BANK);
     assert_eq!(store.fork_bytes_copied(), 0);
     let second = chunk(&mut decode, &parent, 1, -10.)?;
+    let split = second.state("next")?;
+    let usage = nxrt_session::state::StateStorageUsage::measure([&parent, split, split])?;
+    assert_eq!((usage.cow_units, usage.cow_bytes), (1, 3 * ROW));
+    assert_eq!(usage.shared_bytes, BANK);
     assert_eq!(books.used(Tier::Host), 2 * BANK);
     assert_eq!(store.fork_bytes_copied(), 3 * ROW);
     let err = chunk(&mut decode, &parent, 1, 20.)

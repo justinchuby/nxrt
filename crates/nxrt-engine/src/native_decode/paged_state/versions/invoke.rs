@@ -393,7 +393,14 @@ impl StoredKv for PagedHistory {
                 .ok_or_else(|| SessionError::UnsupportedExecutionState {
                     reason: "missing backing page, inspect a retained version".into(),
                 })?;
-            units.record(&self.store.0, u64::from(*id), page.allocated_bytes())?;
+            units.record(
+                &self.store.0,
+                u64::from(*id),
+                nxrt_session::state::StateUnitBytes {
+                    allocated: page.allocated_bytes(),
+                    copied_on_write: page.cow_bytes(),
+                },
+            )?;
         }
         Ok(())
     }

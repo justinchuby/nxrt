@@ -2458,10 +2458,29 @@ slots even in different groups. Only the selected stores participate.
 The raw graph path still takes explicit values without a workflow.
 
 A `StoredKv` implementation can opt in with `record_storage`. Report
-each reachable unit once per pin with `units.record(&pool, page_id, bytes)?`
-or `units.record(&bank, 0, bytes)?`. Use a stable shared `Arc` owner and
-fixed unit size for the borrow. Count the backing capacity of live units,
-including unused rows. Skip idle units and unrelated histories. The
+each reachable unit once per pin. Use a stable shared `Arc` owner and
+a fixed index within it. A dedicated bank can use index zero.
+
+```rust,ignore
+use nxrt_session::state::StateUnitBytes;
+
+units.record(&pool, u64::from(page_id), StateUnitBytes {
+    allocated: page.allocated_bytes(),
+    copied_on_write: page.cow_bytes(),
+})?;
+```
+
+For each live unit report the bytes copied to initialize it during a
+write conflict, or zero for ordinary allocations. All aliases must
+agree on both fields. The page pool records the actual copy payload,
+including codec scales, keeps it through migration and clears it before
+reuse. A contiguous bank records only the prefix it copied. Dense
+materialization, reconstruction from tensor output and tier transfers
+are separate operations. No global counter subtraction or event log is
+needed. See [branch attribution](../genai/WORKFLOW_CHECKPOINTS.md#find-the-cost-of-a-branch-write).
+
+Count the backing capacity of live units, including unused rows.
+Skip idle units and unrelated histories. The
 identity map lives only for this query. When a store cannot identify
 its backing, leave the default error in place so a mixed query cannot
 silently undercount. The query needs temporary space proportional to

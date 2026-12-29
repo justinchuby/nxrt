@@ -716,6 +716,7 @@ pub struct Page {
     /// Last access timestamp (for LRU eviction).
     pub last_access: u64,
     allocation_generation: u64,
+    cow_bytes: u64,
     /// Physical page storage.
     store: Box<dyn KvPageStore>,
     store_layout: PageStoreLayout,
@@ -796,6 +797,7 @@ impl Page {
             filled: 0,
             last_access: 0,
             allocation_generation: 0,
+            cow_bytes: 0,
             store: HostPageStoreFactory
                 .create(device, store_layout)
                 .expect("host store allocation is infallible"),
@@ -949,7 +951,14 @@ impl Page {
         self.store.allocated_bytes()
     }
 
+    /// Payload copied to create this live page by splitting a shared
+    /// page. Follows this allocation through tier moves. Reuse starts fresh.
+    pub fn cow_bytes(&self) -> u64 {
+        self.cow_bytes
+    }
+
     pub fn reset_storage(&mut self) {
+        self.cow_bytes = 0;
         self.filled = 0;
         self.store.reset_storage();
     }
@@ -1560,6 +1569,7 @@ impl PageTable {
         if let Some(t) = &self.telemetry.0 {
             t.note_cow(copied);
         }
+        to.cow_bytes = copied;
         to.filled = from.filled;
         if evict && let Err(err) = self.evict_lru_hot(Some(target)) {
             // Atomic copies have no checkpoint. Return the idle page clean.
@@ -3189,6 +3199,24 @@ mod migration_tests {
     }
 
     #[test]
+    fn split_bytes_follow_the_live_allocation_across_tiers_and_clear_on_reuse() {
+        let (mut table, root) = mixed_pool(2);
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let child = table.copy_for_write(root, Device::Gpu(0)).unwrap();
+        let bytes = meter.page_traffic().cow_bytes;
+        assert!(bytes > 0);
+        assert_eq!(table.pages[&root].cow_bytes(), 0);
+        assert_eq!(table.pages[&child].cow_bytes(), bytes);
+        table.migrate_page(child, Device::Cpu).unwrap();
+        assert_eq!(table.pages[&child].cow_bytes(), bytes);
+        table.free(child);
+        assert_eq!(table.allocate(Device::Cpu), Some(child));
+        assert_eq!(table.pages[&child].cow_bytes(), 0);
+        assert_eq!(meter.page_traffic().cow_bytes, bytes);
+    }
+
+    #[test]
     fn atomic_split_rejects_the_last_component_before_writing_and_retries() {
         let (mut table, source) = mixed_pool(4);
         let device = Device::Gpu(0);
@@ -3218,6 +3246,7 @@ mod migration_tests {
         assert_eq!(snapshot(&table.pages[&source]), original);
         assert_eq!(table.free_pages[&device], slots);
         assert_eq!(table.pages[&target].allocation_generation(), old_generation);
+        assert_eq!(table.pages[&target].cow_bytes(), 0);
         assert_eq!(table.clock, old_clock);
         assert_eq!(table.stats(), old_stats);
 

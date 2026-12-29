@@ -9,7 +9,7 @@ mod segments;
 mod stream;
 mod usage;
 use stream::Source;
-pub use usage::{StateStorageUnits, StateStorageUsage};
+pub use usage::{StateStorageUnits, StateStorageUsage, StateUnitBytes};
 
 /// Exact import capability for this geometry. Every store accepts a
 /// complete pair. Stored sources can export directly into a private bank
