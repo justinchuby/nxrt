@@ -62,13 +62,12 @@ pub struct Inputs {
     pub context: Option<[Value; 2]>,
     pub maps: Vec<Value>,
 }
-fn norm(op: &mut OpBuilder<'_>, x: &Value, c: usize) -> Result<Value> {
-    let ones = op.onnx("Expand", &[Input::F32(1.), Input::Ints(&[c as i64])], &[])?;
-    layer_norm_last_axis(op, x, (&ones).into(), None, 1e-6)
+fn norm(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
+    layer_norm_last_axis(op, x, Input::F32(1.), None, 1e-6)
 }
-fn spatial_norm(op: &mut OpBuilder<'_>, x: &Value, c: usize) -> Result<Value> {
+fn spatial_norm(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
     let y = op.transpose(x, &[0, 2, 3, 1])?;
-    let y = norm(op, &y, c)?;
+    let y = norm(op, &y)?;
     op.transpose(&y, &[0, 3, 1, 2])
 }
 fn resize(op: &mut OpBuilder<'_>, x: &Value, size: &[i64; 2]) -> Result<Value> {
@@ -128,11 +127,11 @@ impl Block {
     }
 }
 impl Stage {
-    fn sample(&self, op: &mut OpBuilder<'_>, x: Value, up: bool, channels: usize) -> Result<Value> {
+    fn sample(&self, op: &mut OpBuilder<'_>, x: Value, up: bool) -> Result<Value> {
         let Some(s) = &self.sampling else {
             return Ok(x);
         };
-        let mut y = spatial_norm(op, &x, channels)?;
+        let mut y = spatial_norm(op, &x)?;
         match s {
             Sampling::Strided(k) => k.strided(op, &y, up, 0, 2),
             Sampling::Project(k, size) => {
@@ -164,6 +163,11 @@ impl Stage {
             .iter()
             .map(|b| b.condition(op, times, clip))
             .collect::<Result<Vec<_>>>()?;
+        // A repeated residual block consumes the same encoder skip each time.
+        let skip = match (self.blocks.first(), skip) {
+            (Some(Block::Residual { .. }), Some(skip)) => Some(op.transpose(skip, &[0, 2, 3, 1])?),
+            _ => None,
+        };
         for repeat in 0..=self.repeats.len() {
             if repeat > 0 {
                 x = self.repeats[repeat - 1].strided(op, &x, false, 0, 1)?;
@@ -192,10 +196,9 @@ impl Stage {
                             ],
                         )?;
                         let y = op.transpose(&y, &[0, 2, 3, 1])?;
-                        let mut y = norm(op, &y, c)?;
-                        if let (0, Some(skip)) = (j, skip) {
-                            let s = op.transpose(skip, &[0, 2, 3, 1])?;
-                            y = cat(op, &y, &s, 3)?;
+                        let mut y = norm(op, &y)?;
+                        if let (0, Some(skip)) = (j, &skip) {
+                            y = cat(op, &y, skip, 3)?;
                         }
                         let y = expand.forward(op, y)?;
                         let y = Activation::GeluErf.forward(op, y)?;
@@ -220,7 +223,7 @@ impl Stage {
                         Condition::Context(mapped),
                     ) => {
                         let (rows, shape) = raster_rows(op, &x, c)?;
-                        let q = norm(op, &rows, c)?;
+                        let q = norm(op, &rows)?;
                         let mut kv = mapped.clone();
                         if *joint {
                             kv = cat(op, &q, &kv, 1)?;
@@ -262,7 +265,7 @@ impl Cascade {
             (None, None) => {}
             _ => return Err(invalid("CLIP context mismatch")),
         }
-        let clip = norm(op, &clip, d)?;
+        let clip = norm(op, &clip)?;
         let clip = Activation::Silu.forward(op, clip)?;
         let p = self.patch;
         let mut x = inputs.sample;
@@ -271,13 +274,11 @@ impl Cascade {
             x = op.transpose(&x, &[0, 1, 3, 5, 2, 4])?;
             x = op.reshape_to(&x, &[0, -1, h, w])?;
         }
-        let c = self
-            .down
-            .first()
-            .ok_or_else(|| invalid("empty cascade"))?
-            .channels;
+        if self.down.is_empty() {
+            return Err(invalid("empty cascade"));
+        }
         x = self.input.strided(op, &x, false, 0, 1)?;
-        x = spatial_norm(op, &x, c)?;
+        x = spatial_norm(op, &x)?;
         if self.maps.len() != inputs.maps.len() || self.down.len() != self.up.len() {
             return Err(invalid("cascade stage or map count mismatch"));
         }
@@ -288,25 +289,23 @@ impl Cascade {
             y = first.strided(op, &y, false, 0, 1)?;
             y = Activation::GeluErf.forward(op, y)?;
             y = last.strided(op, &y, false, 0, 1)?;
-            y = spatial_norm(op, &y, c)?;
+            y = spatial_norm(op, &y)?;
             if !before {
                 y = resize(op, &y, &[h, w])?;
             }
             x = op.add(&x, &y)?;
         }
         let mut skips = Vec::new();
-        let mut prev = c;
         for stage in &self.down {
-            x = stage.sample(op, x, false, prev)?;
+            x = stage.sample(op, x, false)?;
             x = stage.run(op, x, None, &times, &clip)?;
             skips.push(x.clone());
-            prev = stage.channels;
         }
         for (i, (stage, skip)) in self.up.iter().zip(skips.iter().rev()).enumerate() {
             x = stage.run(op, x, (i > 0).then_some(skip), &times, &clip)?;
-            x = stage.sample(op, x, true, stage.channels)?;
+            x = stage.sample(op, x, true)?;
         }
-        x = spatial_norm(op, &x, c)?;
+        x = spatial_norm(op, &x)?;
         x = self.output.strided(op, &x, false, 0, 1)?;
         if p > 1 {
             x = op.reshape_to(&x, &[0, -1, p, p, h, w])?;

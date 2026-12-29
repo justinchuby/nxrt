@@ -136,6 +136,12 @@ pub trait Module {
     fn forward(&self, op: &mut OpBuilder<'_>, inputs: Self::Inputs) -> Result<Self::Outputs>;
 }
 
+#[derive(Hash, Eq, PartialEq)]
+enum DimensionPart {
+    Edge(ValueId),
+    Literal(Vec<i64>),
+}
+
 pub struct GraphBuilder {
     graph: Graph,
     origin: Arc<()>,
@@ -145,6 +151,7 @@ pub struct GraphBuilder {
     parameters: BTreeMap<String, (TensorBinding, ValueId)>,
     constants: HashMap<u64, Vec<ValueId>>,
     shapes: HashMap<(ValueId, usize, usize), ValueId>,
+    dimension_joins: HashMap<Vec<DimensionPart>, ValueId>,
     position_casts: HashMap<(ValueId, DataType), ValueId>,
     memo_pairs: HashMap<(ValueId, Vec<u8>), (ValueId, ValueId)>,
     names: HashSet<String>,
@@ -175,6 +182,7 @@ impl GraphBuilder {
             parameters: BTreeMap::new(),
             constants: HashMap::new(),
             shapes: HashMap::new(),
+            dimension_joins: HashMap::new(),
             position_casts: HashMap::new(),
             memo_pairs: HashMap::new(),
             names: HashSet::new(),
@@ -1631,6 +1639,28 @@ impl OpBuilder<'_> {
         self.builder.shapes.insert(key, shape.id);
         Ok(shape)
     }
+
+    /// Reuse shape vectors across blocks. The order and identity of every
+    /// extent matter even when inferred symbolic dimensions happen to match.
+    pub(crate) fn concatenate_dims(&mut self, inputs: &[Input<'_>]) -> Result<Value> {
+        let mut parts = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            match input {
+                Input::Value(value) => parts.push(DimensionPart::Edge(self.builder.check(value)?)),
+                Input::Ints(dims) if dims.len() <= self.builder.limits.max_inline_bytes / 8 => {
+                    parts.push(DimensionPart::Literal(dims.to_vec()));
+                }
+                _ => return Err(invalid("shape concatenation requires dimension vectors")),
+            }
+        }
+        if let Some(&id) = self.builder.dimension_joins.get(&parts) {
+            return Ok(self.builder.handle(id));
+        }
+        let dims = self.onnx("Concat", inputs, &[("axis", Attribute::Int(0))])?;
+        self.builder.dimension_joins.insert(parts, dims.id);
+        Ok(dims)
+    }
+
     pub fn shape(&mut self, x: &Value) -> Result<Value> {
         if let Some(ty) = self.type_info(x)? {
             return self.shape_span(x, 0..ty.rank());
@@ -1955,11 +1985,17 @@ mod tests {
             &[("axis", Attribute::Int(0))],
         )?;
         let column = op.onnx("Unsqueeze", &[(&first).into(), Input::Ints(&[0])], &[])?;
-        let target = op.onnx(
-            "Concat",
-            &[(&column).into(), Input::Ints(&[3])],
-            &[("axis", Attribute::Int(0))],
-        )?;
+        let parts = [(&column).into(), Input::Ints(&[3])];
+        let target = op.concatenate_dims(&parts)?;
+        assert_eq!(target, op.concatenate_dims(&parts)?);
+        assert_ne!(
+            target,
+            op.concatenate_dims(&[Input::Ints(&[3]), (&column).into()])?
+        );
+        assert_ne!(
+            target,
+            op.concatenate_dims(&[(&column).into(), Input::Ints(&[4])])?
+        );
         let flat = op.reshape_to(&x, &[-1])?;
         let restored = op.reshape(&flat, &target)?;
         assert_eq!(
