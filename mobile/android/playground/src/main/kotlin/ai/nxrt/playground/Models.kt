@@ -48,7 +48,9 @@ private val devicePolicies = listOf(
     "CPU only" to PlacementPolicy.Require(ExecutionDevice.CPU),
     "Prefer QNN" to PlacementPolicy.Prefer(ExecutionDevice.QNN),
     "Require QNN" to PlacementPolicy.Require(ExecutionDevice.QNN)
-)
+) + if (BuildConfig.BUNDLED_DRIFT_GLES) {
+    listOf("Require Drift GLES" to PlacementPolicy.RequireDriftGles)
+} else emptyList()
 
 private const val limit = 64L * 1024 * 1024
 

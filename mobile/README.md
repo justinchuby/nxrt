@@ -461,7 +461,10 @@ The current mobile builds include Native CPU. The device names in the SDK
 express requests. They do not imply a linked provider or compatible hardware.
 The **Models** tab lets you compare automatic selection, CPU-only execution
 and preferred or required Core ML (iOS) or QNN (Android). These accelerator
-requests currently demonstrate fallback or refusal.
+requests currently demonstrate fallback or refusal. An Android build with
+[the optional Drift libraries](android/README.md#bundle-opengl-es-explicitly)
+also offers exclusive OpenGL ES execution with Host I/O. Automatic selection
+never loads that plugin.
 
 ```swift
 let model = try await Session.load(url, placement: .prefer(.coreML))
