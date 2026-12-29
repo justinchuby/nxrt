@@ -629,48 +629,141 @@ impl RegionRouting {
             pending,
         }))
     }
+}
 
+// Only port projection and submission depend on the layout. Identity ports
+// need one stack-local group, without a region map or a transfer permutation.
+enum ExternalPorts<'a> {
+    Identity(&'a mut Executor, &'a mut RegionBindings<'static>),
+    Projected {
+        routes: &'a mut RegionRouting,
+        native: &'a mut NativeRegions,
+        plan: &'a mut HostBindings<'static>,
+        lane: Option<&'a mut DeviceLane>,
+    },
+}
+
+impl SessionPlan {
     /// # Safety
-    /// Same exclusive lifetime, alias legality and completion requirements as
+    /// The caller must meet the lifetime and alias contract of
     /// InferenceSession::run_with_external_tensor_bindings.
-    pub(crate) unsafe fn run_external_host(
+    pub(crate) unsafe fn run_external(
         &mut self,
-        native: &mut NativeRegions,
         inputs: RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut DeviceLane>,
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        self.with_host_bindings(|routes, plan| {
-            for (index, binding) in external.iter_mut().enumerate() {
-                let (input, output) = binding.ports();
-                let (route, child) =
-                    routes.host_route(native, input, output, binding.dtype(), binding.shape())?;
-                route.claim(&mut plan.bound, &routes.program.graph)?;
-                let group = plan.group(route.region);
-                let regional = (
-                    route.input.map(|port| port.local.as_ref()),
-                    route.output.map(|port| port.local.as_ref()),
-                );
-                // SAFETY: the mapped ports are exclusive to this region, and the
-                // caller keeps each allocation borrowed until all loans retire.
-                let loan = unsafe { binding.loan(child, Some(regional)) }?;
-                group.loans.push(loan);
+        // Routed loans are confined to Host readers and terminal Host writers.
+        // A direct executor can instead bind private Device storage. Check the
+        // whole set before requesting even the first allocation's address.
+        if self
+            .single()
+            .is_none_or(|exec| exec.device_id().is_host_accessible())
+            && let Some(binding) = external
+                .iter()
+                .find(|binding| !binding.permits_host_access())
+        {
+            return Err(SessionError::UnsupportedModel {
+                reason: format!(
+                    "external port '{}' requires certified Host access. Use a CPU-accessible allocation or supply an ordinary tensor",
+                    binding.name()
+                ),
+            });
+        }
+        if let Some((routes, native)) = self.routed_mut() {
+            return routes.with_host_bindings(|routes, plan| {
+                let ports = ExternalPorts::Projected {
+                    routes,
+                    native,
+                    plan,
+                    lane,
+                };
+                // SAFETY: the caller holds the owners through synchronous return.
+                unsafe { ports.execute(inputs, external) }
+            });
+        }
+        self.run_identity("external tensor binding", |exec| {
+            let mut group = RegionBindings::default();
+            group.loans.reserve_exact(external.len());
+            // SAFETY: same ownership contract, with the original port names.
+            unsafe { ExternalPorts::Identity(exec, &mut group).execute(inputs, external) }
+        })
+    }
+}
+
+impl ExternalPorts<'_> {
+    /// # Safety
+    /// All owners must satisfy the session's external binding contract until
+    /// the complete invocation returns, including on failure.
+    unsafe fn execute(
+        mut self,
+        inputs: RegionInputs<'_>,
+        external: &mut [ExternalTensorBinding<'_>],
+    ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        for (index, binding) in external.iter_mut().enumerate() {
+            let (child, group, regional) = match &mut self {
+                Self::Identity(exec, group) => (&**exec, &mut **group, None),
+                Self::Projected {
+                    routes,
+                    native,
+                    plan,
+                    ..
+                } => {
+                    let (input, output) = binding.ports();
+                    let (route, child) = routes.host_route(
+                        native,
+                        input,
+                        output,
+                        binding.dtype(),
+                        binding.shape(),
+                    )?;
+                    route.claim(&mut plan.bound, &routes.program.graph)?;
+                    let names = (
+                        route.input.map(|port| port.local.as_ref()),
+                        route.output.map(|port| port.local.as_ref()),
+                    );
+                    (child, plan.group(route.region), Some(names))
+                }
+            };
+            // SAFETY: these are the same ports on their owning executor.
+            // The caller keeps the allocation borrowed across dispatch.
+            let loan = unsafe { binding.loan(child, regional) }?;
+            // Increasing caller indices can only diverge from local indices
+            // once. Materialize the permutation only for a split group.
+            if group.loans.len() != index {
+                if group.order.is_empty() {
+                    group.order.extend(0..group.loans.len());
+                }
                 group.order.push(index);
             }
-            let outputs =
-                routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))?;
-            let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
-            for group in &mut plan.groups {
-                // SAFETY: successful dispatch completed every Host region synchronously.
-                unsafe {
-                    crate::external_tensor_binding::retire_external_loans(
-                        &mut group.loans,
-                        group.order.iter().copied(),
-                        &mut stats,
-                    )
-                }?;
+            group.loans.push(loan);
+        }
+        let (outputs, groups) = match self {
+            Self::Identity(exec, group) => (
+                exec.run_with_scoped_device_bindings(inputs, &mut group.loans)?,
+                std::slice::from_mut(group),
+            ),
+            Self::Projected {
+                routes,
+                native,
+                plan,
+                lane,
+            } => (
+                routes.dispatch_bindings(native, inputs, plan, DeviceSubmission::Ordinary(lane))?,
+                plan.groups.as_mut_slice(),
+            ),
+        };
+        let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
+        for group in groups {
+            let order = &group.order;
+            assert!(order.is_empty() || order.len() == group.loans.len());
+            for (local, loan) in group.loans.drain(..).enumerate() {
+                let index = order.get(local).copied().unwrap_or(local);
+                // SAFETY: scoped execution and every projected Host writer
+                // have completed, even when all outputs were bound.
+                stats[index] = unsafe { loan.retire_completed_loan() }?;
             }
-            Ok((outputs, stats))
-        })
+        }
+        Ok((outputs, stats))
     }
 }

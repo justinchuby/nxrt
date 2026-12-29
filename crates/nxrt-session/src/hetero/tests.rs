@@ -17482,7 +17482,8 @@ fn persistent_region_groups_release_callers_and_reuse_only_capacity() {
         let after = parked(&session);
         assert_eq!(after[0], groups[0]);
         assert_eq!(after[1].0, groups[1].0);
-        assert!(after[1].1 > 0 && after[1].2 > 0);
+        assert!(after[1].1 > 0);
+        assert_eq!(after[1].2, 0, "one group needs no transfer permutation");
         if step == 1 {
             assert_eq!(after, groups);
         }
@@ -26658,6 +26659,42 @@ fn check_external_allocations(mixed: bool) {
         assert_eq!(stats, [Default::default(); 2]);
         assert_eq!(*out.0.get_mut(), expected);
     }
+
+    // Caller order B, A, B splits the first group after its leading
+    // identity index. Then reuse B alone, and finally split it again.
+    let [whole, routed] = persistent_state_sessions();
+    let mut state = if mixed { routed } else { whole };
+    let [x, past] = &inputs;
+    for separate in [true, false, true] {
+        let mut ports = vec![ExternalTensorBinding::output(
+            "present",
+            dtype,
+            &[4],
+            &mut out,
+        )];
+        if separate {
+            ports.push(ExternalTensorBinding::input("x", dtype, &[4], x));
+        }
+        ports.push(ExternalTensorBinding::input("past", dtype, &[4], past));
+        let ordinary = Tensor::from_f32(&[4], &[2.; 4]).unwrap();
+        let feeds = [("x", &ordinary)];
+        // SAFETY: both inputs are stable, disjoint from the exclusive output.
+        let (outputs, stats) = unsafe {
+            state.run_with_external_tensor_bindings(
+                RegionInputs::Tensors(if separate { &[] } else { &feeds }),
+                &mut ports,
+            )
+        }
+        .unwrap();
+        assert_eq!(stats, vec![Default::default(); ports.len()]);
+        assert!(matches!(outputs.as_slice(), [None, Some(_), None]));
+        let expected = if separate {
+            [7., -6., 12., 1.]
+        } else {
+            [9., -6., 11., 3.]
+        };
+        assert_eq!(*out.0.get_mut(), expected);
+    }
 }
 
 #[test]
@@ -26768,6 +26805,29 @@ fn check_external_loan_completion(mixed: bool) {
     let expected = session.run(&feeds).unwrap();
     let completions = syncs() - before;
     assert!(completions >= if mixed { 2 } else { 1 });
+    // Reject after creating the first loan. Its owner must be released
+    // before retry, without dispatching a kernel or publishing a write.
+    let mut rejected = Tensor::from_f32(&[4], &[77.; 4]).unwrap();
+    // SAFETY: both buffers are disjoint and exclusively held until return.
+    let error = unsafe {
+        session.run_with_external_tensor_bindings(
+            RegionInputs::Tensors(&feeds),
+            &mut [
+                ExternalTensorBinding::output_host("t2", &mut rejected),
+                ExternalTensorBinding::output_host("unknown", &mut output),
+            ],
+        )
+    }
+    .unwrap_err();
+    assert!(error.to_string().contains("unknown"), "{error}");
+    assert_eq!(rejected.to_vec_f32(), [77.; 4]);
+    assert_eq!(output.to_vec_f32(), [99.; 4]);
+    if let Some(routes) = session.exec.routing() {
+        let groups = routes.scratch_bindings.parked_groups();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].1 > 0);
+        assert_eq!(groups[0].2, 0);
+    }
     let mut run = |out: &mut Tensor| {
         // SAFETY: a separate contiguous output stays exclusive until return.
         unsafe {
@@ -26803,6 +26863,7 @@ fn check_external_loan_completion(mixed: bool) {
             completions + usize::from(recovery),
             "completed loan triggered another provider sync"
         );
+        assert_eq!(rejected.to_vec_f32(), [77.; 4]);
     }
 }
 

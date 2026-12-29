@@ -90,7 +90,7 @@ impl<'a> ExternalTensorBinding<'a> {
         matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
-    fn permits_host_access(&self) -> bool {
+    pub(crate) fn permits_host_access(&self) -> bool {
         match &self.access {
             Access::Read(owner) => owner.is_host_accessible(),
             Access::Write(owner) => owner.is_host_accessible(),
@@ -220,70 +220,6 @@ impl InferenceSession {
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
         // SAFETY: the caller keeps the owners borrowed through completion.
         unsafe { self.exec.run_external(inputs, external, None) }
-    }
-}
-
-/// Finish one region's invocation loans in caller order. Draining preserves
-/// the routed plan's capacity and keeps unwinding loans on ordinary cleanup.
-///
-/// # Safety
-/// Every use of every descriptor must have completed synchronously.
-pub(crate) unsafe fn retire_external_loans(
-    loans: &mut Vec<crate::DeviceIoBinding>,
-    order: impl ExactSizeIterator<Item = usize>,
-    stats: &mut [DeviceBindingTransferStats],
-) -> Result<()> {
-    assert_eq!(order.len(), loans.len());
-    for (index, loan) in order.zip(loans.drain(..)) {
-        // SAFETY: the caller established completion for the whole region.
-        stats[index] = unsafe { loan.retire_completed_loan() }?;
-    }
-    Ok(())
-}
-
-impl crate::session_plan::SessionPlan {
-    /// # Safety
-    /// The caller must meet the lifetime and alias contract of
-    /// InferenceSession::run_with_external_tensor_bindings.
-    pub(crate) unsafe fn run_external(
-        &mut self,
-        inputs: crate::RegionInputs<'_>,
-        external: &mut [ExternalTensorBinding<'_>],
-        lane: Option<&mut crate::hetero::DeviceLane>,
-    ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        // Routed loans are confined to Host readers and terminal Host writers.
-        // A direct executor can instead bind private Device storage. Check the
-        // whole set before requesting even the first allocation's address.
-        if self
-            .single()
-            .is_none_or(|exec| exec.device_id().is_host_accessible())
-            && let Some(binding) = external
-                .iter()
-                .find(|binding| !binding.permits_host_access())
-        {
-            return Err(crate::SessionError::UnsupportedModel {
-                reason: format!(
-                    "external port '{}' requires certified Host access. Use a CPU-accessible allocation or supply an ordinary tensor",
-                    binding.name()
-                ),
-            });
-        }
-        if let Some((routes, native)) = self.routed_mut() {
-            // SAFETY: same synchronous lifetime and caller alias contract.
-            return unsafe { routes.run_external_host(native, inputs, external, lane) };
-        }
-        self.run_identity("external tensor binding", |exec| {
-            let mut bindings = Vec::with_capacity(external.len());
-            for binding in external {
-                // SAFETY: external owners stay borrowed for the whole call.
-                bindings.push(unsafe { binding.loan(exec, None) }?);
-            }
-            let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
-            let mut stats = vec![DeviceBindingTransferStats::default(); bindings.len()];
-            // SAFETY: scoped execution synchronizes even with all outputs bound.
-            unsafe { retire_external_loans(&mut bindings, 0..stats.len(), &mut stats) }?;
-            Ok((outputs, stats))
-        })
     }
 }
 
