@@ -838,46 +838,37 @@ pub(crate) fn emit_graph_packed_float(
         // Use 1/2-byte-aligned scalar `GetHandle()` loads on Apple Silicon Metal
         // so 8-byte-aligned safetensors BF16/FP16/FP8 weights bind zero-copy
         // without violating 16-byte `int4*` vector alignment.
-        let grid = crate::region::builder::word_grid(width as usize);
-        let [gx, gy, _] = grid;
         let shader = if dtype == DataType::Float8E4M3FN {
-            format!(
-                r#"
-MAIN_FUNCTION($0) {{
-  int x = ucl::GetGlobalId<0>();
-  int y = ucl::GetGlobalId<1>();
-  if (x >= {gx} || y >= {gy}) return;
-  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
-  if (slice >= args.output.Slices()) return;
+            r#"
   device const uchar* src_ptr =
       reinterpret_cast<device const uchar*>(args.src.GetHandle());
   float4 result = float4(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {{
+  for (int lane = 0; lane < 4; ++lane) {
     int i = slice * 4 + lane;
-    if (i >= {width}) continue;
+    if (i >= args.output.Channels()) continue;
     uint bits = uint(src_ptr[i]);
     uint sign = (bits & 0x80u) << 24u;
     uint exp4 = (bits >> 3u) & 0x0fu;
     uint mant = bits & 0x07u;
     uint widened = sign;
-    if (exp4 == 15u && mant == 7u) {{
+    if (exp4 == 15u && mant == 7u) {
       widened = sign | 0x7fc00000u;
-    }} else if (exp4 != 0u) {{
+    } else if (exp4 != 0u) {
       widened = sign | ((exp4 + 120u) << 23u) | (mant << 20u);
-    }} else if (mant != 0u) {{
+    } else if (mant != 0u) {
       uint power = 121u;
-      while (mant < 8u) {{
+      while (mant < 8u) {
         mant <<= 1u;
         power -= 1u;
-      }}
+      }
       widened = sign | (power << 23u) | ((mant & 7u) << 20u);
-    }}
+    }
     result[lane] = as_type<float>(widened);
-  }}
+  }
   args.output.Write(result, 0, 0, slice);
-}}
+}
 "#
-            )
+            .to_owned()
         } else {
             let widen = if dtype == DataType::BFloat16 {
                 "as_type<float>(uint(src_ptr[i]) << 16u)"
@@ -886,25 +877,19 @@ MAIN_FUNCTION($0) {{
             };
             format!(
                 r#"
-MAIN_FUNCTION($0) {{
-  int x = ucl::GetGlobalId<0>();
-  int y = ucl::GetGlobalId<1>();
-  if (x >= {gx} || y >= {gy}) return;
-  int slice = (ucl::GetGlobalId<2>() * {gy} + y) * {gx} + x;
-  if (slice >= args.output.Slices()) return;
   device const ushort* src_ptr =
       reinterpret_cast<device const ushort*>(args.src.GetHandle());
   float4 result = float4(0.0f);
   for (int lane = 0; lane < 4; ++lane) {{
     int i = slice * 4 + lane;
-    if (i < {width}) result[lane] = {widen};
+    if (i < args.output.Channels()) result[lane] = {widen};
   }}
   args.output.Write(result, 0, 0, slice);
 }}
 "#
             )
         };
-        (grid, shader)
+        crate::packed_codecs::word_program(width as usize, &[&shader])
     } else {
         crate::region::word_cast_shader::packed(width, format, unpack)
     };

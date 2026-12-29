@@ -10,17 +10,6 @@ pub(crate) fn half_bits(port: &str, idx: &str) -> String {
 }
 
 pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3], String) {
-    let slices = (width - 1) / 4 + 1;
-    let grid_x = slices.min(1024);
-    let rows = (slices - 1) / grid_x + 1;
-    let grid_y = rows.min(1024);
-    let grid = [grid_x, grid_y, (rows - 1) / grid_y + 1];
-    let header = format!(
-        "MAIN_FUNCTION($0) {{\n  int x = ucl::GetGlobalId<0>();\n  int y = ucl::GetGlobalId<1>();\n  \
-         if (x >= {grid_x} || y >= {grid_y}) return;\n  \
-         int slice = (ucl::GetGlobalId<2>() * {grid_y} + y) * {grid_x} + x;\n  \
-         if (slice >= args.output.Slices()) return;\n"
-    );
     let code = match (unpack, format) {
         (true, WordFormat::BFloat16) => [UNPACK, UNPACK_BF16, UNPACK_END].concat(),
         (true, WordFormat::Float16) => [UNPACK, UNPACK_F16, UNPACK_END].concat(),
@@ -31,7 +20,7 @@ pub(crate) fn packed(width: i32, format: WordFormat, unpack: bool) -> ([i32; 3],
             [PACK_F8, PACK_VALUE, PACK_F8E4M3, PACK_F8_END].concat()
         }
     };
-    (grid, header + &code)
+    crate::packed_codecs::word_program(width as usize, &[&code])
 }
 
 /// Read both broadcast operands directly from their original word buffers.
@@ -62,7 +51,7 @@ pub(crate) fn packed_binary(
         }
     };
     let count = shape.output_bhwc.iter().product::<i32>();
-    let grid = super::builder::word_grid((count as usize).div_ceil(2));
+    let words = (count as usize).div_ceil(2);
     let offset = |dims: [i32; 4]| {
         if dims == shape.output_bhwc {
             "index".to_owned()
@@ -112,7 +101,7 @@ pub(crate) fn packed_binary(
             read("left", shape.left),
             read("right", shape.right)
         );
-        return Ok((grid, crate::packed_codecs::flat_program(grid, &[&body])));
+        return Ok(crate::packed_codecs::word_program(words, &[&body]));
     }
     let load = |name: &str, dims: [i32; 4]| {
         let offset = offset(dims);
@@ -130,10 +119,17 @@ pub(crate) fn packed_binary(
 "#
         )
     };
-    let source = crate::packed_codecs::flat_program(
-        grid,
+    // Only the last packed word can have an unused lane. Subtract before
+    // doubling so an odd i32::MAX element count remains representable.
+    let limit = if count % 2 == 0 {
+        "args.output.Channels() * 2"
+    } else {
+        "(args.output.Channels() - 1) * 2 + 1"
+    };
+    Ok(crate::packed_codecs::word_program(
+        words,
         &[
-            &PACK.replace("args.src.Channels()", &count.to_string()),
+            &PACK.replace("args.src.Channels()", limit),
             &load("left", shape.left),
             &load("right", shape.right),
             &PACK_VALUE.replace(
@@ -143,8 +139,7 @@ pub(crate) fn packed_binary(
             pack,
             PACK_END,
         ],
-    );
-    Ok((grid, source))
+    ))
 }
 
 // Produce one packed vector at an already-validated aligned slice. The
@@ -509,3 +504,42 @@ const PACK_F8_END: &str = r#"
   args.output.Write(result, 0, 0, slice);
 }
 "#;
+
+#[test]
+fn packed_programs_reuse_source_at_row_and_plane_boundaries() {
+    use crate::elementary_contrib::packed_swish_source;
+    let programs = |words| {
+        [
+            packed(words, WordFormat::Float16, true),
+            packed(words, WordFormat::BFloat16, false),
+            packed_swish_source(words, "half", 1f32.to_bits()),
+        ]
+    };
+    let reference = programs(1);
+    for (words, expected) in [
+        (1, [1, 1, 1]),
+        (4096, [1024, 1, 1]),
+        (4097, [1024, 2, 1]),
+        (4194304, [1024, 1024, 1]),
+        (4194305, [1024, 1024, 2]),
+    ] {
+        for ((grid, code), (_, original)) in programs(words).iter().zip(&reference) {
+            assert_eq!(*grid, expected);
+            assert_eq!(code, original);
+            assert!(code.contains("slice >= args.output.Slices()"));
+        }
+    }
+}
+
+#[test]
+fn packed_arithmetic_specializes_only_the_unused_lane_for_equal_shapes() {
+    let source = |count| {
+        let shape = crate::broadcast_shape(&[[count], [count]]).unwrap();
+        packed_binary(&shape, WordFormat::BFloat16, false, crate::ADD_CODE)
+            .unwrap()
+            .1
+    };
+    assert_eq!(source(2), source(8194));
+    assert_eq!(source(1), source(8193));
+    assert_ne!(source(8193), source(8194));
+}

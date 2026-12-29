@@ -1240,7 +1240,20 @@ const Q6K: &str = r#"
     result[lane] = (delta * ucl::Convert<float>(coefficient)) * ucl::Convert<float>(digit);
 "#;
 
+/// Dispatch one thread per output slice with a shape-independent shader.
+/// A shorter x row always has y = z = 1 and a shorter y plane has z = 1.
+/// Thus fixed pitches preserve every live index. Padded threads either
+/// exceed the pitch or fall beyond output.Slices(), even on a partial row.
+pub(crate) fn word_program(words: usize, parts: &[&str]) -> ([i32; 3], String) {
+    let edge = crate::region::builder::WORD_GRID_EDGE as i32;
+    (word_grid(words), flat_program_with_pitch(edge, edge, parts))
+}
+
 pub(super) fn flat_program([x, y, _]: [i32; 3], parts: &[&str]) -> String {
+    flat_program_with_pitch(x, y, parts)
+}
+
+fn flat_program_with_pitch(x: i32, y: i32, parts: &[&str]) -> String {
     let mut code = FLAT_START
         .to_owned()
         .replace("args.grid_x", &x.to_string())

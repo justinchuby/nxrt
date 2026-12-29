@@ -493,7 +493,6 @@ pub(super) fn packed_swish(
 }
 
 pub(super) fn packed_swish_source(words: i32, ty: &str, bits: u32) -> ([i32; 3], String) {
-    let grid = word_grid(words as usize);
     let gate = swish_body(ty, bits, "2");
     let body = format!(
         r#"
@@ -507,7 +506,7 @@ pub(super) fn packed_swish_source(words: i32, ty: &str, bits: u32) -> ([i32; 3],
 }}
 "#
     );
-    (grid, flat_program(grid, &[&body]))
+    crate::packed_codecs::word_program(words as usize, &[&body])
 }
 
 fn compile(api: &Api, geometry: &Geometry) -> Result<crate::drift::HostExecutable> {
