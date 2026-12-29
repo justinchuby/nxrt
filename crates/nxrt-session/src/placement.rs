@@ -2687,7 +2687,7 @@ impl PlacementPlanner {
         // A whole-only owner cannot donate partial work. If it has no exact
         // offer, preserve its standalone path only if it could use one.
         if !whole_program_owners.is_empty() {
-            let missing = offers.retain_exact_whole_offers(&whole_program_owners)?;
+            let missing = offers.retain_exact_whole_offers(&whole_program_owners);
             if !region_only_comparison && missing.into_iter().any(has_standalone_baseline) {
                 tracing::trace!("keeping legacy placement for incomplete whole Host offers");
                 return Ok(None);

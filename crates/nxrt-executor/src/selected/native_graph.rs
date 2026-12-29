@@ -646,8 +646,8 @@ impl NativeGraphCompiler {
         } = region;
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        if claim.node_ids.len() != graph.num_nodes()
-            || !nxrt_ep_api::source_region::SourceRegionView::new(&view).exact_source_ports(&claim)
+        if nxrt_ep_api::source_region::SourceRegionView::new(&view).classify_boundary(&claim)
+            != nxrt_ep_api::source_region::SourceBoundary::ExactWhole
         {
             return Err(EpError::KernelFailed(format!(
                 "whole Host offer from '{}' does not cover the original graph and its exact source ports. Select one closed region over the full source",

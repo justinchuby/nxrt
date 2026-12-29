@@ -5005,7 +5005,7 @@ fn check_governed_cuda_mixed_offer(
             .iter()
             .find(|claim| claim.node_ids.contains(node))
             .unwrap_or_else(|| panic!("provider discovery omitted {}", source.node(*node).op_type));
-        assert!(ports.exact_source_ports(&offer.clone().into()));
+        assert!(ports.classify_boundary(&offer.clone().into()).is_exact());
     }
     assert!(
         !proposals

@@ -1,7 +1,7 @@
 //! The [`ExecutionProvider`] trait and its supporting types.
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -1517,6 +1517,15 @@ pub enum PreparedHostRegion {
     Artifact(Box<Node>),
 }
 
+/// Membership and unique ports checked against the source. The boundary
+/// walk marks required ports in place, including repeated dependencies.
+#[derive(Debug)]
+pub(crate) struct SourceIds {
+    pub members: HashSet<NodeId>,
+    pub inputs: HashMap<ValueId, bool>,
+    pub outputs: HashMap<ValueId, bool>,
+}
+
 impl SourceRegionClaim {
     /// Project graph-backed node kernels as singleton source regions.
     pub fn from_graph_kernels(
@@ -1582,7 +1591,10 @@ impl SourceRegionClaim {
         Ok(claims)
     }
 
-    pub(crate) fn validate_source_ids(&self, graph: &Graph) -> std::result::Result<(), String> {
+    pub(crate) fn validate_source_ids(
+        &self,
+        graph: &Graph,
+    ) -> std::result::Result<SourceIds, String> {
         if self.node_ids.is_empty() {
             return Err("region has no source nodes".into());
         }
@@ -1595,14 +1607,14 @@ impl SourceRegionClaim {
                 return Err(format!("source node #{} is repeated", node.0));
             }
         }
-        for (ports, is_output) in [(&self.input_values, false), (&self.output_values, true)] {
+        let ports = |ports: &[ValueId], is_output: bool| {
             let kind = if is_output { "output" } else { "input" };
-            let mut seen = HashSet::with_capacity(ports.len());
+            let mut seen = HashMap::with_capacity(ports.len());
             for &id in ports {
                 let value = graph.try_value(id).ok_or_else(|| {
                     format!("{kind} value #{} does not exist in the source graph", id.0)
                 })?;
-                if !seen.insert(id) {
+                if seen.insert(id, false).is_some() {
                     return Err(format!("{kind} value #{} is repeated", id.0));
                 }
                 let produced_inside = value.producer().is_some_and(|node| members.contains(&node));
@@ -1615,8 +1627,13 @@ impl SourceRegionClaim {
                     return Err(format!("{kind} value #{} {expected}", id.0));
                 }
             }
-        }
-        Ok(())
+            Ok(seen)
+        };
+        Ok(SourceIds {
+            inputs: ports(&self.input_values, false)?,
+            outputs: ports(&self.output_values, true)?,
+            members,
+        })
     }
 
     /// Derive the ordered boundary of a known source node set, including
@@ -1631,23 +1648,21 @@ impl SourceRegionClaim {
         let mut outputs = Vec::new();
         let mut seen_outputs = HashSet::new();
         for &node in nodes {
-            for input in view.node_dependencies(node) {
-                if view
-                    .producer(input)
-                    .is_none_or(|producer| !contains(producer))
-                    && seen_inputs.insert(input)
-                {
-                    inputs.push(view.value_id(input));
-                }
-            }
-            for &output in view.node_outputs(node).iter().flatten() {
-                let crosses_partition = view.dependent_nodes(output).any(|user| !contains(user));
-                if (crosses_partition || view.value(output).is_graph_output())
-                    && seen_outputs.insert(output)
-                {
-                    outputs.push(view.value_id(output));
-                }
-            }
+            crate::source_region::visit_ports(
+                view,
+                node,
+                &contains,
+                |value| {
+                    if seen_inputs.insert(value) {
+                        inputs.push(value);
+                    }
+                },
+                |value| {
+                    if seen_outputs.insert(value) {
+                        outputs.push(value);
+                    }
+                },
+            );
         }
         Self {
             node_ids: nodes.iter().map(|&node| view.node_id(node)).collect(),

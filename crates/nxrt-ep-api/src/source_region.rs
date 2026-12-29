@@ -8,6 +8,56 @@ use nxrt_ir::{Graph, GraphView, Node, NodeId, NodeIndex, ValueId};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+/// Boundary of a source claim, independent of the order chosen by the EP.
+/// Closure alone does not prove that a cover can be scheduled or compiled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceBoundary {
+    /// Invalid membership, missing dependencies or an incorrect input set.
+    Incomplete,
+    /// All required ports plus additional outputs produced inside the region.
+    ExtraOutputs,
+    /// Just the required ports of a proper subset of source nodes.
+    ExactSubset,
+    /// All live source nodes and exactly their external dependencies and results.
+    ExactWhole,
+}
+
+impl SourceBoundary {
+    pub fn is_closed(self) -> bool {
+        self != Self::Incomplete
+    }
+
+    pub fn is_exact(self) -> bool {
+        matches!(self, Self::ExactSubset | Self::ExactWhole)
+    }
+}
+
+/// Use identical edge semantics when producing and checking a claim.
+/// Graph dependencies include initializer operands and lexical captures.
+pub(crate) fn visit_ports(
+    view: &GraphView<'_>,
+    node: NodeIndex,
+    contains: impl Fn(NodeIndex) -> bool,
+    mut input: impl FnMut(ValueId),
+    mut output: impl FnMut(ValueId),
+) {
+    for value in view.node_dependencies(node) {
+        if view
+            .producer(value)
+            .is_none_or(|producer| !contains(producer))
+        {
+            input(view.value_id(value));
+        }
+    }
+    for &value in view.node_outputs(node).iter().flatten() {
+        if view.value(value).is_graph_output()
+            || view.dependent_nodes(value).any(|user| !contains(user))
+        {
+            output(view.value_id(value));
+        }
+    }
+}
+
 /// A read-only view for source claims and convex partitioning.
 pub struct SourceRegionView<'view, 'graph> {
     pub(crate) view: &'view GraphView<'graph>,
@@ -485,47 +535,42 @@ impl<'view, 'graph> SourceRegionView<'view, 'graph> {
         Self { view }
     }
 
-    /// Validate the complete boundary of a source offer without changing its
-    /// ordered ports. The mixed Host executor requires initializer inputs to
-    /// remain in the extraction boundary.
-    pub fn closed_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
-        self.check_source_ports(claim, false)
-    }
-
-    /// Require exactly the ports that escape the region. Used when replacing
-    /// a region's nodes may discard internal values that have no outside use.
-    pub fn exact_source_ports(&self, claim: &crate::SourceRegionClaim) -> bool {
-        self.check_source_ports(claim, true)
-    }
-
-    fn check_source_ports(&self, claim: &crate::SourceRegionClaim, exact_outputs: bool) -> bool {
-        if claim.validate_source_ids(self.view.graph()).is_err() {
-            return false;
-        }
-        let Some(nodes) = claim
-            .node_ids
-            .iter()
-            .map(|&id| self.view.node_index(id))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
+    /// Classify one offer without changing its ordered ports or constructing a
+    /// second claim. The result applies only to this source and membership.
+    pub fn classify_boundary(&self, claim: &crate::SourceRegionClaim) -> SourceBoundary {
+        let Ok(mut ids) = claim.validate_source_ids(self.view.graph()) else {
+            return SourceBoundary::Incomplete;
         };
-        let members: HashSet<_> = nodes.iter().copied().collect();
-        let required = crate::SourceRegionClaim::from_membership(self.view, &nodes, |node| {
-            members.contains(&node)
-        });
-        let inputs: HashSet<_> = claim.input_values.iter().copied().collect();
-        let outputs: HashSet<_> = claim.output_values.iter().copied().collect();
-        inputs.len() == required.input_values.len()
-            && (!exact_outputs || outputs.len() == required.output_values.len())
-            && required
-                .input_values
-                .iter()
-                .all(|input| inputs.contains(input))
-            && required
-                .output_values
-                .iter()
-                .all(|output| outputs.contains(output))
+        for &id in &claim.node_ids {
+            let Some(node) = self.view.node_index(id) else {
+                return SourceBoundary::Incomplete;
+            };
+            visit_ports(
+                self.view,
+                node,
+                |member| ids.members.contains(&self.view.node_id(member)),
+                |input| {
+                    ids.inputs.insert(input, true);
+                },
+                |output| {
+                    ids.outputs.insert(output, true);
+                },
+            );
+            if ids.inputs.len() != claim.input_values.len()
+                || ids.outputs.len() != claim.output_values.len()
+            {
+                return SourceBoundary::Incomplete;
+            }
+        }
+        if ids.inputs.values().any(|&used| !used) {
+            SourceBoundary::Incomplete
+        } else if ids.outputs.values().any(|&used| !used) {
+            SourceBoundary::ExtraOutputs
+        } else if ids.members.len() == self.view.nodes().len() {
+            SourceBoundary::ExactWhole
+        } else {
+            SourceBoundary::ExactSubset
+        }
     }
 
     /// Check a partial cover by contracting each whole region; uncovered
@@ -1064,6 +1109,69 @@ mod convex_partition_tests {
             graph.add_output(last);
         }
         graph
+    }
+
+    #[test]
+    fn boundary_distinguishes_exact_whole_partial_and_extra_outputs() {
+        // Both roots read the same external input. Each feeds a different
+        // public output, including a repeated consumer edge.
+        let mut graph = build_dag(4, &[(0, 2), (0, 2), (1, 3)]);
+        let third = graph.node(NodeId(2)).output_values().next().unwrap();
+        graph.add_output(third);
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let view = GraphView::new(&graph, &cache);
+        let ports = SourceRegionView::new(&view);
+        let nodes: Vec<_> = view.nodes().collect();
+        let mut all = crate::SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+        all.node_ids.reverse();
+        all.output_values.reverse();
+        let ordered = all.output_values.clone();
+        assert_eq!(ports.classify_boundary(&all), SourceBoundary::ExactWhole);
+        assert_eq!(all.output_values, ordered);
+        let part =
+            crate::SourceRegionClaim::from_membership(&view, &nodes[..1], |id| id == nodes[0]);
+        assert_eq!(ports.classify_boundary(&part), SourceBoundary::ExactSubset);
+        let mut missing = part.clone();
+        missing.output_values.clear();
+        assert_eq!(
+            ports.classify_boundary(&missing),
+            SourceBoundary::Incomplete
+        );
+        all.output_values.push(part.output_values[0]);
+        let extra = ports.classify_boundary(&all);
+        assert!(extra.is_closed());
+        assert!(!extra.is_exact());
+        assert_eq!(extra, SourceBoundary::ExtraOutputs);
+        all.output_values.pop();
+        all.input_values.clear();
+        assert_eq!(ports.classify_boundary(&all), SourceBoundary::Incomplete);
+    }
+
+    #[test]
+    fn invalid_or_unused_ports_cannot_certify_whole_source_membership() {
+        let mut graph = build_dag(2, &[(0, 1)]);
+        let unused = graph.create_named_value("unused", DataType::Float32, vec![Dim::Static(1)]);
+        graph.add_input(unused);
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let view = GraphView::new(&graph, &cache);
+        let ports = SourceRegionView::new(&view);
+        let nodes: Vec<_> = view.nodes().collect();
+        let all = crate::SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+        assert_eq!(ports.classify_boundary(&all), SourceBoundary::ExactWhole);
+        let mut invalid = all.clone();
+        invalid.input_values.push(unused);
+        assert!(!ports.classify_boundary(&invalid).is_closed());
+        invalid.input_values = vec![unused];
+        assert!(!ports.classify_boundary(&invalid).is_closed());
+        invalid = all.clone();
+        invalid.node_ids[1] = invalid.node_ids[0];
+        assert!(!ports.classify_boundary(&invalid).is_closed());
+        invalid = all.clone();
+        invalid.output_values.push(all.output_values[0]);
+        assert!(!ports.classify_boundary(&invalid).is_closed());
+        invalid = all;
+        invalid.node_ids[0] = NodeId(u32::MAX);
+        assert!(!ports.classify_boundary(&invalid).is_closed());
     }
 
     #[test]

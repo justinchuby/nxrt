@@ -1019,7 +1019,7 @@ impl PluginExecutionProvider {
                 self.cpu.resource_domain(),
             )?;
             for claim in proposals.into_iter().map(SourceRegionClaim::from) {
-                if !boundary.exact_source_ports(&claim) {
+                if !boundary.classify_boundary(&claim).is_exact() {
                     return Err(EpError::KernelFailed(format!(
                         "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
                         self.name(),
@@ -1256,7 +1256,7 @@ impl PluginExecutionProvider {
                 return Ok(None);
             }
             let mut claim = SourceRegionClaim::from(candidate.clone());
-            if !partition.exact_source_ports(&claim) {
+            if !partition.classify_boundary(&claim).is_exact() {
                 return Err(EpError::KernelFailed(format!(
                     "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
                     self.name(),
@@ -1567,7 +1567,7 @@ impl PluginExecutionProvider {
                             model_path.as_deref(),
                         )?;
                         for candidate in &candidates {
-                            if !boundary.exact_source_ports(candidate) {
+                            if !boundary.classify_boundary(candidate).is_exact() {
                                 return Err(EpError::KernelFailed(format!(
                                     "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
                                     self.name(),
@@ -2226,7 +2226,10 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
             // only be reproduced on the exact boundary the provider saw.
             let cache = nxrt_ir::GraphViewCache::build(graph)?;
             let view = nxrt_ir::GraphView::new(graph, &cache);
-            if nxrt_ep_api::abi::OrtGraphView::new(&view).exact_source_ports(claim) {
+            if nxrt_ep_api::abi::OrtGraphView::new(&view)
+                .classify_boundary(claim)
+                .is_exact()
+            {
                 isolated = isolate_host_plugin_region(graph, claim)?;
                 compilation = compile(&isolated)?;
             }
@@ -2499,7 +2502,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         let overlaps_retained =
             |claim: &SourceRegionClaim| claim.node_ids.iter().any(|id| occupied.contains(id));
         for claim in offers.iter().filter(|claim| overlaps_retained(claim)) {
-            if !source.closed_source_ports(claim) {
+            if !source.classify_boundary(claim).is_closed() {
                 return Err(EpError::KernelFailed(format!(
                     "provider '{}' proposed an invalid Host region for nodes {:?} overlapping retained work; return unique source members and a complete boundary",
                     self.name(),
@@ -2511,7 +2514,7 @@ impl ExecutionProvider for PluginExecutionProvider {
 
         let offered: HashSet<_> = offers
             .iter()
-            .filter(|claim| source.closed_source_ports(claim))
+            .filter(|claim| source.classify_boundary(claim).is_closed())
             .flat_map(|claim| claim.node_ids.iter().copied())
             .collect();
         if occupied.len() + offered.len() == graph.num_nodes() {
@@ -2531,7 +2534,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             let cut = SourceRegionClaim::from(cut);
             remaining -= 1;
             for candidate in query_cut(&cut)? {
-                if !source.exact_source_ports(&candidate) {
+                if !source.classify_boundary(&candidate).is_exact() {
                     return Err(EpError::KernelFailed(format!(
                         "provider '{}' proposed an inexact source boundary for Host nodes {:?}; correct the capability callback before selecting this cover",
                         self.name(),
