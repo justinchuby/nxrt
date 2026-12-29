@@ -57,6 +57,50 @@ impl ManagedSessionOffer {
             .map(|(name, group)| (name.as_str(), *group))
     }
 
+    fn require_eligible(&self) -> anyhow::Result<()> {
+        let quote = self.quote();
+        anyhow::ensure!(
+            quote.eligible,
+            "ineligible managed handoff ({} peak Host bytes, {} ns net savings), keep the current session or replan with sufficient headroom and savings",
+            quote.peak_host_bytes,
+            quote.savings_ns
+        );
+        Ok(())
+    }
+
+    /// Generate a buffered response on the destination before committing
+    /// the move. An error leaves both original sessions current. On success
+    /// the target owns the next turn. Inspect the returned retirement status
+    /// separately, even if the response is empty.
+    ///
+    /// Supply a fresh whole-response control on the request or leave it unset.
+    /// Omit the session name or use the quoted target. No output callback can
+    /// observe the provisional turn.
+    pub fn generate(
+        self,
+        source: &mut Engine,
+        destination: &mut Engine,
+        request: crate::PipelineGenerateRequest,
+    ) -> anyhow::Result<crate::managed::HandoffGeneration> {
+        self.require_eligible()?;
+        let tokens = source.check_managed_handoff(&self.source, destination, &self.target)?;
+        let original = self.source.session_id();
+        let id = self.target.session_id();
+        let (handoff, output) = destination.generate_managed_handoff(
+            id,
+            &source.workflow,
+            &original.to_string(),
+            tokens,
+            self.estimate.transfer,
+            request,
+        )?;
+        Ok(crate::managed::HandoffGeneration {
+            output,
+            handoff,
+            retirement: source.retire_migrated_session(original, id),
+        })
+    }
+
     /// Commit this cut without running a generation step. Recheck both
     /// versions, the exact route and its storage bounds before staging.
     /// As for [Engine::handoff_managed_session_at_version], a
@@ -66,13 +110,7 @@ impl ManagedSessionOffer {
         source: &mut Engine,
         destination: &mut Engine,
     ) -> anyhow::Result<ManagedSessionHandoff> {
-        let quote = self.quote();
-        anyhow::ensure!(
-            quote.eligible,
-            "ineligible managed handoff ({} peak Host bytes, {} ns net savings), keep the current session or replan with sufficient headroom and savings",
-            quote.peak_host_bytes,
-            quote.savings_ns
-        );
+        self.require_eligible()?;
         source.install_managed_handoff(
             &self.source,
             destination,
@@ -345,7 +383,8 @@ impl Engine {
     /// the same deployment. Supply estimates for the same future workload.
     /// Includes retained outputs, padded storage and peak transfer scratch.
     /// A changing store must offer an import bound. No session is moved and
-    /// no history is exported until [ManagedSessionOffer::install].
+    /// no history is exported until [ManagedSessionOffer::install] or
+    /// [ManagedSessionOffer::generate].
     /// Pass [SwitchWorkload] to include the next direct KV appends. With
     /// a plain budget, include all writes in the execution estimate.
     pub fn quote_managed_session_handoff<'a>(

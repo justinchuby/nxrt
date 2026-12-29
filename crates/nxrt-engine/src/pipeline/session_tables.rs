@@ -331,6 +331,11 @@ impl<K: Eq + Hash, V> StagedSessionWrites<K, V> {
             scope: scope.clone(),
         }
     }
+    /// Temporarily use these funded writes as the worker's private table.
+    /// The caller keeps the allocation authority fixed for the entire turn.
+    pub(super) fn swap_table(&mut self, table: &mut SessionTable<K, V>) {
+        std::mem::swap(&mut self.table, table);
+    }
     pub(super) fn append(&mut self, mut other: Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.scope.same_scope(&other.scope),

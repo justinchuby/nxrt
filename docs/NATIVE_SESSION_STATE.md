@@ -572,7 +572,12 @@ To decide whether a move pays off, [compare generation offers](genai/WORKFLOW_CH
 with `source.quote_managed_session_handoff`. Inspect `offer.quote()` for
 the peak additional Host bytes and projected savings. `offer.install`
 rechecks the two versions and costs before staging. The next generation
-is a separate operation on the new owner. If you know the next write
+is a separate operation on the new owner. To keep both original sessions
+until the first buffered response succeeds, [commit the move with the first
+response](genai/WORKFLOW_CHECKPOINTS.md#commit-the-move-with-the-first-response)
+using `offer.generate`. Check `retirement` separately after success.
+
+If you know the next write
 size, [include a KV append forecast](genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append)
 with `SwitchWorkload`. A sibling can use the last free row before
 installation, even when neither of the two session versions changes.

@@ -399,7 +399,7 @@ if retry.quote().eligible {
 }
 ```
 
-Installation replaces the destination and closes the source **before**
+Calling `offer.install` replaces the destination and closes the source **before**
 the next generation call. If that call fails, continue recovery on the
 destination. The same [retirement exception](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines)
 as a direct handoff applies. To keep the original branch, fork it first.
@@ -408,6 +408,58 @@ as a direct handoff applies. To keep the original branch, fork it first.
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=generation_offers_bind --test_output=all --nocache_test_results
+```
+
+#### Commit the move with the first response
+
+If a peer can hold the current session but might fail on its first
+forward, use `offer.generate`. This runs one buffered request at the
+destination. The original sessions remain recoverable until the whole
+response is ready. Use `install` instead when you only need to move state
+or want to stream the next reply after the move.
+
+Use the versions, budget and estimate from the comparison above.
+`next_request` is a `GenerateRequest`. Allow enough execution headroom
+for the private tables, response, scratch and any unpriced writes.
+
+```rust
+use nxrt_engine::PipelineGenerateRequest;
+
+let offer = source.quote_managed_session_handoff(&a, &pages, &c, budget, estimate)?;
+let reply = if offer.quote().eligible {
+    let request = PipelineGenerateRequest::new(next_request);
+    let moved = offer.generate(&mut source, &mut pages, request)?;
+    // Route subsequent requests to pages / to, even if cleanup failed.
+    if let Err(error) = moved.retirement {
+        eprintln!("destination committed, source needs cleanup: {error:#}");
+    }
+    moved.output
+} else {
+    source.generate_in_session(from, next_request)?
+};
+```
+
+- Omit the request's session name or specify the quoted destination.
+  Use a fresh `GenerationControl` for whole-response cancellation.
+  No token is delivered before the move commits.
+- On `Err`, neither session was replaced. Check their current versions
+  before retrying. A stale quote can mean someone else advanced a session.
+  For a capacity error choose a larger store or stay on the original.
+- On `Ok`, the response **has already been generated**. Deliver `output`
+  once and use the destination for the next request. If `retirement`
+  failed, resolve source cleanup separately. Replaying this request
+  would advance the session twice.
+
+In the test a five-row bank can import the whole history but cannot
+append the next prompt. A failed attempt leaves the receiver empty.
+The test then retries on a larger store and checks both this reply and
+the next one against a fork that never moved.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=generation_handoff_commits_only_with_the_first_response \
+  --test_output=all --nocache_test_results
 ```
 
 #### Budget for the next KV append
