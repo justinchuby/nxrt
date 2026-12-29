@@ -130,8 +130,12 @@ fn native_indexed_scatter_expansion_preserves_committed_rows_on_later_failure() 
     );
 
     let selection = Some(&[1, 1, 0][..]);
-    let actual = tested.run_pipeline_retained(turn(&[0, 2], &[4, 5], selection)?)?;
-    let expected = control.run_pipeline_retained(turn(&[0, 2], &[4, 5], selection)?)?;
+    let actual = tested
+        .run_pipeline_retained(turn(&[0, 2], &[4, 5], selection)?)?
+        .into_tensors();
+    let expected = control
+        .run_pipeline_retained(turn(&[0, 2], &[4, 5], selection)?)?
+        .into_tensors();
     assert_eq!(
         actual["expanded_mapping"].to_vec_i64()?,
         [20, 21, 20, 21, 10, 11]
@@ -230,13 +234,9 @@ fn written_slots(cache: &[f32], row: usize) -> Vec<usize> {
 fn static_cache_writes_unequal_rows_into_one_fixed_buffer() -> anyhow::Result<()> {
     let mut engine = engine()?;
     // Row 0 starts at slot 0, row 1 at slot 3. Both take a prefill plus 2 steps.
-    let output = engine.run_pipeline_retained(request(
-        &[1, 2, 3, 4, 5, 6],
-        3,
-        &[0, 3],
-        &[true, true],
-        2,
-    )?)?;
+    let output = engine
+        .run_pipeline_retained(request(&[1, 2, 3, 4, 5, 6], 3, &[0, 3], &[true, true], 2)?)?
+        .into_tensors();
 
     assert_eq!(
         output["key_cache"].shape(),
@@ -274,7 +274,9 @@ fn static_cache_writes_unequal_rows_into_one_fixed_buffer() -> anyhow::Result<()
 #[test]
 fn static_cache_leaves_slots_below_the_cursor_untouched() -> anyhow::Result<()> {
     let mut engine = engine()?;
-    let output = engine.run_pipeline_retained(request(&[1, 2, 3], 3, &[4], &[true], 1)?)?;
+    let output = engine
+        .run_pipeline_retained(request(&[1, 2, 3], 3, &[4], &[true], 1)?)?
+        .into_tensors();
     let keys = output["key_cache"].to_vec_f32()?;
     assert_eq!(written_slots(&keys, 0), vec![4, 5]);
     assert_eq!(output["cache_lengths"].to_vec_i64()?, vec![6]);
@@ -291,25 +293,17 @@ fn static_cache_leaves_slots_below_the_cursor_untouched() -> anyhow::Result<()> 
 #[test]
 fn static_cache_freezes_inactive_rows_and_frees_their_tail() -> anyhow::Result<()> {
     let mut engine = engine()?;
-    let baseline = engine.run_pipeline_retained(request(
-        &[1, 2, 3, 4, 5, 6],
-        3,
-        &[0, 0],
-        &[true, true],
-        0,
-    )?)?;
+    let baseline = engine
+        .run_pipeline_retained(request(&[1, 2, 3, 4, 5, 6], 3, &[0, 0], &[true, true], 0)?)?
+        .into_tensors();
     let baseline_keys = baseline["key_cache"].to_vec_f32()?;
     let baseline_lengths = baseline["cache_lengths"].to_vec_i64()?;
     assert_eq!(baseline_lengths, vec![1, 1]);
 
     // Same request, but row 1 is inactive for the loop.
-    let output = engine.run_pipeline_retained(request(
-        &[1, 2, 3, 4, 5, 6],
-        3,
-        &[0, 0],
-        &[true, false],
-        3,
-    )?)?;
+    let output = engine
+        .run_pipeline_retained(request(&[1, 2, 3, 4, 5, 6], 3, &[0, 0], &[true, false], 3)?)?
+        .into_tensors();
     let keys = output["key_cache"].to_vec_f32()?;
     let lengths = output["cache_lengths"].to_vec_i64()?;
 
@@ -337,8 +331,12 @@ fn static_cache_freezes_inactive_rows_and_frees_their_tail() -> anyhow::Result<(
 #[test]
 fn static_cache_rewind_is_a_cursor_move() -> anyhow::Result<()> {
     let mut engine = engine()?;
-    let long = engine.run_pipeline_retained(request(&[4, 5, 6], 3, &[0], &[true], 4)?)?;
-    let short = engine.run_pipeline_retained(request(&[4, 5, 6], 3, &[0], &[true], 2)?)?;
+    let long = engine
+        .run_pipeline_retained(request(&[4, 5, 6], 3, &[0], &[true], 4)?)?
+        .into_tensors();
+    let short = engine
+        .run_pipeline_retained(request(&[4, 5, 6], 3, &[0], &[true], 2)?)?
+        .into_tensors();
 
     let long_keys = long["key_cache"].to_vec_f32()?;
     let short_keys = short["key_cache"].to_vec_f32()?;
@@ -363,20 +361,12 @@ fn static_cache_rewind_is_a_cursor_move() -> anyhow::Result<()> {
 #[test]
 fn static_cache_runs_are_deterministic() -> anyhow::Result<()> {
     let mut engine = engine()?;
-    let first = engine.run_pipeline_retained(request(
-        &[1, 2, 3, 4, 5, 6],
-        3,
-        &[1, 2],
-        &[true, true],
-        3,
-    )?)?;
-    let second = engine.run_pipeline_retained(request(
-        &[1, 2, 3, 4, 5, 6],
-        3,
-        &[1, 2],
-        &[true, true],
-        3,
-    )?)?;
+    let first = engine
+        .run_pipeline_retained(request(&[1, 2, 3, 4, 5, 6], 3, &[1, 2], &[true, true], 3)?)?
+        .into_tensors();
+    let second = engine
+        .run_pipeline_retained(request(&[1, 2, 3, 4, 5, 6], 3, &[1, 2], &[true, true], 3)?)?
+        .into_tensors();
     assert_eq!(
         first["key_cache"].to_vec_f32()?,
         second["key_cache"].to_vec_f32()?
@@ -475,7 +465,9 @@ fn context_ceiling_keeps_authored_fixed_cache_physical_extent_and_actual_raw_bac
         capped.effective_max_context(&GenerateOptions::default()),
         Some(16)
     );
-    let output = capped.run_pipeline_retained(request(&[1, 2, 3], 3, &[0], &[true], 2)?)?;
+    let output = capped
+        .run_pipeline_retained(request(&[1, 2, 3], 3, &[0], &[true], 2)?)?
+        .into_tensors();
     assert_eq!(output["key_cache"].shape(), [1, 64, WIDTH as i64]);
     assert_eq!(output["value_cache"].shape(), [1, 64, WIDTH as i64]);
     assert_eq!(output["key_cache"].to_vec_f32()?.len(), 64 * WIDTH);
@@ -493,7 +485,9 @@ fn context_ceiling_keeps_authored_fixed_cache_physical_extent_and_actual_raw_bac
         raw.effective_max_context(&GenerateOptions::default()),
         Some(16)
     );
-    let output = raw.run_pipeline_retained(request(&[1, 2, 3], 3, &[0], &[true], 2)?)?;
+    let output = raw
+        .run_pipeline_retained(request(&[1, 2, 3], 3, &[0], &[true], 2)?)?
+        .into_tensors();
     for name in ["key_cache", "value_cache"] {
         assert_eq!(output[name].shape(), [1, 1_048_576, WIDTH as i64]);
         let bytes = output[name].as_raw_bytes()?;

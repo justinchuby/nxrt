@@ -19,6 +19,7 @@ use nxrt_engine::Engine;
 use nxrt_engine::pipeline::speculative::{ChainedProposal, ChainedProposalOptions};
 use nxrt_engine::{
     GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, PipelineTensors,
+    RetainedWorkflowPass,
 };
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
@@ -221,7 +222,7 @@ impl ChainedFixture {
     }
 
     /// Run the package's single pass over `tokens` and return every SSA value.
-    pub fn run(&mut self, tokens: &[i64]) -> anyhow::Result<PipelineTensors> {
+    pub fn run(&mut self, tokens: &[i64]) -> anyhow::Result<RetainedWorkflowPass> {
         self.engine
             .run_pipeline_retained(verification_request(tokens, 0, self.geometry)?)
     }
@@ -285,11 +286,11 @@ impl ChainedFixture {
     /// Declared rollback state after verifying a proposal block on the prompt.
     pub fn verification_state(&mut self, block: &[i64]) -> anyhow::Result<PipelineTensors> {
         let values = self.run_block(block)?;
-        self.engine.speculative_rollback_state(&values)
+        self.engine.speculative_rollback_state(values)
     }
 
     /// Consume prompt + proposal block in one verification pass.
-    fn run_block(&mut self, block: &[i64]) -> anyhow::Result<PipelineTensors> {
+    fn run_block(&mut self, block: &[i64]) -> anyhow::Result<RetainedWorkflowPass> {
         let mut tokens = PROMPT_TOKENS.to_vec();
         tokens.extend_from_slice(block);
         self.engine
@@ -348,11 +349,11 @@ impl ChainedFixture {
             let acceptance = self
                 .engine
                 .accept_chained_proposal(&proposal, &target_tokens)?;
-            tally.accepted += acceptance.accepted;
+            tally.accepted += acceptance.materialized().len();
             if acceptance.requires_rollback() {
                 tally.rejections += 1;
-                let mut state = self.engine.speculative_rollback_state(&verified)?;
-                let length = context.len() + acceptance.committed.len();
+                let mut state = self.engine.speculative_rollback_state(verified)?;
+                let length = context.len() + acceptance.materialized().len();
                 self.engine.rollback_speculative_state(&mut state, length)?;
                 for (cell, value) in &state {
                     assert_eq!(
@@ -365,7 +366,7 @@ impl ChainedFixture {
             } else {
                 tally.full_accepts += 1;
             }
-            committed.extend_from_slice(&acceptance.committed);
+            committed.extend_from_slice(acceptance.committed());
         }
         committed.truncate(budget);
         Ok((committed, tally))
@@ -385,7 +386,7 @@ pub struct SpeculativeTally {
 
 /// The target's block-aligned tokens, one entry past the block.
 pub fn block_aligned_predictions(
-    values: &PipelineTensors,
+    values: &RetainedWorkflowPass,
     context_len: usize,
     block_len: usize,
 ) -> anyhow::Result<Vec<i64>> {

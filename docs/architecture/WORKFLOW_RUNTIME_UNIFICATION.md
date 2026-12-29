@@ -323,10 +323,12 @@ that constructs and runs a canonical workflow.
   an exact recovery mechanism from their owner.
 
   Two interpreter facts had to become explicit for this to work:
-  * `PipelineEngine::run_pipeline_retained` keeps a pass's whole SSA map, so a
-    proposal binds the proposer's borrowed read-only shared KV and masks from
-    the values the workflow itself bound. Declared package outputs are still
-    host-materialized exactly as `run_pipeline` returns them; internal values
+  * [`Engine::run_pipeline_retained`](../STATEFUL_INFERENCE.md#use-one-retained-pass-for-drafting-and-recovery)
+    seals the SSA bindings with the executing worker's identity. Drafting
+    borrows the pass. Recovery consumes the verification pass and moves its
+    declared cells. Only the confirmed inputs count toward materialized KV.
+    The correction or bonus token still needs one forward call.
+    Declared package outputs are host-materialized as in `run_pipeline`. Internal values
     stay where the backend produced them, so a native-CUDA chain keeps its carry
     and KV device-resident.
   * Island fusion elides values no later step reads, which swallowed exactly

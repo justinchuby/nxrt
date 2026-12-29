@@ -44,11 +44,17 @@ use super::execution_admission::{
     CandidateTreeExecutionMode, CandidateTreeExecutionPlan, CandidateTreeTopologyInput,
 };
 use super::workflow::WorkflowLoopHostOutcome;
-use super::{PipelineTensors, WorkflowRuntime};
+use super::{PipelineTensors, RetainedWorkflowPass, WorkflowRuntime};
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::speculative::{
     AcceptanceRule, SamplingRandomness, SpecTree, TreeSamplingInputs, verify_tree_sampling,
 };
+
+fn missing_retained_value(cell: &str, binding: &str) -> String {
+    format!(
+        "state cell '{cell}' needs final value '{binding}' missing from the retained pass, check that the workflow produces it on every verification path"
+    )
+}
 
 /// Resolve only the dense fallback. Failure here leaves other recovery
 /// mechanisms available to the same immutable workflow plan.
@@ -125,26 +131,42 @@ pub struct ChainedProposal {
 impl ChainedProposal {
     /// Draft tokens only — the block minus the target's guaranteed first token.
     pub fn drafts(&self) -> &[i64] {
-        &self.tokens[1..]
+        self.tokens.get(1..).unwrap_or_default()
     }
 }
 
-/// How a proposal block compared against the target's own tokens.
+/// A verified block always commits one more token than it materializes.
+/// That last token is the target's correction or its prediction after a
+/// fully accepted block. Neither has been run through the model yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalAcceptance {
-    /// Number of proposal-block positions the target confirmed, always >= 1:
-    /// position 0 is the target's own guaranteed token.
-    pub accepted: usize,
-    /// Index of the first rejected draft within the proposal block, if any.
-    pub rejected_at: Option<usize>,
-    /// Tokens to commit for this verification pass.
-    pub committed: Vec<i64>,
+    committed: Vec<i64>,
+    rejected: bool,
 }
 
 impl ProposalAcceptance {
-    /// Whether a draft was rejected and declared rollback state must be undone.
+    /// Tokens to append to the logical output, including the pending token.
+    pub fn committed(&self) -> &[i64] {
+        &self.committed
+    }
+
+    /// Confirmed proposal inputs represented by the verification state.
+    /// Add only this length to the starting prefix when recovering dense KV.
+    pub fn materialized(&self) -> &[i64] {
+        &self.committed[..self.committed.len() - 1]
+    }
+
+    /// Evaluate this token once when continuing from the materialized prefix.
+    pub fn pending_token(&self) -> i64 {
+        *self
+            .committed
+            .last()
+            .expect("verification always selects a target token")
+    }
+
+    /// A rejected draft requires discarding the unconfirmed verification tail.
     pub fn requires_rollback(&self) -> bool {
-        self.rejected_at.is_some()
+        self.rejected
     }
 }
 
@@ -4256,9 +4278,11 @@ impl WorkflowRuntime {
     /// recomputes the fused `concat(embed(last_token), carry)` input.
     pub fn propose_chained(
         &self,
-        run: &PipelineTensors,
+        pass: &RetainedWorkflowPass,
         options: ChainedProposalOptions,
     ) -> anyhow::Result<ChainedProposal> {
+        pass.ensure_owner(self)?;
+        let run = &pass.tensors;
         let contract = self
             .plan
             .speculative
@@ -4641,6 +4665,10 @@ impl WorkflowRuntime {
         target_tokens: &[i64],
     ) -> anyhow::Result<ProposalAcceptance> {
         anyhow::ensure!(
+            !proposal.tokens.is_empty(),
+            "cannot verify an empty proposal, supply the target's guaranteed token at position 0"
+        );
+        anyhow::ensure!(
             target_tokens.len() == proposal.tokens.len() + 1,
             "verifying a {}-token proposal block needs {} target tokens (one beyond the block), \
              found {}",
@@ -4648,16 +4676,12 @@ impl WorkflowRuntime {
             proposal.tokens.len() + 1,
             target_tokens.len()
         );
-        let mut accepted = 0;
-        let mut rejected_at = None;
-        for (position, proposed) in proposal.tokens.iter().enumerate() {
-            if target_tokens[position] == *proposed {
-                accepted += 1;
-            } else {
-                rejected_at = Some(position);
-                break;
-            }
-        }
+        let accepted = proposal
+            .tokens
+            .iter()
+            .zip(target_tokens)
+            .take_while(|(draft, target)| draft == target)
+            .count();
         anyhow::ensure!(
             accepted >= 1,
             "block position 0 must be the target's own guaranteed token, but the target says \
@@ -4665,22 +4689,15 @@ impl WorkflowRuntime {
             target_tokens[0],
             proposal.tokens[0]
         );
-        let mut committed = proposal.tokens[..accepted].to_vec();
-        committed.push(target_tokens[accepted]);
         Ok(ProposalAcceptance {
-            accepted,
-            rejected_at,
-            committed,
+            committed: target_tokens[..=accepted].to_vec(),
+            rejected: accepted < proposal.tokens.len(),
         })
     }
 
     // A retained pass can outlive a session and can be inspected after
     // other turns have run. Only its own final bindings describe that cut.
-    fn retained_state_value<'a>(
-        &self,
-        run: &'a PipelineTensors,
-        cell: &str,
-    ) -> anyhow::Result<&'a Value> {
+    fn retained_binding(&self, cell: &str) -> anyhow::Result<&str> {
         use nxrt_metadata::state_plan::StateFinalWriter;
         let Some(StateFinalWriter::Writer(writer)) = self
             .resolved_state_plan()
@@ -4691,28 +4708,46 @@ impl WorkflowRuntime {
                 "state cell '{cell}' has no unique final tensor writer, declare a writer or an explicit loop or branch result"
             );
         };
-        run.get(&writer.binding).with_context(|| format!(
-            "state cell '{cell}' needs final value '{}' from this pass, supply the complete run_pipeline_retained result",
-            writer.binding
-        ))
+        Ok(&writer.binding)
     }
 
-    /// Collect the declared rollback cells from one completed pass.
-    /// The state plan resolves both target and proposer writes. Values
-    /// remain on the device when the backend supports aliasing.
+    fn retained_state_value<'a>(
+        &self,
+        run: &'a PipelineTensors,
+        cell: &str,
+    ) -> anyhow::Result<&'a Value> {
+        let binding = self.retained_binding(cell)?;
+        run.get(binding)
+            .with_context(|| missing_retained_value(cell, binding))
+    }
+
+    /// Move the declared rollback cells out of one completed pass.
+    /// The state plan resolves both target and proposer writes.
     pub fn speculative_rollback_state(
         &self,
-        run: &PipelineTensors,
+        pass: RetainedWorkflowPass,
     ) -> anyhow::Result<PipelineTensors> {
+        pass.ensure_owner(self)?;
         let contract = self
             .plan
             .speculative
             .as_ref()
             .context("package declares no speculative contract")?;
-        let mut state = PipelineTensors::new();
+        let mut tensors = pass.into_tensors();
+        let mut state = PipelineTensors::with_capacity(contract.rollback_state.len());
+        let mut owners = std::collections::HashMap::<&str, &str>::new();
         for cell in &contract.rollback_state {
-            let value = self.retained_state_value(run, cell)?;
-            state.insert(cell.clone(), clone_value(value)?);
+            let binding = self.retained_binding(cell)?;
+            // Only a binding shared by two logical cells needs an alias or copy.
+            let value = if let Some(owner) = owners.get(binding) {
+                clone_value(&state[*owner])?
+            } else {
+                owners.insert(binding, cell);
+                tensors
+                    .remove(binding)
+                    .with_context(|| missing_retained_value(cell, binding))?
+            };
+            state.insert(cell.clone(), value);
         }
         Ok(state)
     }
@@ -5839,6 +5874,40 @@ steps:
   inputs: {}
   outputs: {logits: target.logits, hidden_states.0: target.hidden_states.0}
 "#;
+
+    #[test]
+    fn retained_state_requires_the_final_binding_even_if_the_seed_is_present() -> anyhow::Result<()>
+    {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/gemma4_chained");
+        let engine = crate::Engine::from_dir(&root, crate::EngineConfig::default())?;
+        let runtime = &engine.workflow;
+        let cell = runtime
+            .plan
+            .speculative
+            .as_ref()
+            .unwrap()
+            .rollback_state
+            .first()
+            .unwrap();
+        let binding = runtime.retained_binding(cell)?;
+        let mut tensors = PipelineTensors::new();
+        tensors.insert(cell.clone(), Value::from_slice_i64(&[1], &[1])?);
+        let error = runtime.retained_state_value(&tensors, cell).err().unwrap();
+        let pass = RetainedWorkflowPass {
+            origin: runtime.worker.publication_origin.clone(),
+            tensors,
+        };
+        let recovery = runtime.speculative_rollback_state(pass).err().unwrap();
+        for issue in [error, recovery] {
+            let message = issue.to_string();
+            assert!(
+                message.contains(binding) && message.contains(cell),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
 
     fn workflow() -> WorkflowSpec {
         serde_yaml::from_str(WORKFLOW).expect("workflow spec")

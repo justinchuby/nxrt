@@ -574,6 +574,9 @@ CASES = {
     ],
     "nxrt-engine-test-gemma4_chained_workflow": [
         "chained_recurrence_belongs_to_the_retained_pass",
+        "retained_pass_rejects_another_worker_with_identical_bindings",
+        "verification_separates_materialized_inputs_from_pending_token",
+        "rejection_rolls_declared_state_back",
         "dense_recovery_rejects_retention_and_missing_companions",
     ],
     "nxrt-engine-test-dflash_flat_block": [
@@ -593,6 +596,7 @@ CASES = {
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
     ],
     "nxrt-engine-test": [
+        "pipeline::speculative::tests::retained_state_requires_the_final_binding_even_if_the_seed_is_present",
         "managed::storage::tests::paged_import_footprint_matches_the_host_grant",
         "native_decode::paged_state::versions::invoke::tests::row_loan_rechecks_the_whole_cut_before_copying",
         "engine::session_transfer::payload::incomplete_host_checkpoint_refunds_capacity_before_retry",

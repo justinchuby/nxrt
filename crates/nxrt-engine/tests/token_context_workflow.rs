@@ -1568,7 +1568,9 @@ fn outputs(
     let mut final_tokens = Vec::new();
     let mut final_conv = Vec::new();
     for chunk in chunks {
-        let run = engine.run_pipeline_retained(request(geometry, session, chunk, position)?)?;
+        let run = engine
+            .run_pipeline_retained(request(geometry, session, chunk, position)?)?
+            .into_tensors();
         hidden.extend(run["hidden_states"].to_vec_f32()?);
         final_tokens = run["token_history"].to_vec_i64()?;
         final_conv = run["conv_history"].to_vec_f32()?;
@@ -1871,36 +1873,44 @@ fn failed_selected_turn_restores_both_histories_output_and_sibling_rows() -> any
         );
     }
 
-    let expected_retry = engine.run_pipeline_retained(request_rows(
-        geometry,
-        "expected-retry",
-        &source_tokens,
-        2,
-        Some(&[2, 0]),
-    )?)?;
-    let actual_retry = engine.run_pipeline_retained(request_rows(
-        geometry,
-        "failed-retry",
-        &source_tokens,
-        2,
-        Some(&[2, 0]),
-    )?)?;
+    let expected_retry = engine
+        .run_pipeline_retained(request_rows(
+            geometry,
+            "expected-retry",
+            &source_tokens,
+            2,
+            Some(&[2, 0]),
+        )?)?
+        .into_tensors();
+    let actual_retry = engine
+        .run_pipeline_retained(request_rows(
+            geometry,
+            "failed-retry",
+            &source_tokens,
+            2,
+            Some(&[2, 0]),
+        )?)?
+        .into_tensors();
     assert_token_context_outputs_equal(&actual_retry, &expected_retry)?;
 
-    let expected_sibling = engine.run_pipeline_retained(request_rows(
-        geometry,
-        "expected-sibling",
-        &source_tokens,
-        2,
-        Some(&[1]),
-    )?)?;
-    let actual_sibling = engine.run_pipeline_retained(request_rows(
-        geometry,
-        "failed-sibling",
-        &source_tokens,
-        2,
-        Some(&[1]),
-    )?)?;
+    let expected_sibling = engine
+        .run_pipeline_retained(request_rows(
+            geometry,
+            "expected-sibling",
+            &source_tokens,
+            2,
+            Some(&[1]),
+        )?)?
+        .into_tensors();
+    let actual_sibling = engine
+        .run_pipeline_retained(request_rows(
+            geometry,
+            "failed-sibling",
+            &source_tokens,
+            2,
+            Some(&[1]),
+        )?)?
+        .into_tensors();
     assert_token_context_outputs_equal(&actual_sibling, &expected_sibling)?;
     Ok(())
 }
@@ -1971,8 +1981,9 @@ fn semantic_session_fork_clones_token_and_convolution_histories_for_both_geometr
         let parent = engine.create_session()?;
         let parent_name = parent.to_string();
         let prefix = [5, 7];
-        let retained =
-            engine.run_pipeline_retained(request(geometry, &parent_name, &prefix, 0)?)?;
+        let retained = engine
+            .run_pipeline_retained(request(geometry, &parent_name, &prefix, 0)?)?
+            .into_tensors();
         let tokens = retained["token_history"].to_vec_i64()?;
         assert!(
             prefix.iter().all(|token| tokens.contains(token)),
@@ -2011,10 +2022,12 @@ fn semantic_session_fork_clones_token_and_convolution_histories_for_both_geometr
         let child = engine.fork_session(plan)?;
         let child_name = child.to_string();
 
-        let parent_run =
-            engine.run_pipeline_retained(request(geometry, &parent_name, &[11], prefix.len())?)?;
-        let child_run =
-            engine.run_pipeline_retained(request(geometry, &child_name, &[13], prefix.len())?)?;
+        let parent_run = engine
+            .run_pipeline_retained(request(geometry, &parent_name, &[11], prefix.len())?)?
+            .into_tensors();
+        let child_run = engine
+            .run_pipeline_retained(request(geometry, &child_name, &[13], prefix.len())?)?
+            .into_tensors();
         let mut parent_control = Engine::from_dir(&root, EngineConfig::default())?;
         let expected_parent = outputs(
             &mut parent_control,
@@ -2044,12 +2057,9 @@ fn semantic_session_fork_clones_token_and_convolution_histories_for_both_geometr
         );
 
         engine.close_session(parent)?;
-        let continued_child = engine.run_pipeline_retained(request(
-            geometry,
-            &child_name,
-            &[17],
-            prefix.len() + 1,
-        )?)?;
+        let continued_child = engine
+            .run_pipeline_retained(request(geometry, &child_name, &[17], prefix.len() + 1)?)?
+            .into_tensors();
         let mut continued_control = Engine::from_dir(&root, EngineConfig::default())?;
         let expected_continued = outputs(
             &mut continued_control,
@@ -2078,8 +2088,9 @@ fn forked_token_context_sessions_abort_retry_and_commit_independently() -> anyho
     let parent = engine.create_session()?;
     let parent_name = parent.to_string();
     let prefix = [&[3, 5][..], &[17, 19][..], &[29, 31][..]];
-    let retained =
-        engine.run_pipeline_retained(request_rows(geometry, &parent_name, &prefix, 0, None)?)?;
+    let retained = engine
+        .run_pipeline_retained(request_rows(geometry, &parent_name, &prefix, 0, None)?)?
+        .into_tensors();
     let history = retained["token_history"].to_vec_i64()?;
     assert!(
         prefix
@@ -2108,20 +2119,24 @@ fn forked_token_context_sessions_abort_retry_and_commit_independently() -> anyho
     };
     assert!(format!("{error:#}").contains("Gather"), "{error:#}");
 
-    let child_result = engine.run_pipeline_retained(request_rows(
-        geometry,
-        &child_name,
-        &source_tokens,
-        2,
-        Some(&[1]),
-    )?)?;
-    let parent_retry = engine.run_pipeline_retained(request_rows(
-        geometry,
-        &parent_name,
-        &source_tokens,
-        2,
-        Some(&[2, 0]),
-    )?)?;
+    let child_result = engine
+        .run_pipeline_retained(request_rows(
+            geometry,
+            &child_name,
+            &source_tokens,
+            2,
+            Some(&[1]),
+        )?)?
+        .into_tensors();
+    let parent_retry = engine
+        .run_pipeline_retained(request_rows(
+            geometry,
+            &parent_name,
+            &source_tokens,
+            2,
+            Some(&[2, 0]),
+        )?)?
+        .into_tensors();
 
     let mut parent_control = Engine::from_dir(&root, EngineConfig::default())?;
     parent_control.run_pipeline_retained(request_rows(
@@ -2131,13 +2146,15 @@ fn forked_token_context_sessions_abort_retry_and_commit_independently() -> anyho
         0,
         None,
     )?)?;
-    let expected_parent = parent_control.run_pipeline_retained(request_rows(
-        geometry,
-        "parent-control",
-        &source_tokens,
-        2,
-        Some(&[2, 0]),
-    )?)?;
+    let expected_parent = parent_control
+        .run_pipeline_retained(request_rows(
+            geometry,
+            "parent-control",
+            &source_tokens,
+            2,
+            Some(&[2, 0]),
+        )?)?
+        .into_tensors();
     assert_token_context_outputs_equal(&parent_retry, &expected_parent)?;
 
     let mut child_control = Engine::from_dir(&root, EngineConfig::default())?;
@@ -2148,13 +2165,15 @@ fn forked_token_context_sessions_abort_retry_and_commit_independently() -> anyho
         0,
         None,
     )?)?;
-    let expected_child = child_control.run_pipeline_retained(request_rows(
-        geometry,
-        "child-control",
-        &source_tokens,
-        2,
-        Some(&[1]),
-    )?)?;
+    let expected_child = child_control
+        .run_pipeline_retained(request_rows(
+            geometry,
+            "child-control",
+            &source_tokens,
+            2,
+            Some(&[1]),
+        )?)?
+        .into_tensors();
     assert_token_context_outputs_equal(&child_result, &expected_child)?;
     engine.close_session(parent)?;
     engine.close_session(child)?;
@@ -2174,7 +2193,9 @@ fn semantic_fork_clones_alternate_generic_feature_state() -> anyhow::Result<()> 
             Value::from_slice_i64(&[0], &[1])?,
         ))
     };
-    let retained = engine.run_pipeline_retained(generic_request(&parent_name, &[3, 5], 0)?)?;
+    let retained = engine
+        .run_pipeline_retained(generic_request(&parent_name, &[3, 5], 0)?)?
+        .into_tensors();
     assert_eq!(
         retained["generic_feature"].to_vec_i64()?,
         [2],
@@ -2188,10 +2209,12 @@ fn semantic_fork_clones_alternate_generic_feature_state() -> anyhow::Result<()> 
     }));
     let child = engine.fork_session(plan)?;
 
-    let parent_run = engine.run_pipeline_retained(generic_request(&parent_name, &[7], 2)?)?;
+    let parent_run = engine
+        .run_pipeline_retained(generic_request(&parent_name, &[7], 2)?)?
+        .into_tensors();
     let child_request = generic_request(&child.to_string(), &[11], 2)?
         .with_input("accepted_len", Value::from_slice_i64(&[0], &[1])?);
-    let child_run = engine.run_pipeline_retained(child_request)?;
+    let child_run = engine.run_pipeline_retained(child_request)?.into_tensors();
     assert_eq!(parent_run["generic_feature"].to_vec_i64()?, [3]);
     assert_eq!(child_run["generic_feature"].to_vec_i64()?, [2]);
     engine.close_session(parent)?;
@@ -2319,25 +2342,26 @@ fn executable_token_context_preserves_chunk_decode_checkpoint_and_release_semant
             "row-two-reference",
             &[&row_two_prefix],
         )?;
-        let row_zero = engine.run_pipeline_retained(request(
-            geometry,
-            "row-zero-reference",
-            source_tokens[0],
-            2,
-        )?)?;
-        let row_two = engine.run_pipeline_retained(request(
-            geometry,
-            "row-two-reference",
-            source_tokens[2],
-            2,
-        )?)?;
-        let cloned = engine.run_pipeline_retained(request_rows(
-            geometry,
-            "batched",
-            &source_tokens,
-            2,
-            Some(&[2, 2, 0]),
-        )?)?;
+        let row_zero = engine
+            .run_pipeline_retained(request(
+                geometry,
+                "row-zero-reference",
+                source_tokens[0],
+                2,
+            )?)?
+            .into_tensors();
+        let row_two = engine
+            .run_pipeline_retained(request(geometry, "row-two-reference", source_tokens[2], 2)?)?
+            .into_tensors();
+        let cloned = engine
+            .run_pipeline_retained(request_rows(
+                geometry,
+                "batched",
+                &source_tokens,
+                2,
+                Some(&[2, 2, 0]),
+            )?)?
+            .into_tensors();
         let mut expected_hidden = row_two["hidden_states"].to_vec_f32()?;
         expected_hidden.extend(row_two["hidden_states"].to_vec_f32()?);
         expected_hidden.extend(row_zero["hidden_states"].to_vec_f32()?);
@@ -2353,21 +2377,25 @@ fn executable_token_context_preserves_chunk_decode_checkpoint_and_release_semant
 
         let selected_checkpoint = engine.checkpoint_workflow_session("batched")?;
         let continuation_rows = [&[43][..], &[47][..], &[53][..]];
-        let shrunk = engine.run_pipeline_retained(request_rows(
-            geometry,
-            "batched",
-            &continuation_rows,
-            3,
-            Some(&[2, 0]),
-        )?)?;
+        let shrunk = engine
+            .run_pipeline_retained(request_rows(
+                geometry,
+                "batched",
+                &continuation_rows,
+                3,
+                Some(&[2, 0]),
+            )?)?
+            .into_tensors();
         engine.restore_workflow_session_checkpoint("batched", &selected_checkpoint)?;
-        let replayed_shrink = engine.run_pipeline_retained(request_rows(
-            geometry,
-            "batched",
-            &continuation_rows,
-            3,
-            Some(&[2, 0]),
-        )?)?;
+        let replayed_shrink = engine
+            .run_pipeline_retained(request_rows(
+                geometry,
+                "batched",
+                &continuation_rows,
+                3,
+                Some(&[2, 0]),
+            )?)?
+            .into_tensors();
         assert_close(
             &shrunk["hidden_states"].to_vec_f32()?,
             &replayed_shrink["hidden_states"].to_vec_f32()?,
@@ -2381,18 +2409,22 @@ fn executable_token_context_preserves_chunk_decode_checkpoint_and_release_semant
             &replayed_shrink["conv_history"].to_vec_f32()?,
         );
 
-        let row_zero_continued = engine.run_pipeline_retained(request(
-            geometry,
-            "row-zero-reference",
-            continuation_rows[2],
-            3,
-        )?)?;
-        let row_two_continued = engine.run_pipeline_retained(request(
-            geometry,
-            "row-two-reference",
-            continuation_rows[0],
-            3,
-        )?)?;
+        let row_zero_continued = engine
+            .run_pipeline_retained(request(
+                geometry,
+                "row-zero-reference",
+                continuation_rows[2],
+                3,
+            )?)?
+            .into_tensors();
+        let row_two_continued = engine
+            .run_pipeline_retained(request(
+                geometry,
+                "row-two-reference",
+                continuation_rows[0],
+                3,
+            )?)?
+            .into_tensors();
         let mut expected_shrunk_hidden = row_zero_continued["hidden_states"].to_vec_f32()?;
         expected_shrunk_hidden.extend(row_two_continued["hidden_states"].to_vec_f32()?);
         assert_close(
@@ -2437,17 +2469,21 @@ fn padded_rows_ignore_invalid_tokens_through_selection_restore_and_decode() -> a
         let changed_padding = [&[5, 7, 11][..], &[13, 44, 45][..], &[17, 19, 33][..]];
         let lengths = [3, 1, 2];
 
-        let padded = engine.run_pipeline_retained(request_padded_rows(
-            geometry, "padded", &original, &lengths, 0, None,
-        )?)?;
-        let changed = engine.run_pipeline_retained(request_padded_rows(
-            geometry,
-            "changed-padding",
-            &changed_padding,
-            &lengths,
-            0,
-            None,
-        )?)?;
+        let padded = engine
+            .run_pipeline_retained(request_padded_rows(
+                geometry, "padded", &original, &lengths, 0, None,
+            )?)?
+            .into_tensors();
+        let changed = engine
+            .run_pipeline_retained(request_padded_rows(
+                geometry,
+                "changed-padding",
+                &changed_padding,
+                &lengths,
+                0,
+                None,
+            )?)?
+            .into_tensors();
         assert_close(
             &padded["hidden_states"].to_vec_f32()?,
             &changed["hidden_states"].to_vec_f32()?,
@@ -2465,8 +2501,9 @@ fn padded_rows_ignore_invalid_tokens_through_selection_restore_and_decode() -> a
         for (row_index, (row, &valid_length)) in original.iter().zip(&lengths).enumerate() {
             let valid = &row[..valid_length];
             let reference_session = format!("padded-reference-{row_index}");
-            let reference =
-                engine.run_pipeline_retained(request(geometry, &reference_session, valid, 0)?)?;
+            let reference = engine
+                .run_pipeline_retained(request(geometry, &reference_session, valid, 0)?)?
+                .into_tensors();
             let token_start = row_index * geometry.context_len();
             let token_end = token_start + geometry.context_len();
             assert_eq!(
@@ -2492,23 +2529,27 @@ fn padded_rows_ignore_invalid_tokens_through_selection_restore_and_decode() -> a
         let continuation = [&[23, 90][..], &[29, 31][..], &[37, 91][..]];
         let changed_continuation = [&[23, 42][..], &[29, 31][..], &[37, 66][..]];
         let continuation_lengths = [1, 2, 1];
-        let selected = engine.run_pipeline_retained(request_padded_rows(
-            geometry,
-            "padded",
-            &continuation,
-            &continuation_lengths,
-            3,
-            Some(&[2, 0]),
-        )?)?;
+        let selected = engine
+            .run_pipeline_retained(request_padded_rows(
+                geometry,
+                "padded",
+                &continuation,
+                &continuation_lengths,
+                3,
+                Some(&[2, 0]),
+            )?)?
+            .into_tensors();
         engine.restore_workflow_session_checkpoint("padded", &checkpoint)?;
-        let selected_with_changed_padding = engine.run_pipeline_retained(request_padded_rows(
-            geometry,
-            "padded",
-            &changed_continuation,
-            &continuation_lengths,
-            3,
-            Some(&[2, 0]),
-        )?)?;
+        let selected_with_changed_padding = engine
+            .run_pipeline_retained(request_padded_rows(
+                geometry,
+                "padded",
+                &changed_continuation,
+                &continuation_lengths,
+                3,
+                Some(&[2, 0]),
+            )?)?
+            .into_tensors();
         assert_close(
             &selected["hidden_states"].to_vec_f32()?,
             &selected_with_changed_padding["hidden_states"].to_vec_f32()?,
@@ -2527,19 +2568,17 @@ fn padded_rows_ignore_invalid_tokens_through_selection_restore_and_decode() -> a
             "the row plan must compact the logical committed extents with token and state rows"
         );
 
-        let decoded = engine.run_pipeline_retained(request_rows(
-            geometry,
-            "padded",
-            &[&[43], &[47]],
-            4,
-            None,
-        )?)?;
+        let decoded = engine
+            .run_pipeline_retained(request_rows(geometry, "padded", &[&[43], &[47]], 4, None)?)?
+            .into_tensors();
         engine.run_pipeline_retained(request(geometry, "padded-reference-2", &[37], 2)?)?;
-        let row_two_reference =
-            engine.run_pipeline_retained(request(geometry, "padded-reference-2", &[43], 3)?)?;
+        let row_two_reference = engine
+            .run_pipeline_retained(request(geometry, "padded-reference-2", &[43], 3)?)?
+            .into_tensors();
         engine.run_pipeline_retained(request(geometry, "padded-reference-0", &[23], 3)?)?;
-        let row_zero_reference =
-            engine.run_pipeline_retained(request(geometry, "padded-reference-0", &[47], 4)?)?;
+        let row_zero_reference = engine
+            .run_pipeline_retained(request(geometry, "padded-reference-0", &[47], 4)?)?
+            .into_tensors();
         let mut expected_tokens = row_two_reference["token_history"].to_vec_i64()?;
         expected_tokens.extend(row_zero_reference["token_history"].to_vec_i64()?);
         assert_eq!(decoded["token_history"].to_vec_i64()?, expected_tokens);

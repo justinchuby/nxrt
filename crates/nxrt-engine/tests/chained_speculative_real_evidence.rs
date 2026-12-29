@@ -288,7 +288,7 @@ fn a_published_chained_package_decodes_what_its_target_decodes() -> anyhow::Resu
     // The seed the chain folds forward must be a value the verification pass
     // actually produces; a package naming an output nobody emits would drive a
     // chain off a zero tensor and still look like it worked.
-    let probe = composite.run(&prompt)?;
+    let probe = composite.run(&prompt)?.into_tensors();
     let seed_value = composite
         .workflow()
         .components
