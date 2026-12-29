@@ -340,7 +340,8 @@ fold a scalar scale or replicate a single FP32 kernel across output channels
 Constant and edge Pad can extend the last three axes of untiled tensors.
 
 With FP16 compute enabled, ordered float comparisons can supply private
-conditions for FP32 Where branches. Values that round to the same half may
+conditions for FP32 Where branches and Cast to FP32 masks with values
+zero or one. Values that round to the same half may
 compare equal. ReduceMin, ReduceMax, ReduceMean, ReduceSum, ReduceL2 and
 ReduceSumSquare accept omitted axes for full reduction. The first four
 also preserve the input when axes are omitted and noop_with_empty_axes is set.

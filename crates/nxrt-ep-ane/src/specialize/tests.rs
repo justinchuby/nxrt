@@ -8617,6 +8617,14 @@ fn norm_selector(kind: &str, reverse: bool) -> (Graph, ValueId) {
     let square = op(&mut g, "ReduceSumSquare", &[x], &[1, 1], &[]);
     let y = op(&mut g, "Where", &[pred, square, norm], &[1, 1], &[]);
     g.add_output(y);
+    let mask = op(
+        &mut g,
+        "Cast",
+        &[pred],
+        &[1, 1],
+        &[("to", Attribute::Int(DataType::Float32.to_onnx().into()))],
+    );
+    g.add_output(mask);
     (g, pred)
 }
 
@@ -8644,9 +8652,12 @@ fn native_norm_comparisons_preserve_ties() {
                 ([3., 4.], tie),
                 ([6., 8.], if reverse { below } else { above }),
             ] {
+                let output = run_native(norm_selector(kind, reverse).0, &[&input]);
+                assert_eq!(output[0], [expected], "{kind} {reverse} {input:?}");
+                let selected_square = matches!(expected, 25. | 100.);
                 assert_eq!(
-                    run_native(norm_selector(kind, reverse).0, &[&input])[0],
-                    [expected],
+                    output[1],
+                    [f32::from(selected_square)],
                     "{kind} {reverse} {input:?}"
                 );
             }
