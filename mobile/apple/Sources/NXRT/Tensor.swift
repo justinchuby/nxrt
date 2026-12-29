@@ -17,16 +17,51 @@ public struct Tensor: Sendable {
     self.init(dataType: 1, shape: shape, bytes: values.withUnsafeBytes { Data($0) })
   }
 
-  public func floats() throws -> [Float] {
-    let stride = MemoryLayout<Float>.stride
-    guard dataType == 1, bytes.count.isMultiple(of: stride) else {
-      throw NXRTError(
-        "Expected a float32 tensor. Received ONNX type \(dataType) and \(bytes.count) bytes.")
+  public init(int32 values: [Int32], shape: [Int64]) throws {
+    try Self.checkCount(shape, values.count)
+    self.init(dataType: 6, shape: shape, bytes: values.withUnsafeBytes { Data($0) })
+  }
+
+  public init(int64 values: [Int64], shape: [Int64]) throws {
+    try Self.checkCount(shape, values.count)
+    self.init(dataType: 7, shape: shape, bytes: values.withUnsafeBytes { Data($0) })
+  }
+
+  private static func checkCount(_ shape: [Int64], _ count: Int) throws {
+    guard shape.allSatisfy({ $0 >= 0 }) else {
+      throw NXRTError("Use concrete nonnegative tensor dimensions. Received \(shape).")
     }
-    var values = [Float](repeating: 0, count: bytes.count / stride)
+    // Divide the supplied count to avoid overflowing a shape product.
+    if count == 0 && shape.contains(0) { return }
+    var remaining = Int64(count)
+    for dimension in shape {
+      guard dimension > 0, remaining.isMultiple(of: dimension) else {
+        remaining = 0
+        break
+      }
+      remaining /= dimension
+    }
+    guard remaining == 1 else {
+      throw NXRTError("Tensor shape \(shape) does not match \(count) elements. Check the dimensions.")
+    }
+  }
+
+  private func copyValues<T: Numeric & BitwiseCopyable>(_ type: Int32, _ name: String) throws -> [T] {
+    let stride = MemoryLayout<T>.stride
+    guard dataType == type, bytes.count.isMultiple(of: stride) else {
+      throw NXRTError(
+        "Expected a \(name) tensor. Received ONNX type \(dataType) and \(bytes.count) bytes.")
+    }
+    let count = bytes.count / stride
+    try Self.checkCount(shape, count)
+    var values = [T](repeating: 0, count: count)
     _ = values.withUnsafeMutableBytes { bytes.copyBytes(to: $0) }
     return values
   }
+
+  public func floats() throws -> [Float] { try copyValues(1, "float32") }
+  public func int32s() throws -> [Int32] { try copyValues(6, "int32") }
+  public func int64s() throws -> [Int64] { try copyValues(7, "int64") }
 
   func makeValue(_ name: String) throws -> OpaquePointer {
     var value: OpaquePointer?

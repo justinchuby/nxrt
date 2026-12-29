@@ -78,6 +78,24 @@ precondition(ids == [1] && text == "hi")
 print("NXRT \(Session.runtimeVersion) Text check passed")
 #endif
 
+let integers = try await Session.load(file.deletingLastPathComponent().appendingPathComponent("integers.onnx.textproto"))
+let index = try Tensor(int32: [Int32.min], shape: [])
+for ids: [Int64] in [[Int64.min, -1, 0, Int64.max], []] {
+  let tokens = try Tensor(int64: ids, shape: [Int64(ids.count)])
+  let outputs = try await integers.run(["ids": tokens, "index": index], outputs: ["tokens", "position"])
+  let roundtrip = try outputs["tokens"]?.int64s()
+  let scalar = try outputs["position"]?.int32s()
+  precondition(roundtrip == ids && scalar == [Int32.min] && outputs["position"]?.shape == [])
+}
+await integers.close()
+for shape: [Int64] in [[0], [-1], [2], [Int64.max, Int64.max]] {
+  precondition((try? Tensor(int64: [1], shape: shape)) == nil)
+}
+precondition((try? index.int64s()) == nil)
+precondition((try? Tensor(dataType: 6, shape: [], bytes: Data([1])).int32s()) == nil)
+precondition((try? Tensor([1], shape: [2]).floats()) == nil)
+print("NXRT integer tensors passed")
+
 let archive = file.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage")
 let add = try await Session.load(archive)
 let result = try await add.run(["X": Tensor([3], shape: [1])], outputs: ["Y"])

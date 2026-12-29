@@ -29,6 +29,10 @@ class Check : Instrumentation() {
             }
             result.putString("nxrtStartup", startup(model.absolutePath))
             smoke(model.absolutePath)
+            targetContext.assets.open("integers.onnx.textproto").use { input ->
+                model.outputStream().use { input.copyTo(it) }
+            }
+            integerTensors(model.absolutePath)
             targetContext.assets.open("history.onnx.textproto").use { input ->
                 model.outputStream().use { input.copyTo(it) }
             }
@@ -86,4 +90,23 @@ private fun startup(path: String): String {
                 .put("reloadNs", reloaded - reopen).put("rerunNs", completed - reloaded).toString()
         }
     }
+}
+
+private fun integerTensors(path: String) {
+    val index = Tensor.ints(longArrayOf(), intArrayOf(Int.MIN_VALUE))
+    Session.open(path).use { session ->
+        for (ids in listOf(longArrayOf(Long.MIN_VALUE, -1, 0, Long.MAX_VALUE), longArrayOf())) {
+            val tokens = Tensor.longs(longArrayOf(ids.size.toLong()), ids)
+            val outputs = session.run(mapOf("ids" to tokens, "index" to index), listOf("tokens", "position"))
+            check(outputs.getValue("tokens").toLongArray().contentEquals(ids))
+            val position = outputs.getValue("position")
+            check(position.shape.isEmpty() && position.toIntArray().single() == Int.MIN_VALUE)
+        }
+    }
+    for (shape in listOf(longArrayOf(0), longArrayOf(-1), longArrayOf(2), longArrayOf(Long.MAX_VALUE, Long.MAX_VALUE))) {
+        check(runCatching { Tensor.longs(shape, longArrayOf(1)) }.exceptionOrNull() is IllegalArgumentException)
+    }
+    check(runCatching { index.toLongArray() }.exceptionOrNull() is IllegalArgumentException)
+    check(runCatching { Tensor(6, longArrayOf(), byteArrayOf(1)).toIntArray() }.exceptionOrNull() is IllegalArgumentException)
+    check(runCatching { Tensor(1, longArrayOf(2), ByteArray(4)).toFloatArray() }.exceptionOrNull() is IllegalArgumentException)
 }

@@ -67,6 +67,17 @@ Supply the graph's exact input and output names. Raw tensors take a numeric ONNX
 shape and little-endian bytes. Rust validates the byte length at execution. Native errors
 retain their status code and message in `NXRTError`. Returned tensors own their bytes.
 
+For token IDs and integer indices, select the type declared by the graph.
+The integer initializers check the element count before copying. Read back
+with `try tensor.int64s()` or `try tensor.int32s()`. These accessors and
+`floats()` reject incompatible types, byte lengths and dimensions.
+
+```swift
+let ids = try Tensor(int64: [101, 42, 102], shape: [1, 3])
+let index = try Tensor(int32: [0], shape: []) // scalar
+let empty = try Tensor(int64: [], shape: [1, 0])
+```
+
 Each session opens, executes and releases native handles on one worker thread. Reuse a
 session for repeated calls. One call can wait behind an active run. Further submissions fail
 until the queue has space. Swift task cancellation is checked at call boundaries. A native
