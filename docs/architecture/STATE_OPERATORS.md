@@ -2232,7 +2232,10 @@ numbering change can conservatively invalidate a checkpoint. A different
 KV owner, device or archive location alone does not. Older managed files
 require replay from trusted input.
 
-`NXRTWS02` carries one committed turn, ordered logical slots, semantic
+`NXRTWS03` distinguishes a lazy initial Engine session from a committed
+frame. Explicit `ManagedWorkflow` checkpoints always require a committed
+frame, even at turn zero, because callers may have supplied seeds.
+The committed record carries one turn, ordered logical slots, semantic
 tensor carries and output cursors. Tensor cells must be workflow-owned.
 Private groups, tensor service groups, runtime-owned cells, hidden kernel
 state and generation accounting are outside this adapter. A direct

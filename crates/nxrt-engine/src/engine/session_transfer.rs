@@ -177,7 +177,7 @@ impl Engine {
             );
             self.workflow_file_identity()?;
             let tokens = runtime::hosted_logical_len(self, id).with_context(|| {
-                format!("cannot pin missing session {id}, create and run it before transfer")
+                format!("cannot pin missing session {id}, create it before transfer")
             })?;
             let (payload, pin) = self.workflow.capture_shared_slots(
                 &id.to_string(),
@@ -289,6 +289,7 @@ impl Engine {
             &id.to_string(),
             &self.workflow,
             &original.to_string(),
+            tokens,
             max_host_bytes,
         )?;
         *count = tokens;

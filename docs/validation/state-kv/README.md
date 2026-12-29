@@ -614,6 +614,15 @@ at turn zero. In the [packaged pair](../../../crates/nxrt-engine/tests/state_kv_
 the mock device must see no seed, stage, read or offer at selection. On
 the next turn expect one extra seed only if a later turn displaced the pair.
 
+The [initial transfer test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+replaces a live destination with a newly created or reset session through
+Host, Disk, shared slots and direct handoff. Check stale versions and a
+damaged checksum before replacement. Compare the next generation and KV
+rows with a fresh run. The [serving test](../../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+forks a session onto a sibling worker before its first request and compares
+both first replies. The existing zero-token tensor workflow must still move
+its populated accumulator and both histories.
+
 The [two-program package tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/transfer.rs)
 stage a consumer forward before transferring the writer. Cancel after
 inspection, publish a local prefix without the switch, then switch and

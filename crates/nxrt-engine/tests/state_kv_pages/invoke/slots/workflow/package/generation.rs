@@ -511,6 +511,91 @@ fn shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut() -> anyhow:
 }
 
 #[test]
+fn initial_transfer_clears_a_live_destination_without_materializing_slots() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        NativeStateFilePolicy, ResourceLimit, SessionTransferLimits, SessionTransferStorage,
+        SessionVersionConflict,
+        managed::{ManagedKvStorage, PreparedWorkflowPackage},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    let mut doc = fixture(&root)?;
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(&root, &doc)?;
+    let archive = temp.path().join("generation.nxrtpackage");
+    pack(&root, &archive)?;
+    let mut config = EngineConfig {
+        managed_kv: ManagedKvStorage::Paged,
+        native_state_files: NativeStateFilePolicy::Required,
+        page_size: 2,
+        ..Default::default()
+    };
+    config.limits.disk_spill_limit = Some(ResourceLimit::Bytes(1024 * 1024));
+    let factory = PreparedWorkflowPackage::discover(&archive, None, &config)?
+        .unwrap()
+        .into_worker_factory(32.try_into()?, None)?;
+    let mut source = factory.build_worker()?;
+    let mut peer = factory.build_worker()?;
+    let from = source.create_session()?;
+    let to = peer.create_session()?;
+    let step = |e: &mut Engine, id| e.generate_in_session(id, input("unused").request);
+    let rows = |e: &Engine, id: nxrt_engine::SessionId| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id.to_string(), "left")?
+            .map(|t| t.to_vec_f32()))
+    };
+    let stale = peer.session_version(to)?;
+    let expected = step(&mut peer, to)?.token_ids;
+    let first = rows(&peer, to)?;
+    for storage in [
+        SessionTransferStorage::Host,
+        SessionTransferStorage::Disk,
+        SessionTransferStorage::SharedSlots,
+    ] {
+        let (cut, stamp) = source.capture_session_transfer(
+            from,
+            SessionTransferLimits {
+                storage,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(cut.pinned_slot_bytes(), 0);
+        assert_eq!(cut.storage(), storage);
+        let old = peer.observe_session_revision(to)?;
+        assert!(
+            cut.restore_at_version(&mut peer, &stale)
+                .unwrap_err()
+                .is::<SessionVersionConflict>()
+        );
+        assert!(old.is_current());
+        assert_eq!(rows(&peer, to)?, first);
+        let current = peer.session_version(to)?;
+        let restored = cut.restore_at_version(&mut peer, &current)?;
+        assert_eq!(restored.logical_tokens, 0);
+        assert_eq!(peer.session_token_count(to)?, 0);
+        assert!(stamp.is_current() && !old.is_current());
+        assert!(rows(&peer, to).is_err());
+        assert_eq!(step(&mut peer, to)?.token_ids, expected);
+        assert_eq!(rows(&peer, to)?, first);
+        // A reset is also an initial cut, even after earlier publications.
+        step(&mut source, from)?;
+        source.reset_session(from)?;
+        assert!(!stamp.is_current());
+    }
+    let src = source.session_version(from)?;
+    let dst = peer.session_version(to)?;
+    let report = source.handoff_managed_session_at_version(&src, &mut peer, &dst, 0)?;
+    assert_eq!((report.host_copy_bytes, report.kv_staging_bytes), (0, 0));
+    assert_eq!((report.migrated_slots, report.shared_slots), (0, 0));
+    assert!(source.session_position(from).is_err());
+    assert!(rows(&peer, to).is_err());
+    assert_eq!(peer.session_token_count(to)?, 0);
+    assert_eq!(step(&mut peer, to)?.token_ids, expected);
+    assert_eq!(rows(&peer, to)?, first);
+    Ok(())
+}
+
+#[test]
 fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> {
     use nxrt_engine::{
         NativeStateFilePolicy, SessionVersionConflict,
@@ -659,13 +744,24 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     let mut source = required(&root, ManagedKvStorage::Paged, 32)?;
     let from = source.create_session()?;
     let mut file = vec![];
+    let initial = source.write_workflow_session_state(from, &mut file, Default::default())?;
+    assert_eq!(initial.logical_tokens, 0);
+    assert_eq!(initial.bytes as usize, file.len());
+    assert_eq!(&file[48..56], &0u64.to_le_bytes());
     assert!(
         source
-            .write_workflow_session_state(from, &mut file, Default::default())
+            .export_workflow_kv(&from.to_string(), "left")
             .is_err()
     );
-    assert!(file.is_empty());
+    let mut corrupt = std::mem::take(&mut file);
+    *corrupt.last_mut().unwrap() ^= 1;
     source.generate_with_pipeline_request(input(&from.to_string()))?;
+    let live = source.session_version(from)?;
+    let err = source
+        .restore_workflow_session_state(from, &mut corrupt.as_slice(), Default::default())
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("checksum"), "{err:#}");
+    source.require_session_version(from, &live)?;
     let summary = source.write_workflow_session_state(from, &mut file, Default::default())?;
     assert_eq!(summary.logical_tokens, 2);
     assert_eq!(summary.bytes as usize, file.len());
@@ -674,6 +770,24 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     };
     let expected = history(&source, from.to_string())?;
     assert_eq!(expected[0].len(), 10);
+
+    // Claim an initial session but retain the turn's tensor maps. Reject
+    // the inconsistency at the manifest, before reading any payload.
+    let json_len = usize::try_from(u64::from_le_bytes(file[40..48].try_into()?))?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&file[56..56 + json_len])?;
+    manifest["components"] = json!("initial");
+    let json = serde_json::to_vec(&manifest)?;
+    let payload = u64::from_le_bytes(file[48..56].try_into()?) - 80; // omit five FP32 K/V rows
+    let mut invalid = file[..40].to_vec();
+    invalid.extend_from_slice(&(json.len() as u64).to_le_bytes());
+    invalid.extend_from_slice(&payload.to_le_bytes());
+    invalid.extend_from_slice(&json);
+    let err = source
+        .restore_workflow_session_state(from, &mut invalid.as_slice(), Default::default())
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("initial checkpoint"), "{err:#}");
+    source.require_session_version(from, &live)?;
+    assert_eq!(history(&source, from.to_string())?, expected);
     let archive = temp.path().join("moved.nxrtpackage");
     pack(&root, &archive)?;
     let mut short = required(&archive, ManagedKvStorage::Contiguous, 4)?;

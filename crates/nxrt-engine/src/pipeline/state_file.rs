@@ -564,7 +564,7 @@ impl WorkflowRuntime {
                 .context("wait for the managed turn before export")?;
             return self.write_slot_file(
                 session,
-                backend.committed_slots(session)?,
+                backend.committed_slots(session).map(Arc::as_ref),
                 logical_tokens,
                 backend.session_file(limits)?,
                 writer,

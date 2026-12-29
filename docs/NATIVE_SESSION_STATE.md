@@ -479,8 +479,9 @@ compatible owners. Declare `checkpoint: {adapter: pkg.nxrt.state.slots,
 version: '1'}` and permit branching on every opaque slot group. Keep all
 tensor carries workflow-owned. Set `native_state_files` to `Required` to
 check permission at load or `WhenSupported` to allow private programs too.
-The default `Disabled` skips computing the file identity. Complete the
-first turn before exporting.
+The default `Disabled` skips computing the file identity. A newly created
+or reset managed session can move before its first turn. Capturing it
+leaves slot initialization to the first forward on the receiving worker.
 
 ```rust
 let limits = nxrt_engine::WorkflowStateFileLimits::default();
@@ -493,7 +494,15 @@ let restored = destination.restore_workflow_session_state(
 assert_eq!(saved.logical_tokens, restored.logical_tokens);
 ```
 
-The `NXRTWS02` slot inventory carries all logical fields, interpreter
+The `NXRTWS03` file and `NXRTWP02` sibling envelope distinguish an
+initial session from a committed frame. An initial session has no slot
+payload, populated tensor cells, output streams, advanced effect cursors
+or logical tokens. Restoring one clears the destination frame at publication
+and invalidates stale writers. A committed non-text workflow may also have
+zero tokens. Its complete slot inventory and cursors still travel together.
+Regenerate earlier pre-release checkpoints from the original run.
+
+A committed slot inventory carries all logical fields, interpreter
 cells and output cursors. The generation file binds the admitted workflow,
 graph and weight fingerprints, tokenizers and input artifacts. Its identity
 is separate from the explicit `ManagedWorkflow` checkpoint API with a
@@ -532,8 +541,9 @@ use a private file. Failure to obtain capacity never selects another tier.
 For two managed engines in one trusted deployment, use the same stamps
 with `source.handoff_managed_session_at_version(&from, &mut destination,
 &to, max_host_bytes)` to skip archive encoding. Both must admit the same
-checkpoint-enabled package, including weights and input assets. Complete
-a source turn first. The caller authorizes sharing allocation domains.
+checkpoint-enabled package, including weights and input assets. A new or
+reset session transfers with zero migrated and shared slots. The caller
+authorizes sharing allocation domains.
 An incompatible transfer returns an error without trying another route.
 
 The report counts shared and migrated slots, logical Host copy bytes and
