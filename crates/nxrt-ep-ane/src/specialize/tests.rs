@@ -2817,10 +2817,14 @@ fn rotary_graph(adjacent: bool, packed: bool, first: i64) -> Graph {
 }
 
 fn prefix_attention(lengths: &[i64], expand: bool) -> Graph {
+    prefix_attention_shape(lengths, expand, 2, 4)
+}
+
+fn prefix_attention_shape(lengths: &[i64], expand: bool, queries: usize, keys: usize) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
     let batch = lengths.len();
-    let [q, k, v] = [2, 4, 4].map(|rows| {
+    let [q, k, v] = [queries, keys, keys].map(|rows| {
         let x = g.create_value(DataType::Float32, static_shape([batch, 1, rows, 8]));
         g.add_input(x);
         x
@@ -2834,7 +2838,7 @@ fn prefix_attention(lengths: &[i64], expand: bool) -> Graph {
     } else {
         weight(&mut g, DataType::Int64, &[batch], lengths)
     };
-    let out = g.create_value(DataType::Float32, static_shape([batch, 1, 2, 8]));
+    let out = g.create_value(DataType::Float32, static_shape([batch, 1, queries, 8]));
     let mut n = Node::new(
         NodeId(0),
         "Attention",
@@ -2892,6 +2896,24 @@ fn native_prefix_attention_places_the_last_query_at_the_last_key() {
     }
 }
 
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_prefix_attention_distinguishes_adjacent_long_positions() {
+    // Positions 4095 and 4096 collide in FP16. Only the final query
+    // can see the last key, whose value makes its contribution visible.
+    let keys = 4097;
+    for queries in [2, 1025] {
+        let g = prefix_attention_shape(&[keys as i64], false, queries, keys);
+        let mut values = vec![0.; keys * 8];
+        values[(keys - 1) * 8..].fill(4096.);
+        let y = run_native(g, &[&vec![0.; queries * 8], &vec![0.; keys * 8], &values]);
+        assert_eq!(y[0].len(), queries * 8);
+        let (earlier, last) = y[0].split_at((queries - 1) * 8);
+        assert!(earlier.iter().all(|&x| x == 0.));
+        assert!(last.iter().all(|x| (x - 1.).abs() < 0.01), "{last:?}");
+    }
+}
+
 fn window_attention(
     version: u64,
     len: usize,
@@ -2926,11 +2948,13 @@ fn window_attention_checks_opset_geometry_and_half_positions() {
     plan(&window_attention(25, 4, 4, 1, 2, false)).unwrap();
     plan(&window_attention(29, 2050, 2050, 1, 2, false)).unwrap();
     plan(&window_attention(29, 4096, 4096, 64, -1, true)).unwrap();
+    plan(&window_attention(29, 4096, 4096, -1, -1, true)).unwrap();
+    plan(&window_attention(29, 2050, 2050, -1, 2, false)).unwrap();
     for graph in [
         window_attention(24, 4, 4, 1, 2, false),
         window_attention(29, 4, 4, -2, 2, false),
         window_attention(29, 4, 5, 1, 2, false),
-        window_attention(29, 2050, 2050, -1, 2, false),
+        window_attention(29, 2050, 2051, -1, 2, false),
     ] {
         assert!(plan(&graph).is_err());
     }

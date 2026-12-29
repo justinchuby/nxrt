@@ -393,13 +393,13 @@ also preserve the input when axes are omitted and noop_with_empty_axes is set.
 Causal head-major Attention can align a shorter query span with the end
 of the keys when every explicit INT64 valid length is provably the full
 key length. A constant vector or expanded scalar suffices. The compiler
-broadcasts linear-size bounds over heads for up to 2049 keys per score
-tile. For equal-length local attention with finite left and right bounds
-(including a causal right edge), it can split queries into up to 64 tiles.
-Each tile reads only the union of visible keys and values and compares
-positions relative to the first key. This keeps FP16 indices exact even
-past position 2048. Tiling requires at least a twofold reduction in score
-elements and at most 2049 keys including neighboring positions per tile.
+broadcasts linear-size bounds over heads. For local and one-sided
+windows, including causal attention, it can split queries into up to 64
+tiles. Each tile reads only the union of visible keys and values. The
+compiler shifts key indices by each window edge and clamps positions
+outside the query tile to two distinct sentinels. This keeps comparisons
+exact in FP16 across long key prefixes. Each tile has at most 2048 query
+rows. The key count is still subject to device shape and memory limits.
 
 Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and

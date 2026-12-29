@@ -136,21 +136,26 @@ fn query_chunks(
     b.concat(&parts.iter().collect::<Vec<_>>(), 2, false)
 }
 
-// FP16 represents every integer in 0..=2048. Limit the span of each
-// local score matrix, not the absolute positions in the sequence.
-const MAX_WINDOW_KEYS: usize = 2049;
+// Compare the query index to a shifted key index. Indices outside the
+// query tile are indistinguishable on the same side of every comparison.
+// The two sentinels and every query index are exactly representable in FP16.
+const MAX_WINDOW_ROWS: usize = 2048;
+
+fn relative_key(key: usize, origin: i64, rows: usize) -> f32 {
+    (key as i64 - origin).clamp(-1, rows as i64) as f32
+}
 
 fn window_tile(window: AttentionWindow, len: usize) -> Option<usize> {
-    let (left, right) = (
-        usize::try_from(window.left?).ok()?,
-        usize::try_from(window.right?).ok()?,
-    );
-    let halo = left.checked_add(right)?;
-    // Bound MIL expansion and require at least a twofold reduction in
-    // score elements even after including both neighboring key ranges.
     let tile = 256.max(len.div_ceil(MAX_SCORE_TILES));
-    let span = tile.checked_add(halo)?;
-    (span <= MAX_WINDOW_KEYS && span <= len / 2).then_some(tile)
+    let left = window.left.unwrap_or(len as i64);
+    let right = window.right.unwrap_or(len as i64);
+    // Long inputs need exact row indices. Otherwise split only for a
+    // narrow band or a triangular mask with little lookahead/lookbehind.
+    let band = left.saturating_add(right).saturating_add(tile as i64);
+    (len > MAX_WINDOW_ROWS
+        || band <= (len / 2) as i64
+        || (len >= 1024 && left.min(right) <= (len / 8) as i64))
+        .then_some(tile)
 }
 
 pub(crate) fn attention(
@@ -229,22 +234,18 @@ pub(crate) fn attention(
             Mask::Window(window, offset) => {
                 // Broadcast linear-size bounds across heads instead of embedding a
                 // dense visibility matrix. Every row includes its own key.
-                let positions: Vec<_> = (0..t).map(|i| i as f32).collect();
-                let keys = b.constant(&positions, [1, t])?;
+                let rows: Vec<_> = (0..s).map(|i| i as f32).collect();
+                let limits = b.constant(&rows, [s, 1])?;
                 let hidden = b.constant(&[f32::NEG_INFINITY], [1])?;
                 let mut masked = scores;
                 for left in [true, false] {
                     let bound = if left { window.left } else { window.right };
-                    if bound.is_none_or(|d| d >= (t - 1) as i64) {
+                    let Some(distance) = bound.filter(|&d| d < (t - 1) as i64) else {
                         continue;
-                    }
-                    let limits: Vec<_> = (0..s)
-                        .map(|i| {
-                            let (lo, hi) = window.key_range((offset + i) as i64, t, false);
-                            (if left { lo } else { hi - 1 }) as f32
-                        })
-                        .collect();
-                    let limits = b.constant(&limits, [s, 1])?;
+                    };
+                    let origin = offset as i64 + if left { -distance } else { distance };
+                    let positions: Vec<_> = (0..t).map(|i| relative_key(i, origin, s)).collect();
+                    let keys = b.constant(&positions, [1, t])?;
                     let allowed = if left {
                         b.greater_than_or_equal_to(&keys, &limits)?
                     } else {
@@ -292,16 +293,17 @@ pub(crate) fn attention(
                 "windowed ANE Attention requires queries ending at the last key",
             ));
         }
-        if offset == 0
-            && let Some(tile) = window_tile(window, s)
-        {
+        if s > MAX_WINDOW_ROWS * MAX_SCORE_TILES {
+            return Err(error("windowed ANE Attention exceeds the query tile limit"));
+        }
+        if let Some(tile) = window_tile(window, s) {
             // The endpoints bound the union of visible keys. Rebase before
             // forming the mask so no absolute index is ever rounded to FP16.
             let mut parts = Vec::with_capacity(s.div_ceil(tile));
             for start in (0..s).step_by(tile) {
                 let count = tile.min(s - start);
-                let (lo, _) = window.key_range(start as i64, t, false);
-                let (_, hi) = window.key_range((start + count - 1) as i64, t, false);
+                let (lo, _) = window.key_range((offset + start) as i64, t, false);
+                let (_, hi) = window.key_range((offset + start + count - 1) as i64, t, false);
                 let slice = |x: &Tensor, first, len| {
                     b.slice(
                         x,
@@ -315,7 +317,7 @@ pub(crate) fn attention(
                         &slice(q, start, count)?,
                         &slice(k, lo, hi - lo)?,
                         &slice(v, lo, hi - lo)?,
-                        Mask::Window(window, start - lo),
+                        Mask::Window(window, offset + start - lo),
                     )
                     .map_err(error)?,
                 );
@@ -323,11 +325,6 @@ pub(crate) fn attention(
             return b
                 .concat(&parts.iter().collect::<Vec<_>>(), 2, false)
                 .map_err(error);
-        }
-        if t > MAX_WINDOW_KEYS {
-            return Err(error(
-                "windowed ANE Attention requires at most 2049 keys per score tile",
-            ));
         }
     }
     build(q, k, v, mask).map_err(error)
@@ -423,15 +420,40 @@ mod tests {
     use nxrt_ir::{Attribute, NodeId};
 
     #[test]
-    fn local_tiles_bound_graph_size_and_key_span() {
+    fn window_tiles_bound_graph_size_and_query_indices() {
         let tile = |len, left, right| window_tile(AttentionWindow { left, right }, len);
-        assert_eq!(tile(1024, Some(128), Some(128)), Some(256));
-        assert_eq!(tile(1024, Some(128), Some(129)), None);
-        assert_eq!(tile(4096, None, Some(0)), None);
-        assert_eq!(tile(4096, Some(0), None), None);
-        assert_eq!(tile(32768, Some(1537), Some(0)), Some(512));
-        assert_eq!(tile(32768, Some(1538), Some(0)), None);
-        assert_eq!(tile(32768, Some(i64::MAX), Some(i64::MAX)), None);
+        assert_eq!(tile(768, Some(64), Some(64)), Some(256));
+        assert_eq!(tile(768, Some(64), Some(65)), None);
+        assert_eq!(tile(1024, None, Some(128)), Some(256));
+        assert_eq!(tile(1024, None, Some(129)), None);
+        assert_eq!(tile(4096, Some(0), None), Some(256));
+        assert_eq!(tile(2048, Some(i64::MAX), Some(i64::MAX)), None);
+        assert_eq!(tile(32768, Some(1538), Some(0)), Some(512));
+        assert_eq!(
+            tile(MAX_SCORE_TILES * MAX_WINDOW_ROWS, None, Some(0)),
+            Some(MAX_WINDOW_ROWS)
+        );
+    }
+
+    #[test]
+    fn shifted_half_keys_keep_both_window_edges_exact() {
+        for (offset, rows, keys) in [(0, 257, 4097), (2049, 2048, 4097), (8191, 2, 8193)] {
+            for distance in [0, 1, 127, 2049, 4096] {
+                let w = AttentionWindow {
+                    left: Some(distance),
+                    right: Some(distance),
+                };
+                for row in [0, rows / 2, rows - 1] {
+                    let (lo, hi) = w.key_range((offset + row) as i64, keys, false);
+                    for key in 0..keys {
+                        let shifted =
+                            |origin| half::f16::from_f32(relative_key(key, origin, rows)).to_f32();
+                        assert_eq!(shifted(offset as i64 - distance) >= row as f32, key >= lo);
+                        assert_eq!(shifted(offset as i64 + distance) <= row as f32, key < hi);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
