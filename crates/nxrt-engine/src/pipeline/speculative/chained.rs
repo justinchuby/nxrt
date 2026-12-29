@@ -14,10 +14,24 @@ use super::{
 };
 use crate::{GeneratePrompt, PipelineGenerateRequest};
 
+/// The next target distribution to consult. A selector reads the final
+/// prefix logits once, then only rows on the accepted path.
+#[derive(Clone, Copy)]
+pub enum ChainedPrediction<'a> {
+    /// Select the guaranteed first token from the last prefix output.
+    Prefix(&'a RetainedWorkflowPass),
+    /// Select the token following input `row` (zero-based within the block).
+    Verified {
+        pass: &'a RetainedWorkflowPass,
+        row: usize,
+    },
+}
+
 /// A private verification result. The pending target token travels with the
 /// exact history it follows. Drop the block to discard it, or consume it in
 /// [Engine::resume_chained_block](crate::Engine::resume_chained_block).
-pub struct VerifiedChainedBlock {
+pub struct VerifiedChainedBlock<S> {
+    selection: S,
     origin: Rc<()>,
     history: PipelineTensors,
     position: usize,
@@ -25,7 +39,13 @@ pub struct VerifiedChainedBlock {
     decision: ProposalAcceptance,
 }
 
-impl VerifiedChainedBlock {
+impl<S> VerifiedChainedBlock<S> {
+    /// Private policy snapshot after all committed predictions, including
+    /// the pending one. Discard the block to abandon this snapshot.
+    pub fn selection_state(&self) -> &S {
+        &self.selection
+    }
+
     pub fn proposal(&self) -> &ChainedProposal {
         &self.proposal
     }
@@ -209,13 +229,15 @@ impl WorkflowRuntime {
         position.context("suffix verification needs at least one append history in rollback_state")
     }
 
-    pub(crate) fn verify_chained_block(
+    pub(crate) fn verify_chained_block<S: Clone>(
         &mut self,
         prefix: RetainedWorkflowPass,
-        options: ChainedProposalOptions,
+        width: usize,
         mut request: PipelineGenerateRequest,
-        select: impl FnOnce(&RetainedWorkflowPass) -> Result<Vec<i64>>,
-    ) -> Result<VerifiedChainedBlock> {
+        baseline: &S,
+        select: impl Fn(&mut S, ChainedPrediction<'_>) -> Result<i64>,
+    ) -> Result<VerifiedChainedBlock<S>> {
+        Self::check_chained_width(self.dense_history()?.0, width)?;
         let position = self.chained_position(&prefix)?;
         let prompt = self.check_chained_request(&request)?;
         let ids = prefix
@@ -234,11 +256,23 @@ impl WorkflowRuntime {
             .context("keep chained prompt token IDs host-readable")?
             .last_chunk::<8>()
             .context("empty prompt_tokens backing")?;
-        ensure!(
-            i64::from_le_bytes(*last) == options.seed_token,
-            "seed_token must match the last token of the retained prefix, use the preceding pending token"
-        );
-        let proposal = self.propose_chained(&prefix, options)?;
+        let mut selection = baseline.clone();
+        let mut predict = |input: ChainedPrediction<'_>| -> Result<i64> {
+            let id = select(&mut selection, input)?;
+            ensure!(
+                id >= 0,
+                "selector returned negative token ID {id}, return a vocabulary index"
+            );
+            Ok(id)
+        };
+        let proposal = self.propose_chained(
+            &prefix,
+            ChainedProposalOptions {
+                seed_token: i64::from_le_bytes(*last),
+                guaranteed_token: predict(ChainedPrediction::Prefix(&prefix))?,
+                width,
+            },
+        )?;
         let history = self.speculative_rollback_state(prefix)?;
         self.bind_chained_suffix(prompt, &mut request, history, &proposal.tokens)?;
         let verified = self.run_workflow_retained(request, OutputVisibility::Private)?;
@@ -246,12 +280,17 @@ impl WorkflowRuntime {
             position.checked_add(proposal.tokens.len()) == Some(self.chained_position(&verified)?),
             "verification did not append exactly the proposal width, check the target's history bindings"
         );
-        let predictions = select(&verified)?;
-        let decision = ProposalAcceptance::from_predictions(&proposal, &predictions)?;
+        let decision = ProposalAcceptance::select(&proposal, |row| {
+            predict(ChainedPrediction::Verified {
+                pass: &verified,
+                row,
+            })
+        })?;
         let mut history = self.speculative_rollback_state(verified)?;
         let position = position + decision.materialized().len();
         self.rollback_speculative_state(&mut history, position)?;
         Ok(VerifiedChainedBlock {
+            selection,
             origin: self.worker.publication_origin.clone(),
             history,
             position,
@@ -260,11 +299,11 @@ impl WorkflowRuntime {
         })
     }
 
-    pub(crate) fn resume_chained_block(
+    pub(crate) fn resume_chained_block<S>(
         &mut self,
-        block: VerifiedChainedBlock,
+        block: VerifiedChainedBlock<S>,
         mut request: PipelineGenerateRequest,
-    ) -> Result<RetainedWorkflowPass> {
+    ) -> Result<(RetainedWorkflowPass, S)> {
         ensure!(
             Rc::ptr_eq(&self.worker.publication_origin, &block.origin),
             "verified block belongs to a different workflow worker, resume on the original engine"
@@ -281,6 +320,6 @@ impl WorkflowRuntime {
             block.position.checked_add(1) == Some(self.chained_position(&pass)?),
             "resume did not append exactly one pending token, check the target's history bindings"
         );
-        Ok(pass)
+        Ok((pass, block.selection))
     }
 }

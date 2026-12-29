@@ -516,7 +516,13 @@ impl RetainedWorkflowPass {
 /// `Value` can write through to its backing, so keep it private.
 pub struct RetainedTensor<'a>(&'a Value);
 
-impl RetainedTensor<'_> {
+impl<'a> RetainedTensor<'a> {
+    /// Borrow host-readable Float32 values for per-row selection without
+    /// copying all of the logits on each prediction.
+    pub fn as_slice_f32(&self) -> nxrt_model_io::Result<&'a [f32]> {
+        self.0.as_slice_f32()
+    }
+
     pub fn shape(&self) -> &[i64] {
         self.0.shape()
     }

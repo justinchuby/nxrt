@@ -575,6 +575,8 @@ CASES = {
     "nxrt-engine-test-gemma4_chained_workflow": [
         "suffix_verification_and_pending_resume_match_fresh_history",
         "suffix_verification_rejects_conflicting_owners_before_dispatch",
+        "suffix_verification_retries_exact_sampling_cut_after_cancel",
+        "suffix_verification_full_acceptance_draws_one_bonus_and_no_resume_draw",
         "speculative_decode_equals_greedy_decode",
         "mixed_head_dim_speculative_decode_equals_greedy_decode",
         "chained_recurrence_belongs_to_the_retained_pass",

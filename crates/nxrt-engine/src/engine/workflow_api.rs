@@ -17,6 +17,7 @@ use nxrt_model_io::PipelineAssets;
 
 use crate::config::{GenerateResult, GenerateTokenCallback};
 use crate::engine::Engine;
+use crate::pipeline::speculative::{ChainedPrediction, VerifiedChainedBlock};
 use crate::pipeline::{
     PipelineGenerateRequest, PipelineOutputs, PipelineTensors, RetainedWorkflowPass,
     WorkflowExecutionPlan, WorkflowPerformanceDiagnostic, WorkflowRuntime,
@@ -1065,34 +1066,36 @@ impl Engine {
         self.workflow_runtime().propose_chained(run, options)
     }
 
-    /// Verify just the proposal against a retained single-row dense prefix.
-    /// Supply the mask, positions and other application inputs for the block.
-    /// Leave the prompt and history inputs to the engine. Select one target
-    /// prediction per proposal input in order. The guaranteed token was
-    /// already selected from the preceding pass.
+    /// Verify a single-row dense suffix, including the guaranteed first token
+    /// in `width`. Leave tokens and KV to the engine. Supply positions, mask
+    /// and auxiliary inputs for an anonymous invocation without overrides.
     ///
-    /// This consumes the private prefix even on failure. Use anonymous
-    /// invocations with no adapter changes, external effects or overrides.
-    pub fn verify_chained_block(
+    /// Pass an independently cloneable snapshot of your sampler (or `&()`
+    /// for stateless selection). The selector advances a private clone once
+    /// per committed token, stopping at the first mismatch or the bonus.
+    /// Keep external side effects and shared mutable state out of selection.
+    /// Failure consumes the pass but leaves the baseline available for replay.
+    pub fn verify_chained_block<S: Clone>(
         &mut self,
         prefix: RetainedWorkflowPass,
-        options: crate::pipeline::speculative::ChainedProposalOptions,
+        width: usize,
         request: PipelineGenerateRequest,
-        select: impl FnOnce(&RetainedWorkflowPass) -> anyhow::Result<Vec<i64>>,
-    ) -> anyhow::Result<crate::pipeline::speculative::VerifiedChainedBlock> {
+        baseline: &S,
+        select: impl Fn(&mut S, ChainedPrediction<'_>) -> anyhow::Result<i64>,
+    ) -> anyhow::Result<VerifiedChainedBlock<S>> {
         let request = self.apply_pipeline_request_defaults(request)?;
         self.workflow_runtime_mut()
-            .verify_chained_block(prefix, options, request, select)
+            .verify_chained_block(prefix, width, request, baseline, select)
     }
 
-    /// Consume a verified block and evaluate its pending prediction once.
-    /// Bind one position at the block's materialized length and provide its
-    /// auxiliary inputs. Use the returned pass to draft the next block.
-    pub fn resume_chained_block(
+    /// Evaluate the pending prediction once, without drawing another token.
+    /// Bind one position at the block's materialized length. Use the returned
+    /// pass and policy snapshot together for the next block.
+    pub fn resume_chained_block<S>(
         &mut self,
-        block: crate::pipeline::speculative::VerifiedChainedBlock,
+        block: VerifiedChainedBlock<S>,
         request: PipelineGenerateRequest,
-    ) -> anyhow::Result<RetainedWorkflowPass> {
+    ) -> anyhow::Result<(RetainedWorkflowPass, S)> {
         let request = self.apply_pipeline_request_defaults(request)?;
         self.workflow_runtime_mut()
             .resume_chained_block(block, request)

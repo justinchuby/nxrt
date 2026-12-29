@@ -28,7 +28,7 @@
 //! than restored — which is why it never appears in `rollback_state`.
 
 mod chained;
-pub use chained::VerifiedChainedBlock;
+pub use chained::{ChainedPrediction, VerifiedChainedBlock};
 
 use std::collections::BTreeMap;
 
@@ -148,27 +148,28 @@ pub struct ProposalAcceptance {
 }
 
 impl ProposalAcceptance {
-    // Position zero was selected by the target before verification. Each
-    // subsequent prediction verifies a draft or becomes the pending token.
-    fn from_predictions(proposal: &ChainedProposal, predictions: &[i64]) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            !proposal.tokens.is_empty() && predictions.len() == proposal.tokens.len(),
-            "got {} predictions, select one per verified input ({}) without repeating the guaranteed token",
-            predictions.len(),
-            proposal.tokens.len()
-        );
-        let drafts = proposal
-            .drafts()
-            .iter()
-            .zip(predictions)
-            .take_while(|(draft, target)| draft == target)
-            .count();
-        let mut committed = Vec::with_capacity(drafts + 2);
+    // The first mismatch consumes a correction draw. Later verification
+    // rows belong to an abandoned history and must not advance the sampler.
+    fn select(
+        proposal: &ChainedProposal,
+        mut predict: impl FnMut(usize) -> anyhow::Result<i64>,
+    ) -> anyhow::Result<Self> {
+        let mut committed = Vec::with_capacity(proposal.tokens.len() + 1);
         committed.push(proposal.tokens[0]);
-        committed.extend_from_slice(&predictions[..=drafts]);
+        for (row, draft) in proposal.drafts().iter().enumerate() {
+            let token = predict(row)?;
+            committed.push(token);
+            if token != *draft {
+                return Ok(Self {
+                    committed,
+                    rejected: true,
+                });
+            }
+        }
+        committed.push(predict(proposal.drafts().len())?);
         Ok(Self {
             committed,
-            rejected: drafts < proposal.drafts().len(),
+            rejected: false,
         })
     }
 
@@ -4296,6 +4297,18 @@ impl WorkflowRuntime {
         Ok(transaction.turn.abort(reason)?)
     }
 
+    fn check_chained_width(contract: &SpeculativeContract, width: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(width >= 1, "chained proposal width must be at least 1");
+        anyhow::ensure!(
+            width <= contract.max_proposal_width,
+            "requested proposal width {} exceeds the package's max_proposal_width {}",
+            width,
+            contract.max_proposal_width
+        );
+
+        Ok(())
+    }
+
     /// Drive a chained speculative proposal through the interpreter's own
     /// component seam.
     ///
@@ -4316,16 +4329,7 @@ impl WorkflowRuntime {
             .as_ref()
             .context("package declares no speculative contract")?;
         let plan = ChainedPlan::resolve(contract, &self.plan.workflow)?;
-        anyhow::ensure!(
-            options.width >= 1,
-            "chained proposal width must be at least 1"
-        );
-        anyhow::ensure!(
-            options.width <= contract.max_proposal_width,
-            "requested proposal width {} exceeds the package's max_proposal_width {}",
-            options.width,
-            contract.max_proposal_width
-        );
+        Self::check_chained_width(contract, options.width)?;
 
         let declaration = self
             .plan
@@ -4710,7 +4714,7 @@ impl WorkflowRuntime {
             target_tokens[0],
             proposal.tokens[0]
         );
-        ProposalAcceptance::from_predictions(proposal, &target_tokens[1..])
+        ProposalAcceptance::select(proposal, |row| Ok(target_tokens[row + 1]))
     }
 
     // A retained pass can outlive a session and can be inspected after

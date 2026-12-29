@@ -907,7 +907,7 @@ The target processes just the proposal during verification and one token
 on resume. It still reads previous KV. A dense graph may still copy the
 history when it produces its next cache.
 
-Run the [two suffix tests](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
+Run the [suffix tests](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
 from the repository root with the included tiny CPU package.
 
 ```sh
@@ -915,9 +915,8 @@ bazelisk test //:nxrt-engine-test-gemma4_chained_workflow \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=suffix_verification
 ```
 
-One test compares the next logits and every KV cell byte for byte with
-a fresh run after rejection and full acceptance. The other checks input
-ownership, worker identity and a failed selection callback.
+These tests compare resumed logits and KV with fresh execution, exercise
+worker ownership and check the next random draw after cancellation.
 
 Here is one iteration using the tests' [request builders and greedy selector](../crates/nxrt-engine/tests/common/chained.rs).
 The `chained` module belongs to the example. For your own package, supply
@@ -925,40 +924,70 @@ its auxiliary inputs and substitute its logits binding and token policy.
 
 ```rust
 use nxrt_engine::{Engine, EngineConfig};
-use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
 
 let mut engine = Engine::from_dir(&chained::fixture_root(), EngineConfig::default())?;
 let tokens = chained::PROMPT_TOKENS;
 let prefix = engine.run_pipeline_retained(
     chained::verification_request(tokens, 0, chained::HOMOGENEOUS)?
 )?;
-let options = ChainedProposalOptions {
-    seed_token: *tokens.last().unwrap(),
-    guaranteed_token: i64::from(prefix.get("logits").unwrap().argmax_last_row()?),
-    width: 4,
-};
+let width = 4;
 let block = engine.verify_chained_block(
-    prefix, options, chained::suffix_request(options.width, tokens.len())?,
-    chained::predictions,
+    prefix, width, chained::suffix_request(width, tokens.len())?,
+    &(), chained::select_greedy,
 )?;
 let mut transcript = tokens.to_vec();
 transcript.extend_from_slice(block.decision().committed());
-let next_seed = block.decision().pending_token();
 let position = block.materialized_len();
 assert_eq!(position + 1, transcript.len());
-let next_pass = engine.resume_chained_block(block, chained::suffix_request(1, position)?)?;
-// Use next_seed and the last logits of next_pass to build the next options.
+let (next_pass, ()) = engine.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+// Use next_pass as the prefix of the next block.
 ```
 
-**Why one more forward call?** The first proposal token is already a
-target prediction from the prefix. Width includes it. For proposal
-`[2, 7, 8]`, return exactly three predictions from the verified rows.
-If they are `[7, 4, 5]`, keep KV for `[2, 7]`. Append `[2, 7, 4]` to the
-transcript. The rejected row holds `8`, so the engine removes that row
-and feeds `4` once on resume. With predictions `[7, 8, 5]` all three rows
-survive and `5` is pending. Never append the pending token a second time.
-If EOS or your budget ends the reply, take only the wanted output and
-drop the block. See `ChainedFixture::speculative_decode` for the loop.
+**When does the sampler advance?** The engine reads the seed token from
+the retained input. Your selector gets `ChainedPrediction::Prefix` once
+to choose the first token from the last prefix logits. Width includes it.
+For proposal `[2, 7, 8]` the target evaluates all three inputs together.
+The engine then asks for `ChainedPrediction::Verified` rows in order.
+
+| Outcome | Selector returns, including prefix | KV rows kept | Token fed once on resume |
+| --- | --- | --- | --- |
+| Reject `8` | `2, 7, 4` | `2, 7` | `4` |
+| Accept all | `2, 7, 8, 5` | `2, 7, 8` | `5` |
+
+Append the entire decision once. Resume evaluates its last token without
+sampling or appending it again. To stay within an output budget, reserve
+one token beyond the width for the correction or bonus. With only one
+token left, select from the prefix directly. See
+`ChainedFixture::speculative_decode` for the loop.
+
+**Random sampling.** Replace the greedy call above with the following
+using `rand` and `rand_chacha` 0.10. Keep the RNG associated with this
+prefix. Pass the returned RNG with the next pass instead of re-seeding.
+
+```rust
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha12Rng;
+
+let rng = ChaCha12Rng::seed_from_u64(371);
+let block = engine.verify_chained_block(
+    prefix, width, chained::suffix_request(width, tokens.len())?,
+    &rng, |private, input| {
+        let row = chained::logits_row(input)?;
+        Ok(i64::from(nxrt_engine::sampling::sample_categorical(row, private.random())))
+    },
+)?;
+let position = block.materialized_len();
+let committed = block.decision().committed().to_vec();
+let (next_pass, next_rng) =
+    engine.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+```
+
+The selector advances a private clone. Include mutable policy data such as
+grammar state in the same snapshot. A clone sharing mutable storage cannot
+isolate updates. Inspect `block.selection_state()` before resume if you need
+to checkpoint the decision. Dropping the block discards its candidate state.
+If you stop inside a block at EOS, discard the rest. Rebuild at the exact
+stop point before continuing a truncated reply.
 
 **Request contract**
 
