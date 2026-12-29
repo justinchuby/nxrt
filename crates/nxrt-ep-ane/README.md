@@ -359,8 +359,10 @@ The plugin binds actual positive input extents and validates shared symbols
 before allocation. It folds shape expressions on a private graph and reports
 the inferred output dimensions. The first execution at each new shape compiles
 an ANE program. Unsupported concrete shapes return an error. Each kernel keeps
-the two most recently requested shapes, including their compiled programs and
-surfaces. Cache-only compilation requires fixed dimensions.
+the two most recently executed programs and their surfaces. Output shape
+queries can prepare up to two other shapes without evicting either program.
+After compilation the kernel releases the folded graph and reads output
+shapes from the program. Cache-only compilation requires fixed dimensions.
 
 For large filters and projections the plugin borrows host-certified immutable
 bytes during discovery and compilation. Dynamic kernels borrow them again
