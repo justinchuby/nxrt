@@ -2252,7 +2252,12 @@ page headers, padding or physical indices. This lets a reader fill a
 different page size or bank stride from a forward-only stream. Session
 provides `StateValue::write_kv_rows` and `SharedStateInput::read_kv_rows`.
 Engine owns file framing, identity, checksum and publication. Numeric
-bundle fields remain in schema order. Check the destination contracts,
+bundle fields remain in schema order. `StateValue::write_bundle_fields`
+borrows dense fields. For a segmented field it visits each outer lane in
+append order, keeping one reference per 128 chunks plus a fixed traversal
+buffer. `SharedStateInput::read_bundle_fields` checks the field shapes and
+shared symbols before consuming bytes. It keeps dense allocations provisional
+until the entire bundle passes validation. Check the destination contracts,
 store capabilities and KV capacity before reading payloads. File limits
 bound total bytes, manifest size, entries and logical rows per KV slot.
 Budget for the retained cut and Host staging of one slot at a time in

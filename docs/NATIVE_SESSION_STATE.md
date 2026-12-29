@@ -517,8 +517,11 @@ with range export reuse up to 64 KiB of logical tensor scratch or one
 row, whichever is larger. A paged destination can import one page at a
 time, even with a different page size. A direct receiver fills its own
 unpublished bank. Stores requiring a complete pair still need that Host
-payload. Budget separately for buffering, allocator overhead, bundle fields,
-the checkpoint itself and the restored state.
+payload. TensorBundle export borrows dense fields and streams append
+segments in logical order. Restore allocates dense destination fields.
+Budget separately for buffering, segment traversal, allocator overhead,
+the checkpoint itself and the restored state. See the
+[bare graph example](genai/WORKFLOW_CHECKPOINTS.md#stream-a-tensorbundle-from-a-bare-graph).
 
 The destination checks each field and KV capacity, then rebuilds the
 slots under local owners. A paged history can resume on a contiguous

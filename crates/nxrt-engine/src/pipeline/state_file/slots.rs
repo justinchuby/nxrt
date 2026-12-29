@@ -3,7 +3,7 @@ use super::*;
 use anyhow::ensure;
 use nxrt_ir::{DataType as Dtype, state::KvHistory};
 use nxrt_session::{
-    HostTensorAllocator, PendingHostTensor, Tensor,
+    HostTensorAllocator,
     state::{SharedStateInput, StateSlots},
 };
 use std::collections::BTreeMap;
@@ -70,31 +70,13 @@ impl Field {
             })?;
         Ok(u64::try_from(bytes)?)
     }
-
-    fn read(
-        &self,
-        source: &mut dyn Read,
-        allocator: &HostTensorAllocator,
-    ) -> anyhow::Result<Tensor> {
-        let dtype = self.kind()?;
-        let mut value = PendingHostTensor::new(allocator.zeros(dtype, self.shape.clone())?);
-        let bytes = value.unique_host_bytes_mut()?;
-        source.read_exact(bytes).with_context(|| {
-            format!(
-                "read checkpoint field {:?}, restore an intact file",
-                self.name
-            )
-        })?;
-        ensure!(
-            dtype != Dtype::Bool || bytes.iter().all(|&b| b <= 1),
-            "invalid Bool field {:?}, restore an intact file",
-            self.name
-        );
-        Ok(value.publish())
-    }
 }
 
 impl Slot {
+    fn shapes(&self) -> Vec<&[usize]> {
+        self.fields.iter().map(|f| f.shape.as_slice()).collect()
+    }
+
     fn history(&self) -> anyhow::Result<KvHistory> {
         if let [k, v] = self.fields.as_slice()
             && k.name == "key"
@@ -335,18 +317,14 @@ impl SlotFile<'_> {
                 );
                 for (f, target) in slot.fields.iter().zip(&spec.fields) {
                     ensure!(
-                        f.name == target.name
-                            && f.kind()? == target.dtype
-                            && f.shape.len() == target.shape.len()
-                            && target
-                                .shape
-                                .iter()
-                                .zip(&f.shape)
-                                .all(|(d, n)| d.as_static().is_none_or(|v| v == *n)),
-                        "slot {name:?} field {:?} differs from the declared name, dtype or shape, use the original schema",
+                        f.name == target.name && f.kind()? == target.dtype,
+                        "slot {name:?} field {:?} differs from the declared name or dtype, use the original schema",
                         target.name
                     );
                 }
+                input
+                    .check_bundle_shapes(&slot.shapes())
+                    .with_context(|| format!("cannot restore slot {name:?}"))?;
             } else {
                 ensure!(
                     slot.schema.is_none(),
@@ -373,12 +351,7 @@ impl SlotFile<'_> {
             let state = if slot.schema.is_none() {
                 input.read_kv_rows(slot.history()?, self.allocator, source)
             } else {
-                let fields = slot
-                    .fields
-                    .iter()
-                    .map(|f| Ok((f.name.as_str(), f.read(source, self.allocator)?)))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                input.initial_fields(fields)
+                input.read_bundle_fields(&slot.shapes(), self.allocator, source)
             }
             .with_context(|| {
                 format!("restore checkpoint slot {name:?} under the destination owner")
@@ -389,26 +362,24 @@ impl SlotFile<'_> {
     }
 
     fn write(&self, frame: &StateSlots, sink: &mut dyn Write) -> anyhow::Result<()> {
-        for (name, (_, input)) in self.slots {
+        let mut writer = std::io::BufWriter::new(sink);
+        let result = self.slots.iter().try_for_each(|(name, (_, input))| {
             let value = frame.get(name)?;
-            if input.bundle_spec().is_some() {
-                for (_, tensor) in value.export_fields_in(self.allocator)? {
-                    sink.write_all(tensor.try_as_host_bytes()?)?;
-                }
+            let (kind, result) = if input.bundle_spec().is_some() {
+                ("TensorBundle", value.write_bundle_fields(&mut writer))
             } else {
-                let mut rows = std::io::BufWriter::new(&mut *sink);
-                let result = value
-                    .write_kv_rows(self.allocator, &mut rows)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|()| Ok(rows.flush()?));
-                // Never retry a failed checkpoint write in BufWriter::drop.
-                let _ = rows.into_parts();
-                result.with_context(|| {
-                    format!("write KV slot {name:?}, discard partial output and retry")
-                })?;
-            }
-        }
-        Ok(())
+                ("KV", value.write_kv_rows(self.allocator, &mut writer))
+            };
+            let result = result
+                .map_err(anyhow::Error::from)
+                .and_then(|()| Ok(writer.flush()?));
+            result.with_context(|| {
+                format!("write {kind} slot {name:?}, discard partial output and retry")
+            })
+        });
+        // Never retry a failed checkpoint write in BufWriter::drop.
+        let _ = writer.into_parts();
+        result
     }
 }
 

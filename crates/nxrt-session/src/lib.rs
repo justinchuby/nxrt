@@ -187,6 +187,17 @@ mod error {
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
         #[error(
+            "failed to {operation} TensorBundle {schema:?} field {field:?}: {source}. Discard partial output and retry with an intact stream"
+        )]
+        BundleFieldIo {
+            operation: &'static str,
+            schema: String,
+            field: String,
+            #[source]
+            source: std::io::Error,
+        },
+
+        #[error(
             "failed to {operation} exact KV row {row}: {source}. Discard partial output and retry with an intact stream"
         )]
         KvRowIo {

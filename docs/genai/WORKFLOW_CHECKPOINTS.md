@@ -4,7 +4,14 @@ Use a **workflow checkpoint** to stop a Native CPU generation engine after
 a committed turn and continue later without replaying that turn. Keep two
 files. The `.nxrtpackage` supplies the model. The checkpoint supplies one
 session's committed state. You can change KV storage when you reopen the
-same package. NXRT streams the rows automatically.
+same package. NXRT streams the rows automatically. If your workflow
+also carries recurrent state, a random number generator or an append
+history in a TensorBundle, the same call saves those fields too. No
+additional flag or file is needed.
+
+For an application managing its own state, jump to the bare graph
+examples for [KV](#stream-a-single-kv-value-from-a-bare-graph) or
+[TensorBundle](#stream-a-tensorbundle-from-a-bare-graph).
 
 ```text
 Engine A (paged)                      Engine B (contiguous)
@@ -258,6 +265,49 @@ a local transfer, prefer `input.plan_migration(&history)?`. A result of
 `None` means the destination can use the original value. Otherwise call
 `plan.stage(&allocator)?` to create the destination value. See the
 [bounded staging tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs).
+
+### Stream a TensorBundle from a bare graph
+
+Suppose a streaming model returns a `StateValue` called `history`. Its
+next invocation expects that bundle on `prior`. Both ends of this example
+use the same model and field schema. Use the destination session's input
+to validate concrete shapes and allocate the restored fields.
+
+```rust
+use std::io::Seek;
+
+let input = destination.shared_state_input("prior")?;
+let shapes = history.field_shapes()?;
+input.check_bundle_shapes(&shapes)?;
+let mut file = tempfile::tempfile()?;
+history.write_bundle_fields(&mut file)?;
+file.rewind()?;
+let restored = input.read_bundle_fields(&shapes, &allocator, &mut file)?;
+let result = destination.invoke(&feeds, &[("prior", &restored)])?;
+```
+
+`shapes` borrows the source. Copy those dimensions if they must outlive
+it. The stream holds only dense Host bytes in schema order. To store it
+yourself, record the model and schema version, ordered names and dtypes,
+concrete shapes and byte order. Verify them and enforce size and integrity
+limits before restoring. A shape check alone cannot distinguish two
+same-sized fields swapped in transit. The reader consumes exactly one
+bundle and leaves following bytes for the caller.
+
+Saving an append history writes its logical contents without constructing
+a second dense tensor. Use a buffered sink for many small steps and flush
+before publishing. Restoring needs space for the full dense destination.
+If a read fails, discard the partial stream and retry from the beginning.
+
+Run the [append history](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/segments.rs)
+and [recurrence, RNG and shape validation](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+tests with no downloads. Expect three passing tests.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=checkpoint_streams --test_output=all --nocache_test_results
+```
 
 ## If it fails
 

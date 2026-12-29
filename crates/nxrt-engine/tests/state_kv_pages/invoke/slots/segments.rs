@@ -174,6 +174,82 @@ fn append_cost_is_independent_of_prefix_and_cancellation_discards_only_the_tail(
 }
 
 #[test]
+fn checkpoint_streams_segmented_fields_in_dense_lane_order() -> anyhow::Result<()> {
+    for axis in [0, 1] {
+        let mut stream = field_writer(&BundleOwner::new(), false, axis, false)?;
+        let mut value = stream.empty("prior")?;
+        let mut empty = Vec::new();
+        value.write_bundle_fields(&mut empty)?;
+        assert!(empty.is_empty());
+
+        let step_shape = if axis == 0 { [1, 2] } else { [2, 1] };
+        let seed = Tensor::from_f32(&step_shape, &[-1., -2.])?;
+        value = stream.initial_fields("prior", vec![("frames", seed)])?;
+
+        // Use uneven steps and distinct lane contents across several runs.
+        for index in 0..389 {
+            let count = 1 + index % 3;
+            let shape = if axis == 0 { [count, 2] } else { [2, count] };
+            let data = (0..count * 2)
+                .map(|i| (10 * index + i) as f32)
+                .collect::<Vec<_>>();
+            let step = Tensor::from_f32(&shape, &data)?;
+            let result = stream.invoke(&[("x", &step)], &[("prior", &value)])?;
+            value = result.state("next")?.clone();
+        }
+        let fields = value.export_fields()?;
+        let expected = fields[0].1.try_as_host_bytes()?;
+        let mut wire = vec![0; expected.len()];
+        let error = value
+            .write_bundle_fields(&mut &mut wire[..expected.len() - 1])
+            .unwrap_err();
+        assert!(error.to_string().contains("frames"), "{error}");
+        let (result, [total, largest]) = allocation_observer::requested_bytes(|| {
+            value
+                .write_bundle_fields(&mut wire.as_mut_slice())
+                .map_err(anyhow::Error::from)
+        });
+        result?;
+        assert!(
+            total < expected.len() / 4,
+            "allocated {total} bytes, largest {largest}"
+        );
+        assert_eq!(wire, expected);
+
+        // Keep the bare graph example in WORKFLOW_CHECKPOINTS.md executable.
+        use std::io::Seek;
+        let mut destination = field_writer(&BundleOwner::new(), false, axis, false)?;
+        let allocator = HostTensorAllocator::standalone();
+        let history = value;
+        let step = Tensor::from_f32(&step_shape, &[99., -99.])?;
+        let feeds = [("x", &step)];
+        let input = destination.shared_state_input("prior")?;
+        let shapes = history.field_shapes()?;
+        input.check_bundle_shapes(&shapes)?;
+        let mut file = tempfile::tempfile()?;
+        history.write_bundle_fields(&mut file)?;
+        file.rewind()?;
+        let restored = input.read_bundle_fields(&shapes, &allocator, &mut file)?;
+        let result = destination.invoke(&feeds, &[("prior", &restored)])?;
+
+        assert_eq!(
+            restored.export_fields()?[0].1.try_as_host_bytes()?,
+            expected
+        );
+        let uninterrupted = stream.invoke(&feeds, &[("prior", &history)])?;
+        let mut resumed = Vec::new();
+        result.state("next")?.write_bundle_fields(&mut resumed)?;
+        assert_eq!(
+            resumed,
+            uninterrupted.state("next")?.export_fields()?[0]
+                .1
+                .try_as_host_bytes()?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn every_segment_boundary_resumes_without_extra_snapshots() -> anyhow::Result<()> {
     let owner = BundleOwner::new();
     let bind = || {

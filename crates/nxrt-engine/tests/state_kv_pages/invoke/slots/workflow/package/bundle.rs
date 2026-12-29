@@ -395,6 +395,129 @@ fn moved_scan_package_starts_from_declared_zeros_and_forks_after_a_chunk() -> an
 }
 
 #[test]
+fn checkpoint_streams_validated_bundle_fields() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 32,
+    });
+    let n = g.symbol("frames")?;
+    let prior = g.bundle_input(
+        "prior",
+        BundleSpec {
+            schema: "example.audio.v1".into(),
+            fields: vec![
+                BundleField {
+                    name: "samples".into(),
+                    dtype: DataType::Float32,
+                    shape: vec![n],
+                },
+                BundleField {
+                    name: "valid".into(),
+                    dtype: DataType::Bool,
+                    shape: vec![n],
+                },
+            ],
+        },
+    )?;
+    let mut op = g.ops();
+    let values = prior.read(&mut op)?;
+    let next = prior.replace(&mut op, &[("samples", &values[0]), ("valid", &values[1])])?;
+    g.bundle_output("next", &next)?;
+    g.output("samples_out", &values[0])?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let session = open(&bytes, &BundleOwner::new())?;
+    let target = session.shared_state_input("prior")?;
+    let (allocator, ledger, memory) = staging_allocator(10)?;
+    let mut payload = [0, 0, 128, 63, 0, 0, 0, 64, 1, 2, 9];
+    let mut reader = payload.as_slice();
+    let err = target
+        .read_bundle_fields(&[&[2], &[3]], &allocator, &mut reader)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("extent"), "{err}");
+    assert_eq!(reader, payload);
+    assert!(target.check_bundle_shapes(&[&[2]]).is_err());
+    assert!(target.check_bundle_shapes(&[&[2, 1], &[2]]).is_err());
+    assert!(
+        target
+            .check_bundle_shapes(&[&[usize::MAX], &[usize::MAX]])
+            .is_err()
+    );
+
+    let shapes: &[&[usize]] = &[&[2], &[2]];
+    let err = target
+        .read_bundle_fields(shapes, &allocator, &mut reader)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("valid"), "{err}");
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(ledger.used(Tier::Host), 0);
+
+    payload[9] = 0;
+    let mut reader = payload.as_slice();
+    target.check_bundle_shapes(shapes)?;
+    let value = target.read_bundle_fields(shapes, &allocator, &mut reader)?;
+    assert_eq!(reader, &[9]);
+    let mut output = Vec::new();
+    value.write_bundle_fields(&mut output)?;
+    assert_eq!(output, &payload[..10]);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_streams_recurrence_and_rng_without_a_second_tensor_set() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("step.onnx"), source("example.step.v1")?)?;
+    let mut doc = bundle_document()?;
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots", "version":"1"});
+    save(dir.path(), &doc)?;
+    let (allocator, ledger, memory) = staging_allocator(32)?;
+    let mut opts = options(Arc::default())?;
+    opts.allocator = allocator.clone();
+    let program = ManagedWorkflow::open_package(dir.path(), None, opts)?;
+    let original = program.initial_fields("carry", seed()?)?;
+    let state = program.start(&[("carry", original.clone())])?;
+    let checkpoint = program.checkpoint(&state)?;
+    let digest = [29; 32];
+    let limits = Default::default();
+    let held = allocator.zeros(DataType::Float32, vec![8])?;
+    assert!(
+        state.export_fields("carry").is_err(),
+        "an independent copy would exceed the grant"
+    );
+    let mut file = Vec::new();
+    program.write_checkpoint(&checkpoint, digest, &mut file, limits)?;
+    let payload = &file[file.len() - 32 - 32..file.len() - 32];
+    let expected = seed()?
+        .into_iter()
+        .flat_map(|(_, t)| t.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(payload, expected);
+    drop(held);
+    memory.trim_idle(u64::MAX)?;
+
+    // A short final RNG field must release both earlier scalar allocations.
+    let err = program
+        .read_checkpoint(digest, &mut &file[..file.len() - 33], limits)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("rng"), "{err:#}");
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(ledger.used(Tier::Host), 0);
+    let restored = program.read_checkpoint(digest, &mut file.as_slice(), limits)?;
+    assert_eq!(ledger.used(Tier::Host), 32);
+    let mut retry = Vec::new();
+    program.write_checkpoint(&program.checkpoint(&restored)?, digest, &mut retry, limits)?;
+    assert_eq!(retry, file);
+    verify(original.export_fields()?, 2., 1., 0);
+    drop(restored);
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(ledger.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 fn moved_bundle_package_requires_a_seed_and_replays_the_selected_version() -> anyhow::Result<()> {
     let source_dir = tempfile::tempdir()?;
     let clean = tempfile::tempdir()?;
