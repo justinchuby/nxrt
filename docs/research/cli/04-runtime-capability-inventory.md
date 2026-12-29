@@ -77,10 +77,9 @@ identity exists.
 
 Low-level APIs:
 
-- `crates/nxrt-kv/src/lib.rs:72-84` — `rewind_to`, `checkpoint`, `restore`.
-- `crates/nxrt-kv/src/lib.rs:96-102` — `CacheCheckpoint { seq, position, page_ids }`.
-- `crates/nxrt-kv/src/paged_cache.rs:687-739` — `PagedKvCache::rewind_to` truncates/free pages, updates last-page fill, sequence length, and sink/window bookkeeping.
-- `crates/nxrt-kv/src/paged_cache.rs:778-800` — checkpoint records current position/page ids; restore rewinds to checkpoint position.
+- `KvCacheOps::rewind_to` truncates a sequence and updates the page references and window.
+- `KvCacheOps::fork` keeps a copy-on-write prefix alive across rewrites until `remove`.
+- Coordinate recovery through runtime versions when other state participates alongside KV.
 
 Engine-internal helpers:
 

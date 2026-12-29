@@ -337,6 +337,18 @@ when present. Opaque devices report their own counts without a readback.
 This checks transfer shape and assumes a backend that faithfully reports
 the data it copied.
 
+Changing the attention window keeps whole pages intersecting the requested
+prefix or recent rows. Dropping sinks releases their page references.
+A policy that needs an evicted row fails before any references change.
+The transition tests compare 8,000 cases with a full page table, then
+check encoded rows and scales against an unchanged sibling.
+
+Preview, fork and rewind take an exclusive end position. A cut at or inside
+the pinned prefix yields contiguous rows from zero. A cut strictly inside
+the gap fails. To preserve KV through a rewrite, keep a live fork and
+release it with `remove`. A cursor or page ID list cannot pin history.
+Use the runtime's versioned state for recovery across multiple participants.
+
 Prefetch requires all distinct pages in the requested range to fit in the
 hot tier together. A range can lie in the pinned prefix or the retained
 window. It cannot cross an evicted gap. Full restore includes both runs.
