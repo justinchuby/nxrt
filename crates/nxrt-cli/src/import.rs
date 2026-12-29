@@ -16,7 +16,7 @@ fn model_format(value: &str) -> Result<ModelFormat, String> {
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
-    /// PT2 file, GGUF decoder, Transformers directory or Diffusers pipeline (model_index.json).
+    /// PT2 file, GGUF decoder, Transformers checkpoint directory or Diffusers pipeline (model_index.json).
     #[arg(value_name = "SOURCE")]
     archive: PathBuf,
     /// Output .onnx, .onnx.textproto or .onnx.json file.
@@ -264,17 +264,14 @@ fn checkpoint(
     mode: WeightExport,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    use onnx_transformers_importer::{decoder_export_metadata, import_checkpoint};
     use std::io::Write;
     let budget = mapping_budget();
     let workflow = always || sidecar.is_some() || package.is_some();
     let (graph, weights, metadata) = if source.is_dir() {
-        let imported = import_checkpoint(source, budget, Default::default())
-            .context("import local Transformers decoder")?;
-        let metadata = workflow
-            .then(|| decoder_export_metadata(source, &imported.model, name))
-            .transpose()?;
-        (imported.model.graph, imported.weights, metadata)
+        let imported =
+            onnx_transformers_importer::import_for_export(source, budget, workflow.then_some(name))
+                .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
+        (imported.graph, imported.weights, imported.metadata)
     } else {
         let imported =
             nxrt_engine::engine::import_gguf_decoder(source, budget, workflow.then_some(name))

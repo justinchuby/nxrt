@@ -39,7 +39,16 @@ pub(crate) enum CausalPrepare {
     Component(ComponentPrepare),
 }
 
+pub(crate) type TaskExport = fn(
+    &std::path::Path,
+    std::sync::Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
+    nxrt_mobius::builder::Limits,
+    &[u8],
+    Option<&str>,
+) -> Result<crate::CheckpointExport>;
+
 pub(crate) struct FamilyRegistration {
+    export: Option<TaskExport>,
     pub model_type: &'static str,
     pub encoder: Option<EncoderProfile>,
     pub causal: Option<CausalPrepare>,
@@ -52,6 +61,7 @@ impl FamilyRegistration {
     pub const fn new(model_type: &'static str) -> Self {
         Self {
             model_type,
+            export: None,
             encoder: None,
             causal: None,
             encoder_decoder: None,
@@ -100,6 +110,11 @@ impl FamilyRegistration {
     pub const fn with_vision(mut self, prepare: VisionPrepare) -> Self {
         self.vision = Some(prepare);
         self
+    }
+
+    pub const fn with_export(mut self, export: TaskExport) -> Self {
+        self.export = Some(export);
+        self.with_explicit_component("import_for_export")
     }
 
     pub const fn with_explicit_component(mut self, entry_point: &'static str) -> Self {
@@ -289,6 +304,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
     waveform::WAV2VEC2,
     waveform::WAVLM,
+    crate::weathernext2::REGISTRATION,
     whisper::moss::REGISTRATION,
     whisper::audioflamingo3::REGISTRATION,
     whisper::audioflamingo3::PARENT,
@@ -327,4 +343,8 @@ pub(crate) fn encoder_decoder(model_type: &str) -> Option<EncoderDecoderPrepare>
 
 pub(crate) fn vision_prepare(model_type: &str) -> Option<VisionPrepare> {
     lookup(model_type)?.vision
+}
+
+pub(crate) fn task_export(model_type: &str) -> Option<TaskExport> {
+    lookup(model_type)?.export
 }

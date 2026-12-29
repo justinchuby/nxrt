@@ -14,7 +14,7 @@ nxrt generate ./model "Hello"      # one-shot generation
 nxrt import model.pt2 -o model.onnx.json
 nxrt import model.gguf -o decoder.onnx
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
-nxrt import ./checkpoint -o ./checkpoint/decoder.onnx
+nxrt import ./checkpoint -o ./checkpoint/model.onnx
 nxrt import ./checkpoint --package-dir exported --model-format textproto
 nxrt show ./model                  # resolved files + metadata
 nxrt list ./models                 # list models
@@ -24,10 +24,10 @@ nxrt version                       # version + execution providers
 `import` writes a graph in binary (`.onnx`), TextFormat (`.onnx.textproto`)
 or ProtoJSON (`.onnx.json`). Use a new directory with `--package-dir` for
 a manifest and matching workflow. Package formats are `binary` (default),
-`textproto` and `json`. A local Transformers decoder graph references its
+`textproto` and `json`. A loose Transformers graph references its
 immutable SafeTensors by relative path. The package copies each shard into an
-independent file and reads EOS IDs from `config.json`. Tokenizer
-assets are separate. A GGUF decoder can be a single file or any member of a
+independent file. Decoder workflows read EOS IDs from `config.json`.
+Tokenizer assets are separate. A GGUF decoder can be a single file or any member of a
 complete numbered split set. Its workflow uses embedded tokenizer facts.
 A Diffusers directory with `model_index.json` exports multiple graphs and
 tokenizer assets. For SD and SDXL still images,

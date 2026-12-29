@@ -1,5 +1,9 @@
 # Examples
 
+## Weather forecasting
+
+[Run a forecast and render a wind map](weathernext2/) using an imported graph and the Native CPU session.
+
 ## Mobius Rust authoring
 
 [`mobius-authoring/`](mobius-authoring/) contains two registry-only authoring

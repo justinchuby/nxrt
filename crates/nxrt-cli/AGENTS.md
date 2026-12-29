@@ -5,7 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Map --exclude-weights to name-based external initializers for GGUF and Transformers.
 - Route named GGUF sources to the same decoder admission as native generation.
-- Route local decoder directories to the Transformers frontend and use shared external-data export.
+- Route local checkpoint directories to the Transformers frontend and use shared external-data export.
 - Route model_index.json to the Diffusers frontend with explicit pipeline geometry and schedule. Delegate assembly publication to nxrt-model-io.
 - Map nxrt import and the PT2 convert command to shared file and package writers. Derive file format from the named destination.
 - Unified CLI and interactive REPL (`serve`, `generate`, `import`, `show`, `list`, `transcribe`, `profile`) mapping CLI arguments to engine/server APIs.

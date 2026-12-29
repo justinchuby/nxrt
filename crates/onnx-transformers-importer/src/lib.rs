@@ -77,6 +77,7 @@ mod t5;
 mod vision;
 mod voxtral;
 mod waveform;
+mod weathernext2;
 mod whisper;
 
 pub use voxtral::{
@@ -490,6 +491,38 @@ impl Default for ImportOptions {
 pub struct ImportedCheckpoint {
     pub model: BuiltModel,
     pub weights: Arc<WeightStore>,
+}
+
+/// A source-bound graph and optional workflow, ready for the shared package writer.
+pub struct CheckpointExport {
+    pub graph: nxrt_ir::Graph,
+    pub weights: Arc<WeightStore>,
+    pub metadata: Option<nxrt_metadata::InferenceMetadata>,
+}
+
+/// Select the task at Transformers ingress. The CLI only selects the destination.
+pub fn import_for_export(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    artifact: Option<&str>,
+) -> Result<CheckpointExport> {
+    let options = ImportOptions::default();
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    if let Some(export) =
+        family_registry::task_export(&resolver::checkpoint_identity(&bytes)?.model_type)
+    {
+        return export(directory, admission, options.graph_limits, &bytes, artifact);
+    }
+    let imported = import_checkpoint(directory, admission, options)
+        .context("import local Transformers decoder")?;
+    let metadata = artifact
+        .map(|name| decoder_export_metadata(directory, &imported.model, name))
+        .transpose()?;
+    Ok(CheckpointExport {
+        graph: imported.model.graph,
+        weights: imported.weights,
+        metadata,
+    })
 }
 
 /// Bind an imported decoder to an ONNX workflow using the checkpoint's actual

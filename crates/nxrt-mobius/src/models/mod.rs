@@ -51,6 +51,7 @@ pub mod hifi_gan;
 pub mod hybrid;
 pub mod indexed_patch_projector;
 pub mod keypoint_descriptor;
+pub mod mesh_forecast;
 pub mod mobilenet;
 pub mod normalized_cross_attention;
 pub mod normalized_cross_decoder;

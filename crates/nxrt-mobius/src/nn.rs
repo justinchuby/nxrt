@@ -318,6 +318,28 @@ impl Module for Linear {
     type Inputs = Value;
     type Outputs = Value;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        self.project(op, input, BiasPlacement::AfterProjection)
+    }
+}
+
+enum BiasPlacement {
+    AfterProjection,
+    Gemm,
+}
+
+impl Linear {
+    /// Use Gemm's C input when the source specifies an affine map and does
+    /// not require a separately rounded matrix product before adding bias.
+    pub(crate) fn affine(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        self.project(op, input, BiasPlacement::Gemm)
+    }
+
+    fn project(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Value,
+        placement: BiasPlacement,
+    ) -> Result<Value> {
         op.type_info(&input)?;
         let input = match self.bounds.as_deref() {
             Some([lo, hi, _, _]) => self.clip(op, input, lo, hi)?,
@@ -329,9 +351,20 @@ impl Module for Linear {
             .as_ref()
             .map(|bias| read_parameter(op, bias, self.dtype))
             .transpose()?;
-        let output = match &self.output_scale {
-            None => functional::linear(op, &input, &weight, bias.as_ref(), self.orientation)?,
-            Some(scale) => {
+        let output = match (&self.output_scale, placement, &bias) {
+            (None, BiasPlacement::Gemm, Some(bias)) => {
+                let trans_b = self.orientation == WeightOrientation::OutputInput;
+                functional::validate_linear(op, &input, &weight, Some(bias), trans_b)?;
+                op.onnx(
+                    "Gemm",
+                    &[(&input).into(), (&weight).into(), bias.into()],
+                    &[("transB", Attribute::Int(i64::from(trans_b)))],
+                )?
+            }
+            (None, _, _) => {
+                functional::linear(op, &input, &weight, bias.as_ref(), self.orientation)?
+            }
+            (Some(scale), _, _) => {
                 let projection = functional::linear(op, &input, &weight, None, self.orientation)?;
                 let scale = read_parameter(op, scale, self.dtype)?;
                 let scaled = op.mul(&projection, &scale)?;
