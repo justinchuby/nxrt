@@ -37,3 +37,25 @@ struct RunMemory: Encodable {
     """
   }
 }
+
+/// Descriptive statistics over the entire observed series after the first invocation.
+struct WarmLatency: Encodable {
+  let count: Int
+  let medianNanoseconds, populationStdDevNanoseconds: Double
+  let p95Nanoseconds: Int64?
+
+  init(samples: [Int64]) {
+    let warm = samples.dropFirst().sorted()
+    let n = warm.count
+    precondition(n > 0)
+    count = n
+    medianNanoseconds = (Double(warm[(n - 1) / 2]) + Double(warm[n / 2])) / 2
+    let mean = warm.reduce(0.0) { $0 + Double($1) } / Double(n)
+    let sum = warm.reduce(0.0) { partial, ns in
+      let delta = Double(ns) - mean
+      return partial + delta * delta
+    }
+    populationStdDevNanoseconds = (sum / Double(n)).squareRoot()
+    p95Nanoseconds = n >= 20 ? warm[(95 * n - 1) / 100] : nil
+  }
+}

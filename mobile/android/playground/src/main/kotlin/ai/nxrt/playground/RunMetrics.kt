@@ -50,3 +50,28 @@ internal class RunMemory(val beforeLoad: ProcessMemory, val afterLoad: ProcessMe
             size(afterRuns.lastOrNull()?.lifetimePeakResidentBytes)
     }
 }
+
+/** Descriptive statistics over the entire observed series after the first invocation. */
+internal class WarmLatency(samples: List<Long>) {
+    val count = samples.size - 1
+    val medianNanoseconds: Double
+    val populationStdDevNanoseconds: Double
+    val p95Nanoseconds: Long?
+
+    init {
+        require(count > 0) { "Measure at least two runs to summarize warm latency." }
+        val warm = samples.drop(1).sorted()
+        medianNanoseconds = (warm[(count - 1) / 2].toDouble() + warm[count / 2].toDouble()) / 2
+        val mean = warm.average()
+        val sum = warm.sumOf {
+            val delta = it.toDouble() - mean
+            delta * delta
+        }
+        populationStdDevNanoseconds = kotlin.math.sqrt(sum / count)
+        p95Nanoseconds = if (count >= 20) warm[(95 * count - 1) / 100] else null
+    }
+
+    fun json() = JSONObject().put("count", count).put("medianNanoseconds", medianNanoseconds)
+        .put("populationStdDevNanoseconds", populationStdDevNanoseconds)
+        .put("p95Nanoseconds", p95Nanoseconds)
+}

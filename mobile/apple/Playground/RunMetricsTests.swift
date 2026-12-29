@@ -2,7 +2,21 @@
 @testable import Playground
 import XCTest
 
-final class RunMemoryTests: XCTestCase {
+final class RunMetricsTests: XCTestCase {
+  func testWarmSeriesExcludesFirstAndUsesNearestRank() throws {
+    let short = WarmLatency(samples: [.max, 4, 2, 3, 1])
+    XCTAssertEqual(short.count, 4)
+    XCTAssertEqual(short.medianNanoseconds, 2.5)
+    XCTAssertEqual(short.populationStdDevNanoseconds, 1.25.squareRoot(), accuracy: 1e-12)
+    XCTAssertNil(short.p95Nanoseconds)
+    let long = WarmLatency(samples: [.max] + Array(Int64(1)...50).reversed())
+    XCTAssertEqual(long.medianNanoseconds, 25.5)
+    XCTAssertEqual(long.p95Nanoseconds, 48)
+    let data = try JSONEncoder().encode(short)
+    XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("p95Nanoseconds"))
+  }
+
+
   func testMissingCountersAndEarlierPeak() throws {
     let missing = ProcessMemory(residentBytes: nil, lifetimePeakResidentBytes: nil)
     let sample = ProcessMemory(residentBytes: 1024, lifetimePeakResidentBytes: 8192)

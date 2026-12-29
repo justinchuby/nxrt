@@ -96,6 +96,14 @@ extension PlaygroundUITests {
     XCTAssertTrue(timings.label.contains("Process lifetime peak RSS"))
     XCTAssertTrue(timings.label.contains("Largest post-run RSS"))
     XCTAssertFalse(timings.label.contains("Largest post-run RSS · unavailable"))
+    XCTAssertTrue(timings.label.contains("Warm 4 (ms)"))
+    let extended = app.buttons["Measure 51 runs"]
+    if !extended.isHittable { app.swipeDown() }
+    extended.tap()
+    if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(timings.waitForExistence(timeout: 15))
+    XCTAssertTrue(timings.label.contains("Warm 50 (ms)"))
+    XCTAssertTrue(timings.label.contains("p95"))
     library.tap()
     XCTAssertTrue(app.navigationBars["Saved models"].waitForExistence(timeout: 5), app.debugDescription)
     app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "relu.onnx.textproto ·")).firstMatch.tap()

@@ -132,7 +132,7 @@
         100000000000000000000010 = { isa = XCLocalSwiftPackageReference; relativePath = ..; };
         100000000000000000000011 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaygroundApp.swift; sourceTree = "<group>"; };
         100000000000000000000035 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Handwriting.swift; sourceTree = "<group>"; };
-        100000000000000000000109 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMemory.swift; sourceTree = "<group>"; };
+        100000000000000000000109 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMetrics.swift; sourceTree = "<group>"; };
         100000000000000000000110 = { isa = PBXBuildFile; fileRef = 100000000000000000000109; };
         100000000000000000000107 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TensorEditor.swift; sourceTree = "<group>"; };
         100000000000000000000108 = { isa = PBXBuildFile; fileRef = 100000000000000000000107; };
@@ -216,7 +216,7 @@
             dependencies = (300000000000000000000006,);
         };
         300000000000000000000016 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TensorEditorTests.swift; sourceTree = "<group>"; };
-        300000000000000000000020 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMemoryTests.swift; sourceTree = "<group>"; };
+        300000000000000000000020 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMetricsTests.swift; sourceTree = "<group>"; };
         300000000000000000000017 = { isa = PBXBuildFile; fileRef = 300000000000000000000016; };
         300000000000000000000021 = { isa = PBXBuildFile; fileRef = 300000000000000000000020; };
         300000000000000000000018 = { isa = PBXFileReference; lastKnownFileType = text; path = ../../native/tests/typed.onnx.textproto; sourceTree = "<group>"; };

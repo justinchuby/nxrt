@@ -432,8 +432,12 @@ inline payload limits independently. The Models tab uses 64 MiB. This does not c
 mapped external weights, device allocations, execution workspace or process
 memory. An omitted limit preserves the loader defaults.
 
-In **Models**, tap **Measure 5 runs** for a new session with one set of inputs.
-The first execution and the next four are reported separately. Only the last
+In **Models**, choose **Measure 5 runs** or **Measure 51 runs** for a fresh
+session with one set of inputs. Load and first execution are shown separately.
+The remaining 4 or 50 invocations form the warm series. Warm means the
+session has executed once. Caches may still be filling and the device may
+still be heating up. The longer comparison is bounded by run count and
+cannot establish thermally sustained performance. Only the last
 output is previewed. Stateful or random operations can change between runs.
 The load measurement covers native session construction. Each execution
 measurement covers synchronous native inference, excluding host input
@@ -447,15 +451,19 @@ Cancel or background the Models screen to stop submitting further passes.
 Already running native work may finish before teardown. Partial comparisons
 are discarded. Normal **Run locally** performs one run without timing.
 **Share diagnostics** opens the system share sheet with a versioned
-`nxrt.mobile.run.v3` JSON report. It contains platform, OS and runtime version,
-five durations and the session counters. The before and after snapshots
+`nxrt.mobile.run.v4` JSON report. It contains platform, OS and runtime version,
+all native durations in order (`samplesNanoseconds`) and session counters.
+The `warm` summary includes `count`, `medianNanoseconds` and
+`populationStdDevNanoseconds` (SD with denominator N). Only the long series
+reports `p95Nanoseconds` using nearest rank, the 48th fastest of 50.
+The before and after snapshots
 record the native call limit, power saver and the OS thermal category.
 These two samples cannot prove sustained performance or rule out an
 intermediate throttling event. The report omits paths, repository and graph
 names, input values, outputs and credentials. No upload happens automatically.
 
 The report's `memory` object samples app process RSS at `beforeLoad`,
-`afterLoad` and `afterRuns` (five entries with outputs still live). Each
+`afterLoad` and `afterRuns` (one entry per run with outputs still live). Each
 checkpoint omits unavailable counters. `residentBytes` measures current RSS
 and `lifetimePeakResidentBytes` includes earlier work in this process. iOS
 reads Mach task info and Android reads VmRSS and VmHWM from /proc/self/status.
