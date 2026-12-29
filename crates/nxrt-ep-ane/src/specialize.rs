@@ -666,7 +666,7 @@ impl Compiler<'_> {
                 let (prefix, suffix) = x.shape().split_at(axis);
                 reshape(b, &x, &[prefix.iter().product(), suffix.iter().product()])
             }
-            "Gemm" => projection::gemm(g, b, n, &x, out),
+            "Gemm" => projection::gemm(g, b, n, &x, out, self.range.projection_scale(out)),
             "RMSNormalization"
                 if n.inputs().len() == 2 && g.effective_opset(n).is_some_and(|v| v >= 23) =>
             {

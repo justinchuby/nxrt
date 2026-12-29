@@ -71,6 +71,14 @@ impl RangePlan {
         plan
     }
 
+    pub(super) fn projection_scale(&self, out: ValueId) -> f32 {
+        if self.scaled.contains(&out) {
+            SCALE
+        } else {
+            1.
+        }
+    }
+
     pub(super) fn adjust(&self, g: &Graph, n: &Node) -> Option<Node> {
         if self.policy == GroupNorm::Strict {
             return None;
@@ -107,7 +115,6 @@ fn closed(
         }
         if !visited.insert(v)
             || g.value(v).is_graph_output()
-            || regions.contains_key(&v)
             || g.value(v).dtype() != DataType::Float32
         {
             return None;
@@ -116,9 +123,14 @@ fn closed(
         if !n.is_default_domain() {
             return None;
         }
-        match n.op_type.as_str() {
-            "Add" => pending.extend(n.input_values()),
-            "Conv" => {
+        // Projection packing is local to each Gemm invocation, including
+        // a fused channel bias. Its inputs retain their original scale.
+        match (regions.get(&v), n.op_type.as_str()) {
+            (Some(Region::BiasedProjection { .. }), _) | (None, "Gemm") => {}
+            (Some(_), _) => return None,
+            (None, "Transpose" | "Reshape") => pending.push(input(n, 0).ok()?),
+            (None, "Add") => pending.extend(n.input_values()),
+            (None, "Conv") => {
                 let x = input(n, 0).ok()?;
                 if g.value(x).tensor_shape()?.len() != 4 {
                     return None;
@@ -147,11 +159,16 @@ fn closed(
                         return None;
                     }
                 }
-                "Conv" if slot == 0 => pending.push(m.output_values().next()?),
+                "Conv" | "Transpose" | "Reshape" if slot == 0 => {
+                    pending.push(m.output_values().next()?)
+                }
                 "Add" => pending.push(m.output_values().next()?),
                 _ => return None,
             }
         }
+    }
+    if !values.iter().any(|&v| producer(g, v, "Conv").is_ok()) {
+        return None;
     }
     values
         .iter()

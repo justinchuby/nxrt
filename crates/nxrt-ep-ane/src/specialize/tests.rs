@@ -4980,6 +4980,67 @@ fn native_channel_bias_preserves_each_projection_lane() {
     }
 }
 
+fn projected_residual() -> (Graph, ValueId) {
+    let (mut g, _, _) = biased_projection(true, 16, DataType::Float32);
+    let projected = g.outputs()[0];
+    g.remove_output(0);
+    let t = op(
+        &mut g,
+        "Transpose",
+        &[projected],
+        &[1, 16, 3],
+        &[("perm", Attribute::Ints(vec![0, 2, 1]))],
+    );
+    let shape = [1, 16, 1, 3];
+    let sizes = weight(&mut g, DataType::Int64, &[4], &[1i64, 16, 1, 3]);
+    let view = op(&mut g, "Reshape", &[t, sizes], &shape, &[]);
+    let x = g.create_value(DataType::Float32, static_shape([1, 1, 1, 3]));
+    g.add_input(x);
+    let w = weight(&mut g, DataType::Float32, &[16, 1, 1, 1], &[1f32; 16]);
+    let skip = op(&mut g, "Conv", &[x, w], &shape, &[]);
+    let sum = op(&mut g, "Add", &[view, skip], &shape, &[]);
+    let scale = weight(&mut g, DataType::Float32, &[16], &[1f32; 16]);
+    let bias = weight(&mut g, DataType::Float32, &[16], &[0f32; 16]);
+    let y = op(
+        &mut g,
+        "GroupNormalization",
+        &[sum, scale, bias],
+        &shape,
+        &[("num_groups", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    (g, projected)
+}
+
+#[test]
+fn residual_projection_requires_private_result() {
+    let (mut g, v) = projected_residual();
+    let scale = |g: &Graph| {
+        let src = Source::from(g);
+        let region = Region::detect(&src, producer(g, v, "Add").unwrap())
+            .unwrap()
+            .unwrap();
+        range::RangePlan::new(&src, GroupNorm::Scaled, &[(v, region)].into()).projection_scale(v)
+    };
+    GroupNorm::Scaled.plan(&g).unwrap();
+    assert_eq!(scale(&g), range::SCALE);
+    g.add_output(v);
+    assert_eq!(scale(&g), 1.);
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_scaled_projection_matches_unscaled_residual() {
+    let x = (0..48).map(|i| (i as f32 - 24.) / 8.).collect::<Vec<_>>();
+    let data: [&[f32]; 2] = [&x, &[1., -2., 3.]];
+    let (g, _) = projected_residual();
+    let reference = run_native_policy(g.clone(), &data, None, GroupNorm::Half);
+    let result = run_native_policy(g, &data, None, GroupNorm::Scaled);
+    for (actual, expected) in result[0].iter().zip(&reference[0]) {
+        assert!((actual - expected).abs() < 0.005, "{actual} vs {expected}");
+    }
+}
+
 fn fixed_angles(runtime: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
