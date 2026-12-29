@@ -921,13 +921,13 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
     let two = 2.try_into()?;
     let budget = {
         let plan = b.plan_resume(&mut state, u64::MAX)?;
-        // Both one-row slots migrate serially. Neither the other slot nor
-        // tensor carries keep a second provisional KV pair live.
+        // Each slot lends rows to an independent pool. Neither needs a
+        // provisional KV pair, even though both logical payloads move.
         assert_eq!(
             plan.migrated_slots().collect::<Vec<_>>(),
             [("left", 16), ("right", 16)]
         );
-        assert_eq!(plan.kv_staging_bytes(), 16);
+        assert_eq!(plan.kv_staging_bytes(), 0);
         plan.host_copy_bytes()
     };
     assert!(budget > 0);

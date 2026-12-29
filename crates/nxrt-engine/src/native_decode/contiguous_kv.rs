@@ -21,8 +21,8 @@ use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvDirect, KvExport, KvImport, KvRowStore, ProjectedKv, RowAppend, RowRead,
-        StoredKv,
+        ExactKvPrefixes, KvDirect, KvExport, KvImport, KvRowAccess, KvRowStore, ProjectedKv,
+        RowAppend, RowRead, StoredKv,
     },
 };
 
@@ -492,8 +492,8 @@ impl StoredKv for Version {
         Ok(Some(self.bank.pin(next)))
     }
 
-    fn supports_row_loan(&self) -> bool {
-        true
+    fn row_loan_access(&self) -> Option<KvRowAccess<'_>> {
+        Some(KvRowAccess::INDEPENDENT)
     }
 
     fn borrow_rows(&self, h: KvHistory) -> Result<Box<dyn KvRowReader + '_>> {

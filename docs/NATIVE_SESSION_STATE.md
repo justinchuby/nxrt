@@ -567,8 +567,11 @@ lossless import. The copy limit includes tensor carries and retained outputs.
 Descriptors, staging and store workspace still need their own headroom.
 The generation fixture has five KV rows but only two generated tokens.
 Sharing the owner saves all 80 KV bytes while 8 bytes of retained tensor
-payload still cross scopes. Paged import at two rows per block uses 32
-staging bytes. These are fixture payloads, independent of allocator overhead.
+payload still cross scopes. With two independent paged stores the same
+handoff copies 88 bytes and needs zero temporary KV tensor bytes. With two
+owners writing and reading the same pool it stages one block, 32 bytes
+for two rows in this example. The destination still funds its pages.
+See [the live handoff example](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines).
 
 A `SessionVersionConflict` means at least one observation is stale or
 foreign. Reconcile both owners before making a new decision. A refused

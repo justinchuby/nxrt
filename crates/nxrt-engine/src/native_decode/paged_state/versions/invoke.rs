@@ -7,10 +7,11 @@ use nxrt_kv::{KvKind, LayerKv, PagedKvCache, SequenceId};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
-        ExactKvPrefixes, KvBlocks, KvExport, KvImport, KvRowStore, ProjectedKv, RowAppend, RowRead,
-        RowReplacement, StoredKv,
+        ExactKvPrefixes, KvBlocks, KvExport, KvImport, KvRowAccess, KvRowStore, ProjectedKv,
+        RowAppend, RowRead, RowReplacement, StoredKv,
     },
 };
+use std::cell::Cell;
 
 type Result<T> = std::result::Result<T, SessionError>;
 
@@ -59,8 +60,8 @@ impl KvRowStore for PagedKvStore {
         true
     }
 
-    fn supports_row_import(&self) -> bool {
-        true
+    fn row_import_access(&self) -> Option<KvRowAccess<'_>> {
+        Some(KvRowAccess::pool(&self.0))
     }
 
     fn import_rows(&self, h: KvHistory, rows: &dyn KvRowReader) -> Result<Box<dyn StoredKv>> {
@@ -266,7 +267,7 @@ impl RowScratch {
 }
 
 struct BlockWriter<'a> {
-    layer: BorrowedLayer<'a, &'a mut PagedKvCache>,
+    layer: BorrowedLayer<&'a mut PagedKvCache, &'a Cell<usize>>,
     block: KvHistory,
 }
 impl KvRowWriter for BlockWriter<'_> {
@@ -282,19 +283,23 @@ impl KvRowWriter for BlockWriter<'_> {
 }
 
 /// Only an immutable view of the admitted layer is visible to the EP.
-struct BorrowedLayer<'a, C> {
+struct BorrowedLayer<C, Counter> {
     cache: C,
     sequence: SequenceId,
-    bytes_read: &'a std::cell::Cell<usize>,
+    bytes_read: Counter,
 }
-impl<C: std::ops::Deref<Target = PagedKvCache>> KvRowReader for BorrowedLayer<'_, C> {
+impl<C, Counter> KvRowReader for BorrowedLayer<C, Counter>
+where
+    C: std::ops::Deref<Target = PagedKvCache>,
+    Counter: std::borrow::Borrow<Cell<usize>>,
+{
     fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         checked_row(
             self.cache
                 .head_token_row(self.sequence, 0, KvKind::Key, head, position),
             head,
             position,
-            self.bytes_read,
+            self.bytes_read.borrow(),
         )
     }
     fn value(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
@@ -303,11 +308,48 @@ impl<C: std::ops::Deref<Target = PagedKvCache>> KvRowReader for BorrowedLayer<'_
                 .head_token_row(self.sequence, 0, KvKind::Value, head, position),
             head,
             position,
-            self.bytes_read,
+            self.bytes_read.borrow(),
         )
     }
 }
+fn invalid_export(error: anyhow::Error) -> SessionError {
+    SessionError::UnsupportedExecutionState {
+        reason: error.to_string(),
+    }
+}
+
+impl PagedHistory {
+    fn check_export(&self, cache: &PagedKvCache, h: KvHistory) -> anyhow::Result<()> {
+        check(cache, h)?;
+        let table = &cache.page_table;
+        anyhow::ensure!(
+            h.length == self.length
+                && table.sequence_len(self.sequence) == Some(self.length)
+                && table.sequence_start(self.sequence) == Some(0)
+                && table.sequence_sink_len(self.sequence) == Some(0),
+            "KV export requires a complete untrimmed prefix of {} rows, got {h:?}, restore the full history before projection",
+            self.length
+        );
+        Ok(())
+    }
+}
+
 impl StoredKv for PagedHistory {
+    fn row_loan_access(&self) -> Option<KvRowAccess<'_>> {
+        Some(KvRowAccess::pool(&self.store.0))
+    }
+
+    fn borrow_rows(&self, h: KvHistory) -> Result<Box<dyn KvRowReader + '_>> {
+        let loan = self.store.read().map_err(failure)?;
+        self.check_export(&loan, h).map_err(invalid_export)?;
+        Ok(Box::new(BorrowedLayer {
+            cache: loan,
+            sequence: self.sequence,
+            // Keep transfer reads out of the provider invocation counter.
+            bytes_read: Cell::new(0),
+        }))
+    }
+
     fn read(&self, request: RowRead<'_>) -> Result<()> {
         let loan = self.store.read().map_err(failure)?;
         let cache = loan.cache();
@@ -340,20 +382,8 @@ impl StoredKv for PagedHistory {
         let loan = self.store.read().map_err(failure)?;
         let cache = loan.cache();
         let h = destination.history();
-        check(cache, h).map_err(failure)?;
+        self.check_export(cache, h).map_err(invalid_export)?;
         let table = &cache.page_table;
-        if h.length != self.length
-            || table.sequence_len(self.sequence) != Some(self.length)
-            || table.sequence_start(self.sequence) != Some(0)
-            || table.sequence_sink_len(self.sequence) != Some(0)
-        {
-            return Err(SessionError::UnsupportedExecutionState {
-                reason: format!(
-                    "KV export requires a complete untrimmed prefix of {} rows, got {h:?}, restore the full history before projection",
-                    self.length
-                ),
-            });
-        }
         let pages = table.get_sequence(self.sequence).ok_or_else(|| {
             failure(anyhow::anyhow!(
                 "missing page table for {:?}, restore KV before export",
@@ -582,6 +612,52 @@ mod tests {
             .unwrap();
         cache.apply_sliding_window(seq, 1)?;
         assert_eq!(cache.retained_range(seq)?, 2..3);
+        Ok(())
+    }
+
+    #[test]
+    fn row_loan_rechecks_the_whole_cut_before_copying() -> anyhow::Result<()> {
+        let (pool, producer) = writer("history")?;
+        let (other, consumer) = writer("history")?;
+        let input = consumer.session().shared_state_input("history")?;
+        let allocator = nxrt_session::HostTensorAllocator::standalone();
+        let k = Tensor::from_f32(&[1, 1, 3, 2], &[1., 2., 3., 4., 5., 6.])?;
+        let v = Tensor::from_f32(&[1, 1, 3, 2], &[6., 5., 4., 3., 2., 1.])?;
+        let source = producer
+            .session()
+            .initial("history", [k.clone(), v.clone()])?;
+        let plan = || {
+            input
+                .plan_migration(&source)
+                .map(Option::unwrap)
+                .map_err(anyhow::Error::from)
+        };
+
+        let pending = plan()?;
+        assert_eq!(pending.kv_staging_bytes(), 0);
+        let busy = pool.write()?;
+        assert!(pending.stage(&allocator).is_err());
+        assert_eq!(other.live_page_counts()?, (0, 0));
+        drop(busy);
+
+        let reader = other.read()?;
+        assert!(plan()?.stage(&allocator).is_err());
+        drop(reader);
+        // A failed destination write must release the source read loan.
+        drop(pool.write()?);
+        let moved = plan()?.stage(&allocator)?;
+        drop(producer);
+        assert_eq!(pool.invocation_bytes_read(), 0);
+        let pending = plan()?;
+        evict_private_page(&pool)?;
+        let err = pending.stage(&allocator).err().expect("incomplete source");
+        assert!(err.to_string().contains("untrimmed"), "{err}");
+        assert_eq!(other.live_page_counts()?, (2, 0));
+        for (actual, expected) in moved.export()?.iter().zip([k, v]) {
+            assert_eq!(actual.try_as_host_bytes()?, expected.try_as_host_bytes()?);
+        }
+        drop(moved);
+        assert_eq!(other.live_page_counts()?, (0, 0));
         Ok(())
     }
 

@@ -2465,7 +2465,7 @@ offer and the pinned source's capabilities.
 | Destination offer | Source requirement | Temporary Host tensor payload |
 | --- | --- | --- |
 | `KvImport::Direct` | Exact full export | None |
-| `supports_row_import()` | Independent exact row loan, one nonempty lane | None |
+| `row_import_access()` | Compatible exact row loan, one nonempty lane | None |
 | `KvImport::Blocks(rows)` | Exact range export of a nonempty history | One block capped by the live length |
 | `KvImport::Pair` or unavailable ranges for a block offer | Exact full export | Full live K and V |
 
@@ -2477,12 +2477,24 @@ stride without exposing the three spare rows. A failed export discards
 the entire private bank. This saves staging while still copying every live
 element. Sharing an owner can avoid that copy too.
 
-For the reverse move a paged receiver can copy through a scoped
-`KvRowReader`. The source must explicitly support an independent loan.
-Acquire it without waiting and read only the pinned prefix without taking
-pool locks. A busy bank fails before import. One head lends its slices
-directly. Multiple heads reuse one private gather row. The reader drops
-after import and contributes no provider invocation bytes.
+A paged receiver can copy from a contiguous bank or another paged pool
+through a scoped `KvRowReader`. A busy source fails before import. One
+head lends its slices directly. Multiple heads reuse one private gather
+row. Transfer reads stay separate from provider invocation counters.
+
+For custom stores, implement `StoredKv::row_loan_access` with `borrow_rows`
+on the source and `KvRowStore::row_import_access` with `import_rows` on
+the destination. Both sides opt in independently.
+
+- Return `Some(KvRowAccess::INDEPENDENT)` only for isolated storage, such
+  as a fresh destination pool allocated on each import.
+- For a shared pool return `Some(KvRowAccess::pool(&pool))` on **every**
+  handle to the same underlying `Arc`, including wrappers. The session
+  compares these borrowed identities only while planning and rechecking
+  the transfer. Matching pools cannot overlap a reader and writer.
+- Return `None` if the conflict scope is unknown or the source cannot
+  hold a stable read loan without keeping a pool lock across the import.
+  Access declarations never authorize sharing a value across owners.
 
 Without such a loan a paged receiver requests one page at a time.
 The session reuses both Host fields through the short final block.
@@ -2493,8 +2505,10 @@ requires a new plan. Never retry an uncertain transfer.
 
 Inspect `kv_staging_bytes()` on a `StateMigration` or `WorkflowHandoff`
 before installation. Dense input or output needs no temporary KV pair.
-The workflow uses the maximum across serial imports. For example, two independent
-16-byte KV slots can move 32 bytes using 16 bytes of staging. Destination
+The workflow uses the maximum across serial imports. Two 16-byte KV slots
+moving between distinct paged pools copy 32 bytes with no KV tensor staging.
+If both use the same pool under different owners, serial block import needs
+at most 16 bytes of staging for those sizes. Destination
 storage, private gather rows and allocator overhead are separate. This
 estimate reserves no memory and does not replace the logical copy limit.
 

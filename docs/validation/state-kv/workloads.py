@@ -450,6 +450,7 @@ CASES = {
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
     ],
     "nxrt-engine-test": [
+        "native_decode::paged_state::versions::invoke::tests::row_loan_rechecks_the_whole_cut_before_copying",
         "engine::session_transfer::payload::incomplete_host_checkpoint_refunds_capacity_before_retry",
         "engine::session_transfer::payload::disk_restore_holds_one_cursor_and_rewinds_after_failure",
         "engine::runtime::tests::native_delta::migration_checks_both_live_versions_and_scope_before_funding",
