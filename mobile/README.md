@@ -74,7 +74,14 @@ tensor editor still handles ordinary tensor graphs only.
    or **Choose WAV** for a mono, 16 kHz, signed PCM16 recording between 0.1 and
    10 seconds. The demo uses an English speech recognizer and greedy CTC decoding.
    It needs no microphone permission. The app reads a selected file locally and
-   clears the transcript when backgrounded. See the [speech recipe](catalog/README.md#english-speech)
+   clears the transcript and timing when backgrounded. The real-time factor
+   (RTF) divides elapsed time by decoded frames / 16,000. A value below 1
+   means the pipeline finished faster than the recording plays. Timing starts
+   when reading the WAV and ends after text decoding. It includes local model
+   verification, feature extraction and recognition with fresh sessions,
+   and CTC decoding. It excludes selection, download and display. The timing
+   stays on screen only and is independent of the Models diagnostics export.
+   See the [speech recipe](catalog/README.md#english-speech)
    for model, recording and attribution details.
 7. **Download TinyStories** in **Models** installs a quantized language model
    and its tokenizer together (16 MB). Review the linked model card first.

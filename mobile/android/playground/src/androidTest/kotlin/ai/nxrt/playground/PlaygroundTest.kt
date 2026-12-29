@@ -157,6 +157,8 @@ class PlaygroundTest {
         waitForText("Transcribe sample", 90000)
         ui.onNodeWithText("Transcribe sample").performScrollTo().performClick()
         waitForText("where is my brother now", 45000)
+        ui.onNodeWithText("Audio 2040 ms", substring = true).assertExists()
+        ui.onNodeWithText("ms · RTF", substring = true).assertExists()
         removeExample("Download NeMo")
     }
 
