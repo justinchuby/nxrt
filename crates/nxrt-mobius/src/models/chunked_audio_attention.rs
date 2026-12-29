@@ -92,7 +92,9 @@ impl ChunkedAudioAttention {
         let start = op.sub(&time, &within)?;
         let start = op.onnx("Sub", &[(&start).into(), Input::I64(past)], &[])?;
         let start = axis(op, &start, &[-1])?;
-        let offsets = range(op, Input::I64(context))?;
+        let mut key = b"audio/context_offsets".to_vec();
+        key.extend_from_slice(&context.to_le_bytes());
+        let offsets = op.memo_value(mask, key, |op| range(op, Input::I64(context)))?;
         let key_index = op.add(&start, &offsets)?;
         let nonnegative = op.onnx("GreaterOrEqual", &[(&key_index).into(), Input::I64(0)], &[])?;
         let before_end = op.onnx("Less", &[(&key_index).into(), (&t).into()], &[])?;

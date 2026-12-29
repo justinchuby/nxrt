@@ -116,7 +116,7 @@ fn embedding_gemma2_audio_encoder_matches_staged_execution_across_layers() {
     );
     let session = |graph, weights| {
         InferenceSession::builder()
-            .model_graph(graph, weights)
+            .model_graph(super::quality::checked(graph), weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
@@ -225,7 +225,7 @@ fn embedding_gemma2_audio_attention_matches_block_relative_scores() {
             .is_some()
     );
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+        .model_graph(super::quality::checked(m.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -355,7 +355,7 @@ fn embedding_gemma2_audio_feed_forward_preserves_residual_and_stage_final_norm()
             final_norm
         );
         let mut session = InferenceSession::builder()
-            .model_graph(m.graph, m.weights)
+            .model_graph(super::quality::checked(m.graph), m.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -454,7 +454,7 @@ fn embedding_gemma2_causal_audio_conv_keeps_left_context_and_original_scalar_bou
     assert!(bound.weight().dims().is_empty());
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+        .model_graph(super::quality::checked(m.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -528,7 +528,7 @@ fn embedding_gemma2_audio_readout_projects_and_packs_valid_rows_in_batch_order()
         assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     }
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+        .model_graph(super::quality::checked(m.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -608,7 +608,7 @@ fn embedding_gemma2_audio_stem_masks_before_striding_and_preserves_odd_length() 
             .is_none()
     );
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+        .model_graph(super::quality::checked(m.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -655,11 +655,21 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     ] {
         add(&format!("{norm}.weight"), &[4], vec![1.; 4]);
     }
-    for role in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+    // Two identical queries share one KV head. Averaging the heads keeps
+    // the scalar oracle independent of how the graph represents GQA.
+    for (role, rows, cols) in [
+        ("q_proj", 8, 4),
+        ("k_proj", 4, 4),
+        ("v_proj", 4, 4),
+        ("o_proj", 4, 8),
+    ] {
+        let scale = if cols == 8 { 0.5 } else { 1. };
         add(
             &format!("self_attn.{role}.linear.weight"),
-            &[4, 4],
-            (0..16).map(|i| if i % 5 == 0 { 1. } else { 0. }).collect(),
+            &[rows, cols],
+            (0..rows * cols)
+                .map(|i| if (i / cols) % 4 == i % 4 { scale } else { 0. })
+                .collect(),
         );
     }
     for role in ["gate_proj", "up_proj", "down_proj"] {
@@ -667,7 +677,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     }
     let vision_config = json!({
         "model_type": "gemma4_vision", "hidden_size": 4, "intermediate_size": 4,
-        "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
         "rope_parameters":{"rope_type":"axial","rope_theta":100.}, "rms_norm_eps": 0.001,
         "patch_size": 1, "position_embedding_size": 4, "pooling_kernel_size": 2
     });
@@ -703,8 +713,8 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     .unwrap();
     assert_eq!(m.graph.opset_import(""), Some(29));
     let xy = [[0, 0], [1, 2], [-1, -1]];
-    assert!(m.validate_inputs([1, 3, 4], &xy, 8).is_err());
-    m.validate_inputs([1, 3, 4], &xy, 9).unwrap();
+    assert!(m.validate_inputs([1, 3, 4], &xy, 17).is_err());
+    m.validate_inputs([1, 3, 4], &xy, 18).unwrap();
     assert!(
         m.weights
             .named_initializer("vision_tower.patch_embedder.input_proj.weight")
@@ -715,8 +725,11 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         .named_initializer("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight")
         .unwrap();
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+    let count = |op: &str| m.graph.nodes().values().filter(|n| n.op_type == op).count();
+    assert_eq!(count("RotaryEmbedding"), 4);
+    assert_eq!(count("Attention"), 1);
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+        .model_graph(super::quality::checked(m.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -762,6 +775,58 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         }
     }
 
+    // Keep the original per-product rounding path for narrow checkpoints.
+    let narrow = tempfile::tempdir().unwrap();
+    super::write_checkpoint_storage(
+        narrow.path(),
+        &weights,
+        &json!({
+            "model_type":"embedding_gemma2","dtype":"bfloat16","vision_config":vision_config.clone()
+        }),
+        |key| Some(format!("vision_tower.encoder.{key}")),
+        &[],
+        None,
+        true,
+    );
+    let bf = import_embedding_gemma2_vision_encoder_checkpoint(
+        narrow.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        bf.graph
+            .nodes()
+            .values()
+            .all(|n| !matches!(n.op_type.as_str(), "RotaryEmbedding" | "Attention"))
+    );
+    let mut narrow_session = InferenceSession::builder()
+        .model_graph(super::quality::checked(bf.graph), bf.weights)
+        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let bytes = rows
+        .iter()
+        .flatten()
+        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+        .collect::<Vec<_>>();
+    let input = Tensor::from_raw(nxrt_ir::DataType::BFloat16, vec![1, 3, 4], &bytes).unwrap();
+    let actual = narrow_session
+        .run(&[("patch_embeddings", &input), ("pixel_position_ids", &ids)])
+        .unwrap();
+    assert_eq!(actual[0].shape, [1, 3, 4]);
+    for (pair, expected) in actual[0]
+        .as_bytes()
+        .chunks_exact(2)
+        .zip(out[0].to_vec_f32())
+    {
+        let got = half::bf16::from_le_bytes([pair[0], pair[1]]).to_f32();
+        assert!(
+            (got - expected).abs() < 0.05,
+            "BF16 axial output {got}, expected {expected}"
+        );
+    }
+
     let options = ImportOptions::default();
     let admission = Arc::new(Admission);
     let tower =
@@ -771,10 +836,10 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         import_embedding_gemma2_vision_stem_checkpoint(root.path(), admission, options).unwrap();
     let pool = import_embedding_gemma2_vision_pool_checkpoint(root.path(), options).unwrap();
     let xy = [[0, 0], [1, 0], [0, 1], [-1, -1]];
-    assert!(tower.validate_inputs([1, 4, 3], &xy, 15, 4).is_err());
-    assert!(tower.validate_inputs([1, 4, 3], &xy, 16, 3).is_err());
-    assert!(tower.validate_inputs([1, 4, 4], &xy, 16, 4).is_err());
-    tower.validate_inputs([1, 4, 3], &xy, 16, 4).unwrap();
+    assert!(tower.validate_inputs([1, 4, 3], &xy, 31, 4).is_err());
+    assert!(tower.validate_inputs([1, 4, 3], &xy, 32, 3).is_err());
+    assert!(tower.validate_inputs([1, 4, 4], &xy, 32, 4).is_err());
+    tower.validate_inputs([1, 4, 3], &xy, 32, 4).unwrap();
     for key in [
         "vision_tower.patch_embedder.input_proj.weight",
         "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight",
@@ -801,7 +866,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     let ids = Tensor::from_i64(&[1, 4, 2], &xy.concat()).unwrap();
     let run = |graph, weights, input_name, input: &Tensor| {
         InferenceSession::builder()
-            .model_graph(graph, weights)
+            .model_graph(super::quality::checked(graph), weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
@@ -853,8 +918,8 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     );
     let model =
         import_gemma4_vision_checkpoint(standalone.path(), Arc::new(Admission), options).unwrap();
-    assert!(model.validate_inputs([1, 4, 3], &xy, 16, 3).is_err());
-    model.validate_inputs([1, 4, 3], &xy, 16, 4).unwrap();
+    assert!(model.validate_inputs([1, 4, 3], &xy, 32, 3).is_err());
+    model.validate_inputs([1, 4, 3], &xy, 32, 4).unwrap();
     for key in [
         "std_bias",
         "std_scale",
@@ -887,13 +952,16 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     let padded = [[3, 3], [-1, -1], [0, 2], [-1, -1]];
     let unpadded = [[3, 3], [0, 0], [0, 2], [1, 2]];
     let mut unit = InferenceSession::builder()
-        .model_graph(model.graph.clone(), model.weights.clone())
+        .model_graph(
+            super::quality::checked(model.graph.clone()),
+            model.weights.clone(),
+        )
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
     for (positions, count) in [(padded, 2), (unpadded, 0)] {
-        assert!(model.validate_inputs([1, 4, 3], &positions, 15, 0).is_err());
-        model.validate_inputs([1, 4, 3], &positions, 16, 0).unwrap();
+        assert!(model.validate_inputs([1, 4, 3], &positions, 31, 0).is_err());
+        model.validate_inputs([1, 4, 3], &positions, 32, 0).unwrap();
         let ids = Tensor::from_i64(&[1, 4, 2], &positions.concat()).unwrap();
         let out = unit
             .run(&[("pixel_values", &pixels), ("pixel_position_ids", &ids)])
@@ -1037,7 +1105,7 @@ fn embedding_gemma2_patch_stem_combines_original_xy_tables_and_masks_pad_positio
         );
     }
     let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+        .model_graph(super::quality::checked(imported.graph), imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1090,7 +1158,10 @@ fn embedding_gemma2_position_pool_packs_xy_groups_without_padded_values() {
     bad[0] = [-1, 0];
     assert!(m.validate_inputs([2, 8, 4], &bad, 32).is_err());
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .model_graph(
+            super::quality::checked(m.graph),
+            Arc::new(nxrt_loader::WeightStore::new()),
+        )
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1192,7 +1263,7 @@ fn embedding_gemma2_media_connector_rounds_normalized_rows_before_projection() {
         );
         assert!(m.weights.named_initializer(roles[1 - i].0).is_none());
         let mut session = InferenceSession::builder()
-            .model_graph(m.graph, m.weights)
+            .model_graph(super::quality::checked(m.graph), m.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -1315,7 +1386,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
         .unwrap();
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     let mut session = InferenceSession::builder()
-        .model_graph(m.model.graph, m.weights)
+        .model_graph(super::quality::checked(m.model.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1381,7 +1452,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     let m = import_sentence().unwrap();
     assert_eq!(m.model.output_name, "sentence_embedding");
     let mut sentence = InferenceSession::builder()
-        .model_graph(m.model.graph, m.weights)
+        .model_graph(super::quality::checked(m.model.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1425,7 +1496,7 @@ fn check_media_sentence(root: &std::path::Path, sentence: &mut InferenceSession)
             .is_none()
     );
     let mut media = InferenceSession::builder()
-        .model_graph(model.model.graph, model.weights)
+        .model_graph(super::quality::checked(model.model.graph), model.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

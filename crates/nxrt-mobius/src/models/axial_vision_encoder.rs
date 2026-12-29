@@ -1,7 +1,9 @@
 //! Bidirectional vision transformer with independent rotary coordinates per axis.
+use super::dense::{Rotary, RotaryLayout};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    functional::{SdpaLayout, SdpaOptions, SdpaScale, sdpa},
     nn::{Activation, Linear, RmsNorm, read_parameter, unit_rms_norm},
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
@@ -51,45 +53,59 @@ fn unsqueeze(op: &mut OpBuilder<'_>, x: &Value, axes: &[i64]) -> Result<Value> {
     op.onnx("Unsqueeze", &[x.into(), Input::Ints(axes)], &[])
 }
 
-fn rotate(
-    op: &mut OpBuilder<'_>,
-    x: &Value,
-    cos: &Value,
-    sin: &Value,
-    quarter: i64,
-) -> Result<Value> {
-    let split = |op: &mut OpBuilder<'_>, start| {
+struct AxialPhases {
+    axes: [(Value, Value); 2],
+    width: i64,
+    fp32: bool,
+}
+
+impl AxialPhases {
+    fn rotate(&self, op: &mut OpBuilder<'_>, x: &Value, heads: usize) -> Result<Value> {
+        let mut values = Vec::new();
+        let width = self.width;
+        let slice = |op: &mut OpBuilder<'_>, start, end| {
+            op.onnx(
+                "Slice",
+                &[
+                    x.into(),
+                    Input::Ints(&[start]),
+                    Input::Ints(&[end]),
+                    Input::Ints(&[-1]),
+                ],
+                &[],
+            )
+        };
+        for (start, (c, s)) in [0, width].into_iter().zip(&self.axes) {
+            if self.fp32 {
+                let part = slice(op, start, start + width)?;
+                values.push(Rotary::apply_phases(
+                    op,
+                    &part,
+                    c,
+                    s,
+                    heads,
+                    width,
+                    RotaryLayout::SplitHalves,
+                )?);
+            } else {
+                // BF16 rounds each product before the sum. A fused rotary
+                // operator may widen the two products and round just once.
+                let a = slice(op, start, start + width / 2)?;
+                let b = slice(op, start + width / 2, start + width)?;
+                let ac = op.mul(&a, c)?;
+                let bs = op.mul(&b, s)?;
+                let as_ = op.mul(&a, s)?;
+                let bc = op.mul(&b, c)?;
+                values.push(op.sub(&ac, &bs)?);
+                values.push(op.add(&as_, &bc)?);
+            }
+        }
         op.onnx(
-            "Slice",
-            &[
-                x.into(),
-                Input::Ints(&[start]),
-                Input::Ints(&[start + quarter]),
-                Input::Ints(&[-1]),
-            ],
-            &[],
+            "Concat",
+            &values.iter().map(Input::Value).collect::<Vec<_>>(),
+            &[("axis", Attribute::Int(-1))],
         )
-    };
-    let mut values = Vec::with_capacity(4);
-    for axis in 0..2 {
-        let c = gather(op, cos, 2, axis)?;
-        let s = gather(op, sin, 2, axis)?;
-        let c = unsqueeze(op, &c, &[2])?;
-        let s = unsqueeze(op, &s, &[2])?;
-        let a = split(op, 2 * axis * quarter)?;
-        let b = split(op, (2 * axis + 1) * quarter)?;
-        let ac = op.mul(&a, &c)?;
-        let bs = op.mul(&b, &s)?;
-        let as_ = op.mul(&a, &s)?;
-        let bc = op.mul(&b, &c)?;
-        values.push(op.sub(&ac, &bs)?);
-        values.push(op.add(&as_, &bc)?);
     }
-    op.onnx(
-        "Concat",
-        &values.iter().map(Input::Value).collect::<Vec<_>>(),
-        &[("axis", Attribute::Int(-1))],
-    )
 }
 
 impl AxialVisionEncoder {
@@ -206,10 +222,7 @@ impl AxialVisionEncoder {
         let q_width = heads
             .checked_mul(head)
             .ok_or_else(|| invalid("query width exceeds Int64"))?;
-        let padding = op.onnx("Equal", &[xy.into(), Input::I64(-1)], &[])?;
-        let pad_x = gather(op, &padding, -1, 0)?;
-        let pad_y = gather(op, &padding, -1, 1)?;
-        let padding = op.onnx("And", &[(&pad_x).into(), (&pad_y).into()], &[])?;
+        let padding = super::axial_patch_stem::patch_padding(op, xy)?;
         let keep = op.unary("Not", &padding)?;
         let keep = unsqueeze(op, &keep, &[1, 2])?;
         let quarter = (head / 4) as usize;
@@ -233,7 +246,24 @@ impl AxialVisionEncoder {
         let sine = op.unary("Sin", &angles)?;
         let cos = op.cast(&cosine, self.dtype)?;
         let sin = op.cast(&sine, self.dtype)?;
-        let repeat = if heads == kv_heads {
+        let fp32 = self.dtype == DataType::Float32;
+        let mut axis_phase = |phase: &Value, axis| {
+            let table = gather(op, phase, 2, axis)?;
+            if fp32 {
+                Ok(table)
+            } else {
+                unsqueeze(op, &table, &[2])
+            }
+        };
+        let phases = AxialPhases {
+            axes: [
+                (axis_phase(&cos, 0)?, axis_phase(&sin, 0)?),
+                (axis_phase(&cos, 1)?, axis_phase(&sin, 1)?),
+            ],
+            width: head / 2,
+            fp32,
+        };
+        let repeat = if fp32 || heads == kv_heads {
             None
         } else {
             op.check_inline_budget(
@@ -262,42 +292,62 @@ impl AxialVisionEncoder {
                 let q = self.norm(op, &q, Some(&block.query_norm))?;
                 let k = self.norm(op, &k, Some(&block.key_norm))?;
                 let v = self.norm(op, &v, None)?;
-                let q = rotate(op, &q, &cos, &sin, head / 4)?;
-                let k = rotate(op, &k, &cos, &sin, head / 4)?;
-                let q = op.transpose(&q, &[0, 2, 1, 3])?;
-                let k = op.transpose(&k, &[0, 2, 3, 1])?;
                 let v = op.transpose(&v, &[0, 2, 1, 3])?;
-                let grouped = |op: &mut OpBuilder<'_>, x: Value| {
-                    if let Some(indices) = &repeat {
-                        op.onnx(
-                            "Gather",
-                            &[(&x).into(), Input::Ints(indices)],
-                            &[("axis", Attribute::Int(1))],
-                        )
-                    } else {
-                        Ok(x)
-                    }
+                let z = if fp32 {
+                    let q = op.transpose(&q, &[0, 2, 1, 3])?;
+                    let k = op.transpose(&k, &[0, 2, 1, 3])?;
+                    let q = phases.rotate(op, &q, self.heads.get())?;
+                    let k = phases.rotate(op, &k, self.kv_heads.get())?;
+                    sdpa(
+                        op,
+                        &q,
+                        &k,
+                        &v,
+                        SdpaOptions {
+                            layout: SdpaLayout::ExplicitHeads,
+                            mask: Some(&keep),
+                            scale: Some(SdpaScale::new(1.)?),
+                            right_aligned_causal: None,
+                        },
+                    )?
+                } else {
+                    // Keep the checkpoint's BF16 score and probability round trips.
+                    let q = phases.rotate(op, &q, self.heads.get())?;
+                    let k = phases.rotate(op, &k, self.kv_heads.get())?;
+                    let q = op.transpose(&q, &[0, 2, 1, 3])?;
+                    let k = op.transpose(&k, &[0, 2, 3, 1])?;
+                    let grouped = |op: &mut OpBuilder<'_>, x: Value| {
+                        if let Some(indices) = &repeat {
+                            op.onnx(
+                                "Gather",
+                                &[(&x).into(), Input::Ints(indices)],
+                                &[("axis", Attribute::Int(1))],
+                            )
+                        } else {
+                            Ok(x)
+                        }
+                    };
+                    let k = grouped(op, k)?;
+                    let v = grouped(op, v)?;
+                    let scores = op.matmul(&q, &k)?;
+                    let scores = op.cast(&scores, DataType::Float32)?;
+                    let scores = op.onnx(
+                        "Where",
+                        &[
+                            (&keep).into(),
+                            (&scores).into(),
+                            Input::F32(f32::NEG_INFINITY),
+                        ],
+                        &[],
+                    )?;
+                    let probs = op.onnx(
+                        "Softmax",
+                        &[(&scores).into()],
+                        &[("axis", Attribute::Int(-1))],
+                    )?;
+                    let probs = op.cast(&probs, self.dtype)?;
+                    op.matmul(&probs, &v)?
                 };
-                let k = grouped(op, k)?;
-                let v = grouped(op, v)?;
-                let scores = op.matmul(&q, &k)?;
-                let scores = op.cast(&scores, DataType::Float32)?;
-                let scores = op.onnx(
-                    "Where",
-                    &[
-                        (&keep).into(),
-                        (&scores).into(),
-                        Input::F32(f32::NEG_INFINITY),
-                    ],
-                    &[],
-                )?;
-                let probs = op.onnx(
-                    "Softmax",
-                    &[(&scores).into()],
-                    &[("axis", Attribute::Int(-1))],
-                )?;
-                let probs = op.cast(&probs, self.dtype)?;
-                let z = op.matmul(&probs, &v)?;
                 let z = op.transpose(&z, &[0, 2, 1, 3])?;
                 let z = op.reshape_to(&z, &[0, 0, q_width])?;
                 let z = block.attention_out.forward(op, z)?;

@@ -234,7 +234,12 @@ impl MelSubsample {
             let y = stage.norm.forward(op, y)?;
             let y = op.cast(&y, self.dtype)?;
             let y = op.unary("Relu", &y)?;
-            x = op.transpose(&y, &[0, 3, 1, 2])?;
+            // The final projection consumes channels last directly.
+            x = if i + 1 == self.stages.len() {
+                y
+            } else {
+                op.transpose(&y, &[0, 3, 1, 2])?
+            };
             mask = op.onnx(
                 "Slice",
                 &[
@@ -250,7 +255,6 @@ impl MelSubsample {
         let width = i64::try_from(self.projection.input_width()).map_err(|_| {
             MobiusError::InvalidArgument("mel projection width exceeds Int64".into())
         })?;
-        let x = op.transpose(&x, &[0, 2, 3, 1])?;
         let x = op.reshape_to(&x, &[0, 0, width])?;
         let x = self.projection.forward(op, x)?;
         graph.output("audio_embeddings", &x)?;
