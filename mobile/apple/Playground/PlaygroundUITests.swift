@@ -555,6 +555,9 @@ extension PlaygroundUITests {
     XCTAssertTrue(app.buttons["Text workflow unavailable"].waitForExistence(timeout: 5))
     app.swipeUp()
     XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
+    let payload = app.staticTexts["tensorPayload"]
+    XCTAssertTrue(payload.waitForExistence(timeout: 5))
+    XCTAssertTrue(payload.label.contains("inputs 4 B · outputs 4 B"), payload.label)
     #if TEST_DRIFT_METAL
     app.buttons["placement"].tap()
     app.buttons["Require Drift Metal"].tap()

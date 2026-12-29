@@ -287,3 +287,15 @@ func cancelledConstructionReleasesBeforeThrowing() async throws {
   for await event in events { order.append(event) }
   #expect(order == ["released", "returned"])
 }
+
+@Test func packedPayloadDeclarations() async throws {
+  let url = fixture.deletingLastPathComponent().appendingPathComponent("tests/payload.onnx.textproto")
+  let signature = try await Session.inspect(url).signature
+  let payload = try signature.tensorPayload()
+  #expect(payload.inputBytes == nil)
+  #expect(payload.outputBytes == 4)
+  #expect(payload.inputs.map(\.bytes) == [2, 3, 4, 0, nil, nil])
+  #expect(payload.inputs[4].unknown == .elementType)
+  #expect(payload.inputs[5].unknown == .rank)
+  #expect(try signature.tensorPayload(includeInitializers: true).inputs.first?.bytes == 4)
+}

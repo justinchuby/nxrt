@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.Session
+import ai.nxrt.tensorPayload
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import org.junit.Test
@@ -24,6 +25,25 @@ class TensorEditorTest {
         }
     }
 
+    @Test fun packedPayloadDeclarations() {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val file = File.createTempFile("payload", ".onnx.textproto", runner.targetContext.cacheDir)
+        try {
+            runner.context.assets.open("payload.onnx.textproto").use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            val signature = Session.inspect(file.absolutePath).signature
+            val payload = signature.tensorPayload()
+            check(payload.inputBytes == null && payload.outputBytes == 4L)
+            check(payload.inputs.map { it.bytes } == listOf(2L, 3L, 4L, 0L, null, null))
+            check(payload.inputs[4].unknown == ai.nxrt.TensorPayload.Unknown.ElementType)
+            check(payload.inputs[5].unknown == ai.nxrt.TensorPayload.Unknown.Rank)
+            check(signature.tensorPayload(includeInitializers = true).inputs.first().bytes == 4L)
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun mixedFeeds() {
         val runner = InstrumentationRegistry.getInstrumentation()
         val file = File.createTempFile("typed", ".onnx.textproto", runner.targetContext.cacheDir)
@@ -38,7 +58,17 @@ class TensorEditorTest {
                 val sizes = mapOf(-1L to "1", -2L to "2", -3L to "3")
                 val edits = mapOf("ids" to "9007199254740993, -2", "mask" to "true, 0", "lengths" to "2",
                     "image" to "255, 1, 2, 3, 4, 5", "delta" to "-128", "gain" to "1.25")
+                val estimate = source.tensorPayload(sizes.mapValues { it.value.toLong() })
+                check(source.tensorPayload().inputBytes == null)
+                check(source.tensorPayload(mapOf(-1L to Long.MAX_VALUE, -2L to 2L)).inputBytes == null)
+                check(runCatching { source.tensorPayload(mapOf(-1L to -1L)) }.isFailure)
+                check(runCatching { source.tensorPayload(mapOf(-99L to 1L)) }.isFailure)
+                check(!editorPayload(source, sizes).blocked)
+                check(editorPayload(source, mapOf(-1L to "1000000")).blocked)
+                check(editorPayload(source, mapOf(-1L to "")).blocked)
+                check(source.tensorPayload(mapOf(-1L to 1L, -2L to 0L, -3L to 3L)).inputBytes == 15L)
                 val inputs = feeds(source, plan, edits, sizes)
+                check(estimate.inputBytes == inputs.values.sumOf { it.data.size.toLong() })
                 check(inputs.getValue("ids").shape.contentEquals(longArrayOf(1, 2)))
                 check(inputs.getValue("mask").shape.contentEquals(longArrayOf(1, 2)))
                 check(inputs.getValue("image").shape.contentEquals(longArrayOf(3, 2)))
@@ -53,6 +83,7 @@ class TensorEditorTest {
                 check(runCatching { feeds(source, plan, edits, sizes + (-3L to "2"), feed) }.isFailure)
                 check(runCatching { MediaFeed(port, ai.nxrt.Tensor(2, longArrayOf(3, 1), ByteArray(3))) }.isFailure)
                 val outputs = session.run(inputs, plan.outputs.map { it.name })
+                check(estimate.outputBytes == outputs.values.sumOf { it.data.size.toLong() })
                 for ((name, input) in inputs) {
                     val output = outputs.getValue("out_$name")
                     check(output.dtype == input.dtype && output.data.contentEquals(input.data))

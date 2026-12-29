@@ -861,6 +861,43 @@ that signature before execution. For automatic inputs, use
 inputs that already have initializers. Inspection alone does not establish operator
 support, memory fit or output correctness.
 
+### Estimate dense input and output sizes
+
+Call `tensorPayload` on the inspected or prepared signature. For example, if
+the current signature uses `-1` for batch and `-2` for sequence length, compare
+candidate lengths before allocating input tensors.
+
+```swift
+for length: Int64 in [128, 2048] {
+  let estimate = try source.signature.tensorPayload(sizes: [-1: 1, -2: length])
+  print(length, estimate.inputBytes as Any, estimate.outputBytes as Any)
+}
+```
+
+```kotlin
+import ai.nxrt.tensorPayload
+
+for (length in listOf(128L, 2048L)) {
+    val estimate = source.signature.tensorPayload(mapOf(-1L to 1L, -2L to length))
+    println("$length ${estimate.inputBytes} ${estimate.outputBytes}")
+}
+```
+
+Each estimate counts one logical dense payload per port, rounding each packed
+tensor to whole bytes. A scalar has one element. A zero axis makes the element
+count zero. Source inputs with defaults are omitted unless `includeInitializers`
+is true. An unknown rank, unresolved nonzero shape, variable-width element
+type or arithmetic overflow leaves the corresponding byte total unavailable.
+Inspect `inputs` and `outputs` for per-port sizes and reasons. Provide bindings
+from the same signature. The SDK rejects unknown IDs and negative sizes.
+
+Playground updates these numbers from the current editor sizes (initially 1
+for each input symbol). It checks its one-million-input-element limit before
+running. Placement inspection remains available for oversized requests.
+Weights, intermediate activations, state growth, allocator alignment, copies,
+and shared backing are outside the estimate. A small payload establishes
+neither operator compatibility nor peak memory fit.
+
 ## Choose execution placement
 
 The current mobile builds include Native CPU. The device names in the SDK

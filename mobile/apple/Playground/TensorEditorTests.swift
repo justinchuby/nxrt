@@ -28,7 +28,17 @@ final class TensorEditorTests: XCTestCase {
     let sizes: [Int64: String] = [-1: "1", -2: "2", -3: "3"]
     let edits = ["ids": "9007199254740993, -2", "mask": "true, 0", "lengths": "2",
                  "image": "255, 1, 2, 3, 4, 5", "delta": "-128", "gain": "1.25"]
+    let estimate = try source.tensorPayload(sizes: [-1: 1, -2: 2, -3: 3])
+    XCTAssertNil(try source.tensorPayload().inputBytes)
+    XCTAssertNil(try source.tensorPayload(sizes: [-1: Int64.max, -2: 2]).inputBytes)
+    XCTAssertThrowsError(try source.tensorPayload(sizes: [-1: -1]))
+    XCTAssertThrowsError(try source.tensorPayload(sizes: [-99: 1]))
+    XCTAssertFalse(EditorPayload(source, sizes).blocked)
+    XCTAssertTrue(EditorPayload(source, [-1: "1000000"]).blocked)
+    XCTAssertTrue(EditorPayload(source, [-1: ""]).blocked)
+    XCTAssertEqual(try source.tensorPayload(sizes: [-1: 1, -2: 0, -3: 3]).inputBytes, 15)
     let inputs = try feeds(source, plan, edits, sizes)
+    XCTAssertEqual(estimate.inputBytes, Int64(inputs.values.reduce(0) { $0 + $1.bytes.count }))
     XCTAssertEqual(inputs["ids"]?.shape, [1, 2])
     XCTAssertEqual(inputs["mask"]?.shape, [1, 2])
     XCTAssertEqual(inputs["image"]?.shape, [3, 2])
@@ -44,6 +54,7 @@ final class TensorEditorTests: XCTestCase {
     XCTAssertThrowsError(try MediaFeed(port, Tensor(dataType: 2, shape: [3, 1], bytes: Data(count: 3))))
     let outputs = try await session.run(inputs, outputs: plan.outputs.map(\.name))
     await session.close()
+    XCTAssertEqual(estimate.outputBytes, Int64(outputs.values.reduce(0) { $0 + $1.bytes.count }))
     for (name, input) in inputs {
       let output = try XCTUnwrap(outputs["out_" + name])
       XCTAssertEqual(output.bytes, input.bytes)

@@ -1,6 +1,8 @@
 import Foundation
 import NXRT
 
+private let editorLimit: Int64 = 1_000_000
+
 enum EditorType: Int32 {
   case float32 = 1, uint8 = 2, int8 = 3, int32 = 6, int64 = 7, bool = 9
 
@@ -132,7 +134,7 @@ struct MediaFeed {
 // port name and position, then enforce both sets of equality constraints.
 func feeds(_ source: ModelSignature, _ prepared: ModelSignature, _ edits: [String: String],
            _ dimensions: [Int64: String], media: MediaFeed? = nil) throws -> [String: Tensor] {
-  var remaining: Int64 = 1_000_000
+  var remaining = editorLimit
   var tensors: [String: Tensor] = [:]
   var bound: [Int64: Int64] = [:]
   var ports: [String: ModelPort] = [:]
@@ -146,7 +148,7 @@ func feeds(_ source: ModelSignature, _ prepared: ModelSignature, _ edits: [Strin
     var count: Int64 = 1
     let shape = try zip(axes, plan).map { dim, expected -> Int64 in
       let extent = dim < 0 ? Int64(dimensions[dim] ?? "1") : dim
-      guard let n = extent, (0...1_000_000).contains(n), n == 0 || count <= remaining / n else {
+      guard let n = extent, (0...editorLimit).contains(n), n == 0 || count <= remaining / n else {
         throw LabError("Use nonnegative sizes and at most one million input elements total.")
       }
       guard n == (expected < 0 ? bound[expected] ?? n : expected) else {
@@ -172,4 +174,37 @@ func feeds(_ source: ModelSignature, _ prepared: ModelSignature, _ edits: [Strin
     throw LabError("Prepared graph has no input \(media.name). Remove the media or change placement.")
   }
   return tensors
+}
+
+struct EditorPayload {
+  let summary: String
+  let blocked: Bool
+
+  init(_ signature: ModelSignature, _ dimensions: [Int64: String]) {
+    var sizes: [Int64: Int64] = [:]
+    for id in editorSymbols(signature) {
+      guard let size = Int64(dimensions[id] ?? "1"), (0...editorLimit).contains(size) else {
+        summary = "Enter an integer from 0 to 1000000 for size s\(-id)."
+        blocked = true
+        return
+      }
+      sizes[id] = size
+    }
+    guard let payload = try? signature.tensorPayload(sizes: sizes) else {
+      summary = "Check input sizes against this model's dimensions."
+      blocked = true
+      return
+    }
+    func display(_ bytes: Int64?) -> String { bytes.map { "\($0) B" } ?? "unknown" }
+    let estimate = "Estimated tensors · inputs \(display(payload.inputBytes)) · outputs \(display(payload.outputBytes))"
+    var remaining = editorLimit
+    blocked = payload.inputs.contains { port in
+      guard let count = port.elements else { return port.unknown == .overflow }
+      guard count <= remaining else { return true }
+      remaining -= count
+      return false
+    }
+    summary = estimate + (blocked ? "\nReduce input sizes to at most one million elements total or use the SDK."
+      : "\nDense data only. Peak memory unknown.")
+  }
 }

@@ -1,10 +1,14 @@
 package ai.nxrt.playground
 
 import ai.nxrt.ModelSignature
+import ai.nxrt.TensorPayload
+import ai.nxrt.tensorPayload
 import ai.nxrt.ModelPort
 import ai.nxrt.Tensor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+
+private const val editorLimit = 1_000_000L
 
 internal enum class EditorType(val dtype: Int, private val width: Int) {
     Float32(1, 4), UInt8(2, 1), Int8(3, 1), Int32(6, 4), Int64(7, 8), Bool(9, 1);
@@ -98,7 +102,7 @@ internal class MediaFeed(port: ModelPort, val tensor: Tensor) {
 // axis position, then enforce the prepared graph's equality constraints.
 internal fun feeds(source: ModelSignature, prepared: ModelSignature, edits: Map<String, String>,
                    dimensions: Map<Long, String>, media: MediaFeed? = null): Map<String, Tensor> {
-    var remaining = 1_000_000L
+    var remaining = editorLimit
     val bound = mutableMapOf<Long, Long>()
     val ports = source.inputs.associateBy { it.name }
     require(media == null || prepared.inputs.any { it.name == media.name }) {
@@ -116,7 +120,7 @@ internal fun feeds(source: ModelSignature, prepared: ModelSignature, edits: Map<
         val shape = LongArray(axes.size) { index ->
             val dim = axes[index]
             val n = if (dim < 0) (dimensions[dim] ?: "1").toLongOrNull() else dim
-            require(n != null && n in 0..1_000_000L && (n == 0L || count <= remaining / n)) {
+            require(n != null && n in 0..editorLimit && (n == 0L || count <= remaining / n)) {
                 "Use nonnegative sizes and at most one million input elements total."
             }
             val expected = plan[index]
@@ -137,4 +141,25 @@ internal fun feeds(source: ModelSignature, prepared: ModelSignature, edits: Map<
             port.name to Tensor(port.dtype, shape, type.parse(edits[port.name].orEmpty(), count.toInt(), port.name))
         }
     }
+}
+
+internal data class EditorPayload(val summary: String, val blocked: Boolean)
+
+internal fun editorPayload(signature: ModelSignature, dimensions: Map<Long, String>): EditorPayload {
+    val sizes = editorSymbols(signature).associateWith { id ->
+        (dimensions[id] ?: "1").toLongOrNull()?.takeIf { it in 0..editorLimit }
+            ?: return EditorPayload("Enter an integer from 0 to 1000000 for size s${-id}.", true)
+    }
+    val payload = signature.tensorPayload(sizes)
+    fun display(bytes: Long?) = bytes?.let { "$it B" } ?: "unknown"
+    val estimate = "Estimated tensors · inputs ${display(payload.inputBytes)} · outputs ${display(payload.outputBytes)}"
+    var remaining = editorLimit
+    val blocked = payload.inputs.any { port ->
+        val count = port.elements ?: return@any port.unknown == TensorPayload.Unknown.Overflow
+        if (count > remaining) return@any true
+        remaining -= count
+        false
+    }
+    return EditorPayload(estimate + if (blocked) "\nReduce input sizes to at most one million elements total or use the SDK."
+        else "\nDense data only. Peak memory unknown.", blocked)
 }

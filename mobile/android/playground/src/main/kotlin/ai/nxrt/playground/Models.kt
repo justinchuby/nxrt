@@ -755,8 +755,11 @@ internal fun Models(lifecycle: Lifecycle) {
                 if (policy.second.device == ExecutionDevice.QNN) {
                     Text("This build has no QNN provider. Prefer allows CPU fallback. Require rejects the run.")
                 }
-                val ready = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))
-                OutlinedButton({ inspect(slot, Inspection.Placement) }, enabled = ready) { Text("Check placement") }
+                val payload = editorPayload(signature, dimensions)
+                Text(payload.summary, style = MaterialTheme.typography.bodySmall)
+                val canPrepare = idle && (slot.packaged || slot.assembled || (external == 0L && weights?.files.isNullOrEmpty()))
+                OutlinedButton({ inspect(slot, Inspection.Placement) }, enabled = canPrepare) { Text("Check placement") }
+                val ready = canPrepare && !payload.blocked
                 Button({ inspect(slot, Inspection.Run) }, enabled = ready) { Text("Run locally") }
                 OutlinedButton({ inspect(slot, Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
                 OutlinedButton({ inspect(slot, Inspection.Extended) }, enabled = ready) { Text("Measure 51 runs") }
