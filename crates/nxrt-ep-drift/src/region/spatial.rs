@@ -350,6 +350,48 @@ macro_rules! conv3d_window {
 }
 
 #[test]
+fn fp32_paired_windows_require_complete_vectors_and_shared_storage() {
+    assert!(!float_filter_sharing(false, 32768));
+    assert!(!float_filter_sharing(true, 32255));
+    assert!(float_filter_sharing(true, 32256));
+    for (batch, width, channels, enabled, paired) in [
+        (2, 32, 32, true, true),
+        (4, 96, 35, true, true),
+        (3, 64, 32, true, false),
+        (2, 63, 32, true, false),
+        (2, 64, 3, true, false),
+        (2, 64, 32, false, false),
+    ] {
+        let program = build_conv3d_half_program(
+            true,
+            true,
+            enabled,
+            batch,
+            channels,
+            None,
+            nxrt_ir::DataType::Float16,
+            false,
+            [1, 5, width],
+            [1, 3, 3],
+            [1, 5, width],
+            [1; 3],
+            [1; 3],
+            [0, 1, 1],
+            33,
+        );
+        let parts = if paired { 2 } else { 1 };
+        let (grid, group) = program.workgroup.unwrap();
+        assert_eq!(
+            grid,
+            [128 * parts, 2, batch * 5 * ((width + 31) / 32) / parts]
+        );
+        assert_eq!(group, [128 * parts as u32, 1, 1]);
+        assert_eq!(program.code.contains("InRow[2][32][36]"), paired);
+        assert!(program.code.contains("simdgroup_float8x8"));
+    }
+}
+
+#[test]
 fn fp32_staging_reads_complete_padded_tiles_only() {
     for (iw, ow, pad, aligned) in [
         (32, 32, 1, true),
@@ -745,6 +787,12 @@ fn staged_columns(sw: i32, kw: i32) -> (i32, i32, i32, String, [String; 4]) {
     )
 }
 
+pub(super) fn float_filter_sharing(has_256_threads: bool, local_bytes: u32) -> bool {
+    // Two 32-pixel input tiles with halos, two output tiles and three
+    // shared filter planes, all staged as FP32 with a pitch of 36.
+    has_256_threads && local_bytes >= (2 + 2 + 3) * 32 * 36 * 4
+}
+
 pub(super) fn filter_sharing(has_256_threads: bool, local_bytes: u32) -> bool {
     // The fallback stages two 128-thread tiles and three shared filter planes.
     const TWO_TILES: u32 = 2 * (32 * 48 * 2 + 32 * 36 * 4);
@@ -1085,7 +1133,18 @@ MAIN_FUNCTION($0) {{
     // Pair identical coordinates across batches first. A spatial pair
     // must fit in one depth plane so both halves skip the same z taps.
     // Different rows mask padding instead of diverging around barriers.
-    let pair_tiles = direct_filter || (sharing && fragment_halos);
+    // Only pair FP32 tiles at identical coordinates across batches.
+    // Sharing across adjacent columns costs more than the saved loads.
+    let aligned_float = !packed_input
+        && sharing
+        && batch % 2 == 0
+        && sw == 1
+        && kw == 3
+        && pl == 1
+        && iw == ow
+        && ow % 32 == 0
+        && ic >= 32;
+    let pair_tiles = aligned_float || direct_filter || (sharing && fragment_halos);
     let batch_parts = if pair_tiles && batch % 2 == 0 { 2 } else { 1 };
     let spatial_parts = if pair_tiles && batch_parts == 1 && plane_tiles % 2 == 0 {
         2
@@ -1321,14 +1380,33 @@ MAIN_FUNCTION($0) {{
             workgroup: Some(([128, pixel_groups, oc / channels], [128, 1, 1])),
         };
     }
+    let aligned_stage = |part: &str| {
+        format!(
+            r#"
+        int sl = x_tile * 8 + sub * 2;
+        int offset = sub * 8;
+        float4 lo = ch_valid ? args.src.Read(src_row, ic_load, sl, b) : float4(0);
+        float4 hi = ch_valid ? args.src.Read(src_row, ic_load, sl+1, b) : float4(0);
+        #pragma unroll
+        for (int j=0; j<4; ++j) {{
+          InRow{part}[ch_local][offset + j + 1] = lo[j];
+          InRow{part}[ch_local][offset + j + 5] = hi[j];
+        }}
+        if (sub == 0) InRow{part}[ch_local][0] = ch_valid && sl > 0 ? args.src.Read(src_row, ic_load, sl-1, b).w : 0.0f;
+        if (sub == 3) InRow{part}[ch_local][33] = ch_valid && sl+2 < {src_slices} ? args.src.Read(src_row, ic_load, sl+2, b).x : 0.0f;
+"#
+        )
+    };
     let mut grid = [128 * tiles_per_group, y_groups / tiles_per_group, z_groups];
-    let code = if (use_native_half_mma || sw == 2) && !pair_rows {
+    let code = if (use_native_half_mma || sw == 2 || aligned_float) && !pair_rows {
         let [prev, center, next, halo] =
             ["sl-1", "sl", "sl+1", "sl+2"].map(|sl| read("src_row", "ic_load", sl));
         // At most three filter planes keep the FP32 fallback under 32 KiB.
         let (tile_in_row_w, load_steps, pitch, tap, [lane0, lane1, lane2, lane3]) =
             staged_columns(sw, kw);
-        let (stage, pitch, step) = if fragment_halos {
+        let (stage, pitch, step) = if aligned_float {
+            (aligned_stage("[part]"), 36, 8)
+        } else if fragment_halos {
             (
                 format!(
                     r#"
@@ -1371,9 +1449,15 @@ MAIN_FUNCTION($0) {{
                 8,
             )
         };
+        let (spatial_axis, channel_axis) = if aligned_float {
+            grid.swap(1, 2);
+            (2, 1)
+        } else {
+            (1, 2)
+        };
         let [offset1, offset2, offset3] = [step, 2 * step, 3 * step];
         shader_template!(
-            y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
+            spatial_axis, channel_axis, y_per_batch, x_tiles, pl, oh, sram_ty, kw, oc, kd, sd, dd, pd, id, ih, kh, sh, dh,
             pt, ic, kd_kh, w_load_sram, zero_sram, mma_ty, bias_epilogue, repair_v0, repair_v1, sw, pitch, tap,
             tiles_per_group, spatial_parts, batch_parts, weight_rows, distinct_rows, stage, offset1, offset2, offset3, tile_rows, ow, limit, store0, store1;
             r#"
@@ -1382,7 +1466,7 @@ MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>() % 128;
   int sg = tid >> 5;
   int lane = tid & 31;
-  int group_y = ucl::GetGroupId<1>() * {spatial_parts} + part % {spatial_parts};
+  int group_y = ucl::GetGroupId<{spatial_axis}>() * {spatial_parts} + part % {spatial_parts};
   int b = (group_y / {y_per_batch}) * {batch_parts} + part / {spatial_parts};
   int local_y = group_y % {y_per_batch};
   int y = (local_y / {x_tiles}) * {tile_rows} + ({tile_rows} > 1 ? ((tid & 3) * 8) / {ow} : 0);
@@ -1390,7 +1474,7 @@ MAIN_FUNCTION($0) {{
   int ox0 = x_tile * 32;
   int ix_start = ox0 * {sw} - {pl};
   int s_first = (ix_start >= 0) ? (ix_start / 4) : -(((-ix_start) + 3) / 4);
-  int oc0 = ucl::GetGroupId<2>() * 32;
+  int oc0 = ucl::GetGroupId<{channel_axis}>() * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
@@ -1633,21 +1717,7 @@ MAIN_FUNCTION($0) {{
         // Stage the 32 interior pixels with two vector reads per thread.
         // Only the outside lanes fetch the two neighboring pixels.
         let stage = if kw == 3 && pl == 1 && iw == ow && ow % 32 == 0 {
-            format!(
-                r#"
-        int sl = x_tile * 8 + sub * 2;
-        int offset = sub * 8;
-        float4 lo = ch_valid ? args.src.Read(src_row, ic_load, sl, b) : float4(0);
-        float4 hi = ch_valid ? args.src.Read(src_row, ic_load, sl+1, b) : float4(0);
-        #pragma unroll
-        for (int j=0; j<4; ++j) {{
-          InRow[ch_local][offset + j + 1] = lo[j];
-          InRow[ch_local][offset + j + 5] = hi[j];
-        }}
-        if (sub == 0) InRow[ch_local][0] = ch_valid && sl > 0 ? args.src.Read(src_row, ic_load, sl-1, b).w : 0.0f;
-        if (sub == 3) InRow[ch_local][33] = ch_valid && sl+2 < {src_slices} ? args.src.Read(src_row, ic_load, sl+2, b).x : 0.0f;
-"#
-            )
+            aligned_stage("")
         } else {
             format!(
                 r#"
@@ -1845,7 +1915,10 @@ pub(crate) fn emit_graph_conv3d_half(
     let program = build_conv3d_half_program(
         supports_subgroup && stride_tile_fits(strides[2], builder.max_workgroup_bytes()?),
         supports_tensor_ops,
-        false,
+        float_filter_sharing(
+            builder.supports_x_workgroup(256)?,
+            builder.max_workgroup_bytes()?,
+        ),
         batch,
         ic,
         bias.map(|(_, dt)| dt),

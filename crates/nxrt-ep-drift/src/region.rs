@@ -2975,7 +2975,14 @@ impl Kernel for HalfConv3dKernel {
                                 b.max_workgroup_bytes(),
                             )),
                     b.supports_tensor_ops(),
-                    spatial::filter_sharing(b.max_workgroup_x() >= 256, b.max_workgroup_bytes()),
+                    if packed {
+                        spatial::filter_sharing(b.max_workgroup_x() >= 256, b.max_workgroup_bytes())
+                    } else {
+                        spatial::float_filter_sharing(
+                            b.max_workgroup_x() >= 256,
+                            b.max_workgroup_bytes(),
+                        )
+                    },
                     bias_dtype,
                     w_dtype,
                     packed,

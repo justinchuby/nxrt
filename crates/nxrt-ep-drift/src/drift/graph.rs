@@ -20267,11 +20267,19 @@ fn metal_packed_group_retains_small_variance_at_large_offsets() -> anyhow::Resul
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
+    for shape in [[1, 32, 8, 8], [2, 32, 5, 64], [4, 32, 3, 96]] {
+        check_bfloat_filter(shape)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{Attribute, DeviceId, static_shape};
+    let strides = nxrt_ir::compute_contiguous_strides(&shape)?;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let shape = [1, 32, 8, 8];
     let filter = [32, 32, 3, 3];
     let x = g.create_value(DataType::Float32, static_shape(shape));
     let raw = g.create_value(DataType::BFloat16, static_shape(filter));
@@ -20296,7 +20304,9 @@ fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let kernel = prepare(backend.primitive_api.clone(), &g)?;
     // Identity filter. The increment disappears when rounded to BF16.
-    let input = vec![1.0f32 + 1.0 / 512.0; 32 * 64];
+    let input = (0..shape.iter().product::<usize>())
+        .map(|i| 1.0f32 + (i % 503) as f32 / 512.0)
+        .collect::<Vec<_>>();
     let mut weights = vec![0u16; 32 * 32 * 9];
     for c in 0..32 {
         weights[(c * 32 + c) * 9 + 4] = 0x3f80;
@@ -20307,8 +20317,8 @@ fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
             TensorView::new(
                 DevicePtr(input.as_ptr().cast()),
                 DataType::Float32,
-                &[1, 32, 8, 8],
-                &[2048, 64, 8, 1],
+                &shape,
+                &strides,
                 DeviceId::cpu(),
             ),
             TensorView::new(
@@ -20322,8 +20332,8 @@ fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
         &mut [TensorMut::new(
             DevicePtrMut(out.as_mut_ptr().cast()),
             DataType::Float32,
-            &[1, 32, 8, 8],
-            &[2048, 64, 8, 1],
+            &shape,
+            &strides,
             DeviceId::cpu(),
         )],
     )?;
