@@ -64,6 +64,24 @@ enum PlaygroundAudio {
   static func release() { inUse.withLock { $0 = false } }
 }
 
+// Silence is valid audio. Only missing callbacks should expire a live recording.
+struct MicrophoneWatchdog: Sendable {
+  private let last = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+
+  func received() { last.withLock { $0 = .now } }
+
+  func monitor(_ writer: SpeechStream.Blocks.Continuation, timeout: Duration = .seconds(3)) async throws {
+    while true {
+      let deadline = last.withLock { $0 + timeout }
+      try await Task.sleep(until: deadline, clock: .continuous)
+      if last.withLock({ $0 + timeout <= .now }) {
+        writer.finish(throwing: LabError("Microphone timed out. Check audio input and retry."))
+        return
+      }
+    }
+  }
+}
+
 enum SpeechStream {
   typealias Blocks = AsyncThrowingStream<[Float], Error>
   typealias Windows = AsyncThrowingStream<SpeechWindow, Error>
@@ -99,12 +117,12 @@ enum SpeechStream {
 
   private static func capture(sample: Bool, ready: Ready, into windows: Windows.Continuation) async throws {
     let pcm = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
-    try await input(pcm, ready: ready, continuous: false) { blocks, rate in
+    try await input(pcm, ready: ready) { blocks, rate in
       try await collect(blocks, rate: rate, into: windows)
     }
   }
 
-  static func input(_ sample: [Float]?, ready: Ready, continuous: Bool,
+  static func input(_ sample: [Float]?, ready: Ready,
                     consume: (Blocks, Int) async throws -> Void) async throws {
     let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(64))
     defer { writer.finish() }
@@ -148,11 +166,14 @@ enum SpeechStream {
       throw LabError("Microphone unavailable. Choose a WAV instead.")
     }
     let rate = Int(format.sampleRate)
+    let watchdog = MicrophoneWatchdog()
     input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
       guard let channel = buffer.floatChannelData?[0], buffer.format.sampleRate == Double(rate) else {
         writer.finish(throwing: LabError("Audio route changed. Start again."))
         return
       }
+      guard buffer.frameLength > 0 else { return }
+      watchdog.received()
       let block = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
       if case .dropped = writer.yield(block) {
         writer.finish(throwing: LabError("Audio input overrun. Try again."))
@@ -162,14 +183,7 @@ enum SpeechStream {
     try Task.checkCancellation()
     try engine.start()
     await ready { writer.finish() }
-    if continuous {
-      try await consume(blocks, rate)
-      return
-    }
-    let timeout = Task {
-      try await Task.sleep(for: .seconds(12))
-      writer.finish(throwing: LabError("Microphone timed out. Check audio input and retry."))
-    }
+    let timeout = Task { try await watchdog.monitor(writer) }
     defer { timeout.cancel() }
     try await consume(blocks, rate)
   }

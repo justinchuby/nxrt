@@ -69,7 +69,11 @@ reads 7,440 samples and advances 5,120 per step. The 320 ms hop is not an
 end-to-end latency claim. The encoder carries 116 cache tensors between calls.
 The greedy transducer reuses the decoder prediction until a token is emitted.
 Thirty blank or unknown frames trigger a line break at the next text token.
-Finishing pads the tail with one second of silence. Memory usage is bounded
+Finishing pads the tail with one second of silence. Quiet PCM keeps a stream
+alive. Three seconds without microphone data ends capture with an error on
+both platforms. If inference falls behind, a full queue (20 blocks of 100 ms on
+Android, 64 microphone callbacks on iOS) stops capture with an overrun error.
+Retry after reducing device load. Memory usage is bounded
 independently of recording duration. There is no diarization or translation.
 
 ## English speech

@@ -4,7 +4,7 @@ import NXRTHub
 import SwiftUI
 
 // Keep the converter's filter history across microphone callbacks.
-private final class CaptionResampler {
+final class CaptionResampler {
   private let converter: AVAudioConverter
   init(rate: Int) throws {
     guard let src = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
@@ -131,12 +131,13 @@ private struct Starling {
         sessions.append(try await Session.load(url, maxLoadBytes: 300_000_000, admission: admission))
       }
       var model = try await Starling(sessions, tokens: tokens)
-      try await SpeechStream.input(audio, ready: ready, continuous: true) { blocks, rate in
+      try await SpeechStream.input(audio, ready: ready) { blocks, rate in
         let converter = rate == 16000 ? nil : try CaptionResampler(rate: rate)
         for try await block in blocks {
           try Task.checkCancellation()
           try await model.push(converter?.convert(block) ?? block, update: update)
         }
+        try Task.checkCancellation()
         let tail = try converter?.convert([]) ?? []
         try await model.push(tail + [Float](repeating: 0, count: 16000), update: update)
       }
