@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,796 @@
+@@ -268,9 +301,807 @@
      }
    }
  #endif
@@ -1056,19 +1056,25 @@
 +static_assert(!DeferArchive(8 << 20) && DeferArchive((8 << 20) + 1));
 +
 +// A single late lookup can force a large archive open on every launch.
-+// Mirror at most the first such hit per writer. Reserve the last quarter
-+// of slots for new pipelines and never rotate a snapshot for a copy.
-+constexpr bool PromoteDeferredHit(size_t hits, size_t misses, size_t snapshots) {
-+  return hits != 0 && misses == 0 && snapshots < kArchiveSlots * 3 / 4;
++// Mirror a bounded working set per writer. Reserve the last two
++// slots for new pipelines and never rotate a snapshot for a copy.
++constexpr bool PromoteDeferredHit(size_t hits, size_t misses, size_t snapshots,
++                                  size_t promoted = 0) {
++  return hits != 0 && misses == 0 && snapshots < kArchiveSlots - 2 &&
++         promoted < 64;
 +}
-+static_assert(PromoteDeferredHit(1, 0, 23));
++static_assert(PromoteDeferredHit(1, 0, 29));
 +static_assert(!PromoteDeferredHit(0, 0, 1));
 +static_assert(!PromoteDeferredHit(1, 1, 1));
-+static_assert(!PromoteDeferredHit(1, 0, 24));
++static_assert(!PromoteDeferredHit(1, 0, 30));
++
++static_assert(PromoteDeferredHit(4, 0, 29, 63));
++static_assert(!PromoteDeferredHit(4, 0, 29, 64));
 +
 +struct BinaryArchiveEntry {
 +  void Flush(bool closing);
 +  NSArray* lookup = nil;
++  NSArray* compact = nil;
 +  std::string base;
 +  std::mutex mutex;
 +  id archive = nil;  // id<MTLBinaryArchive> on macOS 11+ / iOS 14+ (guarded by mutex)
@@ -1122,6 +1128,7 @@
 +        OpenSnapshot(device, i, deferred[i], archives);
 +    }
 +    if (archives.count == lookup.count) return false;
++    compact = lookup;
 +    lookup = [archives copy];
 +    loaded_from_disk = true;
 +    return true;
@@ -1279,9 +1286,13 @@
 +        std::lock_guard<std::mutex> lock(entry->mutex);
 +        if (entry->archive) {
 +          has_archive = true;
++          // Keep probing the small set first while collecting late hits.
++          // Once the budget runs out, probe the combined archives directly.
++          const bool probe = entry->compact && PromoteDeferredHit(
++              entry->hits, entry->misses, entry->lookup.count - 1, entry->promoted);
 +          bool retry = false;
 +          do {
-+            pipeline_desc.binaryArchives = entry->lookup;
++            pipeline_desc.binaryArchives = probe && !retry ? entry->compact : entry->lookup;
 +            NSError* miss_err = nil;
 +            *program = [device newComputePipelineStateWithDescriptor:pipeline_desc
 +                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -1289,14 +1300,14 @@
 +                                                               error:&miss_err];
 +            if (*program) {
 +              if (retry && PromoteDeferredHit(entry->hits, entry->misses,
-+                                               entry->lookup.count - 1)) {
++                                               entry->lookup.count - 1, entry->promoted)) {
 +                pipeline_desc.binaryArchives = nil;
 +                if (entry->AddPipeline(pipeline_desc)) ++entry->promoted;
 +              }
 +              ++entry->hits;
 +              return absl::OkStatus();
 +            }
-+            retry = entry->LoadDeferred(device);
++            retry = !retry && (probe || entry->LoadDeferred(device));
 +          } while (retry);
 +          pipeline_desc.binaryArchives = nil;
 +        }
@@ -1442,7 +1453,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1098,9 @@
+@@ -278,15 +1109,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1461,7 +1472,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1116,7 @@
+@@ -302,18 +1127,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1481,7 +1492,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1138,7 @@
+@@ -335,18 +1149,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
