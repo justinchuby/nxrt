@@ -268,6 +268,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
                 0,
                 "the first run warms"
             );
+            assert!(!lane.request_fixed_sequence_recapture(0).unwrap());
             if !automatic {
                 lane.enable_fixed_sequence_reuse().unwrap();
             }
@@ -286,6 +287,20 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
                     "retirement stays in effect"
                 );
             }
+            // Upgrading reuse preserves the bindings. Only a lane without
+            // an earlier recording attempt can initiate its first capture.
+            let allocations = stats()[0];
+            lane.enable_fixed_sequence_capture().unwrap();
+            lane.enable_fixed_sequence_reuse().unwrap();
+            if !automatic {
+                assert!(!lane.request_fixed_sequence_recapture(0).unwrap());
+            }
+            assert_byte_identical(&lane.run(&[("x", &first)]).unwrap(), &reference);
+            assert_eq!(
+                lane.captured_device_sequence_count(),
+                usize::from(!automatic)
+            );
+            assert_eq!(stats()[0], allocations);
             assert!(ledger.used(Tier::Device) > 0);
         }
         assert_eq!(ledger.used(Tier::Device), 0);

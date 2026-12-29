@@ -476,9 +476,6 @@ impl RegionRouting {
                 Self::dispatch_fixed_sequence(&mut sequence, count, &mut recording, || {
                     run.advance(self, first + count);
                 })?;
-                if automatic && !already_attempted {
-                    recording = FixedRecording::Initial;
-                }
                 sequences.starts.insert(
                     first,
                     FixedSequence::Prepared {
@@ -502,6 +499,13 @@ impl RegionRouting {
                     sequence.refill_input(refill.call, refill.slot, bytes)?;
                 }
                 self.last_transfer_count += transfers;
+                // Decide on the first recording when a warmed sequence runs.
+                // Policy changes never rewrite prepared bindings or their history.
+                if *recording == FixedRecording::Unrequested
+                    && sequences.policy != FixedSequencePolicy::Reuse
+                {
+                    *recording = FixedRecording::Initial;
+                }
                 Self::dispatch_fixed_sequence(sequence, plan.calls, recording, || {
                     run.advance(self, first + plan.calls);
                 })?;

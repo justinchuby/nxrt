@@ -2225,7 +2225,9 @@ the copy path. Caller inputs and initializers retain their original owners.
   eager release. It does not retire already captured graphs.
   `enable_fixed_sequence_capture` also schedules an initial recording for
   eligible sequences that have not tried recording, preserving any already
-  prepared bindings. Both use a nonempty prefix of a liveness-safe
+  prepared bindings. A warmed sequence checks the lane policy at its next
+  dispatch. Changing the policy does not rewrite individual recording attempts.
+  Both use a nonempty prefix of a liveness-safe
   ordered sequence.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
