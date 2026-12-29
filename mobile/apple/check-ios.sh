@@ -1,11 +1,45 @@
 #!/bin/bash
 # Exercise the same Swift consumer against each iOS slice. Pass a booted
-# simulator UDID to also run it. The device executable remains unsigned.
+# simulator UDID or --simulator to also run it. The device executable remains unsigned.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-ios.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+simulator=${1:-}
+started=""
+cleanup() {
+    if [[ -n "$started" ]]; then xcrun simctl shutdown "$started" || true; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+if [[ "$simulator" == --simulator ]]; then
+    xcrun simctl list devices available -j > "$work/devices.json"
+    selection=$(python3 - "$work/devices.json" <<'PYTHON'
+import json
+import sys
+
+phones = []
+for runtime, devices in json.load(open(sys.argv[1]))["devices"].items():
+    if ".iOS-" not in runtime:
+        continue
+    version = int(runtime.split(".iOS-")[1].split("-")[0])
+    for device in devices:
+        if (version >= 16 and ".iPhone-" in device.get("deviceTypeIdentifier", "")
+                and device["state"] in ("Booted", "Shutdown")):
+            phones.append((device["state"] == "Booted", version, device["udid"], device["state"]))
+if not phones:
+    sys.exit("No available iPhone simulator. Install iOS 16+ in Xcode and create a simulator.")
+print(*max(phones)[2:])
+PYTHON
+)
+    read -r simulator state <<<"$selection"
+    if [[ "$state" == Shutdown ]]; then
+        xcrun simctl boot "$simulator"
+        started=$simulator
+    fi
+    xcrun simctl bootstatus "$simulator"
+fi
+printf 'import Foundation\nprint("Swift baseline")\n' > "$work/empty.swift"
 for platform in iphoneos iphonesimulator; do
     arch=ios-arm64
     target=arm64-apple-ios16.0
@@ -22,23 +56,44 @@ for platform in iphoneos iphonesimulator; do
     mkdir "$dir"
     sdk=$(xcrun --sdk "$platform" --show-sdk-path)
     swift=(xcrun --sdk "$platform" swiftc -swift-version 6 -O -target "$target" -sdk "$sdk"
+           -Xlinker -dead_strip -Xlinker -S -Xlinker -x
            -I "$native/Headers" -I "$dir" -package-name nxrt)
     for module in NXRT NXRTGenAI NXRTText NXRTHub; do
         "${swift[@]}" -module-name "$module" -emit-module -emit-library -static \
             -o "$dir/lib$module.a" mobile/apple/Sources/"$module"/*.swift
     done
-    "${swift[@]}" -DCHECK_GENAI mobile/apple/consumer/Sources/Check/main.swift \
-        -L "$dir" -lNXRTGenAI -lNXRTText -lNXRTHub -lNXRT "$native/libnxrt_mobile_capi.a" \
-        -framework Accelerate -lc++ -o "$dir/check"
-    xcrun vtool -show-build "$dir/check"
-    python3 scripts/verify_apple_mobile.py "$dir/check"
-    otool -L "$dir/check" > "$dir/libraries"
-    if grep -Ei 'PrivateFrameworks|libonnxruntime' "$dir/libraries"; then
-        echo "Remove private frameworks or reference runtime dependencies from the $arch consumer." >&2
-        exit 1
-    fi
-    if [[ "$platform" == iphonesimulator && -n "${1:-}" ]]; then
-        xcrun simctl spawn "$1" "$dir/check" "$version" \
-            "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json"
-    fi
+    "${swift[@]}" "$work/empty.swift" -o "$dir/empty"
+    baseline=$(stat -f %z "$dir/empty")
+    for variant in core hub text genai; do
+        binary="$dir/$variant"
+        flags=(-lNXRT)
+        case "$variant" in
+            hub) flags+=(-DCHECK_HUB -lNXRTHub) ;;
+            text) flags+=(-DCHECK_TEXT -lNXRTText) ;;
+            genai) flags+=(-DCHECK_HUB -DCHECK_TEXT -DCHECK_GENAI -lNXRTGenAI -lNXRTText -lNXRTHub) ;;
+        esac
+        "${swift[@]}" mobile/apple/consumer/Sources/Check/main.swift \
+            -L "$dir" "${flags[@]}" "$native/libnxrt_mobile_capi.a" -framework Accelerate -lc++ -o "$binary"
+        size=$(stat -f %z "$binary")
+        # Leave toolchain headroom over the measured release deltas in README.md.
+        limit=36
+        if [[ $variant == genai ]]; then limit=80; fi
+        delta=$((size - baseline))
+        echo "$platform $variant executable=$size empty=$baseline delta=$delta bytes limit=$limit MiB"
+        if ((delta > limit * 1024 * 1024)); then
+            echo "$platform $variant exceeded $limit MiB. Inspect linked modules and dead stripping before revising the budget." >&2
+            exit 1
+        fi
+        xcrun vtool -show-build "$binary"
+        python3 scripts/verify_apple_mobile.py "$binary"
+        otool -L "$binary" > "$dir/libraries"
+        if grep -Ei 'PrivateFrameworks|libonnxruntime' "$dir/libraries"; then
+            echo "Remove private frameworks or reference runtime dependencies from the $arch consumer." >&2
+            exit 1
+        fi
+        if [[ "$platform" == iphonesimulator && -n "$simulator" ]]; then
+            xcrun simctl spawn "$simulator" "$binary" "$version" \
+                "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json"
+        fi
+    done
 done
