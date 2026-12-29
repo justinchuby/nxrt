@@ -346,6 +346,62 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
 }
 
 #[test]
+fn versioned_pipeline_keeps_workflow_tensors_with_the_observed_owner() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut doc = fixture(root.path())?;
+    let query = &mut doc["pipeline"]["workflow"]["inputs"]["query"];
+    query.as_object_mut().unwrap().remove("default");
+    query["required"] = json!(true);
+    query["source"] = json!({"kind":"request"});
+    query["role"] = json!({"kind":"runtime","version":"1.0","role":"media"});
+    save(root.path(), &doc)?;
+    let call = || -> anyhow::Result<_> {
+        Ok(
+            PipelineGenerateRequest::new(input("unused").request).with_input(
+                "query",
+                nxrt_model_io::Value::from_slice_f32(&[0., 0.], &[1, 1, 1, 2])?,
+            ),
+        )
+    };
+    let mut engine = open(root.path())?;
+    let id = engine.create_session()?;
+    let other = engine.create_session()?;
+    let base = engine.session_version(id)?;
+    let untouched = engine.session_version(other)?;
+    for wrong in [other.to_string(), format!("0{id}"), "raw".into()] {
+        let err = engine
+            .generate_with_pipeline_at_version(&base, input(&wrong), Default::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("omit the name"), "{err:#}");
+    }
+    let first = engine.generate_with_pipeline_at_version(&base, call()?, Default::default())?;
+    assert_eq!(first.token_ids.as_slice(), [4, 5]);
+    let head = engine.session_version(id)?;
+    assert_ne!(base, head);
+    assert_eq!(engine.session_token_count(id)?, first.token_ids.len());
+    let rows = engine.export_workflow_kv(&id.to_string(), "left")?[0].to_vec_f32();
+    let stale = engine
+        .generate_with_pipeline_at_version(&base, input(&id.to_string()), Default::default())
+        .unwrap_err();
+    assert!(
+        stale.is::<nxrt_engine::SessionVersionConflict>(),
+        "{stale:#}"
+    );
+    assert_eq!(
+        engine.export_workflow_kv(&id.to_string(), "left")?[0].to_vec_f32(),
+        rows
+    );
+    engine.generate_with_pipeline_at_version(
+        &head,
+        call()?.with_session_id(id.to_string()),
+        Default::default(),
+    )?;
+    assert_ne!(engine.session_version(id)?, head);
+    assert_eq!(engine.session_version(other)?, untouched);
+    Ok(())
+}
+
+#[test]
 fn raw_cleanup_cannot_split_a_registered_workflow_owner() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     fixture(root.path())?;

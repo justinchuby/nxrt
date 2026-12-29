@@ -797,8 +797,7 @@ mod tests {
     -> anyhow::Result<()> {
         use crate::native_decode::{NativeDecodeSession, NativeRequestInputValues};
         use nxrt_session::Tensor;
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        let root = conditioned_fixture();
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("inference_metadata.yaml"))?)?;
         let shape = metadata["pipeline"]["workflow"]["inputs"]["request.audio_features"]
@@ -2081,22 +2080,185 @@ mod tests {
         }
     }
 
+    fn conditioned_decoder() -> anyhow::Result<Engine> {
+        Engine::from_dir(
+            &conditioned_fixture(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn conditioned_fixture() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder")
+    }
+
+    #[test]
+    fn versioned_native_tensors_guard_admission_and_stream_publication() -> anyhow::Result<()> {
+        use crate::{GenerationMedia, ServingCallbacks, ServingRequest, multimodal};
+        let spec = multimodal::load(&conditioned_fixture(), &Default::default())?
+            .unwrap()
+            .multimodal
+            .audio
+            .unwrap();
+        let mut engine = conditioned_decoder()?;
+        let id = engine.create_session()?;
+        let turn = |token, sample| -> anyhow::Result<_> {
+            let mut turn = ServingRequest::from(request(vec![token], 1, false));
+            turn.request.options.session_prompt_mode = crate::SessionPromptMode::Append;
+            turn.session_id = Some(id);
+            turn.media = Some(GenerationMedia::Tensors(
+                multimodal::MultimodalInput::from_samples(
+                    &spec,
+                    &[sample; 256],
+                    8000,
+                    nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY,
+                )?,
+            ));
+            Ok(turn)
+        };
+        let start = engine.session_version(id)?;
+        let first = engine.serve_at_version(&start, turn(4, 0.)?, Default::default())?;
+        let base = engine.session_version(id)?;
+        assert_ne!(start, base);
+        assert_eq!(engine.session_token_count(id)?, 2);
+        let initial = engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .conditioning_identity();
+        assert!(initial.is_some());
+
+        let mut sink = RecordedBatchSink {
+            batches: Default::default(),
+            cancel: None,
+            reserve_count: 0,
+            fail_at: Some(1),
+        };
+        let mut admitted = false;
+        let stale = engine
+            .serve_at_version(
+                &start,
+                turn(5, 1.)?,
+                ServingCallbacks {
+                    admitted: Some(&mut || admitted = true),
+                    stream: Some(&mut sink),
+                    token: None,
+                },
+            )
+            .unwrap_err();
+        assert!(stale.is::<crate::SessionVersionConflict>(), "{stale:#}");
+        assert!(!admitted);
+        assert_eq!(sink.reserve_count, 0);
+        let refused = engine
+            .serve_at_version(
+                &base,
+                turn(5, 1.)?,
+                ServingCallbacks {
+                    stream: Some(&mut sink),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("queue refusal"),
+            "{refused:#}"
+        );
+        assert_eq!(engine.session_version(id)?, base);
+        assert_eq!(engine.session_token_count(id)?, 2);
+        assert!(sink.batches.lock().unwrap().is_empty());
+        assert_eq!(
+            engine
+                .native_session
+                .as_ref()
+                .unwrap()
+                .conditioning_identity(),
+            initial
+        );
+        let next = engine.serve_at_version(
+            &base,
+            turn(5, 1.)?,
+            ServingCallbacks {
+                stream: Some(&mut sink),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(sink.batches.lock().unwrap().len(), 1);
+        assert_ne!(engine.session_version(id)?, base);
+        assert_eq!(engine.session_token_count(id)?, 4);
+        assert_ne!(
+            engine
+                .native_session
+                .as_ref()
+                .unwrap()
+                .conditioning_identity(),
+            initial
+        );
+        assert_eq!(next.prefix_cache_hit_len, 0);
+        // The replacement input conditions the entire logical token history.
+        let mut fresh = turn(5, 1.)?;
+        fresh.session_id = None;
+        fresh.request = request(vec![4, first.token_ids[0], 5], 1, true);
+        assert_eq!(
+            next.token_ids,
+            engine.serve(fresh, Default::default())?.token_ids
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn versioned_pipeline_binds_only_the_observed_native_decoder() -> anyhow::Result<()> {
+        use crate::PipelineGenerateRequest;
+        let mut engine = conditioned_decoder()?;
+        let id = engine.create_session()?;
+        let base = engine.session_version(id)?;
+        let call = || -> anyhow::Result<_> {
+            Ok(
+                PipelineGenerateRequest::new(request(vec![4], 1, false)).with_input(
+                    "request.audio_features",
+                    nxrt_model_io::Value::from_slice_f32(&[0.; 28], &[1, 7, 4])?,
+                ),
+            )
+        };
+        for invalid in [
+            call()?.with_component_override("decoder", "unrelated"),
+            call()?.with_negative_prompt("unused"),
+        ] {
+            let err = engine
+                .generate_with_pipeline_at_version(&base, invalid, Default::default())
+                .unwrap_err();
+            assert!(err.is::<crate::InvalidNativeSessionPrompt>(), "{err:#}");
+            assert_eq!(engine.session_version(id)?, base);
+        }
+        let expected = engine.generate_with_pipeline_request(call()?)?;
+        let result =
+            engine.generate_with_pipeline_at_version(&base, call()?, Default::default())?;
+        assert_eq!(result.token_ids, expected.token_ids);
+        assert_eq!(engine.session_token_count(id)?, 2);
+        let after = engine.session_version(id)?;
+        assert_ne!(after, base);
+        let invalid = call()?.with_input(
+            "unknown",
+            nxrt_model_io::Value::from_slice_f32(&[0.], &[1])?,
+        );
+        let stale = engine
+            .generate_with_pipeline_at_version(&base, invalid, Default::default())
+            .unwrap_err();
+        assert!(stale.is::<crate::SessionVersionConflict>(), "{stale:#}");
+        assert_eq!(engine.session_version(id)?, after);
+        Ok(())
+    }
+
     #[test]
     fn pipeline_generation_requires_the_exact_live_native_owner() -> anyhow::Result<()> {
         use crate::PipelineGenerateRequest;
         for (streaming, conditioned) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let mut engine = if conditioned {
-                let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-                Engine::from_dir(
-                    &root,
-                    EngineConfig {
-                        decode_backend: EngineDecodeBackend::Native,
-                        native_device: Some(NativeDecodeDevice::Cpu),
-                        ..Default::default()
-                    },
-                )?
+                conditioned_decoder()?
             } else {
                 engine()?
             };

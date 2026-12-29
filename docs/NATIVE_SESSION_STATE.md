@@ -183,7 +183,12 @@ while let Some(event) = events.recv().await {
 }
 ```
 
-The example appends exact token IDs to a Native decoder. For a workflow,
+The example appends exact token IDs to a Native decoder. To submit
+[versioned tensor inputs](STATEFUL_INFERENCE.md#submit-tensors-at-the-observed-version),
+pass `Some(GenerationMedia::Tensors(input))` in place of `None` to
+`generate_at_version`. A Native decoder requires direct input bindings.
+Send the current features every turn, including on an append. Changed
+features can invalidate the physical prefix. For a workflow,
 supply the declared inputs for one turn, including prepared tensors when
 needed. The workflow decides which state continues. `SessionPromptMode`
 controls only a bare decoder. Use `SessionVersion::Native` when an operation

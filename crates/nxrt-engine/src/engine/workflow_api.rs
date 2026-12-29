@@ -514,6 +514,92 @@ impl Engine {
         self.generate_with_pipeline_callbacks(request, None, None)
     }
 
+    /// Verify the observed owner before binding tensors, then run one turn
+    /// under the same exclusive borrow. The stamp supplies the ID. An explicit name must
+    /// match it exactly. A stale stamp yields [`crate::SessionVersionConflict`].
+    ///
+    /// Interpreted workflows own their input semantics. Direct Native decoder
+    /// inputs condition the complete prompt, including previously committed
+    /// tokens in Append mode. Supply them each turn. Changed conditioning
+    /// invalidates incompatible cached rows. After a stream error observe
+    /// the version again before retrying, as a prefix may have committed.
+    pub fn generate_with_pipeline_at_version(
+        &mut self,
+        expected: &crate::SessionVersion,
+        request: PipelineGenerateRequest,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        let id = expected.session_id();
+        self.require_session_version(id, expected)?;
+        if let Some(name) = &request.session_id {
+            anyhow::ensure!(
+                canonical_session_id(name) == Some(id),
+                "pipeline session {name:?} differs from observed session {id}, omit the name or supply the exact ID from the observed version"
+            );
+        }
+        if self.has_native_decode_session() {
+            Self::validate_native_prompt(&request.request)?;
+        }
+        self.generate_on_pipeline_session(id, request, callbacks)
+    }
+
+    /// A typed session fixes the owner. If a tensor needs interpretation,
+    /// a Native turn cannot switch to a separate workflow with the same name.
+    pub(crate) fn generate_on_pipeline_session(
+        &mut self,
+        id: crate::SessionId,
+        mut request: PipelineGenerateRequest,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        if !self.has_native_decode_session() {
+            return self.generate_in_workflow_session(
+                id,
+                request,
+                callbacks.admitted,
+                callbacks.token,
+            );
+        }
+        self.require_nonresident_decoder("pipeline generation")?;
+        if request.negative_prompt.is_some() || !request.component_overrides.is_empty() {
+            return Err(crate::InvalidNativeSessionPrompt).context(
+                "a Native decoder session cannot apply a negative prompt or component override, remove these options or use a workflow that declares them"
+            );
+        }
+        if self.has_paired_native_workflow() {
+            return Err(crate::InvalidNativeSessionPrompt)
+                .context("paired media needs a complete stateless request, omit the session");
+        }
+        let values = self.take_native_pipeline_request_inputs(&mut request)?;
+        if !request.inputs.is_empty() {
+            return Err(crate::InvalidNativeSessionPrompt).with_context(|| format!(
+                "pipeline inputs {:?} require workflow execution, use a workflow session or bind only direct decoder inputs",
+                request.inputs.keys().collect::<Vec<_>>()
+            ));
+        }
+        let run = |engine: &mut Engine| {
+            engine.serve_prompt(
+                Some(id),
+                request.request,
+                request.tool_call_policy,
+                request.generation_control,
+                callbacks,
+            )
+        };
+        match values {
+            Some(values) => self.with_native_request_inputs(&values, run),
+            None => run(self),
+        }
+    }
+
+    fn has_paired_native_workflow(&self) -> bool {
+        self.has_native_decode_session()
+            && self
+                ._prepared_model
+                .as_ref()
+                .and_then(|model| model.import())
+                .is_some_and(|imported| imported.paired_workflow.is_some())
+    }
+
     pub fn generate_with_pipeline_callbacks(
         &mut self,
         request: PipelineGenerateRequest,
@@ -558,13 +644,7 @@ impl Engine {
                 engine.generate_with_pipeline_tool_policy_callbacks(request, on_admitted, callback)
             });
         }
-        if self.native_session.is_some()
-            && self
-                ._prepared_model
-                .as_ref()
-                .and_then(|model| model.import())
-                .is_some_and(|imported| imported.paired_workflow.is_some())
-        {
+        if self.has_paired_native_workflow() {
             return self.generate_native_pipeline_with_callbacks(request, on_admitted, callback);
         }
         let prompt_only = request.inputs.is_empty() && request.component_overrides.is_empty();

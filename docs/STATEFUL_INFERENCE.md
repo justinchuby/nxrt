@@ -15,6 +15,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
+| Features prepared while a session could change | [Submit tensors at the observed version](#submit-tensors-at-the-observed-version) and reject a late result |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
 | A tool result ready after a wait | [Check the session version and append](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work) or [stream committed tokens](NATIVE_SESSION_STATE.md#stream-a-tool-result) |
@@ -554,3 +555,59 @@ bazelisk test //:nxrt-engine-test //:nxrt-engine-test-state_kv_pages \
   --test_arg=pipeline_generation_requires_the_exact_live_native_owner \
   --test_arg=raw_cleanup_cannot_split_a_registered_workflow_owner
 ```
+
+## Submit tensors at the observed version
+
+Suppose an audio encoder starts work on a recording. While it runs, the
+user resets the conversation. The session ID still matches. Attaching the
+features to that ID would put the old recording into the new conversation.
+Capture the version **before** starting the work and keep it with the result.
+
+Run the [Rust example](../crates/nxrt-engine/examples/versioned_inputs.rs)
+on the bundled Native CPU decoder. It supplies synthetic features directly,
+so it needs no microphone, model download or ONNX Runtime.
+
+```sh
+cargo run -p nxrt-engine --example versioned_inputs
+```
+
+```text
+first turn: 2 tokens
+discarded stale input
+second turn: 4 tokens
+```
+
+For your own package, use its declared input name and tensor contract.
+`features` below is an `nxrt_model_io::Value`. The version already identifies
+the session, so omit `with_session_id`.
+
+```rust
+let base = engine.session_version(id)?;
+// Keep base with the work while preparing features.
+let call = nxrt_engine::PipelineGenerateRequest::new(request)
+    .with_input("request.audio_features", features);
+let output = engine.generate_with_pipeline_at_version(&base, call, Default::default())?;
+let committed = engine.session_version(id)?;
+```
+
+If you already have a `ServingRequest`, set `session_id = Some(id)` and
+`media = Some(GenerationMedia::Tensors(input))`. Call
+`engine.serve_at_version(&base, turn, callbacks)?`. Both entry points
+check the owner and version before binding inputs or notifying the caller
+of admission. For an asynchronous worker, use
+[the lease and turn receipt](NATIVE_SESSION_STATE.md#versioned-turns-on-a-serving-worker).
+
+**What carries over?** An interpreted workflow decides which values persist
+through its declared state. A Native decoder accepts tensors wired directly
+to its inputs. Supply the features on every turn. Append adds exact token
+IDs to history. The current features apply to that entire history, so
+changing them can require a fresh prefill even when every old token matches.
+Use Full for a replacement prompt. To accumulate distinct chunks of audio,
+use a workflow with explicit streaming state. Projected and windowed media
+remain stateless.
+
+**What can I retry?** On `SessionVersionConflict`, discard the late result
+or reconcile it with the current conversation. Blindly replacing the stamp
+would defeat the check. After a delivery error inspect the version while
+you still own the Engine. A stream may have published a prefix, and a
+workflow may have committed its entire turn before the callback failed.

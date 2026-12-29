@@ -404,7 +404,7 @@ pub struct SessionVersionConflict {
 /// The supplied input cannot be reconciled with a versioned decoder turn.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Versioned Native generation needs exact token IDs for Append mode or the complete text or token IDs for Full mode. Use a workflow for multi-row inputs or media"
+    "Versioned Native generation needs exact token IDs for Append mode or the complete text or token IDs for Full mode. Bind only direct decoder tensors. Use an interpreted workflow for multi-row or component inputs and a stateless request for projected or windowed media"
 )]
 pub struct InvalidNativeSessionPrompt;
 

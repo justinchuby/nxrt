@@ -75,11 +75,6 @@ impl Engine {
         turn: ServingRequest,
         callbacks: ServingCallbacks<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        let ServingCallbacks {
-            admitted,
-            token,
-            stream,
-        } = callbacks;
         let ServingRequest {
             request,
             session_id,
@@ -94,7 +89,9 @@ impl Engine {
                 reserve_output,
             }) => {
                 anyhow::ensure!(
-                    session_id.is_none() && stream.is_none() && !tool_call_policy.observes_output(),
+                    session_id.is_none()
+                        && callbacks.stream.is_none()
+                        && !tool_call_policy.observes_output(),
                     "single-window CPU audio generation is buffered, stateless and has no tool execution contract; remove streaming, session and tool options"
                 );
                 anyhow::ensure!(
@@ -112,11 +109,7 @@ impl Engine {
                     prompt.insertion,
                     Some(control),
                     reserve_output,
-                    ServingCallbacks {
-                        admitted,
-                        token,
-                        stream: None,
-                    },
+                    callbacks,
                 )
             }
             Some(GenerationMedia::ProjectedCpu {
@@ -125,7 +118,9 @@ impl Engine {
                 reserve_output,
             }) => {
                 anyhow::ensure!(
-                    session_id.is_none() && stream.is_none() && !tool_call_policy.observes_output(),
+                    session_id.is_none()
+                        && callbacks.stream.is_none()
+                        && !tool_call_policy.observes_output(),
                     "projected media generation is buffered, stateless and has no tool execution contract; remove streaming, session and tool options"
                 );
                 anyhow::ensure!(
@@ -142,11 +137,7 @@ impl Engine {
                     &media,
                     Some(control),
                     reserve_output,
-                    ServingCallbacks {
-                        admitted,
-                        token,
-                        stream: None,
-                    },
+                    callbacks,
                 )
             }
             Some(GenerationMedia::WindowedCpu(image)) => {
@@ -158,62 +149,86 @@ impl Engine {
                     *image,
                     request.options,
                     Some(control),
-                    admitted,
-                    token,
+                    callbacks.admitted,
+                    callbacks.token,
                 )
             }
             Some(GenerationMedia::Tensors(input)) => {
-                let mut bound = input
+                if let Some(id) = session_id
+                    && self.has_native_decode_session()
+                {
+                    self.native_session_version(id)?;
+                }
+                let bound = input
                     .bind(
                         PipelineGenerateRequest::new(request)
                             .with_tool_call_policy(tool_call_policy),
                     )?
                     .with_generation_control(control);
                 if let Some(id) = session_id {
-                    // Require a registered owner for typed serving requests.
-                    // Interpreted workflows publish whole turns via the token callback.
-                    if !self.has_native_decode_session() {
-                        return self.generate_in_workflow_session(id, bound, admitted, token);
-                    }
-                    bound = bound.with_session_id(id.to_string());
+                    return self.generate_on_pipeline_session(id, bound, callbacks);
                 }
-                if let Some(sink) = stream {
-                    return self
-                        .generate_with_pipeline_stream_callbacks(bound, admitted, token, sink);
-                }
-                self.generate_with_pipeline_callbacks(bound, admitted, token)
-            }
-            None => {
-                if let Some(sink) = stream
-                    && self.has_native_decode_session()
-                {
-                    return self.generate_committed_batches_with_tool_policy_sink(
-                        session_id,
-                        request,
-                        tool_call_policy,
-                        control.into_streaming()?,
-                        admitted,
+                if let Some(sink) = callbacks.stream {
+                    return self.generate_with_pipeline_stream_callbacks(
+                        bound,
+                        callbacks.admitted,
+                        callbacks.token,
                         sink,
                     );
                 }
-                match session_id {
-                    Some(id) => self.generate_in_session_with_tool_policy_callbacks(
-                        id,
-                        request,
-                        tool_call_policy,
-                        Some(control),
-                        admitted,
-                        token,
-                    ),
-                    None => self.generate_with_tool_policy_callbacks(
-                        request,
-                        tool_call_policy,
-                        Some(control),
-                        admitted,
-                        token,
-                    ),
-                }
+                self.generate_with_pipeline_callbacks(bound, callbacks.admitted, callbacks.token)
             }
+            None => self.serve_prompt(
+                session_id,
+                request,
+                tool_call_policy,
+                Some(control),
+                callbacks,
+            ),
+        }
+    }
+
+    pub(crate) fn serve_prompt(
+        &mut self,
+        session_id: Option<SessionId>,
+        request: GenerateRequest,
+        tool_call_policy: ToolCallPolicy,
+        control: Option<GenerationControl>,
+        callbacks: ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        let ServingCallbacks {
+            admitted,
+            token,
+            stream,
+        } = callbacks;
+        if let Some(sink) = stream
+            && self.has_native_decode_session()
+        {
+            return self.generate_committed_batches_with_tool_policy_sink(
+                session_id,
+                request,
+                tool_call_policy,
+                control.unwrap_or_default().into_streaming()?,
+                admitted,
+                sink,
+            );
+        }
+        match session_id {
+            Some(id) => self.generate_in_session_with_tool_policy_callbacks(
+                id,
+                request,
+                tool_call_policy,
+                control,
+                admitted,
+                token,
+            ),
+            None => self.generate_with_tool_policy_callbacks(
+                request,
+                tool_call_policy,
+                control,
+                admitted,
+                token,
+            ),
         }
     }
 }
