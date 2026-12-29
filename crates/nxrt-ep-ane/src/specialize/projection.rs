@@ -634,7 +634,6 @@ pub(super) fn rms_norm(
             }
         }
     }
-    let eps = f16::from_f32(epsilon);
     let lifted;
     // Relative rounding error above 2^-10 implies epsilon < 2^-15.
     // RMS(16x, 256 epsilon) = RMS(x, epsilon). On rows too large to
@@ -642,7 +641,7 @@ pub(super) fn rms_norm(
     // denominator by less than 8 ppm.
     let x = if stabilize
         && x.shape().last().is_some_and(|&w| w <= 8192)
-        && (eps.to_f32() - epsilon).abs() > epsilon / 1024.
+        && lower::lossy_epsilon(epsilon)
     {
         let peak = b.reduction_maximum(&b.absolute(x)?, &[-1])?;
         let small = b.greater_than_or_equal_to(&scalar(b, 2048.)?, &peak)?;

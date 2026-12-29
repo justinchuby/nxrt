@@ -5882,6 +5882,22 @@ fn row_norm_requires_a_positive_half_epsilon() {
 }
 
 #[test]
+fn short_row_norm_lifts_only_lossy_epsilon_within_the_extent_limit() {
+    for (width, epsilon, enabled, expected) in [
+        (32, 1e-6, true, 256.),
+        (33, 1e-6, true, 1.),
+        (32, 1e-6, false, 1.),
+        (32, 1e-4, true, 1.),
+        (32, 2.0f32.powi(-20), true, 1.),
+    ] {
+        let b = Builder::new();
+        let x = b.placeholder([1, 2, width], Float32).unwrap();
+        let (_, adjusted) = stabilize_norm(&b, &x, &[-1], epsilon, enabled).unwrap();
+        assert_eq!(adjusted, epsilon * expected);
+    }
+}
+
+#[test]
 fn short_row_norm_limits_mean_recovery_to_small_reductions() {
     for kind in ["LayerNormalization", "InstanceNormalization"] {
         for width in [32, 33] {
@@ -5903,7 +5919,7 @@ fn short_row_norm_limits_mean_recovery_to_small_reductions() {
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_row_norm_broadcasts_scale_and_recovers_small_differences() {
-    let data = (0..112)
+    let data = (0..160)
         .map(|i| match i / 16 {
             3 => 2048. + (i % 2) as f32 * 2.,
             4 => -16. - (i % 2) as f32 / 64.,
@@ -5915,11 +5931,14 @@ fn native_row_norm_broadcasts_scale_and_recovers_small_differences() {
                 }
             }
             6 => 1. + (i % 2) as f32 / 1024.,
+            7 => (i % 2) as f32 / 512.,
+            8 => (i % 2) as f32 * 2047.,
+            9 => (i % 2) as f32 * 2048.,
             _ => ((i * 7) % 17) as f32 / 16. + (i / 16) as f32,
         })
         .collect::<Vec<_>>();
     for kind in ["LayerNormalization", "InstanceNormalization"] {
-        for (stabilize_short, rows) in [(false, 3), (true, 7)] {
+        for (stabilize_short, rows) in [(false, 3), (true, 10)] {
             let data = &data[..rows * 16];
             let out = run_native_policy(
                 row_norm(kind, rows, 16),
@@ -5936,7 +5955,7 @@ fn native_row_norm_broadcasts_scale_and_recovers_small_differences() {
                 for (v, y) in row.iter().zip(result) {
                     let expected = 0.5 * (v - mean) / (var + 1e-6).sqrt() + 0.125;
                     assert!(
-                        (expected - y).abs() < 0.003,
+                        (expected - y).abs() < if var <= 1e-6 { 0.0005 } else { 0.003 },
                         "{kind} {row:?}: {expected} vs {y}"
                     );
                 }

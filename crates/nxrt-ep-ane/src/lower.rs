@@ -30,6 +30,10 @@ pub(super) fn norm_epsilon(n: &Node) -> Result<f32> {
     Ok(eps)
 }
 
+pub(super) fn lossy_epsilon(epsilon: f32) -> bool {
+    (half::f16::from_f32(epsilon).to_f32() - epsilon).abs() > epsilon / 1024.
+}
+
 pub(super) struct Plan {
     pub graph: Builder,
     pub inputs: HashMap<Tensor, (usize, Option<super::specialize::Transform>)>,
@@ -576,7 +580,15 @@ pub(super) fn op(
     args: &[Tensor],
     materialize: bool,
 ) -> Result<Tensor> {
-    op_with_mask(b, n, version, args, materialize, Mask::None, false)
+    op_with_mask(
+        b,
+        n,
+        version,
+        args,
+        materialize,
+        Mask::None,
+        Default::default(),
+    )
 }
 
 pub(super) fn op_with_mask(
@@ -586,7 +598,7 @@ pub(super) fn op_with_mask(
     args: &[Tensor],
     materialize: bool,
     mask: Mask<'_>,
-    stabilize_attention: bool,
+    policy: super::specialize::Normalization,
 ) -> Result<Tensor> {
     if n.domain() == "ai.onnx.ml" && n.op_type == "TreeEnsemble" && n.overload.is_empty() {
         return tree::lower(b, n, version, args);
@@ -720,7 +732,7 @@ pub(super) fn op_with_mask(
                     &split(v, kh)?,
                     scale,
                     mask,
-                    stabilize_attention,
+                    policy.stabilize_attention,
                 )?;
                 let &[batch, _, rows, depth] = y.shape() else {
                     return Err(unsupported());
@@ -736,7 +748,7 @@ pub(super) fn op_with_mask(
                     return Err(unsupported());
                 }
             }
-            return attention(b, q, k, v, scale, mask, stabilize_attention);
+            return attention(b, q, k, v, scale, mask, policy.stabilize_attention);
         }
         ("Tanh", [x]) if only(&[]) => b.tanh(x),
         ("HardSigmoid", [x]) if only(&["alpha", "beta"]) => {
@@ -879,7 +891,10 @@ pub(super) fn op_with_mask(
                 return Err(unsupported());
             }
             let eps = norm_epsilon(n)?;
-            b.layer_norm(x, &[-1], None, None, eps)
+            let (stable, eps) =
+                super::specialize::stabilize_norm(b, x, &[-1], eps, policy.stabilize_short)
+                    .map_err(error)?;
+            b.layer_norm(&stable, &[-1], None, None, eps)
                 .and_then(|v| b.multiplication(&v, scale))
                 .and_then(|v| match rest.first() {
                     Some(bias) => b.addition(&v, bias),
