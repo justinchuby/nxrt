@@ -2,10 +2,47 @@
 use super::*;
 mod text;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    Sd3,
+    Aura,
+    PixArtAlpha,
+    PixArtSigma,
+    Latte,
+}
+impl Profile {
+    pub(super) fn parse(class: &str) -> Option<Self> {
+        Some(match class {
+            "StableDiffusion3Pipeline" => Self::Sd3,
+            "AuraFlowPipeline" => Self::Aura,
+            "PixArtAlphaPipeline" => Self::PixArtAlpha,
+            "PixArtSigmaPipeline" => Self::PixArtSigma,
+            "LattePipeline" => Self::Latte,
+            _ => return None,
+        })
+    }
+    fn discrete(self) -> bool {
+        matches!(self, Self::PixArtAlpha | Self::PixArtSigma | Self::Latte)
+    }
+}
+
+fn read_profile<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Profile, D::Error> {
+    let class = String::deserialize(d)?;
+    Profile::parse(&class)
+        .ok_or_else(|| serde::de::Error::custom(format!("unsupported caption pipeline {class}")))
+}
+
+pub(super) enum Captions {
+    Prompt,
+    Flow(usize),
+    Patch(usize),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
-    _class_name: String,
+    #[serde(rename = "_class_name", deserialize_with = "read_profile")]
+    profile: Profile,
     _diffusers_version: Option<String>,
     _name_or_path: Option<String>,
     transformer: Declaration,
@@ -31,7 +68,7 @@ pub fn import_conditioned_image_flow(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, Some(text_tokens), admission, o, false)
+    assemble(root, Captions::Flow(text_tokens), admission, o)
 }
 
 /// Fixed-grid DDIM with precomputed PixArt or Latte caption states.
@@ -41,16 +78,25 @@ pub fn import_conditioned_patch(
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
 ) -> Result<ModelArtifact<WeightStore>> {
-    assemble(root, Some(text_tokens), admission, o, true)
+    assemble(root, Captions::Patch(text_tokens), admission, o)
 }
 
 pub(super) fn assemble(
     root: &Path,
-    text_tokens: Option<usize>,
+    captions: Captions,
     admission: Arc<dyn ExternalMappingAdmission>,
     mut o: TokenPipelineOptions,
-    discrete: bool,
 ) -> Result<ModelArtifact<WeightStore>> {
+    let cfg = o.config_limits;
+    let index: Index = read_json(&root.join("model_index.json"), cfg)?;
+    let profile = index.profile;
+    let discrete = profile.discrete();
+    let text_tokens = match captions {
+        Captions::Prompt => None,
+        Captions::Patch(n) if discrete => Some(n),
+        Captions::Flow(n) if !discrete => Some(n),
+        _ => bail!("unexpected scheduler family"),
+    };
     ensure!(
         matches!(o.noise, NoiseInput::Supplied) && (text_tokens.is_none() || o.t5_tokens.is_none()),
         "supply a seed or latent noise and explicit text states"
@@ -60,17 +106,14 @@ pub(super) fn assemble(
             && text_tokens.is_none_or(|n| (1..=MAX_TEXT_TOKENS).contains(&n)),
         "invalid flow steps or caption length"
     );
-    let cfg = o.config_limits;
-    let index: Index = read_json(&root.join("model_index.json"), cfg)?;
-    let class = match (index._class_name.as_str(), discrete) {
-        ("StableDiffusion3Pipeline", false) => "SD3Transformer2DModel",
-        ("AuraFlowPipeline", false) => "AuraFlowTransformer2DModel",
-        ("PixArtAlphaPipeline" | "PixArtSigmaPipeline", true) => "PixArtTransformer2DModel",
-        ("LattePipeline", true) => "LatteTransformer3DModel",
-        (name, _) => bail!("unsupported pipeline {name} for the requested scheduler family"),
+    let class = match profile {
+        Profile::Sd3 => "SD3Transformer2DModel",
+        Profile::Aura => "AuraFlowTransformer2DModel",
+        Profile::PixArtAlpha | Profile::PixArtSigma => "PixArtTransformer2DModel",
+        Profile::Latte => "LatteTransformer3DModel",
     };
-    let sd3 = class == "SD3Transformer2DModel";
-    let video = class == "LatteTransformer3DModel";
+    let sd3 = profile == Profile::Sd3;
+    let video = profile == Profile::Latte;
     let read = |dir: &str, role, declaration, name: &str| {
         let class = recipe::declared_class(dir, declaration, "diffusers", &[name])?;
         Component::read(root.join(dir), role, class, cfg)
@@ -196,7 +239,11 @@ pub(super) fn assemble(
             o.weight_limits,
             limits,
             admission.clone(),
-            true,
+            if assets.is_some() {
+                crate::patch::Prediction::MaskedNoise
+            } else {
+                crate::patch::Prediction::Noise
+            },
         )?
     } else {
         let build = if sd3 {
@@ -212,6 +259,7 @@ pub(super) fn assemble(
         let input = match name.as_str() {
             "sample" | "timestep" => continue,
             "encoder_hidden_states" => "encoder_hidden_states",
+            "encoder_attention_mask" if assets.is_some() => "encoder_attention_mask",
             "pooled_projections" => "pooled_projections",
             _ => bail!("unsupported flow conditioning {name}"),
         };

@@ -78,6 +78,13 @@ impl SourceProfile for Config {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prediction {
+    Standalone,
+    Noise,
+    MaskedNoise,
+}
+
 impl PatchImageModel {
     /// Import a standalone transformer directory at the configured sample size.
     /// Inputs use raw time, NCHW images or NCTHW videos and class labels or caption states. Allegro also requires a caption mask.
@@ -97,7 +104,14 @@ impl PatchImageModel {
             Self::Allegro { .. } => "AllegroTransformer3DModel",
         };
         let source = Component::read(dir.into(), Role::Denoiser, name.into(), config)?;
-        self.bind_transformer(&source, batch, limits, budget, admission, false)
+        self.bind_transformer(
+            &source,
+            batch,
+            limits,
+            budget,
+            admission,
+            Prediction::Standalone,
+        )
     }
 
     pub(crate) fn bind_transformer(
@@ -107,7 +121,7 @@ impl PatchImageModel {
         limits: WeightLimits,
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
-        noise_only: bool,
+        prediction: Prediction,
     ) -> Result<ComponentGraph> {
         let c: Config =
             serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
@@ -339,7 +353,8 @@ impl PatchImageModel {
                     .transpose()?;
                 (
                     PatchConditioning::Caption {
-                        masked: matches!(self, Self::Allegro { .. }),
+                        masked: matches!(self, Self::Allegro { .. })
+                            || prediction == Prediction::MaskedNoise,
                         temporal,
                         tokens: text_tokens,
                         channels,
@@ -365,7 +380,7 @@ impl PatchImageModel {
             conditioning,
             output: linear(output, d, output_width)?,
         };
-        let graph = if noise_only {
+        let graph = if prediction != Prediction::Standalone {
             transformer.build_noise_prediction(budget)?
         } else {
             transformer.build(budget)?

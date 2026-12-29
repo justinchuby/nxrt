@@ -1,5 +1,6 @@
 //! Image flow prompt encoding and conditioning shared across denoising steps.
 use super::*;
+use crate::tokenizer::TokenizerMode;
 use nxrt_mobius::builder::Input;
 use std::num::NonZeroUsize;
 
@@ -46,10 +47,16 @@ fn caption_tower(
     rows: usize,
     joint: usize,
 ) -> Result<CaptionTower> {
-    let sd3 = index._class_name == "StableDiffusion3Pipeline";
+    let profile = index.profile;
+    let sd3 = profile == Profile::Sd3;
     let cfg = o.config_limits;
     let limits = o.graph_limits;
-    let len = o.t5_tokens.map_or(256, NonZeroUsize::get);
+    let default = match profile {
+        Profile::Latte | Profile::PixArtAlpha => 120,
+        Profile::PixArtSigma => 300,
+        _ => 256,
+    };
+    let len = o.t5_tokens.map_or(default, NonZeroUsize::get);
     ensure!(
         (2..=512).contains(&len),
         "T5 length must be between 2 and 512"
@@ -68,7 +75,11 @@ fn caption_tower(
         (
             &index.text_encoder,
             "text_encoder",
-            "UMT5EncoderModel",
+            if profile == Profile::Aura {
+                "UMT5EncoderModel"
+            } else {
+                "T5EncoderModel"
+            },
             &index.tokenizer,
             "tokenizer",
             "tokenizer.json",
@@ -92,7 +103,11 @@ fn caption_tower(
         cfg,
         encoder.dimension("vocab_size")?,
         len,
-        true,
+        if profile.discrete() {
+            TokenizerMode::LowercaseT5
+        } else {
+            TokenizerMode::T5
+        },
     )?;
     let t5 = onnx_transformers_importer::import_t5_encoder_batch(
         &dir,
@@ -140,8 +155,14 @@ pub(super) fn encode(
     let f = DataType::Float32;
     let mut feeds = Vec::new();
 
-    let joint = usize::try_from(model.dimension("joint_attention_dim")?)?;
-    let sd3 = index._class_name == "StableDiffusion3Pipeline";
+    let mut attention = None;
+    let profile = index.profile;
+    let sd3 = profile == Profile::Sd3;
+    let joint = usize::try_from(model.dimension(if profile.discrete() {
+        "caption_channels"
+    } else {
+        "joint_attention_dim"
+    })?)?;
     let absent = sd3
         && matches!(
             (&index.text_encoder_3, &index.tokenizer_3),
@@ -191,7 +212,14 @@ pub(super) fn encode(
                 component: name,
                 unigram: false,
                 vocab: usize::try_from(v)?,
-                bytes: tokenizer::tokenizer_bytes(&root.join(tok), &t.config, cfg, v, seq, false)?,
+                bytes: tokenizer::tokenizer_bytes(
+                    &root.join(tok),
+                    &t.config,
+                    cfg,
+                    v,
+                    seq,
+                    TokenizerMode::Clip,
+                )?,
             });
             let tower = import_clip_text_conditioning(
                 &root.join(folder),
@@ -323,19 +351,26 @@ pub(super) fn encode(
                 seq + len,
             )
         } else {
-            // AuraFlow also clears padded states before caption projection.
             let mask = g.input("mask", DataType::Int64, vec![rows.into(), len.into()])?;
             let mask = g.ops().cast(&mask, f)?;
-            let mask = g
-                .ops()
-                .onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
             feeds.push(("mask", "t5_mask"));
-            (
-                g.ops()
-                    .onnx("Mul", &[(&mask).into(), (&caption).into()], &[])?,
-                None,
-                len,
-            )
+            if profile.discrete() {
+                // Latte truncates both captions to the positive prompt's
+                // visible length. Mask those same keys on the fixed grid.
+                attention = Some(if profile == Profile::Latte && rows == 2 {
+                    g.ops()
+                        .onnx("Gather", &[(&mask).into(), Input::Ints(&[1, 1])], &[])?
+                } else {
+                    mask
+                });
+                (caption, None, len)
+            } else {
+                // AuraFlow clears padding before projecting the caption.
+                let mask = g
+                    .ops()
+                    .onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+                (g.ops().mul(&mask, &caption)?, None, len)
+            }
         }
     };
     ensure!(
@@ -353,9 +388,14 @@ pub(super) fn encode(
             .onnx("Gather", &[(&v).into(), Input::Ints(&indices)], &[])?)
     };
     let context = repeat(context)?;
+    let attention = attention.map(&mut repeat).transpose()?;
     let pool = pool.map(repeat).transpose()?;
     g.output("context", &context)?;
     let mut outputs = vec![("context", "encoder_hidden_states")];
+    if let Some(mask) = attention {
+        g.output("attention", &mask)?;
+        outputs.push(("attention", "encoder_attention_mask"));
+    }
     if let Some(pool) = pool {
         g.output("pool", &pool)?;
         outputs.push(("pool", "pooled_projections"));

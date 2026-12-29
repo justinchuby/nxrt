@@ -1,6 +1,9 @@
 use super::*;
 
 pub(super) fn snapshot(kind: PatchImageModel) -> TempDir {
+    snapshot_width(kind, 12)
+}
+pub(super) fn snapshot_width(kind: PatchImageModel, width: usize) -> TempDir {
     let caption = !matches!(kind, PatchImageModel::DiT);
     let video = matches!(kind, PatchImageModel::Latte { .. });
     let volume = matches!(kind, PatchImageModel::Allegro { .. });
@@ -10,7 +13,7 @@ pub(super) fn snapshot(kind: PatchImageModel) -> TempDir {
     let mut cfg = json!({"num_attention_heads":2,"attention_head_dim":8,"in_channels":2,"out_channels":4,"num_layers":2,"attention_bias":true,"sample_size":4,"patch_size":2,"activation_fn":"gelu-approximate","num_embeds_ada_norm":10,"upcast_attention":false,"norm_elementwise_affine":false,"dropout":0.0,"norm_num_groups":32});
     if caption {
         cfg["cross_attention_dim"] = json!(d);
-        cfg["caption_channels"] = json!(12);
+        cfg["caption_channels"] = json!(width);
         cfg["norm_type"] = json!("ada_norm_single");
         cfg["norm_eps"] = json!(1e-6);
         if volume {
@@ -93,7 +96,7 @@ pub(super) fn snapshot(kind: PatchImageModel) -> TempDir {
                 pair(&format!("{n}.linear"), &[6 * d, d]);
             }
             if caption {
-                pair("caption_projection.linear_1", &[d, 12]);
+                pair("caption_projection.linear_1", &[d, width]);
                 pair("caption_projection.linear_2", &[d, d]);
                 pair("proj_out", &[16, d]);
                 tensor("scale_shift_table", &[2, d]);

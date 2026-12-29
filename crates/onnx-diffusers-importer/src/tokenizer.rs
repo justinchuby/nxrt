@@ -154,7 +154,18 @@ impl Inventory {
                 component,
                 unigram: flow,
                 vocab: usize::try_from(vocab)?,
-                bytes: tokenizer_bytes(root, config, limits, vocab, length, flow)?,
+                bytes: tokenizer_bytes(
+                    root,
+                    config,
+                    limits,
+                    vocab,
+                    length,
+                    if flow {
+                        TokenizerMode::T5
+                    } else {
+                        TokenizerMode::Clip
+                    },
+                )?,
             });
         }
         Ok(assets)
@@ -184,13 +195,20 @@ fn t5_requires_trailing_eos_and_in_range_ids() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenizerMode {
+    Clip,
+    T5,
+    LowercaseT5,
+}
+
 pub(super) fn tokenizer_bytes(
     root: &Path,
     config: &Value,
     limits: Limits,
     vocab: u64,
     length: usize,
-    t5: bool,
+    mode: TokenizerMode,
 ) -> Result<Vec<u8>> {
     ensure!(
         (2..=1_048_576).contains(&length)
@@ -199,7 +217,7 @@ pub(super) fn tokenizer_bytes(
                 .is_some_and(|n| n >= length as u64),
         "tokenizer context is shorter than the requested input"
     );
-    let (mut doc, pad_id, pad_token) = if t5 {
+    let (mut doc, pad_id, pad_token) = if mode != TokenizerMode::Clip {
         let mut doc: Value = read_json(&root.join("tokenizer.json"), limits)?;
         // Transformers reconstructs a T5 Unigram backend with a word-boundary
         // marker even when the serialized backend omits its pre-tokenizer.
@@ -213,6 +231,17 @@ pub(super) fn tokenizer_bytes(
                 {"type":"WhitespaceSplit"},
                 {"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true}
             ]});
+        }
+        // Match Diffusers clean_caption=False before the tokenizer's own normalizer.
+        if mode == TokenizerMode::LowercaseT5 {
+            let mut sequence = vec![
+                json!({"type":"Lowercase"}),
+                json!({"type":"Strip","strip_left":true,"strip_right":true}),
+            ];
+            if !doc["normalizer"].is_null() {
+                sequence.push(doc["normalizer"].take());
+            }
+            doc["normalizer"] = json!({"type":"Sequence","normalizers":sequence});
         }
         let pad = validate_t5(&doc, config, vocab)?;
         (doc, 0, pad.to_owned())
