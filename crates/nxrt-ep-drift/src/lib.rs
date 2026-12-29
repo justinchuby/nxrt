@@ -1433,6 +1433,7 @@ impl ExecutionProvider for DriftProvider {
             nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
         ));
         if self.backend.name == "metal" {
+            passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
             // Keep sibling projections eligible for one parallel kernel.
             passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
                 packed_matmul::accepts,

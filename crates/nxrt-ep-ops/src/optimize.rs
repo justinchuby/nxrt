@@ -280,11 +280,21 @@ impl<'a> CurrentOpset<'a> {
 /// Run the shared native pipeline. Providers with different matching needs
 /// can call `upgrade` alone or work directly on the original graph.
 pub fn standard(graph: &mut Graph, ctx: &PassContext, ep: &dyn ExecutionProvider) -> Result<()> {
+    standard_with_rules(graph, ctx, ep, std::convert::identity)
+}
+
+/// Let providers defer portable patterns that compete with their private passes.
+pub fn standard_with_rules(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    ep: &dyn ExecutionProvider,
+    select: fn(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+) -> Result<()> {
     if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
     }
     upgrade(graph, ctx, ep);
-    fold_and_fuse_valid(graph, ctx)
+    fold_and_fuse_valid(graph, ctx, select)
 }
 
 /// Fold and fuse at the authored versions. A provider that converts each node
@@ -293,7 +303,7 @@ pub fn fold_and_fuse(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
     if ctx.required_only() || graph.validate().is_err() {
         return Ok(());
     }
-    fold_and_fuse_valid(graph, ctx)
+    fold_and_fuse_valid(graph, ctx, std::convert::identity)
 }
 
 /// Fold shape expressions on a private partition with fixed inputs. Unlike
@@ -375,13 +385,17 @@ pub fn fold_static_partition(graph: &mut Graph, provider: &str) -> Result<()> {
     Ok(())
 }
 
-fn fold_and_fuse_valid(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+fn fold_and_fuse_valid(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    select: fn(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+) -> Result<()> {
     // Leave invalid candidates intact so the host can report the original
     // typed error or try another provider before folding hides a bad operand.
     if nxrt_loader::validate_native_operators(graph).is_err() {
         return Ok(());
     }
-    run_folding(graph, ctx)
+    run_folding(graph, ctx, select)
 }
 
 /// Fold and fuse a partition whose standard-domain nodes already execute at
@@ -398,18 +412,24 @@ pub fn standard_for_partition<T>(
     if nxrt_loader::validate_native_operators(&graph).is_err() {
         return Ok(None);
     }
-    run_folding(&mut graph, ctx)?;
+    run_folding(&mut graph, ctx, std::convert::identity)?;
     Ok(lower(&graph))
 }
 
-fn run_folding(graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+fn run_folding(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    select: fn(nxrt_optimizer::StandardOpFusion) -> nxrt_optimizer::StandardOpFusion,
+) -> Result<()> {
     let passes = if ctx.folding_only() {
         nxrt_optimizer::default_passes()
     } else {
-        nxrt_optimizer::standard_fusion_passes_with_config(nxrt_optimizer::StandardOpFusionConfig {
-            allow_opset_bump: !ctx.preserves_opsets(),
-            ..Default::default()
-        })
+        nxrt_optimizer::standard_fusion_passes_with_rules(select(
+            nxrt_optimizer::StandardOpFusion::with_config(nxrt_optimizer::StandardOpFusionConfig {
+                allow_opset_bump: !ctx.preserves_opsets(),
+                ..Default::default()
+            }),
+        ))
     };
     nxrt_optimizer::run_folding_passes(
         graph,

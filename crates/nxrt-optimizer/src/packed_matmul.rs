@@ -1441,6 +1441,31 @@ mod tests {
     }
 
     #[test]
+    fn portable_transposed_matmul_bias_still_lowers_to_packed() {
+        let mut g = projection(None, false);
+        let p = g.outputs()[0];
+        let c = g.create_value(DataType::Float32, nxrt_ir::static_shape([2]));
+        g.add_input(c);
+        let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([1, 2]));
+        g.insert_node(Node::new(NodeId(0), "Add", vec![Some(c), Some(p)], vec![y]));
+        g.set_outputs(vec![y]);
+        let ctx = PassContext::new();
+        crate::StandardOpFusion::new().run(&mut g, &ctx).unwrap();
+        let gemm = g.node(g.value(y).producer().unwrap());
+        assert_eq!(packed_matmul::channel_product(&g, gemm).unwrap().1, c);
+        PackedBiasEpilogue(|_| true).run(&mut g, &ctx).unwrap();
+        g.validate().unwrap();
+        let add = g.node(g.value(y).producer().unwrap());
+        assert_eq!(add.op_type, "Add");
+        assert_eq!(add.inputs()[1], Some(c));
+        assert_eq!(
+            g.node(g.value(add.inputs()[0].unwrap()).producer().unwrap())
+                .op_type,
+            packed_matmul::OP
+        );
+    }
+
+    #[test]
     fn packed_gemm_with_c_keeps_parallel_bases_and_separate_biases() {
         let mut g = projection(None, false);
         let x = g.inputs()[0];
