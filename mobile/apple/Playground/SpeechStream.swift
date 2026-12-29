@@ -1,0 +1,189 @@
+import AVFoundation
+import NXRT
+import NXRTHub
+import os
+
+/// NeMo has no cache inputs. Replace the draft with a new prediction over
+/// the complete prefix. Only these snapshots may be coalesced, never PCM.
+struct SpeechWindow: Sendable {
+  let samples: [Float]
+  let rate: Int
+  let final: Bool
+
+  func waveform() throws -> Tensor {
+    guard (8000...192000).contains(rate), samples.count <= 10 * rate else { throw LabError("Invalid audio window.") }
+    let length = samples.count * 16_000 / rate
+    guard (1600...160_000).contains(length) else {
+      throw LabError("Speak for at least 0.1 seconds before finishing.")
+    }
+    if rate == 16_000 { return Tensor(samples, shape: [1, Int64(length)]) }
+    guard let input = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
+          let output = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+          let converter = AVAudioConverter(from: input, to: output),
+          let pcm = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: AVAudioFrameCount(samples.count)),
+          let result = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(length)),
+          let src = pcm.floatChannelData?[0], let dst = result.floatChannelData?[0] else {
+      throw LabError("Cannot convert microphone audio. Choose a WAV instead.")
+    }
+    pcm.frameLength = pcm.frameCapacity
+    src.update(from: samples, count: samples.count)
+    let source = ConverterInput(pcm)
+    var error: NSError?
+    let status = converter.convert(to: result, error: &error) { _, state in source.take(state) }
+    if let error { throw error }
+    guard status != .error, result.frameLength == length else { throw LabError("Incomplete microphone audio.") }
+    return Tensor(Array(UnsafeBufferPointer(start: dst, count: length)), shape: [1, Int64(length)])
+  }
+}
+
+// The converter pulls synchronously on one worker. End the finite input
+// explicitly so it can flush its resampling filter at the end of the clip.
+private final class ConverterInput: @unchecked Sendable {
+  private var buffer: AVAudioPCMBuffer?
+  init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
+  func take(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
+    status.pointee = buffer == nil ? .endOfStream : .haveData
+    defer { buffer = nil }
+    return buffer
+  }
+}
+
+enum SpeechStream {
+  // AVAudioSession is process-wide. A second scene must not deactivate
+  // the first scene's recording or restore the wrong category.
+  private static let microphoneBusy = OSAllocatedUnfairLock(initialState: false)
+  typealias Blocks = AsyncThrowingStream<[Float], Error>
+  typealias Windows = AsyncThrowingStream<SpeechWindow, Error>
+  typealias Ready = @MainActor @Sendable (@escaping @Sendable () -> Void) -> Void
+  typealias Update = @MainActor @Sendable (String, Int, Bool) -> Void
+
+  static func authorize() async throws {
+    let denied = LabError("Microphone access denied. Allow it in Settings or choose a WAV.")
+    #if DEBUG && targetEnvironment(simulator)
+    if ProcessInfo.processInfo.environment["NXRT_TEST_MIC_DENIED"] == "1" { throw denied }
+    #endif
+    guard await AVCaptureDevice.requestAccess(for: .audio) else { throw denied }
+  }
+
+  static func collect(_ blocks: Blocks, rate: Int, into windows: Windows.Continuation) async throws {
+    guard (8000...192000).contains(rate) else { throw LabError("Unsupported microphone sample rate.") }
+    var samples: [Float] = []
+    samples.reserveCapacity(10 * rate)
+    var next = rate
+    for try await block in blocks {
+      try Task.checkCancellation()
+      samples.append(contentsOf: block.prefix(10 * rate - samples.count))
+      if samples.count == 10 * rate { break }
+      if samples.count >= next {
+        windows.yield(SpeechWindow(samples: samples, rate: rate, final: false))
+        next = (samples.count / rate + 1) * rate
+      }
+    }
+    try Task.checkCancellation()
+    windows.yield(SpeechWindow(samples: samples, rate: rate, final: true))
+    windows.finish()
+  }
+
+  private static func capture(sample: Bool, ready: Ready, into windows: Windows.Continuation) async throws {
+    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(64))
+    defer { writer.finish() }
+    if sample {
+      let pcm = try Speech.waveform(Speech.resource("brother.wav")).floats()
+      await ready { writer.finish() }
+      let playback = Task {
+        for start in stride(from: 0, to: pcm.count, by: 1600) {
+          let end = min(start + 1600, pcm.count)
+          try await Task.sleep(for: .milliseconds((end - start) / 16))
+          if case .terminated = writer.yield(Array(pcm[start..<end])) { return }
+        }
+        writer.finish()
+      }
+      defer { playback.cancel() }
+      try await collect(blocks, rate: 16_000, into: windows)
+      return
+    }
+
+    try Task.checkCancellation()
+    let acquired = microphoneBusy.withLock { busy in
+      guard !busy else { return false }
+      busy = true
+      return true
+    }
+    guard acquired else { throw LabError("Finish recording in the other window first.") }
+    defer { microphoneBusy.withLock { $0 = false } }
+    let audio = AVAudioSession.sharedInstance()
+    let previous = (audio.category, audio.mode, audio.categoryOptions)
+    try audio.setCategory(.record, mode: .measurement)
+    defer {
+      try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+      try? audio.setCategory(previous.0, mode: previous.1, options: previous.2)
+    }
+    try audio.setActive(true)
+    let engine = AVAudioEngine()
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    guard (8000...192000).contains(format.sampleRate), format.channelCount > 0,
+          format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else {
+      throw LabError("Microphone unavailable. Choose a WAV instead.")
+    }
+    let rate = Int(format.sampleRate)
+    input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+      guard let channel = buffer.floatChannelData?[0], buffer.format.sampleRate == Double(rate) else {
+        writer.finish(throwing: LabError("Audio route changed. Start again."))
+        return
+      }
+      let block = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+      if case .dropped = writer.yield(block) {
+        writer.finish(throwing: LabError("Audio input overrun. Try again."))
+      }
+    }
+    defer { engine.stop(); input.removeTap(onBus: 0) }
+    try Task.checkCancellation()
+    try engine.start()
+    await ready { writer.finish() }
+    let timeout = Task {
+      try await Task.sleep(for: .seconds(12))
+      writer.finish(throwing: LabError("Microphone timed out. Check audio input and retry."))
+    }
+    defer { timeout.cancel() }
+    try await collect(blocks, rate: rate, into: windows)
+  }
+
+  static func run(sample: Bool, pin: HubArtifact, root: URL, admission: HostAdmission,
+                  ready: @escaping Ready, update: @escaping Update) async throws {
+    let path = try pin.open(in: root)
+    let tokens = try Speech.tokens()
+    let features = try await Session.load(Speech.resource("nemo_features.onnx.textproto"),
+                                          maxLoadBytes: 30_000_000, admission: admission)
+    do {
+      let recognizer = try await Session.load(path, maxLoadBytes: 30_000_000, admission: admission)
+      do {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+          let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
+          group.addTask {
+            do { try await capture(sample: sample, ready: ready, into: writer) }
+            catch { writer.finish(throwing: error) }
+          }
+          for try await window in windows {
+            try Task.checkCancellation()
+            let signal = try window.waveform()
+            let inputs = try await features.run(["pcm": signal], outputs: ["audio_signal", "length"])
+            try Task.checkCancellation()
+            let result = try await recognizer.run(inputs, outputs: ["logprobs"])
+            let text = try Speech.decode(result, tokens: tokens)
+            try Task.checkCancellation()
+            await update(text, Int(signal.shape[1]), window.final)
+          }
+        }
+      } catch {
+        await recognizer.close()
+        throw error
+      }
+      await recognizer.close()
+    } catch {
+      await features.close()
+      throw error
+    }
+    await features.close()
+  }
+}

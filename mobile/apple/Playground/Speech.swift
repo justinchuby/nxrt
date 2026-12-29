@@ -35,7 +35,7 @@ struct SpeechTiming {
 
 private struct Transcript {
   let text: String
-  let timing: SpeechTiming
+  let timing: SpeechTiming?
 }
 
 enum Speech {
@@ -87,8 +87,19 @@ enum Speech {
     let result = try await run(path, admission: admission, inputs: features, outputs: ["logprobs"])
     let recognized = ContinuousClock.now
     try Task.checkCancellation()
-    let tokens = try String(contentsOf: resource("nemo_tokens.txt"), encoding: .utf8)
+    let decoded = try decode(result, tokens: tokens())
+    let end = ContinuousClock.now
+    return Transcript(text: decoded, timing: SpeechTiming(
+      frames: samples.shape[1], input: ready - start, features: prepared - ready,
+      recognition: recognized - prepared, decoding: end - recognized))
+  }
+
+  static func tokens() throws -> [Substring] {
+    try String(contentsOf: resource("nemo_tokens.txt"), encoding: .utf8)
       .split(separator: "\n").map { $0.prefix { $0 != " " } }
+  }
+
+  static func decode(_ result: [String: Tensor], tokens: [Substring]) throws -> String {
     guard tokens.count == 1025, tokens.last == "<blk>",
           let logits = result["logprobs"], logits.shape.count == 3,
           logits.shape[0] == 1, logits.shape[2] == Int64(tokens.count) else { throw SpeechError.model }
@@ -103,12 +114,14 @@ enum Speech {
       if best != previous && best != blank { text += tokens[best] }
       previous = best
     }
-    let decoded = text.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
-    let end = ContinuousClock.now
-    return Transcript(text: decoded, timing: SpeechTiming(
-      frames: samples.shape[1], input: ready - start, features: prepared - ready,
-      recognition: recognized - prepared, decoding: end - recognized))
+    return text.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
   }
+}
+
+enum SpeechControl {
+  case preparing
+  case active(@Sendable () -> Void)
+  case finishing
 }
 
 struct SpeechLab: View {
@@ -119,6 +132,11 @@ struct SpeechLab: View {
   let admission: HostAdmission
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @Binding var control: SpeechControl?
+  @State private var draft: String?
+  @State private var failure: String?
+  @State private var finalSamples = 0
+  @State private var drafts = 0
   @State private var picker = false
   @State private var transcript: Transcript?
   @Environment(\.scenePhase) private var phase
@@ -129,6 +147,13 @@ struct SpeechLab: View {
       Button("Transcribe sample") { predict(nil) }
       Button("Choose WAV") { picker = true }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { file in predict(file) }
+      Text("Live English · up to 10 seconds. Each draft can change. Audio stays in memory.").font(.footnote)
+      if control == nil {
+        Button("Stream sample") { stream(sample: true) }
+        Button("Start microphone") { stream(sample: false) }
+      }
+      if let failure { Text(failure).foregroundStyle(.red).accessibilityIdentifier("speechError") }
+      if let draft { Text(draft).accessibilityIdentifier("speechDraft") }
       if let transcript {
         Text(transcript.text.isEmpty ? "No speech detected" : transcript.text).textSelection(.enabled)
           .accessibilityIdentifier("transcript")
@@ -139,9 +164,14 @@ struct SpeechLab: View {
             Text("Install TinyStories first to continue the transcript as fiction.").font(.footnote)
           }
         }
-        Text(transcript.timing.summary).monospacedDigit().accessibilityIdentifier("speechTiming")
-        Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.")
-          .font(.footnote)
+        if let timing = transcript.timing {
+          Text(timing.summary).monospacedDigit().accessibilityIdentifier("speechTiming")
+          Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.")
+            .font(.footnote)
+        } else {
+          Text(verbatim: "Final · \(finalSamples / 16) ms · Drafts \(drafts)")
+            .accessibilityIdentifier("speechFinal")
+        }
       }
       DisclosureGroup("Credits") {
         Text((try? String(contentsOf: Speech.resource("Speech-Credits.txt"), encoding: .utf8)) ?? "")
@@ -151,7 +181,43 @@ struct SpeechLab: View {
     .onChange(of: phase) { if $0 == .background { transcript = nil } }
   }
 
+  private func stream(sample: Bool) {
+    start {
+      transcript = nil
+      failure = nil
+      drafts = 0
+      defer { control = nil; draft = nil }
+      do {
+        if !sample {
+          try await SpeechStream.authorize()
+          while phase == .inactive { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        try Task.checkCancellation()
+        guard phase == .active else { return }
+        control = .preparing
+        try await SpeechStream.run(sample: sample, pin: pin, root: root, admission: admission) { finish in
+          guard !Task.isCancelled else { return }
+          control = .active(finish)
+          draft = sample ? "Streaming sample…" : "Listening…"
+        } update: { text, samples, final in
+          guard !Task.isCancelled else { return }
+          if final {
+            draft = nil
+            finalSamples = samples
+            transcript = Transcript(text: text, timing: nil)
+          } else {
+            drafts += 1
+            draft = "Draft · \(samples / 16000) s · \(text)"
+          }
+        }
+      } catch {
+        if !Task.isCancelled { failure = error.localizedDescription }
+      }
+    }
+  }
+
   private func predict(_ selection: Result<URL, Error>?) {
+    failure = nil
     transcript = nil
     start {
       let url = try selection?.get() ?? Speech.resource("brother.wav")

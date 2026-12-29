@@ -272,6 +272,62 @@ extension PlaygroundUITests {
 }
 
 extension PlaygroundUITests {
+  #if DEBUG && targetEnvironment(simulator)
+  @MainActor
+  func testStreamSpeech() throws {
+    let app = XCUIApplication()
+    app.launchEnvironment["NXRT_TEST_MIC_DENIED"] = "1"
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    func tap(_ name: String) {
+      let button = app.buttons[name]
+      if !button.exists || !button.isHittable { app.swipeUp() }
+      XCTAssertTrue(button.waitForExistence(timeout: 5), app.debugDescription)
+      button.tap()
+    }
+    if !app.buttons["Download NeMo"].waitForExistence(timeout: 4) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+    }
+    tap("Download NeMo")
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90), app.debugDescription)
+    tap("Start microphone")
+    let error = app.staticTexts["speechError"]
+    if !error.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(error.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertTrue(error.label.contains("Microphone access denied"), error.label)
+    XCTAssertTrue(app.buttons["Choose WAV"].isEnabled)
+    tap("Stream sample")
+    let finish = app.buttons["Finish utterance"]
+    XCTAssertTrue(finish.waitForExistence(timeout: 12))
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+    app.activate()
+    XCTAssertTrue(app.buttons["Stream sample"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["speechDraft"].exists)
+    XCTAssertFalse(app.staticTexts["transcript"].exists)
+    tap("Stream sample")
+    XCTAssertTrue(finish.waitForExistence(timeout: 12))
+    finish.tap()
+    let final = app.staticTexts["speechFinal"]
+    if !final.waitForExistence(timeout: 4) { app.swipeUp() }
+    XCTAssertTrue(final.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertFalse(final.label.contains("2040 ms"), final.label)
+    tap("Stream sample")
+    let text = app.staticTexts["transcript"]
+    if !text.waitForExistence(timeout: 6) { app.swipeUp() }
+    XCTAssertTrue(text.waitForExistence(timeout: 15), app.debugDescription)
+    XCTAssertEqual(text.label, "where is my brother now")
+    if !final.exists { app.swipeUp() }
+    XCTAssertTrue(final.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertTrue(final.label.contains("2040 ms"), final.label)
+    XCTAssertFalse(final.label.contains("Drafts 0"), final.label)
+    XCTAssertFalse(app.staticTexts["speechDraft"].exists)
+    if !app.buttons["Delete from Models"].isHittable { app.swipeDown() }
+    app.buttons["Delete from Models"].tap()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
+  }
+  #endif
+
   @MainActor
   func testSpeech() throws {
     let app = XCUIApplication()

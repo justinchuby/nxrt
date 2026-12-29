@@ -3,6 +3,54 @@
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
+  func testSpeechWindows() async throws {
+    let (blocks, source) = SpeechStream.Blocks.makeStream()
+    let (windows, output) = SpeechStream.Windows.makeStream()
+    for offset in stride(from: 0, to: 32640, by: 317) {
+      source.yield((offset..<min(offset + 317, 32640)).map { Float($0) })
+    }
+    source.finish()
+    try await SpeechStream.collect(blocks, rate: 16000, into: output)
+    var sizes = [Int]()
+    for try await window in windows {
+      sizes.append(window.samples.count)
+      XCTAssertEqual(window.final, window.samples.count == 32640)
+      XCTAssertTrue(window.samples.indices.allSatisfy { window.samples[$0] == Float($0) })
+    }
+    XCTAssertEqual(sizes.count, 3)
+    XCTAssertEqual(sizes.last, 32640)
+    XCTAssertThrowsError(try SpeechWindow(samples: [0], rate: 16000, final: true).waveform())
+  }
+
+  func testSpeechResampling() throws {
+    for rate in [8000, 16000, 44100, 48000] {
+      let samples = (0..<rate).map { Float(sin(2 * Double.pi * 440 * Double($0) / Double(rate))) }
+      let output = try SpeechWindow(samples: samples, rate: rate, final: true).waveform().floats()
+      XCTAssertEqual(output.count, 16000)
+      let crossings = zip(output, output.dropFirst()).filter { $0 <= 0 && $1 > 0 }.count
+      XCTAssertEqual(Double(crossings), 440, accuracy: 2)
+      let partial = SpeechWindow(samples: Array(samples.prefix(rate / 2 + 37)), rate: rate, final: true)
+      XCTAssertEqual(try partial.waveform().floats().count, partial.samples.count * 16000 / rate)
+    }
+  }
+
+  func testSpeechSlowConsumerKeepsFinalWindow() async throws {
+    let (blocks, source) = SpeechStream.Blocks.makeStream()
+    let (windows, output) = SpeechStream.Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
+    for i in 1...12 { source.yield(Array(repeating: Float(i), count: 16000)) }
+    source.finish()
+    try await SpeechStream.collect(blocks, rate: 16000, into: output)
+    var count = 0
+    for try await window in windows {
+      count += 1
+      XCTAssertTrue(window.final)
+      XCTAssertEqual(window.samples.count, 160000)
+      XCTAssertEqual(window.samples.first, 1)
+      XCTAssertEqual(window.samples.last, 10)
+    }
+    XCTAssertEqual(count, 1)
+  }
+
   func testUnavailablePlanIsDistinctFromZero() {
     let sample = ProcessMemory(residentBytes: nil, lifetimePeakResidentBytes: nil)
     let memory = RunMemory(beforeLoad: sample, afterLoad: sample, afterRuns: [sample])

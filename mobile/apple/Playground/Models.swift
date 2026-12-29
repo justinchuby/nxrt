@@ -350,6 +350,7 @@ struct Models: View {
   @State private var transfer: Progress?
   @State private var job: Task<Void, Never>?
   @State private var capturing = false
+  @State private var speechControl: SpeechControl?
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
@@ -394,7 +395,7 @@ struct Models: View {
           }.disabled(job != nil || entries == nil)
           Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
-          if job != nil && transfer == nil && !capturing { Button("Cancel") { job?.cancel() } }
+          if job != nil && transfer == nil && !capturing && speechControl == nil { Button("Cancel") { job?.cancel() } }
         }
         Group {
           if !pending.isEmpty {
@@ -424,7 +425,21 @@ struct Models: View {
         }.disabled(job != nil)
       }
       .safeAreaInset(edge: .bottom) {
-        if capturing {
+        if let speechControl {
+          HStack {
+            switch speechControl {
+            case .preparing: Text("Preparing audio…")
+            case .active(let finish):
+              Button("Finish utterance") {
+                self.speechControl = .finishing
+                finish()
+              }.buttonStyle(.borderedProminent)
+            case .finishing: Text("Finalizing…")
+            }
+            Spacer()
+            Button("Cancel") { job?.cancel() }
+          }.padding().background(.regularMaterial)
+        } else if capturing {
           Button("Stop camera") { job?.cancel() }
             .buttonStyle(.borderedProminent).padding().frame(maxWidth: .infinity).background(.regularMaterial)
         } else if let transfer {
@@ -470,7 +485,7 @@ struct Models: View {
       }
       .onDisappear { job?.cancel() }
       .onChange(of: phase) {
-        if capturing && $0 != .active { job?.cancel() }
+        if (capturing || speechControl != nil) && $0 != .active { job?.cancel() }
         if $0 == .background {
           job?.cancel()
           storyPrompt = ""
@@ -825,7 +840,8 @@ struct Models: View {
       }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
-      SpeechLab(pin: pin, root: entry.id, admission: admission, openStory: openStory, start: { useModel(entry, $0) })
+      SpeechLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
+                start: { useModel(entry, $0) }, control: $speechControl)
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
       PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
