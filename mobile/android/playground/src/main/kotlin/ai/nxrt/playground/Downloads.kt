@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubSelection
 import ai.nxrt.StagingPolicy
 import android.os.StatFs
 import java.io.File
@@ -53,7 +54,7 @@ internal class Downloads(private val directory: File) {
         val files = List(json.length()) { HubArtifact(json.getString(it), ceiling) }
         checkBudget(files, ceiling)
         check(stage(files.first()) == root)
-        return files
+        return HubSelection(files.first(), files.drop(1), ceiling).files
     }
 
     fun list() = checkNotNull(directory.listFiles()) { "Cannot list unfinished downloads." }
@@ -76,15 +77,17 @@ internal class Downloads(private val directory: File) {
         val files = listOf(pin) + companions
         require(files.size <= 2)
         checkBudget(files, budget)
+        val selection = HubSelection(pin, companions, budget)
         val dest = File(directory, "ModelLab-${UUID.randomUUID()}")
-        return ModelFiles.reserving(dest, files.sumOf { it.bytes }) {
-            transfer(pin, files, dest, progress)
+        return ModelFiles.reserving(dest, selection.bytes) {
+            transfer(selection, dest, progress)
         }
     }
 
-    private suspend fun transfer(pin: HubArtifact, files: List<HubArtifact>, dest: File,
+    private suspend fun transfer(selection: HubSelection, dest: File,
                                  progress: (Long, Long) -> Unit): File {
-        val root = stage(pin)
+        val files = selection.files
+        val root = stage(files.first())
         check(active.add(root)) { "This download is already active." }
         try {
             val descriptors = files.map { it.descriptor }
@@ -122,7 +125,7 @@ internal class Downloads(private val directory: File) {
                     paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
                 }
             }
-            File(root, "hub.json").writeText(pin.descriptor)
+            File(root, "hub.json").writeText(selection.descriptor)
             task.ensureActive()
             Files.move(root.toPath(), dest.toPath(), ATOMIC_MOVE)
             File(dest, record).delete()

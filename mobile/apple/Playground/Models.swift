@@ -26,7 +26,7 @@ private struct Entry: Identifiable, Sendable {
       return try HubGroup.open(descriptor: Data(contentsOf: id.appendingPathComponent(Library.groupRecord)),
                                in: id, maxBytes: Downloads.ceiling)
     }
-    if let plan = try Library.storedPlan(in: id) { return try plan.open(in: id) }
+    if let plan = try Library.selection(in: id) { return try plan.open(in: id)[0] }
     return Library.localFile(in: id)
   }
 
@@ -211,9 +211,18 @@ private enum Library {
   }
 
   static func storedPlan(in root: URL) throws -> HubArtifact? {
+    try selection(in: root)?.files.first
+  }
+
+  static func selection(in root: URL) throws -> HubSelection? {
     let descriptor = root.appendingPathComponent(pin)
     if FileManager.default.fileExists(atPath: descriptor.path) {
-      return try HubArtifact(descriptor: Data(contentsOf: descriptor), maxBytes: Downloads.ceiling)
+      let flags = try descriptor.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+      guard flags.isRegularFile == true, flags.isSymbolicLink == false,
+            (flags.fileSize ?? Int.max) <= HubSelection.descriptorLimit else {
+        throw LabError("Invalid Hub selection. Reinstall this model.")
+      }
+      return try HubSelection(descriptor: Data(contentsOf: descriptor), maxBytes: Downloads.ceiling)
     }
     return nil
   }
