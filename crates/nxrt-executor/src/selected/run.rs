@@ -2,80 +2,13 @@ use super::*;
 use crate::artifacts::SubmissionArtifacts;
 use smallvec::SmallVec;
 
-/// Index the finalized graph once. Every occurrence of one source value
-/// refers to its first result, including when that slot belongs to the caller.
-pub struct OutputPositions {
-    first: FastMap<ValueId, usize>,
-    has_repeats: bool,
-    has_consumed_constant: bool,
-    has_producerless: bool,
-    first_container: Option<ValueId>,
-}
-
-impl OutputPositions {
-    pub fn new(graph: &Graph, is_container: impl Fn(ValueId) -> bool) -> Self {
-        let mut first =
-            FastMap::with_capacity_and_hasher(graph.outputs().len(), Default::default());
-        let mut first_container = None;
-        let mut has_consumed_constant = false;
-        let mut has_producerless = false;
-        for (position, &value) in graph.outputs().iter().enumerate() {
-            first.entry(value).or_insert(position);
-            has_producerless |= graph.value(value).producer().is_none();
-            has_consumed_constant |=
-                graph.is_constant_initializer(value) && !graph.value(value).consumers().is_empty();
-            if first_container.is_none() && is_container(value) {
-                first_container = Some(value);
-            }
-        }
-        Self {
-            first_container,
-            has_repeats: first.len() != graph.outputs().len(),
-            has_consumed_constant,
-            has_producerless,
-            first,
-        }
-    }
-
-    pub(super) fn check_destinations(
-        &self,
-        outputs: &RegionOutputs<'_>,
-        external: &ExternalBindings<'_>,
-    ) -> Result<()> {
-        // All binding sources resolve output names or slots against this graph.
-        // Count distinct destinations, since repeated positions share a writer.
-        if outputs.requires_bound_outputs() && external.outputs.len() != self.first.len() {
-            return Err(RuntimeError::Internal(
-                "region has an unbound output. Supply a destination for every distinct output before dispatch".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn contains(&self, value: &ValueId) -> bool {
-        self.first.contains_key(value)
-    }
-
-    /// Return the original position for a repeat. Unique-output graphs
-    /// need no index lookups during publication.
-    pub fn repeated_from(&self, position: usize, value: ValueId) -> Option<usize> {
-        if !self.has_repeats {
-            return None;
-        }
-        self.first
-            .get(&value)
-            .copied()
-            .filter(|&first| first < position)
-    }
-}
-
 /// A control-flow body shares its parent's submission. An independent
 /// region owns completion even if invoked from another executor's kernel.
-pub(super) enum RunBoundary {
+pub(super) enum RunBoundary<'input, 'port> {
     ControlFlow,
-    Eager(Option<DeviceValidationSubmission>),
+    Eager(BindingOwners<'input, 'port>),
     Capture,
-    Replay(DeviceValidationSubmission),
+    Replay(BindingOwners<'input, 'port>),
 }
 
 /// Only successful eager execution with persistent outputs can delegate
@@ -151,21 +84,20 @@ impl Drop for RunInputScope<'_> {
 }
 
 impl Executor {
-    pub(super) fn begin_device_validation_submission(
+    fn begin_device_validation_submission(
         &mut self,
-        bindings: &mut [DeviceIoBinding],
-        regional: &mut [RegionBinding<'_>],
+        owners: &mut BindingOwners<'_, '_>,
     ) -> Result<DeviceValidationSubmission> {
-        self.resolve_awaiting_validation()?;
         self.workspace_completion = WorkspaceCompletion::Pending;
         let registration = self
             .validation_registration
             .as_ref()
             .expect("executor validation registration exists until Drop");
         let submission = DeviceValidationSubmission::begin(&self.ep, registration)?;
-        for binding in bindings
+        for binding in owners
+            .direct
             .iter_mut()
-            .chain(regional.iter_mut().map(|p| &mut *p.binding))
+            .chain(owners.projected.iter_mut().map(|p| &mut *p.binding))
         {
             submission.add_recipient(binding)?;
         }
@@ -176,18 +108,18 @@ impl Executor {
 
     /// Complete one eager region before publishing outputs. Keep lexical
     /// child execution on the parent workspace and validation boundary.
-    pub(super) fn execute_eager_region<I: RunInput>(
+    pub(super) fn execute_eager_region<'input, I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
-        external: &ExternalBindings<'_>,
-        submission: Option<DeviceValidationSubmission>,
+        external: &mut ExternalBindings<'input>,
+        owners: BindingOwners<'input, '_>,
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
         let result = self.run_scoped_mode(
             inputs,
             &HashMap::new(),
             external,
-            RunBoundary::Eager(submission),
+            RunBoundary::Eager(owners),
             outputs,
         );
         self.release_workspaces()?;
@@ -202,11 +134,11 @@ impl Executor {
     /// The top-level session `run` passes an empty scope; a control-flow body's
     /// child executor is invoked with its enclosing graph's live values so a
     /// deeply-nested body can still reach an outer capture (ONNX lexical scope).
-    pub(super) fn run_scoped(
+    pub(super) fn run_scoped<'input>(
         &mut self,
         inputs: &[(&str, &Tensor)],
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings<'_>,
+        external: &mut ExternalBindings<'input>,
     ) -> Result<Vec<Tensor>> {
         RegionOutputs::tensors(
             self.graph.outputs().len(),
@@ -224,14 +156,16 @@ impl Executor {
         )
     }
 
-    pub(super) fn run_scoped_mode<I: RunInput>(
+    pub(super) fn run_scoped_mode<'input, I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings<'_>,
-        boundary: RunBoundary,
+        external: &mut ExternalBindings<'input>,
+        boundary: RunBoundary<'input, '_>,
         outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
+        // A rejected retry must not clear the previous invocation's views.
+        self.resolve_awaiting_validation()?;
         let mut scope = RunInputScope {
             executor: self,
             returned: false,
@@ -245,12 +179,12 @@ impl Executor {
         result
     }
 
-    fn run_scoped_mode_inner<I: RunInput>(
+    fn run_scoped_mode_inner<'input, I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings<'_>,
-        boundary: RunBoundary,
+        external: &mut ExternalBindings<'input>,
+        boundary: RunBoundary<'input, '_>,
         outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
         self.ensure_arena_execution_access()?;
@@ -261,9 +195,7 @@ impl Executor {
         };
         // Reject an incompatible result type before executing stateful kernels
         // or installing a capture. Port classification belongs to the plan.
-        if let Some(id) = self.output_positions.first_container
-            && let Some(operation) = outputs.tensor_operation()
-        {
+        if let Some((id, operation)) = self.output_positions.incompatible_container(&outputs) {
             let name = self.graph.value(id).name.as_deref().unwrap_or("<unnamed>");
             let graph = if self.graph.name.is_empty() {
                 "<unnamed>"
@@ -302,7 +234,17 @@ impl Executor {
             self.decode_view_plan = None;
             self.capture.capture_warm_signature = None;
         }
-        self.resolve_awaiting_validation()?;
+        let all_bound = self.output_positions.fully_bound(&outputs, external);
+        if outputs.requires_bound_outputs() && !all_bound {
+            if mode == RunMode::Capture {
+                return Ok(ScopedRunResult::NotCapturable(CaptureDeclineReport::graph(
+                    "every graph output must use a persistent device binding during capture",
+                )));
+            }
+            return Err(RuntimeError::Internal(
+                "region has an unbound output. Supply a destination for every distinct output before dispatch".into(),
+            ));
+        }
         self.workspace_completion = WorkspaceCompletion::Pending;
         // Distinguish the outermost (top-level graph) run from nested
         // control-flow subgraph runs so the phase profiler can attribute
@@ -334,16 +276,18 @@ impl Executor {
         });
         let bindings = self.bind_symbols(inputs, external)?;
         self.validate_required_inputs(external)?;
-        // Reject missing/invalid inputs before issuing a default validation
-        // receipt: no kernel work exists to validate on this early failure.
-        // Binding callers retain their already-issued submission unchanged.
+        // All feed and destination checks precede registration. A lexical
+        // child borrows its parent's boundary. Capture uses its own receipt
+        // without changing the owners already attached for recording.
         let validation = match boundary {
             RunBoundary::ControlFlow if nested => None,
-            RunBoundary::Replay(submission) | RunBoundary::Eager(Some(submission)) => {
+            RunBoundary::Eager(mut owners) | RunBoundary::Replay(mut owners) => {
+                let submission = self.begin_device_validation_submission(&mut owners)?;
+                owners.attach(external);
                 Some(submission)
             }
-            RunBoundary::ControlFlow | RunBoundary::Eager(None) | RunBoundary::Capture => {
-                Some(self.begin_device_validation_submission(&mut [], &mut [])?)
+            RunBoundary::ControlFlow | RunBoundary::Capture => {
+                Some(self.begin_device_validation_submission(&mut BindingOwners::default())?)
             }
         };
         // Resolve shapes, restore the memoized view plan, then size and populate
@@ -407,11 +351,7 @@ impl Executor {
             RunMode::Eager
                 if external.lifetime == RunBindingLifetime::Persistent
                     && !self.graph.outputs().is_empty()
-                    && self
-                        .graph
-                        .outputs()
-                        .iter()
-                        .all(|output| external.outputs.contains_key(output)) =>
+                    && all_bound =>
             {
                 SubmissionBoundary::BindingRead
             }
@@ -516,11 +456,13 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         whole: bool,
     ) -> Result<ScopedRunResult> {
-        let direct = whole
-            .then(|| self.submission_artifacts(RunMode::Replay))
-            .transpose()?;
-        let validation = self.begin_device_validation_submission(bindings, &mut [])?;
-        if let Some(artifacts) = direct {
+        if whole {
+            self.resolve_awaiting_validation()?;
+            let artifacts = self.submission_artifacts(RunMode::Replay)?;
+            let validation = self.begin_device_validation_submission(&mut BindingOwners {
+                direct: bindings,
+                projected: &mut [],
+            })?;
             let submission = RegionSubmission {
                 validation: Some(validation),
                 artifacts,
@@ -532,14 +474,14 @@ impl Executor {
             });
         }
 
-        let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
+        let (mut scope, owners) = BindingScope::replay(self, bindings)?;
         // Capture requires every output bound. Replay has already matched
         // that signature and returns only execution status to the caller.
         scope.executor.run_scoped_mode::<&Tensor>(
             &[],
             &HashMap::new(),
-            &scope.bindings,
-            RunBoundary::Replay(validation),
+            &mut scope.bindings,
+            RunBoundary::Replay(owners),
             RegionOutputs::all_bound(),
         )
     }
@@ -713,18 +655,7 @@ impl Executor {
         measure_activation_plan: bool,
         outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
-        // A consumer can read a bound output through its external address.
-        // Seed consumed constants before any kernel can read the binding.
-        if external.disjoint_host_outputs || self.output_positions.has_consumed_constant {
-            for (&vid, output) in &external.outputs {
-                if self.seeds_constant_early(vid, output, external) {
-                    if !external.disjoint_host_outputs {
-                        check_constant_destination(vid, output, external)?;
-                    }
-                    self.seed_producerless_output(vid, output, external, resolved)?;
-                }
-            }
-        }
+        self.seed_bound_constants(external, resolved)?;
         if let Some(result) = self.execute_run_plan(
             mode,
             nested,
@@ -1453,7 +1384,7 @@ impl Executor {
                 // slots), so retrying is safe. Bounded by the node count.
                 let max_capture_attempts = self.plan.len() + 1;
                 let schedule = 'capture: loop {
-                    let mut schedule = match self.plan_capture_segments(resolved, external) {
+                    let mut schedule = match self.plan_capture_segments(resolved) {
                         Ok(schedule) => schedule,
                         Err(report) => return Ok(Some(ScopedRunResult::NotCapturable(report))),
                     };
@@ -1590,264 +1521,4 @@ impl Executor {
         }
         Ok(None)
     }
-
-    fn seeds_constant_early(
-        &self,
-        vid: ValueId,
-        output: &ExternalValue,
-        external: &ExternalBindings<'_>,
-    ) -> bool {
-        self.graph.is_constant_initializer(vid)
-            && (external.disjoint_host_outputs
-                || (output.device.is_host_accessible()
-                    && self.ep.device_id().is_host_accessible()
-                    && !self.graph.value(vid).consumers().is_empty()))
-    }
-
-    fn seed_producerless_output(
-        &mut self,
-        vid: ValueId,
-        output: &ExternalValue,
-        external: &ExternalBindings<'_>,
-        resolved: &mut FastMap<ValueId, Vec<usize>>,
-    ) -> Result<()> {
-        let scoped_host =
-            external.disjoint_host_outputs || self.seeds_constant_early(vid, output, external);
-        let external_input = external
-            .inputs
-            .get(&vid)
-            .map(ExternalValue::readable_buffer)
-            .transpose()?;
-        let src = external_input
-            .as_ref()
-            .or_else(|| self.buffers.get(&vid))
-            .or_else(|| {
-                scoped_host
-                    .then(|| self.shared_buffers.get(&vid).map(|owner| owner.buffer()))
-                    .flatten()
-            });
-        let Some(src) = src else {
-            if scoped_host {
-                return Err(RuntimeError::Internal(format!(
-                    "scoped Host output value#{} has no backing; retain its initializer or compile a producing node",
-                    vid.0,
-                )));
-            }
-            return Ok(());
-        };
-        let shape = resolved
-            .get(&vid)
-            .ok_or_else(|| RuntimeError::UnresolvedShape {
-                value: format!("output value#{}", vid.0),
-                op: "<bound output seed>".into(),
-            })?;
-        let dtype = self.value_dtypes[&vid];
-        let size = nxrt_ir::checked_expected_bytes(dtype, shape).ok_or_else(|| {
-            RuntimeError::shape_overflow(format!("output value#{}", vid.0), shape.clone())
-        })?;
-        if scoped_host && !output.accepts_output(dtype, shape, size.max(1)) {
-            return Err(RuntimeError::Internal(format!(
-                "scoped Host output value#{} source has {dtype:?} {shape:?} ({size} bytes), incompatible with bound {:?} {:?} ({} bytes); bind the exact compiled output geometry",
-                vid.0, output.dtype, output.shape, output.len,
-            )));
-        }
-        let mut dst = output.writable_buffer()?;
-        if size > src.len() || size > dst.len() {
-            return Err(RuntimeError::Internal(format!(
-                "output value#{} needs {size} bytes, source has {} and destination {}; provide complete input and output backing",
-                vid.0,
-                src.len(),
-                dst.len()
-            )));
-        }
-        if external
-            .inputs
-            .get(&vid)
-            .and_then(|value| value.strides.as_deref())
-            .is_some_and(|strides| !nxrt_ir::is_contiguous(shape, strides))
-        {
-            let tensor = self.mark_private_tensor(self.value_tensor(vid, resolved, external)?);
-            self.ep.copy_from_host(tensor.as_bytes(), &mut dst)?;
-        } else {
-            self.ep.copy(src, &mut dst, size)?;
-        }
-        Ok(())
-    }
-
-    fn collect_run_outputs(
-        &mut self,
-        external: &ExternalBindings<'_>,
-        resolved: &mut FastMap<ValueId, Vec<usize>>,
-        nested: bool,
-        decode_memo_eligible: bool,
-        mut results: RegionOutputs<'_>,
-    ) -> Result<ScopedRunResult> {
-        // --- Collect graph outputs into owned tensors -----------------------
-        // A view output (a layout op whose result aliases an input buffer) is
-        // materialized to contiguous owned bytes here — external consumers and
-        // the Python/DLPack boundary expect contiguous tensors.
-        let _phase_collect = phase_span!(if nested {
-            "run_scoped.collect_outputs.child"
-        } else {
-            "run_scoped.collect_outputs.top"
-        });
-        let mut host_output_bytes = 0usize;
-        // Kernels wrote every distinct destination. Only producerless ports
-        // can still need seeding. Keep accounting and shape memo publication.
-        let count = if results.requires_bound_outputs() && !self.output_positions.has_producerless {
-            0
-        } else {
-            self.graph.outputs().len()
-        };
-        for output_index in 0..count {
-            let vid = self.graph.outputs()[output_index];
-            if let Some(first) = self.output_positions.repeated_from(output_index, vid) {
-                // The original slot may already own the producer's allocation
-                // or a completed readback. Never consume the producer twice.
-                results.repeat(first, &self.host_outputs, |copy| {
-                    if copy.dtype != DataType::String {
-                        host_output_bytes += copy.as_bytes().len();
-                    }
-                    self.mark_private_tensor(copy)
-                })?;
-                continue;
-            }
-            if self.value_dtypes.get(&vid) == Some(&DataType::String) {
-                let tensor = self.string_values.remove(&vid).map(Ok).unwrap_or_else(|| {
-                    self.string_initializers
-                        .get(&vid)
-                        .ok_or_else(|| self.missing_host_string(vid))?
-                        .try_clone()
-                        .map_err(RuntimeError::from)
-                })?;
-                results.push_tensor(self.mark_private_tensor(tensor))?;
-                continue;
-            }
-            if let Some(ext) = external.outputs.get(&vid) {
-                if self
-                    .graph
-                    .try_value(vid)
-                    .is_some_and(|value| value.producer().is_none())
-                    && !self.seeds_constant_early(vid, ext, external)
-                {
-                    self.seed_producerless_output(vid, ext, external, resolved)?;
-                }
-                results.push_bound()?;
-                continue;
-            }
-            if self.map_values.contains(&vid) {
-                let map = external.map_input(vid).cloned().ok_or_else(|| {
-                    RuntimeError::Internal(format!(
-                        "map graph output value#{} has no live runtime value",
-                        vid.0
-                    ))
-                })?;
-                results.push_value(SessionOutput::Map(map))?;
-                continue;
-            }
-            if self.sequence_values.contains(&vid) {
-                if let Some(maps) = self.map_sequences.remove(&vid) {
-                    results.push_value(SessionOutput::MapSequence(maps))?;
-                    continue;
-                }
-                let sequence = self.sequences.get(&vid).cloned().ok_or_else(|| {
-                    RuntimeError::Internal(format!(
-                        "sequence graph output value#{} has no live runtime value",
-                        vid.0
-                    ))
-                })?;
-                results.push_value(SessionOutput::Sequence(sequence))?;
-                continue;
-            }
-
-            let dtype = self.value_dtypes[&vid];
-            let shape = resolved[&vid].clone();
-            // Top-level outputs: hand the produced host buffer to the caller
-            // zero-copy when safe (the KV-cache round-trip the decode hot path
-            // otherwise pays every step). Child (subgraph) outputs are copied
-            // back into the parent scope, so keep them on the copy path.
-            if !nested && let Some(tensor) = self.try_move_host_output(vid, &shape, dtype)? {
-                results.push_tensor(self.mark_private_tensor(tensor))?;
-                continue;
-            }
-            let root = self.root_of(vid);
-            let (tensor, bytes) =
-                if external.inputs.contains_key(&root) || external.outputs.contains_key(&root) {
-                    let tensor = self.value_tensor(vid, resolved, external)?;
-                    let bytes = tensor.as_bytes().len();
-                    (tensor, bytes)
-                } else {
-                    self.contiguous_output_tensor(vid, &shape, dtype)?
-                };
-            host_output_bytes += bytes;
-            results.push_tensor(self.mark_private_tensor(tensor))?;
-        }
-        // Attribution aid: at the top level, the number of graph-output bytes
-        // materialized to host each run is the per-step cost of *not* keeping
-        // outputs (e.g. a growing KV cache) in persistent device/host bindings.
-        // Recorded as a counter (bytes as the "nanos" field) so the phase table
-        // exposes total and per-call host-output traffic without extra logging.
-        if !nested {
-            phase_profile::record("collect_outputs.top_host_bytes", host_output_bytes as u128);
-        }
-        // F5 Stage 1: hand the just-used shape map (now including this step's
-        // data-dependent JIT tail) back to the persistent working buffer so the
-        // next replay step can take it in place — retaining every invariant
-        // `Vec`'s allocation — rather than allocating a fresh map/`Vec`s per
-        // token. Only on the memo-eligible eager path; otherwise the buffer
-        // stays untouched (and empty).
-        if decode_memo_eligible {
-            self.decode_memo_resolved = std::mem::take(resolved);
-        }
-        Ok(ScopedRunResult::Executed)
-    }
-}
-
-fn check_constant_destination(
-    vid: ValueId,
-    output: &ExternalValue,
-    external: &ExternalBindings<'_>,
-) -> Result<()> {
-    let overlaps = |other: &ExternalValue| {
-        output.ptr < other.ptr.saturating_add(other.len)
-            && other.ptr < output.ptr.saturating_add(output.len)
-    };
-    if external.inputs.values().any(overlaps)
-        || external
-            .outputs
-            .iter()
-            .any(|(&id, other)| id != vid && overlaps(other))
-    {
-        return Err(EpError::InvalidTensorView {
-            reason: format!("constant Host output value#{} overlaps another bound port. Bind independent storage before dispatch", vid.0),
-        }.into());
-    }
-    Ok(())
-}
-
-#[test]
-fn early_constant_write_requires_disjoint_bound_ports() {
-    let storage = [0_i64; 4];
-    let port = |offset| ExternalValue {
-        backing_source: None,
-        dtype: DataType::Int64,
-        shape: vec![2],
-        accepts_subshape: false,
-        strides: None,
-        fixed_stride_shape: None,
-        ptr: storage.as_ptr() as usize + offset,
-        len: 16,
-        alignment: 8,
-        device: nxrt_ir::DeviceId::cpu(),
-    };
-    let mut bindings = ExternalBindings::default();
-    let value = ValueId(1);
-    bindings.outputs.insert(value, port(0));
-    bindings.inputs.insert(ValueId(2), port(16));
-    check_constant_destination(value, &bindings.outputs[&value], &bindings).unwrap();
-    bindings.inputs.insert(ValueId(2), port(8));
-    assert!(check_constant_destination(value, &bindings.outputs[&value], &bindings).is_err());
-    bindings.inputs.clear();
-    bindings.outputs.insert(ValueId(3), port(0));
-    assert!(check_constant_destination(value, &bindings.outputs[&value], &bindings).is_err());
 }

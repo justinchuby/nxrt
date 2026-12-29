@@ -2039,14 +2039,17 @@ without redirecting allocations to standalone Host memory.
 
 The executor and the mixed scheduler publish directly into the requested
 tensor, typed value or externally bound result collection. Synchronous
-Host calls and routed numeric regions check that each distinct output has
-a destination before launch. Eager binding validates the port table before
-opening a device submission. A failed port check needs no recovery fence.
-Segmented replay relies on the complete output bindings verified at capture
-and the matching signature at replay. All three cases skip the result list
-and the walk over kernel outputs when every output has a producer.
-Producerless outputs still receive their values before completion. Capture
-returns the caller's ordered list on success. Managed strings keep their
+Host calls, routed numeric regions, capture and segmented replay use the
+same count of distinct bound outputs. Repeated positions share one writer.
+Owned results, including control-flow bodies with external storage for
+interior values, cannot defer completion to a binding read.
+The executor checks required destinations and feeds before registering
+a submission. Rejected inputs need no new receipt or recovery fence.
+Capture checks output coverage once, outside the recording retry loop.
+All-bound runs skip the result list and the walk over kernel outputs when
+every output has a producer. Producerless outputs still receive their
+values before completion. Only successful capture materializes the public
+list of bound positions. Managed strings keep their
 ordered ownership transfer. A lexical body
 uses its parent's submission and publishes tensors through the same writer.
 The plan records the first sequence or map output during preparation.

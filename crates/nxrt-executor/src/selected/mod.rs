@@ -990,9 +990,8 @@ mod optional_ops;
 mod platform;
 mod prefetch;
 mod publication;
-pub use publication::RegionOutputs;
+pub use publication::{OutputPositions, RegionOutputs};
 mod run;
-pub use run::OutputPositions;
 mod sequence_ops;
 #[cfg(test)]
 use platform::auto_detect_cpu_ep;
@@ -1032,7 +1031,7 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
-use scoped_bindings::{BindingScope, KvTails, PortGeometry, PortMode};
+use scoped_bindings::{BindingOwners, BindingScope, KvTails, PortGeometry, PortMode};
 pub use scoped_bindings::{BoundRun, HostWriter, KvTail, KvTailRun, bind_kv_tails};
 
 #[cfg(test)]

@@ -1796,12 +1796,18 @@ impl Executor {
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
         match inputs {
-            RegionInputs::Tensors(values) => {
-                self.execute_eager_region(values, &ExternalBindings::default(), None, outputs)
-            }
-            RegionInputs::Host(values) => {
-                self.execute_eager_region(values, &ExternalBindings::default(), None, outputs)
-            }
+            RegionInputs::Tensors(values) => self.execute_eager_region(
+                values,
+                &mut ExternalBindings::default(),
+                BindingOwners::default(),
+                outputs,
+            ),
+            RegionInputs::Host(values) => self.execute_eager_region(
+                values,
+                &mut ExternalBindings::default(),
+                BindingOwners::default(),
+                outputs,
+            ),
             RegionInputs::ScopedHost(values) => self.run_scoped_host_io(values, None, outputs),
         }
     }
@@ -1851,12 +1857,12 @@ impl Executor {
             }
             bound_maps.push((vid, map));
         }
-        let external = ExternalBindings {
+        let mut external = ExternalBindings {
             map_inputs: &bound_maps,
             ..Default::default()
         };
         RegionOutputs::values(self.graph.outputs().len(), |outputs| {
-            self.execute_eager_region(inputs, &external, None, outputs)
+            self.execute_eager_region(inputs, &mut external, BindingOwners::default(), outputs)
         })
     }
 
@@ -1991,18 +1997,16 @@ impl Executor {
         if self.capture.device_graph.is_some() {
             self.reset_device_graph()?;
         }
-        let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
-        let mut outputs =
-            crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
+        let mut scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
         let result = scope.executor.run_scoped_mode(
             inputs,
             &HashMap::new(),
-            &scope.bindings,
+            &mut scope.bindings,
             run::RunBoundary::Capture,
-            RegionOutputs::device(&mut outputs),
+            RegionOutputs::all_bound(),
         );
         drop(scope);
-        let captured = self.finish_capture_with_bindings(result, outputs, bindings);
+        let captured = self.finish_capture_with_bindings(result, bindings);
         if let Some(graph) = &self.capture.device_graph {
             for binding in bindings {
                 // SAFETY: this exact recording started against these bindings.
@@ -2016,7 +2020,6 @@ impl Executor {
     fn finish_capture_with_bindings(
         &mut self,
         result: Result<ScopedRunResult>,
-        outputs: crate::DeviceBindingOutputs,
         bindings: &[DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
         if let Err(error @ RuntimeError::DeviceGraphCleanupFailed { .. }) = result {
@@ -2037,7 +2040,10 @@ impl Executor {
                     }
                 };
                 self.capture.installed = Some(installed);
-                Ok(DeviceGraphCaptureResult::Captured(outputs.into_vec()))
+                // Only the public capture result needs one entry per position.
+                Ok(DeviceGraphCaptureResult::Captured(
+                    self.graph.outputs().iter().map(|_| None).collect(),
+                ))
             }
             ScopedRunResult::NotCapturable(reason) => {
                 Ok(DeviceGraphCaptureResult::NotCapturable(reason))

@@ -948,28 +948,13 @@ impl Executor {
     /// Partition the plan into maximal contiguous captured segments separated by
     /// eager (non-capturable) seam nodes.
     ///
-    /// The CUDA EP keeps ownership of the whole claimed subgraph: this never
-    /// declines a run because *some* node is non-capturable. It only returns a
-    /// hard [`CaptureDeclineReport`] for a graph-level precondition (outputs must
-    /// land in persistent device bindings) or when *nothing* is capturable — in
-    /// which case a device graph adds no value and the caller runs fully eager
-    /// (still on the CUDA EP, so placement is unchanged).
+    /// Binding coverage is already checked once at admission. A non-capturable
+    /// node stays on the same EP as an eager seam. Decline the schedule only
+    /// when no segment can be captured.
     pub(super) fn plan_capture_segments(
         &self,
         resolved: &FastMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings<'_>,
     ) -> std::result::Result<CaptureSchedule, CaptureDeclineReport> {
-        if self
-            .graph
-            .outputs()
-            .iter()
-            .any(|output| !external.outputs.contains_key(output))
-        {
-            return Err(CaptureDeclineReport::one(CaptureDecline::graph(
-                "every graph output must use a persistent device binding during capture",
-            )));
-        }
-
         let declines: Vec<Option<CaptureDecline>> = self
             .plan
             .iter()

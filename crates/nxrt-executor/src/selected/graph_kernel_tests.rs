@@ -1118,7 +1118,7 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
             .run_scoped(
                 &[("x", &x), ("condition", &condition)],
                 &HashMap::new(),
-                &external,
+                &mut external,
             )
             .unwrap_err()
             .to_string();
