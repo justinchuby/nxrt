@@ -66,12 +66,6 @@ impl Settings {
         } else {
             None
         };
-        ensure!(
-            fields
-                .remove("dropout")
-                .is_none_or(|v| v.as_f64() == Some(0.)),
-            "unsupported dropout"
-        );
         let mut take = |k: &str| fields.remove(k).with_context(|| format!("missing {k}"));
         let kv: Option<usize> = serde_json::from_value(take("num_kv_heads")?)?;
         let middle: usize = serde_json::from_value(take("num_mid_layers")?)?;
