@@ -30,11 +30,22 @@ pub(super) fn extent_default(
     extent: usize,
     destination: String,
 ) -> Result<WorkflowBuilder> {
+    scalar_default(wf, name, predicate, extent, destination, "int64")
+}
+
+pub(super) fn scalar_default(
+    wf: WorkflowBuilder,
+    name: &str,
+    predicate: String,
+    extent: usize,
+    destination: String,
+    dtype: &str,
+) -> Result<WorkflowBuilder> {
     let default = format!("default_{name}");
     Ok(wf
         .literal_input(
             &default,
-            contract("int64", &[])?,
+            contract(dtype, &[])?,
             LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(extent)?)),
         )
         .step(WorkflowStep::Branch {

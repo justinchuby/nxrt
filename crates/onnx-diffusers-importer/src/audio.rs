@@ -16,6 +16,7 @@ struct Config {
     _class_name: String,
     _diffusers_version: Option<String>,
     _name_or_path: Option<String>,
+    #[serde(deserialize_with = "sample_count")]
     sample_size: usize,
     in_channels: usize,
     out_channels: usize,
@@ -27,6 +28,15 @@ struct Config {
     global_states_input_dim: usize,
     cross_attention_input_dim: usize,
     cross_attention_dim: usize,
+}
+fn sample_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let value = f64::deserialize(d)?;
+    if value.fract() != 0. || !(1.0..=f64::from(i32::MAX)).contains(&value) {
+        return Err(serde::de::Error::custom(
+            "expected an integral Stable Audio sample_size",
+        ));
+    }
+    Ok(value as usize)
 }
 impl SourceProfile for Config {
     fn compute_dtype(&self, _: DataType) -> DataType {

@@ -1166,6 +1166,7 @@ mod tests {
             .unwrap()
     }
     #[test]
+<<<<<<< HEAD
     fn discrete_midpoint_matches_diffusers_and_restarts_after_edit() {
         let limits = Limits {
             max_nodes: 256,
@@ -1248,6 +1249,42 @@ mod tests {
         }
     }
     #[test]
+    fn cosine_sde_uses_angular_time_and_terminal_zero_noise() {
+        let schedule = edm::Schedule {
+            solver: edm::Solver::CosineSde,
+            min: 0.25,
+            max: 4.,
+            data: 1.,
+            spacing: edm::Spacing::Exponential,
+            velocity: true,
+        };
+        let limits = Limits {
+            max_nodes: 128,
+            max_inline_bytes: 1024,
+        };
+        let mut grid = session(schedule.grid([1, 1, 1], limits).unwrap());
+        let steps = Tensor::from_i64(&[], &[3]).unwrap();
+        let noise = Tensor::from_f32(&[1, 1, 1], &[1.]).unwrap();
+        let outputs = grid.run(&[("steps", &steps), ("noise", &noise)]).unwrap();
+        let rows = outputs[0].to_vec_f32();
+        assert_eq!(rows.len(), 21);
+        // Sigmas 4, 1, 1/4, 0. For the middle step the retained
+        // coefficient is 1/16, and the innovation has variance 15/256.
+        let middle = &rows[7..14];
+        let unit = std::f32::consts::FRAC_1_SQRT_2;
+        for (got, want) in
+            middle
+                .iter()
+                .zip([0.5, unit, 0.5, -unit, 0.0625, 0.5, 15_f32.sqrt() / 16.])
+        {
+            assert!((got - want).abs() < 2e-6, "{got} != {want}");
+        }
+        assert_eq!(rows[5], 0.);
+        assert_eq!(&rows[18..], &[0., 0., 0.]);
+    }
+
+>>>>>>> 46b5d1af1 (feat(diffusers): sample Stable Audio with cosine DPM-Solver++ SDE)
+    #[test]
     fn edm_midpoint_matches_diffusers_across_requests() {
         use edm::{Schedule, Spacing};
         let limits = Limits {
@@ -1255,14 +1292,19 @@ mod tests {
             max_inline_bytes: 1024,
         };
         let shape = [1, 1, 1];
-        let mut coordinate = session(edm::coordinate(shape, limits, false).unwrap());
-        let mut update = session(edm::update(shape, limits).unwrap());
+        let mut coordinate = session(
+            edm::Solver::Deterministic
+                .coordinate(shape, limits, false)
+                .unwrap(),
+        );
+        let mut update = session(edm::Solver::Deterministic.update(shape, limits).unwrap());
         let sample = |x| Tensor::from_f32(&shape, &[x]).unwrap();
         // Diffusers 0.35.2 EDMDPMSolverMultistepScheduler with noise 0.23
         // and a synthetic model returning 0.31 * scaled_sample + 0.12 * t.
         for (schedule, expected) in [
             (
                 Schedule {
+                    solver: edm::Solver::Deterministic,
                     min: 0.002,
                     max: 80.,
                     data: 0.5,
@@ -1273,6 +1315,7 @@ mod tests {
             ),
             (
                 Schedule {
+                    solver: edm::Solver::Deterministic,
                     min: 0.3,
                     max: 500.,
                     data: 1.,

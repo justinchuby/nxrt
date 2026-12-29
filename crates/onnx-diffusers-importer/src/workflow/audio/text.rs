@@ -31,12 +31,7 @@ pub(in crate::workflow) fn import_text_audio(
     );
     let config = o.config_limits;
     let index: AudioIndex = read_json(&root.join("model_index.json"), config)?;
-    declared_class(
-        "scheduler",
-        index.scheduler,
-        "diffusers",
-        &["EDMDPMSolverMultistepScheduler"],
-    )?;
+    let scheduler = declared_class("scheduler", index.scheduler, "diffusers", SCHEDULERS)?;
     declared_class("vae", index.vae, "diffusers", &["AutoencoderOobleck"])?;
     declared_class(
         "transformer",
@@ -121,6 +116,7 @@ pub(in crate::workflow) fn import_text_audio(
         "T5 context shorter than requested"
     );
     let tower = TextTower {
+        scheduler,
         stage: Stage {
             name: "t5",
             graph: t5.encoder.graph,
@@ -191,6 +187,7 @@ impl Assets {
 }
 
 pub(super) struct TextTower {
+    pub(super) scheduler: String,
     stage: Stage,
     output: String,
     length: usize,

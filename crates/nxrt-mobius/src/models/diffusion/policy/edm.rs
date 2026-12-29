@@ -1,7 +1,20 @@
-//! Deterministic, second-order DPM-Solver++ with EDM preconditioning.
+//! Second-order DPM-Solver++ with EDM preconditioning.
 use super::*;
 
-const WIDTH: usize = 6;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Solver {
+    Deterministic,
+    CosineSde,
+}
+impl Solver {
+    fn width(self) -> usize {
+        match self {
+            Self::Deterministic => 6,
+            Self::CosineSde => 7,
+        }
+    }
+}
+
 pub const MAX_STEPS: usize = 10_000;
 
 #[derive(Clone, Copy)]
@@ -12,6 +25,7 @@ pub enum Spacing {
 
 #[derive(Clone, Copy)]
 pub struct Schedule {
+    pub solver: Solver,
     pub min: f32,
     pub max: f32,
     pub data: f32,
@@ -24,6 +38,7 @@ impl Schedule {
     /// represented by a zero ratio, never by evaluating log(0).
     pub fn grid(self, shape: [usize; 3], limits: Limits) -> Result<Graph> {
         let Self {
+            solver,
             min,
             max,
             data,
@@ -72,7 +87,17 @@ impl Schedule {
             Spacing::Exponential => op.onnx("Exp", &[(&base).into()], &[])?,
         };
         let log = op.onnx("Log", &[(&s).into()], &[])?;
-        let time = op.onnx("Mul", &[(&log).into(), Input::F32(0.25)], &[])?;
+        let time = match solver {
+            Solver::Deterministic => op.onnx("Mul", &[(&log).into(), Input::F32(0.25)], &[])?,
+            Solver::CosineSde => {
+                let angle = op.onnx("Atan", &[(&s).into()], &[])?;
+                op.onnx(
+                    "Mul",
+                    &[(&angle).into(), Input::F32(std::f32::consts::FRAC_2_PI)],
+                    &[],
+                )?
+            }
+        };
         let square = op.mul(&s, &s)?;
         let variance = op.onnx("Add", &[(&square).into(), Input::F32(data * data)], &[])?;
         let skip = op.onnx("Div", &[Input::F32(data * data), (&variance).into()], &[])?;
@@ -98,8 +123,24 @@ impl Schedule {
             &[],
         )?;
         let correction = midpoint_correction(&mut op, &log, &next, &i)?;
-        let (rows, count) =
-            schedule::rows_and_count(&mut op, [time, scale, skip, gain, ratio, correction])?;
+        let (rows, count) = match solver {
+            Solver::Deterministic => {
+                schedule::rows_and_count(&mut op, [time, scale, skip, gain, ratio, correction])?
+            }
+            Solver::CosineSde => {
+                // exp(-h) equals sigma_next / sigma. The terminal ratio is
+                // zero, so neither the previous state nor noise survives.
+                let squared = op.mul(&ratio, &ratio)?;
+                let variance = op.onnx("Sub", &[Input::F32(1.), (&squared).into()], &[])?;
+                let sd = op.onnx("Sqrt", &[(&variance).into()], &[])?;
+                let next_sigma = op.mul(&s, &ratio)?;
+                let diffusion = op.mul(&next_sigma, &sd)?;
+                schedule::rows_and_count(
+                    &mut op,
+                    [time, scale, skip, gain, squared, correction, diffusion],
+                )?
+            }
+        };
         g.output("rows", &rows)?;
         g.output("evaluations", &count)?;
         g.output("initial", &initial)?;
@@ -107,23 +148,48 @@ impl Schedule {
     }
 }
 
-pub fn coordinate(shape: [usize; 3], limits: Limits, guided: bool) -> Result<Graph> {
-    let mut g = GraphBuilder::new(limits);
-    let row = schedule_row(&mut g, WIDTH)?;
-    let state = g.input("state", F, shape.into_iter().map(Into::into).collect())?;
-    prepare_inputs(&mut g, &state, &row, guided, F, false)?;
-    g.output("row", &row)?;
-    g.finish()
-}
+impl Solver {
+    pub fn coordinate(self, shape: [usize; 3], limits: Limits, guided: bool) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let row = schedule_row(&mut g, self.width())?;
+        let state = g.input("state", F, shape.into_iter().map(Into::into).collect())?;
+        prepare_inputs(&mut g, &state, &row, guided, F, false)?;
+        g.output("row", &row)?;
+        g.finish()
+    }
 
-pub fn update(shape: [usize; 3], limits: Limits) -> Result<Graph> {
-    let mut g = GraphBuilder::new(limits);
-    let row = g.input("row", F, vec![WIDTH.into()])?;
-    let mut input = |name| g.input(name, F, shape.into_iter().map(Into::into).collect());
-    let state = input("state")?;
-    let prediction = input("prediction")?;
-    let previous = input("previous")?;
-    midpoint_update(g, row, state, prediction, previous, false)
+    pub fn update(self, shape: [usize; 3], limits: Limits) -> Result<Graph> {
+        let mut g = GraphBuilder::new(limits);
+        let row = g.input("row", F, vec![self.width().into()])?;
+        let mut input = |name| g.input(name, F, shape.into_iter().map(Into::into).collect());
+        let state = input("state")?;
+        let prediction = input("prediction")?;
+        let previous = input("previous")?;
+        let innovation = if self == Self::CosineSde {
+            let seed = g.input("seed", DataType::Uint64, vec![])?;
+            let step = g.input("step", DataType::Int64, vec![])?;
+            let mut op = g.ops();
+            // Reserve stream zero for the initial latent. Each disjoint
+            // time interval gets a new, independent standard normal draw.
+            let root = op.philox_root(&seed)?;
+            let label = op.onnx("Add", &[(&step).into(), Input::I64(1)], &[])?;
+            let label = op.cast(&label, DataType::Uint32)?;
+            let label = op.onnx("Unsqueeze", &[(&label).into(), Input::Ints(&[0])], &[])?;
+            let stream = op.onnx(
+                "ScatterElements",
+                &[(&root).into(), Input::Ints(&[2]), (&label).into()],
+                &[],
+            )?;
+            Some(op.philox_samples(&stream, &shape, crate::state::RngDistribution::Normal)?)
+        } else {
+            None
+        };
+        midpoint_update(g, row, state, prediction, previous, Update::Edm(innovation))
+    }
+}
+enum Update {
+    Discrete,
+    Edm(Option<Value>),
 }
 
 /// Variance-preserving DPM-Solver++ carries the previous clean prediction.
@@ -131,11 +197,11 @@ pub fn update(shape: [usize; 3], limits: Limits) -> Result<Graph> {
 pub fn discrete_update(shape: LatentShape, limits: Limits) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
     let dims = shape.dims(&mut g, false)?;
-    let row = schedule_row(&mut g, WIDTH + 1)?;
+    let row = schedule_row(&mut g, 7)?;
     let state = g.input("state", F, dims.clone())?;
     let prediction = g.input("prediction", F, dims.clone())?;
     let previous = g.input("previous", F, dims)?;
-    midpoint_update(g, row, state, prediction, previous, true)
+    midpoint_update(g, row, state, prediction, previous, Update::Discrete)
 }
 
 fn midpoint_update(
@@ -144,7 +210,7 @@ fn midpoint_update(
     state: Value,
     prediction: Value,
     previous: Value,
-    separate_gain: bool,
+    update: Update,
 ) -> Result<Graph> {
     let mut op = g.ops();
     let skip = column(&mut op, &row, 2)?;
@@ -157,7 +223,7 @@ fn midpoint_update(
     let diff = op.sub(&current, &previous)?;
     let adjust = op.mul(&diff, &correction)?;
     let estimate = op.add(&current, &adjust)?;
-    let weight = if separate_gain {
+    let weight = if matches!(&update, Update::Discrete) {
         column(&mut op, &row, 6)?
     } else {
         op.onnx("Sub", &[Input::F32(1.), (&ratio).into()], &[])?
@@ -165,6 +231,13 @@ fn midpoint_update(
     let clean = op.mul(&estimate, &weight)?;
     let retained = op.mul(&state, &ratio)?;
     let next = op.add(&retained, &clean)?;
+    let next = if let Update::Edm(Some(noise)) = update {
+        let sigma = column(&mut op, &row, 6)?;
+        let increment = op.mul(&noise, &sigma)?;
+        op.add(&next, &increment)?
+    } else {
+        next
+    };
     g.output("next", &next)?;
     g.output("current", &current)?;
     g.finish()

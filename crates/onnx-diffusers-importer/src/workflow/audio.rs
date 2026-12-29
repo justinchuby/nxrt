@@ -199,13 +199,19 @@ fn finish_decoder(
 }
 use nxrt_mobius::models::diffusion::policy::edm;
 
-fn edm_schedule(root: &Path, limits: Limits) -> Result<edm::Schedule> {
-    let source = Component::read(
-        root.join("scheduler"),
-        Role::Scheduler,
-        "EDMDPMSolverMultistepScheduler".into(),
-        limits,
-    )?;
+const SCHEDULERS: &[&str] = &[
+    "EDMDPMSolverMultistepScheduler",
+    "CosineDPMSolverMultistepScheduler",
+];
+
+fn edm_schedule(root: &Path, limits: Limits, declared: Option<&str>) -> Result<edm::Schedule> {
+    let source =
+        Component::read_one_of(root.join("scheduler"), Role::Scheduler, SCHEDULERS, limits)?;
+    ensure!(
+        declared.is_none_or(|name| name == source.class),
+        "scheduler config disagrees with model_index.json"
+    );
+    let cosine = source.class == "CosineDPMSolverMultistepScheduler";
     let c = &source.config;
     let option = |key: &str, expected: serde_json::Value| -> Result<()> {
         ensure!(
@@ -227,20 +233,27 @@ fn edm_schedule(root: &Path, limits: Limits) -> Result<edm::Schedule> {
                     .with_context(|| format!("invalid EDM {key}"))?),
             }
         };
-    let spacing = if c["sigma_schedule"] == "exponential" {
-        edm::Spacing::Exponential
-    } else {
-        option("sigma_schedule", "karras".into())?;
-        edm::Spacing::Karras(number("rho", 7.)?)
-    };
-    let velocity = c["prediction_type"] == "v_prediction";
+    let spacing =
+        if c["sigma_schedule"] == "exponential" || (cosine && c.get("sigma_schedule").is_none()) {
+            edm::Spacing::Exponential
+        } else {
+            option("sigma_schedule", "karras".into())?;
+            edm::Spacing::Karras(number("rho", 7.)?)
+        };
+    let velocity =
+        c["prediction_type"] == "v_prediction" || (cosine && c.get("prediction_type").is_none());
     if !velocity {
         option("prediction_type", "epsilon".into())?;
     }
     Ok(edm::Schedule {
-        min: number("sigma_min", 0.002)?,
-        max: number("sigma_max", 80.)?,
-        data: number("sigma_data", 0.5)?,
+        solver: if cosine {
+            edm::Solver::CosineSde
+        } else {
+            edm::Solver::Deterministic
+        },
+        min: number("sigma_min", if cosine { 0.3 } else { 0.002 })?,
+        max: number("sigma_max", if cosine { 500. } else { 80. })?,
+        data: number("sigma_data", if cosine { 1. } else { 0.5 })?,
         spacing,
         velocity,
     })
@@ -272,7 +285,7 @@ fn sample(
         (1..=edm::MAX_STEPS).contains(&count),
         "invalid EDM step count {count}"
     );
-    let schedule = edm_schedule(root, config)?;
+    let schedule = edm_schedule(root, config, tower.as_ref().map(|t| t.scheduler.as_str()))?;
     let (dit, shape) = crate::audio::stable_audio(
         &root.join("transformer"),
         config,
@@ -313,6 +326,18 @@ fn sample(
         (vec![], None, wf)
     };
     let (mut wf, draw) = noise::choice(wf, limits, &shape)?;
+    let mut stochastic = Vec::new();
+    if schedule.solver == edm::Solver::CosineSde {
+        wf = noise::scalar_default(
+            wf,
+            "seed",
+            "seed_present".into(),
+            0,
+            "step_seed".into(),
+            "uint64",
+        )?;
+        stochastic.extend([("step", "index"), ("seed", "step_seed")]);
+    }
     wf = guidance_control(step_control(wf, count)?, guidance)?.step(invoke(
         "sampling_grid",
         [("steps", "steps"), ("noise", "initial_noise")],
@@ -339,9 +364,12 @@ fn sample(
     let mut stages = vec![
         draw,
         Stage::policy("sampling_grid", schedule.grid(shape, limits)?),
-        Stage::policy("coordinate", edm::coordinate(shape, limits, true)?),
+        Stage::policy(
+            "coordinate",
+            schedule.solver.coordinate(shape, limits, true)?,
+        ),
         Stage::policy("guidance", layout.guidance(limits, DataType::Float32)?),
-        Stage::policy("update", edm::update(shape, limits)?),
+        Stage::policy("update", schedule.solver.update(shape, limits)?),
         Stage::learned("vae", decoder.component)?,
     ];
     let coordinate = |component| {
@@ -358,7 +386,7 @@ fn sample(
     let (single, row) = if assets.is_some() {
         stages.push(Stage::policy(
             "coordinate_positive",
-            edm::coordinate(shape, limits, false)?,
+            schedule.solver.coordinate(shape, limits, false)?,
         ));
         (Some(coordinate("coordinate_positive")), "selected_row")
     } else {
@@ -389,7 +417,9 @@ fn sample(
             ("previous", "previous"),
             ("prediction", estimate),
             ("row", row),
-        ],
+        ]
+        .into_iter()
+        .chain(stochastic),
         [("next", "updated"), ("current", "current")],
     ));
     let wf = wf.step(sampling_loop(body, carried)?);
