@@ -147,7 +147,8 @@ static int32_t deferred_api(NxrtBoundDeviceGraphApiV1 *out) {
 static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     bool queues = name && !strcmp(name, "queues");
-    dynamic_scratch = name && !strcmp(name, "dynamic");
+    bool synchronous_scratch = name && !strcmp(name, "synchronous-scratch");
+    dynamic_scratch = synchronous_scratch || (name && !strcmp(name, "dynamic"));
     bool priced_negating = name && !strcmp(name, "priced-negating");
     deferred_negates = priced_negating || (name && !strcmp(name, "negating"));
     bool priced_relu = name && !strcmp(name, "priced-relu");
@@ -159,7 +160,7 @@ static OrtStatus *governed(const void *memory, const char *name,
     fail_record_fence = name && !strcmp(name, "fail-record-fence");
     allow_record = require_scope || fail_record_fence || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
-    synchronous_deferred = synchronous_relu ||
+    synchronous_deferred = synchronous_relu || synchronous_scratch ||
         (name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure")));
     bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(

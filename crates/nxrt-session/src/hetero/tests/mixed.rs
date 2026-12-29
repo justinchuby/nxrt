@@ -952,30 +952,26 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
 fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
     use nxrt_ep_api::abi::PluginOutputDisposition;
     use nxrt_memory_api::Tier;
-    for (kind, mixed, fail, private) in [
-        (DeviceType::Custom(42), false, false, false),
-        (DeviceType::Custom(42), true, false, false),
-        (DeviceType::Custom(42), true, true, false),
-        (DeviceType::Custom(42), true, false, true),
-        (DeviceType::Custom(42), true, true, true),
-        (DeviceType::Mlx, true, false, false),
-        (DeviceType::Mlx, true, true, false),
+    let copy = Some("synchronous-failure");
+    let scratch = Some("synchronous-scratch");
+    for (kind, mixed, failure, private) in [
+        (DeviceType::Custom(42), false, None, false),
+        (DeviceType::Custom(42), true, None, false),
+        (DeviceType::Custom(42), true, copy, false),
+        (DeviceType::Custom(42), true, scratch, false),
+        (DeviceType::Custom(42), true, None, true),
+        (DeviceType::Custom(42), true, copy, true),
+        (DeviceType::Mlx, true, None, false),
+        (DeviceType::Mlx, true, copy, false),
     ] {
-        let label = format!("sync-ports-{kind:?}-{mixed}-{fail}-{private}");
+        let mode = failure.unwrap_or("synchronous");
+        let label = format!("sync-ports-{kind:?}-{mixed}-{mode}-{private}");
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
         );
         let address = crate::plugin_provider::domain_tests::readback_address(&path);
-        let (provider, ledger, stats) = deferred_region_provider_on(
-            path,
-            if fail {
-                "synchronous-failure"
-            } else {
-                "synchronous"
-            },
-            kind,
-        );
+        let (provider, ledger, stats) = deferred_region_provider_on(path, mode, kind);
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         graph.set_opset_import("fixture", 1);
@@ -1061,7 +1057,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
         for (step, x) in [3., -7., 5.].into_iter().enumerate() {
             let input = Tensor::from_f32(&[1], &[x]).unwrap();
             let inputs = [("x", &input)];
-            if fail && step > 0 {
+            if failure.is_some() && step > 0 {
                 let mut sentinel = Tensor::from_f32(&[1], &[91.]).unwrap();
                 // SAFETY: the terminal CPU result has exclusive access to this
                 // independent destination until the synchronous run returns.
@@ -1078,14 +1074,18 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 .to_string();
                 assert_eq!(sentinel.to_vec_f32(), [91.]);
                 assert!(
-                    error.contains(if step == 1 {
-                        "second slot"
-                    } else {
+                    error.contains(if step > 1 {
                         "Quarantined"
+                    } else if failure == scratch {
+                        "Device scratch request failed"
+                    } else {
+                        "second slot"
                     }),
                     "{error}"
                 );
-                assert_eq!(stats(), [3, 8, 16, 1]);
+                // Scratch refusal must stop before either download.
+                let downloaded = if failure == scratch { 8 } else { 16 };
+                assert_eq!(stats(), [3, 8, downloaded, 1]);
                 assert!(lane.device.workspace.is_none());
                 assert_eq!(ledger.used(Tier::Device), 12);
                 continue;
@@ -1126,7 +1126,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
             assert_eq!(ledger.used(Tier::Device), 12);
         }
         drop(lane);
-        if !fail {
+        if failure.is_none() {
             assert_eq!(ledger.used(Tier::Device), 0);
             let input = Tensor::from_f32(&[1], &[4.]).unwrap();
             let results = session.run(&[("x", &input)]).unwrap();

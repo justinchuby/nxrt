@@ -244,9 +244,7 @@ impl BoundCall {
 
     fn compute_outputs(&mut self) -> Result<&[HostOrtValue]> {
         self.state.compute(&mut self.context)?;
-        if let Some(scratch) = self.context.device_scratch() {
-            scratch.borrow().require_complete()?;
-        }
+        self.context.device_scratch().require_complete()?;
         self.context.acquired_device_outputs()
     }
 
@@ -469,7 +467,6 @@ pub(super) struct DynamicScratch {
     loans: Vec<PluginDeviceAllocation>,
     limit: usize,
     remaining: usize,
-    pub(super) refusal: Option<String>,
 }
 
 impl DynamicScratch {
@@ -484,13 +481,6 @@ impl DynamicScratch {
             next: 0,
             limit,
             remaining: limit,
-            refusal: None,
-        }
-    }
-
-    pub(super) fn note_refusal(&mut self, error: &EpError) {
-        if self.refusal.is_none() {
-            self.refusal = Some(error.to_string());
         }
     }
 
@@ -500,56 +490,47 @@ impl DynamicScratch {
         bytes: usize,
         live: &mut HashSet<*mut c_void>,
     ) -> Result<*mut c_void> {
-        if let Some(reason) = &self.refusal {
-            return Err(kernel_error(format!(
-                "Device dynamic scratch has already failed: {reason}"
-            )));
-        }
-        let result = (|| {
-            let remaining = self.remaining.checked_sub(bytes.max(1)).ok_or_else(|| {
-                kernel_error(format!(
-                    "Device dynamic scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
-                    self.remaining, self.limit,
-                ))
-            })?;
-            // Only the unissued suffix belongs to a previous, fenced run.
-            // Match exact extents so an oversized loan cannot consume budget
-            // needed by a later request. A miss never retries Compute.
-            if self
-                .loans
-                .get(self.next)
-                .is_none_or(|loan| loan.byte_len() != bytes.max(1))
-            {
-                for stale in self.loans.drain(self.next..) {
-                    live.remove(&stale.0.token);
-                }
-                self.loans.push(PluginDeviceAllocation(
-                    self.allocator.allocate_scratch(info, bytes, live)?,
-                ));
+        let remaining = self.remaining.checked_sub(bytes.max(1)).ok_or_else(|| {
+            kernel_error(format!(
+                "Device dynamic scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
+                self.remaining, self.limit,
+            ))
+        })?;
+        // Only the unissued suffix belongs to a previous, fenced run.
+        // Match exact extents so an oversized loan cannot consume budget
+        // needed by a later request. A miss never retries Compute.
+        if self
+            .loans
+            .get(self.next)
+            .is_none_or(|loan| loan.byte_len() != bytes.max(1))
+        {
+            for stale in self.loans.drain(self.next..) {
+                live.remove(&stale.0.token);
             }
-            let token = self.loans[self.next].0.token;
-            self.next += 1;
-            self.remaining = remaining;
-            Ok(token)
-        })();
-        if let Err(error) = &result {
-            self.note_refusal(error);
+            self.loans.push(PluginDeviceAllocation(
+                self.allocator.allocate_scratch(info, bytes, live)?,
+            ));
         }
-        result
+        let token = self.loans[self.next].0.token;
+        self.next += 1;
+        self.remaining = remaining;
+        Ok(token)
     }
 }
 
 pub(super) struct DispatchScratch {
     loans: Vec<PluginDeviceAllocation>,
     next: usize,
-    pub(super) refused: bool,
 }
 
 impl DispatchScratch {
+    pub(super) fn new(loans: Vec<PluginDeviceAllocation>) -> Self {
+        Self { loans, next: 0 }
+    }
+
     pub(super) fn allocate(&mut self, bytes: usize) -> Result<*mut c_void> {
         let loan = self.loans.get(self.next).map(|loan| &loan.0);
-        if self.refused || loan.is_none_or(|loan| bytes.max(1) > loan.len) {
-            self.refused = true;
+        if loan.is_none_or(|loan| bytes.max(1) > loan.len) {
             return Err(kernel_error(format!(
                 "Device scratch request {} needs {bytes} bytes but has {} bytes of caller backing; bind a whole allocation for each scratch request in order",
                 self.next,
@@ -909,7 +890,7 @@ impl PluginDeviceStream {
             }
             if admission == SequenceAdmission::Fixed
                 && !matches!(
-                    &call.context.device_scratch().expect("bound scratch").borrow().backing,
+                    &call.context.device_scratch().loans.borrow().backing,
                     ScratchBacking::Borrowed(scratch) if scratch.loans.is_empty()
                 )
             {
@@ -920,11 +901,7 @@ impl PluginDeviceStream {
             if call.forwarded.is_empty() {
                 continue;
             }
-            let scratch = call
-                .context
-                .device_scratch()
-                .expect("bound scratch")
-                .borrow();
+            let scratch = call.context.device_scratch().loans.borrow();
             let mut forwarded_tokens = HashSet::new();
             for link in &call.forwarded {
                 let prefix =
@@ -976,7 +953,7 @@ impl PluginDeviceStream {
             context.device_inputs_mut()[slot] = Some(input);
             context
                 .device_scratch()
-                .expect("bound scratch")
+                .loans
                 .borrow_mut()
                 .live
                 .insert(token);
@@ -2057,28 +2034,21 @@ fn bind_call(
     forwarded: Vec<ForwardedInput>,
 ) -> BoundCall {
     let stream = queued.as_ref().map(|(s, _)| s.stream.clone());
-    let scratch = queued.map(|(stream, workspace)| DeviceScratch {
-        info: state
-            .shared
-            .runtime
-            .device
-            .as_ref()
-            .expect("Device boundary")
-            .info,
-        live,
-        backing: match workspace {
-            DispatchWorkspace::Loans(scratch) => ScratchBacking::Borrowed(DispatchScratch {
-                loans: std::mem::take(scratch),
-                next: 0,
-                refused: false,
-            }),
-            DispatchWorkspace::Budgeted { loans, byte_limit } => ScratchBacking::Dynamic(
-                DynamicScratch::new(stream.allocator.clone(), std::mem::take(loans), byte_limit),
-            ),
-        },
-    });
-    let mut context = state.context(inputs, outputs, scratch);
-    context.stream = stream;
+    let backing = match queued {
+        // Inline Compute has no loans. Keep the same refusal check before readback.
+        None => ScratchBacking::Borrowed(DispatchScratch::new(Vec::new())),
+        Some((_, DispatchWorkspace::Loans(loans))) => {
+            ScratchBacking::Borrowed(DispatchScratch::new(std::mem::take(loans)))
+        }
+        Some((stream, DispatchWorkspace::Budgeted { loans, byte_limit })) => {
+            ScratchBacking::Dynamic(DynamicScratch::new(
+                stream.allocator.clone(),
+                std::mem::take(loans),
+                byte_limit,
+            ))
+        }
+    };
+    let context = state.context(inputs, outputs, live, backing, stream);
     BoundCall {
         state,
         context,
@@ -2314,20 +2284,11 @@ fn readback_ports_require_exclusive_matching_host_storage() {
 fn host_completion_and_reentrant_allocation_cannot_retire_device_loans() {
     use crate::abi::host;
     let descriptor = memory_info::host_cpu_memory_info();
-    let owner = DeviceScratch {
-        info: descriptor,
-        live: HashSet::new(),
-        backing: ScratchBacking::Borrowed(DispatchScratch {
-            loans: vec![],
-            next: 0,
-            refused: false,
-        }),
-    };
-    let mut context = HostKernelContext::device(vec![], vec![], Some(owner));
+    let mut context = HostKernelContext::device(vec![], vec![], DeviceScratch::empty_for_test());
     let error = context.finish_scratch(true).unwrap_err();
     assert!(error.to_string().contains("Device submission"));
     {
-        let scratch = context.device_scratch().unwrap().borrow_mut();
+        let scratch = context.device_scratch().loans.borrow_mut();
         let api = unsafe { &*host::ort_api() };
         let mut out = ptr::dangling_mut::<c_void>();
         let status = unsafe {
@@ -2341,11 +2302,11 @@ fn host_completion_and_reentrant_allocation_cannot_retire_device_loans() {
         assert!(!status.is_null());
         host::release_status(status);
         assert!(out.is_null());
-        assert!(
-            matches!(&scratch.backing,ScratchBacking::Borrowed(loans) if !loans.refused && loans.next == 0)
-        );
+        assert!(matches!(&scratch.backing,ScratchBacking::Borrowed(loans) if loans.next == 0));
     }
+    let refused = context.device_scratch().require_complete().unwrap_err();
+    assert!(refused.to_string().contains("reenter"), "{refused}");
     let owner = context.take_device_scratch();
     assert!(matches!(owner.backing, ScratchBacking::Borrowed(_)));
-    assert!(context.device_scratch().is_none());
+    assert!(context.try_device_scratch().is_none());
 }

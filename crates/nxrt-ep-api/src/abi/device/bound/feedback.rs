@@ -104,13 +104,7 @@ impl PluginDeviceStream {
                 spec.value(HostOrtValueStorage::BoundDeviceOutput(buffer.clone()))
             })
             .collect::<Result<_>>()?;
-        let live = forward
-            .context
-            .device_scratch()
-            .expect("bound scratch")
-            .borrow()
-            .live
-            .clone();
+        let live = forward.context.device_scratch().loans.borrow().live.clone();
         let reverse = bind_call(
             State::create(shared)?,
             inputs,
