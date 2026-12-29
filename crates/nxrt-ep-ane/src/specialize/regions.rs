@@ -351,7 +351,9 @@ impl Region {
             }
             // Transpose the intact channel block. Fusing a rank-four
             // permutation into the projection can scramble keys when
-            // only the attention result is observable on ANE.
+            // only the attention result is observable on ANE. For multiple
+            // batches, folding the post-transpose reshape can lose the
+            // batch layout on either side of MatMul. Split heads first.
             "Transpose"
                 if n.inputs().len() == 1
                     && n.attributes.len() == 1
@@ -361,6 +363,7 @@ impl Region {
                     && view.attributes.keys().all(|k| k == "allowzero")
                     && let source = input(view, 0)?
                     && let [batch, rows, outer, inner] = dims(g, id)?[..]
+                    && batch == 1
                     && dims(g, source)? == [batch, rows, outer * inner] =>
             {
                 Ok(Some(Self::TransposeChannels(source)))

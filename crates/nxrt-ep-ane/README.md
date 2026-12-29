@@ -427,7 +427,9 @@ each factor is limited to four. Dynamic or antialiased sampling is excluded.
 For grouped normalization expressed through InstanceNormalization, the
 compiler keeps the spatial width separate instead of flattening every
 element in the group into one MIL dimension. A channel split followed by
-a key transpose can move the intact channel block before splitting it.
+a key transpose can move the intact channel block before splitting it
+for a single batch. With multiple batches the head split stays before
+the transpose to preserve the layout of both matrix product operands.
 The FP32 specialization also accepts INT64 tensors if all uses
 lead to explicit FP32 or Boolean casts through supported views, fixed-index Gather
 or concatenation of promoted tensors. Conversion
