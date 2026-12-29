@@ -1594,7 +1594,7 @@ fn prepare_layout(
             "retained replay requires the exact Device stream and Flush; use a compatible plugin",
         )
     })?;
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let allocator = DeviceAllocator::create(runtime)?;
     let transfer = Transfer::create(runtime)?;
     let host = memory_info::host_cpu_memory_info().cast();
     transfer.check_pair("retained Host upload", host, boundary.info.cast())?;
@@ -1609,11 +1609,7 @@ fn prepare_layout(
             kernel_error("retained Device slot identities are exhausted; restart the process")
         })?;
     let mut live = HashSet::new();
-    let mut allocate = |spec: &TensorSpec| {
-        allocator
-            .allocate(spec, boundary.info, &mut live)
-            .map(Rc::new)
-    };
+    let mut allocate = |spec: &TensorSpec| allocator.allocate(spec, Some(&mut live)).map(Rc::new);
     let inputs = inputs
         .into_iter()
         .enumerate()
@@ -2699,11 +2695,7 @@ mod tests {
             ([2, -1], false),
         ] {
             let mut caller: Vec<_> = positions.into_iter().flat_map(i64::to_ne_bytes).collect();
-            let SubmissionInput::Staged(Some(owned)) =
-                stage_input(&staging_provider(), spec, &caller).unwrap()
-            else {
-                panic!("expected owned position staging");
-            };
+            let owned = staged_value(&staging_provider(), spec, &caller, None).unwrap();
             caller.fill(0);
             assert_eq!(span.seal(&owned).is_ok(), valid, "{positions:?}");
         }
@@ -2856,11 +2848,8 @@ mod tests {
         assert!(query.resolve(&live(0)).is_err());
         let input = &layout.capacity.inputs[1];
         for raw in [0_i64, -1, 1, -2, i64::MIN] {
-            let SubmissionInput::Staged(Some(staged)) =
-                stage_input(&staging_provider(), input, &raw.to_ne_bytes()).unwrap()
-            else {
-                panic!("expected owned Host bytes");
-            };
+            let staged =
+                staged_value(&staging_provider(), input, &raw.to_ne_bytes(), None).unwrap();
             assert_eq!(
                 seal_host_indices(&staged, input, current.resolved.rows).is_ok(),
                 matches!(raw, -1 | 0)

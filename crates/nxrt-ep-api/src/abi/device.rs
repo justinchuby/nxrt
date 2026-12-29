@@ -1271,24 +1271,12 @@ impl Drop for Transfer {
 }
 
 impl DeviceAllocator {
-    fn allocate_scratch(
-        self: &Rc<Self>,
-        info: *const ort::OrtMemoryInfo,
-        bytes: usize,
-        live: &mut HashSet<*mut c_void>,
-    ) -> Result<DeviceBuffer> {
-        self.allocate(
-            &TensorSpec {
-                dtype: DataType::Uint8,
-                shape: vec![bytes],
-                len: bytes.max(1),
-            },
-            info,
-            live,
-        )
-    }
-
-    fn create(runtime: &Arc<PluginRuntime>, info: *const ort::OrtMemoryInfo) -> Result<Rc<Self>> {
+    fn create(runtime: &Arc<PluginRuntime>) -> Result<Rc<Self>> {
+        let info = runtime
+            .device
+            .as_ref()
+            .expect("registered Device allocator")
+            .info;
         let factory = unsafe { &*runtime.factory };
         let create = factory.CreateAllocator.ok_or_else(|| kernel_error("factory has no CreateAllocator; use a plugin that provides its registered allocator"))?;
         let release = factory.ReleaseAllocator.ok_or_else(|| {
@@ -1329,24 +1317,46 @@ impl DeviceAllocator {
     fn allocate(
         self: &Rc<Self>,
         spec: &TensorSpec,
-        info: *const ort::OrtMemoryInfo,
-        live: &mut HashSet<*mut c_void>,
+        live: Option<&mut HashSet<*mut c_void>>,
     ) -> Result<DeviceBuffer> {
+        self.allocate_buffer(spec.dtype, &spec.shape, spec.len, live)
+    }
+
+    fn allocate_bytes(
+        self: &Rc<Self>,
+        bytes: usize,
+        live: Option<&mut HashSet<*mut c_void>>,
+    ) -> Result<DeviceBuffer> {
+        self.allocate_buffer(DataType::Uint8, &[bytes], bytes.max(1), live)
+    }
+
+    // The runtime registry protects every allocation. Only a call with
+    // other bindings (including external addresses) needs a local set.
+    fn allocate_buffer(
+        self: &Rc<Self>,
+        dtype: DataType,
+        shape: &[usize],
+        len: usize,
+        live: Option<&mut HashSet<*mut c_void>>,
+    ) -> Result<DeviceBuffer> {
+        let boundary = self
+            .runtime
+            .device
+            .as_ref()
+            .expect("registered Device allocator");
         let alloc = unsafe { (*self.raw).Alloc }.ok_or_else(|| {
             kernel_error("allocator has no Alloc callback; use a complete device plugin")
         })?;
         // Empty inputs still carry a real Device pointer, but no payload.
-        let allocation_len = spec.len.max(spec.dtype.byte_size());
+        let allocation_len = len.max(dtype.byte_size());
         let token = unsafe { alloc(self.raw, allocation_len) };
         if token.is_null() {
             return Err(kernel_error(format!(
-                "allocator rejected {} bytes for {:?} {:?}; reduce tensor size or check device memory",
-                allocation_len, spec.dtype, spec.shape
+                "allocator rejected {allocation_len} bytes for {dtype:?} {shape:?}; reduce tensor size or check device memory"
             )));
         }
-        if live.contains(&token)
-            || !self.runtime.device.as_ref().expect("registered Device allocator")
-                .allocations.lock().map_err(|_| {
+        if live.as_ref().is_some_and(|set| set.contains(&token))
+            || !boundary.allocations.lock().map_err(|_| {
                     kernel_error("Device allocation registry is poisoned; recreate the runtime before acquiring another owner")
                 })?.insert(token.addr())
         {
@@ -1354,11 +1364,13 @@ impl DeviceAllocator {
                 "allocator returned the same live token twice; use an allocator that keeps input and output storage separate",
             ));
         }
-        live.insert(token);
+        if let Some(live) = live {
+            live.insert(token);
+        }
         Ok(DeviceBuffer {
             token,
-            len: spec.len,
-            info,
+            len,
+            info: boundary.info,
             allocator: Rc::clone(self),
         })
     }
@@ -1376,6 +1388,50 @@ impl State {
         invoke_device_compute(context, &shared.runtime, shared.index, |context| unsafe {
             (shared.compute)(shared.info, self.raw, context)
         })
+    }
+
+    // The producer may enqueue before failing or unwinding. Retire it only
+    // after its exact stream has fenced, including on range rejection.
+    fn acquire_external_input(
+        &self,
+        reservation: &mut bound::DispatchReservation<'_>,
+        context: &HostKernelContext<'_>,
+        spec: &TensorSpec,
+        acquire: &mut dyn FnMut(usize) -> Result<usize>,
+    ) -> std::result::Result<HostOrtValue, SubmissionFailure> {
+        let stream = context.stream.as_ref().expect("external input stream");
+        let get_handle = unsafe { (*stream.raw).GetHandle }.expect("validated stream");
+        let handle = unsafe { get_handle(stream.raw) } as usize;
+        if handle == 0 {
+            return Err(SubmissionFailure::Retire(kernel_error(
+                "external producer requires a non-null native invocation stream",
+            )));
+        }
+        let acquired = reservation.acquire_external(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| acquire(handle)))
+                .unwrap_or_else(|_| {
+                    Err(kernel_error(
+                        "external producer panicked during stream acquisition",
+                    ))
+                })
+        });
+        acquired
+            .and_then(|address| {
+                stream.validate_external_device_range(&self.shared.runtime, address, spec.len)?;
+                let ptr = ptr::without_provenance_mut(address);
+                let mut bindings = context.device_scratch().loans.borrow_mut();
+                if !bindings.live.insert(ptr) {
+                    return Err(kernel_error(
+                        "external producer address aliases another invocation binding",
+                    ));
+                }
+                spec.value(HostOrtValueStorage::ExternalDevice {
+                    ptr,
+                    len: spec.len,
+                    info: bindings.info,
+                })
+            })
+            .map_err(|error| SubmissionFailure::rejected(error, stream.flush(self.shared.index)))
     }
 
     fn compute_and_flush(
@@ -1658,13 +1714,10 @@ fn invoke_device_compute(
     check_compute_status(&runtime.path, index, status)
 }
 
-enum SubmissionInput<'a> {
-    Staged(Option<HostOrtValue>),
-    Empty,
-    Resident(&'a HostOrtValue),
-    // The closure owns the producer and its code image before acquisition.
-    // It must order producer work on the given stream and return the address
-    // of a stable, nonaliasing view matching the compiled input spec.
+enum StreamInputs<'a> {
+    Ports(Vec<PluginDeviceInput<'a>>),
+    // ExternalDeviceInvocation certifies one port. Keep the producer and
+    // its code image alive through the fence, even on acquisition failure.
     External(Box<dyn FnMut(usize) -> Result<usize>>),
 }
 
@@ -1861,14 +1914,6 @@ fn staged_value(
     )?))
 }
 
-fn stage_input(
-    host: &HostProvider,
-    spec: &TensorSpec,
-    bytes: &[u8],
-) -> Result<SubmissionInput<'static>> {
-    staged_value(host, spec, bytes, None).map(|value| SubmissionInput::Staged(Some(value)))
-}
-
 fn seal_host_indices(staged: &HostOrtValue, spec: &TensorSpec, bound: i64) -> Result<()> {
     let HostOrtValueStorage::Staging(storage) = &staged.storage else {
         return Err(kernel_error(
@@ -1929,19 +1974,11 @@ fn retained_signed_index_seal_checks_owned_staging_bytes() {
             len: 2 * dtype.byte_size(),
         };
         let mut intended = generate([-7, 6]);
-        let SubmissionInput::Staged(Some(owned)) =
-            stage_input(&staging_provider(), &spec, &intended).unwrap()
-        else {
-            panic!("must seal a Host staging allocation");
-        };
+        let owned = staged_value(&staging_provider(), &spec, &intended, None).unwrap();
         intended.copy_from_slice(&generate([-8, 7]));
         seal_host_indices(&owned, &spec, 7).unwrap();
         for invalid in [[-8, 0], [0, 7], [i64::from(i32::MIN), 0]] {
-            let SubmissionInput::Staged(Some(owned)) =
-                stage_input(&staging_provider(), &spec, &generate(invalid)).unwrap()
-            else {
-                panic!("must seal a Host staging allocation");
-            };
+            let owned = staged_value(&staging_provider(), &spec, &generate(invalid), None).unwrap();
             assert!(matches!(
                 seal_host_indices(&owned, &spec, 7),
                 Err(EpError::InvalidTensorData { .. })
@@ -1953,55 +1990,76 @@ fn retained_signed_index_seal_checks_owned_staging_bytes() {
 // Reserve before borrowing destinations, staging inputs or calling a Host
 // allocator. No transaction mutex is held during preparation. A preflight
 // failure drops the reservation without marking any work as submitted.
-fn submit<'a>(
+fn submit_streamed<T: ReadbackTarget>(
     shared: &Arc<PluginKernelShared>,
     contract: &Partition,
-    prepare: impl FnOnce() -> Result<(Vec<SubmissionInput<'a>>, SubmissionCompletion)>,
+    inputs: StreamInputs<'_>,
+    plan: ReadbackPlan<'_, T>,
 ) -> Result<Vec<HostOrtValue>> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     let mut reservation =
         bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
-    let (mut inputs, mut completion) = prepare()?;
+    let upload_count = match &inputs {
+        StreamInputs::Ports(ports) => validate_device_inputs(contract, ports, false)?,
+        StreamInputs::External(_) => 0,
+    };
+    let host = &shared.host_provider;
+    let mut completion = match plan {
+        ReadbackPlan::Blocking(target) => {
+            SubmissionCompletion::Blocking(target.prepare_all(contract, host)?)
+        }
+        ReadbackPlan::Prepared { host_slots, target } => {
+            SubmissionCompletion::streamed(host, contract, host_slots, target)?
+        }
+    };
     let (blocking, readback) = match &completion {
         SubmissionCompletion::Blocking(_) => (true, true),
         SubmissionCompletion::Streamed(slots) => (false, !slots.is_empty()),
     };
-    let mut producers = Vec::new();
+    // Bind resident inputs directly into their final slots and protect all
+    // live tokens before asking the Device allocator for writable storage.
     let mut live = HashSet::new();
-    for (spec, input) in contract.inputs.iter().zip(&inputs) {
-        if let SubmissionInput::Resident(value) = input {
-            check_resident_input(runtime, boundary.info, spec, value, &mut live)?;
+    let mut uploads = Vec::with_capacity(upload_count);
+    let mut device_inputs = Vec::with_capacity(contract.inputs.len());
+    let mut producer = match inputs {
+        StreamInputs::Ports(ports) => {
+            for (index, (spec, input)) in contract.inputs.iter().zip(ports).enumerate() {
+                device_inputs.push(match input {
+                    PluginDeviceInput::Resident(tensor) => Some(bind_resident_input(
+                        runtime,
+                        boundary.info,
+                        spec,
+                        tensor,
+                        &mut live,
+                    )?),
+                    PluginDeviceInput::Host(bytes) => {
+                        if !bytes.is_empty() {
+                            uploads.push((index, staged_value(host, spec, bytes, None)?));
+                        }
+                        None
+                    }
+                });
+            }
+            None
         }
-    }
+        StreamInputs::External(producer) => {
+            device_inputs.push(None);
+            Some(producer)
+        }
+    };
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(requires_stream)?;
-    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
-    let mut uploads = Vec::new();
-    let mut device_inputs = Vec::with_capacity(inputs.len());
-    for (index, (spec, input)) in contract.inputs.iter().zip(&mut inputs).enumerate() {
-        let value = match input {
-            SubmissionInput::External(_) => {
-                producers.push(index);
-                device_inputs.push(None);
-                continue;
+    let allocator = DeviceAllocator::create(runtime)?;
+    if producer.is_none() {
+        for (slot, spec) in device_inputs.iter_mut().zip(&contract.inputs) {
+            if slot.is_none() {
+                *slot = Some(
+                    allocator
+                        .allocate(spec, Some(&mut live))?
+                        .bind(runtime, spec)?,
+                );
             }
-            SubmissionInput::Resident(value) => {
-                let HostOrtValueStorage::Resident(buffer) = &value.storage else {
-                    unreachable!("resident tensor owns a Device allocation");
-                };
-                spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
-            }
-            SubmissionInput::Staged(staging) => {
-                uploads.push((index, staging.take().expect("unprocessed staged input")));
-                allocator
-                    .allocate(spec, boundary.info, &mut live)?
-                    .bind(runtime, spec)?
-            }
-            SubmissionInput::Empty => allocator
-                .allocate(spec, boundary.info, &mut live)?
-                .bind(runtime, spec)?,
-        };
-        device_inputs.push(Some(value));
+        }
     }
     let upload_action = if blocking {
         "Host-to-device upload"
@@ -2026,7 +2084,7 @@ fn submit<'a>(
         .iter()
         .map(|spec| {
             allocator
-                .allocate(spec, boundary.info, &mut live)?
+                .allocate(spec, Some(&mut live))?
                 .bind(runtime, spec)
         })
         .collect::<Result<_>>()?;
@@ -2038,56 +2096,17 @@ fn submit<'a>(
     ));
     let state = State::create(shared)?;
     let mut context = state.context(device_inputs, outputs, live, backing, Some(stream.clone()));
-    if !producers.is_empty() {
-        let get_handle = unsafe { (*stream.raw).GetHandle }.expect("validated stream");
-        let handle = unsafe { get_handle(stream.raw) } as usize;
-        if handle == 0 {
-            return Err(kernel_error(
-                "external producer requires a non-null native invocation stream",
-            ));
-        }
-        let mut addresses = Vec::with_capacity(producers.len());
-        let acquired = reservation.acquire_external(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                for &index in &producers {
-                    let SubmissionInput::External(producer) = &mut inputs[index] else {
-                        unreachable!("reserved producer input")
-                    };
-                    addresses.push((index, producer(handle)?));
-                }
-                Ok(())
-            }))
-            .unwrap_or_else(|_| {
-                Err(kernel_error(
-                    "external producer panicked during stream acquisition",
-                ))
-            })
-        });
-        let acquired = acquired.and_then(|()| {
-            for (index, address) in addresses {
-                let spec = &contract.inputs[index];
-                stream.validate_external_device_range(runtime, address, spec.len)?;
-                let ptr = ptr::without_provenance_mut(address);
-                if !context.device_scratch().loans.borrow_mut().live.insert(ptr) {
-                    return Err(kernel_error(
-                        "external producer address aliases another invocation binding",
-                    ));
-                }
-                context.device_inputs_mut()[index] =
-                    Some(spec.value(HostOrtValueStorage::ExternalDevice {
-                        ptr,
-                        len: spec.len,
-                        info: boundary.info,
-                    })?);
-            }
-            Ok(())
-        });
-        if let Err(error) = acquired {
-            return Err(
-                SubmissionFailure::rejected(error, stream.flush(shared.index))
-                    .resolve(reservation, (state, context, inputs)),
-            );
-        }
+    if let Some(acquire) = &mut producer {
+        let input = match state.acquire_external_input(
+            &mut reservation,
+            &context,
+            &contract.inputs[0],
+            acquire,
+        ) {
+            Ok(value) => value,
+            Err(failure) => return Err(failure.resolve(reservation, (state, context, producer))),
+        };
+        context.device_inputs_mut()[0] = Some(input);
     }
     let submitted = (|| -> std::result::Result<(), SubmissionFailure> {
         for (index, src) in &uploads {
@@ -2125,7 +2144,7 @@ fn submit<'a>(
     if let Err(failure) = submitted {
         return Err(failure.resolve(
             reservation,
-            (state, context, transfer, uploads, completion, inputs),
+            (state, context, transfer, uploads, completion, producer),
         ));
     }
     shared
@@ -2145,43 +2164,55 @@ fn submit<'a>(
     })
 }
 
-fn check_resident_input<'a>(
+fn bind_resident_input(
     runtime: &Arc<PluginRuntime>,
     info: *const ort::OrtMemoryInfo,
     spec: &TensorSpec,
-    value: &'a HostOrtValue,
+    tensor: &PluginDeviceTensor,
     live: &mut HashSet<*mut c_void>,
-) -> Result<&'a Rc<DeviceBuffer>> {
-    let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+) -> Result<HostOrtValue> {
+    let HostOrtValueStorage::Resident(buffer) = &tensor.0.storage else {
         unreachable!("resident tensor owns a Device allocation");
     };
-    if !matches_device_input(runtime, info, spec, value, buffer)? || !live.insert(buffer.token) {
-        return Err(kernel_error(format!(
+    bind_device_input(runtime, info, spec, &tensor.0, buffer)?
+        .filter(|_| live.insert(buffer.token))
+        .ok_or_else(|| kernel_error(format!(
             "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
             spec.dtype, spec.shape
-        )));
-    }
-    Ok(buffer)
+        )))
 }
 
-fn matches_device_input(
+// A forwarded output and a completed tensor must satisfy the same contract.
+// Keep the checked tensor descriptor for the actual Compute binding.
+fn bind_device_input(
     runtime: &Arc<PluginRuntime>,
     info: *const ort::OrtMemoryInfo,
     spec: &TensorSpec,
     value: &HostOrtValue,
-    buffer: &DeviceBuffer,
-) -> Result<bool> {
-    Ok(Arc::ptr_eq(&buffer.allocator.runtime, runtime)
-        && buffer.info == info
-        && matches_port(spec, value, buffer)?)
+    buffer: &Rc<DeviceBuffer>,
+) -> Result<Option<HostOrtValue>> {
+    if !Arc::ptr_eq(&buffer.allocator.runtime, runtime) || buffer.info != info {
+        return Ok(None);
+    }
+    Ok(
+        matching_port(spec, value, buffer)?.map(|tensor| HostOrtValue {
+            tensor,
+            storage: HostOrtValueStorage::Resident(buffer.clone()),
+        }),
+    )
 }
 
-fn matches_port(spec: &TensorSpec, value: &HostOrtValue, buffer: &DeviceBuffer) -> Result<bool> {
+fn matching_port(
+    spec: &TensorSpec,
+    value: &HostOrtValue,
+    buffer: &DeviceBuffer,
+) -> Result<Option<HostTensorTypeAndShapeInfo>> {
     let expected =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    Ok(buffer.len == spec.len
+    Ok((buffer.len == spec.len
         && value.tensor.dtype == expected.dtype
         && value.tensor.dims == expected.dims)
+        .then_some(expected))
 }
 
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
@@ -2540,7 +2571,6 @@ fn upload_reserved(
         allocator,
     } = resources;
     let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
     if let ResidentUploadStorage::Caller(loan) = &storage {
         loan.as_ref()
             .ok_or_else(|| {
@@ -2557,11 +2587,11 @@ fn upload_reserved(
             let allocator = match allocator {
                 Some(cached) => cached,
                 None => {
-                    local = DeviceAllocator::create(runtime, boundary.info)?;
+                    local = DeviceAllocator::create(runtime)?;
                     &local
                 }
             };
-            allocator.allocate(spec, boundary.info, &mut HashSet::new())
+            allocator.allocate(spec, None)
         }
         ResidentUploadStorage::Caller(loan) => Ok(loan.take().expect("validated upload loan").0),
     };
@@ -2637,7 +2667,7 @@ fn validate_device_inputs(
     contract: &Partition,
     inputs: &[PluginDeviceInput<'_>],
     inline: bool,
-) -> Result<()> {
+) -> Result<usize> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -2645,6 +2675,7 @@ fn validate_device_inputs(
             inputs.len()
         )));
     }
+    let mut uploads = 0;
     for (index, (spec, input)) in contract.inputs.iter().zip(inputs).enumerate() {
         match input {
             PluginDeviceInput::Host(bytes) if bytes.len() != spec.len => {
@@ -2656,11 +2687,12 @@ fn validate_device_inputs(
                     bytes.len()
                 )));
             }
+            PluginDeviceInput::Host(bytes) => uploads += usize::from(!bytes.is_empty()),
             PluginDeviceInput::Resident(_) if inline => return Err(requires_stream()),
-            _ => {}
+            PluginDeviceInput::Resident(_) => {}
         }
     }
-    Ok(())
+    Ok(uploads)
 }
 
 // Prepared calls select readback slots. The ORT kernel adapter always
@@ -2693,30 +2725,7 @@ fn submit_device_inputs<T: ReadbackTarget>(
             ports,
         );
     }
-    submit(shared, contract, || {
-        validate_device_inputs(contract, &inputs, false)?;
-        let completion = match plan {
-            ReadbackPlan::Blocking(target) => {
-                SubmissionCompletion::Blocking(target.prepare_all(contract, host)?)
-            }
-            ReadbackPlan::Prepared { host_slots, target } => {
-                SubmissionCompletion::streamed(host, contract, host_slots, target)?
-            }
-        };
-        let inputs = contract
-            .inputs
-            .iter()
-            .zip(inputs)
-            .map(|(spec, input)| match input {
-                PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
-                    Ok(SubmissionInput::Resident(value))
-                }
-                PluginDeviceInput::Host([]) => Ok(SubmissionInput::Empty),
-                PluginDeviceInput::Host(bytes) => stage_input(host, spec, bytes),
-            })
-            .collect::<Result<_>>()?;
-        Ok((inputs, completion))
-    })
+    submit_streamed(shared, contract, StreamInputs::Ports(inputs), plan)
 }
 
 pub(super) fn requires_stream() -> EpError {
@@ -2791,15 +2800,15 @@ impl ExternalDeviceInvocation {
     ) -> Result<HostOrtValue> {
         let contract = self.0.geometry().static_partition()?;
         let shared = &self.0.kernel().shared;
-        let mut outputs = submit(shared, contract, || {
-            let completion = SubmissionCompletion::streamed(
-                &shared.host_provider,
-                contract,
+        let mut outputs = submit_streamed(
+            shared,
+            contract,
+            StreamInputs::External(producer),
+            ReadbackPlan::Prepared {
                 host_slots,
-                StagedReadback,
-            )?;
-            Ok((vec![SubmissionInput::External(producer)], completion))
-        })?;
+                target: StagedReadback,
+            },
+        )?;
         Ok(outputs.pop().expect("one prepared external output"))
     }
 }
@@ -4387,6 +4396,42 @@ mod tests {
             2
         );
         drop(resident);
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            // Mix a staged port and a completed tensor in either order. The
+            // Compute fixture returns the first input plus one.
+            let mut mixed = shared(owner.clone(), 0);
+            let super::super::CompiledPorts::Device(DeviceGeometry::Static(partition)) =
+                &mut Arc::get_mut(&mut mixed).unwrap().ports
+            else {
+                panic!("expected a static mock partition");
+            };
+            partition.inputs.push(partition.inputs[0].clone());
+            let mixed = super::super::PluginCompiledKernel { shared: mixed }
+                .prepare_device_invocation(&[PluginOutputDisposition::Host])
+                .unwrap();
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let uploads = UPLOADS.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            let resident = || PluginDeviceInput::Resident(&first);
+            let error = mixed.run(vec![resident(), resident()], None).err().unwrap();
+            assert!(error.to_string().contains("distinct completed"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            let host = || PluginDeviceInput::Host(&seed);
+            for (inputs, expected) in [
+                (vec![resident(), host()], 44_u32),
+                (vec![host(), resident()], 8),
+            ] {
+                let outputs = mixed.run(inputs, None).unwrap();
+                let [PluginDeviceOutput::Host(bytes)] = outputs.as_slice() else {
+                    panic!("expected one completed Host output");
+                };
+                assert_eq!(bytes, &expected.to_ne_bytes());
+            }
+            assert_eq!(UPLOADS.load(Relaxed), uploads + 2);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 2);
+            assert_eq!(COMPUTES.load(Relaxed), computes + 2);
+        }
         let dispositions = [
             PluginOutputDisposition::Resident,
             PluginOutputDisposition::Host,
@@ -6161,6 +6206,32 @@ mod tests {
                     .unwrap_err();
                     assert!(blocked.to_string().contains("Quarantined"), "{blocked}");
                 } else {
+                    // Even an unwinding producer may have enqueued work.
+                    // Flush reads its input before the producer can drop.
+                    let mut input = Rc::new(42_u32);
+                    let address = ptr::from_mut(Rc::get_mut(&mut input).unwrap());
+                    let released = Rc::downgrade(&input);
+                    let flushes = FLUSHES.load(std::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: the closure pins its input and the mock stream
+                    // checks that exact value on Flush.
+                    let error = unsafe {
+                        plan.run_to_host(move |handle| {
+                            assert_eq!(*input, 42);
+                            (*(handle as *mut Stream)).producer = address;
+                            panic!("producer unwound after enqueue")
+                        })
+                    }
+                    .unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("panicked during stream acquisition")
+                    );
+                    assert_eq!(
+                        FLUSHES.load(std::sync::atomic::Ordering::Relaxed),
+                        flushes + 1
+                    );
+                    assert!(released.upgrade().is_none());
                     // SAFETY: this independent producer owns its current input.
                     let next = Box::new([7_u32]);
                     let bytes =
