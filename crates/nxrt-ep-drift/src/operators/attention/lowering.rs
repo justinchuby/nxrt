@@ -1868,11 +1868,7 @@ pub(crate) fn score_softmax_value_prefill(
     };
     if let Some(m4_source) = m4_source
         && builder.supports_tensor_ops()?
-        && queries >= 16
-        && (32..=256).contains(&depth)
-        && depth % 32 == 0
-        && (32..=256).contains(&vd)
-        && vd % 32 == 0
+        && m4_source.supports_prefill(queries, keys, depth, vd)
     {
         return score_softmax_value_prefill_m4(
             builder,
@@ -2078,6 +2074,41 @@ enum M4KvSource {
     DenseF32,
 }
 
+impl M4KvSource {
+    fn supports_prefill(self, queries: i32, keys: i32, depth: i32, vd: i32) -> bool {
+        // Only packed half reads both tiles directly from device memory.
+        // The wide accumulator pays off only on longer prefills.
+        if depth == 512 && vd == 512 {
+            return self == Self::PackedF16 && queries >= 256 && keys >= 256;
+        }
+        queries >= 16
+            && [depth, vd]
+                .into_iter()
+                .all(|n| (32..=256).contains(&n) && n % 32 == 0)
+    }
+}
+
+#[test]
+fn wide_m4_prefill_requires_direct_kv_tiles_and_long_rows() {
+    use M4KvSource::*;
+    for source in [PackedF16, PackedF8E4M3, DenseF32] {
+        assert!(source.supports_prefill(16, 64, 256, 256));
+        assert_eq!(
+            source.supports_prefill(256, 256, 512, 512),
+            source == PackedF16
+        );
+    }
+    for (q, k, d, v) in [
+        (255, 256, 512, 512),
+        (256, 224, 512, 512),
+        (256, 256, 512, 256),
+        (256, 256, 256, 512),
+        (256, 256, 511, 511),
+    ] {
+        assert!(!PackedF16.supports_prefill(q, k, d, v));
+    }
+}
+
 /// Metal 4 Neural Accelerator (`mpp::tensor_ops::matmul2d`) FlashAttention-2
 /// prefill kernel over `PackedF16`, `PackedF8E4M3`, or dense FP32 KV tensors
 /// (`BQ=16, BC=32`).
@@ -2111,7 +2142,9 @@ fn score_softmax_value_prefill_m4(
     } else {
         skv_offset
     };
-    let slab_floats = main_floats.max(16 * vd);
+    // A 16 x 512 float output occupies the full 32 KiB. Retire the row
+    // factors and SIMD flags before reusing their space for the final store.
+    let slab_floats = (main_floats + 16 + 4 + 4).max(16 * vd);
     // Split scale across Q and K for dense FP32 inputs to avoid FP16 overflow on
     // large query/key magnitudes while keeping PackedF16/FP8 exact with existing paths.
     let q_scale_lit = if matches!(kv_source, M4KvSource::DenseF32) {
@@ -2227,9 +2260,9 @@ fn score_softmax_value_prefill_m4(
         r#"
 MAIN_FUNCTION($0) {{
   threadgroup float slab[{slab_floats}];
-  threadgroup float sr[16];
-  threadgroup uint tg_any[4];
-  threadgroup uint tg_rescale[4];
+  threadgroup float* sr = slab + {main_floats};
+  threadgroup uint* tg_any = reinterpret_cast<threadgroup uint*>(sr + 16);
+  threadgroup uint* tg_rescale = tg_any + 4;
   threadgroup half* sq = reinterpret_cast<threadgroup half*>(slab);
   threadgroup float* ss = slab + {ss_offset};
   threadgroup half* sp = reinterpret_cast<threadgroup half*>(slab + {sp_offset});
@@ -2330,6 +2363,7 @@ MAIN_FUNCTION($0) {{
       co[i] *= sr[co.get_multidimensional_index(i)[1]];
     }}
   }}
+  ucl::SyncThreads<WorkGroup, Local>();
   auto tO = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(slab, dextents<int32_t, 2>({vd}, 16));
   co.store(tO);
   ucl::SyncThreads<WorkGroup, Local>();
@@ -3184,11 +3218,7 @@ pub(super) fn compile_with_pages(
             == Some(std::ffi::OsStr::new("1"));
         let use_m4_flash = allow_m4_dense_f32
             && gbuilder.supports_tensor_ops()?
-            && queries >= 16
-            && (32..=256).contains(&depth)
-            && depth % 32 == 0
-            && (32..=256).contains(&value_depth)
-            && value_depth % 32 == 0;
+            && M4KvSource::DenseF32.supports_prefill(queries, total_keys, depth, value_depth);
         let use_long_seq_flash = i64::from(queries) * i64::from(total_keys) >= 2_000_000;
         if (use_m4_flash || use_long_seq_flash) && gbuilder.supports_x_workgroup(128)? {
             let bind_g = |b: &mut crate::drift::builder::Builder, heads, seq, channels| {

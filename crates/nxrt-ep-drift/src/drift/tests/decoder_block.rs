@@ -11680,10 +11680,17 @@ fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Result<()> {
+    for (queries, keys, depth) in [(20, 64, 64), (37, 96, 256), (257, 320, 512)] {
+        check_packed_prefill(queries, keys, depth)?;
+    }
+    Ok(())
+}
+
+fn check_packed_prefill(queries: usize, keys: usize, depth: usize) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 
     let device = metal_device()?;
-    let (heads, kv_heads, queries, keys, depth) = (4usize, 2usize, 20usize, 64usize, 64usize);
+    let (heads, kv_heads) = (4usize, 2usize);
     let scale = 1.0f32 / (depth as f32).sqrt();
 
     let mut graph = ir();
@@ -11746,7 +11753,7 @@ fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Resul
     let vv: Vec<u16> = (0..kv_heads * keys * depth)
         .map(|i| half::f16::from_f32((((i * 17 + 3) % 21) as f32 - 10.0) * 0.06).to_bits())
         .collect();
-    // Causal mask over keys < 20, leaving keys 32..64 empty to test 32-key tile skipping.
+    // Leave a full tile masked and cross a tile boundary in the wider cases.
     let vmask: Vec<i64> = (0..queries * keys)
         .map(|idx| i64::from((idx % keys) <= (idx / keys)))
         .collect();
@@ -11863,6 +11870,7 @@ fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Resul
     }
     let tensor_ops = device.supports_tensor_ops()?;
     let tol = if tensor_ops { 2e-3 } else { 1e-4 };
+    assert!(actual.iter().all(|v| v.is_finite()), "depth={depth}");
     let max_diff = actual
         .iter()
         .zip(&expected)
@@ -11870,7 +11878,7 @@ fn metal_v5_attention_prefill_m4_packed_f16_matches_reference() -> anyhow::Resul
         .fold(0.0f32, f32::max);
     assert!(
         max_diff < tol,
-        "PackedF16 prefill Attention mismatch: max_diff={max_diff} (tol={tol}, tensor_ops={tensor_ops})"
+        "PackedF16 prefill Attention mismatch at depth={depth}: max_diff={max_diff} (tol={tol}, tensor_ops={tensor_ops})"
     );
     Ok(())
 }
