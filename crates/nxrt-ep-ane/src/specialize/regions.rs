@@ -275,9 +275,10 @@ impl Region {
                     && g.uses(product).len() == 1
                     && (g.is_constant_initializer(bias)
                         || projection::widened_weight(g, bias).is_some())
-                    && [product, bias, out]
+                    && (g.value(out).dtype() == DataType::Float32 || reduced(g.value(out).dtype()))
+                    && [product, bias]
                         .iter()
-                        .all(|&v| g.value(v).dtype() == DataType::Float32)
+                        .all(|&v| g.value(v).dtype() == g.value(out).dtype())
                     && let [width] = dims(g, bias)?[..]
                     && dims(g, product)?.last() == Some(&width)
                     && dims(g, product)? == dims(g, out)?
@@ -507,6 +508,17 @@ impl Region {
                 let view = prev(raw_input, "Reshape").ok();
                 let source = match view {
                     Some(view) => input(view, 0)?,
+                    None if extents.len() == 5
+                        && let Ok(cast) = prev(raw_input, "Cast")
+                        && reduced(g.value(raw_input).dtype())
+                        && casts_to(cast, g.value(raw_input).dtype())
+                        && let src = input(cast, 0)?
+                        && g.inputs().contains(&src)
+                        && g.value(src).dtype() == DataType::Float32
+                        && dims(g, src)? == extents =>
+                    {
+                        src
+                    }
                     None if extents.len() == 5 && g.inputs().contains(&raw_input) => raw_input,
                     None => return Ok(None),
                 };

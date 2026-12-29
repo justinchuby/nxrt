@@ -583,6 +583,91 @@ fn split_preserves_live_section_order_and_checks_extents() {
     }
 }
 
+fn reduced_video(dtype: DataType) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let video = [1, 2, 3, 2, 4];
+    let frames = [1, 3, 2, 2, 4];
+    let flat = [3, 2, 2, 4];
+    let x = g.create_value(DataType::Float32, static_shape(video));
+    g.add_input(x);
+    let shape = weight(&mut g, DataType::Int64, &[4], &[3i64, 2, 2, 4]);
+    let restore = weight(&mut g, DataType::Int64, &[5], &[1i64, 3, 2, 2, 4]);
+    let one = half_bits(dtype, 1.);
+    let filter = weight(&mut g, dtype, &[2, 2, 1, 1], &[one, 0, 0, one]);
+    let gain = weight(&mut g, dtype, &[2], &[one; 2]);
+    let bias = weight(&mut g, dtype, &[2], &[0u16; 2]);
+    let swap = [("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))];
+    let mut layer = |kind: &str, args: &[ValueId], shape: &[usize], attrs: &[(&str, Attribute)]| {
+        let y = op(&mut g, kind, args, shape, attrs);
+        g.value_mut(y).set_dtype(dtype);
+        y
+    };
+    let x = layer(
+        "Cast",
+        &[x],
+        &video,
+        &[("to", Attribute::Int(dtype.to_onnx().into()))],
+    );
+    let x = layer("Transpose", &[x], &frames, &swap);
+    let x = layer("Reshape", &[x, shape], &flat, &[]);
+    let x = layer("Conv", &[x, filter], &flat, &[]);
+    let x = layer(
+        "GroupNormalization",
+        &[x, gain, bias],
+        &flat,
+        &[("num_groups", Attribute::Int(1))],
+    );
+    let x = layer("Swish", &[x], &flat, &[]);
+    let x = layer("Reshape", &[x, restore], &frames, &[]);
+    let x = layer("Transpose", &[x], &video, &swap);
+    let y = op(&mut g, "Cast", &[x], &video, &[("to", Attribute::Int(1))]);
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn reduced_video_requires_private_casts_and_group_norm_opt_in() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = reduced_video(dtype);
+        assert!(plan(&g).is_err());
+        let p = GroupNorm::Half.plan(&g).unwrap();
+        assert_eq!(p.inputs.keys().next().unwrap().shape(), [1, 2, 6, 4]);
+        let inner = input(producer(&g, g.outputs()[0], "Cast").unwrap(), 0).unwrap();
+        g.add_output(inner);
+        assert!(GroupNorm::Half.plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_reduced_video_preserves_each_frame_and_channel() {
+    let data: Vec<_> = (0..48)
+        .map(|i| (i % 8) as f32 * (1 + i / 8) as f32)
+        .collect();
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let out = run_native_policy(reduced_video(dtype), &[&data], None, GroupNorm::Half);
+        for t in 0..3 {
+            let indices = (0..16).map(|i| i / 8 * 24 + t * 8 + i % 8);
+            let mean = indices.clone().map(|i| data[i]).sum::<f32>() / 16.;
+            let variance = indices
+                .clone()
+                .map(|i| (data[i] - mean).powi(2))
+                .sum::<f32>()
+                / 16.;
+            for i in indices {
+                let z = (data[i] - mean) / (variance + 1e-5).sqrt();
+                let expected = z / (1. + (-z).exp());
+                assert!(
+                    (out[0][i] - expected).abs() < 0.01,
+                    "{dtype:?} lane {i}: {} vs {expected}",
+                    out[0][i]
+                );
+            }
+        }
+    }
+}
+
 fn video_input_view(swap: bool) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -5261,6 +5346,45 @@ fn biased_projection(reverse: bool, channels: usize, dtype: DataType) -> (Graph,
     let out = op(&mut g, "Add", &args, &[1, 3, 16], &[]);
     g.set_outputs(vec![out]);
     (g, product, raw)
+}
+
+#[test]
+fn reduced_channel_bias_requires_matching_types() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let shape = [1, 4, 8];
+        let x = g.create_value(DataType::Float32, static_shape(shape));
+        g.add_input(x);
+        let x = op(
+            &mut g,
+            "Cast",
+            &[x],
+            &shape,
+            &[("to", Attribute::Int(dtype.to_onnx().into()))],
+        );
+        let w = weight(&mut g, dtype, &[8, 8], &[half_bits(dtype, 0.125); 64]);
+        let b = weight(&mut g, dtype, &[8], &[half_bits(dtype, 0.5); 8]);
+        let product = op(&mut g, "Gemm", &[x, w], &shape, &[]);
+        let sum = op(&mut g, "Add", &[product, b], &shape, &[]);
+        for id in [x, product, sum] {
+            g.value_mut(id).set_dtype(dtype);
+        }
+        let y = op(&mut g, "Cast", &[sum], &shape, &[("to", Attribute::Int(1))]);
+        g.add_output(y);
+        let matched = |g: &Graph| {
+            let n = producer(g, sum, "Add").unwrap();
+            matches!(
+                Region::detect(&Source::from(g), n).unwrap(),
+                Some(Region::BiasedProjection { .. })
+            )
+        };
+        assert!(matched(&g));
+        plan(&g).unwrap();
+        g.value_mut(sum).set_dtype(DataType::Float32);
+        assert!(!matched(&g));
+        assert!(plan(&g).is_err());
+    }
 }
 
 #[test]
