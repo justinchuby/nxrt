@@ -2946,7 +2946,7 @@ impl CudaRuntime {
     pub(crate) fn retain_owned_graph_executable(
         self: &Arc<Self>,
         token: DeviceGraphToken,
-    ) -> Result<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>> {
+    ) -> Result<nxrt_ep_api::SharedDeviceGraphExecutable> {
         let graph = self
             .owned_graph(token.owner(), token.slot())
             .ok_or_else(|| {

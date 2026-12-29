@@ -2070,7 +2070,7 @@ impl Executor {
             ));
         }
         // Provider eviction and a lost schedule both retire before submission.
-        let live = installed.is_live(self.ep.as_ref())?;
+        let live = installed.executable.is_live();
         let Some(schedule) = self.capture.capture_schedule.as_ref().filter(|_| live) else {
             self.reset_device_graph()?;
             return Ok(DeviceGraphReplayResult::NotExecuted);

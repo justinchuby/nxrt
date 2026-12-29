@@ -438,7 +438,7 @@ impl Drop for OwnedReplayValidator {
 }
 
 struct ValidatedGraphExecutable {
-    executable: Arc<dyn DeviceGraphExecutable>,
+    executable: nxrt_ep_api::SharedDeviceGraphExecutable,
     validator: Arc<OwnedReplayValidator>,
     token: DeviceGraphToken,
 }

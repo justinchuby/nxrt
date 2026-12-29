@@ -2103,16 +2103,16 @@ impl ExecutionProvider for CudaExecutionProvider {
     fn retain_owned_device_graph_executable(
         &self,
         token: DeviceGraphToken,
-    ) -> Result<Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>> {
+    ) -> Result<nxrt_ep_api::SharedDeviceGraphExecutable> {
         let executable = self.runtime.retain_owned_graph_executable(token)?;
-        Ok(Some(match &self.owned_replay_validation {
+        Ok(match &self.owned_replay_validation {
             Some(validator) => Arc::new(ValidatedGraphExecutable {
                 executable,
                 validator: Arc::clone(validator),
                 token,
             }),
             None => executable,
-        }))
+        })
     }
 
     fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {

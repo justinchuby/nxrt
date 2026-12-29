@@ -141,6 +141,29 @@ impl nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState for TestA
     }
 }
 
+struct CountingGraph {
+    token: DeviceGraphToken,
+    current: Arc<Mutex<Option<DeviceGraphToken>>>,
+    replays: Arc<AtomicUsize>,
+}
+
+impl nxrt_ep_api::DeviceGraphExecutable for CountingGraph {
+    fn is_live(&self) -> bool {
+        *self.current.lock().unwrap() == Some(self.token)
+    }
+
+    fn segment_count(&self) -> usize {
+        usize::from(self.is_live())
+    }
+
+    fn replay_segment(&self, index: usize) -> EpResult<()> {
+        assert_eq!(index, 0);
+        assert!(self.is_live());
+        self.replays.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 struct HostDownloadCountingEp {
     cpu: CpuExecutionProvider,
     host_downloads: Arc<AtomicUsize>,
@@ -158,7 +181,7 @@ struct HostDownloadCountingEp {
     fake_device_graph: bool,
     graph_capturing: Arc<AtomicBool>,
     graph_installed: Arc<AtomicBool>,
-    graph_token: Mutex<Option<DeviceGraphToken>>,
+    graph_token: Arc<Mutex<Option<DeviceGraphToken>>>,
     next_graph_generation: AtomicU64,
     graph_segment_replays: Arc<AtomicUsize>,
     graph_fast_replays: Arc<AtomicUsize>,
@@ -185,7 +208,7 @@ impl HostDownloadCountingEp {
             fake_device_graph: false,
             graph_capturing: Arc::new(AtomicBool::new(false)),
             graph_installed: Arc::new(AtomicBool::new(false)),
-            graph_token: Mutex::new(None),
+            graph_token: Arc::new(Mutex::new(None)),
             next_graph_generation: AtomicU64::new(1),
             graph_segment_replays: Arc::new(AtomicUsize::new(0)),
             graph_fast_replays: Arc::new(AtomicUsize::new(0)),
@@ -692,13 +715,16 @@ impl ExecutionProvider for HostDownloadCountingEp {
         Ok(())
     }
 
-    fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<()> {
-        assert!(
-            self.has_owned_device_graph(token)?,
-            "fast replay requires an installed graph"
-        );
-        self.graph_fast_replays.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+    fn retain_owned_device_graph_executable(
+        &self,
+        token: DeviceGraphToken,
+    ) -> EpResult<nxrt_ep_api::SharedDeviceGraphExecutable> {
+        assert!(self.has_owned_device_graph(token)?);
+        Ok(Arc::new(CountingGraph {
+            token,
+            current: self.graph_token.clone(),
+            replays: self.graph_fast_replays.clone(),
+        }))
     }
 
     fn replay_owned_device_graph_segment(

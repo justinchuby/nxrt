@@ -3755,8 +3755,7 @@ fn replay_fixture(probe: ReplayProbe) {
         installation: Mutex<(u64, Option<DeviceGraphToken>)>,
         segments: Mutex<Vec<Vec<RecordedOp>>>,
         sealed: Mutex<Option<Arc<SealedGraph>>>,
-        token_only: Mutex<bool>,
-        fail_lookup: Mutex<bool>,
+        fail_seal: Mutex<bool>,
         fail_reset: Mutex<bool>,
         report_extra_segment: Mutex<bool>,
         validation: Mutex<Option<u32>>,
@@ -3776,8 +3775,7 @@ fn replay_fixture(probe: ReplayProbe) {
                 installation: Mutex::new((1, None)),
                 segments: Mutex::new(Vec::new()),
                 sealed: Mutex::new(None),
-                token_only: Mutex::new(false),
-                fail_lookup: Mutex::new(false),
+                fail_seal: Mutex::new(false),
                 fail_reset: Mutex::new(false),
                 report_extra_segment: Mutex::new(false),
                 validation: Mutex::new(None),
@@ -4029,9 +4027,6 @@ fn replay_fixture(probe: ReplayProbe) {
             }
             Ok(())
         }
-        fn replay_owned_device_graph(&self, _: DeviceGraphToken) -> EpResult<()> {
-            panic!("a single captured segment followed by a seam needs indexed replay")
-        }
         fn replay_owned_device_graph_segment(
             &self,
             token: DeviceGraphToken,
@@ -4048,10 +4043,10 @@ fn replay_fixture(probe: ReplayProbe) {
         fn retain_owned_device_graph_executable(
             &self,
             token: DeviceGraphToken,
-        ) -> EpResult<Option<Arc<dyn nxrt_ep_api::DeviceGraphExecutable>>> {
+        ) -> EpResult<nxrt_ep_api::SharedDeviceGraphExecutable> {
             assert_eq!(self.0.installation.lock().unwrap().1, Some(token));
-            if *self.0.token_only.lock().unwrap() {
-                return Ok(None);
+            if std::mem::take(&mut *self.0.fail_seal.lock().unwrap()) {
+                return Err(EpError::KernelFailed("injected graph sealing failure".into()));
             }
             let segments = std::mem::take(&mut *self.0.segments.lock().unwrap());
             let executable = Arc::new(SealedGraph {
@@ -4060,18 +4055,7 @@ fn replay_fixture(probe: ReplayProbe) {
                 extra_segment: std::mem::take(&mut *self.0.report_extra_segment.lock().unwrap()),
             });
             *self.0.sealed.lock().unwrap() = Some(executable.clone());
-            Ok(Some(executable))
-        }
-        fn has_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
-            assert!(
-                self.0.sealed.lock().unwrap().is_none(),
-                "sealed replay must not look up its token"
-            );
-            if std::mem::take(&mut *self.0.fail_lookup.lock().unwrap()) {
-                return Err(EpError::KernelFailed("injected graph lookup failure".into()));
-            }
-            Ok(self.0.installation.lock().unwrap().1 == Some(token)
-                && !self.0.segments.lock().unwrap().is_empty())
+            Ok(executable)
         }
         fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> EpResult<bool> {
             let mut installation = self.0.installation.lock().unwrap();
@@ -4353,8 +4337,7 @@ fn replay_fixture(probe: ReplayProbe) {
     assert!(exec.capture.registration_for(2).is_none(), "an eager seam owns no captured addresses");
     let executable = exec
         .capture
-        .installed_graph().unwrap().sealed()
-        .expect("sealed capture");
+        .installed_graph().unwrap().executable.clone();
     assert_eq!(exec.capture_segmentation().len(), 1);
     assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
     assert!(!exec.buffers.contains_key(&v));
@@ -4433,31 +4416,38 @@ fn replay_fixture(probe: ReplayProbe) {
     assert!(exec.capture.installed.is_none());
     assert!(sealed.segments.lock().unwrap().is_none());
 
-    // A token-only plugin must run the same schedule, including the eager
-    // suffix. An unsuccessful lookup is not evidence of eviction.
-    *state.token_only.lock().unwrap() = true;
-    assert!(matches!(
-        exec.try_capture_with_device_bindings(&[], &mut bindings).unwrap(),
-        DeviceGraphCaptureResult::Captured(_)
-    ));
-    assert!(exec.capture.installed_graph().unwrap().sealed().is_none());
+    // A recording has already executed. Losing its handle must retire
+    // that generation without publishing a replay or an eager retry.
+    *state.fail_seal.lock().unwrap() = true;
     let before = *state.replay_calls.lock().unwrap();
-    write_f32(&mut bindings[0], &[5.0, 7.0]);
-    write_f32(&mut bindings[1], &[-1.0, -2.0]);
-    *state.fail_lookup.lock().unwrap() = true;
-    let error = exec.replay_device_graph(&mut bindings).unwrap_err();
-    assert!(error.to_string().contains("injected graph lookup failure"));
-    assert_eq!(read_f32(&mut bindings[1]), vec![-1.0, -2.0]);
-    assert_eq!(*state.replay_calls.lock().unwrap(), before);
-    assert_eq!(exec.replay_device_graph(&mut bindings).unwrap(), DeviceGraphReplayResult::Replayed);
-    assert_eq!(read_f32(&mut bindings[1]), vec![12.0, 16.0]);
+    let Err(error) = exec.try_capture_with_device_bindings(&[], &mut bindings) else {
+        panic!("a failed seal cannot publish an executable or permit retry");
+    };
+    assert!(error.to_string().contains("injected graph sealing failure"), "{error}");
     assert_eq!(*state.replay_calls.lock().unwrap(), before + 1);
-    state.segments.lock().unwrap().clear();
-    assert_eq!(exec.replay_device_graph(&mut bindings).unwrap(), DeviceGraphReplayResult::NotExecuted);
+    assert!(state.installation.lock().unwrap().1.is_none());
     assert!(exec.capture.installed.is_none());
     assert!(exec.capture.device_graph.is_none());
+    assert!(exec.replay_device_graph(&mut bindings).is_err());
     assert_eq!(*state.replay_calls.lock().unwrap(), before + 1);
-    *state.token_only.lock().unwrap() = false;
+
+    // A failed reset leaves the registration pinned for cleanup only.
+    *state.fail_seal.lock().unwrap() = true;
+    *state.fail_reset.lock().unwrap() = true;
+    let Err(error) = exec.try_capture_with_device_bindings(&[], &mut bindings) else {
+        panic!("a failed seal with pending cleanup cannot publish a graph");
+    };
+    assert!(matches!(error, RuntimeError::DeviceGraphCleanupFailed { .. }));
+    assert!(error.to_string().contains("injected graph sealing failure"));
+    assert!(error.to_string().contains("injected graph reset failure"));
+    let pending = exec.capture.device_graph_token().unwrap();
+    assert_eq!(state.installation.lock().unwrap().1, Some(pending));
+    assert!(exec.capture.installed.is_none());
+    assert!(exec.replay_device_graph(&mut bindings).is_err());
+    assert_eq!(*state.replay_calls.lock().unwrap(), before + 2);
+    assert!(exec.reset_device_graph().unwrap());
+    assert!(state.installation.lock().unwrap().1.is_none());
+    assert!(exec.capture.device_graph.is_none());
 
     *state.fail_install.lock().unwrap() = true;
     *state.fail_abort.lock().unwrap() = true;
