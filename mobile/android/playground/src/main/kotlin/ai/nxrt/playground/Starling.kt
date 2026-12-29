@@ -96,17 +96,32 @@ private class Starling(private val features: Session, private val encoder: Sessi
     }
 }
 
-private fun captureBlocks(read: suspend (FloatArray, Int, Int) -> Int) = flow {
+// Normalize short AudioRecord reads so the queue is measured in audio time.
+internal fun captureBlocks(read: suspend (FloatArray, Int, Int) -> Int) = flow {
     while (true) {
         val block = FloatArray(1600)
-        val n = read(block, 0, block.size)
-        if (n == 0) break
-        // Stop before a stalled consumer can silently exhaust the one-second recorder buffer.
-        val start = kotlin.time.TimeSource.Monotonic.markNow()
-        emit(block.copyOf(n))
-        check(start.elapsedNow().inWholeMilliseconds < 800) { "Audio input overrun. Try again." }
+        var filled = 0
+        while (filled < block.size) {
+            val n = read(block, filled, block.size - filled)
+            require(n in 0..block.size - filled) { "Invalid audio block." }
+            if (n == 0) {
+                if (filled > 0) emit(block.copyOf(filled))
+                return@flow
+            }
+            filled += n
+        }
+        emit(block)
     }
 }
+
+// Never suspend the recorder behind inference. Even a series of short stalls can
+// exhaust AudioRecord's own buffer without a single slow send.
+internal fun Flow<FloatArray>.captionQueue() = channelFlow {
+    this@captionQueue.collect { block ->
+        currentCoroutineContext().ensureActive()
+        check(trySend(block).isSuccess) { "Audio input overrun. Close other tasks and retry." }
+    }
+}.buffer(20).flowOn(Dispatchers.IO)
 
 private suspend fun Context.captions(selection: HubSelection, root: File, host: HostAdmission, sample: Boolean,
                                      stop: Deferred<Unit>, ready: () -> Unit, update: (String) -> Unit) {
@@ -143,7 +158,7 @@ private suspend fun Context.captions(selection: HubSelection, root: File, host: 
                             }
                         }
                     } else {
-                        microphone(stop, ready, ::captureBlocks).flowOn(Dispatchers.IO).buffer(20).collect {
+                        microphone(stop, ready, ::captureBlocks).captionQueue().collect {
                             windows.push(it, ::consume)
                         }
                     }

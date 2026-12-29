@@ -52,6 +52,53 @@ final class RunMetricsTests: XCTestCase {
     try await clip.play(volume: 0)
   }
 
+  func testCancelMicrophoneMonitor() async throws {
+    let (blocks, writer) = SpeechStream.Blocks.makeStream()
+    let watchdog = MicrophoneWatchdog()
+    let task = Task { try await watchdog.monitor(writer) }
+    task.cancel()
+    do {
+      try await task.value
+      XCTFail("The monitor must stop with capture")
+    } catch is CancellationError {}
+    writer.finish()
+    var iterator = blocks.makeAsyncIterator()
+    let end = try await iterator.next()
+    XCTAssertNil(end)
+  }
+
+  func testMissingAudioCallbacks() async throws {
+    let (blocks, writer) = SpeechStream.Blocks.makeStream()
+    let watchdog = MicrophoneWatchdog()
+    watchdog.received()
+    writer.yield([0])
+    try await watchdog.monitor(writer, timeout: .milliseconds(10))
+    var iterator = blocks.makeAsyncIterator()
+    let silence = try await iterator.next()
+    XCTAssertEqual(silence, [0])
+    do {
+      _ = try await iterator.next()
+      XCTFail("Missing callbacks should fail the stream")
+    } catch let error as LabError {
+      XCTAssertTrue(error.localizedDescription.contains("timed out"))
+    }
+  }
+
+  func testContinuousMicrophoneResampling() throws {
+    for rate in [8000, 44100, 48000] {
+      let converter = try CaptionResampler(rate: rate)
+      var count = 0
+      for offset in stride(from: 0, to: rate * 15, by: 997) {
+        let chunk = [Float](repeating: 0, count: min(997, rate * 15 - offset))
+        let pcm = try converter.convert(chunk)
+        XCTAssertTrue(pcm.allSatisfy { $0 == 0 })
+        count += pcm.count
+      }
+      count += try converter.convert([]).count
+      XCTAssertEqual(count, 16000 * 15, accuracy: 1, "Input rate \(rate)")
+    }
+  }
+
   func testSpeechWindows() async throws {
     let (blocks, source) = SpeechStream.Blocks.makeStream()
     let (windows, output) = SpeechStream.Windows.makeStream()

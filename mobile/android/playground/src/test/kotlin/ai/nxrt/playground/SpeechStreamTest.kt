@@ -1,12 +1,57 @@
 package ai.nxrt.playground
 
 import ai.nxrt.Tensor
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechStreamTest {
+    @Test fun shortReadsKeepFinalPartialBlock() = runBlocking {
+        var source = 0
+        val blocks = captureBlocks { samples, offset, requested ->
+            val n = minOf(317, requested, 3289 - source)
+            repeat(n) { samples[offset + it] = (source++).toFloat() }
+            n
+        }.captionQueue().toList()
+        assertEquals(listOf(1600, 1600, 89), blocks.map { it.size })
+        assertEquals((0 until 3289).map { it.toFloat() }, blocks.flatMap { it.asList() })
+    }
+
+    @Test fun leavingCaptionsCancelsBlockedSource() = runBlocking {
+        var closed = false
+        val first = flow {
+            try {
+                emit(FloatArray(1600))
+                awaitCancellation()
+            } finally {
+                closed = true
+            }
+        }.captionQueue().first()
+        assertEquals(1600, first.size)
+        assertTrue(closed)
+    }
+
+    @Test fun stalledRecognizerReleasesRecorder() {
+        var closed = false
+        val error = assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                flow {
+                    try {
+                        repeat(100) { emit(FloatArray(1600)) }
+                    } finally {
+                        closed = true
+                    }
+                }.captionQueue().collect { awaitCancellation() }
+            }
+        }
+        assertTrue(closed)
+        assertTrue(error.message.orEmpty().contains("overrun"))
+    }
+
     @Test fun continuousWindowsRetainLookaheadAcrossArbitraryBlocks() = runBlocking {
         val windows = CaptionWindows()
         var step = 0
