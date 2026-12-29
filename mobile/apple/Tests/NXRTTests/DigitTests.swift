@@ -73,3 +73,11 @@ func classifyStroke() async throws {
   #expect(try pin.inspectInstall(availableBytes: peak).shortfallBytes == 0)
   #expect(try pin.inspectInstall(availableBytes: 0).shortfallBytes == peak)
 }
+
+@Test func parsesFileLinkOffline() throws {
+  let file = try HubFileLink.parse("https://huggingface.co/org/model/resolve/main/a%20b.onnx?download=true")
+  #expect(file.repository == "org/model")
+  #expect(file.revision == "main")
+  #expect(file.filename == "a b.onnx")
+  #expect(throws: HubError.self) { try HubFileLink.parse("https://example.org/file") }
+}

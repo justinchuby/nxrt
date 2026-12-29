@@ -289,6 +289,13 @@ template <typename Fn> jbyteArray hubResult(JNIEnv *env, Fn operation) {
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
+Java_ai_nxrt_HubNative_parseLink(JNIEnv *env, jobject, jbyteArray link) {
+    return hubResult(env, [&](char **out) {
+        return nxrt_hub_parse_link(utf8(env, link).c_str(), out);
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_ai_nxrt_HubNative_metadata(JNIEnv *env, jobject, jbyteArray repo, jbyteArray rev) {
     return hubResult(env, [&](char **out) {
         return nxrt_hub_metadata_url(utf8(env, repo).c_str(), utf8(env, rev).c_str(), out);

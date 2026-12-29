@@ -22,6 +22,25 @@ public struct InstallReport: Decodable, Sendable {
   public let explanation: String
 }
 
+/// Offline file selection. Resolve a moving revision before asking to install.
+public struct HubFileLink: Decodable, Sendable {
+  public let repository: String
+  public let revision: String
+  public let filename: String
+
+  public init(repository: String, revision: String, filename: String) {
+    self.repository = repository
+    self.revision = revision
+    self.filename = filename
+  }
+
+  public static func parse(_ link: String) throws -> Self {
+    guard !link.utf8.contains(0) else { throw HubError("Remove NUL bytes from the link.") }
+    let text = try result { nxrt_hub_parse_link(link, $0) }
+    return try JSONDecoder().decode(Self.self, from: Data(text.utf8))
+  }
+}
+
 /// An explicit file selection. Resolution does not download the payload or establish
 /// whether the installed model has all dependencies needed for execution.
 public struct HubArtifact: Sendable {

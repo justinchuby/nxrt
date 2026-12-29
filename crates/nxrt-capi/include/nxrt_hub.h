@@ -19,6 +19,15 @@ extern "C" {
 typedef struct NxrtHubTransfer NxrtHubTransfer;
 
 /*
+ Parse a public file page or download link into repository, revision and filename JSON.
+ No network access. Resolve the selection before installation.
+
+ # Safety
+ Input must be a live UTF-8 C string. Output must be a separate writable pointer slot.
+ */
+struct NxrtStatus *nxrt_hub_parse_link(const char *link, char **out);
+
+/*
  Construct a metadata URL without credentials.
 
  # Safety

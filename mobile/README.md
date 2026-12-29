@@ -30,7 +30,8 @@ tensor editor still handles ordinary tensor graphs only.
 3. **Models** keeps an offline library of trusted, self-contained binary
    ONNX models up to 64 MiB each. Start offline with **Add bundled ReLU**,
    use **Choose local ONNX** with the system
-   file picker or enter a public HF repository, revision and exact file path.
+   file picker or paste a public Hugging Face file link. Select **Repository**
+   to enter the repository, revision and exact path separately.
    **Check Hub file** fetches metadata only. Review the resolved commit URL
    and size, check the license with the publisher and tap **Install model**.
    A transfer never runs the graph. Relaunch and tap **Inspect model** to
@@ -115,6 +116,13 @@ NXRT checks the whole digest before atomic publication and resets corrupt data.
 A successful install releases the partial payload and retains a zero-byte
 lock file. Evict the private cache only when no downloads are active.
 Budget for a full transfer even on retry. The preflight remains conservative.
+
+In Swift and Kotlin, `HubFileLink.parse(link)` extracts `repository`,
+`revision` and `filename` offline. Pass these fields to `HubArtifact.resolve`
+to pin the file. Use an HTTPS link on huggingface.co with the path
+`/owner/model/blob/revision/path` or `/owner/model/resolve/revision/path`.
+Encode a slash inside a revision as `%2F`. Only the optional
+`?download=true` suffix is accepted. Do not paste credentials or signed URLs.
 
 Repository search, multi-file installs, managed workflows from
 `.nxrtpackage` archives and text streaming have separate integration work in
