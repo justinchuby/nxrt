@@ -8557,6 +8557,136 @@ fn boolean_mask_can_be_padded_after_widening() {
     assert_eq!(out, [1., 0., 1., 1., 1., 1., 1., 0., 1., 1.]);
 }
 
+fn sorted_mass_graph(axis: i64, k: i64) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 2, 1, 4];
+    let x = g.create_value(DataType::Float32, static_shape([2, 2, 4]));
+    g.add_input(x);
+    let view = weight(&mut g, DataType::Int64, &[5], &[1i64, 2, 1, 2, 4]);
+    let x = op(&mut g, "Reshape", &[x, view], &[1, 2, 1, 2, 4], &[]);
+    let axes = weight(&mut g, DataType::Int64, &[1], &[axis]);
+    let x = op(
+        &mut g,
+        "ReduceMean",
+        &[x, axes],
+        &shape,
+        &[("keepdims", Attribute::Int(0))],
+    );
+    let x = op(&mut g, "Softmax", &[x], &shape, &[]);
+    let count = weight(&mut g, DataType::Int64, &[1], &[k]);
+    let sorted = g.create_value(DataType::Float32, static_shape(shape));
+    let ids = g.create_value(DataType::Int64, static_shape(shape));
+    let mut top = Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(x), Some(count)],
+        vec![sorted, ids],
+    );
+    top.attributes.insert("largest".into(), Attribute::Int(0));
+    g.insert_node(top);
+    let last = weight(&mut g, DataType::Int64, &[], &[-1i64]);
+    let sum = op(&mut g, "CumSum", &[sorted, last], &shape, &[]);
+    let mass = op(
+        &mut g,
+        "ScatterElements",
+        &[x, ids, sum],
+        &shape,
+        &[("axis", Attribute::Int(-1))],
+    );
+    let cutoff = weight(&mut g, DataType::Float32, &[], &[0.5f32]);
+    let keep = op(&mut g, "GreaterOrEqual", &[mass, cutoff], &shape, &[]);
+    let ones = weight(&mut g, DataType::Bool, &[1; 6], &[1u8]);
+    let bits = weight(&mut g, DataType::Bool, &[1, 1, 1, 1, 1, 4], &[1u8, 0, 0, 0]);
+    let window = op(&mut g, "And", &[ones, bits], &[1, 1, 1, 1, 1, 4], &[]);
+    let flat = weight(&mut g, DataType::Int64, &[1], &[4i64]);
+    let mask = op(&mut g, "Reshape", &[window, flat], &[4], &[]);
+    let visible = op(&mut g, "Or", &[keep, mask], &shape, &[]);
+    for id in [keep, window, mask, visible] {
+        g.value_mut(id).set_dtype(DataType::Bool);
+    }
+    let zero = weight(&mut g, DataType::Float32, &[], &[0f32]);
+    let y = op(&mut g, "Where", &[visible, mass, zero], &shape, &[]);
+    g.set_outputs(vec![mass, y]);
+    (g, ids, sum)
+}
+
+#[test]
+fn sorted_mass_borrows_a_static_window_without_changing_ports() {
+    let (mut g, _, _) = sorted_mass_graph(3, 4);
+    let bits = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "And")
+        .unwrap()
+        .inputs()[1]
+        .unwrap();
+    g.set_initializer(
+        bits,
+        WeightRef::Unresolved {
+            dtype: DataType::Bool,
+            dims: vec![1, 1, 1, 1, 1, 4],
+        },
+    );
+    g.add_input(bits);
+    let check = |bytes: &[u8]| borrowed_plan(&g, &HashMap::from([(bits, bytes)]));
+    assert_eq!(check(&[1, 0, 0, 0]).unwrap().inputs.len(), 1);
+    assert!(check(&[1, 0, 0]).is_err());
+    assert!(matches!(
+        g.initializer(bits),
+        Some(WeightRef::Unresolved { .. })
+    ));
+}
+
+#[test]
+fn sorted_mass_requires_private_full_permutation_and_valid_mean() {
+    for axis in [-2, 3] {
+        let (mut g, ids, sum) = sorted_mass_graph(axis, 4);
+        plan(&g).unwrap();
+        for id in [ids, sum] {
+            g.add_output(id);
+            assert!(plan(&g).is_err());
+            g.remove_output(2);
+        }
+        let node = g.value(sum).producer().unwrap();
+        g.node_mut(node)
+            .attributes_mut()
+            .insert("reverse".into(), Attribute::Int(1));
+        assert!(plan(&g).is_err());
+    }
+    assert!(plan(&sorted_mass_graph(-2, 3).0).is_err());
+    assert!(plan(&sorted_mass_graph(-1, 4).0).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_sorted_mass_resolves_ties_by_original_column() {
+    let scores = [
+        1f32, 2., 3., 4., -1., -2., -3., -4., 4., 0., 2., 2., 0., 0., 0., 0.,
+    ];
+    let outputs = run_native(sorted_mass_graph(-2, 4).0, &[&scores]);
+    let unit = 1. / (1. + 2. * std::f32::consts::E + std::f32::consts::E.powi(2));
+    let prefix = (1. + std::f32::consts::E) * unit;
+    let expected = [
+        0.25,
+        0.5,
+        0.75,
+        1.,
+        1.,
+        unit,
+        prefix,
+        1. - unit * std::f32::consts::E.powi(2),
+    ];
+    for (i, e) in expected.into_iter().enumerate() {
+        assert!((outputs[0][i] - e).abs() < 0.002, "mass {i}: {outputs:?}");
+        let selected = if i % 4 == 0 || e >= 0.5 { e } else { 0. };
+        assert!(
+            (outputs[1][i] - selected).abs() < 0.002,
+            "mask {i}: {outputs:?}"
+        );
+    }
+}
+
 fn routed_rows(rows: usize, step: i64) -> (Graph, ValueId, ValueId) {
     let mut g = Graph::new();
     g.set_opset_import("", 29);

@@ -25,7 +25,7 @@ pub(super) fn range(g: &Source, n: &Node, out: ValueId) -> Result<Vec<f32>> {
     Ok((a..z).step_by(d as usize).map(|x| x as f32).collect())
 }
 
-fn top(g: &Source, n: &Node) -> Result<(ValueId, ValueId, usize, usize)> {
+fn top(g: &Source, n: &Node, ascending: bool) -> Result<(ValueId, ValueId, usize, usize)> {
     let ([Some(x), Some(count)], [Some(values), Some(indices)]) = (n.inputs(), n.outputs()) else {
         return Err("invalid TopK signature".into());
     };
@@ -45,16 +45,98 @@ fn top(g: &Source, n: &Node) -> Result<(ValueId, ValueId, usize, usize)> {
         || dims(g, *values)? != shape
         || !n.attributes.iter().all(|(name, a)| match name.as_str() {
             "axis" => a.as_int().is_some_and(|v| v == -1 || v == rank as i64 - 1),
-            "sorted" | "largest" => a.as_int() == Some(1),
+            "sorted" => a.as_int() == Some(1),
+            "largest" => a.as_int() == Some(i64::from(!ascending)),
             _ => false,
         })
     {
-        return Err("expected bounded descending last-axis TopK".into());
+        return Err("expected bounded sorted last-axis TopK".into());
     }
     Ok((*values, *indices, k, width))
 }
 
-pub(super) fn bounds(g: &Source, order: &[nxrt_ir::NodeId]) -> Result<HashMap<ValueId, usize>> {
+// Require a full permutation, inclusive prefix and private intermediates.
+// No dynamic index or partially overwritten destination can escape this region.
+fn sorted_mass(g: &Source, n: &Node) -> Result<(ValueId, ValueId, ValueId)> {
+    let (values, indices, k, width) = top(g, n, true)?;
+    let x = input(n, 0)?;
+    let shape = dims(g, x)?;
+    let last = |a: i64| a == -1 || a == shape.len() as i64 - 1;
+    let user = |id: ValueId, slot: u32| -> Result<&Node> {
+        let [(next, s)] = g.uses(id)[..] else {
+            return Err("expected a single sorted prefix use".into());
+        };
+        if slot != s || g.value(id).is_graph_output() {
+            return Err("expected private sorted prefix".into());
+        }
+        Ok(g.node(next))
+    };
+    let sum = user(values, 0)?;
+    let scatter = user(indices, 1)?;
+    let ([Some(prefix)], [Some(out)]) = (sum.outputs(), scatter.outputs()) else {
+        return Err("invalid sorted prefix outputs".into());
+    };
+    // The reduction order changes. Restrict the rewrite to nonnegative,
+    // normalized rows so cancellation cannot corrupt a prefix.
+    let softmax = producer(g, x, "Softmax")?;
+    if !softmax
+        .attr("axis")
+        .map_or(Some(-1), |a| a.as_int())
+        .is_some_and(last)
+        || k != width
+        || shape.len() > 4
+        || nxrt_ir::checked_numel(&shape).is_none_or(|n| n.saturating_mul(width) > 1 << 20)
+        || sum.op_type != "CumSum"
+        || !sum.attributes.is_empty()
+        || sum.inputs().len() != 2
+        || !matches!(ints(g, input(sum, 1)?)?[..], [axis] if last(axis))
+        || scatter.op_type != "ScatterElements"
+        || scatter.inputs() != [Some(x), Some(indices), Some(*prefix)]
+        || scatter.attributes.len() != 1
+        || !scatter
+            .attr("axis")
+            .and_then(|a| a.as_int())
+            .is_some_and(last)
+        || user(*prefix, 2)?.id() != scatter.id()
+        || g.value(*prefix).dtype() != DataType::Float32
+        || g.value(*out).dtype() != DataType::Float32
+        || dims(g, *prefix)? != shape
+        || dims(g, *out)? != shape
+    {
+        return Err(
+            "expected bounded full ascending TopK, inclusive CumSum and last-axis scatter".into(),
+        );
+    }
+    Ok((*out, x, indices))
+}
+
+pub(super) fn mass(b: &Builder, x: &Tensor, shape: &[usize]) -> Result<Tensor> {
+    if x.shape() != shape {
+        return Err("unsupported tiled prefix input".into());
+    }
+    let (&width, outer) = shape.split_last().ok_or("scalar probability row")?;
+    let rows = nxrt_ir::checked_numel(outer).ok_or("prefix row count overflow")?;
+    let a = b.reshape(x, [rows, width, 1])?;
+    let v = b.reshape(x, [rows, 1, width])?;
+    // Column j contributes to i if it sorts earlier, or ties at j <= i.
+    let tie = embed(
+        b,
+        &[1, width, width],
+        (0..width * width).map(|k| f32::from(k % width <= k / width)),
+    )?;
+    let strict = b.less_than(&v, &a)?;
+    let inclusive = b.greater_than_or_equal_to(&a, &v)?;
+    let earlier = b.select(&inclusive, &b.multiplication(&tie, &v)?, &scalar(b, 0.)?)?;
+    let terms = b.select(&strict, &v, &earlier)?;
+    reshape(b, &b.reduction_sum(&terms, &[2])?, shape)
+}
+
+pub(super) fn bounds(
+    g: &Source,
+    order: &[nxrt_ir::NodeId],
+    regions: &mut HashMap<ValueId, Region>,
+    captured: &mut HashSet<ValueId>,
+) -> Result<HashMap<ValueId, usize>> {
     let mut limits = HashMap::new();
     if !order.iter().any(|&id| g.node(id).op_type == "TopK") {
         return Ok(limits);
@@ -62,7 +144,13 @@ pub(super) fn bounds(g: &Source, order: &[nxrt_ir::NodeId]) -> Result<HashMap<Va
     for &id in order {
         let n = g.node(id);
         if n.op_type == "TopK" {
-            let (_, indices, _, width) = top(g, n)?;
+            if n.attr("largest").and_then(|a| a.as_int()) == Some(0) {
+                let (out, x, indices) = sorted_mass(g, n)?;
+                regions.insert(out, Region::SortedMass(x));
+                captured.insert(indices);
+                continue;
+            }
+            let (_, indices, _, width) = top(g, n, false)?;
             limits.insert(indices, width);
             continue;
         }
@@ -126,7 +214,7 @@ pub(super) fn zeros(g: &Source, b: &Builder, n: &Node, out: ValueId) -> Result<T
 
 impl Compiler<'_> {
     pub(super) fn top_k(&mut self, n: &Node) -> Result<()> {
-        let (values, indices, k, _) = top(self.g, n)?;
+        let (values, indices, k, _) = top(self.g, n, false)?;
         let x = self.value(input(n, 0)?)?;
         if x.shape() != dims(self.g, input(n, 0)?)? {
             return Err("tiled TopK".into());

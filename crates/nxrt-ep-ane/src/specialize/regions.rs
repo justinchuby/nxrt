@@ -4,6 +4,7 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    SortedMass(ValueId),
     MaskedSoftmax([ValueId; 2]),
     PrefixAttention([ValueId; 3], usize),
     BiasedProjection {
@@ -91,6 +92,7 @@ impl Region {
             Self::MaskedSoftmax(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
             Self::BiasedProjection { source, .. }
+            | Self::SortedMass(source)
             | Self::OverlapAdd(source)
             | Self::WidthUpsample(source)
             | Self::ChannelBias { source, .. }
@@ -873,6 +875,7 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::SortedMass(_) => routing::mass(b, &x, &shape),
             Region::PrefixAttention(inputs, offset) => {
                 for (id, tensor) in inputs.into_iter().zip(std::iter::once(&x).chain(&others)) {
                     if tensor.shape() != dims(g, id)? {

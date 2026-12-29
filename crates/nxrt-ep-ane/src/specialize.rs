@@ -197,7 +197,7 @@ fn implicit_batch(g: &Graph, id: ValueId, shape: &[usize]) -> bool {
         && g.uses(id)
             .iter()
             .all(|&(user, slot)| match g.node(user).op_type.as_str() {
-                "Reshape" | "Split" | "Expand" => !feed && slot == 0,
+                "Reshape" | "Split" | "Expand" | "ReduceMean" => !feed && slot == 0,
                 "Conv" => slot == 0 && producer(g, id, "Split").is_ok(),
                 "Transpose" => {
                     slot == 0
@@ -628,6 +628,17 @@ impl Compiler<'_> {
                 // All visibility inputs are canonical zero or one, including
                 // immutable predicates folded before device specialization.
                 let rhs = self.value(input(n, 1)?)?;
+                let numeric = |t: Tensor| -> Result<Tensor> {
+                    if t.data_type() == ane::DataType::Bool {
+                        Ok(self
+                            .b
+                            .select(&t, &scalar(&self.b, 1.)?, &scalar(&self.b, 0.)?)?)
+                    } else {
+                        Ok(t)
+                    }
+                };
+                let x = numeric(x)?;
+                let rhs = numeric(rhs)?;
                 if op == "Or" {
                     Ok(self.b.maximum(&x, &rhs)?)
                 } else {
@@ -944,7 +955,26 @@ impl Compiler<'_> {
                     axes
                 };
                 let tiled = x.shape() != dims(g, id)?;
-                if tiled && n.inputs().len() == 2 {
+                if tiled && op == "ReduceMean" && implicit_batch(g, id, &dims(g, id)?) {
+                    let mut logical = dims(g, id)?;
+                    if n.inputs().len() != 2
+                        || axes.len() != 1
+                        || n.attr("keepdims").and_then(|a| a.as_int()) != Some(0)
+                        || x.shape() != &logical[1..]
+                    {
+                        return Err("expected a single squeezed axis for a rank-five mean".into());
+                    }
+                    let axis = nxrt_ir::try_resolve_axis(axes[0], logical.len())
+                        .ok_or("invalid mean axis")?;
+                    logical.remove(axis);
+                    if logical != target {
+                        return Err("inconsistent squeezed mean shape".into());
+                    }
+                    if axis == 0 {
+                        return Ok(x);
+                    }
+                    axes[0] = (axis - 1) as i64;
+                } else if tiled && n.inputs().len() == 2 {
                     if axes != [1] || !matches!(op, "ReduceMin" | "ReduceMax") {
                         return Err(format!("{op} cannot map axes {axes:?} to tiled input").into());
                     }
@@ -1202,6 +1232,14 @@ fn promoted_inputs(
     }
     for &node in order {
         let n = g.node(node);
+        if let [Some(out)] = n.outputs()
+            && private_comparison(g, n, *out)
+            && g.uses(*out)
+                .iter()
+                .any(|&(id, _)| matches!(g.node(id).op_type.as_str(), "And" | "Or"))
+        {
+            promoted.insert(*out);
+        }
         // An expanded binary scalar is already a canonical mask segment.
         if n.op_type == "Cast"
             && casts_to(n, DataType::Bool)
@@ -1351,6 +1389,15 @@ impl GroupNorm {
                 && g.is_initializer(id))
             .then_some(id)
         };
+        let mask_input = |n: &Node| {
+            n.is_default_domain()
+                && n.op_type == "And"
+                && n.input_values().any(|v| {
+                    g.value(v).shape().len() > 4
+                        && g.value(v).dtype() == DataType::Bool
+                        && (g.is_constant_initializer(v) || weights.contains_key(&v))
+                })
+        };
         let static_program = g
             .outputs()
             .iter()
@@ -1361,6 +1408,7 @@ impl GroupNorm {
                 n.domain().is_empty()
                     && (index_table(n).is_some()
                         || matches!(n.op_type.as_str(), "Shape" | "Size")
+                        || mask_input(n)
                         || (matches!(
                             n.op_type.as_str(),
                             "Less" | "Greater" | "Equal" | "LessOrEqual" | "GreaterOrEqual"
@@ -1382,9 +1430,15 @@ impl GroupNorm {
         private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
         if static_program {
             // The folder reads owned constants. Expose only small, certified
-            // integer lookup tables, with one aggregate byte cap per partition.
+            // integer tables and boolean masks, with one aggregate byte cap per partition.
             let mut remaining = 8192;
-            for id in g.nodes().values().filter_map(index_table) {
+            let masks = g
+                .nodes()
+                .values()
+                .filter(|n| mask_input(n))
+                .flat_map(|n| n.input_values())
+                .filter(|&id| g.value(id).dtype() == DataType::Bool);
+            for id in g.nodes().values().filter_map(index_table).chain(masks) {
                 if !weights.contains_key(&id)
                     || matches!(private.initializer(id), Some(WeightRef::Inline(_)))
                 {
@@ -1398,7 +1452,7 @@ impl GroupNorm {
                 };
                 if let Ok(t) = constant(&source, id, dtype)
                     && t.data.len() <= remaining
-                    && t.dims[0] <= 1024
+                    && (dtype == DataType::Bool || t.dims[0] <= 1024)
                 {
                     remaining -= t.data.len();
                     let tensor = nxrt_ir::TensorData::from_raw(dtype, t.dims, t.data.to_vec());
@@ -1452,12 +1506,13 @@ fn private_comparison(g: &Graph, n: &Node, out: ValueId) -> bool {
         && !g.value(out).is_graph_output()
         && g.uses(out).iter().all(|&(user, slot)| {
             let consumer = g.node(user);
-            slot == 0
-                && (consumer.op_type == "Where"
-                    || (consumer.op_type == "Cast" && casts_to_fp32(consumer)))
-                && consumer
-                    .output_values()
-                    .all(|v| g.value(v).dtype() == DataType::Float32)
+            (matches!(consumer.op_type.as_str(), "And" | "Or") && slot < 2)
+                || slot == 0
+                    && (consumer.op_type == "Where"
+                        || (consumer.op_type == "Cast" && casts_to_fp32(consumer)))
+                    && consumer
+                        .output_values()
+                        .all(|v| g.value(v).dtype() == DataType::Float32)
         })
 }
 
@@ -1518,10 +1573,10 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
         .iter()
         .filter_map(|&id| mask::PrefixRows::detect(g, g.node(id), &mut captured))
         .collect::<HashMap<_, _>>();
-    let routes = routing::bounds(g, &order)?;
+    let mut regions = HashMap::new();
+    let routes = routing::bounds(g, &order, &mut regions, &mut captured)?;
     let promoted = promoted_inputs(g, &order, &masks, &indices, &offsets)?;
     let mut live: HashSet<_> = g.outputs().iter().copied().collect();
-    let mut regions = HashMap::new();
     let mut filters = HashMap::new();
     for &id in order.iter().rev() {
         let n = g.node(id);
@@ -1587,6 +1642,12 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
             }
         }
         if !live.contains(&out) {
+            continue;
+        }
+        if n.op_type == "ScatterElements"
+            && let Some(region) = regions.get(&out)
+        {
+            live.extend(region.sources());
             continue;
         }
         if selectors.contains_key(&out)
