@@ -1,5 +1,8 @@
 //! Actual GGUF frontend/task and canonical declared state, Native CPU only.
 #[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
+#[allow(dead_code)]
 mod fixture {
     include!("support/qwen4exp_fixture.rs");
 
@@ -168,6 +171,7 @@ fn run_with_qsa_profiles(
             fixed_sparse_qsa,
         )
         .unwrap();
+    quality::assert_clean(&built.graph);
     let built = runtime_cache::apply(built, cache_dtype);
     // This fixture's third group first completes at token six.
     let fixed_qsa = prefer_fixed_qsa && context_limit.is_some_and(|limit| limit <= 5);
@@ -696,6 +700,7 @@ fn contiguous_fixed_graphs_fit_without_an_inline_slot_array() {
         assert_eq!(long.max_sequence_length, 4096);
         assert_eq!(short.graph.num_nodes(), long.graph.num_nodes());
         for graph in [&short.graph, &long.graph] {
+            quality::assert_clean(graph);
             let nodes = graph.nodes();
             let read = nodes.values().find(|n| n.op_type == "Attention").unwrap();
             assert_eq!(read.inputs()[3..6], [None; 3]);
@@ -785,6 +790,7 @@ fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_trac
                 },
             )
             .unwrap();
+        quality::assert_clean(&built.graph);
         let abi = built.decoder_abi();
         let session = InferenceSession::builder()
             .model_graph_with_keyed_weights(

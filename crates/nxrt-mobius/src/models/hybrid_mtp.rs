@@ -138,25 +138,7 @@ impl HybridMtpTask {
         };
 
         let binding = IndexedBinding::declare(&mut graph, "mtp.0", 0, g, context, profile)?;
-        let state = binding.state(|| {
-            // Dense all-groups-visible QSA carries no pooled/tail feedback.
-            let mut op = graph.ops();
-            let pooled = crate::nn::zeros(
-                &mut op,
-                Input::Ints(&[1, 1, g.index_width as i64]),
-                DataType::Float32,
-            )?;
-            let tail = crate::nn::zeros(
-                &mut op,
-                Input::Ints(&[
-                    1,
-                    g.compression as i64,
-                    (g.index_width + 2 * g.rope_width) as i64,
-                ]),
-                DataType::Float32,
-            )?;
-            Ok((pooled, tail))
-        })?;
+        let state = binding.state();
 
         let mut op = graph.ops();
         // RoPE cos/sin from position_ids
@@ -187,46 +169,14 @@ impl HybridMtpTask {
         let cos = op.unary("Cos", &angle)?;
         let sin = op.unary("Sin", &angle)?;
 
-        // Boundary counts for QSA compression / attention mask
-        let shape = op.shape(&ids)?;
-        let length = op.onnx(
-            "Gather",
-            &[(&shape).into(), Input::I64(1)],
-            &[("axis", Attribute::Int(0))],
+        let queries = profile.queries(
+            &mut op,
+            context,
+            &ids,
+            &positions,
+            Some(&state.cache.operands()[0]),
+            None,
         )?;
-        let start = if fixed_kv {
-            let start = op.onnx(
-                "Gather",
-                &[(&positions).into(), Input::I64(0)],
-                &[("axis", Attribute::Int(1))],
-            )?;
-            op.onnx("Squeeze", &[(&start).into(), Input::Ints(&[0])], &[])?
-        } else {
-            let key_shape = op.shape(&state.cache.operands()[0])?;
-            op.onnx(
-                "Gather",
-                &[(&key_shape).into(), Input::I64(2)],
-                &[("axis", Attribute::Int(0))],
-            )?
-        };
-        let total = op.add(&start, &length)?;
-        let counts = if fixed_kv {
-            let extent = op.onnx("Add", &[(&length).into(), Input::I64(1)], &[])?;
-            let local = op.onnx(
-                "Range",
-                &[Input::I64(0), (&extent).into(), Input::I64(1)],
-                &[],
-            )?;
-            op.add(&local, &start)?
-        } else {
-            let end = op.onnx("Add", &[(&total).into(), Input::I64(1)], &[])?;
-            op.onnx(
-                "Range",
-                &[(&start).into(), (&end).into(), Input::I64(1)],
-                &[],
-            )?
-        };
-        let counts = op.onnx("Unsqueeze", &[(&counts).into(), Input::Ints(&[0])], &[])?;
 
         // MTP input fusion: [enorm(tok_embd) ; hnorm(hidden_states)_s] -> eh_proj per stream
         let tok_embd = read_parameter_rows(&mut op, &block.embedding, &ids, DataType::Float32)?;
@@ -253,9 +203,8 @@ impl HybridMtpTask {
             res_hc,
             &cos,
             &sin,
-            &counts,
+            &queries,
             state,
-            Some((context, &total)),
             fixed_kv.then_some(&positions),
         )?;
 

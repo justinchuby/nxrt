@@ -202,8 +202,7 @@ impl IndexedMixer {
             &[(&right).into(), (&left).into()],
             &[("axis", Attribute::Int(-1))],
         )?;
-        let cos = op.onnx("Unsqueeze", &[cos.into(), Input::Ints(&[2])], &[])?;
-        let sin = op.onnx("Unsqueeze", &[sin.into(), Input::Ints(&[2])], &[])?;
+        let (cos, sin) = op.rotary_head_views(cos, sin)?;
         let a = op.mul(&rotating, &cos)?;
         let b = op.mul(&rotated, &sin)?;
         let rotary = op.add(&a, &b)?;
@@ -224,11 +223,10 @@ impl IndexedMixer {
         hidden: Value,
         cos: &Value,
         sin: &Value,
-        counts: &Value,
+        layout: &QueryLayout,
         state: IndexedLayerState,
-        contiguous_context: Option<(usize, &Value)>,
         fixed: Option<&mut FixedRows<'_>>,
-    ) -> Result<(Value, IndexedLayerState, Option<IndexedDiagnostics>)> {
+    ) -> Result<IndexedStep> {
         let projected = self.query_gate.forward(op, hidden.clone())?;
         let query = self.query_norm.forward(op, projected.query)?;
         let key = self.key.forward(op, hidden.clone())?;
@@ -247,8 +245,9 @@ impl IndexedMixer {
         let query = op.reshape_to(&query, &[0, 0, self.query_width as i64])?;
         let key = op.reshape_to(&key, &[0, 0, self.kv_width as i64])?;
         let value = self.value.forward(op, hidden.clone())?;
-        let (context, state, diagnostics) = if contiguous_context
-            .is_some_and(|(capacity, _)| self.attention.all_groups_visible(capacity))
+        let (context, state, diagnostics, raw) = if let QueryLayout::FixedDense { capacity } =
+            layout
+            && self.attention.all_groups_visible(*capacity)
             && let Some(rows) = fixed
         {
             // A right-padded chunk still writes U physical rows. Earlier
@@ -278,8 +277,17 @@ impl IndexedMixer {
                     ..state
                 },
                 None,
+                None,
             )
         } else {
+            let QueryLayout::Indexed { counts, contiguous } = layout else {
+                return Err(invalid(
+                    "fixed dense attention requires fixed rows and an all-visible context",
+                ));
+            };
+            let index = state
+                .index
+                .ok_or_else(|| invalid("indexed attention requires pool and tail feedback"))?;
             let attention = self.attention.forward_with_context(
                 op,
                 IndexerStepInputs {
@@ -287,35 +295,41 @@ impl IndexedMixer {
                     cos: cos.clone(),
                     sin: sin.clone(),
                     boundary_counts: counts.clone(),
-                    tail: state.index.tail,
-                    pooled_keys: state.index.pool,
+                    tail: index.tail,
+                    pooled_keys: index.pool,
                 },
                 [&query, &key, &value],
                 state.cache,
-                contiguous_context,
+                contiguous.as_ref().map(|(capacity, end)| (*capacity, end)),
                 fixed.map(|rows| rows.ids),
             )?;
             (
                 attention.context,
                 IndexedLayerState {
                     cache: attention.cache,
-                    index: attention.index,
+                    index: Some(attention.index),
                 },
-                Some(IndexedDiagnostics {
-                    physical_indices: attention.physical_indices,
-                    visibility: attention.visibility,
+                attention.selection.map(|selection| IndexedDiagnostics {
+                    physical_indices: selection.physical_indices,
+                    visibility: selection.visibility,
                     raw_groups: attention.indexer_raw_groups,
-                    raw_states: attention.indexer_raw_states,
-                    query_counts: attention.query_counts,
-                    sequence_starts: attention.sequence_starts,
+                    raw_states: attention.indexer_raw_states.clone(),
+                    query_counts: selection.query_counts,
+                    sequence_starts: selection.sequence_starts,
                 }),
+                Some(attention.indexer_raw_states),
             )
         };
         let gate = op.reshape_to(&projected.gate, &[0, 0, self.query_width as i64])?;
         let gate = op.unary("Sigmoid", &gate)?;
         let gated = op.mul(&context, &gate)?;
         let output = self.output.forward(op, gated)?;
-        Ok((output, state, diagnostics))
+        Ok(IndexedStep {
+            output,
+            state,
+            diagnostics,
+            raw,
+        })
     }
 }
 /// Construction seals matching config and module; callers cannot pair a module
@@ -323,6 +337,13 @@ impl IndexedMixer {
 pub struct HybridMixer {
     inner: Mixer,
 }
+struct IndexedStep {
+    output: Value,
+    state: IndexedLayerState,
+    diagnostics: Option<IndexedDiagnostics>,
+    raw: Option<Value>,
+}
+
 enum Mixer {
     GatedDelta {
         module: Box<GatedDeltaMixer>,
@@ -367,7 +388,7 @@ pub struct IndexedState {
 }
 pub(super) struct IndexedLayerState {
     pub(super) cache: IndexedAttentionCache,
-    pub(super) index: QsaIndexHistory,
+    pub(super) index: Option<QsaIndexHistory>,
 }
 
 pub enum MixerState<I = IndexedState> {
@@ -500,25 +521,23 @@ impl HybridLayer {
         hyper: Value,
         cos: &Value,
         sin: &Value,
-        boundary_counts: &Value,
+        boundary_counts: &QueryLayout,
         state: IndexedLayerState,
-        contiguous_context: Option<(usize, &Value)>,
         fixed_positions: Option<&Value>,
     ) -> Result<(Value, IndexedLayerState)> {
         let residual = self.attention_residual.forward(op, hyper)?;
         let (mixed, next_state) = match &self.mixer.inner {
             Mixer::Indexed(module) => {
-                let (output, next, _) = module.forward(
+                let step = module.forward(
                     op,
                     residual.mixed,
                     cos,
                     sin,
                     boundary_counts,
                     state,
-                    contiguous_context,
                     fixed_positions.map(FixedRows::new).as_mut(),
                 )?;
-                (output, next)
+                (step.output, step.state)
             }
             _ => {
                 return Err(invalid(
@@ -539,14 +558,26 @@ pub struct HybridBackbone {
     layers: Vec<HybridLayer>,
     head: StreamMixer,
 }
-pub struct HybridInputs<I = IndexedState> {
+/// A dense fixed bank reads its prefix from the actual positions. Only an
+/// indexed bank needs the compression boundaries and logical end coordinate.
+pub(super) enum QueryLayout {
+    FixedDense {
+        capacity: usize,
+    },
+    Indexed {
+        counts: Value,
+        contiguous: Option<(usize, Value)>,
+    },
+}
+
+pub struct HybridInputs<I = IndexedState, B = Value> {
     /// True text IDs, not physical-position placeholders.
     pub token_ids: Value,
     /// Actual shared mRoPE producer outputs [B or1,S,R].
     pub cos: Value,
     pub sin: Value,
     /// Actual full compression-mask boundaries, never RoPE positions.
-    pub boundary_counts: Value,
+    pub boundary_counts: B,
     pub states: Vec<HybridLayerState<I>>,
 }
 pub struct HybridOutputs<I = IndexedState> {
@@ -650,20 +681,21 @@ impl HybridBackbone {
     fn validate(
         &self,
         op: &OpBuilder<'_>,
-        input: &HybridInputs<IndexedLayerState>,
-        _fixed_cache: bool,
+        input: &HybridInputs<IndexedLayerState, QueryLayout>,
+        fixed_cache: bool,
     ) -> Result<()> {
         if input.states.len() != self.layers.len() {
             return Err(invalid("state vector must match every actual layer"));
         }
         // Complete origin census precedes even the first input-dependent node.
-        for v in [
-            &input.token_ids,
-            &input.cos,
-            &input.sin,
-            &input.boundary_counts,
-        ] {
+        for v in [&input.token_ids, &input.cos, &input.sin] {
             op.type_info(v)?;
+        }
+        if let QueryLayout::Indexed { counts, contiguous } = &input.boundary_counts {
+            op.type_info(counts)?;
+            if let Some((_, end)) = contiguous {
+                op.type_info(end)?;
+            }
         }
         for state in &input.states {
             match &state.mixer {
@@ -674,8 +706,11 @@ impl HybridBackbone {
                 }
                 MixerState::Indexed(s) => {
                     let [key, value] = s.cache.operands();
-                    for v in [key, value, s.index.pool.value(), s.index.tail.value()] {
-                        op.type_info(v)?;
+                    op.type_info(key)?;
+                    op.type_info(value)?;
+                    if let Some(index) = &s.index {
+                        op.type_info(index.pool.value())?;
+                        op.type_info(index.tail.value())?;
                     }
                 }
             }
@@ -744,26 +779,30 @@ impl HybridBackbone {
                     let [key, value] = state.cache.operands();
                     tensor(key, DataType::Float32, 4, Some(c.head_width as i64))?;
                     tensor(value, DataType::Float32, 4, Some(c.head_width as i64))?;
-                    tensor(
-                        state.index.pool.value(),
-                        DataType::Float32,
-                        3,
-                        Some(c.indexer.head_width as i64),
-                    )?;
-                    tensor(
-                        state.index.tail.value(),
-                        DataType::Float32,
-                        3,
-                        Some((c.indexer.head_width + 2 * c.rotary_width) as i64),
-                    )?;
                     let key = op.type_info(key)?.expect("validated");
                     let value = op.type_info(value)?.expect("validated");
-                    let tail = op.type_info(state.index.tail.value())?.expect("validated");
                     if key.shape != value.shape
                         || key.shape[1].as_const() != Some(c.kv_heads as i64)
-                        || tail.shape[1].as_const() != Some(c.indexer.group_size as i64)
                     {
-                        return Err(invalid("indexed actual K/V or raw-tail geometry disagrees"));
+                        return Err(invalid("indexed actual K/V geometry disagrees"));
+                    }
+                    if let Some(index) = &state.index {
+                        tensor(
+                            index.pool.value(),
+                            DataType::Float32,
+                            3,
+                            Some(c.indexer.head_width as i64),
+                        )?;
+                        tensor(
+                            index.tail.value(),
+                            DataType::Float32,
+                            3,
+                            Some((c.indexer.head_width + 2 * c.rotary_width) as i64),
+                        )?;
+                        let tail = op.type_info(index.tail.value())?.expect("validated");
+                        if tail.shape[1].as_const() != Some(c.indexer.group_size as i64) {
+                            return Err(invalid("indexed raw-tail geometry disagrees"));
+                        }
                     }
                     for position in [&input.cos, &input.sin] {
                         let ty = op
@@ -780,38 +819,59 @@ impl HybridBackbone {
                             ));
                         }
                     }
-                    let counts = op
-                        .type_info(&input.boundary_counts)?
-                        .ok_or_else(|| invalid("compression boundaries require actual type"))?;
-                    match c.indexer.count_layout {
-                        crate::nn::CompressionCountLayout::Batched
-                            if counts.dtype == DataType::Int64
-                                && counts.rank() == 2
-                                && counts.shape[0] == ids.shape[0] =>
-                        {
-                            if let (Some(l), Some(s)) =
-                                (counts.shape[1].as_const(), ids.shape[1].as_const())
-                                && l <= s
+                    match &input.boundary_counts {
+                        QueryLayout::FixedDense { capacity } => {
+                            if state.index.is_some()
+                                || !fixed_cache
+                                || !module.attention.all_groups_visible(*capacity)
                             {
-                                return Err(invalid("full boundaries require S+1 entries"));
+                                return Err(invalid(
+                                    "omitting compression boundaries requires a fixed all-visible bank",
+                                ));
                             }
                         }
-                        crate::nn::CompressionCountLayout::Packed
-                            if counts.dtype == DataType::Int64
-                                && counts.rank() == 1
-                                && ids.shape[0].as_const() == Some(1) =>
-                        {
-                            if let (Some(l), Some(s)) =
-                                (counts.shape[0].as_const(), ids.shape[1].as_const())
-                                && l <= s
-                            {
-                                return Err(invalid("packed full boundaries require S+1 entries"));
+                        QueryLayout::Indexed { counts, .. } => {
+                            if state.index.is_none() {
+                                return Err(invalid(
+                                    "indexed layout requires pool and tail histories",
+                                ));
                             }
-                        }
-                        _ => {
-                            return Err(invalid(
-                                "actual compression boundary layout disagrees with indexer",
-                            ));
+                            let counts = op.type_info(counts)?.ok_or_else(|| {
+                                invalid("compression boundaries require actual type")
+                            })?;
+                            match c.indexer.count_layout {
+                                crate::nn::CompressionCountLayout::Batched
+                                    if counts.dtype == DataType::Int64
+                                        && counts.rank() == 2
+                                        && counts.shape[0] == ids.shape[0] =>
+                                {
+                                    if let (Some(l), Some(s)) =
+                                        (counts.shape[1].as_const(), ids.shape[1].as_const())
+                                        && l <= s
+                                    {
+                                        return Err(invalid("full boundaries require S+1 entries"));
+                                    }
+                                }
+                                crate::nn::CompressionCountLayout::Packed
+                                    if counts.dtype == DataType::Int64
+                                        && counts.rank() == 1
+                                        && ids.shape[0].as_const() == Some(1) =>
+                                {
+                                    if let (Some(l), Some(s)) =
+                                        (counts.shape[0].as_const(), ids.shape[1].as_const())
+                                        && l <= s
+                                    {
+                                        return Err(invalid(
+                                            "packed full boundaries require S+1 entries",
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    return Err(invalid(
+                                        "actual compression boundary layout disagrees with indexer",
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -844,19 +904,21 @@ impl Module for HybridBackbone {
                 token_ids: input.token_ids,
                 cos: input.cos,
                 sin: input.sin,
-                boundary_counts: input.boundary_counts,
+                boundary_counts: QueryLayout::Indexed {
+                    counts: input.boundary_counts,
+                    contiguous: None,
+                },
                 states: input
                     .states
                     .into_iter()
                     .map(|layer| {
                         layer.map_index(|state| IndexedLayerState {
                             cache: state.cache,
-                            index: QsaIndexHistory::external(state.pooled_keys, state.tail),
+                            index: Some(QsaIndexHistory::external(state.pooled_keys, state.tail)),
                         })
                     })
                     .collect(),
             },
-            None,
             None,
             None,
             None,
@@ -871,10 +933,14 @@ impl Module for HybridBackbone {
                 .states
                 .into_iter()
                 .map(|layer| {
-                    layer.map_index(|state| IndexedState {
-                        cache: state.cache,
-                        pooled_keys: state.index.pool.value().clone(),
-                        tail: state.index.tail.value().clone(),
+                    layer.map_index(|state| {
+                        // Public HybridInputs always supply an indexed layout.
+                        let index = state.index.expect("validated indexed layout");
+                        IndexedState {
+                            cache: state.cache,
+                            pooled_keys: index.pool.value().clone(),
+                            tail: index.tail.value().clone(),
+                        }
                     })
                 })
                 .collect(),
@@ -903,8 +969,7 @@ impl HybridBackbone {
     pub(super) fn forward_with_options(
         &self,
         op: &mut OpBuilder<'_>,
-        input: HybridInputs<IndexedLayerState>,
-        contiguous_context: Option<(usize, &Value)>,
+        input: HybridInputs<IndexedLayerState, QueryLayout>,
         fixed_positions: Option<&Value>,
         valid_tokens: Option<&Value>,
         valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
@@ -1008,7 +1073,7 @@ impl HybridBackbone {
                             )
                         }
                         (Mixer::Indexed(module), MixerState::Indexed(state)) => {
-                            let (output, state, diagnostic) = op.with_scope("self_attn", |op| {
+                            let step = op.with_scope("self_attn", |op| {
                                 module.forward(
                                     op,
                                     residual.mixed,
@@ -1016,19 +1081,18 @@ impl HybridBackbone {
                                     &input.sin,
                                     &input.boundary_counts,
                                     state,
-                                    contiguous_context,
                                     fixed.as_mut(),
                                 )
                             })?;
                             let tail_in = if record_verify_trajectories {
-                                diagnostic.as_ref().map(|d| d.raw_states.clone())
+                                step.raw
                             } else {
                                 None
                             };
                             (
-                                output,
-                                MixerState::Indexed(state),
-                                diagnostic.map(HybridDiagnostics::Indexed),
+                                step.output,
+                                MixerState::Indexed(step.state),
+                                step.diagnostics.map(HybridDiagnostics::Indexed),
                                 None,
                                 None,
                                 tail_in,

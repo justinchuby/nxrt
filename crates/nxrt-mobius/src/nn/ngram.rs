@@ -172,11 +172,6 @@ impl NGramLookup {
             &[("axis", Attribute::Int(1))],
         )?;
         let query_shape = op.shape(&input.token_ids)?;
-        let history_shape = op.shape(&input.past_tokens)?;
-        let present_tokens = slice_tokens(op, &history, -context, i64::MAX)?;
-        // The source history has exactly context entries, so its trailing
-        // context rows retain the original history geometry for every chunk.
-        let present_tokens = op.reshape(&present_tokens, &history_shape)?;
         let mut shifts = vec![input.token_ids.clone()];
         let mut valid: Option<Value> = None;
         for shift in 1..self.size {
@@ -261,21 +256,20 @@ impl NGramLookup {
         };
         let embeddings = op.reshape_to(&rows, &[0, 0, -1])?;
         let present_tokens = if let Some(valid) = valid_tokens {
-            let combined = op.onnx(
-                "Concat",
-                &[(&input.past_tokens).into(), (&input.token_ids).into()],
-                &[("axis", Attribute::Int(1))],
-            )?;
             let offsets: Vec<i64> = (0..context).collect();
             let indices = op.onnx("Add", &[valid.into(), Input::Ints(&offsets)], &[])?;
             let indices = op.onnx("Unsqueeze", &[(&indices).into(), Input::Ints(&[0])], &[])?;
             op.onnx(
                 "GatherElements",
-                &[(&combined).into(), (&indices).into()],
+                &[(&history).into(), (&indices).into()],
                 &[("axis", Attribute::Int(1))],
             )?
         } else {
-            present_tokens
+            let history_shape = op.shape(&input.past_tokens)?;
+            let present_tokens = slice_tokens(op, &history, -context, i64::MAX)?;
+            // The source history has exactly context entries, so its trailing
+            // context rows retain the original history geometry for every chunk.
+            op.reshape(&present_tokens, &history_shape)?
         };
         Ok(NGramOutputs {
             embeddings,
