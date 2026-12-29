@@ -516,6 +516,8 @@ fn flat_float_filter_shares_input_across_complete_channel_tiles() {
         )
         .unwrap();
         assert_eq!(p.workgroup.unwrap().0, [128 * height * 2, 1, oc / tile]);
+        assert!(p.code.contains("int tile = 0;"));
+        assert!(p.code.contains("for (int fy = ch / 16; fy < 3; fy += 2)"));
         assert!(
             p.code
                 .contains(&format!("matmul2d_descriptor({tile}, 32, 144,"))
@@ -852,6 +854,15 @@ fn tensor_convolution_pads_partial_spatial_tiles_but_requires_complete_channels(
                     assert!(program.direct);
                     let tiles = batch * ((h * ((w + 7) / 8) + 3) / 4);
                     let pixels = if tiles % 2 == 0 { 64 } else { 32 };
+                    // Four SIMD groups must write each (tile, filter row)
+                    // exactly once even for a single, partly padded tile.
+                    let (tile, rows) = if pixels == 32 {
+                        ("int tile = 0;", "for (int fy = ch / 16; fy < 3; fy += 2)")
+                    } else {
+                        ("int tile = ch / 16;", "for (int fy = 0; fy < 3; fy += 1)")
+                    };
+                    assert!(program.code.contains(tile));
+                    assert!(program.code.contains(rows));
                     // Each row contributes a whole number of eight-pixel
                     // fragments. Only the last group rounds up across batches.
                     let padded_width = (w + 7) / 8 * 8;
@@ -1731,6 +1742,13 @@ MAIN_FUNCTION($0) {{
                 store(1),
             )
         };
+        // Each half workgroup stages 16 channels by 32 pixels. With
+        // one tile, split the three filter rows between the halves.
+        let (tile, first_row, row_step) = if tiles_per_group == 1 {
+            ("0", "ch / 16", 2)
+        } else {
+            ("ch / 16", "0", 1)
+        };
         let pixels = 32 * tiles_per_group;
         let slices = 8 * tiles_per_group;
         let code = format!(
@@ -1756,11 +1774,11 @@ MAIN_FUNCTION($0) {{
     if (acc.is_valid_element(i)) acc[i] = 0.0f;
   }}
   for (int ic0 = 0; ic0 < {ic}; ic0 += 16) {{
-    // Each half of the workgroup covers 16 channels by 32 pixels.
     int channel = ch % 16;
-    for (int tile = ch / 16; tile < {tiles_per_group}; tile += 2) {{
+    {{
+      int tile = {tile};
       #pragma unroll
-      for (int fy = 0; fy < 3; ++fy) {{
+      for (int fy = {first_row}; fy < 3; fy += {row_step}) {{
         int b = batch_id[tile], s0 = slice[tile];
         int col = 8 * tile + 2 * sub;
         int iy = row[tile] + fy - 1;
