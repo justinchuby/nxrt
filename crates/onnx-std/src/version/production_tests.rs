@@ -300,6 +300,13 @@ fn reshape4_materializes_initializer_and_legacy_ir_input() {
     let y = output(&mut graph, "y", DataType::Float32, &[3, 2]);
     let id = node(&mut graph, "reshape", "Reshape", &[Some(x)], &[y]);
     attr(&mut graph, id, "shape", Attribute::Ints(vec![3, 2]));
+    let private = crate::pipeline::current_opset(&graph)
+        .unwrap()
+        .unwrap()
+        .graph;
+    assert_eq!(private.ir_version, Some(nxrt_loader::DEFAULT_IR_VERSION));
+    assert_eq!(private.inputs(), &[x]);
+    assert_eq!(graph.ir_version, Some(3));
     let report = VersionConverter::new()
         .convert_graph(&mut graph, 29)
         .unwrap();
