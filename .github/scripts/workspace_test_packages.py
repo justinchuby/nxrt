@@ -104,6 +104,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Heavy CI gate",
         "Miri unsafe-crate soundness",
     ),
+    "mobile-sdk.yml": ("kotlin", "swift"),
     "mobius-producer-conformance.yml": (
         "Mobius metadata packages (signal)",
     ),
@@ -228,6 +229,7 @@ PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     "fuzz.yml": {},
     "hostlock.yml": {},
     "miri.yml": {"Miri unsafe-crate soundness": frozenset({_HEAVY_GUARD})},
+    "mobile-sdk.yml": {},
     "runtime-conformance.yml": {
         "contracts": frozenset({_HEAVY_GUARD}),
         "sanitizer": frozenset({_NOT_PULL_REQUEST}),
@@ -548,6 +550,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-kv",
         "nxrt-metadata",
         "nxrt-mobius",
+        "nxrt-mobile-capi",
         "nxrt-model-io",
         "nxrt-ort",
         "nxrt-preprocess",

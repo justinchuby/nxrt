@@ -1,0 +1,19 @@
+[package]
+name = "nxrt-mobile-capi"
+description = "Single native link for NXRT mobile SDK configurations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+sdk = ["nxrt-capi/package", "nxrt-capi/text", "nxrt-capi/hub"]
+genai = ["sdk", "dep:nxrt-genai-capi"]
+
+[dependencies]
+nxrt-capi = { workspace = true }
+nxrt-genai-capi = { workspace = true, optional = true }
+
+[lints]
+workspace = true

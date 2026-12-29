@@ -3,8 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-./build-xcframework.sh --release
-out="$PWD/Artifacts/release"
+suffix=""
+case "${1:-}" in
+    --genai) suffix=-genai ;;
+    "") ;;
+    *) echo "Usage: $0 [--genai]" >&2; exit 2 ;;
+esac
+./build-xcframework.sh --release "$@"
+out="$PWD/Artifacts/release$suffix"
 mkdir -p "$out"
 work=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -12,13 +18,18 @@ mkdir -p "$work/sdk/apple/Artifacts" "$work/sdk/native" "$work/sdk/catalog"
 cp ../../LICENSE "$work/sdk/"
 cp ../native/{relu,history,accumulator,external}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage "$work/sdk/native/"
+if [[ $suffix == -genai ]]; then
+    cp ../native/generation.nxrtpackage "$work/sdk/native/"
+    mkdir "$work/sdk/native/tiny-llm"
+    cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/sdk/native/tiny-llm/"
+fi
 cp ../catalog/mnist.json "$work/sdk/catalog/"
 cp -R Package.swift Sources Tests "$work/sdk/apple/"
 cp -R Artifacts/CNXRT.xcframework "$work/sdk/apple/Artifacts/"
 (
     cd "$work"
-    ditto -c -k --norsrc --keepParent sdk "nxrt-swift-$version.zip"
-    ditto -c -k --norsrc --keepParent sdk/apple/Artifacts/CNXRT.xcframework "CNXRT-$version.zip"
+    ditto -c -k --norsrc --keepParent sdk "nxrt-swift$suffix-$version.zip"
+    ditto -c -k --norsrc --keepParent sdk/apple/Artifacts/CNXRT.xcframework "CNXRT$suffix-$version.zip"
     for archive in *.zip; do
         printf '%s  %s\n' "$(swift package compute-checksum "$archive")" "$archive"
     done > SHA256SUMS
