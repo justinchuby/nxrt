@@ -183,24 +183,174 @@ fn compact_padding_skips_only_fully_hidden_pages_and_rechecks_every_read() -> an
             assert_eq!(reader.read(&batch)?.1, ReplicaWrites::default());
         }
     }
-    // A causal sibling still positions the queries in the original time axis.
-    let causal = KvVisibility {
-        causal: true,
-        ..Default::default()
+    Ok(())
+}
+
+#[test]
+fn compact_windows_intersect_each_query_before_counting_pages() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=49 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let layout = |pages| ReplicaLayout {
+        blocks: pages,
+        blocks_per_sequence: pages,
+        queries: 2,
+        batch: 1,
     };
-    let mixed = bank(Score::Padding, Some(2), &[KvVisibility::default(), causal])?;
-    let mut reader = boundary_reader(&store, None, small, mixed, 4096)?;
-    let masks = [("keep", KvRowMask::padding(&[0; 49]))];
-    let err = reader
+    let window = KvVisibility {
+        causal: true,
+        left: Some(16),
+        right: None,
+    };
+    let plan = || bank(Score::Bias, Some(2), &[window]);
+    let mut narrow = boundary_reader(&store, None, layout(2), plan()?, 4096)?;
+    let mut full = boundary_reader(&store, None, layout(4), plan()?, 4096)?;
+    // Key 31 is inside query zero's window, but only query one requests
+    // it. Neither actually reads it, so the page at 16 can be skipped.
+    let runs: [&[std::ops::Range<usize>]; 4] = [&[32..33, 47..48], &[31..32, 48..49], &[], &[]];
+    let shape = [1, 2, 2, 49];
+    let mask = nxrt_ir::state::KvRangeMask::new(DataType::Float32, shape, &runs)
+        .map_err(anyhow::Error::msg)?;
+    let mut bias = [f32::NEG_INFINITY; 4 * 49];
+    for key in [32, 47, 49 + 31, 49 + 48] {
+        bias[key] = 0.;
+    }
+    let rows = [("q", &[0.; 8][..])];
+    for value in [KvRowMask::Ranges(mask), KvRowMask::Additive(shape, &bias)] {
+        let masks = [("bias", value)];
+        let batch = [(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )];
+        let (out, writes) = narrow.read(&batch)?;
+        assert_eq!(out, full.read(&batch)?.0);
+        assert_eq!(out.contexts[0][0], [40.5, -40.5, 49., -49., 0., 0., 0., 0.]);
+        assert_eq!(
+            writes.kv_bytes,
+            if matches!(value, KvRowMask::Ranges(_)) {
+                17 * 16
+            } else {
+                0
+            }
+        );
+    }
+    bias[31] = 0.;
+    let masks = [("bias", KvRowMask::Additive(shape, &bias))];
+    let err = narrow
         .read(&[(
             pin.get(),
             KvRowInputs {
-                rows: &q,
+                rows: &rows,
                 masks: &masks,
             },
         )])
         .unwrap_err();
-    assert!(err.to_string().contains("blocks_per_sequence"), "{err:#}");
+    assert!(
+        err.to_string().contains("more than 2 visible pages"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_windows_preserve_query_alignment_or_keep_the_full_lane() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let history = |base: f32| -> anyhow::Result<_> {
+        let head = store.start()?;
+        for i in 1..49 {
+            append(&cpu, &head, base + i as f32)?;
+        }
+        append(&cpu, &head, base + 49.)
+    };
+    let pin = history(0.)?;
+    let other = history(100.)?;
+    let causal = KvVisibility {
+        causal: true,
+        ..Default::default()
+    };
+    let plan = || bank(Score::Padding, Some(2), &[KvVisibility::default(), causal]);
+    let layout = |batch, blocks, columns| ReplicaLayout {
+        batch,
+        queries: 2 * batch,
+        blocks,
+        blocks_per_sequence: columns,
+    };
+    let mut reader = boundary_reader(&store, None, layout(1, 2, 2), plan()?, 4096)?;
+    let mut full = boundary_reader(&store, None, layout(1, 4, 4), plan()?, 4096)?;
+    let rows = [("q", &[0.; 8][..])];
+    let hidden = [("keep", KvRowMask::padding(&[0; 49]))];
+    let empty = [(
+        pin.get(),
+        KvRowInputs {
+            rows: &rows,
+            masks: &hidden,
+        },
+    )];
+    let (zero, writes) = reader.read(&empty)?;
+    assert_eq!(zero, full.read(&empty)?.0);
+    assert_eq!(writes.kv_bytes, 0);
+
+    // Keeping the last page preserves the boundary between the two queries.
+    let runs: [&[std::ops::Range<usize>]; 1] = [&[0..1, 48..49]];
+    let mask = nxrt_ir::state::KvRangeMask::new(DataType::Bool, [1, 1, 1, 49], &runs)
+        .map_err(anyhow::Error::msg)?;
+    let masks = [("keep", KvRowMask::Ranges(mask))];
+    let sparse = (
+        pin.get(),
+        KvRowInputs {
+            rows: &rows,
+            masks: &masks,
+        },
+    );
+    let (out, writes) = reader.read(&[sparse])?;
+    assert_eq!(out, full.read(&[sparse])?.0);
+    assert_eq!(writes.kv_bytes, 17 * 16);
+    assert_eq!(out.contexts[0][0], [25., -25.].repeat(4));
+    assert_eq!(out.contexts[0][1], [1., -1., 25., -25.].repeat(2));
+
+    // If only the first page remains, causal query zero would lose key
+    // 15 even though it is visible in both logical query rows.
+    let mut keep = [0; 49];
+    keep[15] = 1;
+    let tail_gap = [("keep", KvRowMask::padding(&keep))];
+    let shifted = (
+        other.get(),
+        KvRowInputs {
+            rows: &rows,
+            masks: &tail_gap,
+        },
+    );
+    let error = reader.read(&[shifted]).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("blocks_per_sequence") && message.contains("shifts reader 1 query 0"),
+        "{message}"
+    );
+    assert_eq!(reader.read(&[sparse])?.1, ReplicaWrites::default());
+
+    // The table has four columns per lane but the pool has only six
+    // pages. Keep all four for the unsafe lane, compact just its sibling.
+    let expected = full.read(&[shifted])?.0;
+    assert_eq!(expected.contexts[0][1], [116., -116.].repeat(4));
+    let mut batch = boundary_reader(&store, None, layout(2, 6, 4), plan()?, 8192)?;
+    let (both, writes) = batch.read(&[sparse, shifted])?;
+    assert_eq!(writes.pages, 6);
+    assert_eq!(
+        both.contexts,
+        [out.contexts[0].clone(), expected.contexts[0].clone()]
+    );
+    let (swapped, writes) = batch.read(&[shifted, sparse])?;
+    assert_eq!(writes.kv_bytes, 0);
+    assert_eq!(
+        swapped.contexts,
+        [expected.contexts[0].clone(), out.contexts[0].clone()]
+    );
     Ok(())
 }
 

@@ -7852,19 +7852,30 @@ Direct CPU attention intersects each list with the reader's live window
 and visits only the resulting keys. The replica projects visibility into
 its compiled score buffer, whose width still depends on the table.
 
-If ordinary placement
-cannot fit, the reader can skip a page only when **every** reader, head
+If ordinary placement cannot fit, the reader can skip a page only when
+**every** reader, head
 and query row excludes all its live keys. Boolean false and additive
 negative infinity exclude a key. Finite biases, NaNs and positive infinity
 never prove exclusion. Each reader keeps its own valid prefix, mask and
-scores. Shared mask inputs need only the longest live prefix for page
-selection. For range inputs the reader can jump across hidden pages.
+scores. With unrestricted windows, a shared mask needs only the longest
+live prefix for page selection. With windows, intersect each reader's
+mask with its own bounds first. For range inputs the reader can jump across hidden pages.
 Dense inputs still require a scan of the stored rows. Both paths gather
 scores by original key position without expanding broadcast axes first.
 
-Skipping whole pages requires a read-only region with full key-axis masks
-and no causal, window or position-dependent rules. A different mask,
-missing proof or too many visible pages can require a wider table.
+This path requires a read-only region with explicit full key-axis masks.
+Removing an invisible page can still change a causal or sliding window.
+For each query, project the logical window endpoints into the proposed
+table. Independently compute the window the private Attention would apply
+there, preserving the start or aligning the tail to the projected live
+length. Require identical intervals or two empty intervals. This sufficient
+condition can reject some layouts with equivalent masked scores.
+
+If the check fails during a pool retry, keep the original table for that
+lane and try to save pages elsewhere. If the original table was already
+too narrow, reject the call before uploading. The caller can retry with
+a [wider reader](../validation/state-kv/README.md#preserve-causal-and-sliding-windows).
+Position-derived scores and appends retain their ordinary placement.
 See [per-head and per-query bias at 32K](../validation/state-kv/README.md#fit-a-sparse-additive-bias-in-two-pages).
 Keep the complete
 verifier available and use its own inputs. See the

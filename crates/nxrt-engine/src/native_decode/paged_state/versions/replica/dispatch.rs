@@ -1141,11 +1141,25 @@ impl Projection {
         if (compact || required > capacity)
             && let Some(visible) = score::visible_pages(row, end, page)
         {
+            // A pool retry may still fit by compacting other lanes. Keep
+            // this lane's original projection until its replacement is safe.
+            let candidate = if required <= capacity {
+                self.spans.len()
+            } else {
+                base
+            };
             ensure!(
-                self.fit_pages(visible, base, page, capacity),
+                self.fit_pages(visible, candidate, page, capacity),
                 "paged query {index} needs more than {} visible pages, increase blocks_per_sequence",
                 layout.blocks_per_sequence
             );
+            match score::check_windows(row, ProjectedKeys(&self.spans[candidate..]), index) {
+                Ok(()) => {
+                    self.spans.drain(base..candidate);
+                }
+                Err(_) if candidate > base => self.spans.truncate(candidate),
+                Err(error) => return Err(error),
+            }
         } else {
             ensure!(
                 required <= capacity,

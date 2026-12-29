@@ -14,9 +14,9 @@ use nxrt_ir::{
 use std::{num::NonZeroUsize, ops::Range};
 
 // Inspect score operands only after ordinary placement runs out of space.
-// A missing page changes distances and alignment. Require position-independent
-// reads, then keep the union across all stored head and query rows. A broadcast
-// axis costs one scan, without building a dense mask or a page bitmap.
+// Intersect explicit rows with their logical windows before unioning pages.
+// A broadcast row covers a contiguous union from the first query to the last.
+// The caller must also check the windows on the resulting physical table.
 pub(super) fn visible_pages(
     row: &BoundKvRows<'_>,
     end: usize,
@@ -28,19 +28,20 @@ pub(super) fn visible_pages(
     if region.appends() {
         return None;
     }
+    let mut unrestricted = true;
     for q in readers {
         let shape = match q.score {
             KvScore::Mask(KvRowMask::Boolean(shape, _) | KvRowMask::Additive(shape, _)) => shape,
             KvScore::Mask(KvRowMask::Ranges(mask)) => mask.shape(),
             _ => return None,
         };
-        if shape[3] != length || q.options.visibility != KvVisibility::default() {
+        if shape[3] != length {
             return None;
         }
+        unrestricted &= q.options.visibility == KvVisibility::default();
     }
-    // The same score binding with different live lengths is covered by
-    // the longest prefix. Keep the physical stride for every stored row.
-    if readers.len() > 1 && identical(region.reader_score_sources()) {
+    // Only unwindowed prefixes are necessarily nested.
+    if unrestricted && readers.len() > 1 && identical(region.reader_score_sources()) {
         readers = std::slice::from_ref(readers.iter().max_by_key(|q| q.valid_keys)?);
     }
     let mut start = 0;
@@ -48,38 +49,9 @@ pub(super) fn visible_pages(
         while start < end {
             let stop = end.min(start + page);
             let mut next = end;
-            let visible = readers.iter().any(|q| {
-                let limit = stop.min(q.valid_keys);
-                if start >= limit {
-                    return false;
-                }
-                // Jump directly to the next occupied page for interval
-                // bindings. A dense sibling still needs its next page checked.
-                if let KvScore::Mask(KvRowMask::Ranges(mask)) = q.score {
-                    return mask.rows().iter().any(|row| {
-                        let i = row.partition_point(|r| r.end <= start);
-                        let Some(r) = row.get(i) else { return false };
-                        if r.start < q.valid_keys {
-                            next = next.min(r.start);
-                        }
-                        r.start < limit
-                    });
-                }
-                next = next.min(stop);
-                match q.score {
-                    KvScore::Mask(KvRowMask::Boolean(_, data)) => data
-                        .chunks_exact(length)
-                        .any(|mask| mask[start..limit].contains(&1)),
-                    KvScore::Mask(KvRowMask::Additive(_, data)) => {
-                        data.chunks_exact(length).any(|mask| {
-                            mask[start..limit]
-                                .iter()
-                                .any(|&bias| bias != f32::NEG_INFINITY)
-                        })
-                    }
-                    _ => unreachable!("checked explicit score masks"),
-                }
-            });
+            let visible = readers
+                .iter()
+                .any(|q| page_visible(q, length, start, stop, &mut next));
             if visible {
                 let range = start..stop;
                 start = stop;
@@ -89,6 +61,110 @@ pub(super) fn visible_pages(
         }
         None
     }))
+}
+
+// Inspect each stored head/query row once per candidate page. On a miss,
+// advance to the earliest key that could need another page across all readers.
+fn page_visible(
+    q: &KvQueryRow<'_>,
+    length: usize,
+    start: usize,
+    stop: usize,
+    next: &mut usize,
+) -> bool {
+    if start >= q.valid_keys {
+        return false;
+    }
+    let bounds = |index: usize, rows: usize| {
+        if q.options.visibility == KvVisibility::default() {
+            return start..q.valid_keys;
+        }
+        let (lo, hi) = AttentionWindow::reader_range(q, length, q.count - index % rows);
+        let limit = if rows == 1 && q.count > 1 {
+            AttentionWindow::reader_range(q, length, 1).1
+        } else {
+            hi
+        };
+        start.max(lo)..limit
+    };
+    // Jump to the next candidate key. Dense rows still require
+    // a scan of every page inside their live window.
+    let mut candidate = |keys: Range<usize>| {
+        if keys.is_empty() {
+            return None;
+        }
+        if keys.start >= stop {
+            *next = (*next).min(keys.start);
+            return None;
+        }
+        *next = (*next).min(stop);
+        Some(keys.start..stop.min(keys.end))
+    };
+    match q.score {
+        KvScore::Mask(KvRowMask::Ranges(mask)) => {
+            mask.rows().iter().enumerate().any(|(index, runs)| {
+                let keys = bounds(index, mask.shape()[2]);
+                let i = runs.partition_point(|r| r.end <= keys.start);
+                let Some(run) = runs.get(i) else { return false };
+                candidate(keys.start.max(run.start)..keys.end).is_some()
+            })
+        }
+        KvScore::Mask(KvRowMask::Boolean(shape, data)) => data
+            .chunks_exact(length)
+            .enumerate()
+            .any(|(i, mask)| candidate(bounds(i, shape[2])).is_some_and(|r| mask[r].contains(&1))),
+        KvScore::Mask(KvRowMask::Additive(shape, data)) => {
+            data.chunks_exact(length).enumerate().any(|(i, mask)| {
+                candidate(bounds(i, shape[2]))
+                    .is_some_and(|r| mask[r].iter().any(|&bias| bias != f32::NEG_INFINITY))
+            })
+        }
+        _ => unreachable!("checked explicit score masks"),
+    }
+}
+
+// The private Attention still applies its own causal/window rule. Removing
+// a page may move its origin even when the page was fully masked. Require
+// the two ways of computing each interval to agree before uploading KV.
+pub(super) fn check_windows(
+    row: &BoundKvRows<'_>,
+    keys: super::ProjectedKeys<'_>,
+    lane: usize,
+) -> Result<()> {
+    for (reader, (q, rule)) in row
+        .queries()
+        .iter()
+        .zip(row.region().reader_options())
+        .enumerate()
+    {
+        if q.options.visibility == KvVisibility::default() {
+            continue;
+        }
+        let mut projected = *q;
+        projected.valid_keys = keys.relative(q.valid_keys);
+        projected.query_start = match rule.alignment {
+            KvAlignment::Start => 0,
+            KvAlignment::End | KvAlignment::External(_) => {
+                projected.valid_keys as i64 - q.count as i64
+            }
+            KvAlignment::AfterPast => unreachable!("read-only projection"),
+        };
+        for i in 0..q.count {
+            let remaining = q.count - i;
+            let (lo, hi) = AttentionWindow::reader_range(q, row.read_len(), remaining);
+            let expected = (keys.relative(lo), keys.relative(hi));
+            let actual = AttentionWindow::reader_range(&projected, projected.valid_keys, remaining);
+            ensure!(
+                expected == actual || (expected.0 == expected.1 && actual.0 == actual.1),
+                "skipping masked pages in lane {lane} shifts reader {reader} query {i} from {}..{} to {}..{}, increase blocks_per_sequence to preserve the logical window",
+                expected.0,
+                expected.1,
+                actual.0,
+                actual.1
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]

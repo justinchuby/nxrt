@@ -493,6 +493,94 @@ fn visible_ranges_intersect_windows_and_preserve_the_writer_on_error() -> anyhow
 }
 
 #[test]
+fn compact_windows_check_both_origins_of_a_shared_bias() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=64 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let plan = || {
+        paired_bank(64, true, DataType::Float32, |name, read| {
+            if name == "first" {
+                // Two leading queries with a one-key left window.
+                read.set_inputs(read.inputs()[..4].to_vec());
+            } else {
+                // Causal tail queries aligned to a dynamic nonpad length.
+                read.attributes.remove("left_window_size");
+            }
+        })
+    };
+    let layout = |pages| ReplicaLayout {
+        blocks: pages,
+        blocks_per_sequence: pages,
+        batch: 1,
+        queries: 2,
+    };
+    let mut narrow = boundary_reader(&store, None, layout(2), plan(), 4096)?;
+    let mut full = boundary_reader(&store, None, layout(4), plan(), 4096)?;
+    let rows = [("q", &[0.; 8][..])];
+    let mut bias = [f32::NEG_INFINITY; 64];
+    bias[..2].fill(0.);
+    bias[62..].fill(0.);
+    let runs: [&[std::ops::Range<usize>]; 1] = [&[0..2, 62..64]];
+    let ranges =
+        KvRangeMask::new(DataType::Float32, [1, 1, 1, 64], &runs).map_err(anyhow::Error::msg)?;
+    for n in [64i64, 63, 1, 0, 64] {
+        let length = n.to_le_bytes();
+        let masks = [
+            ("keep", KvRowMask::Additive([1, 1, 1, 64], &bias)),
+            ("a", KvRowMask::ValidLength(&length)),
+        ];
+        let batch = [(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )];
+        let expected = full.read(&batch)?.0;
+        assert_eq!(expected.contexts[0][0], [1., -1., 1.5, -1.5].repeat(2));
+        if n == 64 {
+            assert_eq!(expected.contexts[0][1], [22., -22., 32.5, -32.5].repeat(2));
+        }
+        assert_eq!(narrow.read(&batch)?.0, expected);
+        let sparse = [("keep", KvRowMask::Ranges(ranges)), masks[1]];
+        let (out, writes) = narrow.read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &sparse,
+            },
+        )])?;
+        assert_eq!(out, expected);
+        assert_eq!(writes.kv_bytes, 0);
+    }
+    // Removing the first page would move key 48 to column zero, exposing
+    // it to a query that can only see logical key zero.
+    bias[..2].fill(f32::NEG_INFINITY);
+    bias[48] = 0.;
+    let masks = [
+        ("keep", KvRowMask::Additive([1, 1, 1, 64], &bias)),
+        ("a", KvRowMask::ValidLength(&64i64.to_le_bytes())),
+    ];
+    let batch = [(
+        pin.get(),
+        KvRowInputs {
+            rows: &rows,
+            masks: &masks,
+        },
+    )];
+    let err = narrow.read(&batch).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("shifts reader 0 query 0"),
+        "{err:#}"
+    );
+    assert_eq!(full.read(&batch)?.0.contexts[0][0], [0.; 8]);
+    Ok(())
+}
+
+#[test]
 fn compact_shared_bias_uses_the_longest_live_prefix() -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let head = store.start()?;
