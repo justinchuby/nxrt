@@ -623,12 +623,14 @@ impl PagedKvStore {
             .then(|| region.specialize_reads(query_width, layer.key_width))
             .transpose()
             .map_err(anyhow::Error::msg)?;
-        let heads = region.query_heads();
-        ensure!(
-            heads > 0 && heads.is_multiple_of(layer.num_kv_heads),
-            "cannot group {heads} query heads over {} KV heads, select a compatible replica",
-            layer.num_kv_heads
-        );
+        for reader in region.reader_options() {
+            let heads = reader.query_heads;
+            ensure!(
+                heads > 0 && heads.is_multiple_of(layer.num_kv_heads),
+                "cannot group {heads} query heads over {} KV heads, select a compatible replica",
+                layer.num_kv_heads
+            );
+        }
         let schedule::ReaderPlan {
             layout,
             order,
@@ -1448,7 +1450,6 @@ fn reader_graph(
     } = layout;
     let time = cols * size;
     let kv = layer.num_kv_heads;
-    let heads = schedule.heads(region);
     let mut ports = ReaderPorts {
         outputs: Vec::new(),
         shapes: Vec::new(),
@@ -1512,6 +1513,7 @@ fn reader_graph(
     let mut queries = std::collections::HashMap::new();
     let mut readers = Vec::new();
     for (i, (policy, source)) in policies.iter().zip(region.reader_queries()).enumerate() {
+        let heads = schedule.heads(policy.query_heads);
         // Deduplicate by graph provenance, never by matching runtime values.
         let q = *queries.entry(source).or_insert_with(|| {
             ports.stages.push(match schedule {
@@ -1748,6 +1750,7 @@ fn reader_graph(
         .zip(region.reader_length_sources())
         .enumerate()
     {
+        let heads = schedule.heads(policy.query_heads);
         let mask = match policy.score {
             ScorePort::Shared { reader } => Some(
                 readers[reader]

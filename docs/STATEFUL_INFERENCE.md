@@ -10,6 +10,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
+| Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
@@ -247,6 +248,68 @@ directly. Exposing the computed lengths as an output preserves them
 and can require tensor execution. If binding fails, check K/V order
 and [how the graph computes valid lengths](architecture/STATE_OPERATORS.md#express-full-lengths-in-standard-onnx).
 Use an ordinary tensor session if the state transition cannot be proven.
+
+## Share one history across query head counts
+
+Suppose two Attention nodes read the same prefix. One has two query
+heads and the other has four. Give the cache **two KV heads**. Each
+reader groups its own consecutive query heads over those two heads.
+The graph specifies the query head counts. No metadata or extra copy
+of the cache is needed.
+
+1. In a native graph, pass the same state value to both reads. To
+   include a new token, append once and pass the successor to both.
+   In standard ONNX, feed both nodes from the same K and V edges and
+   [bind the past pair once](#read-a-paged-history-from-onnx-attention).
+2. For FP32 keys of width 2 and values of width 3, use
+   `LayerTensorConfig::with_widths(2, 2, 3)`. Supply Q in head-major
+   order. With one new token and no past, the results are easy to check.
+
+   | Q shape | KV head used by each query head | Context shape |
+   | --- | --- | --- |
+   | `[1,2,1,2]` | 0, 1 | `[1,2,1,3]` |
+   | `[1,4,1,2]` | 0, 0, 1, 1 | `[1,4,1,3]` |
+
+3. For shared padding, connect one Boolean input shaped `[1,1,1,L]`
+   to both readers. Include the new token in `L` if both read the
+   successor. With the direct row API, pass `KvRowMask::padding(&keep)`
+   once, with a byte per key (1 visible, 0 hidden). For different
+   per-head rules, use separate inputs. A two-head mask cannot broadcast
+   to the four-head reader.
+
+Here is the wiring in Mobius. Given a `GraphBuilder` named `g`,
+declare `q` and `q2` as above, `k` as `[1,2,1,2]`, `v` as
+`[1,2,1,3]` and `keep` as the Boolean input from step 3.
+
+```rust
+let past = g.kv_state_input("memory")?;
+let next = past.append(&mut g.ops(), &k, &v)?;
+let first = next.attention(&mut g.ops(), &q, Some(&keep))?;
+let second = next.attention(&mut g.ops(), &q2, Some(&keep))?;
+g.output("first", &first)?;
+g.output("second", &second)?;
+g.kv_state_output("next", &next)?;
+```
+
+Use `next` as the next call's `memory`. For read-only attention,
+call both methods on `past` and omit the append and the state output.
+
+Run both examples from the repository root without a model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=different_query_heads --test_output=all
+```
+
+The [append example](../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch.rs)
+checks the six and twelve output floats, one page write and a retry
+after a bad mask. The [read-only example](../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+uses different query lengths as well. It compares dense execution,
+native paged reads and reloaded ONNX, including one log normalizer per
+query position and head. For paged rows, use static positive query head
+counts divisible by the KV head count. For example, two KV heads cannot
+serve a reader with three query heads.
 
 ## Bind named slots
 

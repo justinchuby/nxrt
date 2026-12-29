@@ -7063,10 +7063,15 @@ logical size of every borrowed key and value row, including repeated
 reads. It excludes COW, storage traffic and explicit export.
 
 At dispatch the caller supplies a compatible sequence, FP32 page store and
-named contiguous rows. Batch, step and query length must be one.
+named contiguous rows. `KvRowRegion::bind` accepts a single row per operand.
+Use `bind_rows` for independent lengths in one batch lane.
 Probe `region.reader_options()` in context output order. Each item
-pairs visibility, scale and softcap with an optional `KvScoreKind` and
-a `log_normalizer` requirement. Each provider context [1,Hq,U,Dv] is
+specifies `query_heads`, visibility, scale, softcap, an optional
+`KvScoreKind` and a `log_normalizer` requirement. At execution read
+`reader.query_heads` and `reader.count` from each `KvQueryRow`.
+Map query head `h` to KV head `h / (reader.query_heads / rows.kv_heads())`.
+An append without readers has an empty iterator.
+Each provider context [1,Hq,U,Dv] is
 immediately followed by its requested normalizer [1,Hq,U,1].
 `BoundKvRows::output_shapes()` defines the order for completion validation.
 Standalone graphs must expose the reduction directly after its context.
@@ -7180,7 +7185,9 @@ a subsequent reader or export may need any position.
 Queries and keys contract over width `Dk`, so the default scale is
 `1 / sqrt(Dk)`. Values determine the output width `Dv`. For example, two
 query heads with `Dk = 2` read four query elements. With `Dv = 3`, each
-reader must return six elements or the private append is discarded.
+such reader must return six elements for one query position. A sibling
+with four query heads must return twelve. A size mismatch discards the
+private append. See the [shared history example](../STATEFUL_INFERENCE.md#share-one-history-across-query-head-counts).
 K and V share the KV head count and token positions. Use
 `LayerTensorConfig::with_widths(kv_heads, Dk, Dv)` for each exported pair.
 Page admission and storage use both row strides and count any quantization
@@ -7421,6 +7428,14 @@ and serial schedules, and inject failure in the second reduction.
                    |                             |
            context [B,H,1,Dv]           context [B,H,4,Dv]
 ```
+
+The diagram uses equal head counts for simplicity. For unequal counts
+the replica builds a joint graph with separate Q and output shapes over
+one table. Budget each reader at its own head count and width. Packing
+or replaying a single reader program requires equal head counts.
+A shared direct mask must broadcast across unequal head counts, so the
+replica stages one mask head even for a symbolic head axis. Generated
+score grids retain their own head and query constraints.
 
 With two histories and these readers, set `queries` to eight. The two
 readers use five actual rows per head per history. Stage one Boolean or

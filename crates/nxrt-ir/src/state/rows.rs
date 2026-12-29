@@ -39,6 +39,7 @@ struct Append {
 }
 
 struct Reader {
+    heads: usize,
     id: ValueId,
     query: String,
     alignment: KvAlignment,
@@ -64,6 +65,8 @@ pub enum KvScoreRows {
 /// Requirements of one reader, including observable reductions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KvReaderOptions {
+    /// Static Hq of this reader. Each Hq must be a multiple of the history's Hkv.
+    pub query_heads: usize,
     pub attention: KvAttentionOptions,
     pub alignment: KvAlignment,
     pub score: Option<KvScoreKind>,
@@ -76,6 +79,8 @@ pub struct KvReaderOptions {
 /// One reader of the observed version. Several readers may share a mask.
 #[derive(Clone, Copy)]
 pub struct KvQueryRow<'a> {
+    /// Group consecutive query heads by query_heads / kv_heads.
+    pub query_heads: usize,
     pub values: &'a [f32],
     /// Query rows per head, independent of the append and other readers.
     pub count: usize,
@@ -102,7 +107,7 @@ pub struct KvRowRegion {
     queries: Vec<Reader>,
     row_inputs: usize,
     mask_inputs: usize,
-    heads: usize,
+    common_heads: Option<usize>,
     fields: Vec<KvRowField>,
     dynamic: bool,
 }
@@ -331,7 +336,6 @@ impl KvRowRegion {
             }
         }
         let mut queries = Vec::with_capacity(readers);
-        let mut heads = None;
         if let Some(pair) = step {
             row_ports.extend(pair);
         }
@@ -360,10 +364,8 @@ impl KvRowRegion {
             let h = g.value(query).tensor_shape()?[1].as_static()?;
             let mask = mask.and_then(|id| prefix_masks.get(&id).copied().unwrap_or(Some(id)));
             let score = ScoreSource::prove(g, &plan, mask, inputs, h)?;
-            if *heads.get_or_insert(h) != h {
-                return None;
-            }
             queries.push(Reader {
+                heads: h,
                 id: query,
                 query: name(query)?,
                 alignment,
@@ -442,10 +444,13 @@ impl KvRowRegion {
             plan,
             past,
             step,
+            common_heads: queries
+                .first()
+                .map(|q| q.heads)
+                .filter(|&h| queries.iter().all(|q| q.heads == h)),
             queries,
             row_inputs: row_ports.len(),
             mask_inputs: mask_ports.len(),
-            heads: heads.unwrap_or(0),
         })
     }
 
@@ -477,10 +482,6 @@ impl KvRowRegion {
     }
     pub fn plan(&self) -> &KvPlan {
         &self.plan
-    }
-    /// Zero for an append without readers. No query shape is bound in that case.
-    pub fn query_heads(&self) -> usize {
-        self.heads
     }
     pub fn readers(&self) -> usize {
         self.queries.len()
@@ -530,14 +531,14 @@ impl KvRowRegion {
             .reader_widths(dynamic)
             .next()
             .ok_or_else(|| error("query specialization needs a reader"))?;
-        if self.reader_widths(dynamic).all(|n| n == first) {
+        if self.common_heads.is_some() && self.reader_widths(dynamic).all(|n| n == first) {
             return Ok(KvRowCounts(plan::RowGeometry::Uniform(first)));
         }
         let axes = self
             .queries
             .iter()
             .zip(self.reader_widths(dynamic))
-            .map(|(r, n)| (r.id, [1, self.heads, n.get(), key_width]))
+            .map(|(r, n)| (r.id, [1, r.heads, n.get(), key_width]))
             .collect();
         Ok(KvRowCounts(plan::RowGeometry::ByOperand(axes)))
     }
@@ -565,6 +566,7 @@ impl KvRowRegion {
     /// complete set, including any reduced score outputs.
     pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {
         self.queries.iter().map(|q| KvReaderOptions {
+            query_heads: q.heads,
             attention: q.options,
             alignment: q.alignment,
             score: q.score.kind(),
@@ -610,7 +612,7 @@ impl KvRowRegion {
             ]);
         }
         let reader = self.queries.iter().find(|r| r.query == name)?;
-        Some([1, self.heads, counts.rows(reader.id)?, history.key_width])
+        Some([1, reader.heads, counts.rows(reader.id)?, history.key_width])
     }
 
     /// Resolve a single row before staging. Each context is followed by
@@ -684,14 +686,30 @@ impl KvRowRegion {
         };
         let past = [key_width, value_width].map(|width| [1, kv_heads, prefix, width]);
         let step = [key_width, value_width].map(|width| [1, kv_heads, appended, width]);
+        // Uniform row counts need not mean uniform query shapes. Keep
+        // the single stack shape for the common case. Specialized reads
+        // already carry their per-operand axes and can borrow them directly.
         let common = counts
             .uniform()
-            .map(|n| [1, self.heads, n.get(), key_width]);
-        let query = |r: &Reader| match &counts.0 {
+            .zip(self.common_heads)
+            .map(|(n, h)| [1, h, n.get(), key_width]);
+        let mixed;
+        let geometry = if let (Some(n), None) = (counts.uniform(), self.common_heads) {
+            mixed = plan::RowGeometry::ByOperand(
+                self.queries
+                    .iter()
+                    .map(|r| (r.id, [1, r.heads, n.get(), key_width]))
+                    .collect(),
+            );
+            &mixed
+        } else {
+            &counts.0
+        };
+        let query = |r: &Reader| match geometry {
             plan::RowGeometry::Uniform(_) => common.as_ref(),
             plan::RowGeometry::ByOperand(axes) => axes
                 .get(&r.id)
-                .filter(|&&[b, h, n, d]| b == 1 && h == self.heads && n > 0 && d == key_width),
+                .filter(|&&[b, h, n, d]| b == 1 && h == r.heads && n > 0 && d == key_width),
         };
         let query_count = |r: &Reader| {
             query(r).map(|axes| axes[2]).ok_or_else(|| {
@@ -721,7 +739,7 @@ impl KvRowRegion {
             }
             for r in self.queries.iter().filter(|r| r.score.uses(name)) {
                 let count = query_count(r)?;
-                mask.check(name, self.heads, count, read_len, || {
+                mask.check(name, r.heads, count, read_len, || {
                     matches!(
                         r.score.kind(),
                         Some(
@@ -872,11 +890,12 @@ impl KvRowRegion {
                         }
                     };
                     let count = query_count(reader)?;
-                    let context_len = self.heads.checked_mul(value_width)
+                    let context_len = reader.heads.checked_mul(value_width)
                         .and_then(|n| n.checked_mul(count))
                         .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
                         .ok_or_else(|| error("FP32 context row exceeds addressable size, reduce head count or value width"))?;
                     Ok(KvQueryRow {
+                        query_heads: reader.heads,
                         count,
                         context_len,
                         valid_keys,
@@ -931,8 +950,8 @@ impl<'a> BoundKvRows<'a> {
     /// FP32 result order shared by the kernel, completion validator and
     /// tensor wiring. The checked context extent bounds both products.
     pub fn output_shapes(&self) -> impl Iterator<Item = [usize; 4]> + '_ {
-        let heads = self.region.query_heads();
         self.queries.iter().flat_map(move |reader| {
+            let heads = reader.query_heads;
             std::iter::once([1, heads, reader.count, self.value_width])
                 .chain(reader.log_normalizer.then_some([1, heads, reader.count, 1]))
         })

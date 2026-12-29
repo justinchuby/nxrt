@@ -64,6 +64,16 @@ fn fixture_with_heads(
     kv_heads: usize,
     query_heads: usize,
 ) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_readers(capacity, value_width, masks, kv_heads, [query_heads; 2])
+}
+
+fn fixture_with_readers(
+    capacity: usize,
+    value_width: usize,
+    masks: [Option<&str>; 2],
+    kv_heads: usize,
+    query_heads: [usize; 2],
+) -> anyhow::Result<nxrt_ir::Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 0,
@@ -89,8 +99,8 @@ fn fixture_with_heads(
             vec![1.into(), h.into(), 1.into(), width.into()],
         )
     };
-    let q = input("q", query_heads, 2)?;
-    let other = input("q2", query_heads, 2)?;
+    let q = input("q", query_heads[0], 2)?;
+    let other = input("q2", query_heads[1], 2)?;
     let k = input("k", kv_heads, 2)?;
     let v = input("v", kv_heads, value_width)?;
     let next = g.ops().kv_append(&past, &k, &v)?;

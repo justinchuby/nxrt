@@ -403,6 +403,69 @@ fn metal_packed_heads_preserve_kv_groups_and_the_binding_limit() -> anyhow::Resu
     packed_heads(Some(metal()?))
 }
 
+#[test]
+fn different_query_heads_share_one_append() -> anyhow::Result<()> {
+    let mut graph = fixture_with_readers(64, 3, [Some("keep"); 2], 2, [2, 4])?;
+    let keep = *graph.inputs().last().unwrap();
+    let mut shape = graph.value(keep).tensor_shape().unwrap().clone();
+    shape[1] = nxrt_ir::Dim::Symbolic(graph.intern_symbol("mask_heads"));
+    graph.value_mut(keep).set_shape(shape);
+    let region = KvRowRegion::probe(&graph, fixture_binding(&graph, 64))
+        .expect("one tensor region with two different GQA ratios");
+    let cache = PagedKvCache::new_with_layer_tensor_configs(
+        16,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3)],
+        8,
+    );
+    let (store, cpu) = bind(cache, graph)?;
+    let rows = [
+        ("q", &[0.; 4][..]),
+        ("q2", &[0.; 8]),
+        ("k", &[0.; 4]),
+        ("v", &[1., 2., 3., 4., 5., 6.]),
+    ];
+    let feed = KvRowInputs {
+        rows: &rows,
+        masks: &[("keep", KvRowMask::padding(&[1]))],
+    };
+    let expected = [
+        vec![1., 2., 3., 4., 5., 6.],
+        vec![1., 2., 3., 1., 2., 3., 4., 5., 6., 4., 5., 6.],
+    ];
+    let head = store.start()?;
+    assert_eq!(
+        cpu.stage(reserve(&head), feed)?.publish()?.contexts,
+        expected
+    );
+    assert_eq!(head.pin()?.get().rows(), 1);
+    let layout = ReplicaLayout {
+        batch: 1,
+        queries: 1,
+        ..LAYOUT
+    };
+    let mut replica = boundary_reader(&store, None, layout, region, 4096)?;
+    assert_eq!(replica.runs_per_batch(), 1);
+    let other = store.start()?;
+    // Two mask heads fit only the first reader. Reject before publishing.
+    let bad = KvRowInputs {
+        masks: &[("keep", KvRowMask::Boolean([1, 2, 1, 1], &[1, 0]))],
+        ..feed
+    };
+    assert!(replica.stage(vec![(reserve(&other), bad)]).is_err());
+    assert_eq!(other.pin()?.get().rows(), 0);
+    let (mut steps, writes) = replica.stage(vec![(reserve(&other), feed)])?;
+    assert_eq!(writes.pages, 1);
+    assert_eq!(steps.pop().unwrap().publish()?.contexts, expected);
+    assert_eq!(other.pin()?.get().rows(), 1);
+    let stats = replica
+        .binding_transfers()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(stats["mask"].host_upload_bytes, 32);
+    assert!(!stats.contains_key("mask1"));
+    Ok(())
+}
+
 fn packed_heads(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
     let cache = PagedKvCache::new_with_layer_tensor_configs(
         16,

@@ -12,10 +12,10 @@ pub(super) enum Schedule {
 }
 
 impl Schedule {
-    pub(super) fn heads(self, region: &KvRowRegion) -> usize {
+    pub(super) fn heads(self, query_heads: usize) -> usize {
         match self {
             Self::Packed { heads, .. } => heads,
-            _ => region.query_heads(),
+            _ => query_heads,
         }
     }
 
@@ -116,22 +116,17 @@ pub(super) fn plan_readers(
         } else {
             layout
         };
-        let heads = region.query_heads();
-        let width = widest.get();
         let capacity = size * layout.blocks_per_sequence;
-        let query_shape = [layout.batch, heads, width, layer.key_width];
-        for shape in [
-            query_shape,
-            [layout.batch, layer.num_kv_heads, capacity, layer.key_width],
-            [
-                layout.batch,
-                layer.num_kv_heads,
-                capacity,
-                layer.value_width,
-            ],
-            [layout.batch, heads, width, layer.value_width],
-            [layout.batch, heads, width, capacity],
-        ] {
+        let histories = [layer.key_width, layer.value_width]
+            .map(|d| [layout.batch, layer.num_kv_heads, capacity, d]);
+        let readers = region
+            .reader_options()
+            .zip(region.reader_widths(widest))
+            .flat_map(|(reader, width)| {
+                [layer.key_width, layer.value_width, capacity]
+                    .map(|d| [layout.batch, reader.query_heads, width.get(), d])
+            });
+        for shape in histories.into_iter().chain(readers) {
             ensure!(
                 nxrt_ir::checked_expected_bytes(DataType::Float32, &shape)
                     .is_some_and(|n| n <= isize::MAX as usize),
@@ -220,8 +215,8 @@ fn select(
                 .key_width
                 .max(layer.value_width)
                 .max(size * layout.blocks_per_sequence);
-            let Some(heads) = region
-                .query_heads()
+            let Some(heads) = first
+                .query_heads
                 .checked_mul(region.readers())
                 .filter(|&h| {
                     nxrt_ir::checked_expected_bytes(
