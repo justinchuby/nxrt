@@ -639,6 +639,10 @@ impl ExecutionProvider for HostDownloadCountingEp {
         self.cpu.sync()
     }
 
+    fn needs_capture_warm_shapes(&self) -> bool {
+        self.fake_device_graph
+    }
+
     fn begin_owned_device_graph_capture(
         &self,
         owner: DeviceGraphOwner,

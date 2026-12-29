@@ -398,6 +398,9 @@ fn decode_plan_memo_is_token_exact_over_128_steps() {
         let seq = 3 + step; // strictly growing sequence length
         let ref_out = decode_memo_run(&mut off, 1, seq);
         let memo_out = decode_memo_run(&mut on, 1, seq);
+        assert!(off.cap().capture_warm_signature.is_none());
+        assert!(off.cap().capture_warm_shapes.is_empty());
+        assert!(on.cap().capture_warm_signature.is_none());
         assert_eq!(
             ref_out, memo_out,
             "decode-plan memo diverged from the reference at step {step} (seq={seq})"
@@ -3927,6 +3930,10 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
         fn sync(&self) -> EpResult<()> {
             self.0.cpu.sync()
         }
+        fn needs_capture_warm_shapes(&self) -> bool {
+            true
+        }
+
         fn begin_owned_device_graph_capture(
             &self,
             owner: DeviceGraphOwner,
@@ -4121,6 +4128,10 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
 
     // Step 1: eager warmup.
     exec.run_with_device_bindings(&[], &mut bindings).unwrap();
+    // This provider uses CPU buffers but records device graphs.
+    assert!(exec.cap().capture_warm_signature.is_some());
+    assert!(!exec.cap().capture_warm_shapes.is_empty());
+    assert_eq!(exec.decode_memo_counts(), (0, 0, 0, 1));
     assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
 
     *state.fail_install.lock().unwrap() = true;

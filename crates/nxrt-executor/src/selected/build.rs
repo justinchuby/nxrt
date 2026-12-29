@@ -1423,6 +1423,7 @@ impl Executor {
             resource_ownership: ExecutorResourceOwnership::BuildTransaction,
             provider_artifacts,
             graph,
+            needs_capture_warm_shapes: ep.needs_capture_warm_shapes(),
             ep,
             fallback_ep,
             child_context,

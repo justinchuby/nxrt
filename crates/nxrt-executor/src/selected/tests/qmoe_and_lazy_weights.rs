@@ -7166,13 +7166,9 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
         &Default::default(),
     )
     .unwrap();
-    // Warm-decode capture-shape seeding is a device-graph-capture concern
-    // (capture-capable EPs only), where the decode-plan memo is disabled by
-    // construction (`device_type() != Cuda` gate). The memo-eligible CPU
-    // eager path deliberately skips recording `capture_warm_shapes` (it never
-    // captures). Disable the now-default-ON memo so this executor records the
-    // warm shapes exactly as a capture-capable EP would at runtime.
-    exec.set_decode_memo_enabled(false);
+    // Exercise the capture consumer with real CPU kernels. The segmented
+    // replay test separately covers negotiation through the provider.
+    exec.needs_capture_warm_shapes = true;
 
     // This test isolates warm-decode SEEDING — the unresolved-shape → resolved
     // transition that seeding is responsible for. The central classifier veto
@@ -7276,5 +7272,14 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
         !mismatched.contains_key(&r),
         "a changed persistent-binding signature must withhold the warm seed"
     );
+
+    let scoped = inputs.map(|(name, value)| {
+        (name, crate::HostTensorRef::new(DataType::Int64, &[], value.as_bytes()).unwrap())
+    });
+    assert!(exec.cap().capture_warm_signature.is_some());
+    exec.run_scoped_host_inputs(&scoped).unwrap();
+    assert!(exec.cap().capture_warm_signature.is_none());
+    exec.run(&inputs).unwrap();
+    assert!(exec.cap().capture_warm_signature.is_some());
 }
 

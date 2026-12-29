@@ -2056,6 +2056,10 @@ impl ExecutionProvider for CudaExecutionProvider {
         unsafe { self.runtime.dtod_async(src_ptr, dst_ptr, bytes) }
     }
 
+    fn needs_capture_warm_shapes(&self) -> bool {
+        true
+    }
+
     fn begin_owned_device_graph_capture(
         &self,
         owner: DeviceGraphOwner,

@@ -72,12 +72,9 @@ pub(crate) struct SlotCaptureState {
     /// threshold) the installed graph's baked device pointers are stale, so the
     /// step falls back to eager and the graph is retired for re-capture.
     pub(super) capture_cf_shapes: FastMap<ValueId, Vec<usize>>,
-    /// Persistent-binding signature the most recent eager warmup ran under (see
-    /// [`ExternalBindings::capture_signature`]). Capture-mode shape seeding only
-    /// trusts the warm just-in-time shapes recorded in [`Executor::buffer_shapes`]
-    /// when a later step presents this exact signature, so any changed pointer
-    /// or capacity withholds the seed instead of baking a stale shape.
-    pub(super) capture_warm_signature: Option<Vec<ExternalCaptureSig>>,
+    /// The exact bindings under which capture_warm_shapes were resolved.
+    /// None also excludes seeding an invocation without any bindings.
+    pub(super) capture_warm_signature: Option<CaptureSignature>,
     /// Every value's concrete just-in-time shape as resolved by the most recent
     /// eager warmup. The data-dependent decode shapes we seed for capture are
     /// JIT-sized on the compute path (which populates `buffers` but not
@@ -85,11 +82,9 @@ pub(crate) struct SlotCaptureState {
     /// snapshotted from the eager run's fully-resolved shape map, not the buffer
     /// bookkeeping.
     pub(super) capture_warm_shapes: FastMap<ValueId, Vec<usize>>,
-    /// The warm decode shapes actually seeded into the most recent capture. After
-    /// the capture pass re-resolves each node's true shape, a divergence here
-    /// means the warm seed was stale for this step, so the graph is retired and
-    /// the caller re-warms/re-captures rather than replaying a stale shape.
-    pub(super) capture_warm_seeded: FastMap<ValueId, Vec<usize>>,
+    /// IDs seeded from capture_warm_shapes. The snapshot remains unchanged
+    /// until eager execution resumes, so divergence needs no second shape map.
+    pub(super) capture_warm_seeded: Vec<ValueId>,
     /// `(domain, op_type)` pairs whose kernel aborted device-graph *recording*
     /// during a capture pass (e.g. it declared `CaptureSupport::Supported` but
     /// issued a stream synchronize, which CUDA rejects mid-capture). Warm-decode
@@ -411,9 +406,10 @@ pub struct Executor {
     /// immutable `(graph, plan)` at executor construction so per-step external
     /// and in-place KV alias bindings resolve in O(1) without graph walks.
     pub(super) input_binding_shape_policies: FastMap<ValueId, InputBindingShapePolicy>,
-    /// F5 Stage 1 — master switch for the steady-state decode-plan memo. Enabled
-    /// by default. Consulted on the top-level CPU
-    /// eager decode path — including the normal persistent-KV-binding case.
+    /// Immutable provider request, independent of the active Host arena and
+    /// whether a particular invocation can reuse its decode plan.
+    pub(super) needs_capture_warm_shapes: bool,
+    /// Allow steady-state shape and view reuse on eligible eager calls.
     pub(super) decode_memo_enabled: bool,
     /// When set (`NXRT_DECODE_MEMO_VERIFY=1`, or always under
     /// `debug_assertions`), every memo replay is asserted equal to a fresh
@@ -439,9 +435,7 @@ pub struct Executor {
     pub(super) decode_memo_primed_count: u64,
     pub(super) decode_memo_rebuilt_count: u64,
     pub(super) decode_memo_replayed_count: u64,
-    /// Steps that routed through the memo path but were structurally ineligible
-    /// (memo OFF, CUDA, nested, or non-eager) — counted only when the master
-    /// switch is on, to make an over-restrictive gate observable.
+    /// Top-level calls skipped by the shape memo while it was enabled.
     pub(super) decode_memo_ineligible_count: u64,
     /// F5 Stage 2 — cached invariant buffer/view plan. Present only after a
     /// successful memo rebuild that found ≥1 fully-invariant pure-view node; it
@@ -1695,7 +1689,7 @@ pub(super) struct DecodePlanMemo {
 /// L-abstracted structural fingerprint of one persistent (device-bound) I/O
 /// binding, for the decode-plan memo replay guard.
 ///
-/// Unlike [`ExternalCaptureSig`] — which is pointer/capacity- and concrete-shape-
+/// Unlike [`CaptureSignature`] — which is pointer/capacity- and concrete-shape-
 /// exact for CUDA capture seeding — this abstracts the growing length symbol `L`
 /// to its symbolic identity by fingerprinting the binding's *declared* (symbolic)
 /// shape (`value_shapes[vid]`, which is graph-static). Two decode steps that
@@ -2032,20 +2026,24 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) has_compact_tails: bool,
 }
 
+/// Filled only from the unique keys in each binding map. Entry order is
+/// immaterial, so checking a capture never needs a sorted temporary copy.
+#[derive(Default)]
+pub(super) struct CaptureSignature(Vec<ExternalCaptureSig>);
+
 /// One persistent (device-bound) I/O binding's identity for capture: its value,
 /// role, dtype, kernel-visible shape, backing device pointer and byte capacity.
 /// The full set forms the *decode binding signature* under which a warm eager
 /// resolution's just-in-time shapes are trusted for capture-mode seeding: a
 /// change to any pointer or shape means the warm geometry may be stale, so the
 /// seed is withheld (nodes stay eager) rather than baked into a captured graph.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct ExternalCaptureSig {
-    pub(super) vid: ValueId,
-    pub(super) is_input: bool,
-    pub(super) dtype: DataType,
-    pub(super) shape: Vec<usize>,
-    pub(super) ptr: usize,
-    pub(super) len: usize,
+struct ExternalCaptureSig {
+    vid: ValueId,
+    is_input: bool,
+    dtype: DataType,
+    shape: Vec<usize>,
+    ptr: usize,
+    len: usize,
 }
 
 /// Retain only port geometry. Neither the executor nor a parked Host arena
@@ -2119,54 +2117,41 @@ impl<'input> ExternalBindings<'input> {
         }
     }
 
-    /// Order-independent signature of every persistent binding (pointer, byte
-    /// capacity and kernel-visible shape). Two runs whose signatures compare
-    /// equal present pointer- and capacity-stable buffers, which is the exact
-    /// precondition for trusting a prior eager run's just-in-time shapes.
-    pub(super) fn capture_signature(&self) -> Vec<ExternalCaptureSig> {
-        let mut sig: Vec<ExternalCaptureSig> = self
-            .inputs
-            .iter()
-            .map(|(&vid, v)| (vid, true, v))
-            .chain(self.outputs.iter().map(|(&vid, v)| (vid, false, v)))
-            .map(|(vid, is_input, v)| ExternalCaptureSig {
-                vid,
-                is_input,
-                dtype: v.dtype,
-                shape: Self::capture_shape(v).to_vec(),
-                ptr: v.ptr,
-                len: v.len,
+    pub(super) fn matches_capture_signature(&self, sig: &CaptureSignature) -> bool {
+        sig.0.len() == self.inputs.len() + self.outputs.len()
+            && sig.0.iter().all(|entry| {
+                let ports = if entry.is_input {
+                    &self.inputs
+                } else {
+                    &self.outputs
+                };
+                ports.get(&entry.vid).is_some_and(|value| {
+                    entry.ptr == value.ptr
+                        && entry.len == value.len
+                        && entry.dtype == value.dtype
+                        && entry.shape == Self::capture_shape(value)
+                })
             })
-            .collect();
-        sig.sort_by_key(|a| (a.vid.0, a.is_input));
-        sig
     }
 
-    pub(super) fn refill_capture_signature(&self, sig: &mut Vec<ExternalCaptureSig>) {
-        sig.retain(|entry| {
-            if entry.is_input {
-                self.inputs.contains_key(&entry.vid)
-            } else {
-                self.outputs.contains_key(&entry.vid)
-            }
-        });
-        for (vid, is_input, value) in self
+    pub(super) fn refill_capture_signature(&self, sig: &mut CaptureSignature) {
+        let ports = self
             .inputs
             .iter()
             .map(|(&vid, value)| (vid, true, value))
-            .chain(self.outputs.iter().map(|(&vid, value)| (vid, false, value)))
-        {
-            if let Some(entry) = sig
-                .iter_mut()
-                .find(|entry| entry.vid == vid && entry.is_input == is_input)
-            {
+            .chain(self.outputs.iter().map(|(&vid, value)| (vid, false, value)));
+        sig.0.truncate(self.inputs.len() + self.outputs.len());
+        for (index, (vid, is_input, value)) in ports.enumerate() {
+            if let Some(entry) = sig.0.get_mut(index) {
+                entry.vid = vid;
+                entry.is_input = is_input;
                 entry.dtype = value.dtype;
-                entry.shape.clear();
-                entry.shape.extend_from_slice(Self::capture_shape(value));
                 entry.ptr = value.ptr;
                 entry.len = value.len;
+                entry.shape.clear();
+                entry.shape.extend_from_slice(Self::capture_shape(value));
             } else {
-                sig.push(ExternalCaptureSig {
+                sig.0.push(ExternalCaptureSig {
                     vid,
                     is_input,
                     dtype: value.dtype,
@@ -2176,7 +2161,6 @@ impl<'input> ExternalBindings<'input> {
                 });
             }
         }
-        sig.sort_by_key(|entry| (entry.vid.0, entry.is_input));
     }
 }
 
