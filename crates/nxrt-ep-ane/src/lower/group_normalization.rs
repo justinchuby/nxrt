@@ -3,7 +3,13 @@
 use super::{Builder, Node, Result, Tensor, error};
 use nxrt_ep_ops::group_normalization::declared_stash_type;
 
-pub(super) fn lower(b: &Builder, node: &Node, opset: u64, args: &[Tensor]) -> Result<Tensor> {
+pub(crate) fn lower(
+    b: &Builder,
+    node: &Node,
+    opset: u64,
+    args: &[Tensor],
+    recover_mean: bool,
+) -> Result<Tensor> {
     let per_channel = opset >= 21;
     if !(18..=29).contains(&opset)
         || !node.overload.is_empty()
@@ -94,7 +100,16 @@ pub(super) fn lower(b: &Builder, node: &Node, opset: u64, args: &[Tensor]) -> Re
     };
     let axes: &[i64] = if spatial.len() == 2 { &[-2, -1] } else { &[-1] };
     let x_grouped = grouped(x, groups)?;
-    // Center before squaring to avoid cancellation and FP16 overflow.
+    // A half-precision mean can round to one endpoint of a low-variance
+    // group. Translate by that estimate so MIL computes the residual mean
+    // near zero. Limit the extra reduction to short groups to keep large
+    // spatial activations on the single-pass path.
+    let x_grouped = if recover_mean && width_for(groups)? <= 32 {
+        let offset = b.reduction_mean(&x_grouped, axes).map_err(error)?;
+        b.subtraction(&x_grouped, &offset).map_err(error)?
+    } else {
+        x_grouped
+    };
     let result = b
         .layer_norm(&x_grouped, axes, None, None, epsilon.to_f32())
         .map_err(error)?;

@@ -583,6 +583,74 @@ fn split_preserves_live_section_order_and_checks_extents() {
     }
 }
 
+fn reduced_temporal_gate(dtype: DataType) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [2, 2, 2, 2, 4];
+    let flat = [4, 2, 2, 4];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let input = op(
+        &mut g,
+        "Cast",
+        &[x],
+        &shape,
+        &[("to", Attribute::Int(dtype.to_onnx().into()))],
+    );
+    let dims = weight(&mut g, DataType::Int64, &[4], &[4i64, 2, 2, 4]);
+    let rows = op(&mut g, "Reshape", &[input, dims], &flat, &[]);
+    let one = half_bits(dtype, 1.);
+    let raw = weight(&mut g, dtype, &[2, 2, 1, 1, 1], &[0u16, one, one, 0]);
+    let kernel = weight(&mut g, DataType::Int64, &[4], &[2i64, 2, 1, 1]);
+    let filter = op(&mut g, "Reshape", &[raw, kernel], &[2, 2, 1, 1], &[]);
+    let projected = op(&mut g, "Conv", &[rows, filter], &flat, &[]);
+    let diff = op(&mut g, "Sub", &[projected, rows], &flat, &[]);
+    let scale = weight(&mut g, dtype, &[1], &[half_bits(dtype, 0.25)]);
+    let gate = op(&mut g, "Mul", &[diff, scale], &flat, &[]);
+    let result = op(&mut g, "Add", &[rows, gate], &flat, &[]);
+    for v in [input, rows, filter, projected, diff, gate, result] {
+        g.value_mut(v).set_dtype(dtype);
+    }
+    let y = op(
+        &mut g,
+        "Cast",
+        &[result],
+        &flat,
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    (g, raw, gate)
+}
+
+#[test]
+fn reduced_temporal_gate_requires_static_filter_and_matching_arithmetic() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let (mut g, raw, gate) = reduced_temporal_gate(dtype);
+        let plan = plan(&g).unwrap();
+        assert_eq!(plan.inputs.len(), 1);
+        let mut dynamic = g.clone();
+        dynamic.add_input(raw);
+        assert!(build(&dynamic).is_err());
+        g.value_mut(gate).set_dtype(DataType::Float32);
+        assert!(build(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_reduced_temporal_gate_preserves_batch_frame_and_channel_order() {
+    let input: Vec<_> = (0..64).map(|i| i as f32 - 32.).collect();
+    let expected: Vec<_> = (0..64)
+        .map(|i| input[i] + (input[i ^ 8] - input[i]) * 0.25)
+        .collect();
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        assert_eq!(
+            run_native(reduced_temporal_gate(dtype).0, &[&input])[0],
+            expected
+        );
+    }
+}
+
 fn reduced_video(dtype: DataType) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -3377,10 +3445,64 @@ fn native_scaled_residual_preserves_above_half_range() {
         );
     }
 }
-fn image_group_norm() -> Graph {
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_short_group_norm_preserves_small_differences_on_large_offsets() {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let shape = [1, 8, 4, 6];
+    let shape = [2, 4, 1, 2];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let gain = weight(&mut g, DataType::Float32, &[4], &[1f32; 4]);
+    let bias = weight(&mut g, DataType::Float32, &[4], &[0f32; 4]);
+    let y = op(
+        &mut g,
+        "GroupNormalization",
+        &[x, gain, bias],
+        &shape,
+        &[("num_groups", Attribute::Int(4))],
+    );
+    g.add_output(y);
+    // Every input is exactly representable in FP16. The midpoint need not be.
+    let values = [
+        2048.,
+        2050.,
+        -2048.,
+        -2050.,
+        10.,
+        10.,
+        1.,
+        1. + 1. / 1024.,
+        16.,
+        16.015625,
+        32.,
+        32.03125,
+        64.,
+        64.0625,
+        128.,
+        128.125,
+    ];
+    let out = run_native_policy(g, &[&values], None, GroupNorm::Half);
+    for (group, pair) in values.chunks_exact(2).enumerate() {
+        let half_delta = (pair[1] - pair[0]) * 0.5;
+        let z = half_delta / (half_delta * half_delta + 1e-5).sqrt();
+        for (lane, expected) in [-z, z].into_iter().enumerate() {
+            let actual = out[0][group * 2 + lane];
+            assert!(
+                (actual - expected).abs() < 0.005,
+                "group {group} lane {lane}: {actual} vs {expected}, {out:?}"
+            );
+        }
+    }
+}
+
+fn image_group_norm() -> Graph {
+    image_group_norm_shape([1, 8, 4, 6])
+}
+
+fn image_group_norm_shape(shape: [usize; 4]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
     let x = g.create_value(DataType::Float32, static_shape(shape));
     g.add_input(x);
     let scale = weight(
@@ -3426,6 +3548,28 @@ fn native_image_group_norm_reduces_across_channels_and_pixels() {
             (actual - expected).abs() < 0.01,
             "pixel {i}: {actual} vs {expected}"
         );
+    }
+}
+
+#[test]
+fn short_group_mean_correction_requires_reduced_statistics() {
+    for (shape, expected) in [([1, 8, 4, 4], true), ([1, 8, 4, 6], false)] {
+        let mut g = image_group_norm_shape(shape);
+        let id = g.value(g.outputs()[0]).producer().unwrap();
+        let corrected = |g: &Graph| {
+            let p = GroupNorm::Half.plan(g).unwrap();
+            p.graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .operations()
+                .iter()
+                .any(|op| op == "reduce_mean")
+        };
+        assert_eq!(corrected(&g), expected);
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("stash_type".into(), Attribute::Int(10));
+        assert!(!corrected(&g));
     }
 }
 

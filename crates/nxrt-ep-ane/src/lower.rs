@@ -4,6 +4,7 @@ use nxrt_ir::{ValueId, WeightRef, as_static_shape};
 use std::collections::HashMap;
 
 mod group_normalization;
+pub(super) use group_normalization::lower as group_norm;
 mod transformer;
 pub(super) use transformer::{Activation, Mask, attention, query_tile, tiled_attention};
 mod tree;
@@ -735,7 +736,7 @@ pub(super) fn op_with_mask(
                 b.reduction_mean(x, axes)
             }
         }
-        ("GroupNormalization", _) => return group_normalization::lower(b, n, version, args),
+        ("GroupNormalization", _) => return group_norm(b, n, version, args, false),
         ("Conv" | "ConvTranspose", [x, w, rest @ ..]) if rest.len() <= 1 => {
             return convolution(b, n, x, w, rest.first(), materialize);
         }
