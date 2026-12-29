@@ -11897,13 +11897,13 @@ fn emit(
             .input_values()
             .map(|id| logical_shape(graph, id))
             .collect::<Result<Vec<_>>>()?;
-        if shapes[0].len() != 2
+        if !(2..=3).contains(&shapes[0].len())
             || shapes[1].len() != 2
             || crate::region::Gemm::new(node, version, &shapes).is_none()
         {
             return Err(unsupported(
                 node,
-                "expected rank-two Gemm with broadcast bias",
+                "expected Gemm with rank-two weights and broadcast bias",
             ));
         }
         let rhs = if node.attr("transB").and_then(|v| v.as_int()) == Some(1) {
@@ -12588,13 +12588,7 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
                 .is_some_and(|s| (2..=4).contains(&s.len()))
                 && graph.value(*b).tensor_shape().is_some_and(|s| s.len() == 2)
         }
-        "Gemm" => {
-            graph_linear(node, version)
-                && node
-                    .input_values()
-                    .take(2)
-                    .all(|id| graph.value(id).tensor_shape().is_some_and(|s| s.len() == 2))
-        }
+        "Gemm" => graph_linear(node, version) && admits_affine_shape(graph, node),
         "BatchNormalization" => {
             version >= 7
                 && node.inputs().len() == 5
@@ -12638,7 +12632,54 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
             .all(|id| graph.value(id).dtype() == DataType::Float32)
 }
 
-// Standard rank-two classifier projection with an optional broadcast bias.
+fn admits_affine_shape(graph: &Graph, node: &Node) -> bool {
+    let [Some(a), Some(b), Some(c)] = node.inputs() else {
+        return false;
+    };
+    let (Some(lhs), Some(rhs)) = (
+        graph.value(*a).tensor_shape(),
+        graph.value(*b).tensor_shape(),
+    ) else {
+        return false;
+    };
+    if rhs.len() != 2 {
+        return false;
+    }
+    if lhs.len() == 2 {
+        return true;
+    }
+    // [B,M,K] maps directly to Drift's [1,B,M,K] primitive. The shared
+    // weight has no batch axes. Recheck all extents during specialization.
+    let ([batch, rows, k], Some(trans_b), Some(bias)) = (
+        lhs.as_slice(),
+        nxrt_ir::gemm::linear_trans_b(graph, node),
+        graph.value(*c).tensor_shape(),
+    ) else {
+        return false;
+    };
+    let (inner, n) = if trans_b {
+        (rhs[1], rhs[0])
+    } else {
+        (rhs[0], rhs[1])
+    };
+    let y = [*batch, *rows, n];
+    k.as_static()
+        .zip(inner.as_static())
+        .is_none_or(|(x, w)| x == w)
+        && nxrt_ir::gemm::bias_broadcasts(bias, &y, |dim| dim.as_static())
+        && [lhs.as_slice(), rhs.as_slice(), &y].iter().all(|dims| {
+            // Even a symbolic batch cannot make an oversized row bank fit.
+            crate::checked_dims(
+                &dims
+                    .iter()
+                    .map(|d| d.as_static().unwrap_or(1))
+                    .collect::<Vec<_>>(),
+            )
+            .is_some()
+        })
+}
+
+// Unscaled Gemm with an explicit broadcast bias.
 fn graph_linear(node: &Node, version: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "Gemm"
@@ -19873,6 +19914,78 @@ fn metal_transposed_activation_gemm_reads_both_weight_orders() -> anyhow::Result
                         .sum::<f32>();
                 assert_eq!(v, expected, "lane {i}, n={n}, transB={trans_b}");
             }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn batched_affine(trans_b: bool, bias_width: usize, version: u64) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", version);
+    let x = g.create_value(DataType::Float32, static_shape([2, 3, 4]));
+    let w = g.create_value(
+        DataType::Float32,
+        static_shape(if trans_b { [5, 4] } else { [4, 5] }),
+    );
+    let c = g.create_value(DataType::Float32, static_shape([bias_width]));
+    let y = g.create_value(DataType::Float32, static_shape([2, 3, 5]));
+    g.set_inputs(vec![x, w, c]);
+    g.set_outputs(vec![y]);
+    let mut node = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w), Some(c)], vec![y]);
+    node.attributes
+        .insert("transB".into(), Attribute::Int(i64::from(trans_b)));
+    g.insert_node(node);
+    g
+}
+
+#[test]
+fn batched_affine_requires_nd_gemm_and_compatible_bias() {
+    for trans in [false, true] {
+        assert!(admits_source(&batched_affine(trans, 5, 29)));
+        assert!(!admits_source(&batched_affine(trans, 4, 29)));
+        assert!(!admits_source(&batched_affine(trans, 5, 28)));
+        let mut g = batched_affine(trans, 5, 29);
+        let x = g.inputs()[0];
+        let y = g.outputs()[0];
+        let batch = nxrt_ir::Dim::Symbolic(nxrt_ir::SymbolId(0));
+        let dim = nxrt_ir::Dim::Static;
+        g.value_mut(x).set_shape(vec![batch, dim(3), dim(4)]);
+        g.value_mut(y).set_shape(vec![batch, dim(3), dim(5)]);
+        assert!(admits_source(&g));
+        g.value_mut(x).set_shape(vec![batch, dim(3), dim(7)]);
+        assert!(!admits_source(&g));
+        let rows = dim(i32::MAX as usize / 5 + 1);
+        g.value_mut(x).set_shape(vec![batch, rows, dim(4)]);
+        g.value_mut(y).set_shape(vec![batch, rows, dim(5)]);
+        assert!(!admits_source(&g));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_batched_affine_preserves_rows_and_bias() -> anyhow::Result<()> {
+    for trans in [false, true] {
+        let g = batched_affine(trans, 5, 29);
+        let x: Vec<_> = (0..24).map(|i| i as f32 - 5.).collect();
+        let w: Vec<_> = (0..20).map(|i| i as f32 - 8.).collect();
+        let bias = [1., 2., 3., 4., 5.];
+        let result = run_static_metal(&g, &[&x, &w, &bias])?;
+        assert_eq!(result.len(), 30);
+        for (i, &v) in result.iter().enumerate() {
+            let reference = bias[i % 5]
+                + (0..4)
+                    .map(|k| {
+                        x[i / 5 * 4 + k]
+                            * w[if trans {
+                                (i % 5) * 4 + k
+                            } else {
+                                k * 5 + i % 5
+                            }]
+                    })
+                    .sum::<f32>();
+            assert_eq!(v, reference, "lane {i}, transB={trans}");
         }
     }
     Ok(())
