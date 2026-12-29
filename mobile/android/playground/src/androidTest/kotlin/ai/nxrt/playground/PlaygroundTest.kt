@@ -293,6 +293,12 @@ class PlaygroundTest {
         waitForText("Package default graph · weights checked at load")
         waitForText("Text workflow unavailable")
         ui.onNodeWithText("Try text generation").assertDoesNotExist()
+        ui.onNodeWithText("Model limit · 64 MiB").performScrollTo().performClick()
+        ui.onNodeWithText("256 MiB").performClick()
+        waitForText("Model limit · 256 MiB")
+        ui.onNodeWithText("Text workflow unavailable").assertDoesNotExist()
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        waitForText("Package default graph · weights checked at load")
         if (BuildConfig.BUNDLED_DRIFT_GLES) {
             ui.onNodeWithText("Placement · Automatic").performScrollTo().performClick()
             ui.onNodeWithText("Require Drift GLES").performClick()

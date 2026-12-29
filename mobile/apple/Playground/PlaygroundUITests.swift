@@ -410,6 +410,14 @@ extension PlaygroundUITests {
     inspect.tap()
     XCTAssertTrue(app.buttons["Text workflow unavailable"].waitForExistence(timeout: 5))
     XCTAssertFalse(app.buttons["Try text generation"].exists)
+    let limit = app.buttons["modelLimit"]
+    XCTAssertTrue(limit.label.contains("64 MiB"), limit.label)
+    limit.tap()
+    app.buttons["256 MiB"].tap()
+    XCTAssertTrue(limit.label.contains("256 MiB"), limit.label)
+    XCTAssertFalse(app.buttons["Text workflow unavailable"].exists)
+    inspect.tap()
+    XCTAssertTrue(app.buttons["Text workflow unavailable"].waitForExistence(timeout: 5))
     app.swipeUp()
     XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
     #if TEST_DRIFT_METAL
@@ -418,6 +426,7 @@ extension PlaygroundUITests {
     #endif
     app.buttons["Check placement"].tap()
     let result = app.staticTexts["modelResult"]
+    if !result.waitForExistence(timeout: 2) { app.swipeUp() }
     XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
     XCTAssertTrue(result.label.contains("Placement prepared"), result.label)
     XCTAssertTrue(result.label.contains("Execution and peak memory unverified"))

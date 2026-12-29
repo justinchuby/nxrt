@@ -21,7 +21,7 @@ private struct Entry: Identifiable, Sendable {
   func open() async throws -> URL {
     if assembled {
       return try HubGroup.open(descriptor: Data(contentsOf: id.appendingPathComponent(Library.groupRecord)),
-                               in: id, maxBytes: Library.limit)
+                               in: id, maxBytes: Downloads.ceiling)
     }
     if let plan = try Library.storedPlan(in: id) { return try plan.open(in: id) }
     return Library.localFile(in: id)
@@ -32,7 +32,6 @@ private struct Entry: Identifiable, Sendable {
 
 private enum Library {
   static let directory = URL.applicationSupportDirectory
-  static let limit = Downloads.limit
   static let prefix = "ModelLab-"
   static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
@@ -72,7 +71,7 @@ private enum Library {
         let saved = root.appendingPathComponent(groupRecord)
         let pending = root.appendingPathComponent("pending.json")
         if !fm.fileExists(atPath: saved.path), let data = try? Data(contentsOf: pending),
-           (try? HubGroup.open(descriptor: data, in: root, maxBytes: limit)) != nil {
+           (try? HubGroup.open(descriptor: data, in: root, maxBytes: Downloads.ceiling)) != nil {
           try fm.moveItem(at: pending, to: saved)
         }
         entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url,
@@ -102,7 +101,7 @@ private enum Library {
     }
     let pending = root.appendingPathComponent("pending.json")
     if (try? Data(contentsOf: pending)) == group.descriptor,
-       (try? HubGroup.open(descriptor: group.descriptor, in: root, maxBytes: limit)) != nil {
+       (try? HubGroup.open(descriptor: group.descriptor, in: root, maxBytes: Downloads.ceiling)) != nil {
       try FileManager.default.moveItem(at: pending, to: saved)
       return
     }
@@ -136,28 +135,25 @@ private enum Library {
     }
   }
 
-  // Resolve large archives for a bounded directory preview only.
+  // Resolution authorizes metadata only. Installation checks the current budget.
   static func selectionLimit(_ name: String) -> UInt64 {
-    name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : limit
+    name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : Downloads.graphCeiling
   }
 
   static func inspect(_ plan: HubArtifact) async throws -> String {
-    guard plan.bytes <= limit else { return "Package size: \(plan.bytes) bytes" }
+    guard plan.bytes <= Downloads.ceiling else { return "Package size: \(plan.bytes) bytes" }
     return try plan.inspectInstall(availableBytes: availableBytes()).explanation
   }
 
   static func install(hub: HubArtifact?, localFile: URL?, bundled: String? = nil,
-                      companions: [HubArtifact] = [], progress: Progress? = nil) async throws -> URL {
+                      companions: [HubArtifact] = [], progress: Progress? = nil, budget: UInt64 = Downloads.limit) async throws -> URL {
     if let bundled, try await entries().contains(where: { self.localFile(in: $0.id).lastPathComponent == bundled }) {
       throw LabError("This example is already installed. Select it from the library.")
-    }
-    if let hub, hub.bytes > limit {
-      throw LabError("Preview only. Choose a file up to 64 MiB to install.")
     }
     if let hub, try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
     }
-    if let hub { return try await Downloads.shared.install(hub, companions: companions, progress: progress) }
+    if let hub { return try await Downloads.shared.install(hub, companions: companions, progress: progress, budget: budget) }
     let root = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
     let fm = FileManager.default
     let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
@@ -180,6 +176,7 @@ private enum Library {
         throw LabError("Choose a .nxrtpackage or self-contained binary .onnx file.")
       }
       try Data(source.lastPathComponent.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
+      let cap = min(budget, selectionLimit(source.lastPathComponent), Downloads.ceiling)
       let input = try FileHandle(forReadingFrom: source)
       defer { try? input.close() }
       let path = stage.appendingPathComponent("local." + source.pathExtension.lowercased())
@@ -190,7 +187,7 @@ private enum Library {
         while let data = try input.read(upToCount: 65536), !data.isEmpty {
           try Task.checkCancellation()
           total += UInt64(data.count)
-          guard total <= limit else { throw LabError("Choose a file up to 64 MiB.") }
+          guard total <= cap else { throw LabError("File exceeds \(cap / 1048576) MiB. Raise the model limit or choose a smaller file.") }
           try output.write(contentsOf: data)
         }
         guard total > 0 else { throw LabError("Empty file. Choose a .nxrtpackage or binary ONNX model.") }
@@ -212,7 +209,7 @@ private enum Library {
   static func storedPlan(in root: URL) throws -> HubArtifact? {
     let descriptor = root.appendingPathComponent(pin)
     if FileManager.default.fileExists(atPath: descriptor.path) {
-      return try HubArtifact(descriptor: Data(contentsOf: descriptor), maxBytes: limit)
+      return try HubArtifact(descriptor: Data(contentsOf: descriptor), maxBytes: Downloads.ceiling)
     }
     return nil
   }
@@ -309,6 +306,8 @@ private enum DeviceChoice: String, CaseIterable {
 struct Models: View {
   let admission: HostAdmission
   @State private var choice = DeviceChoice.automatic
+  @State private var modelLimit = Downloads.limit
+  private var graphLimit: Int { Int(min(modelLimit, Downloads.graphCeiling)) }
   @Environment(\.scenePhase) private var phase
   @State private var report: Measurement?
   @State private var source = Source.link
@@ -343,7 +342,24 @@ struct Models: View {
     NavigationStack {
       Form {
         Section {
-          Text("Offline library · 64 MiB per model")
+          Picker("Model limit", selection: $modelLimit) {
+            ForEach([64, 256, 1024, 4096], id: \.self) { size in
+              Text(String(size) + " MiB").tag(UInt64(size) * 1_048_576)
+            }
+          }
+          .accessibilityIdentifier("modelLimit")
+          .disabled(job != nil)
+          .onChange(of: modelLimit) { _ in
+            weights = nil
+            declaration = nil
+            packageCheck = nil
+            report = nil
+            result = nil
+            message = nil
+          }
+          if modelLimit > Downloads.limit {
+            Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.").font(.caption)
+          }
           Menu {
             Button("No limit") { changeQuota(nil) }
             ForEach([64, 128, 256, 512, 1024], id: \.self) { size in
@@ -421,7 +437,7 @@ struct Models: View {
       }
       .fileImporter(isPresented: $picker, allowedContentTypes: [.data]) { choice in
         start {
-          let root = try await Library.install(hub: nil, localFile: choice.get())
+          let root = try await Library.install(hub: nil, localFile: choice.get(), budget: modelLimit)
           try await refresh(preferred: root)
         }
       }
@@ -457,7 +473,7 @@ struct Models: View {
       if files.isEmpty { Text("No matching ONNX files or packages. Try a different filter or repository.") }
       if files.count > 20 { Text("Showing 20 of \(files.count). Narrow the filter to see more.") }
       ForEach(Array(files.prefix(20).enumerated()), id: \.offset) { _, file in
-        let reason = file.bytes > Library.selectionLimit(file.name) ? "Over 64 MiB" : file.bytes == 0 ? "Empty file"
+        let reason = file.bytes > Library.selectionLimit(file.name) ? "Exceeds format limit" : file.bytes == 0 ? "Empty file"
           : file.sha256 == nil ? "Missing SHA-256" : nil
         Button {
           start {
@@ -473,7 +489,7 @@ struct Models: View {
           VStack(alignment: .leading) {
             Text(file.name)
             Text(reason ?? "\(file.bytes) bytes").font(.caption)
-            if reason == nil && file.bytes > Library.limit { Text("Preview only").font(.caption) }
+            if reason == nil && file.bytes > modelLimit { Text("Preview only").font(.caption) }
           }
         }.accessibilityLabel(file.name).accessibilityValue(reason ?? "\(file.bytes) bytes")
           .disabled(reason != nil)
@@ -530,10 +546,10 @@ struct Models: View {
           }
           if let preview, preview.descriptor == plan.descriptor { Text(preview.text).font(.caption) }
         }
-        if plan.bytes <= Library.limit {
+        if plan.bytes <= modelLimit {
           Button("Install model") { start { try await download(plan) } }
         } else {
-          Text("Preview only. Choose a file up to 64 MiB to install.")
+          Text(plan.bytes <= Downloads.ceiling ? "Raise the model limit to install this file." : "Preview only. Installation supports up to 4 GiB.")
         }
         Button("Change file") {
           preview = nil
@@ -621,10 +637,11 @@ struct Models: View {
   }
 
   private func download(_ pin: HubArtifact, companions: [HubArtifact] = []) async throws {
+    try Downloads.check([pin] + companions, budget: modelLimit)
     let progress = Progress(totalUnitCount: ([pin] + companions).reduce(0) { $0 + Int64($1.bytes) })
     transfer = progress
     defer { transfer = nil }
-    let root = try await Library.install(hub: pin, localFile: nil, companions: companions, progress: progress)
+    let root = try await Library.install(hub: pin, localFile: nil, companions: companions, progress: progress, budget: modelLimit)
     try await refresh(preferred: root)
   }
 
@@ -685,7 +702,7 @@ struct Models: View {
         Button("Check Hub weights") {
           useModel(entry) {
             guard let graph = try Library.storedPlan(in: entry.id) else { throw LabError("Reinstall the Hub graph.") }
-            let group = try await HubGroup.plan(graph: graph, in: entry.id, maxBytes: Library.limit)
+            let group = try await HubGroup.plan(graph: graph, in: entry.id, maxBytes: modelLimit)
             try Task.checkCancellation()
             weights = group
           }
@@ -807,7 +824,7 @@ struct Models: View {
       let graph: ModelDeclaration?
       var details: [String] = []
       do {
-        graph = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
+        graph = try await Session.inspect(path, maxLoadBytes: graphLimit)
       } catch {
         guard selected.packaged else { throw error }
         graph = nil
@@ -832,7 +849,7 @@ struct Models: View {
     }
     let before = measure ? try HostConditions(admission) : nil
     let baseline = measure ? ProcessMemory.read() : nil
-    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Library.limit), placement: choice.policy, admission: admission)
+    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: graphLimit, placement: choice.policy, admission: admission)
     do {
       let loaded = measure ? ProcessMemory.read() : nil
       var memorySamples: [ProcessMemory] = []
@@ -876,7 +893,7 @@ struct Models: View {
         let reference: CPUReference?
         if mode == .compare {
           await session.close()
-          reference = try await CPUReference.measure(path: path, limit: Int(Library.limit), host: admission,
+          reference = try await CPUReference.measure(path: path, limit: graphLimit, host: admission,
                                                      inputs: inputs, names: names, candidate: outputs, count: count)
         } else { reference = nil }
         try Task.checkCancellation()

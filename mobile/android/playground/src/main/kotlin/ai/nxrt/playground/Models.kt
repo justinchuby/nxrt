@@ -60,8 +60,8 @@ private const val example = "relu.onnx.textproto"
 
 private const val generationExample = "generation.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
-// Resolve large archives for a bounded directory preview only.
-private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else limit
+// Installation checks the current budget separately from metadata resolution.
+private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else Downloads.graphCeiling
 
 private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
 private fun localFile(root: File) = listOf(example, packagedExample, generationExample, "local.nxrtpackage")
@@ -70,10 +70,10 @@ private fun localFile(root: File) = listOf(example, packagedExample, generationE
 private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
     fun storedPlan(): HubArtifact? {
         val pin = File(root, "hub.json")
-        return if (pin.isFile) HubArtifact(pin.readText(), limit) else null
+        return if (pin.isFile) HubArtifact(pin.readText(), Downloads.ceiling) else null
     }
 
-    fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, limit)
+    fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, Downloads.ceiling)
         else storedPlan()?.open(root) ?: localFile(root)
 
     fun delete() {
@@ -100,7 +100,7 @@ private class Library(private val context: Context) {
                 val saved = File(root, groupRecord)
                 val pending = File(root, "pending.json")
                 if (!saved.exists() && pending.isFile &&
-                    runCatching { HubGroup.open(pending.readText(), root, limit) }.isSuccess) {
+                    runCatching { HubGroup.open(pending.readText(), root, Downloads.ceiling) }.isSuccess) {
                     Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
                 }
                 Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile,
@@ -114,7 +114,7 @@ private class Library(private val context: Context) {
     private fun availableBytes() = try { android.os.StatFs(directory.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
 
-    fun inspect(plan: HubArtifact) = if (plan.bytes > limit) "Package size: ${plan.bytes} bytes"
+    fun inspect(plan: HubArtifact) = if (plan.bytes > Downloads.ceiling) "Package size: ${plan.bytes} bytes"
         else plan.inspectInstall(availableBytes()).explanation
 
     /** Completed blobs survive interruption. Publish the library marker last,
@@ -126,7 +126,7 @@ private class Library(private val context: Context) {
         check(!saved.exists()) { "Weights already installed. Reopen the library." }
         val pending = File(root, "pending.json")
         val restored = pending.isFile && pending.readText() == group.descriptor &&
-            runCatching { HubGroup.open(group.descriptor, root, limit) }.isSuccess
+            runCatching { HubGroup.open(group.descriptor, root, Downloads.ceiling) }.isSuccess
         if (!restored) {
             pending.writeText(group.descriptor)
             val missing = group.files.distinctBy { it.file(root) }.filter {
@@ -159,17 +159,17 @@ private class Library(private val context: Context) {
         Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
     }
 
-    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: String? = null, companions: List<HubArtifact> = emptyList()) = withContext(Dispatchers.IO) {
+    suspend fun install(plan: HubArtifact?, uri: Uri?, bundled: String? = null, companions: List<HubArtifact> = emptyList(),
+                        budget: Long = limit) = withContext(Dispatchers.IO) {
         if (bundled != null) check(entries().none { File(it.root, bundled).exists() }) {
             "This example is already installed. Select it from the library."
         }
         if (plan != null) {
-            require(plan.bytes <= limit) { "Preview only. Choose a file up to 64 MiB to install." }
             check(entries().none { it.source == plan.url.toString() }) {
                 "This revision is already installed. Select it from the library."
             }
             try {
-                return@withContext downloads.install(plan, companions) { done, total -> transfer.value = done to total }
+                return@withContext downloads.install(plan, companions, budget) { done, total -> transfer.value = done to total }
             } finally {
                 transfer.value = null
             }
@@ -196,6 +196,7 @@ private class Library(private val context: Context) {
                     }.getOrNull()
                     File(stage, "title").writeText(title?.take(128) ?: "Local ONNX")
                     val file = if (title?.endsWith(".nxrtpackage", true) == true) "local.nxrtpackage" else "local.onnx"
+                    val cap = minOf(budget, selectionLimit(file), Downloads.ceiling)
                     File(stage, file).outputStream().use { output ->
                         val buffer = ByteArray(65536)
                         var total = 0L
@@ -204,7 +205,7 @@ private class Library(private val context: Context) {
                             val n = input.read(buffer)
                             if (n < 0) break
                             total += n
-                            require(total <= limit) { "Choose a model up to 64 MiB." }
+                            require(total <= cap) { "File exceeds ${cap / 1048576} MiB. Raise the model limit or choose a smaller file." }
                             output.write(buffer, 0, n)
                         }
                         require(total > 0) { "Empty file. Choose a .nxrtpackage or binary ONNX model." }
@@ -331,6 +332,8 @@ internal fun Models(lifecycle: Lifecycle) {
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var revision by remember { mutableStateOf("main") }
     var filename by remember { mutableStateOf("mnist-12.onnx") }
+    var modelLimit by remember { mutableStateOf(limit) }
+    val graphLimit = minOf(modelLimit, Downloads.graphCeiling)
     var policy by remember { mutableStateOf(devicePolicies.first()) }
     var budget by remember { mutableStateOf<ModelFiles.Budget?>(null) }
     suspend fun updateBudget() {
@@ -413,7 +416,7 @@ internal fun Models(lifecycle: Lifecycle) {
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) start { refresh(library.install(null, uri)) }
+        if (uri != null) start { refresh(library.install(null, uri, budget = modelLimit)) }
     }
 
     fun useModel(slot: Entry, action: suspend () -> Unit) = start {
@@ -432,7 +435,7 @@ internal fun Models(lifecycle: Lifecycle) {
             val path = withContext(Dispatchers.IO) { slot.open() }
             val details = mutableListOf<String>()
             val graph = try {
-                withContext(Dispatchers.IO) { Session.inspect(path.absolutePath, limit) }
+                withContext(Dispatchers.IO) { Session.inspect(path.absolutePath, graphLimit) }
             } catch (error: Exception) {
                 if (!slot.packaged || error is CancellationException) throw error
                 details += "Default graph: ${error.message}"
@@ -463,7 +466,7 @@ internal fun Models(lifecycle: Lifecycle) {
             ensureActive()
             val before = if (measure) HostConditions(context, host) else null
             val baseline = if (measure) ProcessMemory.read() else null
-            Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement, admission = host).use { session ->
+            Session.open(path, diagnostics = measure, maxLoadBytes = graphLimit, placement = placement, admission = host).use { session ->
                 ensureActive()
                 val loaded = if (measure) ProcessMemory.read() else null
                 val memorySamples = if (measure) ArrayList<ProcessMemory>(count) else null
@@ -497,7 +500,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     val after = HostConditions(context, host)
                     val reference = candidate?.let { final ->
                         session.close()
-                        CpuReference.measure(path, host, tensors, names, final, count) { ensureActive() }
+                        CpuReference.measure(path, graphLimit, host, tensors, names, final, count) { ensureActive() }
                     }
                     Measurement(requested, reference, it, samples, checkNotNull(before), after,
                         RunMemory(checkNotNull(baseline), checkNotNull(loaded), checkNotNull(memorySamples)))
@@ -516,7 +519,28 @@ internal fun Models(lifecycle: Lifecycle) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text("Models", style = MaterialTheme.typography.headlineMedium)
-        Text("Offline library · 64 MiB per model")
+        var limitMenu by remember { mutableStateOf(false) }
+        Box {
+            TextButton({ limitMenu = true }, enabled = idle) { Text("Model limit · ${modelLimit / 1048576} MiB") }
+            DropdownMenu(expanded = limitMenu, onDismissRequest = { limitMenu = false }) {
+                for (size in listOf(64, 256, 1024, 4096)) {
+                    DropdownMenuItem(text = { Text("$size MiB") }, onClick = {
+                        limitMenu = false
+                        modelLimit = size * 1048576L
+                        weights = null
+                        declaration = null
+                        packageCheck = null
+                        report = null
+                        result = null
+                        message = null
+                    })
+                }
+            }
+        }
+        if (modelLimit > limit) {
+            Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.",
+                style = MaterialTheme.typography.bodySmall)
+        }
         var quotaMenu by remember { mutableStateOf(false) }
         Box {
             val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
@@ -548,7 +572,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 Text(pin.url.toString(), style = MaterialTheme.typography.bodySmall)
                 Text("${item.files.size} files · ${item.files.sumOf { it.bytes }} bytes total")
                 Button({
-                    start { refresh(library.install(pin, null, companions = item.files.drop(1))) }
+                    start { refresh(library.install(pin, null, companions = item.files.drop(1), budget = modelLimit)) }
                 }, enabled = idle) { Text("Resume download") }
             } else {
                 Text("Unreadable download plan")
@@ -615,7 +639,7 @@ internal fun Models(lifecycle: Lifecycle) {
                             useModel(slot) {
                                 weights = withContext(Dispatchers.IO) {
                                     val task = currentCoroutineContext()
-                                    HubGroup.plan(checkNotNull(slot.storedPlan()), slot.root, limit) { task.ensureActive() }
+                                    HubGroup.plan(checkNotNull(slot.storedPlan()), slot.root, modelLimit) { task.ensureActive() }
                                 }
                             }
                         }, enabled = idle) { Text("Check Hub weights") }
@@ -702,7 +726,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     }
                 }
                 if (source == Source.Search) {
-                    HubSearch(idle, ::start) { pin ->
+                    HubSearch(idle, modelLimit, ::start) { pin ->
                         storage = withContext(Dispatchers.IO) { library.inspect(pin) }
                         plan = pin
                     }
@@ -750,10 +774,11 @@ internal fun Models(lifecycle: Lifecycle) {
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                if (selected.bytes <= limit) {
-                    Button({ start { refresh(library.install(selected, null)) } }, enabled = idle) { Text("Install model") }
+                if (selected.bytes <= modelLimit) {
+                    Button({ start { refresh(library.install(selected, null, budget = modelLimit)) } }, enabled = idle) { Text("Install model") }
                 } else {
-                    Text("Preview only. Choose a file up to 64 MiB to install.")
+                    Text(if (selected.bytes <= Downloads.ceiling) "Raise the model limit to install this file."
+                        else "Preview only. Installation supports up to 4 GiB.")
                 }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }
             }
@@ -801,7 +826,7 @@ internal fun Models(lifecycle: Lifecycle) {
 private enum class Source(val title: String) { Link("File link"), Repository("Repository"), Search("Search") }
 
 @Composable
-private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose: suspend (HubArtifact) -> Unit) {
+private fun HubSearch(idle: Boolean, modelLimit: Long, start: (suspend () -> Unit) -> Unit, choose: suspend (HubArtifact) -> Unit) {
     var query by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var hits by remember { mutableStateOf<List<HubModel>?>(null) }
     var browser by remember { mutableStateOf<HubSnapshot?>(null) }
@@ -847,7 +872,7 @@ private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose
     if (files.size > 20) Text("Showing 20 of ${files.size}. Narrow the filter to see more.")
     files.take(20).forEach { file ->
         val reason = when {
-            file.bytes > selectionLimit(file.name) -> "Over 64 MiB"
+            file.bytes > selectionLimit(file.name) -> "Exceeds format limit"
             file.bytes <= 0 -> "Empty file"
             file.sha256 == null -> "Missing SHA-256"
             else -> null
@@ -858,7 +883,7 @@ private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose
             Column {
                 Text(file.name)
                 Text(reason ?: "${file.bytes} bytes", style = MaterialTheme.typography.bodySmall)
-                if (reason == null && file.bytes > limit) Text("Preview only")
+                if (reason == null && file.bytes > modelLimit) Text("Preview only")
             }
         }
     }

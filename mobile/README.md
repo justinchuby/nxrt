@@ -27,8 +27,12 @@ tensor editor still handles ordinary tensor graphs only.
 2. Tap **Recognize**. A three-pixel-wide vertical stroke centered in the
    28 × 28 grid should give 1. Restart in airplane mode and try another digit.
    Delete the model to return to the download screen.
-3. **Models** keeps an offline library of trusted ONNX models up to
-   64 MiB each including external weights. Local files must be self-contained.
+3. **Models** keeps an offline library of trusted ONNX models.
+   **Model limit** starts at 64 MiB. Choose 256, 1024 or 4096 MiB to allow
+   larger installs for this screen. The limit includes companion files and
+   external weights. Local files must be self-contained. A standalone binary
+   ONNX graph can be at most 2 GiB. Use external weights or a package for
+   larger models. Increasing the limit can exhaust device memory.
    Start offline with **Add bundled ReLU** or **Add bundled .nxrtpackage**.
    Use **Choose local ONNX or package** with the system file picker or paste
    a public Hugging Face file link. Select **Repository**
@@ -67,6 +71,12 @@ tensor editor still handles ordinary tensor graphs only.
    A separate deletion marker lets the next scan retry interrupted cleanup.
    This coordination covers windows in one Playground process. SDK callers
    managing their own files must coordinate their own readers and writers.
+   Changing **Model limit** clears the current inspection, weight plan and
+   measurements. Inspect again before running. Lowering it keeps existing
+   installs and download journals. Resume checks the current limit again.
+   This choice resets when the screen is recreated. A package above the
+   selected limit can still be previewed before download.
+
    **Library quota** shows logical usage and lets you choose 64, 128, 256,
    512 or 1024 MiB, or **No limit** (default). The choice persists across
    launches. New installs reserve their model and companion bytes before Hub
@@ -466,9 +476,12 @@ Session.open(path, diagnostics = true, maxLoadBytes = 64L * 1024 * 1024).use { s
 ```
 
 A positive `maxLoadBytes` tightens the existing source, expanded protobuf and
-inline payload limits independently. The Models tab uses 64 MiB. This does not cap
-mapped external weights, device allocations, execution workspace or process
-memory. An omitted limit preserves the loader defaults.
+inline payload limits independently. The Models tensor runner uses the current
+model limit up to the native 2 GiB graph ceiling. The 64 MiB text parser cap
+still applies. The same graph limit applies to CPU comparisons. This does
+not cap mapped external weights, device allocations, execution workspace or
+process memory. Managed text generation uses its own engine limits. An
+omitted SDK limit preserves the loader defaults.
 
 In **Models**, choose **Measure 5 runs** or **Measure 51 runs** for a fresh
 session with one set of inputs. Load and first execution are shown separately.
