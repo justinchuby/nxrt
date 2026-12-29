@@ -147,7 +147,7 @@ fn dispatch(
         .map(|(index, value)| {
             let name = format!("input[{index}]");
             let (dtype, shape, bytes) = numpy_array_parts(py, &np, &name, value)?;
-            EagerTensor::from_raw(dtype, shape.clone(), &bytes).map_err(|err| {
+            EagerTensor::from_raw(dtype, shape.clone(), bytes.bind(py).as_bytes()).map_err(|err| {
                 PyValueError::new_err(format!(
                     "{name}: failed to build eager tensor with dtype {dtype:?} and \
                      shape {shape:?}: {err}. Ensure the array is C-contiguous or \

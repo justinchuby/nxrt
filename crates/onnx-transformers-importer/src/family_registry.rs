@@ -44,7 +44,7 @@ pub(crate) type TaskExport = fn(
     std::sync::Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
     nxrt_mobius::builder::Limits,
     &[u8],
-    Option<&str>,
+    crate::ExportTarget<'_>,
 ) -> Result<crate::CheckpointExport>;
 
 pub(crate) struct FamilyRegistration {

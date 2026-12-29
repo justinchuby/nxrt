@@ -312,6 +312,17 @@ The full upstream matrix has also been run. See
 [`docs/execution/EP_CONFORMANCE.md`](../../docs/execution/EP_CONFORMANCE.md) for reproducible
 commands and the current CPU pass/fail/skip results.
 
+## Physical grid forecasting
+
+With the `genai` feature, open a package using
+`session = nxrt.ForecastSession(path)`. Inspect
+`session.describe()["application"]` for physical field axes, alternative
+inputs, output names and runtime defaults. Pass FP32 arrays to
+`session.run(state, seconds_since_epoch=[first_utc_second], steps=4, members=2)`.
+The package supplies normalization, cadence and the step graph. See the
+[complete example](../../examples/weathernext2/) for external forcings,
+reproducible noise and output selection.
+
 ## Local generation
 
 ```python

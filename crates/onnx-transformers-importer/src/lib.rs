@@ -500,22 +500,39 @@ pub struct CheckpointExport {
     pub metadata: Option<nxrt_metadata::InferenceMetadata>,
 }
 
+/// Select whether package-owned resources should be bound at import.
+#[derive(Clone, Copy)]
+pub enum ExportTarget<'a> {
+    Graph,
+    Workflow(&'a str),
+    Package(&'a str),
+}
+impl<'a> ExportTarget<'a> {
+    fn artifact(self) -> Option<&'a str> {
+        match self {
+            Self::Graph => None,
+            Self::Workflow(n) | Self::Package(n) => Some(n),
+        }
+    }
+}
+
 /// Select the task at Transformers ingress. The CLI only selects the destination.
 pub fn import_for_export(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
-    artifact: Option<&str>,
+    target: ExportTarget<'_>,
 ) -> Result<CheckpointExport> {
     let options = ImportOptions::default();
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     if let Some(export) =
         family_registry::task_export(&resolver::checkpoint_identity(&bytes)?.model_type)
     {
-        return export(directory, admission, options.graph_limits, &bytes, artifact);
+        return export(directory, admission, options.graph_limits, &bytes, target);
     }
     let imported = import_checkpoint(directory, admission, options)
         .context("import local Transformers decoder")?;
-    let metadata = artifact
+    let metadata = target
+        .artifact()
         .map(|name| decoder_export_metadata(directory, &imported.model, name))
         .transpose()?;
     Ok(CheckpointExport {
@@ -745,15 +762,18 @@ fn bind_component(
     source: &AdmittedSafeTensors,
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
+    bind_component_files(name, component, &source.keyed_files(), admission)
+}
+fn bind_component_files(
+    name: &str,
+    component: ComponentArtifact,
+    files: &[nxrt_loader::KeyedWeightFile],
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
     use nxrt_mobius::assembly::ModelAssembly;
     let (component, weights) = component.bind_weights(|graph| {
-        bind_graph_keyed_weights(
-            graph,
-            &source.keyed_files(),
-            Some(admission),
-            &Default::default(),
-        )
-        .with_context(|| format!("bind {name} initializers to original SafeTensors mappings"))
+        bind_graph_keyed_weights(graph, files, Some(admission), &Default::default())
+            .with_context(|| format!("bind {name} initializers to original SafeTensors mappings"))
     })?;
     let (entry, _) = ModelAssembly::new(name, component, weights)
         .finish()

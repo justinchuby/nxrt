@@ -8,6 +8,7 @@ pub use draft_cache::ProposalCacheMode;
 /// Required wire spelling for the inference metadata core contract.
 pub const SCHEMA_VERSION: &str = "v2";
 
+pub mod application;
 pub mod builder;
 pub mod cache;
 mod decoder_abi;

@@ -18,7 +18,9 @@ where
 
 mod decision_set;
 mod decoder_abi;
+mod forecast;
 mod generation;
+pub use forecast::*;
 mod hardware;
 mod ir;
 mod package;

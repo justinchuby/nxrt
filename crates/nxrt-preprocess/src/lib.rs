@@ -15,6 +15,7 @@
 
 pub mod audio;
 pub mod batching;
+pub mod forecast;
 pub mod image;
 pub mod video;
 pub mod video_input;

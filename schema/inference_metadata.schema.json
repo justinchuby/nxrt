@@ -2381,6 +2381,17 @@
         }
       ]
     },
+    "FieldSource": {
+      "enum": [
+        "history",
+        "static",
+        "year_sin",
+        "year_cos",
+        "local_day_sin",
+        "local_day_cos"
+      ],
+      "type": "string"
+    },
     "GenerationContract": {
       "additionalProperties": false,
       "description": "Authoritative generation defaults and the structural override surface.",
@@ -2566,6 +2577,185 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "GridField": {
+      "additionalProperties": false,
+      "properties": {
+        "fill": {
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mean": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "scale": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "source": {
+          "$ref": "#/$defs/FieldSource"
+        }
+      },
+      "required": [
+        "name",
+        "source",
+        "mean",
+        "scale"
+      ],
+      "type": "object"
+    },
+    "GridForecast": {
+      "additionalProperties": false,
+      "properties": {
+        "default_members": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "default_steps": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "global_port": {
+          "type": "string"
+        },
+        "grid_port": {
+          "type": "string"
+        },
+        "height": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "history": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inputs": {
+          "items": {
+            "$ref": "#/$defs/GridField"
+          },
+          "type": "array"
+        },
+        "noise_channels": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "noise_port": {
+          "type": "string"
+        },
+        "prediction_port": {
+          "type": "string"
+        },
+        "pressure_levels_hpa": {
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "step_seconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "targets": {
+          "items": {
+            "$ref": "#/$defs/GridTarget"
+          },
+          "type": "array"
+        },
+        "width": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "height",
+        "width",
+        "pressure_levels_hpa",
+        "history",
+        "step_seconds",
+        "noise_channels",
+        "default_steps",
+        "default_members",
+        "inputs",
+        "targets",
+        "grid_port",
+        "global_port",
+        "noise_port",
+        "prediction_port"
+      ],
+      "type": "object"
+    },
+    "GridOrigin": {
+      "oneOf": [
+        {
+          "enum": [
+            "latest"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mean": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "mean"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "GridTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/GridOrigin"
+        },
+        "scale": {
+          "description": "Per-level affine scale. The origin is the latest matching physical\nfield for a residual and the declared mean otherwise.",
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "scale",
+        "origin"
+      ],
       "type": "object"
     },
     "HardwareRequirements": {
@@ -4157,6 +4347,17 @@
             }
           ],
           "description": "Typed audio preprocessing transform program and its named tensor outputs."
+        },
+        "forecast": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GridForecast"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered physical fields, temporal feedback and dynamic ensemble defaults."
         },
         "image": {
           "anyOf": [

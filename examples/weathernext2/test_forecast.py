@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import nxrt
@@ -87,6 +86,7 @@ def test_weather_step(tmp_path: Path):
         (result,) = session.run(None, {k: v.numpy() for k, v in inputs.items()})
         np.testing.assert_allclose(result, ref, rtol=2e-5, atol=2e-5)
     config = json.loads((tmp_path / "config.json").read_text())
+    check_package(tmp_path, cfg, cli, mask, model)
     config["graph_config"]["hidden_size"] += 1
     (tmp_path / "config.json").write_text(json.dumps(config))
     bad = tmp_path / "bad.onnx"
@@ -104,17 +104,173 @@ def test_missing_winds(tmp_path: Path):
     xr.Dataset(
         coords={"batch": [0], "time": [0, 1, 2], "level": [500], "lat": [0], "lon": [0]}
     ).to_netcdf(sample)
-    processor = SimpleNamespace(
-        num_input_timesteps=2,
-        pressure_levels=[500],
-        forcing_variables=["clock"],
-        input_variables=[
-            "clock",
-            "100m_u_component_of_wind",
-            "100m_v_component_of_wind",
+    processor = {
+        "history": 2,
+        "inputs": [
+            {"name": name, "source": "history"}
+            for name in ("100m_u_component_of_wind", "100m_v_component_of_wind")
         ],
-    )
+    }
     with pytest.raises(
         ValueError, match="100m_u_component_of_wind.*100m_v_component_of_wind"
     ):
         initial_state(processor, sample)
+
+
+def check_package(directory, cfg, cli, mask, model):
+    from safetensors.torch import save_file
+    from transformers import WeatherNext2FeatureExtractor
+
+    keys = (
+        "input_variables",
+        "forcing_variables",
+        "global_variables",
+        "static_variables",
+        "target_variables",
+        "atmospheric_variables",
+        "pressure_levels",
+        "num_input_timesteps",
+        "noise_channels",
+        "time_step_hours",
+        "grid_latitudes",
+        "grid_longitudes",
+    )
+    config = {k: getattr(cfg, k) for k in keys}
+    mean = {
+        v: ([1.0] * len(cfg.pressure_levels) if v in cfg.atmospheric_variables else 1.0)
+        for v in set(cfg.input_variables) | set(cfg.target_variables)
+    }
+    std = {k: ([2.0] * len(v) if isinstance(v, list) else 2.0) for k, v in mean.items()}
+    config.update(
+        mean_by_level=mean,
+        stddev_by_level=std,
+        diffs_stddev_by_level=std,
+        nan_fill_values={"sea_surface_temperature": 269.0},
+    )
+    (directory / "preprocessor_config.json").write_text(json.dumps(config))
+    (directory / "generation_config.json").write_text(
+        json.dumps({"num_members": 2, "num_steps": 2})
+    )
+    save_file({"attention_mask": mask}, directory / "attention_mask.safetensors")
+    package = directory / "forecast"
+    processor = directory / "preprocessor_config.json"
+    processor.write_text(json.dumps(config | {"time_step_hours": 12}))
+    wrong = subprocess.run(
+        [cli, "import", directory, "--package-dir", package],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert wrong.returncode and "disagree" in wrong.stderr and not package.exists()
+    processor.write_text(json.dumps(config))
+    subprocess.run([cli, "import", directory, "--package-dir", package], check=True)
+    graph = onnx.load(package / "portable/model.onnx", load_external_data=False).graph
+    assert [v.name for v in graph.input] == [
+        "grid_features",
+        "global_features",
+        "noise",
+    ]
+    assert any(
+        v.name == "attention_mask" and v.external_data for v in graph.initializer
+    )
+    assert not any(
+        f.is_symlink() or f.stat().st_nlink != 1
+        for f in package.rglob("*")
+        if f.is_file()
+    )
+    for f in directory.glob("*.safetensors"):
+        f.rename(f.with_suffix(".hidden"))
+    s = nxrt.ForecastSession(package)
+    for f in directory.glob("*.hidden"):
+        f.rename(f.with_suffix(".safetensors"))
+    spec = s.describe()
+    assert spec["step_seconds"] == 21600
+    io = spec["application"]
+    assert io["inputs"]["noise"]["axes"] == [
+        "steps",
+        "batch",
+        "members",
+        "noise_channels",
+    ]
+    assert io["parameters"]["members"]["default"] == 2
+    assert io["outputs"]["temperature"]["axes"] == [
+        "published_steps",
+        "batch",
+        "members",
+        "pressure_levels_hpa",
+        "height",
+        "width",
+    ]
+    proc = WeatherNext2FeatureExtractor(**config, attention_mask=mask)
+    state = {}
+    for k in cfg.input_variables:
+        if k in cfg.forcing_variables:
+            continue
+        axes = [] if k in cfg.static_variables else [2, 2]
+        if k in cfg.atmospheric_variables:
+            axes.append(len(cfg.pressure_levels))
+        state[k] = torch.randn(*axes, 3, 4).numpy()
+    state["sea_surface_temperature"][:, :, :, 1] = np.nan
+    first = np.array([0, 1728280800])
+    times = first[:, None] + np.arange(-2, 2) * 21600
+    clocks = proc.compute_forcings(times)
+    noise = torch.randn(2, 2, 2, cfg.noise_channels)
+    args = {"seconds_since_epoch": first.tolist(), "noise": noise.numpy()}
+    actual = s.run(state, **args)
+    assert actual.keys() == set(cfg.target_variables)
+    assert actual["temperature"].shape == (2, 2, 2, len(cfg.pressure_levels), 3, 4)
+    expanded = {
+        k: torch.as_tensor(v)
+        if k in cfg.static_variables
+        else torch.as_tensor(v).repeat_interleave(2, 0)
+        for k, v in state.items()
+    }
+    expanded.update({k: v[:, :2].repeat_interleave(2, 0) for k, v in clocks.items()})
+    with torch.no_grad():
+        for i in range(2):
+            valid = times[:, 2 + i].repeat(2)
+            inputs = proc(
+                expanded, seconds_since_epoch=valid, noise=noise[i].flatten(0, 1)
+            )
+            expected = proc.postprocess_forecasts(model(**inputs).prediction, expanded)
+            for k, v in expected.items():
+                np.testing.assert_allclose(
+                    actual[k][i].reshape(v.shape),
+                    v.numpy(),
+                    atol=5e-5,
+                    rtol=5e-5,
+                    equal_nan=True,
+                )
+            expanded = proc.advance_state(expanded, expected, valid)
+    selected = s.run(
+        state,
+        forcings={k: v.numpy() for k, v in clocks.items()},
+        noise=noise.numpy(),
+        last_only=True,
+        outputs=["2m_temperature"],
+    )
+    assert list(selected) == ["2m_temperature"]
+    np.testing.assert_allclose(
+        selected["2m_temperature"], actual["2m_temperature"][-1:], rtol=1e-5, atol=1e-5
+    )
+    options = {
+        "seconds_since_epoch": first.tolist(),
+        "steps": 1,
+        "members": 1,
+        "outputs": ["temperature"],
+        "seed": 23,
+    }
+    one = s.run(state, **options)["temperature"]
+    assert one.shape[:3] == (1, 2, 1)
+    np.testing.assert_array_equal(one, s.run(state, **options)["temperature"])
+    for bad in (
+        {"steps": 0},
+        {"members": 0},
+        {"noise": noise.numpy()[0]},
+        {"outputs": ["absent"]},
+        {"seed": 1},
+        {"forcings": {}},
+        {"seconds_since_epoch": [0]},
+    ):
+        with pytest.raises(ValueError):
+            s.run(state, **(args | bad))

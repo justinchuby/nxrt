@@ -268,9 +268,16 @@ fn checkpoint(
     let budget = mapping_budget();
     let workflow = always || sidecar.is_some() || package.is_some();
     let (graph, weights, metadata) = if source.is_dir() {
-        let imported =
-            onnx_transformers_importer::import_for_export(source, budget, workflow.then_some(name))
-                .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
+        use onnx_transformers_importer::ExportTarget;
+        let target = if package.is_some() {
+            ExportTarget::Package(name)
+        } else if workflow {
+            ExportTarget::Workflow(name)
+        } else {
+            ExportTarget::Graph
+        };
+        let imported = onnx_transformers_importer::import_for_export(source, budget, target)
+            .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
         (imported.graph, imported.weights, imported.metadata)
     } else {
         let imported =
