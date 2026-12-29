@@ -4,6 +4,8 @@ import Testing
 
 // Per-session fixture. No global hooks, DNS, credentials or public network.
 private final class Fixture: URLProtocol, @unchecked Sendable {
+  static let stalledAccess = try! HubAccess(token: "fixture_token")
+
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func stopLoading() {}
@@ -14,7 +16,20 @@ private final class Fixture: URLProtocol, @unchecked Sendable {
     var headers = [String: String]()
     var body = "abc"
     let range = request.value(forHTTPHeaderField: "Range")
-    switch url.deletingPathExtension().lastPathComponent {
+    let name = url.deletingPathExtension().lastPathComponent
+    let auth = request.value(forHTTPHeaderField: "Authorization")
+    if ["login", "same", "revoke", "stall"].contains(name) {
+      #expect(auth == "Bearer fixture_token")
+    } else { #expect(auth == nil) }
+    switch name {
+    case "login", "same", "foreign":
+      status = 302
+      headers["Location"] = name == "login" ? "same.onnx"
+        : (name == "same" ? "https://cdn.invalid/foreign" : "https://huggingface.co/back")
+    case "back", "revoke": break
+    case "stall":
+      Self.stalledAccess.revoke()
+      return // No headers or body. Only active transport cancellation can wake this up.
     case "preview", "short", "extra", "encoded", "wrong":
       #expect(range == "bytes=1-2")
       status = 206
@@ -72,6 +87,39 @@ private final class Fixture: URLProtocol, @unchecked Sendable {
     """
     return try HubArtifact(descriptor: Data(json.utf8), maxBytes: 3)
   }
+  for bad in ["", "bad token", "secret\r\nheader", String(repeating: "a", count: 4097)] {
+    #expect(throws: HubError.self) { try HubAccess(token: bad) }
+  }
+  configuration.timeoutIntervalForRequest = 5
+  do {
+    _ = try await pin("stall").withAccess(Fixture.stalledAccess).previewTail(maxBytes: 2, configuration: configuration)
+    Issue.record("A stalled request survived sign-out")
+  } catch let error as URLError {
+    #expect(error.code == .cancelled)
+  }
+  let access = try HubAccess(token: "fixture_token")
+  #expect(!String(reflecting: access).contains("fixture_token"))
+  let account = root.appendingPathComponent("account")
+  try FileManager.default.createDirectory(at: account, withIntermediateDirectories: true)
+  let publicPin = try pin("login")
+  let bound = publicPin.withAccess(access)
+  #expect(bound.descriptor == publicPin.descriptor)
+  let installed = try await bound.download(to: account, configuration: configuration)
+  #expect(try Data(contentsOf: installed) == Data("abc".utf8))
+  let incoming = root.appendingPathComponent("incoming")
+  try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+  let pending = try pin("revoke").withAccess(access)
+  await #expect(throws: CancellationError.self) {
+    try await pending.download(to: incoming, configuration: configuration) { received, _ in
+      if received > 0 { access.revoke() }
+    }
+  }
+  access.revoke()
+  #expect(!FileManager.default.fileExists(atPath: pending.file(in: incoming).path))
+  await #expect(throws: CancellationError.self) {
+    try await pending.download(to: incoming, configuration: configuration)
+  }
+  #expect(try bound.open(in: account) == installed)
   let tail = try await pin("previewRedirect").previewTail(maxBytes: 2, configuration: configuration)
   #expect(tail == Data("bc".utf8))
   for name in ["full", "short", "extra", "wrong", "encoded", "loop", "downgrade"] {

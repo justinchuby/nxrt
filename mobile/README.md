@@ -36,7 +36,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | --- | --- | --- | --- |
 | [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
 | [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
-| [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Qualify gated access and revocation separately from public downloads. On phones test process loss and space reclamation after the last lease. |
+| [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Verify [HubAccess](#authenticated-hub-access) with real gated accounts and server-side revocation. On phones test process loss and space reclamation after the last lease. |
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
@@ -307,6 +307,51 @@ to pin the file. Use an HTTPS link on huggingface.co with the path
 `/owner/model/blob/revision/path` or `/owner/model/resolve/revision/path`.
 Encode a slash inside a revision as `%2F`. Only the optional
 `?download=true` suffix is accepted. Do not paste credentials or signed URLs.
+
+### Authenticated Hub access
+
+The SDK defaults to anonymous requests. After explicit sign-in, create one
+`HubAccess` per login from a [fine-grained read token](https://huggingface.co/docs/hub/security-tokens)
+supplied by the host. The user must already have [repository access](https://huggingface.co/docs/hub/models-gated).
+The SDK does not prompt for credentials or read them from the environment.
+Playground and the optional Swift `HuggingFaceCatalog` search stay anonymous.
+
+```swift
+let access = try HubAccess(token: token)
+let pin = try await HubArtifact.resolve(repository: repo, filename: filename,
+                                        maxBytes: limit, access: access)
+// After the user reviews the revision and size
+let file = try await pin.download(to: accountDirectory)
+```
+
+```kotlin
+// On an I/O worker
+val access = HubAccess(token)
+val pin = HubArtifact.resolve(repo, filename, maxBytes = limit, access = access)
+// After the user reviews the revision and size
+val file = pin.download(accountDirectory)
+```
+
+Keep the login handle so the sign-out handler can call `access.revoke()`
+(on a worker on Android). The handle cannot be reactivated. Revocation drops
+the local token, requests cancellation of active HTTP operations and prevents
+subsequent network use. A transfer that has entered synchronous verification
+and publication can still finish. Await outstanding jobs before removing
+account storage. Revocation does not invalidate the token on Hugging Face
+or remove downloaded files. Use the Hub token settings for remote revocation.
+
+`HubSnapshot.search` and `browse` also accept `access`. Pins selected from
+a snapshot inherit its handle, as do external files planned from a bound
+graph. The handle covers range previews, downloads and `ModelSource` staging.
+Only the canonical HTTPS Hub receives the bearer header. Once a request
+leaves that origin, all subsequent hops are anonymous, even on return.
+Descriptors never store tokens. Rebind a restored pin with
+`pin.withAccess(access)` after login.
+
+Scope model stores, transfer caches, shared jobs and any optional
+`swift-huggingface` cache to the signed-in account. An offline open or a
+verified local cache hit does not check remote permissions. Never ship
+tokens in an app, paste them into repository URLs or include them in logs.
 
 ### Search and browse
 
