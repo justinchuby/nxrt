@@ -10,7 +10,6 @@ import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -105,7 +104,10 @@ fun checkVariant(context: Context) {
                             check(events.size == 4)
                             check(events.last() == GenerationEvent.Finished(GenerationEvent.FinishReason.MAX_TOKENS))
                         }
-                        check(flow.take(1).single() == events.first())
+                        for (count in 1..2) {
+                            check(flow.take(count).toList() == events.take(count))
+                            check(flow.toList() == events)
+                        }
                         val downstream = runCatching { flow.collect { error("downstream") } }.exceptionOrNull()
                         check(downstream?.message == "downstream")
                         check(flow.toList() == events)

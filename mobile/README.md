@@ -493,6 +493,15 @@ after the synchronous call and closes on the same worker before join returns.
 These checks inject the grant change directly. They do not simulate physical
 RAM exhaustion, process death, GPU fences or a generative decode loop.
 
+For generation, the GenAI C API test
+`cancel_at_prefill_and_decode_boundaries_then_retry` pauses the tiny decoder
+after the first or second forward and cancels from a second thread. It checks
+the exact published token prefix, forward count and a complete retry on the
+same engine. Run `cargo test -p nxrt-genai-capi --lib` to exercise these
+checkpoints. The standalone mobile consumers separately exercise early exit
+and model reuse at delivery boundaries. A managed workflow may commit before
+delivery, so callback counts alone cannot locate an in-flight forward.
+
 ## Validation
 
 Run host checks first, then build device targets. Test repeat inference,

@@ -215,12 +215,21 @@ public struct Generation: AsyncSequence, Sendable {
         return event
       } catch {
         ended = true
-        turn.cancel()
+        await cancelAndWait()
         throw error
       }
     }
 
+    /// Request cancellation without waiting for an in-flight native call.
     public func cancel() { turn.cancel() }
+
+    /// Stop this turn and wait for its request to be freed on the owner thread.
+    /// The model stays open. Calling this before first demand starts no work.
+    public func cancelAndWait() async {
+      turn.cancel()
+      if started { await turn.waitForRelease() }
+    }
+
     deinit { cancel() }
   }
 }
@@ -234,6 +243,7 @@ private final class Turn: @unchecked Sendable {
   private var terminal: Result<GenerationEvent, any Error>?
   private var request: OpaquePointer?
   private var stopped = false
+  private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
   var cancelled: Bool { condition.withLock { stopped } }
 
@@ -268,12 +278,24 @@ private final class Turn: @unchecked Sendable {
     return event
   }
 
+  func waitForRelease() async {
+    await withCheckedContinuation { waiter in
+      condition.withLock {
+        if terminal != nil { waiter.resume() }
+        else { releaseWaiters.append(waiter) }
+      }
+    }
+  }
+
+  // Called only after the native request is freed and the model gate released.
   func finish(_ result: Result<GenerationEvent, any Error>) {
     condition.withLock {
       let outcome = stopped ? .failure(CancellationError()) : result
       terminal = outcome
       demand?.resume(with: outcome)
       demand = nil
+      for waiter in releaseWaiters { waiter.resume() }
+      releaseWaiters.removeAll()
     }
   }
 

@@ -331,6 +331,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancel_at_prefill_and_decode_boundaries_then_retry() {
+        use crate::{oge_engine_free, oge_engine_load};
+        use nxrt_engine::GenerationBoundary;
+        use std::ffi::CString;
+        use std::sync::{Arc, Mutex, atomic::AtomicUsize, mpsc};
+        use std::time::Duration;
+
+        unsafe extern "C" fn receive(data: *mut c_void, id: u32, _: *const u8, _: usize) -> u8 {
+            // SAFETY: synchronous callback into an exclusively borrowed vector.
+            unsafe { (*data.cast::<Vec<u32>>()).push(id) };
+            1
+        }
+        let path = CString::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm"
+        ))
+        .unwrap();
+        // SAFETY: the engine stays on this thread. Each request outlives both
+        // the synchronous stream and the scoped thread borrowing it to cancel.
+        unsafe {
+            let engine = oge_engine_load(path.as_ptr());
+            assert!(!engine.is_null());
+            let run = |request: &OgeGeneration| {
+                let mut ids = Vec::<u32>::new();
+                let finish = oge_engine_stream(
+                    engine,
+                    request,
+                    b"a".as_ptr(),
+                    1,
+                    3,
+                    Some(receive),
+                    (&raw mut ids).cast(),
+                );
+                (finish, ids)
+            };
+            let complete = || {
+                let request = oge_generation_new(engine);
+                assert!(!request.is_null());
+                let result = run(&*request);
+                oge_generation_free(request);
+                result
+            };
+            let expected = complete();
+            assert_eq!(expected.0, OgeFinish::MaxTokens);
+            assert_eq!(expected.1.len(), 3);
+            for stop in [1, 2] {
+                let (reached, wait) = mpsc::channel();
+                let (resume, stopped) = mpsc::channel();
+                let stopped = Mutex::new(stopped);
+                let forwards = Arc::new(AtomicUsize::new(0));
+                let observed = forwards.clone();
+                let control = GenerationControl::new().with_checkpoint(move |boundary| {
+                    if boundary == GenerationBoundary::AfterDecoderForward
+                        && observed.fetch_add(1, Ordering::SeqCst) + 1 == stop
+                    {
+                        reached.send(())?;
+                        stopped
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))?;
+                    }
+                    Ok(())
+                });
+                let request = oge_generation_new(engine);
+                assert!(!request.is_null());
+                assert!(matches!((*request).control, Control::Native(_)));
+                (*request).control = Control::Native(control.into_streaming().unwrap());
+                let shared = &*request;
+                let (finish, ids) = std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                        oge_generation_cancel(shared);
+                        resume.send(()).unwrap();
+                    });
+                    run(shared)
+                });
+                oge_generation_free(request);
+                assert_eq!(finish, OgeFinish::Cancelled);
+                assert_eq!(forwards.load(Ordering::SeqCst), stop);
+                assert_eq!(ids, expected.1[..stop - 1]);
+                assert_eq!(complete(), expected);
+            }
+            oge_engine_free(engine);
+        }
+    }
+
+    #[test]
     fn text_history_uses_admitted_template_and_fails_closed() {
         use crate::{oge_engine_free, oge_engine_load, oge_last_error};
         use std::ffi::{CStr, CString};
