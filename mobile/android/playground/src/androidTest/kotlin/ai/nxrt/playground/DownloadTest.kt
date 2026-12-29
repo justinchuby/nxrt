@@ -3,6 +3,11 @@ package ai.nxrt.playground
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubSelection
 import ai.nxrt.ModelSource
+import ai.nxrt.ModelStore
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeout
 import ai.nxrt.StagingPolicy
 import ai.nxrt.LocalFileSource
 import androidx.test.platform.app.InstrumentationRegistry
@@ -84,6 +89,69 @@ class DownloadTest {
                 check(session.run(mapOf("X" to x), listOf("Y")).getValue("Y").toFloatArray().single() == 0f)
             }
         } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun sharedDownload() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "shared").toFile()
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            val pin = HubArtifact(
+                """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"model.onnx","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}""",
+                3)
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            val source = object : ModelSource {
+                override val filename = pin.filename
+                override fun stage(directory: File, policy: StagingPolicy, progress: (Long, Long?) -> Unit,
+                                   checkCancelled: () -> Unit): File {
+                    calls.incrementAndGet()
+                    progress(1, 3)
+                    val deadline = System.nanoTime() + 10_000_000_000L
+                    while (!release.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        checkCancelled()
+                        check(System.nanoTime() < deadline) { "Timed out waiting for release" }
+                    }
+                    checkCancelled()
+                    pin.file(directory).writeText("abc")
+                    return pin.open(directory)
+                }
+            }
+            ModelStore.setLimit(directory, 3)
+            val active = CompletableDeferred<Unit>()
+            val only = async {
+                Downloads(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) active.complete(Unit) }
+            }
+            withTimeout(5000) { active.await() }
+            only.cancelAndJoin()
+            withTimeout(5000) {
+                while (ModelStore.budget(directory).charged != 0L) kotlinx.coroutines.delay(5)
+            }
+            check(Downloads(directory).list().single().files.single().descriptor == pin.descriptor)
+            val started = CompletableDeferred<Unit>()
+            val joined = CompletableDeferred<Unit>()
+            val first = async {
+                Downloads(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) started.complete(Unit) }
+            }
+            withTimeout(5000) { started.await() }
+            val store = Downloads(directory) { source }
+            val second = async {
+                store.install(pin, emptyList()) { n, _ -> if (n == 1L) joined.complete(Unit) }
+            }
+            withTimeout(5000) { joined.await() }
+            val denied = runCatching { store.install(pin, emptyList(), 2) { _, _ -> } }
+            check(denied.exceptionOrNull() is IllegalArgumentException)
+            val conflict = HubArtifact(pin.descriptor.replace("ba7816", "aa7816"), 3)
+            val mismatch = runCatching { store.install(conflict, emptyList()) { _, _ -> } }
+            check(mismatch.exceptionOrNull() is IllegalStateException)
+            first.cancelAndJoin()
+            release.countDown()
+            val root = second.await()
+            check(calls.get() == 2 && ModelStore.roots(directory).single() == root)
+            check(pin.open(root).readText() == "abc")
+        } finally {
+            release.countDown()
             directory.deleteRecursively()
         }
     }

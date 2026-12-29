@@ -112,7 +112,7 @@ if [[ "${2:-}" == --playground ]]; then
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
-    for name in testUnavailablePlanIsDistinctFromZero testResumeOffline testDeletionDrainsWriter testPackageDirectoryHints testMixedFeeds testImageInput testMediaInputs testPackagedGraph; do
+    for name in testUnavailablePlanIsDistinctFromZero testResumeOffline testSharedDownload testDeletionDrainsWriter testPackageDirectoryHints testMixedFeeds testImageInput testMediaInputs testPackagedGraph; do
         grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {
             echo "$name did not pass. Use an iPhone simulator with an empty Playground library." >&2
             exit 1

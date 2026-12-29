@@ -220,6 +220,13 @@ default branch moved. **Discard download** frees the staged files without
 touching installed models. An unreadable plan can only be discarded. No
 download restarts automatically.
 
+Within each Playground process, simultaneous requests for the same pinned
+selection in the same library share a transfer, quota reservation and install.
+Each caller must pass its own size checks. A different digest or companion
+list for an active entrypoint conflicts. Pausing one request detaches it.
+The transfer stops when the last request leaves. Wait for it to stop before
+resuming or discarding its journal.
+
 The Playground keeps the selection, partial bytes and completed files in an
 app-private directory excluded from backup. Retry verifies each completed
 file (including the TinyStories model before fetching a missing tokenizer).

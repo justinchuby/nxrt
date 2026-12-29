@@ -207,6 +207,91 @@ final class DownloadTests: XCTestCase {
     XCTAssertEqual(try outputs["Y"]?.floats(), [0])
   }
 
+  private actor PausedSource: ModelSource {
+    nonisolated let filename = "model.onnx"
+    let pin: HubArtifact
+    var calls = 0
+    var ready = false
+    init(_ pin: HubArtifact) { self.pin = pin }
+    func release() { ready = true }
+
+    func stage(in directory: URL, policy: StagingPolicy, progress: @escaping TransferProgress) async throws -> URL {
+      calls += 1
+      progress(1, 3)
+      while !ready { try await Task.sleep(for: .milliseconds(5)) }
+      let path = pin.file(in: directory)
+      try Data("abc".utf8).write(to: path)
+      return try pin.open(in: directory)
+    }
+  }
+
+  func testSharedDownload() async throws {
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let json = """
+      {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"model.onnx","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+      """
+    let pin = try HubArtifact(descriptor: Data(json.utf8), maxBytes: 3)
+    let source = PausedSource(pin)
+    let store = Downloads(directory: directory) { _ in source }
+    try await ModelStore.shared.setLimit(3, in: directory)
+    // The final subscriber leaving should pause the worker and retain its journal.
+    let only = Task { try await store.install(pin, companions: [], progress: nil) }
+    for _ in 0..<500 {
+      if await source.calls == 1 { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    only.cancel()
+    do {
+      _ = try await only.value
+      XCTFail("Published a cancelled transfer")
+    } catch is CancellationError {}
+    for _ in 0..<500 {
+      if try await ModelStore.shared.budget(directory).charged == 0 { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let pending = try await store.list()
+    XCTAssertEqual(pending.count, 1)
+    let first = Task { try await store.install(pin, companions: [], progress: nil) }
+    defer { first.cancel() }
+    for _ in 0..<500 {
+      if await source.calls == 2 { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let progress = Progress(totalUnitCount: 3)
+    let second = Task { try await store.install(pin, companions: [], progress: progress) }
+    defer { second.cancel() }
+    for _ in 0..<500 {
+      if progress.completedUnitCount == 1 { break }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(progress.completedUnitCount, 1)
+    do {
+      _ = try await store.install(pin, companions: [], progress: nil, budget: 2)
+      XCTFail("Joining bypassed a lower budget")
+    } catch is LabError {}
+    let changed = json.replacingOccurrences(of: "ba7816", with: "aa7816")
+    let conflict = try HubArtifact(descriptor: Data(changed.utf8), maxBytes: 3)
+    do {
+      _ = try await store.install(conflict, companions: [], progress: nil)
+      XCTFail("Joined a different integrity pin")
+    } catch is LabError {}
+    first.cancel()
+    do {
+      _ = try await first.value
+      XCTFail("Cancelled subscriber received a result")
+    } catch is CancellationError {}
+    await source.release()
+    let root = try await second.value
+    let calls = await source.calls
+    XCTAssertEqual(calls, 2) // one paused transfer, then one shared retry
+    XCTAssertEqual(progress.completedUnitCount, 3)
+    XCTAssertEqual(try Data(contentsOf: pin.open(in: root)), Data("abc".utf8))
+    let installed = try await ModelStore.shared.roots(in: directory)
+    XCTAssertEqual(installed, [root])
+  }
+
   func testResumeOffline() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
