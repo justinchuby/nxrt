@@ -36,7 +36,7 @@ struct ComponentSignature {
     /// initializers resolved from sidecar files are included. This is what a
     /// speculative shared-weight relationship must resolve against.
     initializers: BTreeSet<String>,
-    /// Graph outputs transitively reached by each graph input or initializer.
+    /// Transitive outputs only for sources requested by the admission contract.
     reachable_outputs: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -46,13 +46,75 @@ pub(crate) fn validate_pipeline_admission(
     speculative: Option<&nxrt_metadata::SpeculativeContract>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<()> {
-    let signatures = inspect_component_signatures(model_paths, limits)?;
+    let signatures = inspect_component_signatures(model_paths, limits, speculative)?;
     validate_workflow_signatures(&spec.workflow, &signatures)?;
     if let Some(speculative) = speculative {
         validate_speculative_shared_initializers(speculative, &signatures)?;
         validate_dflash_required_input_reachability(speculative, &signatures)?;
     }
     Ok(())
+}
+
+fn dflash_proposer_inputs<'a>(
+    conditioning: &'a nxrt_metadata::MaskedBlockConditioning,
+    block: &'a nxrt_metadata::MaskedBlockLayout,
+    shared_weights: &'a nxrt_metadata::MaskedBlockSharedWeights,
+) -> [(&'static str, &'a str); 6] {
+    [
+        (
+            "conditioning.proposer_input",
+            conditioning.proposer_input.as_str(),
+        ),
+        (
+            "block.noise_embeddings_input",
+            block.noise_embeddings_input.as_str(),
+        ),
+        (
+            "block.masked_positions_input",
+            block.masked_positions_input.as_str(),
+        ),
+        (
+            "block.position_ids_input",
+            block.position_ids_input.as_str(),
+        ),
+        (
+            "block.attention_mask_input",
+            block.attention_mask_input.as_str(),
+        ),
+        (
+            "shared_weights.output_projection.proposer_input",
+            shared_weights.output_projection.proposer_input.as_str(),
+        ),
+    ]
+}
+
+// Port and initializer inventory is mandatory for every component. Only
+// masked-block verification asks whether a particular source reaches an
+// output. Never walk a graph once per checkpoint tensor to answer that.
+fn reachability_sources<'a>(
+    component: &str,
+    speculative: Option<&'a nxrt_metadata::SpeculativeContract>,
+) -> BTreeSet<&'a str> {
+    let mut sources = BTreeSet::new();
+    if let Some(spec) = speculative
+        && let nxrt_metadata::SpeculativeProposalExecution::MaskedBlock {
+            conditioning,
+            block,
+            shared_weights,
+            ..
+        } = &spec.proposal_execution
+    {
+        if component == spec.proposer {
+            sources.extend(
+                dflash_proposer_inputs(conditioning, block, shared_weights).map(|(_, port)| port),
+            );
+        }
+        if component == spec.target {
+            sources.insert(shared_weights.input_embedding.table.as_str());
+            sources.insert(shared_weights.output_projection.initializer.as_str());
+        }
+    }
+    sources
 }
 
 fn validate_dflash_required_input_reachability(
@@ -85,32 +147,7 @@ fn validate_dflash_required_input_reachability(
     if let Some(probabilities) = outputs.proposal_probabilities.as_ref() {
         semantic_outputs.insert(probabilities.clone());
     }
-    for (field, port) in [
-        (
-            "conditioning.proposer_input",
-            conditioning.proposer_input.as_str(),
-        ),
-        (
-            "block.noise_embeddings_input",
-            block.noise_embeddings_input.as_str(),
-        ),
-        (
-            "block.masked_positions_input",
-            block.masked_positions_input.as_str(),
-        ),
-        (
-            "block.position_ids_input",
-            block.position_ids_input.as_str(),
-        ),
-        (
-            "block.attention_mask_input",
-            block.attention_mask_input.as_str(),
-        ),
-        (
-            "shared_weights.output_projection.proposer_input",
-            shared_weights.output_projection.proposer_input.as_str(),
-        ),
-    ] {
+    for (field, port) in dflash_proposer_inputs(conditioning, block, shared_weights) {
         let reached = proposer
             .reachable_outputs
             .get(port)
@@ -624,12 +661,18 @@ fn validate_invocation_ports(
 fn inspect_component_signatures(
     model_paths: &BTreeMap<String, PathBuf>,
     limits: &nxrt_loader::OnnxLoadLimits,
+    speculative: Option<&nxrt_metadata::SpeculativeContract>,
 ) -> Result<BTreeMap<String, ComponentSignature>> {
     model_paths
         .iter()
         .map(|(component, path)| {
-            inspect_component_signature(component, path, limits)
-                .map(|signature| (component.clone(), signature))
+            inspect_component_signature(
+                component,
+                path,
+                limits,
+                reachability_sources(component, speculative),
+            )
+            .map(|signature| (component.clone(), signature))
         })
         .collect()
 }
@@ -638,6 +681,7 @@ fn inspect_component_signature(
     component: &str,
     path: &Path,
     limits: &nxrt_loader::OnnxLoadLimits,
+    sources: BTreeSet<&str>,
 ) -> Result<ComponentSignature> {
     let bytes = nxrt_loader::read_model_binary(path, limits).map_err(|error| {
         component_inspection_error(
@@ -681,39 +725,17 @@ fn inspect_component_signature(
         )));
     }
 
-    let mut signature = ComponentSignature::default();
-    let initializer_names = source_graph
-        .initializer
-        .iter()
-        .map(|initializer| initializer.name.as_str())
-        .collect::<BTreeSet<_>>();
-    // Retain the target's initializer inventory so a folded-carry
-    // `token_embedding.table` can be resolved against the exact set of weights
-    // the model owns, rather than trusting the declared string.
-    signature.initializers = initializer_names
-        .iter()
-        .map(|name| name.to_string())
-        .collect();
-    let graph_outputs = source_graph
-        .output
-        .iter()
-        .map(|output| output.name.as_str())
-        .collect::<BTreeSet<_>>();
-    for source in source_graph
-        .input
-        .iter()
-        .map(|input| input.name.as_str())
-        .chain(initializer_names.iter().copied())
-    {
-        signature.reachable_outputs.insert(
-            source.to_string(),
-            reachable_graph_outputs(source_graph, source, &graph_outputs),
-        );
-    }
-
+    let mut signature = ComponentSignature {
+        initializers: source_graph
+            .initializer
+            .iter()
+            .map(|init| init.name.clone())
+            .collect(),
+        ..Default::default()
+    };
     for input in &source_graph.input {
         let name = input.name.clone();
-        if initializer_names.contains(name.as_str()) {
+        if signature.initializers.contains(name.as_str()) {
             signature.defaulted_inputs.insert(name.clone());
         }
         signature
@@ -728,26 +750,34 @@ fn inspect_component_signature(
             .insert(name, raw_port_signature(component, path, output, "output")?);
     }
 
+    for source in sources {
+        // A name internal to the graph must not satisfy a required port.
+        if signature.inputs.contains_key(source) || signature.initializers.contains(source) {
+            signature.reachable_outputs.insert(
+                source.to_owned(),
+                reachable_graph_outputs(source_graph, source),
+            );
+        }
+    }
     Ok(signature)
 }
 
 fn reachable_graph_outputs(
     graph: &nxrt_loader::proto::onnx::GraphProto,
     source: &str,
-    graph_outputs: &BTreeSet<&str>,
 ) -> BTreeSet<String> {
-    let mut reachable = BTreeSet::from([source.to_string()]);
+    let mut reachable = BTreeSet::from([source]);
     loop {
         let mut changed = false;
         for node in &graph.node {
             if node
                 .input
                 .iter()
-                .any(|input| !input.is_empty() && reachable.contains(input))
+                .any(|input| !input.is_empty() && reachable.contains(input.as_str()))
             {
                 for output in &node.output {
                     if !output.is_empty() {
-                        changed |= reachable.insert(output.clone());
+                        changed |= reachable.insert(output.as_str());
                     }
                 }
             }
@@ -756,10 +786,11 @@ fn reachable_graph_outputs(
             break;
         }
     }
-    graph_outputs
+    graph
+        .output
         .iter()
-        .filter(|output| reachable.contains(**output))
-        .map(|output| (*output).to_string())
+        .filter(|output| reachable.contains(output.name.as_str()))
+        .map(|output| output.name.clone())
         .collect()
 }
 
@@ -985,8 +1016,30 @@ mod tests {
     fn verifier_signatures() -> BTreeMap<String, ComponentSignature> {
         let mut model_paths = BTreeMap::new();
         model_paths.insert("verifier".to_string(), verifier_model_path());
-        inspect_component_signatures(&model_paths, &nxrt_loader::OnnxLoadLimits::default())
+        inspect_component_signatures(&model_paths, &nxrt_loader::OnnxLoadLimits::default(), None)
             .expect("verifier fixture should inspect")
+    }
+
+    #[test]
+    fn reachability_is_limited_to_requested_external_sources() {
+        let signatures = verifier_signatures();
+        let ordinary = &signatures["verifier"];
+        assert!(ordinary.reachable_outputs.is_empty());
+        assert!(ordinary.initializers.contains("const_1d_0"));
+        assert!(ordinary.inputs.contains_key("proposed_tokens"));
+        assert!(ordinary.outputs.contains_key("target_scores"));
+        let chained = chained_speculative_with_table("const_1d_0");
+        assert!(reachability_sources("verifier", Some(&chained)).is_empty());
+        let signature = inspect_component_signature(
+            "verifier",
+            &verifier_model_path(),
+            &nxrt_loader::OnnxLoadLimits::default(),
+            BTreeSet::from(["proposed_tokens", "const_1d_0", "v_Shape_0", "missing"]),
+        )
+        .unwrap();
+        assert_eq!(signature.reachable_outputs.len(), 2);
+        assert!(signature.reachable_outputs["proposed_tokens"].contains("target_scores"));
+        assert!(!signature.reachable_outputs["const_1d_0"].is_empty());
     }
 
     /// Build a chained-proposer speculative contract whose folded-carry
