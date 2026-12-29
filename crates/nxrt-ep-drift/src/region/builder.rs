@@ -971,12 +971,14 @@ pub(crate) fn word_shader<const N: usize>(
     word_shader_grid(api, inputs, output, None, source)
 }
 
+pub(crate) const WORD_GRID_EDGE: usize = 1024;
+
 /// Keep the first two dispatch axes bounded for large flat word buffers.
 pub(crate) fn word_grid(output_words: usize) -> [i32; 3] {
     let slices = output_words.div_ceil(4);
-    let x = slices.clamp(1, 1024);
+    let x = slices.clamp(1, WORD_GRID_EDGE);
     let rows = slices.div_ceil(x);
-    let y = rows.clamp(1, 1024);
+    let y = rows.clamp(1, WORD_GRID_EDGE);
     [x as i32, y as i32, rows.div_ceil(y) as i32]
 }
 
