@@ -109,51 +109,108 @@ pub unsafe fn copy_shape_only(
         return Ok(());
     }
 
-    let rank = input.shape.len();
-    if output.is_contiguous()
-        && rank <= 16
-        && let Some(&cols) = input.shape.last()
-        && input.strides.last() == Some(&1)
-        && input.strides.iter().all(|&step| step >= 0)
-        && ranges_disjoint(
-            src.addr(),
-            positive_strided_span(input, width, src.addr()),
-            dst.addr(),
-            bytes,
-        )
+    // For scalar gathers into dense storage, keep the specialized Host gather.
+    if let (Some(mut from), Some(mut to)) = (
+        Runs::new(input.shape, input.strides, width, src.addr()),
+        Runs::new(output.shape, output.strides, width, dst.addr()),
+    ) && (from.run > width || to.run < bytes)
+        && (from.end <= to.start || to.end <= from.start)
     {
-        let row_bytes = cols * width;
-        let mut coords = [0; 16];
-        for row in 0..(len / cols) {
-            let offset = coords[..rank - 1]
-                .iter()
-                .zip(input.strides)
-                .map(|(&index, &step)| index * step as usize)
-                .sum::<usize>();
-            // SAFETY: the row span is within the input, and the checked whole
-            // source/destination spans are disjoint.
+        // SAFETY: validated views describe the same logical byte count.
+        // Each chunk stays inside a contiguous run on both sides. The
+        // complete bounding ranges are disjoint, including negative strides.
+        let mut remaining = bytes;
+        while remaining != 0 {
+            let count = from.left.min(to.left);
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    src.add(offset * width),
-                    dst.add(row * row_bytes),
-                    row_bytes,
+                    src.offset(from.position()),
+                    dst.offset(to.position()),
+                    count,
                 );
             }
-            super::host::next_index(&input.shape[..rank - 1], &mut coords[..rank - 1]);
+            remaining -= count;
+            if remaining != 0 {
+                from.advance(count);
+                to.advance(count);
+            }
         }
         return Ok(());
     }
     write_dense_bytes(output, &to_dense_bytes(input)?)
 }
 
-fn positive_strided_span(input: &TensorView<'_>, width: usize, origin: usize) -> Option<usize> {
-    let elements = ViewElementRange::new(input.shape, input.strides)
-        .ok()??
-        .maximum();
-    let last = usize::try_from(elements).ok()?.checked_add(1)?;
-    let bytes = last.checked_mul(width)?;
-    isize::try_from(bytes).ok()?;
-    origin.checked_add(bytes)
+// Follow each layout independently in logical order. A reshape may pair
+// different ranks and row lengths. Only the non-dense prefix needs a cursor.
+struct Runs<'a> {
+    shape: &'a [usize],
+    strides: &'a [i64],
+    index: [usize; 16],
+    width: usize,
+    run: usize,
+    left: usize,
+    offset: isize,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> Runs<'a> {
+    fn new(shape: &'a [usize], strides: &'a [i64], width: usize, origin: usize) -> Option<Self> {
+        let range = ViewElementRange::new(shape, strides).ok()??;
+        let byte_offset = |n: i128| isize::try_from(n.checked_mul(width as i128)?).ok();
+        let start = origin.checked_add_signed(byte_offset(range.minimum())?)?;
+        let end = origin.checked_add_signed(byte_offset(range.maximum().checked_add(1)?)?)?;
+        let mut rank = shape.len();
+        let mut elements = 1usize;
+        while rank > 0 {
+            let axis = rank - 1;
+            if shape[axis] != 1 && strides[axis] != elements as i64 {
+                break;
+            }
+            elements *= shape[axis];
+            rank -= 1;
+        }
+        let index = [0; 16];
+        if rank > index.len() {
+            return None;
+        }
+        let run = elements * width;
+        Some(Self {
+            shape: &shape[..rank],
+            strides: &strides[..rank],
+            index,
+            width,
+            run,
+            left: run,
+            offset: 0,
+            start,
+            end,
+        })
+    }
+
+    fn position(&self) -> isize {
+        self.offset + (self.run - self.left) as isize
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.left -= n;
+        if self.left != 0 {
+            return;
+        }
+        self.left = self.run;
+        // Each intermediate offset is a valid row origin. Reset singleton
+        // axes before multiplying by the byte width (their stride is unused).
+        for axis in (0..self.shape.len()).rev() {
+            let step = self.strides[axis] as isize;
+            self.index[axis] += 1;
+            if self.index[axis] < self.shape[axis] {
+                self.offset += step * self.width as isize;
+                break;
+            }
+            self.index[axis] = 0;
+            self.offset -= (self.shape[axis] - 1) as isize * step * self.width as isize;
+        }
+    }
 }
 
 fn check_copy_extent(op: &str, shape: &[usize], bytes: usize) -> Result<()> {
@@ -217,5 +274,60 @@ mod tests {
         // SAFETY: both contiguous views fit in the same live array.
         unsafe { copy_shape_only("Reshape", &input, &mut shifted) }.unwrap();
         assert_eq!(dense, [-99, 1, 1, 2, 3, 4, -99]);
+    }
+
+    #[test]
+    fn splits_dense_suffixes_and_leaves_row_padding_untouched() -> Result<()> {
+        let src = [1u8, 2, 3, 4, 5, 6, 99, 99, 99, 7, 8, 9, 10, 11, 12];
+        let mut dst = [88u8; 18];
+        let input = TensorView::new(
+            DevicePtr(src.as_ptr().cast()),
+            DataType::Uint8,
+            &[2, 2, 3],
+            &[9, 3, 1],
+            DeviceId::cpu(),
+        );
+        let mut output = TensorMut::new(
+            DevicePtrMut(dst.as_mut_ptr().cast()),
+            DataType::Uint8,
+            &[3, 4],
+            &[6, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(1);
+        // SAFETY: both arrays cover all logical rows including the shifted origin.
+        unsafe { copy_shape_only("Reshape", &input, &mut output) }?;
+        assert_eq!(
+            dst,
+            [
+                88, 1, 2, 3, 4, 88, 88, 5, 6, 7, 8, 88, 88, 9, 10, 11, 12, 88
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn broadcast_into_reversed_rows_handles_unaligned_origins() -> Result<()> {
+        let src = [99u8, 1, 2, 3, 4];
+        let mut dst = [88u8; 12];
+        let input = TensorView::new(
+            DevicePtr(src.as_ptr().wrapping_add(1).cast()),
+            DataType::Float16,
+            &[2, 1, 2],
+            &[0, i64::MAX, 1],
+            DeviceId::cpu(),
+        );
+        let mut output = TensorMut::new(
+            DevicePtrMut(dst.as_mut_ptr().wrapping_add(1).cast()),
+            DataType::Float16,
+            &[2, 2],
+            &[-3, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(6);
+        // SAFETY: byte copies touch only src[1..5] and dst[1..5], dst[7..11].
+        unsafe { copy_shape_only("Reshape", &input, &mut output) }?;
+        assert_eq!(dst, [88, 1, 2, 3, 4, 88, 88, 1, 2, 3, 4, 88]);
+        Ok(())
     }
 }

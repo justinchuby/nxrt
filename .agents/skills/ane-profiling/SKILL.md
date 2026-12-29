@@ -43,3 +43,9 @@ For an optimistic time floor, take the larger of operations divided by applicabl
 For the [SD 1.5 comparison](https://github.com/justinchuby/nxrt/pull/4060), replay the same initial latent, token IDs and scheduler. The workload used 512×512, 20 Euler steps, guidance 7.5 and seed 1234. ANE used two FP16 invocations per step and Drift used FP32 batch two. Include CPU text encoding, denoising with host updates, VAE, I/O and PNG in wall time. Separate first image including preparation from the median and range of subsequent images. Choose equivalent boundaries for other workloads.
 
 Compare finite raw outputs against each provider's own baseline before comparing providers. For scheduling-only changes check exact equality when deterministic. For arithmetic changes report tolerances, relative L2 and absolute error. Locate divergence with identical branch inputs, then test full feedback trajectories. Recheck relevant Drift fusions when changing shared graph preparation.
+
+## Measure transfers across strided views
+
+- Record both logical shapes, Host element strides, IOSurface byte strides and offsets. A compact Host view can still face a padded surface. Check that each byte stride divides by the element width before mapping it to a tensor stride.
+- Benchmark dense rows, padding on either side, different pitches on both sides, broadcast rows and a transposed scalar gather. Interleave baseline and candidate in both orders. A row-copy win can hide a slower scalar gather. Check raw bits, untouched padding, reversed rows and overlapping ranges.
+- Separate the Host copy, surface lock and complete request timings. Confirm that the request actually reaches the strided branch before attributing a generation speedup to it. Count the remaining copy into the surface even when the intermediate allocation disappears.
