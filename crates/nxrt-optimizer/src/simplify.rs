@@ -65,6 +65,16 @@ impl OptimizationPass for SimplifyViews {
                     g.remove_node(id);
                     changed = true;
                 }
+            } else if let Some(source) = expression::implicit_broadcast(g, node)
+                && g.value(source).device.is_none()
+                && g.value(out).device.is_none()
+                && g.value(out).metadata_props.is_empty()
+                && g.value(source).tensor_dtype().is_some()
+                && g.value(source).tensor_dtype() == g.value(out).tensor_dtype()
+            {
+                g.replace_all_uses(out, source);
+                g.remove_node(id);
+                changed = true;
             } else if node.op_type == "Transpose"
                 && let Some((source, perm)) = expression::compose(g, node, &exposed)
             {

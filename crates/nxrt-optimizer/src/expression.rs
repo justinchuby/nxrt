@@ -452,3 +452,58 @@ fn private_unary(
         && !exposed.contains(&value))
     .then_some(*x)
 }
+
+/// An explicit Expand is redundant when its only consumer already
+/// broadcasts against the *same* target operand. This uses associativity
+/// of multidirectional broadcasting, including dynamic and zero extents.
+/// Do not use matching symbolic annotations as evidence of dataflow.
+pub fn implicit_broadcast(g: &Graph, n: &Node) -> Option<ValueId> {
+    if !plain(n) || n.op_type != "Expand" || !n.attributes.is_empty() || g.effective_opset(n)? < 8 {
+        return None;
+    }
+    let [Some(data), Some(target)] = n.inputs() else {
+        return None;
+    };
+    let [Some(out)] = n.outputs() else {
+        return None;
+    };
+    let [user] = *g.consumers(*out).as_slice() else {
+        return None;
+    };
+    let op = g.node(user);
+    if !plain(op) || !op.attributes.is_empty() {
+        return None;
+    }
+    let (arity, since) = match op.op_type.as_str() {
+        "Where" => (3, 9),
+        "Add" | "Sub" | "Mul" | "Div" | "And" | "Or" | "Equal" | "Less" | "Greater" => (2, 7),
+        _ => return None,
+    };
+    if op.inputs().len() != arity
+        || op.input_values().count() != arity
+        || g.effective_opset(op)? < since
+    {
+        return None;
+    }
+    let has_peer = |x| x != *out && op.input_values().any(|v| v == x);
+    if let Some(shape) = g.value(*target).producer() {
+        let shape = g.node(shape);
+        let span = span(g, shape)?;
+        let peer = shape.inputs()[0]?;
+        return (has_peer(peer) && g.value(peer).rank()? == span.len()).then_some(*data);
+    }
+    let (dims, 1) = literal(g, *target)? else {
+        return None;
+    };
+    op.input_values()
+        .any(|peer| {
+            peer != *out
+                && g.value(peer).tensor_shape().is_some_and(|shape| {
+                    shape.len() == dims.len()
+                        && shape.iter().zip(&dims).all(|(d, &expected)| {
+                            d.as_static().and_then(|n| i64::try_from(n).ok()) == Some(expected)
+                        })
+                })
+        })
+        .then_some(*data)
+}

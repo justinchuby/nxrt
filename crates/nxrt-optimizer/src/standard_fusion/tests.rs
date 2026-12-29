@@ -627,6 +627,31 @@ fn fuses_rotary_neox_shared_q_k_with_position_ids_and_cleans_adapters() {
     g.add_output(q_out);
     g.add_output(k_out);
 
+    // Equal-looking dynamic scales and nearby negative multipliers
+    // must not silently become the fixed rotate-half sign.
+    for (factor, mutable, expected) in [(-1., false, 2), (-1., true, 0), (-0.99, false, 0)] {
+        let mut variant = g.clone();
+        let c = f32_init(&mut variant, "sign", &[], &[factor]);
+        if mutable {
+            variant.add_input(c);
+        }
+        let negatives: Vec<_> = variant
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Neg")
+            .map(|n| n.id())
+            .collect();
+        assert_eq!(negatives.len(), 2);
+        for id in negatives {
+            let mut n = variant.node(id).clone();
+            n.op_type = "Mul".into();
+            n.push_input(Some(c));
+            variant.replace_node(id, n);
+        }
+        run_passes(&mut variant, &standard_fusion_passes(), &PassContext::new()).unwrap();
+        assert_eq!(count_op(&variant, "RotaryEmbedding"), expected);
+    }
+
     run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
 
     assert_eq!(count_op(&g, "RotaryEmbedding"), 2);
@@ -2410,5 +2435,80 @@ fn composed_transposes_keep_output_identity_and_shared_sources() {
             );
         }
         assert_eq!(g.outputs().last(), Some(&y));
+    }
+}
+
+#[test]
+fn mask_broadcast_requires_the_actual_peer_and_private_expand() {
+    for case in ["peer", "other", "shared", "literal", "override", "slice"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let n = if matches!(case, "literal" | "override") {
+            Dim::Static(2)
+        } else {
+            Dim::Symbolic(g.intern_symbol("tokens"))
+        };
+        let dt = DataType::Float32;
+        let dims = vec![n, 4.into()];
+        let scores = g.create_value(dt, dims.clone());
+        let other = g.create_value(dt, dims.clone());
+        let mask = g.create_value(DataType::Bool, static_shape([4]));
+        let zero = f32_init(&mut g, "zero", &[], &[0.]);
+        g.set_inputs(vec![scores, other, mask]);
+        let target = match case {
+            "literal" | "override" => i64_init(&mut g, "dims", &[2, 4]),
+            "slice" => op_attrs(
+                &mut g,
+                "Shape",
+                &[scores],
+                DataType::Int64,
+                &[1],
+                HashMap::from([("start".into(), Attribute::Int(1))]),
+            ),
+            _ => op(
+                &mut g,
+                "Shape",
+                &[if case == "other" { other } else { scores }],
+                DataType::Int64,
+                &[2],
+            ),
+        };
+        if case == "override" {
+            g.add_input(target);
+        }
+        let expanded = g.create_value(
+            DataType::Bool,
+            if case == "slice" {
+                static_shape([4])
+            } else {
+                dims.clone()
+            },
+        );
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(mask), Some(target)],
+            vec![expanded],
+        ));
+        if case == "shared" {
+            g.add_output(expanded);
+        }
+        let out = g.create_value(dt, dims);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Where",
+            vec![Some(expanded), Some(scores), Some(zero)],
+            vec![out],
+        ));
+        g.add_output(out);
+        crate::SimplifyViews
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        assert_eq!(
+            count_op(&g, "Expand"),
+            usize::from(!matches!(case, "peer" | "literal")),
+            "{case}"
+        );
+        g.validate().unwrap();
     }
 }

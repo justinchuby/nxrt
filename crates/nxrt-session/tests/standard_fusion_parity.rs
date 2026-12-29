@@ -322,7 +322,8 @@ fn parity_layernorm_with_and_without_bias_and_fp16_stash() {
     );
     let ve2 = op(&mut g, "Add", &[v2, eps], DataType::Float32, &[2, 3, 1]);
     let sd2 = op(&mut g, "Sqrt", &[ve2], DataType::Float32, &[2, 3, 1]);
-    let n2 = op(&mut g, "Div", &[d2, sd2], DataType::Float32, &[2, 3, 4]);
+    let inv = op(&mut g, "Reciprocal", &[sd2], DataType::Float32, &[2, 3, 1]);
+    let n2 = op(&mut g, "Mul", &[inv, d2], DataType::Float32, &[2, 3, 4]);
     let y2 = op(&mut g, "Mul", &[n2, scale], DataType::Float32, &[2, 3, 4]);
 
     g.add_output(y1);
@@ -523,7 +524,7 @@ fn parity_rmsnorm_fp32_and_fp16_stash() {
 
 #[test]
 fn parity_4d_attention_unmasked_and_masked() {
-    for masked in [false, true] {
+    for (masked, pre_k) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut g = Graph::new();
         g.set_opset_import("", 17);
         let q = g.create_named_value("Q", DataType::Float32, static_shape([1, 2, 3, 4]));
@@ -534,6 +535,17 @@ fn parity_4d_attention_unmasked_and_masked() {
         g.add_input(v);
 
         let scale_c = f32_init(&mut g, "scale_c", &[], &[0.5]);
+        let k = if pre_k {
+            op(
+                &mut g,
+                "Mul",
+                &[scale_c, k],
+                DataType::Float32,
+                &[1, 2, 5, 4],
+            )
+        } else {
+            k
+        };
         let kt = op_attrs(
             &mut g,
             "Transpose",
@@ -543,13 +555,17 @@ fn parity_4d_attention_unmasked_and_masked() {
             HashMap::from([("perm".into(), Attribute::Ints(vec![0, 1, 3, 2]))]),
         );
         let scores = op(&mut g, "MatMul", &[q, kt], DataType::Float32, &[1, 2, 3, 5]);
-        let scaled = op(
-            &mut g,
-            "Mul",
-            &[scores, scale_c],
-            DataType::Float32,
-            &[1, 2, 3, 5],
-        );
+        let scaled = if pre_k {
+            scores
+        } else {
+            op(
+                &mut g,
+                "Mul",
+                &[scores, scale_c],
+                DataType::Float32,
+                &[1, 2, 3, 5],
+            )
+        };
         let sm_in = if masked {
             // Constant causal/finite mask with at least one finite entry per row.
             let mask = f32_init(
@@ -620,8 +636,12 @@ fn parity_4d_attention_unmasked_and_masked() {
         .unwrap();
 
         let feeds: Vec<(&str, &Tensor)> = vec![("Q", &q_t), ("K", &k_t), ("V", &v_t)];
+        if pre_k {
+            let optimized = InferenceSession::from_graph(g.clone()).unwrap();
+            assert_eq!(count_std_op(optimized.graph(), "Mul"), 0);
+        }
         assert_fusion_parity(
-            &format!("Attention(masked={masked})"),
+            &format!("Attention(masked={masked}, pre_k={pre_k})"),
             g,
             &feeds,
             "Attention",
@@ -699,7 +719,14 @@ fn parity_rotary_neox_full_partial_and_position_ids() {
         let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![x1, x2]);
         split.attributes.insert("axis".into(), Attribute::Int(-1));
         g.insert_node(split);
-        let neg_x2 = op(&mut g, "Neg", &[x2], DataType::Float32, &[1, 2, 3, 4]);
+        let minus_one = f32_init(&mut g, "minus_one", &[], &[-1.]);
+        let neg_x2 = op(
+            &mut g,
+            "Mul",
+            &[minus_one, x2],
+            DataType::Float32,
+            &[1, 2, 3, 4],
+        );
         let rot = op_attrs(
             &mut g,
             "Concat",
