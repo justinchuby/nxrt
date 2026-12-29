@@ -55,6 +55,7 @@ pub struct TokenPipelineOptions {
     /// Stable Audio or FLUX padded length. A default for dynamic text packages and a cap for dynamic token inputs.
     pub t5_tokens: Option<std::num::NonZeroUsize>,
     /// Default guidance scale. Dynamic SD text packages default to 1 (positive only).
+    /// Dynamic FLUX with guidance embeddings defaults to 3.5 for generation and 7 for editing.
     /// Fixed profiles use Some to enable guidance or supply distilled flow guidance.
     pub guidance_scale: Option<f32>,
 }
@@ -376,20 +377,18 @@ fn assemble(
     if dynamic_rows && with_assets {
         o.guidance_scale.get_or_insert(1.);
     }
-    let guided = !flow && o.guidance_scale.is_some();
-    let layout = dynamic_rows.then_some(if guided {
-        PromptLayout::NegativeFirst
-    } else {
-        PromptLayout::Positive
-    });
-    let prompt_batch = if dynamic && flow { 1 } else { o.batch };
-    let rows = prompt_batch
-        .checked_mul(if guided { 2 } else { 1 })
-        .context("conditioning batch overflow")?;
+    let mut text_guidance = o.guidance_scale;
     if flow {
         let embedded = i.components[&Role::Denoiser].config["guidance_embeds"]
             .as_bool()
             .context("missing flow guidance declaration")?;
+        if embedded && dynamic {
+            // FluxPipeline and FluxImg2ImgPipeline have distinct defaults.
+            // An explicit export value applies to both request programs.
+            let generation = *text_guidance.get_or_insert(3.5);
+            o.guidance_scale
+                .get_or_insert(if edit.is_some() { 7. } else { generation });
+        }
         ensure!(
             embedded == o.guidance_scale.is_some() && o.guidance_scale.is_none_or(f32::is_finite),
             "supply finite guidance exactly when the transformer requires an embedding"
@@ -401,6 +400,16 @@ fn assemble(
             "use None for unguided generation or a finite scale greater than one"
         );
     }
+    let guided = !flow && o.guidance_scale.is_some();
+    let layout = dynamic_rows.then_some(if guided {
+        PromptLayout::NegativeFirst
+    } else {
+        PromptLayout::Positive
+    });
+    let prompt_batch = if dynamic && flow { 1 } else { o.batch };
+    let rows = prompt_batch
+        .checked_mul(if guided { 2 } else { 1 })
+        .context("conditioning batch overflow")?;
     let default_axis = |axis: usize| {
         ensure!(
             dynamic,
@@ -705,6 +714,14 @@ fn assemble(
         edit.map(|(_, value)| value),
         "sampling_grid",
     )?;
+    if let Some(scale) = o.guidance_scale {
+        request = guidance_control(request, scale)?;
+    }
+    if let Some(scale) = text_guidance {
+        text_request = text_request
+            .map(|text| guidance_control(text, scale))
+            .transpose()?;
+    }
     let (conditioned, clip, prediction) = conditioning(
         root,
         &i,
@@ -1214,9 +1231,6 @@ fn conditioning(
             contract("int64", &[rows, seq])?,
             LiteralValue::Elements(vec![ScalarValue::Integer(1); tokens]),
         );
-    }
-    if let Some(scale) = o.guidance_scale {
-        workflow = guidance_control(workflow, scale)?;
     }
     let (ids, mask, ids2, geometry) = if let Some(layout) = layout {
         let mut feeds = vec![("ids", "input_ids"), ("batch", "actual_batch")];
