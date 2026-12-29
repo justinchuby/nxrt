@@ -35,12 +35,12 @@ and any failures. Include a constrained device in the hardware matrix.
 | Workstream | Reproduce locally | Merged changes | Remaining checks |
 | --- | --- | --- | --- |
 | [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
-| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Exercise explicit state across sessions, [packaged graphs](#run-a-packaged-graph) and cancellable text streams. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6595](https://github.com/justinchuby/nxrt/pull/6595) | Compare direct and packaged output for the same pinned model and stress slow readers, cancellation and concurrent close. |
-| [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Use local files or [browse the Hub](#search-and-browse). Verify pins and sidecars, then [interrupt a transfer](#test-interruption-during-a-live-download). | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6644](https://github.com/justinchuby/nxrt/pull/6644) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6650](https://github.com/justinchuby/nxrt/pull/6650) | On both phones kill and relaunch offline, invoke, delete and check reclamation after the last lease. Exercise failed updates. |
-| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Calibrate peak estimates against observed device memory. Keep unknowns explicit. A storage fit gives no evidence of execution support. |
-| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, live camera frames, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Qualify camera and microphone capture on hardware. |
+| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
+| [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Qualify gated access and revocation separately from public downloads. On phones test process loss and space reclamation after the last lease. |
+| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Account for context-dependent KV growth, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
+| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Exercise accessibility, including assistive navigation and large text. Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
-| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Exercise [pressure handling](#playground-resource-policy), then compare [timings and memory](#load-limits-and-timing-comparisons) with a CPU reference. | [#6568](https://github.com/justinchuby/nxrt/pull/6568) · [#6597](https://github.com/justinchuby/nxrt/pull/6597) · [#6600](https://github.com/justinchuby/nxrt/pull/6600) | Extend [standalone replay](#standalone-lab-replay) beyond the bundled package. Measure sustained runs, thermal throttling and diagnostics overhead on hardware. |
+| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend replay beyond the bundled graph. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
 
 ## Try Playground
 
@@ -574,6 +574,33 @@ Both processes run the default graph with a single Float32 zero and require
 model** → **Run locally**. This checks that the packaged weight survives a
 restart. The fixture has no live repository and the test makes no download.
 Run the [UI checks](#device-ui-checks) separately with an empty test library.
+
+### Cross-format KV handoff
+
+Every [standalone SDK variant](#standalone-sdk-startup) runs the same
+[Attention graph](native/history.onnx.textproto) directly and from
+[history.nxrtpackage](native/history.nxrtpackage). The fixture generator
+embeds the graph unchanged. The [native smoke test](native/smoke.sh)
+regenerates the archive and checks its bytes against the checked-in copy.
+
+The producer and consumer can each load either representation. Each of
+the four pairings creates a fresh KV owner. The producer appends one row
+and closes before the consumer opens with the same owner. Both SDKs check
+every output against known Float32 values of shape `[1, 1, 1, 2]` and
+compare the bytes to the direct-to-direct run.
+
+| Call | Cache passed in | Input | Expected output |
+| --- | --- | --- | --- |
+| Produce prefix | Empty | [2, 4] | [2, 4] |
+| Continue | Saved prefix | [0, 0] | [1, 2] |
+| Start independent request | Fresh empty | [0, 0] | [0, 0] |
+| Branch | Original prefix | [2, 4] | [2, 4] |
+
+The zero query averages all rows, so accidental reuse in the independent
+request changes the answer. Branching also detects mutation of the prefix
+because the cache holds only two rows. This tests in-process ownership across
+sessions with a compatible graph. It gives no guarantee of state portability
+across unrelated models or process restarts.
 
 ### Standalone SDK startup
 

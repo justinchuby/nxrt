@@ -149,7 +149,15 @@ fun packagedGraphsSmoke(cache: File, open: (String) -> java.io.InputStream) {
         try {
             open(name).use { input -> model.outputStream().use { input.copyTo(it) } }
             if (name == "external.nxrtpackage") packageSmoke(model.absolutePath)
-            else historySmoke(model.absolutePath)
+            else {
+                val direct = File.createTempFile("history", ".onnx.textproto", cache)
+                try {
+                    open("history.onnx.textproto").use { input -> direct.outputStream().use { input.copyTo(it) } }
+                    historyParity(direct.absolutePath, model.absolutePath)
+                } finally {
+                    direct.delete()
+                }
+            }
         } finally {
             model.delete()
         }
@@ -168,22 +176,41 @@ fun main(args: Array<String>) {
     val model = File(args.single())
     check(model.isFile)
     smoke(model.absolutePath)
-    historySmoke(File(model.parentFile, "history.onnx.textproto").absolutePath)
-    historySmoke(File(model.parentFile, "history.nxrtpackage").absolutePath)
+    historyParity(File(model.parentFile, "history.onnx.textproto").absolutePath,
+        File(model.parentFile, "history.nxrtpackage").absolutePath)
     packageSmoke(File(model.parentFile, "external.nxrtpackage").absolutePath)
     accumulatorSmoke(File(model.parentFile, "accumulator.onnx.textproto").absolutePath)
     println("NXRT Kotlin/JNI CPU and state handoff smoke passed")
 }
 
-fun historySmoke(path: String) {
+private fun historyParity(direct: String, packaged: String) {
+    val baseline = historySmoke(direct)
+    for ((source, destination) in listOf(direct to packaged, packaged to direct, packaged to packaged)) {
+        val trace = historySmoke(source, destination)
+        check(trace.size == baseline.size && trace.indices.all { trace[it].contentEquals(baseline[it]) }) {
+            "Direct and packaged KV handoffs differ"
+        }
+    }
+}
+
+fun historySmoke(path: String, destination: String = path): List<ByteArray> {
     val shape = longArrayOf(1, 1, 1, 2)
     val x = mapOf("x" to Tensor.floats(shape, floatArrayOf(2f, 4f)))
     val zero = mapOf("x" to Tensor.floats(shape, floatArrayOf(0f, 0f)))
+    val trace = mutableListOf<ByteArray>()
+    fun record(result: InvocationResult, a: Float, b: Float) {
+        val y = result.tensors.getValue("y")
+        check(y.shape.contentEquals(shape) && y.toFloatArray().contentEquals(floatArrayOf(a, b)))
+        trace.add(y.data)
+    }
     StateOwner.kvCache(2).use { owner ->
         val binding = mapOf("history" to owner)
         val prefix = InvocationSession.open(path, binding).use { first ->
             first.empty("history").use { empty ->
-                first.invoke(x, mapOf("history" to empty), emptyList()).use { it.takeState("next") }
+                first.invoke(x, mapOf("history" to empty), listOf("y")).use {
+                    record(it, 2f, 4f)
+                    it.takeState("next")
+                }
             }
         }
         prefix.use {
@@ -192,13 +219,13 @@ fun historySmoke(path: String) {
             Thread(thread).start()
             check(thread.get() is IllegalStateException)
             StateOwner.kvCache(2).use { other ->
-                InvocationSession.open(path, mapOf("history" to other)).use { foreign ->
+                InvocationSession.open(destination, mapOf("history" to other)).use { foreign ->
                     failure<NxrtException>("") { foreign.invoke(zero, history, listOf("y")).close() }
                 }
             }
-            InvocationSession.open(path, binding).use { session ->
+            InvocationSession.open(destination, binding).use { session ->
                 session.invoke(zero, history, listOf("y")).use { branch ->
-                    check(branch.tensors.getValue("y").toFloatArray().contentEquals(floatArrayOf(1f, 2f)))
+                    record(branch, 1f, 2f)
                     branch.takeState("next").use { full ->
                         failure<NxrtException>("next") { branch.takeState("next").close() }
                         failure<NxrtException>("") {
@@ -206,14 +233,16 @@ fun historySmoke(path: String) {
                         }
                     }
                 }
-                session.invoke(x, history, listOf("y")).use { retry ->
-                    check(retry.tensors.getValue("y").toFloatArray().contentEquals(floatArrayOf(2f, 4f)))
+                session.empty("history").use { fresh ->
+                    session.invoke(zero, mapOf("history" to fresh), listOf("y")).use { record(it, 0f, 0f) }
                 }
+                session.invoke(x, history, listOf("y")).use { record(it, 2f, 4f) }
                 prefix.close()
                 failure<IllegalStateException>("closed") { session.invoke(x, history, emptyList()).close() }
             }
         }
     }
+    return trace
 }
 
 fun accumulatorSmoke(path: String) {
