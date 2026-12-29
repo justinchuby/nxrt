@@ -13218,7 +13218,7 @@ fn emit_graph_conv_or_transpose(
         3 | 4 if node.op_type == "ConvTranspose" && (x_shape.len() == 4 || x_shape[0] > 1) => {
             emit_transpose_patches(graph, builder, node, inputs, output)
         }
-        3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output),
+        3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output, subgroup),
         4 | 5 if node.op_type == "Conv" => {
             emit_spatial_conv(graph, builder, node, inputs, output, subgroup, None)
         }
@@ -14708,6 +14708,7 @@ fn emit_graph_conv1d_or_transpose(
     node: &Node,
     inputs: &[Value],
     output: ValueId,
+    subgroup: bool,
 ) -> Result<Value> {
     let transposed = node.op_type == "ConvTranspose";
     let (x, w, bias) = match inputs {
@@ -14733,7 +14734,7 @@ fn emit_graph_conv1d_or_transpose(
         .filter(|&g| g > 0 && ic.is_multiple_of(g) && oc.is_multiple_of(g))
         .ok_or_else(|| unsupported(node, "Conv1d groups must divide both channel counts"))?;
     let inputs_per_group = ic / groups;
-    let outputs_per_group = oc / groups;
+
     if transposed {
         if groups != 1 || w0 != ic || w1 != oc {
             return Err(unsupported(node, "ConvTranspose1d weight shape mismatch"));
@@ -14995,64 +14996,30 @@ MAIN_FUNCTION($0) {{
         };
     }
 
-    // Case 3: Zero-scratch direct weight-hoisted 1D Conv for long sequences
-    // (e.g. final 48 kHz waveform layers with L=36480, IC<=320).
-    let w_4d = builder.reshape(w, [1, oc as i32, inputs_per_group as i32, kw as i32])?;
-    let bias_expr = if bias.is_some() {
-        "args.bias.Read(0, 0, c / 4, 0)[c % 4]"
-    } else {
-        "0.0f"
-    };
-    let shader = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  int s = ucl::GetGlobalId<0>();
-  int c = ucl::GetGlobalId<1>();
-  int b = ucl::GetGlobalId<2>();
-  if (s >= args.output.Slices() || c >= {oc} || b >= {batch}) return;
-  float b_val = {bias_expr};
-  float4 res = ucl::Init<float4>(b_val);
-  int ox0 = s * 4;
-  int base = (c / {outputs_per_group}) * {inputs_per_group};
-  for (int ic_i = 0; ic_i < {inputs_per_group}; ++ic_i) {{
-    for (int fx = 0; fx < {kw}; ++fx) {{
-      float wv = args.weights.Read(ic_i, c, fx / 4, 0)[fx % 4];
-      int tap_off = fx * {dw} - {pl};
-      for (int lane = 0; lane < 4; ++lane) {{
-        int ox = ox0 + lane;
-        if (ox >= {ow}) continue;
-        int ix = ox * {sw} + tap_off;
-        if (ix >= 0 && ix < {iw}) {{
-          res[lane] += args.src.Read(base + ic_i, b, ix / 4, 0)[ix % 4] * wv;
-        }}
-      }}
-    }}
-  }}
-  for (int lane = 0; lane < 4; ++lane) {{
-    if (ox0 + lane >= {ow}) res[lane] = 0.0f;
-  }}
-  args.output.Write(res, c, b, s, 0);
-}}
-"#
-    );
-    let b_flat = bias
-        .map(|b| builder.reshape(b, [1, 1, 1, oc as i32]))
+    // Treat NCW as NCHW with a singleton height. The spatial program
+    // tiles dense filters and skips out-of-range taps even for nonfinite
+    // runtime weights. Grouped and dilated filters use its scalar fallback.
+    let x = builder.reshape(x, [batch as i32, ic as i32, 1, iw as i32])?;
+    let w = builder.reshape(w, [oc as i32, inputs_per_group as i32, 1, kw as i32])?;
+    let bias = bias
+        .map(|b| builder.reshape(b, [1, oc as i32, 1, 1]))
         .transpose()?;
-    let mut sh_ins: Vec<(&std::ffi::CStr, &Value)> = vec![(c"src", &x_4d), (c"weights", &w_4d)];
-    if let Some(bf) = b_flat.as_ref() {
-        sh_ins.push((c"bias", bf));
-    }
-    // SAFETY: all source/weight/output accesses are explicitly bounds-checked.
-    let res = unsafe {
-        builder.shader(
-            &shader,
-            &sh_ins,
-            &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
-            Some([slices, oc as u32, batch as u32]),
-            None,
-        )
-    }?;
-    Ok(res[0].clone())
+    let y = crate::region::spatial::emit_graph_conv3d(
+        builder,
+        subgroup,
+        &x,
+        &w,
+        bias.as_ref(),
+        [1, 1, iw as i32],
+        [1, 1, kw as i32],
+        [1, 1, ow as i32],
+        [1, 1, sw],
+        [1, 1, dw],
+        [0, 0, pl],
+        groups as i32,
+        false,
+    )?;
+    builder.reshape(&y, out_shape)
 }
 
 fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
@@ -20066,6 +20033,41 @@ fn grouped_temporal_filters_keep_their_group_layout() {
         g.node_mut(NodeId(0)).set_op_type("ConvTranspose");
         assert!(!is_graph_conv_or_transpose(&g, g.node(NodeId(0))));
     }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_padded_temporal_filter_skips_nonfinite_border_taps() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[1, 8, 69], [9, 8, 7], [1, 9, 35]]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    let bias = g.create_value(DataType::Float32, static_shape([9]));
+    let mut conv = Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w), Some(bias)],
+        vec![y],
+    );
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![3, 3]));
+    conv.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2]));
+    g.insert_node(conv);
+    g.set_inputs(vec![x, w, bias]);
+    g.set_outputs(vec![y]);
+    let mut weights = vec![1.; 9 * 8 * 7];
+    weights[0] = f32::INFINITY;
+    *weights.last_mut().unwrap() = f32::NAN;
+    let out = run_static_metal(&g, &[&[1.; 8 * 69], &weights, &[2.; 9]])?;
+    assert_eq!(out[0], 34.);
+    assert_eq!(out[1], 50.);
+    assert_eq!(out[2], f32::INFINITY);
+    assert_eq!(out[35 + 17], 58.);
+    assert!(out[8 * 35 + 31].is_nan());
+    assert_eq!(out[9 * 35 - 1], 34.);
+    Ok(())
 }
 
 #[test]
