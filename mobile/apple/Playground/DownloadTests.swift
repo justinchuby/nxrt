@@ -292,6 +292,45 @@ final class DownloadTests: XCTestCase {
     XCTAssertEqual(installed, [root])
   }
 
+  func testStorageCandidates() async throws {
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = ModelStore.shared
+    try await store.setLimit(8, in: directory)
+    let digest = String(repeating: "b", count: 64)
+    let listing = """
+      [{"name":"large","bytes":9,"sha256":"\(digest)"},{"name":"missing","bytes":1},
+       {"name":"small","bytes":3,"sha256":"\(digest)"},{"name":"other","bytes":3,"sha256":"\(digest)"},
+       {"name":"huge","bytes":18446744073709551615,"sha256":"\(digest)"}]
+      """
+    let files = try JSONDecoder().decode([HubFile].self, from: Data(listing.utf8))
+    let root = ModelStore.destination(in: directory)
+    let budget = try await store.reserving(root, adding: 5) { try await store.budget(directory) }
+    let ranked = HubStorageCandidate.rank(files, modelLimit: 7, availableBytes: 6, library: budget)
+    XCTAssertEqual(ranked.map { $0.file.name }, ["small", "other", "large", "huge", "missing"])
+    XCTAssertEqual(ranked[0].status, .estimatedFit)
+    XCTAssertEqual(ranked[2].status, .overBudget)
+    XCTAssertEqual(ranked[2].quotaShortfall, 6)
+    XCTAssertEqual(ranked[2].modelShortfall, 2)
+    XCTAssertNil(ranked[3].peakPayloadBytes)
+    XCTAssertEqual(ranked[4].restriction, .missingDigest)
+    let json = """
+      {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"large","bytes":9,"sha256":"\(digest)"}
+      """
+    let report = try HubArtifact(descriptor: Data(json.utf8), maxBytes: 9).inspectInstall(availableBytes: 6)
+    XCTAssertEqual(ranked[2].diskShortfall, report.shortfallBytes)
+    XCTAssertEqual(ranked[2].peakPayloadBytes, report.peakPayloadBytes)
+    let unknown = HubStorageCandidate.rank(files, modelLimit: 10, availableBytes: nil, library: nil)
+    XCTAssertEqual(unknown[0].status, .unknown)
+    XCTAssertNil(unknown[0].quotaShortfall)
+    try await store.setLimit(nil, in: directory)
+    let unlimited = try await store.budget(directory)
+    let changed = HubStorageCandidate.rank(files, modelLimit: 10, availableBytes: 18, library: unlimited) { _ in 10 }
+    XCTAssertEqual(changed[2].status, .estimatedFit)
+    XCTAssertEqual(changed.last?.restriction, .formatLimit)
+  }
+
   func testResumeOffline() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

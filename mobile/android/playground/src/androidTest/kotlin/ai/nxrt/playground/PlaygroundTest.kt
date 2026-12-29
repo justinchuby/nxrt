@@ -277,7 +277,7 @@ class PlaygroundTest {
         choose(hasText("Search"))
         choose(hasText("Search Hugging Face"))
         choose(hasTestTag("repo-onnxmodelzoo/mnist-12"))
-        choose(hasTestTag("file-mnist-12.onnx"))
+        choose(hasTestTag("file-mnist-12.onnx") and hasText("Estimated storage fit", substring = true))
         waitForText("Install model")
         ui.onNodeWithText("Declared license · ", substring = true).assertExists()
         ui.onNodeWithText("View model card").assertExists()

@@ -775,6 +775,19 @@ diagnostics export does not include these results.
 
 ## Inspect an installation before downloading
 
+Before picking a file, call Swift
+`HubStorageCandidate.rank(files, modelLimit: cap, availableBytes: free, library: budget)`
+or Kotlin `HubStorageCandidate.rank(files, cap, free, budget)` on a single
+snapshot. Playground ranks matching files before limiting the list. Estimated
+fits come first, followed by unknown budgets, known shortfalls and unavailable
+files. Smaller files come first within each group and ties keep listing order.
+
+Compare the peak transfer plus verified copy against free disk and one retained
+copy against both the per-model cap and remaining library quota. A missing
+library budget means unknown, while a measured budget without a limit means
+unlimited. Refresh after changes to free space or reservations. The estimate
+does not reserve space or account for partial downloads or cache hits.
+
 For a freshly resolved pin, use Swift `try pin.inspectInstall(availableBytes: budget)`
 or Kotlin `pin.inspectInstall(budget)`. The host supplies a current disk grant
 in bytes. Omitting it leaves the shortfall unknown. This operation makes no

@@ -428,6 +428,9 @@ extension PlaygroundUITests {
       if title == "mnist-12.onnx", !button.waitForExistence(timeout: 2) { app.swipeUp() }
       guard button.waitForExistence(timeout: 20) else { return XCTFail(app.debugDescription) }
       if !button.isHittable { app.swipeUp() }
+      if title == "mnist-12.onnx" {
+        XCTAssertTrue((button.value as? String)?.contains("Estimated storage fit") == true)
+      }
       button.tap()
     }
     _ = try reviewHubFile(app)

@@ -8,6 +8,7 @@ import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubStorageCandidate
 import ai.nxrt.HubSelection
 import ai.nxrt.LocalFileSource
 import ai.nxrt.ModelSource
@@ -130,7 +131,7 @@ private class Library(private val context: Context) {
 
     val transfer = MutableStateFlow<Pair<Long, Long>?>(null)
 
-    private fun availableBytes() = try { android.os.StatFs(directory.path).availableBytes }
+    fun availableBytes() = try { android.os.StatFs(directory.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
 
     fun inspect(plan: HubArtifact) = if (plan.bytes > Downloads.ceiling) "Package size: ${plan.bytes} bytes"
@@ -348,7 +349,9 @@ internal fun Models(lifecycle: Lifecycle) {
     val graphLimit = minOf(modelLimit, Downloads.graphCeiling)
     var policy by remember { mutableStateOf(devicePolicies.first()) }
     var budget by remember { mutableStateOf<ModelStore.Budget?>(null) }
+    var diskBytes by remember { mutableStateOf<Long?>(null) }
     suspend fun updateBudget() {
+        diskBytes = withContext(Dispatchers.IO) { library.availableBytes() }
         budget = withContext(Dispatchers.IO) { runCatching { ModelStore.budget(context.noBackupFilesDir) }.getOrNull() }
     }
     var storage by remember { mutableStateOf("") }
@@ -796,7 +799,7 @@ internal fun Models(lifecycle: Lifecycle) {
                     }
                 }
                 if (source == Source.Search) {
-                    HubSearch(idle, modelLimit, ::start) { pin ->
+                    HubSearch(idle, modelLimit, diskBytes, budget, ::start) { pin ->
                         storage = withContext(Dispatchers.IO) { library.inspect(pin) }
                         plan = pin
                     }
@@ -903,8 +906,26 @@ internal fun Models(lifecycle: Lifecycle) {
 
 private enum class Source(val title: String) { Link("File link"), Repository("Repository"), Search("Search") }
 
+private fun storageSummary(candidate: HubStorageCandidate): String {
+    when (candidate.restriction) {
+        HubStorageCandidate.Restriction.Empty -> return "Empty file"
+        HubStorageCandidate.Restriction.MissingDigest -> return "Missing SHA-256"
+        HubStorageCandidate.Restriction.FormatLimit -> return "Exceeds format limit"
+        null -> Unit
+    }
+    val parts = mutableListOf("${candidate.file.bytes} bytes")
+    if (candidate.status == HubStorageCandidate.Status.EstimatedFit) parts += "Estimated storage fit"
+    if (candidate.modelShortfall > 0) parts += "Over model limit by ${candidate.modelShortfall} B"
+    val quota = candidate.quotaShortfall
+    if (quota == null) parts += "Quota unknown" else if (quota > 0) parts += "Needs $quota B more quota"
+    val disk = candidate.diskShortfall
+    if (disk == null) parts += "Free space unknown" else if (disk > 0) parts += "Free $disk B more for a fresh install"
+    return parts.joinToString(" · ")
+}
+
 @Composable
-private fun HubSearch(idle: Boolean, modelLimit: Long, start: (suspend () -> Unit) -> Unit, choose: suspend (HubArtifact) -> Unit) {
+private fun HubSearch(idle: Boolean, modelLimit: Long, diskBytes: Long?, budget: ModelStore.Budget?,
+                      start: (suspend () -> Unit) -> Unit, choose: suspend (HubArtifact) -> Unit) {
     var query by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
     var hits by remember { mutableStateOf<List<HubModel>?>(null) }
     var browser by remember { mutableStateOf<HubSnapshot?>(null) }
@@ -944,25 +965,22 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, start: (suspend () -> Uni
     PublisherNotice(snapshot.notice)
     TextButton({ browser = null }, enabled = idle) { Text("Back to results") }
     OutlinedTextField(filter, { filter = it }, label = { Text("Filter ONNX files and packages") }, enabled = idle, singleLine = true)
-    val files = remember(snapshot, filter) {
-        snapshot.files.filter { supported(it.name) && it.name.contains(filter, true) }
+    val files = remember(snapshot, filter, modelLimit, diskBytes, budget) {
+        val matches = snapshot.files.filter { supported(it.name) && it.name.contains(filter, true) }
+        HubStorageCandidate.rank(matches, modelLimit, diskBytes, budget) { selectionLimit(it.name) }
     }
+    Text("Fresh install estimates · smallest fitting files first. Extra assets and runtime memory unknown.",
+        style = MaterialTheme.typography.bodySmall)
     if (files.isEmpty()) Text("No matching ONNX files or packages. Try a different filter or repository.")
     if (files.size > 20) Text("Showing 20 of ${files.size}. Narrow the filter to see more.")
-    files.take(20).forEach { file ->
-        val reason = when {
-            file.bytes > selectionLimit(file.name) -> "Exceeds format limit"
-            file.bytes <= 0 -> "Empty file"
-            file.sha256 == null -> "Missing SHA-256"
-            else -> null
-        }
+    files.take(20).forEach { candidate ->
+        val file = candidate.file
         TextButton({
             start { choose(withContext(Dispatchers.Default) { snapshot.select(file.name, selectionLimit(file.name)) }) }
-        }, modifier = Modifier.testTag("file-${file.name}"), enabled = idle && reason == null) {
+        }, modifier = Modifier.testTag("file-${file.name}"), enabled = idle && candidate.restriction == null) {
             Column {
                 Text(file.name)
-                Text(reason ?: "${file.bytes} bytes", style = MaterialTheme.typography.bodySmall)
-                if (reason == null && file.bytes > modelLimit) Text("Preview only")
+                Text(storageSummary(candidate), style = MaterialTheme.typography.bodySmall)
             }
         }
     }

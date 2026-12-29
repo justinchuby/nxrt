@@ -94,7 +94,9 @@ private enum Library {
   static let groupRecord = "group.json"
 
   static func availableBytes() -> UInt64? {
-    let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+    var volume = directory
+    volume.removeCachedResourceValue(forKey: .volumeAvailableCapacityKey)
+    let values = try? volume.resourceValues(forKeys: [.volumeAvailableCapacityKey])
     return values?.volumeAvailableCapacity.flatMap { UInt64(exactly: $0) }
   }
 
@@ -337,6 +339,7 @@ struct Models: View {
   @State private var storage = ""
   @State private var preview: (descriptor: Data, text: String)?
   @State private var budget: ModelStore.Budget?
+  @State private var diskBytes: UInt64?
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
   @State private var selected: Entry?
@@ -495,6 +498,25 @@ struct Models: View {
     Link("View model card", destination: notice.cardUrl)
   }
 
+  private func storageSummary(_ candidate: HubStorageCandidate) -> String {
+    switch candidate.restriction {
+    case .empty: return "Empty file"
+    case .missingDigest: return "Missing SHA-256"
+    case .formatLimit: return "Exceeds format limit"
+    case nil: break
+    }
+    var parts = ["\(candidate.file.bytes) bytes"]
+    if candidate.status == .estimatedFit { parts.append("Estimated storage fit") }
+    if candidate.modelShortfall > 0 { parts.append("Over model limit by \(candidate.modelShortfall) B") }
+    if let quota = candidate.quotaShortfall {
+      if quota > 0 { parts.append("Needs \(quota) B more quota") }
+    } else { parts.append("Quota unknown") }
+    if let disk = candidate.diskShortfall {
+      if disk > 0 { parts.append("Free \(disk) B more for a fresh install") }
+    } else { parts.append("Free space unknown") }
+    return parts.joined(separator: " · ")
+  }
+
   @ViewBuilder private var discovery: some View {
     if let snapshot = browser {
       Text(snapshot.repository).font(.headline)
@@ -502,14 +524,18 @@ struct Models: View {
       publisherNotice(snapshot.notice)
       Button("Back to results") { browser = nil }
       TextField("Filter ONNX files and packages", text: $filter)
-      let files = snapshot.files.filter {
+      let matches = snapshot.files.filter {
         Library.supported($0.name) && (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter))
       }
+      let files = HubStorageCandidate.rank(matches, modelLimit: modelLimit, availableBytes: diskBytes, library: budget) {
+        Library.selectionLimit($0.name)
+      }
+      Text("Fresh install estimates · smallest fitting files first. Extra assets and runtime memory unknown.").font(.caption)
       if files.isEmpty { Text("No matching ONNX files or packages. Try a different filter or repository.") }
       if files.count > 20 { Text("Showing 20 of \(files.count). Narrow the filter to see more.") }
-      ForEach(Array(files.prefix(20).enumerated()), id: \.offset) { _, file in
-        let reason = file.bytes > Library.selectionLimit(file.name) ? "Exceeds format limit" : file.bytes == 0 ? "Empty file"
-          : file.sha256 == nil ? "Missing SHA-256" : nil
+      ForEach(Array(files.prefix(20).enumerated()), id: \.offset) { _, candidate in
+        let file = candidate.file
+        let summary = storageSummary(candidate)
         Button {
           start {
             let pin = try await Task.detached {
@@ -523,11 +549,10 @@ struct Models: View {
         } label: {
           VStack(alignment: .leading) {
             Text(file.name)
-            Text(reason ?? "\(file.bytes) bytes").font(.caption)
-            if reason == nil && file.bytes > modelLimit { Text("Preview only").font(.caption) }
+            Text(summary).font(.caption)
           }
-        }.accessibilityLabel(file.name).accessibilityValue(reason ?? "\(file.bytes) bytes")
-          .disabled(reason != nil)
+        }.accessibilityLabel(file.name).accessibilityValue(summary)
+          .disabled(candidate.restriction != nil)
       }
     } else {
       TextField("Model name or owner", text: $query).onChange(of: query) { _ in hits = nil }
@@ -1018,6 +1043,7 @@ struct Models: View {
       catch { message = error.localizedDescription }
       if let items = try? await Downloads.shared.list() { pending = items }
       budget = try? await ModelStore.shared.budget(Library.directory)
+      diskBytes = Library.availableBytes()
     }
   }
 }
