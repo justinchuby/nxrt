@@ -192,6 +192,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_host_inputs_require_the_same_logical_view() {
+        use nxrt_ep_api::DevicePtr;
+        let data = [0f32; 8];
+        let view = |offset, dtype, shape, strides| {
+            TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                dtype,
+                shape,
+                strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(offset)
+        };
+        let original = view(0, DataType::Float32, &[2], &[2]);
+        assert!(same_host_view(
+            &original,
+            &view(0, DataType::Float32, &[2], &[2])
+        ));
+        for different in [
+            view(4, DataType::Float32, &[2], &[2]),
+            view(0, DataType::Float16, &[2], &[2]),
+            view(0, DataType::Float32, &[3], &[2]),
+            view(0, DataType::Float32, &[2], &[1]),
+        ] {
+            assert!(!same_host_view(&original, &different));
+        }
+    }
+
+    #[test]
     fn resizing_preserves_existing_lanes_and_rolls_back_partial_growth() {
         let mut lanes = vec![7, 9];
         let mut calls = 0;
