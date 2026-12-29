@@ -165,6 +165,77 @@ impl Region {
             order,
         }))
     }
+
+    fn valid_reshape_signature(n: &Node) -> bool {
+        n.inputs().len() == 2
+            && n.attributes
+                .iter()
+                .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
+    }
+
+    fn reshaped_permutation(g: &Source, n: &Node, id: ValueId, tr: &Node) -> Result<Option<Self>> {
+        let raw_input = input(tr, 0)?;
+        let extents = dims(g, raw_input)?;
+        let view = producer(g, raw_input, "Reshape").ok();
+        let source = match view {
+            Some(view) => input(view, 0)?,
+            None if let Some(src) = video_feed(g, raw_input) => src,
+            None => return Ok(None),
+        };
+        if std::iter::once(n)
+            .chain(view)
+            .any(|r| !Self::valid_reshape_signature(r))
+        {
+            return Err("invalid high-rank reshape signature".into());
+        }
+        Self::permutation(g, tr, id, source, extents)
+    }
+
+    // Split the leading frame axis before unpacking patches. Moving channels
+    // across time and both spatial axes together leaves a terminal shuffle,
+    // with no intermediate frame-major image or downstream transpose.
+    fn reassemble_frames(g: &Source, split: ValueId, shape: &[usize]) -> Result<Option<Self>> {
+        let [n, t, c, y, x] = *shape else {
+            return Ok(None);
+        };
+        let Ok(view) = producer(g, split, "Reshape") else {
+            return Ok(None);
+        };
+        let frames = input(view, 0)?;
+        let private = |v| !g.value(v).is_graph_output() && g.uses(v).len() == 1;
+        if Self::valid_reshape_signature(view)
+            && movement::large_shuffle(shape)
+            && private(split)
+            && private(frames)
+            && let Ok(pack) = producer(g, frames, "Reshape")
+            && let shuffled = input(pack, 0)?
+            && private(shuffled)
+            && let Ok(tr) = producer(g, shuffled, "Transpose")
+            && private(input(tr, 0)?)
+            && let Some(Self::PermuteView {
+                source,
+                extents,
+                order,
+            }) = Self::reshaped_permutation(g, pack, shuffled, tr)?
+            && let [f, h, w, 2, 2, channels] = extents[..]
+            && order == [0, 5, 1, 3, 2, 4]
+            && n.checked_mul(t) == Some(f)
+            && c == channels
+            && h.checked_mul(2) == Some(y)
+            && w.checked_mul(2) == Some(x)
+            && [split, frames, shuffled, input(tr, 0)?]
+                .iter()
+                .all(|&v| g.value(v).dtype() == g.value(source).dtype())
+        {
+            return Ok(Some(Self::PermuteView {
+                source,
+                extents: vec![n, t, h, w, 1, 2, 2, c],
+                order: vec![0, 7, 1, 4, 2, 5, 3, 6],
+            }));
+        }
+        Ok(None)
+    }
+
     // Pull the channel slices through a dense view, keeping each learned
     // bias compact even when different bands vary along different axes.
     fn channel_bias(g: &Source, cat: &Node, out: ValueId) -> Result<Self> {
@@ -237,12 +308,7 @@ impl Region {
         }
         let base = shared.ok_or("empty channel partition")?;
         let reshape = producer(g, base, "Reshape")?;
-        if reshape.inputs().len() != 2
-            || !reshape
-                .attributes
-                .iter()
-                .all(|(k, a)| k == "allowzero" && matches!(a.as_int(), Some(0 | 1)))
-        {
+        if !Self::valid_reshape_signature(reshape) {
             return Err("expected dense channel view".into());
         }
         Ok(Self::ChannelBias {
@@ -541,28 +607,21 @@ impl Region {
                 if let Ok(tr) = prev(id, "Transpose")
                     && dims(g, id)?.len() > 4 =>
             {
-                let raw_input = input(tr, 0)?;
-                let extents = dims(g, raw_input)?;
-                let view = prev(raw_input, "Reshape").ok();
-                let source = match view {
-                    Some(view) => input(view, 0)?,
-                    None if let Some(src) = video_feed(g, raw_input) => src,
-                    None => return Ok(None),
-                };
-                if std::iter::once(n)
-                    .chain(view)
-                    .any(|r| r.inputs().len() != 2 || r.attributes.keys().any(|k| k != "allowzero"))
-                {
-                    return Err("invalid high-rank reshape signature".into());
-                }
-                Self::permutation(g, tr, id, source, extents)
+                Self::reshaped_permutation(g, n, id, tr)
             }
             "Transpose"
                 if let [Some(out)] = n.outputs()
                     && terminal(g, *out)
                     && dims(g, id)?.len() == 5 =>
             {
-                Self::permutation(g, n, *out, id, dims(g, id)?)
+                let layout = Self::permutation(g, n, *out, id, dims(g, id)?)?;
+                if let Some(Self::PermuteView { extents, order, .. }) = &layout
+                    && order == &[0, 2, 1, 3, 4]
+                    && let Some(joined) = Self::reassemble_frames(g, id, extents)?
+                {
+                    return Ok(Some(joined));
+                }
+                Ok(layout)
             }
             // Eliminate a transient rank-five packed projection layout.
             // Each singleton section is a contiguous channel slice in the

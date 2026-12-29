@@ -830,6 +830,12 @@ pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Res
 // Square two-by-two patches. Keep phase-major tokens separate from
 // channel-major planes. The physical input and output surfaces may fold
 // several logical axes (notably time and spatial rows) into one.
+// Small shuffles can cost less as ordinary swaps. Bounding the total
+// also bounds every product of the positive extents below.
+pub(super) fn large_shuffle(shape: &[usize]) -> bool {
+    nxrt_ir::checked_numel(shape).is_some_and(|n| (65_536..=i32::MAX as usize).contains(&n))
+}
+
 fn spatial_shuffle(
     b: &Builder,
     x: Tensor,
@@ -837,9 +843,7 @@ fn spatial_shuffle(
     order: &[usize],
     target: &[usize],
 ) -> Result<Option<Tensor>> {
-    // Small shuffles can cost less as ordinary swaps. Bounding the total
-    // also bounds every product of the positive extents below.
-    if nxrt_ir::checked_numel(shape).is_none_or(|n| n < 65_536 || n > i32::MAX as usize) {
+    if !large_shuffle(shape) {
         return Ok(None);
     }
     let view = |t: Tensor, dims: &[usize]| {

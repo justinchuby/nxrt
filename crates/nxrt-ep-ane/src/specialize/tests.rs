@@ -868,7 +868,8 @@ fn video_tokens(n: usize, c: usize, h: usize, w: usize, b: usize, down: bool) ->
 #[test]
 fn spatial_views_choose_shuffles_only_for_large_square_pairs() {
     for (g, expected) in [
-        (shuffled_frames(), None),
+        (shuffled_frames(), Some("depth_to_space")),
+        (split_frames([2, 3, 2, 64, 100]), None),
         (
             spatial_shuffle(2, 4, 32, 64, 2, false),
             Some("pixel_shuffle"),
@@ -975,15 +976,24 @@ fn native_spatial_shuffle_preserves_pixel_and_channel_order() {
 }
 
 fn shuffled_frames() -> Graph {
+    split_frames([2, 3, 2, 80, 80])
+}
+
+fn split_frames([n, t, c, h, w]: [usize; 5]) -> Graph {
     let mut g = spatial_tokens(6, 2, 40, 40, 2, false);
     let frames = g.outputs()[0];
-    let dims = weight(&mut g, DataType::Int64, &[5], &[2i64, 3, 2, 80, 80]);
-    let split = op(&mut g, "Reshape", &[frames, dims], &[2, 3, 2, 80, 80], &[]);
+    let dims = weight(
+        &mut g,
+        DataType::Int64,
+        &[5],
+        &[n, t, c, h, w].map(|v| v as i64),
+    );
+    let split = op(&mut g, "Reshape", &[frames, dims], &[n, t, c, h, w], &[]);
     let output = op(
         &mut g,
         "Transpose",
         &[split],
-        &[2, 2, 3, 80, 80],
+        &[n, c, t, h, w],
         &[("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))],
     );
     g.set_outputs(vec![output]);
