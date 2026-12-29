@@ -165,9 +165,10 @@ predecessors and suppress duplicate keys and output writes.
 For widths of at least 40, four SIMD groups can share the value matrix
 across 32 queries when the device has enough workgroup memory. For head
 widths of 96–192 the FP32 output tile reuses the 32×32 probability buffer
-after the last value product, saving 4 KiB per workgroup. The cooperative
-path requires at least 512 keys or 256 queries. Below 128 queries, the query
-count must also be a multiple of 32 for the cooperative path. Masking,
+after the last value product, saving 4 KiB per workgroup. With fewer than
+512 keys, the cooperative path requires at least 128 queries for widths
+above 128 and 256 queries otherwise. Below 128 queries, the cooperative
+path requires a multiple of 32 queries. Masking,
 windows, soft caps and cache updates retain their existing kernels.
 
 For eligible single-query attention with more than 256 keys, Drift
