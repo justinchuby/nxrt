@@ -67,7 +67,9 @@ fn can_tile(geometry: [i32; 16]) -> bool {
         && f32::from_bits(cap as u32) == 0.
         && window <= 0
         && q >= 8
-        && k >= 32
+        // A short bank cannot amortize a wide accumulator or a
+        // mostly empty second query tile. Keep those on row reductions.
+        && (k >= 32 || (k >= 8 && (d <= 64 || (d <= 80 && q >= 12 && k >= 12))))
         && d == v
         && (8..=MAX_TILED_WIDTH).contains(&d)
         && d % 8 == 0
@@ -88,6 +90,7 @@ fn cooperative_pv(geometry: [i32; 16], bytes: u32) -> bool {
     let [_, _, _, queries, keys, _, width, ..] = geometry;
     (40..=MAX_TILED_WIDTH).contains(&width)
         && width % 8 == 0
+        && keys >= 32
         && (queries % 32 == 0 || queries >= 128)
         && (keys >= 512 || queries >= if width > 128 { 128 } else { 256 })
         && bytes >= (32 * width as u32 + 32) * 4 + if reuse_scores(width) { 0 } else { 4096 }
@@ -115,6 +118,31 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     let kv_stride = if seq { kv_heads } else { 1 };
     let ratio = heads / kv_heads;
     let blocks = width / 8;
+    // Keep the 32-column score stride. A short bank uses only the
+    // fragments it needs. Slide its last 8-key load back into bounds and
+    // mask the repeated prefix before taking the row maximum.
+    let window = (keys.min(32) + 7) / 8 * 8;
+    let (fragment, masked) = if keys < window {
+        let first = window - 8;
+        let end = first + window - keys;
+        (
+            format!("min(j, {})", keys - 8),
+            format!("col+i*4+j>={first} && col+i*4+j<{end}"),
+        )
+    } else {
+        ("start+j".to_owned(), "start+col+i*4+j<offset".to_owned())
+    };
+    let start = if keys < 32 {
+        "0".to_owned()
+    } else {
+        format!("{keys} % 32 == 0 ? offset : min(offset, {keys}-32)")
+    };
+    let score = format!("score4[i]*{scale:e}f");
+    let score = if window < 32 {
+        format!("col < {window} ? {score} : float4(-INFINITY)")
+    } else {
+        score
+    };
     let tile = if cooperative { 32 } else { 8 };
     let reuse = cooperative && reuse_scores(width);
     let columns = if reuse { width } else { 32 };
@@ -214,13 +242,13 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
       acc[d].thread_elements()[1]*=f1;
     }}
     #pragma unroll
-    for(int j=0;j<32;j+=8) {{
+    for(int j=0;j<{window};j+=8) {{
       simdgroup_float8x8 prob;
       simdgroup_load(prob,scores+j,32);
       #pragma unroll
       for(int d=0;d<{blocks};++d) {{
         simdgroup_{elem}8x8 val;
-        simdgroup_load(val,v+(start+j)*{kv_stride}*{width}+d*8,{kv_stride}*{width});
+        simdgroup_load(val,v+({fragment})*{kv_stride}*{width}+d*8,{kv_stride}*{width});
         simdgroup_float8x8 vf;
         vf.thread_elements()[0]=float(val.thread_elements()[0]);
         vf.thread_elements()[1]=float(val.thread_elements()[1]);
@@ -288,14 +316,14 @@ MAIN_FUNCTION($0) {{
   for (int offset=0; offset<{keys}; offset+=32) {{
     // Slide the final block back into bounds. Ignore the keys already
     // included in the previous block before computing the maximum.
-    int start = {keys} % 32 == 0 ? offset : min(offset, {keys}-32);
+    int start = {start};
     #pragma unroll
-    for (int j=0; j<32; j+=8) {{
+    for (int j=0; j<{window}; j+=8) {{
       simdgroup_float8x8 dot = simdgroup_float8x8(0.0f);
       #pragma unroll
       for (int d=0; d<{blocks}; ++d) {{
         simdgroup_{elem}8x8 kt;
-        simdgroup_load(kt,k+(start+j)*{kv_stride}*{width}+d*8,{kv_stride}*{width},ulong2(0),true);
+        simdgroup_load(kt,k+({fragment})*{kv_stride}*{width}+d*8,{kv_stride}*{width},ulong2(0),true);
         simdgroup_multiply_accumulate(dot,query_tile[d],kt,dot);
       }}
       simdgroup_store(dot,scores+j,32);
@@ -308,10 +336,10 @@ MAIN_FUNCTION($0) {{
     float next = peak;
     #pragma unroll
     for (int i=0;i<2;++i) {{
-      p[i] = score4[i]*{scale:e}f;
+      p[i] = {score};
       #pragma unroll
       for(int j=0;j<4;++j) {{
-        if (start+col+i*4+j<offset) p[i][j]=-INFINITY;
+        if ({masked}) p[i][j]=-INFINITY;
         next=max(next,p[i][j]);
       }}
     }}
@@ -506,7 +534,7 @@ pub(super) fn emit(
         )
     {
         let (source, tiles) = tiled_source(geometry, scale, elem, threads == 128);
-        // SAFETY: in-bounds eight-query windows, 32-key windows and eight-column
+        // SAFETY: in-bounds eight-query windows, complete key fragments and eight-column
         // aligned heads. Packed geometry bounds all offsets and output rows.
         return unsafe {
             builder.shader(
@@ -796,13 +824,13 @@ mod tests {
                 geom[3] = queries;
                 assert!(can_tile(geom));
             }
-            for keys in [32, 33, 77, 127, 128, 129] {
+            for keys in [8, 9, 15, 16, 17, 24, 31, 32, 33, 77, 127, 128, 129] {
                 geom[4] = keys;
                 assert!(can_tile(geom));
             }
             for (index, value) in [
                 (3, 7),
-                (4, 31),
+                (4, 7),
                 (5, 1),
                 (7, 48),
                 (8, layout | 1),
@@ -815,6 +843,25 @@ mod tests {
                 other[index] = value;
                 assert!(!can_tile(other), "{other:?}");
             }
+        }
+    }
+
+    #[test]
+    fn short_banks_require_enough_work_per_query_tile() {
+        for (q, k, d, expected) in [
+            (8, 8, 64, true),
+            (9, 9, 80, false),
+            (32, 8, 80, false),
+            (9, 16, 80, false),
+            (12, 12, 80, true),
+            (17, 17, 80, true),
+            (17, 17, 128, false),
+            (32, 32, 128, true),
+        ] {
+            assert_eq!(
+                can_tile([1, 4, 2, q, k, 0, d, d, 4, 0, 0, 0, 0, 0, 0, 0]),
+                expected
+            );
         }
     }
 
@@ -1037,6 +1084,14 @@ mod tests {
                 ([2, 2, 1, 257, 129, 96, 96], false),
                 ([2, 2, 1, 144, 527, 40, 40], false),
                 ([1, 1, 1, 152, 543, 64, 64], false),
+                // Short banks, grouped heads, query tails, and up to seven
+                // duplicate keys in the last fragment.
+                ([2, 4, 2, 8, 8, 40, 40], false),
+                ([2, 4, 2, 13, 9, 64, 64], false),
+                ([1, 2, 1, 16, 16, 80, 80], false),
+                ([1, 2, 1, 17, 17, 80, 80], false),
+                ([1, 2, 1, 24, 24, 16, 16], false),
+                ([1, 2, 1, 256, 31, 40, 40], false),
                 // The last block overlaps 31 and 19 keys respectively.
                 ([1, 2, 1, 8, 33, 8, 8], false),
                 // Exercise both sides of vector boundaries and multiple query tiles.
