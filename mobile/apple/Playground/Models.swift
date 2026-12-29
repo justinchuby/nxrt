@@ -854,20 +854,22 @@ struct Models: View {
           Text("This build has no Core ML provider. Prefer allows CPU fallback. Require rejects the run.")
             .font(.footnote)
         }
+        let payload = EditorPayload(signature, dimensions)
+        Text(payload.summary).font(.footnote).accessibilityIdentifier("tensorPayload")
         let missing = !entry.packaged && !entry.assembled && ((declaration?.externalInitializerTensors ?? 0) > 0
           || !(weights?.files.isEmpty ?? true))
         Button("Check placement") { useModel(entry) { try await inspect(entry, .placement) } }
           .disabled(missing)
         Button("Run locally") { useModel(entry) { try await inspect(entry, .run) } }
-          .disabled(missing)
+          .disabled(missing || payload.blocked)
         Button("Measure 5 runs") { useModel(entry) { try await inspect(entry, .measure) } }
-          .disabled(missing)
+          .disabled(missing || payload.blocked)
         Button("Measure 51 runs") { useModel(entry) { try await inspect(entry, .extended) } }
-          .disabled(missing)
+          .disabled(missing || payload.blocked)
         Button("Compare 5 runs with CPU") { useModel(entry) { try await inspect(entry, .compare) } }
-          .disabled(missing)
+          .disabled(missing || payload.blocked)
         Button("Estimate activations · 1 run") { useModel(entry) { try await inspect(entry, .activations) } }
-          .disabled(missing)
+          .disabled(missing || payload.blocked)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
       if let report {

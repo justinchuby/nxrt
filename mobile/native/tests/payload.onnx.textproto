@@ -1,0 +1,15 @@
+ir_version: 14
+opset_import { version: 29 }
+graph {
+  name: "payload_declarations"
+  input { name: "default" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+  initializer { name: "default" data_type: 1 dims: 1 float_data: 7 }
+  input { name: "u2" type { tensor_type { elem_type: 25 shape { dim { dim_value: 5 } } } } }
+  input { name: "i4" type { tensor_type { elem_type: 22 shape { dim { dim_value: 5 } } } } }
+  input { name: "fp6" type { tensor_type { elem_type: 27 shape { dim { dim_value: 5 } } } } }
+  input { name: "empty" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 0 } } } } }
+  input { name: "text" type { tensor_type { elem_type: 8 shape {} } } }
+  input { name: "unknown" type { tensor_type { elem_type: 1 } } }
+  node { input: "default" output: "out" op_type: "Identity" }
+  output { name: "out" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+}

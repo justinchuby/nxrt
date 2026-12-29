@@ -17,6 +17,8 @@ work=$(mktemp -d "$out/build.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/sdk/apple/Artifacts" "$work/sdk/native" "$work/sdk/catalog"
 cp ../../LICENSE "$work/sdk/"
+mkdir "$work/sdk/native/tests"
+cp ../native/tests/payload.onnx.textproto "$work/sdk/native/tests/"
 cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage "$work/sdk/native/"
 if [[ $suffix == -genai ]]; then

@@ -397,6 +397,7 @@ class PlaygroundTest {
         ui.onNodeWithText("Text workflow unavailable").assertDoesNotExist()
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
         waitForText("Package default graph · weights checked at load")
+        ui.onNodeWithText("inputs 4 B · outputs 4 B", substring = true).assertExists()
         if (BuildConfig.BUNDLED_DRIFT_GLES) {
             ui.onNodeWithText("Placement · Automatic").performScrollTo().performClick()
             ui.onNodeWithText("Require Drift GLES").performClick()
