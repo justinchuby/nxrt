@@ -187,6 +187,97 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
 }
 
 #[test]
+fn sparse_boundaries_preserve_joint_state_across_skips_and_imports() -> anyhow::Result<()> {
+    for mode in [Execution::Dense, Execution::Mixed, Execution::Paged] {
+        let store = pool(64)?;
+        let owner = if mode == Execution::Dense {
+            KvOwner::dense(12.try_into()?)
+        } else {
+            KvOwner::with_store(12.try_into()?, Arc::new(store.clone()))
+        };
+        let (mut components, base) = setup(&owner, mode, 1)?;
+        let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+        let live = store.live_page_counts()?;
+        // Every subset of the first three calls. The fourth is always selectable.
+        for mask in 0..8usize {
+            let kept = |step: usize| step == 4 || mask & (1 << (step - 1)) != 0;
+            for requested in 1..=4usize {
+                let state = base.fork()?;
+                let serial = base.fork()?;
+                let initial = state.version()?;
+                let mut attempt = None;
+                let mut expected = None;
+                for step in 1..=4usize {
+                    let x = row(step as f32 * 2.)?;
+                    let both = [("x", &x)];
+                    let first = [("q", &q), ("q2", &q), ("k", &x), ("v", &x)];
+                    let (name, feeds, output) = if step == 1 || step == 4 {
+                        ("populate", both.as_slice(), "z")
+                    } else {
+                        ("advance", first.as_slice(), "context")
+                    };
+                    attempt = Some(match attempt {
+                        None => components.stage(name, &state, &initial, 4.try_into()?, feeds)?,
+                        Some(prev) if kept(step - 1) => components.advance(name, prev, feeds)?,
+                        Some(prev) => components.advance_replacing_tip(name, prev, feeds)?,
+                    });
+                    if step <= requested && kept(requested) {
+                        expected = Some((output, components.run(name, &serial, feeds)?));
+                    }
+                }
+                let attempt = attempt.unwrap();
+                assert_eq!(attempt.steps().get(), 4);
+                assert!(
+                    attempt
+                        .retained_steps()
+                        .map(|s| s.get())
+                        .eq((1..=4).filter(|&s| kept(s)))
+                );
+                if mask == 0 {
+                    assert_eq!(attempt.retained_snapshots(), 0);
+                } else if mask == 1 {
+                    // On reimport, first needs an anchor for step 1's prefix
+                    // and second still needs its unchanged step 1 version.
+                    assert_eq!(
+                        attempt.retained_snapshots(),
+                        if mode == Execution::Paged { 0 } else { 2 }
+                    );
+                    if mode == Execution::Mixed {
+                        assert_eq!(
+                            attempt.recovery(1.try_into()?, "first")?,
+                            SlotRecovery::ExactPrefix { rows: 2 }
+                        );
+                    }
+                }
+                let cut = requested.try_into()?;
+                assert_eq!(
+                    attempt.latest_retained_at_or_before(cut)?.map(|s| s.get()),
+                    (1..=requested).rev().find(|&s| kept(s))
+                );
+                if let Some((name, outputs)) = expected {
+                    let (_, actual) = attempt.publish(cut)?;
+                    assert_eq!(
+                        actual[name].as_tensor().unwrap().to_vec_f32(),
+                        outputs[name].as_tensor().unwrap().to_vec_f32()
+                    );
+                } else {
+                    assert!(attempt.inspect(cut).is_err());
+                    assert!(attempt.recovery(cut, "first").is_err());
+                    assert!(attempt.publish(cut).is_err());
+                    assert_eq!(state.version()?, initial);
+                }
+                assert_eq!(
+                    read(&mut components, &state)?,
+                    read(&mut components, &serial)?
+                );
+            }
+            assert_eq!(store.live_page_counts()?, live);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_or_cancelled_attempt_cannot_publish_a_prefix() -> anyhow::Result<()> {
     let store = pool(32)?;
     let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));

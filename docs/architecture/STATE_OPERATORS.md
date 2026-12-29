@@ -1992,9 +1992,22 @@ from every group in the bundle.
 
 `inspect` borrows provisional tensors for a decision. Do not expose those
 tensors to a client as committed output. The trajectory keeps the latest
-complete bundle and the outputs of every invocation. It records only the
-slots each new writer replaces. The single-call path retains no trajectory.
-Direct session callers can opt in with `PendingInvocation::retain`.
+complete bundle and, by default, the outputs of every invocation.
+The single-call path retains no trajectory. Direct session callers can
+opt in with `PendingInvocation::retain`.
+
+Use `advance_replacing_tip` to run the next writer on the current state
+and discard the current boundary. Previously retained choices survive.
+For example, replacing the tip on the third and fourth calls above leaves
+`{a1,b0}` and `{a4,b4}` available. `steps()` reports four calls and
+`retained_steps()` lists 1 and 4. See the
+[streaming example](../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
+
+`latest_retained_at_or_before(n)` finds the latest retained invocation
+across the bundle up to and including `n`, or `None` if there is no such
+choice. It checks the writer and does no store work. `inspect`, `recovery`
+and `publish` require exact step numbers. An invalid publication consumes
+the attempt. A query cannot guarantee that a later store operation succeeds.
 
 #### Recovering a selected boundary
 
@@ -2016,8 +2029,11 @@ append, fork 3 rows from the retained 4-row version of A and take the
 retained B. The new tensor values cannot prove that the old rows survived.
 
 `limit_snapshots(n)` bounds the additional displaced versions.
-`retained_snapshots()` counts these pins. Zero permits only writes that
-can recover the old value exactly without extra pins. This count excludes
+`retained_snapshots()` counts these pins. With only a rolling tip,
+a recurrent writer can run with zero extra pins. With an earlier choice,
+a skipped call may still supply the last proven descendant before an
+import. Keep that anchor and any slot still visible at an earlier choice.
+Release unrelated intermediate versions. This count excludes
 the base, current bundle, per-step outputs and temporary execution memory.
 The invocation limit still applies. Exceeding either limit aborts the attempt.
 

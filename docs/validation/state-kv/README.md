@@ -610,6 +610,15 @@ for the retained boundary. Reject promotion across an intervening commit,
 a reused name, a skipped generation or a different registry. A cancelled
 queued fork must release both placement and pending name capacity.
 
+The [sparse invocation test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+checks all eight choices of intermediate boundaries over four calls
+against serial execution on dense, paged and mixed tensor/row paths.
+Verify both slots when only one changed between imports. Reject a skipped
+cut without publishing and return page counts to baseline. The
+[fixed bundle test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+rolls three calls under a zero snapshot budget and rejects a fourth.
+[Run both cases](../../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

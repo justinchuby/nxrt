@@ -9,6 +9,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | --- | --- |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
+| A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 
 ## Try it on CPU
@@ -127,6 +128,63 @@ assert_eq!(fork.pin()?.get().get("first")?.history()?.length, 1);
   and decide whether the request still applies. A fork has its own version.
 - See [creating the head and binding the producer](architecture/STATE_OPERATORS.md#managed-slots-in-memory)
   and [budgeting concurrent writes](genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
+
+## Keep selected calls private until a decision
+
+Suppose a streaming model processes three chunks. You may need to commit
+just the first chunk or all three. You still need the state after chunk 2
+to compute chunk 3, but you can release chunk 2's outputs before running
+chunk 3.
+
+Start with `pending` from `stage` above, **before** calling `publish`.
+Pass the next two input sets and the number of chunks the caller accepts.
+This example requires an exact match. If the caller accepts two, it
+aborts the attempt and can retry from the unchanged head.
+
+```rust
+use nxrt_session::state::{BoundInvocation, PendingInvocation, SlotResults, StateInputs};
+use std::num::NonZeroUsize;
+
+pub fn select_chunks(
+    pending: PendingInvocation,
+    consumer: &mut BoundInvocation,
+    second: StateInputs<'_>,
+    third: StateInputs<'_>,
+    accepted: NonZeroUsize,
+) -> anyhow::Result<Option<SlotResults>> {
+    let attempt = pending.retain(3.try_into()?)
+        .advance(consumer, second)?              // keep 1 and 2
+        .advance_replacing_tip(consumer, third)?; // keep 1 and 3
+    if attempt.latest_retained_at_or_before(accepted)? == Some(accepted) {
+        return Ok(Some(attempt.publish(accepted)?));
+    }
+    Ok(None) // dropping the writer leaves the original version visible
+}
+```
+
+- `retained_steps()` lists 1 and 3. Asking for the latest choice at or
+  before 2 returns step 1. Publishing step 2 directly would abort with an
+  error. The caller decides whether an earlier result is acceptable.
+- The limit passed to `retain` here counts the first result and both advances, even though
+  the code drops the middle result. To keep only the latest choice under
+  this limit, use `advance_replacing_tip` on both advances.
+- If you only ever need the final result, chain
+  `pending.then(consumer, &[], second)?.then(consumer, &[], third)?`
+  and call `publish()`. This skips trajectory tracking entirely.
+
+[How slot snapshots are budgeted](architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
+explains when an earlier choice still needs storage. The same operations
+are available on `ManagedComponents` and `ManagedTrajectory`.
+
+Try both the multi-slot and recurrent cases without ONNX Runtime.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::recovery:: \
+  --test_arg=mixed_trajectory_retains_fixed_versions_at_whole_calls \
+  --test_output=all --nocache_test_results
+```
 
 ## Run a workflow
 
