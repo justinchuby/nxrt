@@ -356,6 +356,7 @@ fn assemble(
         let cap = t5_capacity(
             encoder,
             with_assets.then(|| &i.components[&Role::SecondTokenizer].config),
+            512,
         )?;
         let default = o.t5_tokens.unwrap_or(cap);
         ensure!(
@@ -1080,6 +1081,7 @@ const MAX_TEXT_TOKENS: usize = 1_048_576;
 fn t5_capacity(
     encoder: &serde_json::Value,
     tokenizer: Option<&serde_json::Value>,
+    limit: usize,
 ) -> Result<std::num::NonZeroUsize> {
     let capacity = [
         encoder["n_positions"].as_u64(),
@@ -1088,7 +1090,7 @@ fn t5_capacity(
     ]
     .into_iter()
     .flatten()
-    .fold(512, u64::min);
+    .fold(limit as u64, u64::min);
     std::num::NonZeroUsize::new(capacity as usize).context("empty T5 text context")
 }
 

@@ -206,7 +206,6 @@ impl SourceProfile for Projection {
 }
 
 pub(super) struct ProjectionInput {
-    pub tokens: usize,
     pub rate: usize,
     pub dtype: DataType,
     pub width: usize,
@@ -245,7 +244,7 @@ impl ProjectionInput {
             min: c.min_value,
             max: c.max_value,
         };
-        let graph = projection.build(limits, self.tokens, self.rate, self.dtype)?;
+        let graph = projection.build(limits, self.rate, self.dtype)?;
         b.finish(graph, inspected, admission)
     }
 }

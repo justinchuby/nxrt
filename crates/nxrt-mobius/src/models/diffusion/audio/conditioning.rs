@@ -37,16 +37,9 @@ pub struct AudioConditioning {
 }
 
 impl AudioConditioning {
-    pub fn build(
-        &self,
-        limits: Limits,
-        length: usize,
-        rate: usize,
-        dtype: DataType,
-    ) -> Result<Graph> {
+    pub fn build(&self, limits: Limits, rate: usize, dtype: DataType) -> Result<Graph> {
         let d = self.start.projection.output_width();
         if rate == 0
-            || length == 0
             || !(self.max > self.min && (self.max - self.min).is_finite())
             || self.end.projection.output_width() != d
             || self.text.as_ref().is_some_and(|p| p.output_width() != d)
@@ -57,10 +50,11 @@ impl AudioConditioning {
         }
         let mut g = GraphBuilder::new(limits);
         let width = self.text.as_ref().map_or(d, Linear::input_width);
-        let mut row = |name| g.input(name, dtype, vec![1.into(), length.into(), width.into()]);
+        let length = g.symbol("tokens")?;
+        let mut row = |name| g.input(name, dtype, vec![1.into(), length, width.into()]);
         let negative = row("negative")?;
         let positive = row("positive")?;
-        let mask = g.input("mask", DataType::Int64, vec![2.into(), length.into()])?;
+        let mask = g.input("mask", DataType::Int64, vec![2.into(), length])?;
         let present = g.input("negative_present", DataType::Bool, vec![])?;
         let start = g.input("start", DataType::Int64, vec![])?;
         let end = g.input("end", DataType::Int64, vec![])?;

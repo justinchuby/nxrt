@@ -392,7 +392,8 @@ impl WaveGeometry {
 /// Validate a half-open clip window before encoding text or running the solver.
 pub fn audio_window(
     limits: Limits,
-    length: usize,
+    capacity: usize,
+    eos: i64,
     samples: usize,
     decoded: usize,
 ) -> Result<Graph> {
@@ -400,7 +401,18 @@ pub fn audio_window(
         return Err(invalid("invalid audio length"));
     }
     let mut g = GraphBuilder::new(limits);
-    let ids = g.input("input_ids", DataType::Int64, vec![2.into(), length.into()])?;
+    let ids = g.input(
+        "input_ids",
+        DataType::Int64,
+        vec![2.into(), capacity.into()],
+    )?;
+    let (ids, mask, _) = prepare_tokens(
+        &mut g,
+        &ids,
+        capacity,
+        Some(eos),
+        &TextLayout::Caption { mask_padding: true },
+    )?;
     let start = g.input("start_sample", DataType::Int64, vec![])?;
     let count = g.input("audio_samples", DataType::Int64, vec![])?;
     let supplied = g.input("samples_present", DataType::Bool, vec![])?;
@@ -430,8 +442,7 @@ pub fn audio_window(
     // Diffusers disables classifier-free guidance for scales <= 1.
     let (enabled, indices) = cfg_rows(&mut op, &scale, Input::I64(1))?;
     let encode = op.onnx("And", &[(&negative).into(), (&enabled).into()], &[])?;
-    let visible = op.onnx("Greater", &[(&ids).into(), Input::I64(0)], &[])?;
-    let mask = op.cast(&visible, DataType::Int64)?;
+
     for (i, tokens, attention) in [(0, "neg_ids", "neg_mask"), (1, "pos_ids", "pos_mask")] {
         let indices = [i];
         let tok = op.onnx("Gather", &[(&ids).into(), Input::Ints(&indices)], &[])?;

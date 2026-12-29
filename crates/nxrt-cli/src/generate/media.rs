@@ -38,6 +38,9 @@ pub(crate) struct MediaArgs {
     /// Request-local unsigned 64-bit seed.
     #[arg(long, requires = "output")]
     seed: Option<u64>,
+    /// First sample per channel of the requested audio window (zero-based).
+    #[arg(long, requires="output",value_parser=clap::value_parser!(i64).range(0..))]
+    start_sample: Option<i64>,
     /// Number of output samples per audio channel.
     #[arg(long, requires="output",value_parser=clap::value_parser!(i64).range(1..))]
     audio_samples: Option<i64>,
@@ -234,6 +237,7 @@ impl MediaArgs {
             (Some(Role::Height), "height", self.height, h),
             (Some(Role::Width), "width", self.width, w),
             (None, "output_frames", self.output_frames, None),
+            (None, "start_sample", self.start_sample, None),
         ] {
             let Some(value) = value else { continue };
             if let Some(Dim::Fixed(n)) = dimension {
@@ -351,6 +355,10 @@ pub(super) fn render(
     ensure!(
         video || (options.frames.is_none() && options.output_frames.is_none()),
         "--frames and --output-frames require video output"
+    );
+    ensure!(
+        options.start_sample.is_none() || port.role == WorkflowOutputRole::Audio,
+        "--start-sample requires an audio output"
     );
     let fps = playback_rate(path, video, options.fps)?;
     let mut request = options.bind(spec, &port.contract.shape, prompt)?;
@@ -673,6 +681,7 @@ mod tests {
                 Role::TextSequenceLength,
                 LiteralValue::Scalar(ScalarValue::Integer(64)),
             )
+            .application_input("offset", "start_sample", TensorContract::new("int64", []))
             .application_input("kept", "output_frames", TensorContract::new("int64", []))
             .application_input("key", "seed", TensorContract::new("uint64", []))
             .build_unexpanded();
@@ -689,6 +698,12 @@ mod tests {
         assert_eq!(req.inputs.len(), 2);
         assert_eq!(req.inputs["iterations"].to_vec_i64()?, [2]);
         assert_eq!(req.inputs["key"].as_raw_bytes()?, &u64::MAX.to_le_bytes());
+        args.start_sample = Some(123);
+        assert_eq!(
+            args.bind(&workflow, &shape, text())?.inputs["offset"].to_vec_i64()?,
+            [123]
+        );
+        args.start_sample = None;
         args.t5_tokens = Some(32);
         assert_eq!(
             args.bind(&workflow, &shape, text())?.inputs["context_width"].to_vec_i64()?,

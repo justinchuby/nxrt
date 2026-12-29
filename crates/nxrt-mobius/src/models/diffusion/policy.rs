@@ -639,7 +639,26 @@ fn prepare_text(
     let batch = g.symbol("batch")?;
     let tokens = g.symbol("tokens")?;
     let ids = g.input("input_ids", DataType::Int64, vec![batch, tokens])?;
-    let shape = g.ops().shape(&ids)?;
+    let (selected, mask, length) = prepare_tokens(&mut g, &ids, capacity, terminal, &layout)?;
+    if matches!(layout, TextLayout::Flow { guidance: true }) {
+        expand_guidance(&mut g, &ids)?;
+    }
+    g.output("tokens", &selected)?;
+    g.output("mask", &mask)?;
+    if matches!(layout, TextLayout::Flow { .. }) {
+        g.output("text_length", &length)?;
+    }
+    g.finish()
+}
+
+fn prepare_tokens(
+    g: &mut GraphBuilder,
+    ids: &Value,
+    capacity: usize,
+    terminal: Option<i64>,
+    layout: &TextLayout,
+) -> Result<(Value, Value, Value)> {
+    let shape = g.ops().shape(ids)?;
     let width = column(&mut g.ops(), &shape, 1)?;
     let length = if terminal.is_some() {
         g.input("length", DataType::Int64, vec![])?
@@ -667,7 +686,7 @@ fn prepare_text(
     let selected = op.onnx(
         "Slice",
         &[
-            (&ids).into(),
+            ids.into(),
             Input::Ints(&[0]),
             (&end).into(),
             Input::Ints(&[1]),
@@ -679,7 +698,7 @@ fn prepare_text(
         let suffix = op.onnx(
             "Slice",
             &[
-                (&ids).into(),
+                ids.into(),
                 (&last).into(),
                 Input::Ints(&[i64::MAX]),
                 Input::Ints(&[1]),
@@ -712,15 +731,7 @@ fn prepare_text(
         let dims = op.shape(&selected)?;
         op.onnx("Expand", &[Input::I64(1), (&dims).into()], &[])?
     };
-    if matches!(layout, TextLayout::Flow { guidance: true }) {
-        expand_guidance(&mut g, &ids)?;
-    }
-    g.output("tokens", &selected)?;
-    g.output("mask", &mask)?;
-    if matches!(layout, TextLayout::Flow { .. }) {
-        g.output("text_length", &length)?;
-    }
-    g.finish()
+    Ok((selected, mask, length))
 }
 
 fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {

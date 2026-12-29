@@ -19,9 +19,9 @@ latent dimensions to use the corresponding UNet `sample_size` defaults
 (square integer or height/width pair). Supply missing axes explicitly in
 latent cells before VAE decoding. Dynamic FLUX exports default each omitted axis to 128 latent cells.
 Fixed grids always require both axes.
-The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. For FLUX, SD3 and SD3.5 with T5, AuraFlow, PixArt and Latte, `--t5-tokens`
+The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the batch. For FLUX, SD3 and SD3.5 with T5, AuraFlow, PixArt, Latte and Stable Audio, `--t5-tokens`
 sets a default at import or overrides the padded length for one request.
-Stable Audio accepts this setting at import. For SD and SDXL, omit `--guidance-scale` for
+For SD and SDXL, omit `--guidance-scale` for
 positive rows only or use a value above one for negative-first guidance.
 For FLUX supply a finite scale exactly when guidance embeddings are enabled.
 
@@ -694,7 +694,12 @@ nxrt generate ./audio "A soft rain shower" --seed 42 --steps 20 --guidance-scale
 `StableAudioPipeline` packages a T5 encoder and its Unigram `tokenizer.json`,
 the text and timing projection, the transformer, the deterministic EDM sampler
 described below and the Oobleck decoder. The tokenizer must declare its
-maximum length. Set `--t5-tokens` at export to shorten its padded context.
+maximum length. Use `--t5-tokens` at import to set the default padded length
+or at generation to override it for both prompts. The minimum is two tokens.
+The upper bound comes from the tokenizer and encoder. If the tokenizer
+declares more than 524,288 tokens, supply an explicit import length within
+that limit. This also bounds runtime overrides for such tokenizers.
+Shortening the sequence can change the result even if both prompts fit.
 The package accepts one prompt per request. Explicit negative prompts reuse
 the same T5 component. Omission skips that encoder call and zeros the
 negative cross-attention context while preserving global timing.
@@ -704,7 +709,8 @@ both rows and combines their predictions. The default is 7.
 
 The workflow accepts optional INT64 scalar `start_sample` (zero by default)
 and `audio_samples` (length per channel). An explicit interval must fit the
-decoded clip. The CLI converts `--audio-seconds` to samples at the declared
+decoded clip. For example, `--start-sample 16000 --audio-samples 8000` selects
+the half-open interval [16000, 24000) per channel. The CLI converts `--audio-seconds` to samples at the declared
 rate. With no length, conditioning uses the nominal checkpoint duration
 and the output extends to the last available sample. Shorter requests
 change the timing embeddings and crop the waveform after full-length

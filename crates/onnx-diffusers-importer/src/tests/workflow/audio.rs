@@ -577,10 +577,14 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
         },
     );
     oobleck(&path.join("vae"), "F32", true, 4);
-    let mut opts = media_options(NoiseInput::Supplied, 1, 3);
-    opts.latent_height = None;
-    opts.latent_width = None;
-    let model = import_diffusers(path, Arc::new(Admission), opts)?;
+    let build = |tokens| {
+        let mut opts = media_options(NoiseInput::Supplied, 1, 3);
+        opts.latent_height = None;
+        opts.latent_width = None;
+        opts.t5_tokens = std::num::NonZeroUsize::new(tokens);
+        import_diffusers(path, Arc::new(Admission), opts)
+    };
+    let model = build(0)?;
     let mut engine = package(path, model)?;
     let request = |text: &str| -> Result<_> {
         Ok(
@@ -607,6 +611,22 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     assert_eq!(full.len(), 92);
     assert_ne!(full, render(request("ba")?)?);
     assert_ne!(full, render(request("ab")?.with_negative_prompt("b"))?);
+    let tokens = |req: PipelineGenerateRequest, n| -> Result<_> {
+        Ok(req.with_input("t5_tokens", Tensor::from_slice_i64(&[n], &[])?))
+    };
+    let truncated = render(tokens(request("ab")?, 2)?)?;
+    assert_eq!(truncated, render(tokens(request("a")?, 2)?)?);
+    assert_ne!(truncated, full);
+    let paired = render(tokens(window(3, 30)?.with_negative_prompt("ba"), 2)?)?;
+    assert_eq!(
+        paired,
+        render(tokens(window(3, 30)?.with_negative_prompt("b"), 2)?)?
+    );
+    assert_eq!(paired.len(), 54);
+    for n in [0, 1, 9, i64::MAX] {
+        assert!(render(tokens(request("ab")?, n)?).is_err());
+    }
+    assert_eq!(full, render(tokens(request("ab")?, 8)?)?);
     let short = render(window(3, 30)?)?;
     assert_eq!(short.len(), 54);
     // Diffusers 0.35.2 StableAudioPipeline, identical deterministic weights,
@@ -654,5 +674,12 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     assert_eq!(render(gain(1.)?)?, positive);
     assert_eq!(render(window(45, 46)?)?.len(), 2);
     assert!(render(window(0, 47)?).is_err());
+
+    let file = "tokenizer/tokenizer_config.json";
+    let mut config: serde_json::Value = read_json(&path.join(file), Limits::default())?;
+    config["model_max_length"] = json!(1_000_000_000);
+    write(path, file, config);
+    assert!(build(0).is_err());
+    build(8)?;
     Ok(())
 }
