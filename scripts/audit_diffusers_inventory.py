@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 
@@ -120,15 +122,86 @@ def check_log(classes: dict, log: str) -> list[str]:
     return problems
 
 
+def workflow_tests(classes: dict) -> list[str]:
+    return sorted({r["workflow"] for r in classes.values() if r["workflow"]})
+
+
+def check_placements(classes: dict, log: str, routes: dict) -> list[str]:
+    # libtest --show-output separates captured output from the status lines.
+    # A CPU-only binary still passes its assertions but has no route evidence.
+    sections = re.split(r"^---- (\S+) stdout ----$", log, flags=re.MULTILINE)
+    observed = set()
+    expected = {f"{k}={v['provider']}" for k, v in routes.items()}
+    seen = set()
+    problems = []
+    for name, output in zip(sections[1::2], sections[2::2]):
+        for row in re.findall(
+            r"^inventory placement: .+\[([^\n]+)\]$", output, re.MULTILINE
+        ):
+            pairs = set(row.split(", "))
+            if pairs - expected:
+                problems.append(
+                    f"{name} unexpected plugin assignments: {sorted(pairs - expected)}"
+                )
+            seen.update(pairs)
+            observed.add(name)
+    if seen and expected - seen:
+        problems.append(f"Unused plugin assignments: {sorted(expected - seen)}")
+    return problems + [
+        f"Missing plugin placement for {test}"
+        for test in workflow_tests(classes)
+        if f"tests::workflow::{test}" not in observed
+    ]
+
+
+def run_plugins(classes: dict, binary: Path, routes: Path) -> list[str]:
+    cases = [f"tests::workflow::{name}" for name in workflow_tests(classes)]
+    result = subprocess.run(
+        [
+            str(binary.resolve(strict=True)),
+            "--test-threads=1",
+            "--show-output",
+            "--exact",
+            *cases,
+        ],
+        env={
+            "RUST_MIN_STACK": "16777216",
+            **os.environ,
+            "NXRT_DIFFUSERS_TEST_ROUTES": str(routes.resolve(strict=True)),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    print(result.stdout, end="")
+    problems = check_log(classes, result.stdout) + check_placements(
+        classes,
+        result.stdout,
+        json.loads(routes.read_text(encoding="utf-8"))["components"],
+    )
+    if result.returncode:
+        problems.append(f"Importer tests exited with status {result.returncode}")
+    return problems
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--source", type=Path, help="Local upstream src/diffusers directory"
     )
     parser.add_argument("--test-log", type=Path, help="Importer Bazel test.log")
+    parser.add_argument(
+        "--test-binary", type=Path, help="Run registered importer tests"
+    )
+    parser.add_argument(
+        "--routes", type=Path, help="Trusted named component plugin routes"
+    )
     args = parser.parse_args()
-    if not args.source and not args.test_log:
-        parser.error("provide --source, --test-log or both")
+    if bool(args.test_binary) != bool(args.routes):
+        parser.error("provide --test-binary and --routes together")
+    if not (args.source or args.test_log or args.test_binary):
+        parser.error("provide --source, --test-log or --test-binary with --routes")
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     classes = baseline["classes"]
     missing = [name for name, entry in classes.items() if entry["workflow"] is None]
@@ -147,6 +220,8 @@ def main() -> int:
         print(
             f"Checked workflow registrations for {len(classes) - len(missing)} classes"
         )
+    if args.test_binary:
+        problems.extend(run_plugins(classes, args.test_binary, args.routes))
     for problem in problems:
         print(problem)
     return int(bool(problems))

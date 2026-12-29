@@ -69,6 +69,35 @@ class Old(Base): pass
         ):
             self.assertEqual(len(audit.check_log(classes, bad)), 2)
 
+    def test_inventory_requires_placement_for_each_distinct_case(self):
+        classes = {
+            "First": {"workflow": "audio::aligned"},
+            "Second": {"workflow": "audio::aligned"},
+            "Third": {"workflow": "video::joint"},
+            "Pending": {"workflow": None},
+        }
+        self.assertEqual(
+            audit.workflow_tests(classes), ["audio::aligned", "video::joint"]
+        )
+        marker = "inventory placement: native-cpu [transformer=ml_drift]\n"
+        audio = "---- tests::workflow::audio::aligned stdout ----\n"
+        video = "---- tests::workflow::video::joint stdout ----\n"
+        log = audio + marker + video + marker
+        routes = {"transformer": {"provider": "ml_drift"}}
+        self.assertEqual(audit.check_placements(classes, log, routes), [])
+        wrong = log.replace("ml_drift", "other", 1)
+        self.assertTrue(audit.check_placements(classes, wrong, routes))
+        unused = {**routes, "unused": {"provider": "ml_drift"}}
+        self.assertTrue(audit.check_placements(classes, log, unused))
+        for other in (
+            "",
+            video + "inventory placement: native-cpu\n",
+            video.replace("joint", "joint_extra") + marker,
+            video + "---- other stdout ----\n" + marker,
+        ):
+            errors = audit.check_placements(classes, audio + marker * 2 + other, routes)
+            self.assertEqual(errors, ["Missing plugin placement for video::joint"])
+
     def test_pinned_inventory(self):
         baseline = json.loads(audit.BASELINE.read_text(encoding="utf-8"))
         self.assertRegex(baseline["revision"], r"^[0-9a-f]{40}$")

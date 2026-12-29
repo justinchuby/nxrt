@@ -644,14 +644,51 @@ fn package_with_trace(
 }
 
 fn open_engine(path: &Path) -> Result<Engine> {
-    Engine::from_dir(
-        path,
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(NativeDecodeDevice::Cpu),
-            ..Default::default()
-        },
-    )
+    let mut config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(NativeDecodeDevice::Cpu),
+        ..Default::default()
+    };
+    // Tests share a union of trusted, exclusive routes. Select only the
+    // components present in this fixture's portable workflow.
+    let Some(file) = std::env::var_os("NXRT_DIFFUSERS_TEST_ROUTES") else {
+        return Engine::from_dir(path, config);
+    };
+    let mut routes = nxrt_engine::native_decode::WorkflowPlugins::from_file(Path::new(&file))?;
+    ensure!(routes.default.is_none(), "use named inventory test routes");
+    let metadata: nxrt_metadata::InferenceMetadata = read_json(
+        &path.join("portable/inference_metadata.json"),
+        Limits::default(),
+    )?;
+    let components = metadata
+        .pipeline
+        .context("expected a pipeline fixture")?
+        .workflow
+        .components;
+    routes
+        .components
+        .retain(|name, _| components.contains_key(name));
+    ensure!(
+        routes.components.contains_key("transformer") || routes.components.contains_key("unet"),
+        "route the fixture denoiser to a plugin, available components: {:?}",
+        components.keys()
+    );
+    let selected = routes.components.keys().cloned().collect::<Vec<_>>();
+    config.host_placement = Some(Arc::new(routes));
+    let engine = Engine::from_dir(path, config)?;
+    let status = engine.execution_provider_status();
+    let assignments = status
+        .split_once('[')
+        .and_then(|(_, s)| s.strip_suffix(']'))
+        .context("missing plugin assignments")?;
+    let mut actual = assignments
+        .split(", ")
+        .filter_map(|s| s.split_once('=').map(|(id, _)| id))
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    ensure!(actual == selected, "expected {selected:?}, got {status}");
+    println!("inventory placement: {status}");
+    Ok(engine)
 }
 
 fn flow_snapshot() -> Result<TempDir> {
