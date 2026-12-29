@@ -129,7 +129,10 @@ impl MultiSlotAlias {
         match self {
             Self::FixedRows(n) => n == rows,
             Self::Dynamic(id) => nxrt_session::plugin_interop::plugin_supports_host_alias(
-                session.graph().node(id),
+                session
+                    .whole_native_graph()
+                    .expect("validated whole-program writer")
+                    .node(id),
                 past,
                 present,
                 positions,
@@ -197,7 +200,8 @@ pub(crate) fn fixed_multi_slot_partition(
             complete_tail_shape(body, input, update, slot)?;
             (rows != 0 && supports(rows)).then_some(MultiSlotAlias::FixedRows(rows))
         }
-        _ if graph
+        _ if session
+            .whole_native_graph()?
             .try_node(producer.id())
             .is_some_and(|node| std::ptr::eq(node, producer))
             && (scatter.op_type == "TensorScatter" || supports(1)) =>
@@ -293,14 +297,12 @@ fn fixed_kv_partition<'a>(
     {
         return None;
     }
-    // A mixed plan exposes source nodes here. Only caller-sized outputs
-    // have a routed projection. Require the actual compiled writer and
-    // keep kernel-sized and single-slot paths on their original contracts.
-    let writer = if shared_tail_shape {
-        session.host_alias_writer(past, present, positions)?
-    } else {
-        graph.node(producer)
-    };
+    // Only caller-sized tails can project across multiple regions. Always
+    // resolve the actual writer, even when one region covers every node.
+    if !shared_tail_shape && !single_slot {
+        session.whole_native_graph()?;
+    }
+    let writer = session.host_alias_writer(past, present, positions)?;
     let body = nxrt_session::plugin_interop::plugin_shape_graph(writer)?;
     let input = body
         .inputs()
@@ -1598,7 +1600,9 @@ pub(super) mod fixed_slot_tests {
                     .model_graph(graph, Arc::new(nxrt_loader::WeightStore::default()))
                     .execution_provider(Arc::new(plugin))
                     .build()?;
-                assert_eq!(session.heterogeneous_placement_report().is_some(), mixed);
+                let plan = session.heterogeneous_plan().expect("compiled Host plan");
+                assert_eq!(plan.partitions.len(), if mixed { 2 } else { 1 });
+                assert_eq!(session.whole_native_graph().is_some(), !mixed);
                 let proof = fixed_multi_slot_partition(&session, "past", "present", "positions")
                     .with_context(|| {
                         format!("expected exact compiled scatter for mixed={mixed}, registered={registered}, rows={rows}")
@@ -1818,10 +1822,8 @@ pub(super) mod fixed_slot_tests {
             .execution_provider(plugin)
             .build()?;
         let partition = session
-            .graph()
-            .nodes()
-            .values()
-            .find_map(nxrt_session::plugin_interop::plugin_shape_graph)
+            .host_alias_writer("past", "present", "positions")
+            .and_then(nxrt_session::plugin_interop::plugin_shape_graph)
             .context("fixture ScatterElements must be compiled into the mock partition")?;
         assert!(
             fixed_slot_body(
@@ -2296,7 +2298,7 @@ pub(super) mod fixed_slot_tests {
                 };
                 format!("the fixture must have an isolated, positions-indexed compiled KV update: outer {:?}, body {:?}",
                     describe(session.graph()),
-                    session.graph().nodes().values().filter_map(nxrt_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
+                    session.whole_native_graph().into_iter().flat_map(|g| g.nodes().values()).filter_map(nxrt_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
             })?;
         assert_eq!(
             nxrt_session::plugin_interop::plugin_host_kv_tail_rows(

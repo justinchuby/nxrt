@@ -3119,12 +3119,20 @@ impl OptimizationPass for PluginFusionPass {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
-        // Validate existing lowered nodes without withholding any graph nodes
-        // from GetCapability. The ABI bridge excludes reclaims of artifacts
-        // before Compile, while independent new source claims still compile.
+        // A selected Host artifact is already compiled. Validate ownership
+        // before skipping discovery. If any source nodes remain, query the
+        // complete graph and let the ABI bridge exclude artifact reclaims.
+        let mut lowered = 0;
         for node in graph.nodes().values().filter(|node| is_plugin_fused(node)) {
             artifact_kernel(node, &self.identity)
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+            lowered += 1;
+        }
+        if lowered != 0
+            && lowered == graph.num_nodes()
+            && self.identity.spec.contract().host_accessible()
+        {
+            return Ok(());
         }
         use nxrt_ep_api::abi::PluginClaimRequirement;
         const MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS: usize = 8;

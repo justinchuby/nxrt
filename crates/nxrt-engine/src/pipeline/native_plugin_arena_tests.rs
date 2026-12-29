@@ -105,7 +105,14 @@ fn named_host_plugin_preserves_compiled_identity_across_siblings() -> anyhow::Re
     );
     let run = |set: &mut NativeComponentSet| -> anyhow::Result<()> {
         let session = &mut set.components.get_mut("selected").unwrap().session;
-        assert!(session.graph().nodes().values().any(is_plugin_fused_node));
+        assert!(
+            session
+                .whole_native_graph()
+                .unwrap()
+                .nodes()
+                .values()
+                .any(is_plugin_fused_node)
+        );
         let x = Tensor::from_f32(&[2], &[1., 2.])?;
         let out = session.run(&[("x", &x), ("y", &x)])?;
         assert_eq!(out[0].to_vec_f32(), [2., 4.]);

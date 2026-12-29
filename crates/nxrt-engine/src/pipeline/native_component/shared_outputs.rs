@@ -45,6 +45,15 @@ pub(super) fn run_borrowed_outputs(
             return Ok(session.run_scoped_host_inputs(inputs)?);
         }
     }
+    // A sole compiled plugin owns all produced outputs. Its private port
+    // order and node IDs need not agree with the public graph.
+    let whole_plugin = session.whole_native_graph().is_some_and(|program| {
+        program.num_nodes() == 1
+            && program
+                .nodes()
+                .values()
+                .any(nxrt_session::plugin_interop::is_plugin_fused_node)
+    });
     let mut owners = Vec::new();
     for (slot, out) in session.outputs().iter().enumerate() {
         let graph = session.graph();
@@ -57,7 +66,7 @@ pub(super) fn run_borrowed_outputs(
         }
         if !allocator.supports_dtype(out.dtype)
             || !value.producer().is_some_and(|id| {
-                nxrt_session::plugin_interop::is_plugin_fused_node(graph.node(id))
+                whole_plugin || nxrt_session::plugin_interop::is_plugin_fused_node(graph.node(id))
             })
         {
             continue;

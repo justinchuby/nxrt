@@ -1134,6 +1134,31 @@ fn linked_compile_only_cpu(
     )
 }
 
+fn assert_host_owner(plan: &HeterogeneousPlan, ep: EpId) {
+    assert!(plan.is_compiled_host_cover());
+    assert!(!plan.partitions.is_empty());
+    assert!(plan.partitions.iter().all(|part| part.ep == ep));
+    assert!(plan.transfers.is_empty());
+}
+
+// Artifact tests need a provider-prepared program, not the session's public source graph.
+fn prepared_cpu_graph(
+    mut source: Graph,
+    cpu: &dyn ExecutionProvider,
+    weights: &Arc<WeightStore>,
+    resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+) -> Graph {
+    cpu.optimize_graph(
+        &mut source,
+        &crate::PreparationOptions::Fixed.pass_context(weights),
+        resources,
+        Default::default(),
+    )
+    .unwrap();
+    assert!(source.nodes().values().all(Node::has_runtime_artifact));
+    source
+}
+
 #[test]
 fn dormant_function_catalog_does_not_trigger_leaf_legalization() {
     let mut graph = build_chain(&["Neg", "Relu"]);
@@ -2748,18 +2773,31 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
         None,
     )
     .unwrap();
-    assert!(session.heterogeneous_placement_report().is_none());
-    assert_eq!(session.graph().nodes().len(), 1);
+    let selected = session.heterogeneous_plan().unwrap();
+    assert_host_owner(selected, EpId(0));
+    assert_eq!(selected.partitions.len(), 1);
+    assert_eq!(selected.partitions[0].nodes, [first, second, third]);
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert_eq!(
+        session
+            .graph()
+            .node(first)
+            .input_values()
+            .collect::<Vec<_>>(),
+        [input]
+    );
+    assert!(session.graph().node(first).attr("axes").is_some());
     assert!(
         session
             .graph()
             .nodes()
             .values()
-            .all(Node::has_runtime_artifact)
+            .all(|n| !n.has_runtime_artifact())
     );
-    let encoded = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(session.graph()));
+    assert!(nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(session.graph())).is_ok());
+    let prepared = prepared_cpu_graph(graph.clone(), cpu.as_ref(), &weights, None);
+    let encoded = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&prepared));
     assert!(matches!(encoded, Err(error) if error.to_string().contains("runtime-only artifact")));
-    assert!(nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph)).is_ok());
 
     let mut executor = SessionPlan::build(
         plan,
@@ -3426,6 +3464,7 @@ fn ordered_terminal_fallback_recovers_with_its_own_closed_cover() {
             (false, true, false),
             (true, false, false),
             (true, true, true),
+            (false, true, true),
         ] {
             let mut fallback = AcceleratorEp::new(vec!["Neg", "Relu"]);
             fallback.device = DeviceId::cpu();
@@ -3456,14 +3495,14 @@ fn ordered_terminal_fallback_recovers_with_its_own_closed_cover() {
                     .lock()
                     .unwrap()
                     .as_slice(),
-                if rollback_fails {
-                    &["whole decline"][..]
+                if complete {
+                    &["offers"][..]
                 } else {
-                    &["whole decline", "offers"][..]
+                    &["offers", "whole decline"][..]
                 },
             );
             let compiled = fallback.compiled_host_claims.lock().unwrap();
-            if complete && compiles && !rollback_fails {
+            if complete && compiles {
                 let mut session = result.unwrap();
                 let plan = &session.routing().unwrap().program.plan;
                 assert!(plan.is_compiled_host_cover());
@@ -6014,15 +6053,7 @@ fn legacy_placement_keeps_compiled_artifact_ownership_with_source_neighbors() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu = linked_compile_only_cpu(&weights, limits);
-    let compiled = crate::InferenceSession::from_graph_with_provider(
-        build_chain(&["Relu"]),
-        weights.clone(),
-        Path::new("."),
-        cpu.clone(),
-        None,
-    )
-    .unwrap();
-    let mut graph = compiled.graph().clone();
+    let mut graph = prepared_cpu_graph(build_chain(&["Relu"]), cpu.as_ref(), &weights, None);
     let artifact = graph.nodes().keys().next().unwrap();
     assert!(graph.node(artifact).has_runtime_artifact());
     let input = graph.outputs()[0];
@@ -9076,18 +9107,14 @@ fn compile_only_cpu_rejects_malformed_artifacts_before_declining_the_owner() {
         graph.add_output(output);
         graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
     }
-    let selected = crate::InferenceSession::builder()
-        .model_graph(graph, weights.clone())
-        .execution_provider(cpu.clone())
-        .build()
-        .unwrap();
+    let selected = prepared_cpu_graph(graph, cpu.as_ref(), &weights, None);
     let provider_order = crate::ExecutionProviderOrder::new(linked_compile_only_cpu(
         &weights,
         OnnxLoadLimits::default(),
     ))
     .then(cpu);
     for missing in [false, true] {
-        let mut malformed = selected.graph().clone();
+        let mut malformed = selected.clone();
         let nodes: Vec<_> = malformed.nodes().keys().collect();
         if missing {
             for id in nodes {
@@ -11022,8 +11049,9 @@ fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots(
         if public_weight {
             source.add_output(b);
         }
-        let mut selected = build(source).unwrap();
-        let prepared = selected.graph();
+        let mut selected = build(source.clone()).unwrap();
+        assert_host_owner(selected.heterogeneous_plan().unwrap(), EpId(0));
+        let prepared = prepared_cpu_graph(source, cpu.as_ref(), &weights, None);
         assert_eq!(prepared.num_nodes(), 1);
         let node = prepared.nodes().values().next().unwrap();
         assert!(node.requires_runtime_artifact());
@@ -11043,7 +11071,7 @@ fn selected_linked_cpu_retains_initializer_backing_without_runtime_weight_slots(
             }
         }
         if public_weight {
-            let mut reused = selected.graph().clone();
+            let mut reused = prepared;
             let weight = |bytes| {
                 nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
                     DataType::Uint8,
@@ -11116,13 +11144,14 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
             .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
             .build()
             .unwrap();
-        assert_eq!(selected.graph().num_nodes(), 1);
+        assert_host_owner(selected.heterogeneous_plan().unwrap(), EpId(0));
+        assert_eq!(selected.graph().num_nodes(), 2);
         assert!(
             selected
                 .graph()
                 .nodes()
                 .values()
-                .all(Node::requires_runtime_artifact)
+                .all(|n| !n.has_runtime_artifact())
         );
         for data in [[15_i64, -20], [-1, 21]] {
             let input = Tensor::from_i64(&[2], &data).unwrap();
@@ -11412,7 +11441,10 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
         .unwrap();
     let wrong_envelope = Arc::new(ExecutionResources::new(domain, Vec::new()).unwrap());
     let Err(error) = crate::InferenceSession::builder()
-        .model_graph(selected.graph().clone(), weights.clone())
+        .model_graph(
+            prepared_cpu_graph(graph.clone(), provider.as_ref(), &weights, Some(&scopes)),
+            weights.clone(),
+        )
         .execution_provider(provider)
         .execution_resources(wrong_envelope)
         .build()
@@ -20074,6 +20106,7 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
         (true, false, true, false, true),
         (false, true, true, false, true),
         (true, true, true, true, true),
+        (true, true, false, true, true),
         (true, true, true, false, false),
         (true, true, false, false, false),
         (true, false, true, false, false),
@@ -20113,7 +20146,7 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
         }
         let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let result = build(&limits);
-        let expects_cover = mixed && declines && issues_offer && !rollback_fails;
+        let expects_cover = mixed && issues_offer;
         assert_eq!(
             provider.compiled_host_claims.lock().unwrap().len(),
             usize::from(expects_cover),
@@ -20129,14 +20162,15 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
                         .contains("injected whole Host rollback failure"),
                     "{error}"
                 );
-                assert!(
+                assert_eq!(
                     provider
                         .host_model_paths
                         .as_ref()
                         .unwrap()
                         .lock()
                         .unwrap()
-                        .is_empty()
+                        .len(),
+                    1
                 );
                 continue;
             }
@@ -20557,21 +20591,15 @@ fn explicit_cpu_completion_keeps_symbolic_geometry_private_to_its_region() {
         expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
         ..limits
     };
-    let Err(rollback) = build(&limited, true) else {
-        panic!("a whole build with failed rollback must not recover");
-    };
-    assert!(
-        rollback
-            .to_string()
-            .contains("injected whole Host rollback failure")
-    );
-    assert!(matches!(
-        build(&limited, false),
-        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
-            limit: "expanded_nodes",
-            ..
-        }))
-    ));
+    for rollback_fails in [false, true] {
+        assert!(matches!(
+            build(&limited, rollback_fails),
+            Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            }))
+        ));
+    }
     assert!(queries.lock().unwrap().is_empty());
 
     let mut session =
@@ -20884,10 +20912,11 @@ fn compile_only_host_recovers_custom_source_with_a_closed_offer() {
                 .lock()
                 .unwrap()
                 .as_slice(),
-            if !terminal {
-                &["automatic fallback", "whole decline", "offers"][..]
-            } else {
-                &["whole decline", "offers"][..]
+            match (terminal, has_offer) {
+                (false, true) => &["automatic fallback", "offers"][..],
+                (false, false) => &["automatic fallback", "offers", "whole decline"][..],
+                (true, true) => &["offers"][..],
+                (true, false) => &["offers", "whole decline"][..],
             }
         );
         if has_offer {
@@ -20997,7 +21026,7 @@ fn sole_compile_only_accelerator_skips_implicit_cpu_leaf_discovery() {
 }
 
 #[test]
-fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
+fn sole_compile_only_host_admits_complete_flat_source_before_preparation() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
     let cache = source_view_cache(&graph).unwrap();
@@ -21044,7 +21073,14 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
             if complete { 2 } else { 0 },
         );
         if let Some(events) = &provider.host_search_events {
-            assert_eq!(*events.lock().unwrap(), ["whole decline", "offers"]);
+            assert_eq!(
+                events.lock().unwrap().as_slice(),
+                if complete {
+                    &["offers"][..]
+                } else {
+                    &["offers", "whole decline"][..]
+                }
+            );
         }
         assert_eq!(
             provider
@@ -21055,7 +21091,7 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
                 .unwrap()
                 .len(),
             if complete { 3 } else { 1 },
-            "exactly one Host discovery, including after a clean whole decline",
+            "exactly one Host discovery before ordinary preparation",
         );
         if complete {
             let mut session = result.unwrap();
@@ -21494,15 +21530,12 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     let before_discovery = discovered.load(Ordering::SeqCst);
     let before = compiled.load(Ordering::SeqCst);
     let mut session = build(&graph, false, true, &limits).unwrap();
-    assert!(
-        session.single().is_some(),
-        "keep the ordinary successful program"
-    );
+    assert_host_owner(&session.routing().unwrap().program.plan, EpId(0));
     assert_eq!(
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [0., 1., 5., 80.]
     );
-    assert_eq!(discovered.load(Ordering::SeqCst), before_discovery);
+    assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 1);
     assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
 
     fail_compile.store(true, Ordering::SeqCst);
@@ -21514,7 +21547,7 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             .to_string()
             .contains("fixture failed compiling its accepted Host offer")
     );
-    assert_eq!(discovered.load(Ordering::SeqCst), before_discovery);
+    assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 2);
     assert_eq!(compiled.load(Ordering::SeqCst), before + 3);
 }
 
@@ -23098,7 +23131,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         let result = with_fallback(&graph, fallback.clone(), &limits);
         if expected_to_compile {
             let mut session = result.unwrap();
-            assert!(session.single().is_some());
+            assert_host_owner(&session.routing().unwrap().program.plan, EpId(2));
             assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
             assert_eq!(
                 session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
@@ -23180,8 +23213,10 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     accelerator.host_model_paths = Some(ModelPathLog::default());
     accelerator.legacy_optimizer_decline = Some("fixture needs a compiled function region");
     let accelerator = Arc::new(accelerator);
-    // The sole accelerator previously entered legacy legalization, so its
-    // load error must still win before either ordinary or closed preparation.
+    // Enforce the accelerator's expansion limit before any compiler is
+    // queried. A successful audit is shared with source discovery.
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let leaves = SOURCE_LEAF_DISCOVERY_CALLS.get();
     assert!(matches!(
         build(accelerator.clone(), &limited),
         Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
@@ -23189,7 +23224,7 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
             ..
         }))
     ));
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
     assert!(
         accelerator
             .host_model_paths
@@ -23200,7 +23235,8 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
             .is_empty()
     );
     let mut session = build(accelerator, &limits).unwrap();
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 3);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), leaves);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
     assert_eq!(
         session.routing().unwrap().program.plan.node_placement,
         HashMap::from([(call, EpId(0)), (neg, EpId(1))]),
@@ -23268,6 +23304,8 @@ fn ordered_compile_only_hosts_keep_the_configured_fallback_without_leaf_discover
                 [EpId(0), EpId(2)]
             );
             assert!(plan.is_compiled_host_cover());
+        } else if compiling_fallback {
+            assert_host_owner(&session.routing().unwrap().program.plan, EpId(2));
         } else {
             assert!(session.single().is_some());
         }
@@ -23317,10 +23355,11 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
     let compiling_fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
     for fallback in [cpu_slot(2).provider, compiling_fallback] {
         let mut session = build(fallback.clone(), &limits).unwrap();
-        assert!(
-            session.single().is_some(),
-            "the fallback owns the entire source"
-        );
+        if fallback.independent_regions().is_none() {
+            assert_host_owner(&session.routing().unwrap().program.plan, EpId(2));
+        } else {
+            assert!(session.single().is_some());
+        }
         assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -38622,7 +38661,7 @@ fn ordered_symbolic_terminal_cover_recovers_after_device_decline() {
                 .unwrap()
                 .lock()
                 .unwrap(),
-            ["whole decline", "offers"]
+            ["offers"]
         );
         if fail_after_device_compile {
             let Err(error) = result else {
@@ -38732,11 +38771,11 @@ fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_disc
     let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
     let before_attempt = ORDERED_DEVICE_COVER_ATTEMPTS.get();
     let mut whole = build(symbolic.clone()).unwrap();
-    assert!(whole.single().is_some(), "the working whole fallback wins");
+    assert_host_owner(&whole.routing().unwrap().program.plan, EpId(2));
     assert!(Arc::ptr_eq(whole.allocation_provider(), &fallback));
     assert_eq!(whole.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [1, 1]);
     drop(whole);
-    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), before_attempt);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), before_attempt + 1);
 
     symbolic.set_opset_import("fixture", 1);
     symbolic.node_mut(writer).set_op_type("Deferred");
@@ -38837,10 +38876,31 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
         )
     };
     let before = ORDERED_REGION_DISCOVERY_CALLS.get();
-    let (private, _) = private_symbolic_host_graph_with_negation();
+    let (private, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let edge = private.node(writer).outputs()[0].unwrap();
     let mut session = build(private).unwrap();
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
-    assert!(session.single().is_some());
+    // A private symbolic result does not veto the earlier Device's fixed cut.
+    let plan = &session.routing().unwrap().program.plan;
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected a Device prefix and a terminal Host region");
+    };
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (device.ep, device.nodes.as_slice()),
+        (EpId(0), &[writer][..])
+    );
+    assert_eq!(
+        (host.ep, host.nodes.as_slice()),
+        (EpId(2), &[nonzero, shape][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("expected only the fixed cut");
+    };
+    assert_eq!(
+        (transfer.value, transfer.from_ep, transfer.to_ep),
+        (edge, EpId(0), EpId(2))
+    );
     for (value, count) in [(0., 0), (3., 1)] {
         let x = Tensor::from_f32(&[1], &[value]).unwrap();
         assert_eq!(
@@ -38848,8 +38908,9 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
             [1, count]
         );
     }
-    assert_eq!(stats()[3], 0);
+    assert_eq!(stats()[3], 1);
     drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 
     let mut session = build(graph).unwrap();
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
@@ -38861,7 +38922,7 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
             .collect::<Vec<_>>(),
         [(EpId(0), true), (EpId(2), false), (EpId(0), true)]
     );
-    assert_eq!(stats()[3], 2);
+    assert_eq!(stats()[3], 3);
     let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
     assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
     drop(session);
@@ -38921,7 +38982,7 @@ fn ordered_compile_only_retry_checks_source_budget_after_whole_only_probes() {
         }))
     ));
     let session = build(graph.clone(), Some(fallback.clone()), &limits).unwrap();
-    assert!(session.single().is_some());
+    assert_host_owner(&session.routing().unwrap().program.plan, EpId(2));
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
     let mut dormant = graph;
     dormant.set_opset_import("custom.domain", 1);

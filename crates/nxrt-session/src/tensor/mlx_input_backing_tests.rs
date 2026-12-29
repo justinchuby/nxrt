@@ -420,10 +420,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         .build()
         .unwrap();
     let partition = session
-        .graph()
-        .nodes()
-        .values()
-        .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
+        .host_alias_writer("data", "present", "slot")
         .expect("fixture must execute through the compiled MLX partition");
     assert!(
         crate::plugin_interop::plugin_supports_host_alias(
@@ -652,7 +649,17 @@ fn mlx_retained_kv_tail_uses_exact_compiled_rows() {
             .execution_provider(Arc::new(plugin))
             .build()
             .unwrap();
-        assert_eq!(session.heterogeneous_placement_report().is_some(), mixed);
+        let plan = session.heterogeneous_plan().expect("compiled Host plan");
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .any(|part| part.ep != plan.partitions[0].ep),
+            mixed
+        );
+        assert!(
+            plan.transfers.is_empty(),
+            "Host boundaries should be borrowed"
+        );
         (reference, session)
     };
     let mut writes = Vec::new();
@@ -1083,11 +1090,8 @@ fn mlx_scatter_positions_require_the_exact_compiled_writer() {
             .build()
             .unwrap();
         let region = session
-            .graph()
-            .nodes()
-            .values()
-            .find(|n| crate::plugin_interop::plugin_shape_graph(n).is_some())
-            .unwrap();
+            .host_alias_writer("history", "next", "positions")
+            .expect("the compiled MLX partition must own the history output");
         assert_eq!(
             crate::plugin_interop::plugin_supports_host_alias(
                 region,
@@ -1203,11 +1207,8 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         .build()
         .unwrap();
     let partition = session
-        .graph()
-        .nodes()
-        .values()
-        .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
-        .unwrap();
+        .host_alias_writer("data", "present", "start")
+        .expect("the compiled MLX partition must own the scatter output");
     for (data, out, axis, rows, expected) in [
         ("data", "present", 2, 2, true),
         ("updates", "present", 2, 2, false),

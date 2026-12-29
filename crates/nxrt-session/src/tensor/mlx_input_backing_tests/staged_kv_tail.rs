@@ -665,13 +665,9 @@ fn mlx_staged_kv_tail_through_native() {
         if token_decoder {
             return session;
         }
-        assert_eq!(
-            session.graph().nodes().len(),
-            1,
-            "{:?}",
-            session.graph().nodes()
-        );
-        let partition = session.graph().nodes().values().next().unwrap();
+        let program = session.whole_native_graph().expect("whole MLX program");
+        assert_eq!(program.nodes().len(), 1, "{:?}", program.nodes());
+        let partition = program.nodes().values().next().unwrap();
         let compiled_graph = crate::plugin_interop::plugin_shape_graph(partition).unwrap();
         assert_eq!(
             compiled_graph.nodes().len(),
@@ -744,7 +740,7 @@ fn mlx_staged_kv_tail_through_native() {
             write_model(&Model::new(&token_decoder_graph()), path).unwrap();
         }
         let session = build(true, false);
-        let outer = session.graph();
+        let outer = session.whole_native_graph().expect("whole token decoder");
         let body = outer
             .nodes()
             .values()

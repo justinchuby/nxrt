@@ -122,16 +122,14 @@ pub(crate) fn value_to_native_tensor(
 }
 
 /// Use the same synchronous Host borrowing boundary for caller-bound sessions.
-/// Device and heterogeneous sessions keep owned inputs through completion.
+/// Device and multi-region sessions keep owned inputs through completion.
 pub(crate) fn run_managed_tensor(
     component: &str,
     session: &mut nxrt_session::InferenceSession,
     inputs: &[(&str, &Value)],
     allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<Vec<nxrt_session::Tensor>> {
-    if session.device_id().is_host_accessible()
-        && session.heterogeneous_placement_report().is_none()
-    {
+    if session.device_id().is_host_accessible() && session.whole_native_graph().is_some() {
         let feeds = inputs
             .iter()
             .map(|&(port, value)| HostFeed::new(component, port, value))
@@ -991,7 +989,7 @@ fn run_native_component_host(
         NativeHostInputBinding::Ordinary
     ) && private_host_funding.is_none()
         && native.session.device_id().is_host_accessible()
-        && native.session.heterogeneous_placement_report().is_none();
+        && native.session.whole_native_graph().is_some();
     if borrow_inputs
         && !native.in_place_kv_pairs.is_empty()
         && let Some(produced) = try_run_native_component_host_in_place_kv(
@@ -1538,10 +1536,14 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
 /// partitions (`TensorScatter` / `ScatterElements` along axis 2) and direct
 /// host `TensorScatter` nodes on Native CPU sessions.
 fn discover_in_place_kv_pairs(
-    graph: &nxrt_ir::Graph,
+    session: &nxrt_session::InferenceSession,
     output_names: &[String],
     has_shared_plugin_allocator: bool,
 ) -> Vec<InPlaceKvPair> {
+    let Some(program) = session.whole_native_graph() else {
+        return Vec::new();
+    };
+    let graph = session.graph();
     let mut pairs = Vec::new();
     let input_by_name: HashMap<&str, nxrt_ir::ValueId> = graph
         .inputs()
@@ -1561,9 +1563,10 @@ fn discover_in_place_kv_pairs(
         .flatten()
         .collect();
 
-    for producer in graph.nodes().values() {
-        // 1. Direct host `TensorScatter` on Native CPU sessions.
-        if producer.is_default_domain()
+    for producer in program.nodes().values() {
+        // Only a direct CPU program shares node and value IDs with the public graph.
+        if std::ptr::eq(graph, program)
+            && producer.is_default_domain()
             && producer.op_type == "TensorScatter"
             && producer.overload.is_empty()
             && !producer.has_runtime_artifact()
@@ -1641,16 +1644,9 @@ fn discover_in_place_kv_pairs(
             let Some(past_name) = body.value(data_id).name.as_deref() else {
                 continue;
             };
-            let Some(&outer_past_id) = input_by_name.get(past_name) else {
-                continue;
-            };
-            // Ensure `outer_past_id` is consumed exclusively at slot 0 of this
-            // scatter inside this single partition, is not directly returned as
-            // a graph output, and is not lexically captured by any subgraph.
-            if graph.outputs().contains(&outer_past_id)
-                || outer_captured.contains(&outer_past_id)
-                || body_captured.contains(&data_id)
-                || graph.consumers(outer_past_id).as_slice() != [producer.id()]
+            // The session checks exclusive use in the actual executor. Its
+            // port names and local IDs may differ from the public graph.
+            if body_captured.contains(&data_id)
                 || body.uses(data_id).as_slice() != [(scatter_id, 0)]
             {
                 continue;
@@ -1706,7 +1702,11 @@ fn discover_in_place_kv_pairs(
                 };
                 name
             };
-            if !input_by_name.contains_key(positions_name) {
+            if !input_by_name.contains_key(positions_name)
+                || !session
+                    .host_alias_writer(past_name, present_name, positions_name)
+                    .is_some_and(|writer| std::ptr::eq(writer, producer))
+            {
                 continue;
             }
             if seen_outputs.contains(&output_slot) {
@@ -1785,7 +1785,11 @@ fn try_run_native_component_host_in_place_kv(
                 else {
                     return Ok(None);
                 };
-                let producer_node = native.session.graph().node(*producer);
+                let producer_node = native
+                    .session
+                    .whole_native_graph()
+                    .expect("validated whole-program KV writer")
+                    .node(*producer);
                 if !nxrt_session::plugin_interop::plugin_supports_host_alias(
                     producer_node,
                     &pair.past,
@@ -2344,7 +2348,7 @@ fn load_native_component(
     }
     let output_names: Vec<String> = session.outputs().iter().map(|io| io.name.clone()).collect();
     let in_place_kv_pairs = discover_in_place_kv_pairs(
-        session.graph(),
+        &session,
         &output_names,
         // Preserve the original alias policy. Placement-owned scratch does
         // not by itself authorize mutation of a committed Host input.
