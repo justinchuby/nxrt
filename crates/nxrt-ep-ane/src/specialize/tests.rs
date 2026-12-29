@@ -4894,6 +4894,119 @@ fn opaque_fp16_fields_share_one_publication() -> Result<()> {
     Ok(())
 }
 
+fn row_projection(dt: DataType, index: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([2, 4]));
+    g.add_input(x);
+    let id = weight(&mut g, DataType::Int64, &[1], &[index]);
+    let mut selected = |width, data: Vec<f32>| {
+        let table = if dt == DataType::Float32 {
+            weight(&mut g, dt, &[2, width], &data)
+        } else {
+            let values = data.iter().map(|&x| half_bits(dt, x)).collect::<Vec<_>>();
+            weight(&mut g, dt, &[2, width], &values)
+        };
+        if dt == DataType::Float32 {
+            op(&mut g, "Gather", &[table, id], &[1, width], &[])
+        } else {
+            widened_embedding(&mut g, table, id, &[1, width]).1
+        }
+    };
+    let w = selected(
+        16,
+        (0..32).map(|i| f32::from(i >= 16 && i % 5 == 1)).collect(),
+    );
+    let bias = selected(4, vec![0., 0., 0., 0., 1., 2., 3., 4.]);
+    let shape = weight(&mut g, DataType::Int64, &[2], &[4i64, 4]);
+    let matrix = op(&mut g, "Reshape", &[w, shape], &[4, 4], &[]);
+    let y = op(&mut g, "Gemm", &[x, matrix, bias], &[2, 4], &[]);
+    g.add_output(y);
+    g
+}
+
+fn interval_rows(indices: [i64; 2]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([4, 2, 4]));
+    let updates = g.create_value(DataType::Float32, static_shape([2, 2, 4]));
+    g.set_inputs(vec![x, updates]);
+    let ids = weight(&mut g, DataType::Int64, &[2, 1], &indices);
+    let y = op(
+        &mut g,
+        "ScatterND",
+        &[x, ids, updates],
+        &[4, 2, 4],
+        &[("reduction", Attribute::String(b"add".to_vec()))],
+    );
+    let z = op(&mut g, "GatherND", &[y, ids], &[2, 2, 4], &[]);
+    g.set_outputs(vec![y, z]);
+    g
+}
+
+fn padded_video_crop(step: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 2, 2, 3]));
+    g.add_input(x);
+    let pads = weight(
+        &mut g,
+        DataType::Int64,
+        &[10],
+        &[0i64, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    );
+    let padded = op(&mut g, "Pad", &[x, pads], &[1, 2, 2, 2, 4], &[]);
+    let start = weight(&mut g, DataType::Int64, &[1], &[0i64]);
+    let end = weight(&mut g, DataType::Int64, &[1], &[3i64]);
+    let axis = weight(&mut g, DataType::Int64, &[1], &[-1i64]);
+    let steps = weight(&mut g, DataType::Int64, &[1], &[step]);
+    let y = op(
+        &mut g,
+        "Slice",
+        &[padded, start, end, axis, steps],
+        &[1, 2, 2, 2, 3],
+        &[],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn fixed_rows_and_video_crops_validate_before_lowering() {
+    for dt in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let p = plan(&row_projection(dt, -1)).unwrap();
+        assert_eq!(p.inputs.len(), 1);
+        assert!(plan(&row_projection(dt, 2)).is_err());
+    }
+    plan(&interval_rows([1, -2])).unwrap();
+    for ids in [[1, 1], [2, 1], [0, 2], [3, 4]] {
+        assert!(plan(&interval_rows(ids)).is_err());
+    }
+    plan(&padded_video_crop(1)).unwrap();
+    assert!(plan(&padded_video_crop(2)).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_fixed_rows_and_video_crops_preserve_values() {
+    for dt in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let y = run_native(row_projection(dt, -1), &[&[1., 2., 3., 4., 5., 6., 7., 8.]]);
+        assert_eq!(y[0], [2., 4., 6., 8., 6., 8., 10., 12.]);
+    }
+    let data = (0..32).map(|i| i as f32).collect::<Vec<_>>();
+    let out = run_native(interval_rows([1, -2]), &[&data, &[1.; 16]]);
+    let mut expected = data.clone();
+    for lane in &mut expected[8..24] {
+        *lane += 1.;
+    }
+    assert_eq!(out[0], expected);
+    assert_eq!(out[1], expected[8..24]);
+    let y = run_native(padded_video_crop(1), &[&data[..24]]);
+    for (i, row) in y[0].chunks_exact(3).enumerate() {
+        assert_eq!(row, [0., data[i * 3], data[i * 3 + 1]]);
+    }
+}
+
 #[test]
 fn gemm_packs_widened_immutable_weights_only() {
     for dt in [DataType::Float16, DataType::BFloat16] {

@@ -4,13 +4,17 @@ use super::*;
 // Only exact widening preserves the source values. In particular, never
 // bypass an explicit rounding step or a runtime-overridable initializer.
 pub(super) fn widened_weight(g: &Source, out: ValueId) -> Option<ValueId> {
+    widened_source(g, out).filter(|&raw| g.is_constant_initializer(raw))
+}
+
+fn widened_source(g: &Source, out: ValueId) -> Option<ValueId> {
     let n = g.node(g.value(out).producer()?);
     let raw = n.input_values().next()?;
-    (n.op_type == "Cast"
+    (n.is_default_domain()
+        && n.op_type == "Cast"
         && casts_to_fp32(n)
         && g.value(out).dtype() == DataType::Float32
         && matches!(g.value(raw).dtype(), DataType::Float16 | DataType::BFloat16)
-        && g.is_constant_initializer(raw)
         && dims(g, raw).ok()? == dims(g, out).ok()?)
     .then_some(raw)
 }
@@ -334,7 +338,9 @@ pub(super) struct Weights<'a> {
 }
 impl<'a> Weights<'a> {
     pub(super) fn read(g: &'a Source, id: ValueId) -> Result<Self> {
-        let id = widened_weight(g, id).unwrap_or(id);
+        // Constant row selection commutes with exact widening. Borrow
+        // the row before packing, leaving the rest of the table untouched.
+        let id = widened_source(g, id).unwrap_or(id);
         let dtype = g.value(id).dtype();
         if !matches!(
             dtype,
@@ -342,10 +348,27 @@ impl<'a> Weights<'a> {
         ) {
             return Err("expected floating-point weights".into());
         }
-        Ok(Self {
-            dtype,
-            data: constant(g, id, dtype)?.data,
-        })
+        let data = if let Some(node) = g.value(id).producer()
+            && let gather = g.node(node)
+            && gather.is_default_domain()
+            && gather.op_type == "Gather"
+            && let [Some(table), Some(index)] = *gather.inputs()
+            && gather.attributes.keys().all(|k| k == "axis")
+            && let [rows, width] = dims(g, table)?[..]
+            && movement::axis(gather, 2)? == 0
+            && dims(g, id)? == [1, width]
+            && g.value(table).dtype() == dtype
+            && dims(g, index)? == [1]
+            && let [index] = ints(g, index)?[..]
+        {
+            let r = nxrt_ir::try_resolve_axis(index, rows).ok_or("projection row outside table")?;
+            let table = constant(g, table, dtype)?;
+            let stride = width * dtype.byte_size();
+            &table.data[r * stride..(r + 1) * stride]
+        } else {
+            constant(g, id, dtype)?.data
+        };
+        Ok(Self { dtype, data })
     }
     fn len(&self) -> usize {
         self.data.len() / self.dtype.byte_size()
@@ -441,7 +464,10 @@ pub(super) fn gemm(
     let (out, k) = (geometry.n, geometry.k);
     let bias = if n.inputs().len() == 3 {
         let id = input(n, 2)?;
-        if dims(g, id)? != [out] {
+        let bias_shape = dims(g, id)?;
+        if bias_shape.len() > target.len()
+            || !matches!(bias_shape.as_slice(), [leading @ .., last] if *last == out && leading.iter().all(|&v| v == 1))
+        {
             return Err("expected Gemm channel bias".into());
         }
         Some(pack_projection(g, b, id, &[out], false, scale)?)
