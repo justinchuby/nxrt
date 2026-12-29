@@ -83,6 +83,39 @@ struct NxrtStatus *nxrt_hub_resolve(const char *repository,
                                     char **out);
 
 /*
+ Plan all ONNX external tensor files relative to an already installed graph.
+ Pass its pinned listing. The total byte limit includes the graph. Returns
+ JSON with entry and files descriptors. Download files only after consent.
+
+ # Safety
+ Provide live C strings, a readable listing of length bytes and a disjoint
+ writable output. Keep the private directory immutable through return.
+ */
+struct NxrtStatus *nxrt_hub_plan_external(const char *descriptor,
+                                          const char *directory,
+                                          const uint8_t *listing,
+                                          size_t length,
+                                          uint64_t max_bytes,
+                                          size_t max_files,
+                                          char **out);
+
+/*
+ Atomically assemble verified files in a fresh private root (publish=1),
+ or verify and reopen an existing assembly offline (publish=0).
+ The saved plan must be trusted by the application. Returns the graph path.
+
+ # Safety
+ Provide live C strings and a disjoint writable output. Use an exclusive
+ private root for publication. Keep files immutable through session use.
+ */
+struct NxrtStatus *nxrt_hub_group_path(const char *plan,
+                                       const char *directory,
+                                       uint64_t max_bytes,
+                                       size_t max_files,
+                                       uint8_t publish,
+                                       char **out);
+
+/*
  Inspect the disk budget for a fresh same-volume transfer and verified copy.
  Pass a null available_bytes for an unknown budget. Returns UTF-8 JSON.
 

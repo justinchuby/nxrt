@@ -5,7 +5,7 @@ The Rust implementation lives in [nxrt-capi](../../crates/nxrt-capi/src/lib.rs).
 This layer accepts local ONNX paths and named tensor inputs. It does not
 download models or implement a generation loop.
 
-Run the host packaging check from the repository root with Cargo and a C11 compiler.
+Run the host packaging check from the repository root with Cargo, Python 3 and a C11 compiler.
 
 ```sh
 mobile/native/smoke.sh
@@ -18,6 +18,37 @@ after session teardown. Swift and Android tests can use the same
 [model](relu.onnx.textproto) with FLOAT input `X` of shape `[1, 4]` containing
 `[-1, 0, 2, 3]`. Output `Y` has the same type and shape and contains
 `[0, 0, 2, 3]`.
+
+## Hub groups for ONNX external data
+
+The optional Hub API in [nxrt_hub.h](../../crates/nxrt-capi/include/nxrt_hub.h)
+uses an application-private directory for each installation. Keep it on a
+volume that supports hard links and atomic directory renames.
+
+1. Install the verified graph blob first. Supply its descriptor, directory,
+   pinned repository listing, total payload byte limit and repository file
+   limit to `nxrt_hub_plan_external`. Inspection decodes the model but opens
+   no sidecars. It checks relative paths and minimum byte ranges in all
+   tensor scopes. The plan excludes operator-specific files such as EPContext
+   resources. This scan cannot establish execution support.
+2. Review the returned JSON. It contains the original `entry` descriptor
+   and an array of `files` descriptors, one per distinct relative dependency.
+   Obtain consent and recheck free space for the transfers. Use the ordinary
+   transfer API to install each blob into the same directory. Persist the
+   plan in trusted app storage. Never accept a downloaded group as proof of
+   its own hashes.
+3. Pass the plan to `nxrt_hub_group_path` with publish set to 1 and exclusive
+   access to the root. All files must verify before the private `assembly`
+   directory appears. Use a fresh root for updates. Publish the application's
+   library record only after success and keep the previous installation until
+   its readers finish.
+4. On restart pass publish set to 0 to verify the actual assembled files
+   offline. Use the returned graph path to create a session. Release returned
+   strings with `nxrt_hub_release_string` and keep the files immutable while
+   any session uses them.
+
+The [host test](external.c) rejects publication with an absent sidecar,
+installs it, reopens the group and runs an Add with a nonzero weight offset.
 
 ## Packaging
 

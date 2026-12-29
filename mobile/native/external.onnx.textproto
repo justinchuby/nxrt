@@ -1,0 +1,17 @@
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "external_add"
+  initializer {
+    name: "W"
+    data_type: 1
+    dims: 1
+    data_location: EXTERNAL
+    external_data { key: "location" value: "weights/w.bin" }
+    external_data { key: "offset" value: "4" }
+    external_data { key: "length" value: "4" }
+  }
+  node { input: "X" input: "W" output: "Y" op_type: "Add" }
+  input { name: "X" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+  output { name: "Y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } } } } }
+}

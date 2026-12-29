@@ -23,3 +23,23 @@ cache="$(mktemp -d)"
 trap 'rm -rf "$cache"' EXIT
 "$out/nxrt-resume" "$cache" pause
 "$out/nxrt-resume" "$cache" resume
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icrates/nxrt-capi/include \
+    mobile/native/external.c "$out/libnxrt_capi.a" "${libs[@]}" -o "$out/nxrt-external"
+python3 - "$out/nxrt-external" "$cache" <<'PY'
+import hashlib, json, struct, subprocess, sys
+from pathlib import Path
+
+binary, root = sys.argv[1:]
+graph = Path("mobile/native/external.onnx.textproto")
+weight = Path(root, "transfer")
+weight.write_bytes(struct.pack("<ff", 100, 2))
+listing = dict(id="org/demo", sha="a"*40, siblings=[])
+pins = []
+for name, path in [("sub/model.onnx.textproto", graph), ("sub/weights/w.bin", weight)]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    listing["siblings"].append(dict(rfilename=name, size=len(data), lfs=dict(size=len(data), sha256=digest)))
+    pins.append(json.dumps(dict(repository=listing["id"], revision=listing["sha"], filename=name,
+                                bytes=len(data), sha256=digest)))
+subprocess.run([binary, root, json.dumps(listing), *pins, graph, weight], check=True)
+PY
