@@ -45,6 +45,7 @@ use regions::Region;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Normalization {
     pub(super) group: GroupNorm,
+    pub(super) stabilize_rms: bool,
     pub(super) stabilize_short: bool,
     pub(super) stabilize_attention: bool,
 }
@@ -800,7 +801,7 @@ impl Compiler<'_> {
                     && constant(g, scale, DataType::Float32)
                         .is_ok_and(|w| w.data == 1f32.to_le_bytes());
                 let scale = (!identity).then(|| self.value(scale)).transpose()?;
-                projection::rms_norm(&self.b, n, &x, scale.as_ref())
+                projection::rms_norm(&self.b, n, &x, scale.as_ref(), self.policy.stabilize_rms)
             }
             "Conv" | "ConvTranspose"
                 if !lower::static_convolution_with(g, n, |v| {

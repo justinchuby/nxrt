@@ -573,6 +573,7 @@ pub(super) fn rms_norm(
     n: &Node,
     x: &Tensor,
     scale: Option<&Tensor>,
+    stabilize: bool,
 ) -> Result<Tensor> {
     let mut epsilon = 1e-5;
     for (name, a) in &n.attributes {
@@ -598,6 +599,24 @@ pub(super) fn rms_norm(
     if !eps.is_finite() || eps <= f16::ZERO {
         return Err("RMSNormalization requires positive finite FP16 epsilon".into());
     }
+    let lifted;
+    // Relative rounding error above 2^-10 implies epsilon < 2^-15.
+    // RMS(16x, 256 epsilon) = RMS(x, epsilon). On rows too large to
+    // lift, mean(x²) > 2048² / 8192, so the extra epsilon changes the
+    // denominator by less than 8 ppm.
+    let x = if stabilize
+        && x.shape().last().is_some_and(|&w| w <= 8192)
+        && (eps.to_f32() - epsilon).abs() > epsilon / 1024.
+    {
+        let peak = b.reduction_maximum(&b.absolute(x)?, &[-1])?;
+        let small = b.greater_than_or_equal_to(&scalar(b, 2048.)?, &peak)?;
+        let factor = b.select(&small, &scalar(b, 16.)?, &scalar(b, 1.)?)?;
+        lifted = b.multiplication(x, &factor)?;
+        epsilon *= 256.;
+        &lifted
+    } else {
+        x
+    };
     let square = b.multiplication(x, x)?;
     let mean = b.reduction_mean(&square, &[-1])?;
     let inv = b.reciprocal_square_root(&mean, epsilon)?;

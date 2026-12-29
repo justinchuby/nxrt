@@ -282,6 +282,16 @@ it off (the default) unless a comparison with your reference warrants
 the additional work. It does not affect RMSNormalization or override
 GroupNormalization precision.
 
+For FP32 RMSNormalization partitions, `ep.ane.stabilize_rms=1` requires
+`ep.ane.allow_fp16_compute=1`. It targets small activations when rounding
+epsilon to FP16 changes it by more than 1/1024 of its value (for example,
+1e-6). For up to 8192 features, the plugin multiplies epsilon by 256 and
+scales each row by 16 when its absolute maximum is at most 2048. Larger
+rows keep their original inputs to avoid overflow. The extra epsilon
+then changes the RMS denominator by less than 8 parts per million before
+rounding. This adds a maximum reduction and may change ordinary rounding.
+It defaults to off and leaves packed prefill unchanged.
+
 For FP32 GroupNormalization inputs with no explicit `stash_type`, setting
 both `ep.ane.allow_fp16_compute=1` and `ep.ane.allow_fp16_group_norm=1`
 opts into FP16 group statistics and affine arithmetic. This reduces the
