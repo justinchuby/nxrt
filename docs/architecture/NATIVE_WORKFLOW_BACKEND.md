@@ -306,10 +306,11 @@ re-opening the interpreter.
 
 ### Native MTP head execution
 
-A metadata-declared MTP head uses the selected Native component executor and
-its admitted graph I/O. `MtpDecodeSession` shares signature validation, draft KV
-ownership, reset/rewind, and HC state threading across explicit Native and ORT
-reference adapters. Native MTP does not construct an ORT environment or session.
+A metadata-declared proposal head uses the selected Native component executor
+and its admitted graph I/O. `ProposalSession` owns draft KV, snapshots and
+rewind for both feature fusion and recurrent heads. The typed bindings
+validate their respective port signatures and handle hidden-state threading
+across Native and ORT reference adapters. Native MTP does not construct an ORT environment or session.
 Each proposer owns its cache; head runners serialize access to their shared
 native workspace. Hidden/state projection is an explicit host materialization
 boundary; device KV outputs retain their original owners.

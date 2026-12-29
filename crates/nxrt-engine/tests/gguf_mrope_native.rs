@@ -2,8 +2,14 @@
 //! route or waveform preprocessing is invoked.
 
 use nxrt_engine::multimodal::positions::{MropeCursor, MropePositions, MropeSpan};
+use nxrt_engine::{
+    Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, GgufImportPolicy,
+    ImportedKvStorage, LogprobSource, ModelLoadControl, NativeDecodeDevice, logits::LogitBias,
+    multimodal::windowed_image::WindowedImageInput,
+};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_preprocess::image::ImageGridPlan;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_gguf_importer::{self as gguf, BuildOptions};
@@ -50,20 +56,9 @@ fn with_source(
     bytes: &[u8],
     run: impl FnOnce(&AdmittedGgufGroup<'_>, KeyedWeightFile, Arc<MapFixture>),
 ) {
-    with_source_files(bytes, None, run);
-}
-
-fn with_source_files(
-    bytes: &[u8],
-    unrelated_config: Option<&[u8]>,
-    run: impl FnOnce(&AdmittedGgufGroup<'_>, KeyedWeightFile, Arc<MapFixture>),
-) {
     let dir = tempfile::tempdir().unwrap();
     let name = "qwen2vl.gguf";
     std::fs::write(dir.path().join(name), bytes).unwrap();
-    if let Some(config) = unrelated_config {
-        std::fs::write(dir.path().join("config.json"), config).unwrap();
-    }
     let policy = Arc::new(MapFixture);
     let source = OpenedWeightSource::open_confined(dir.path(), name, name)
         .unwrap()
@@ -289,23 +284,39 @@ fn qwen2vl_mrope_requires_declared_sections_without_changing_linear_build() {
     }
 }
 
+fn image_engine(
+    decoder: &[u8],
+    projector: &[u8],
+    peak: usize,
+) -> anyhow::Result<(tempfile::TempDir, Engine)> {
+    let root = tempfile::tempdir()?;
+    let model = root.path().join("decoder.gguf");
+    let vision = root.path().join("mmproj.gguf");
+    std::fs::write(&model, decoder)?;
+    std::fs::write(&vision, projector)?;
+    std::fs::write(root.path().join("config.json"), SWAPPED_CONFIG)?;
+    let config = EngineConfig {
+        native_device: Some(NativeDecodeDevice::Cpu),
+        mmproj: Some(GgufSourceSelection::Discover(vision)),
+        context_limit: Some(count(14)),
+        gguf_import: GgufImportPolicy {
+            kv_storage: ImportedKvStorage::Float32,
+            packed_activation_arithmetic: nxrt_engine::ArithmeticPreference::FLOAT32,
+            windowed_image_max_peak_kv_bytes: Some(count(peak)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let prepared =
+        Engine::prepare_model_source(&model, &config, None, ModelLoadControl::uncancelled())?;
+    Ok((root, Engine::from_prepared(prepared, config)?))
+}
+
 #[test]
 fn windowed_image_requires_an_unambiguous_decoder_owned_template() {
-    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
-    use nxrt_ep_cpu::CpuExecutionProvider;
-
     let fixture = fixture();
-    let projector_bytes = oracle::windowed_projector(fixture.hidden);
-    let options = WindowedImageOptions {
-        build: opts(),
-        load_limits: Default::default(),
-        max_encoded_bytes: count(8 * 1024),
-        max_peak_kv_bytes: count(16 * 1024),
-    };
-    with_source(&projector_bytes, |projector, _, _| {
-        let cpu =
-            Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-        for (template, expected) in [
+    let projector = oracle::windowed_projector(fixture.hidden);
+    for (template, expected) in [
             (None, "require decoder-owned tokenizer.chat_template"),
             (
                 Some(IMAGE_TEMPLATE.replace("c<image>d", "")),
@@ -333,140 +344,110 @@ fn windowed_image_requires_an_unambiguous_decoder_owned_template() {
         ] {
             let decoder =
                 fixture.qwen2vl_container_with_template(Some(&SECTIONS), template.as_deref());
-            with_source_files(&decoder, Some(SWAPPED_CONFIG), |decoder, _, _| {
-                let Err(error) =
-                    WindowedImageSession::new(decoder, projector, options, cpu.clone())
-                else {
-                    panic!("invalid template must not allow image dispatch");
-                };
-                assert!(format!("{error:#}").contains(expected), "{error:#}");
-            });
-        }
-    });
+
+        let Err(error)=image_engine(&decoder,&projector,16*1024) else {panic!("invalid template must not allow image dispatch")};
+        assert!(format!("{error:#}").contains(expected),"{error:#}");
+    }
 }
 
 #[test]
-fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
-    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
-    use nxrt_ep_cpu::CpuExecutionProvider;
-
+fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() -> anyhow::Result<()> {
     let fixture = fixture();
-    let decoder_bytes = fixture.qwen2vl_container(Some(&SECTIONS));
-    let projector_bytes = oracle::windowed_projector(fixture.hidden);
+    let decoder = fixture.qwen2vl_container(Some(&SECTIONS));
+    let projector = oracle::windowed_projector(fixture.hidden);
     let image = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
     let prefix = [1, 2, 3, 4, 5];
-    let options = WindowedImageOptions {
-        build: BuildOptions {
-            context_limit: Some(count(14)),
-            ..opts()
+    let request = |ids: &[u32], max_new_tokens| GenerateRequest {
+        prompt: GeneratePrompt::TokenIds(ids.to_vec()),
+        options: GenerateOptions {
+            max_new_tokens,
+            greedy: true,
+            stop_on_eos: false,
+            logit_bias: [3, 4, 7].map(|id| (id, LogitBias::Ban)).into(),
+            top_logprobs: Some(fixture.vocab),
+            logprob_source: LogprobSource::Model,
+            ..Default::default()
         },
-        load_limits: Default::default(),
-        max_encoded_bytes: count(image.len()),
-        // Two layers, two KV heads, 12 Float32 values per key or value per row.
-        max_peak_kv_bytes: count(24 * 192),
     };
-    with_source_files(&decoder_bytes, Some(SWAPPED_CONFIG), |decoder, _, _| {
-        with_source(&projector_bytes, |projector, _, _| {
-            let cpu = Arc::new(
-                CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
-            );
-            let mut tight = WindowedImageSession::new(
-                decoder,
-                projector,
-                WindowedImageOptions {
-                    max_peak_kv_bytes: count(10 * 192),
-                    ..options
-                },
-                cpu.clone(),
-            )
-            .unwrap();
-            // The PNG header is intact but the pixels cannot be decoded.
-            let truncated = &image[..image.len() / 2];
-            let Err(error) = tight.prefill_image(&prefix, 3, truncated) else {
-                panic!("the Host KV limit must reject this request before decoding");
-            };
-            let error = error.to_string();
-            assert!(error.contains("requests 2112 bytes"), "{error}");
-            assert!(error.contains("1920-byte Host KV limit"), "{error}");
-            assert_eq!(tight.cursor(), MropeCursor::default());
-
-            let mut session =
-                WindowedImageSession::new(decoder, projector, options, cpu.clone()).unwrap();
-            assert!(session.append_text(&[1]).is_err());
-            for (ids, insertion) in [
-                (&prefix[..], 2),
-                (&[1, 2, 4, 3, 5], 3),
-                (&[3, 2, 3, 4, 5], 3),
-                (&[1, 2, 6, 4, 5], 3),
-                (&[7, 2, 3, 4, 5], 3),
-            ] {
-                let Err(error) = session.prefill_image(ids, insertion, image) else {
-                    panic!("wrong, swapped, or repeated image delimiters must not be admitted");
-                };
-                assert!(error.to_string().contains("exactly one start/end pair"));
-            }
-            let too_large = vec![0; image.len() + 1];
-            let Err(error) = session.prefill_image(&prefix, 3, &too_large) else {
-                panic!("oversized encoded bytes must fail before image decode");
-            };
-            assert!(format!("{error:#}").contains("input budget"), "{error:#}");
-            let Err(error) = session.prefill_image(&[1, 2, 3, 4, 5, 1, 1, 1, 1], 3, image) else {
-                panic!("fifteen image-expanded rows must not fit a fourteen-row context");
-            };
-            assert!(
-                format!("{error:#}").contains("15 physical decoder rows"),
-                "{error:#}"
-            );
-            assert_eq!(session.cursor(), MropeCursor::default());
-
-            let first = session.prefill_image(&prefix, 3, image).unwrap();
-            assert_eq!(first.image_feature_rows, 6);
-            assert_eq!(first.logits.shape, [1, 1, fixture.vocab]);
-            assert_eq!(
-                (first.cursor.kv_rows(), first.cursor.next_rotary_position()),
-                (11, 8)
-            );
-            let Err(error) = session.append_text(&[1, 2, 3, 4]) else {
-                panic!("the compressed rotary cursor must not be used to admit KV rows");
-            };
-            assert!(
-                format!("{error:#}").contains("physical context"),
-                "{error:#}"
-            );
-            let Err(error) = session.append_text(&[6, 1, 2]) else {
-                panic!("fourteen replacement rows fit the context but overlap eleven live rows");
-            };
-            let error = error.to_string();
-            assert!(error.contains("requests 4800 bytes"), "{error}");
-            assert!(error.contains("11 committed and 14 replacement"), "{error}");
-            assert!(error.contains("4608-byte Host KV limit"), "{error}");
-            for id in [3, 4, 7] {
-                let Err(error) = session.append_text(&[6, id]) else {
-                    panic!("text-only continuation must reject the reserved image token {id}");
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains(&format!("reserved image token ID {id}")),
-                    "{error}"
-                );
-                assert_eq!(session.cursor(), first.cursor);
-            }
-            assert!(session.prefill_image(&prefix, 3, image).is_err());
-            assert_eq!(session.cursor(), first.cursor);
-            let next = session.append_text(&[6, 1]).unwrap();
-            assert_eq!(next.image_feature_rows, 0);
-            assert_eq!(
-                (next.cursor.kv_rows(), next.cursor.next_rotary_position()),
-                (13, 10)
-            );
-
-            let mut one_shot = WindowedImageSession::new(decoder, projector, options, cpu).unwrap();
-            let all = one_shot
-                .prefill_image(&[1, 2, 3, 4, 5, 6, 1], 3, image)
-                .unwrap();
-            assert_eq!(all.cursor, next.cursor);
-            assert_logits(&next.logits, &all.logits.to_vec_f32());
-        });
-    });
+    let run = |engine: &mut Engine, ids: &[u32], n, insert_at, encoded: &[u8]| {
+        engine.generate_windowed_cpu(
+            request(ids, n),
+            Some(WindowedImageInput { encoded, insert_at }),
+            None,
+        )
+    };
+    // Two layers with one key and value each, 12 FP32 elements per row.
+    let (_dir, mut tight) = image_engine(&decoder, &projector, 10 * 192)?;
+    let err = run(&mut tight, &prefix, 1, 3, &image[..image.len() / 2]).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("requests 2112 bytes"),
+        "{err:#}"
+    );
+    let (_dir, mut engine) = image_engine(&decoder, &projector, 24 * 192)?;
+    for (ids, insertion) in [
+        (&prefix[..], 2),
+        (&[1, 2, 4, 3, 5], 3),
+        (&[3, 2, 3, 4, 5], 3),
+        (&[1, 2, 6, 4, 5], 3),
+        (&[7, 2, 3, 4, 5], 3),
+    ] {
+        let err = run(&mut engine, ids, 1, insertion, image).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("exactly one start/end pair"),
+            "{err:#}"
+        );
+    }
+    let oversized = vec![0; nxrt_engine::multimodal::MAX_ENCODED_MEDIA_BYTES + 1];
+    let err = run(&mut engine, &prefix, 1, 3, &oversized).unwrap_err();
+    assert!(format!("{err:#}").contains("input budget"), "{err:#}");
+    let err = run(&mut engine, &[1, 2, 3, 4, 5, 1, 1, 1, 1], 1, 3, image).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("15 physical decoder rows"),
+        "{err:#}"
+    );
+    for id in [3, 4, 7] {
+        let err = engine
+            .generate_windowed_cpu(request(&[6, id], 1), None, None)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("reserved image token"),
+            "{err:#}"
+        );
+    }
+    // 13 replacement and 12 live rows exceed the cap. A subsequent shorter
+    // request on the same worker must still succeed.
+    let err = run(&mut engine, &prefix, 3, 3, image).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("requests 4800 bytes"),
+        "{err:#}"
+    );
+    let (_dir, mut worker) = image_engine(&decoder, &projector, 25 * 192)?;
+    let split = run(&mut worker, &prefix, 3, 3, image)?;
+    assert_eq!(split.timings.as_ref().unwrap().prompt_tokens, 11);
+    let mut replay = prefix.to_vec();
+    replay.extend_from_slice(&split.token_ids.as_slice()[..2]);
+    let full = run(&mut engine, &replay, 1, 3, image)?;
+    assert_eq!(full.timings.as_ref().unwrap().prompt_tokens, 13);
+    assert_eq!(split.token_ids.as_slice()[2], full.token_ids.as_slice()[0]);
+    let scores = |result: &nxrt_engine::GenerateResult| {
+        let mut values = vec![f32::NAN; fixture.vocab];
+        for (token, score) in result
+            .logprobs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .last()
+            .unwrap()
+            .top()
+            .iter()
+        {
+            values[token as usize] = score;
+        }
+        values
+    };
+    assert_logits(
+        &Tensor::from_f32(&[fixture.vocab], &scores(&split))?,
+        &scores(&full),
+    );
+    Ok(())
 }

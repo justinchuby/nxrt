@@ -1,7 +1,4 @@
-//! Explicit CPU image-only requests over an admitted windowed projector and an
-//! MRoPE decoder. This session does not participate in ordinary model loading,
-//! HTTP serving, tokenization, or sampling.
-
+//! Prepare windowed image inputs for the Engine generation workflow.
 use super::{
     MAX_ENCODED_MEDIA_BYTES,
     positions::{MropeCursor, MropePositions, MropeSpan},
@@ -11,19 +8,14 @@ use nxrt_ep_api::{ExecutionProvider, resources::ExecutionResources};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
 use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OnnxLoadLimits};
-use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
 use nxrt_mobius::models::decoder::BuiltModel;
-use nxrt_mobius::{
-    builder::{Limits, Parameter},
-    models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
-};
 use nxrt_model_io::{
     ChatMessage, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
-    TokenizationOptions, TokenizerAsset, tokenizer_asset::PreparedGgufTokenizer,
+    TokenizationOptions, tokenizer_asset::PreparedGgufTokenizer,
 };
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_gguf_importer as gguf;
+
 use onnx_gguf_importer::{
     BuildOptions,
     clip::{self, ImageInterpolation, ResolvedWindowedVision},
@@ -33,8 +25,6 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
-
-const LOGITS_INDEX: &str = "logits_indices";
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImagePromptTokens {
@@ -283,7 +273,7 @@ impl PreparedWindowedChatImage {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct WindowedImageOptions {
+pub(crate) struct WindowedImageOptions {
     /// The decoder must use `InputsEmbeds` with Float32 append-only KV.
     pub build: BuildOptions,
     pub load_limits: OnnxLoadLimits,
@@ -348,29 +338,6 @@ impl<'a> BoundWindowedTurn<'a> {
     }
 }
 
-/// Last-row logits and the committed physical/rotary cursor for this request.
-pub struct WindowedImageOutput {
-    /// Float32 `[1, 1, vocabulary]`.
-    pub logits: Tensor,
-    pub cursor: MropeCursor,
-    pub image_feature_rows: usize,
-}
-
-/// One CPU request sequence: one complete image prefill, then text appends.
-/// The supplied GGUF groups already own their admitted original mappings.
-pub struct WindowedImageSession {
-    preparation: WindowedImagePreparation,
-    vision_weights: Vec<KeyedWeightFile>,
-    embeddings: InferenceSession,
-    decoder: InferenceSession,
-    cache: Vec<CacheSlot>,
-    cpu: Arc<CpuExecutionProvider>,
-    load_limits: OnnxLoadLimits,
-    width: usize,
-    output_vocab: usize,
-    cursor: MropeCursor,
-}
-
 struct WindowedImagePreparation {
     vision: ResolvedWindowedVision,
     delimiters: ImagePromptTokens,
@@ -379,96 +346,6 @@ struct WindowedImagePreparation {
     budget: NonZeroUsize,
     input_vocab: usize,
     kv_bytes_per_row: usize,
-}
-
-struct CachePort {
-    name: String,
-    output: usize,
-    heads: usize,
-    width: usize,
-}
-
-struct CacheSlot {
-    port: CachePort,
-    value: Tensor,
-}
-
-impl WindowedImageSession {
-    /// The admitted decoder must own an embedded chat template that proves
-    /// one typed image slot. Companion files cannot override its image roles.
-    pub fn new(
-        decoder: &AdmittedGgufGroup<'_>,
-        projector: &AdmittedGgufGroup<'_>,
-        options: WindowedImageOptions,
-        cpu: Arc<CpuExecutionProvider>,
-    ) -> anyhow::Result<Self> {
-        ensure!(
-            options.build.sequence_source == SequenceInputKind::InputsEmbeds,
-            "windowed CPU image requests require an InputsEmbeds decoder and Float32 append KV"
-        );
-        let vision = resolve_vision(projector, options.build)?;
-        let index = decoder.index();
-        let source = &decoder.sources()[index.source_order[0]];
-        let asset = TokenizerAsset {
-            path: source.source().path().to_path_buf(),
-            format: if index
-                .index
-                .metadata
-                .contains_key("tokenizer.huggingface.json")
-            {
-                TokenizerArtifactFormat::GgufHuggingFaceJson
-            } else {
-                TokenizerArtifactFormat::GgufVocabulary
-            },
-        };
-        let delimiters =
-            ImagePromptTokens::from_decoder(decoder, &asset.load_from_gguf_source(source)?)?;
-        let built = gguf::build_mrope_with_logits_indices(decoder, options.build, LOGITS_INDEX)
-            .context("build the opt-in MRoPE image decoder")?;
-        let (preparation, ports) =
-            WindowedImagePreparation::new(vision, delimiters, options, &built)?;
-        let cache = ports
-            .into_iter()
-            .map(|port| {
-                let value = Tensor::zeros(DataType::Float32, vec![1, port.heads, 0, port.width])?;
-                Ok(CacheSlot { port, value })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let width = built.input_embedding.logical_shape[1];
-        let limits = Limits {
-            max_nodes: options.build.max_nodes,
-            max_inline_bytes: options.build.max_inline_bytes,
-        };
-        let embedding = EmbeddingTask.build(
-            &EmbeddingAssembler::new(
-                Parameter::new(built.input_embedding),
-                SequenceAssembly::InsertDynamicFeatures,
-            )?,
-            limits,
-        )?;
-        let weights = decoder.keyed_files();
-        let embeddings = cpu_session(
-            embedding.into_parts().0,
-            weights.clone(),
-            &cpu,
-            options.load_limits,
-        )
-        .context("load the windowed image embedding splice")?;
-        let decoder = cpu_session(built.graph, weights, &cpu, options.load_limits)
-            .context("load the windowed image decoder")?;
-        Ok(Self {
-            preparation,
-            vision_weights: projector.keyed_files(),
-            embeddings,
-            decoder,
-            cache,
-            cpu,
-            load_limits: options.load_limits,
-            width,
-            output_vocab: built.output_vocab,
-            cursor: MropeCursor::default(),
-        })
-    }
 }
 
 fn resolve_vision(
@@ -494,7 +371,7 @@ impl WindowedImagePreparation {
         delimiters: ImagePromptTokens,
         options: WindowedImageOptions,
         built: &BuiltModel,
-    ) -> anyhow::Result<(Self, Vec<CachePort>)> {
+    ) -> anyhow::Result<Self> {
         ensure!(
             [delimiters.start, delimiters.placeholder, delimiters.end]
                 .into_iter()
@@ -507,24 +384,17 @@ impl WindowedImagePreparation {
         );
         let budget = NonZeroUsize::new(built.max_sequence_length)
             .context("windowed image decoder must declare a positive physical context")?;
-        let (cache, kv_bytes_per_row) = windowed_cache_ports(built)?;
-        Ok((
-            Self {
-                vision,
-                delimiters,
-                max_encoded_bytes: options.max_encoded_bytes,
-                max_peak_kv_bytes: options.max_peak_kv_bytes,
-                budget,
-                input_vocab: built.input_vocab,
-                kv_bytes_per_row,
-            },
-            cache,
-        ))
+        let kv_bytes_per_row = windowed_kv_bytes_per_row(built)?;
+        Ok(Self {
+            vision,
+            delimiters,
+            max_encoded_bytes: options.max_encoded_bytes,
+            max_peak_kv_bytes: options.max_peak_kv_bytes,
+            budget,
+            input_vocab: built.input_vocab,
+            kv_bytes_per_row,
+        })
     }
-}
-
-pub(super) fn windowed_kv_bytes_per_row(built: &BuiltModel) -> anyhow::Result<usize> {
-    windowed_cache_ports(built).map(|(_, bytes)| bytes)
 }
 
 pub(super) fn windowed_kv_peak(
@@ -556,7 +426,7 @@ pub(super) fn windowed_kv_peak(
     Ok(running.max(capture))
 }
 
-fn windowed_cache_ports(built: &BuiltModel) -> anyhow::Result<(Vec<CachePort>, usize)> {
+pub(super) fn windowed_kv_bytes_per_row(built: &BuiltModel) -> anyhow::Result<usize> {
     let abi = &built.decoder;
     let (Some(kv_inputs), Some(kv_outputs)) = (&abi.kv_inputs, &abi.kv_outputs) else {
         anyhow::bail!("windowed media decoder must declare original append key/value ports");
@@ -566,7 +436,7 @@ fn windowed_cache_ports(built: &BuiltModel) -> anyhow::Result<(Vec<CachePort>, u
         "windowed decoder requires paired original past and present K/V ports"
     );
     let info = built.graph_info()?;
-    let mut cache = Vec::new();
+
     let mut kv_bytes_per_row = 0usize;
     for (input, output) in kv_inputs.iter().zip(kv_outputs) {
         let port = info
@@ -584,11 +454,10 @@ fn windowed_cache_ports(built: &BuiltModel) -> anyhow::Result<(Vec<CachePort>, u
             *heads > 0 && *width > 0 && port.dtype == "float32",
             "windowed decoder past {input:?} requires positive Float32 head geometry"
         );
-        let (output, present) = info
+        let present = info
             .outputs
             .iter()
-            .enumerate()
-            .find(|(_, port)| &port.name == output)
+            .find(|port| &port.name == output)
             .with_context(|| {
                 format!("windowed decoder declares missing present port {output:?}")
             })?;
@@ -611,14 +480,8 @@ fn windowed_cache_ports(built: &BuiltModel) -> anyhow::Result<(Vec<CachePort>, u
                         "windowed decoder Float32 cache binding {input:?} [{heads} heads, {width} width] makes the total bytes for one KV row exceed addressable memory; use a smaller decoder"
                     )
                 })?;
-        cache.push(CachePort {
-            name: input.clone(),
-            output,
-            heads: *heads,
-            width: *width,
-        });
     }
-    Ok((cache, kv_bytes_per_row))
+    Ok(kv_bytes_per_row)
 }
 
 impl WindowedImageWorker {
@@ -638,7 +501,7 @@ impl WindowedImageWorker {
         built: &BuiltModel,
     ) -> anyhow::Result<Self> {
         let vision = resolve_vision(projector, options.build)?;
-        let (preparation, _) = WindowedImagePreparation::new(vision, delimiters, options, built)?;
+        let preparation = WindowedImagePreparation::new(vision, delimiters, options, built)?;
         Ok(Self {
             preparation,
             kv_tier,
@@ -756,7 +619,7 @@ impl WindowedImageWorker {
                 .plan_positions(&ids, insert_at, &image, context, admit)?;
             (positions, Some(image), insert_at)
         } else {
-            self.preparation.validate_ids(&ids, 0)?;
+            self.preparation.validate_ids(&ids)?;
             ensure!(
                 ids.iter()
                     .all(|&id| !self.preparation.delimiters.contains(id)),
@@ -828,165 +691,6 @@ impl WindowedImageWorker {
     }
 }
 
-impl WindowedImageSession {
-    pub fn cursor(&self) -> MropeCursor {
-        self.cursor
-    }
-
-    /// Prefill one still image between pretokenized text chunks. Include the
-    /// actual model start/end image delimiters in `ids` immediately before
-    /// and after `insert_at`. This API validates that boundary, never searches
-    /// for an insertion point or attests how the caller rendered the prompt.
-    pub fn prefill_image(
-        &mut self,
-        ids: &[i64],
-        insert_at: usize,
-        encoded: &[u8],
-    ) -> anyhow::Result<WindowedImageOutput> {
-        let retained_rows = self.cursor.kv_rows();
-        ensure!(
-            retained_rows == 0,
-            "windowed image prefill is only allowed on a new sequence; continue with text or start a new session"
-        );
-        let image = self.preparation.plan_image(Cow::Borrowed(encoded))?;
-        let positions = self.preparation.plan_positions(
-            ids,
-            insert_at,
-            &image,
-            self.preparation.budget,
-            |rows| self.preparation.admit_kv_peak(retained_rows, rows),
-        )?;
-        let features = WindowedImagePreparation::project_windowed_image(
-            &self.preparation.vision,
-            &self.vision_weights,
-            self.load_limits,
-            &self.cpu,
-            image,
-            self.width,
-        )?;
-        let rows = features.shape[0];
-        positions.admit_prefill(ids.len(), features.shape[0], 0, self.preparation.budget)?;
-        self.run_append(ids, insert_at, &features, rows, positions)
-    }
-
-    /// Append pretokenized text to the successful image sequence.
-    pub fn append_text(&mut self, ids: &[i64]) -> anyhow::Result<WindowedImageOutput> {
-        ensure!(
-            self.cursor.kv_rows() > 0,
-            "prefill one still image before appending text"
-        );
-        let past_rows = self.cursor.kv_rows();
-        self.preparation.validate_ids(ids, past_rows)?;
-        if let Some((index, id)) = ids
-            .iter()
-            .enumerate()
-            .find(|&(_, &id)| self.preparation.delimiters.contains(id))
-        {
-            anyhow::bail!(
-                "text continuation token {index} contains reserved image token ID {id}; append text without image delimiters or placeholders, or start a new image request"
-            );
-        }
-        let count = NonZeroUsize::new(ids.len())
-            .context("text continuation needs at least one lexical token")?;
-        let positions = self.cursor.append_with_admission(
-            &[MropeSpan::Text(count)],
-            self.preparation.budget,
-            |rows| self.preparation.admit_kv_peak(past_rows, rows),
-        )?;
-        let empty = Tensor::zeros(DataType::Float32, vec![0, self.width])?;
-        self.run_append(ids, 0, &empty, 0, positions)
-    }
-
-    fn run_append(
-        &mut self,
-        ids: &[i64],
-        insert_at: usize,
-        features: &Tensor,
-        image_feature_rows: usize,
-        positions: MropePositions,
-    ) -> anyhow::Result<WindowedImageOutput> {
-        let ids = Tensor::from_i64(&[1, ids.len()], ids)?;
-        let offset = Tensor::from_i64(&[1], &[i64::try_from(self.cursor.kv_rows())?])?;
-        let iteration = Tensor::from_i64(&[1], &[i64::from(image_feature_rows == 0)])?;
-        let boundary = Tensor::from_i64(&[1], &[i64::try_from(insert_at)?])?;
-        // The splice task also exposes linear positions for ordinary workflows.
-        // Only use its embeddings; this decoder takes the admitted MRoPE tape.
-        let embeds = run_one(
-            &mut self.embeddings,
-            &[
-                ("token_ids", &ids),
-                ("position_offset", &offset),
-                ("iteration", &iteration),
-                ("features", features),
-                ("insert_at", &boundary),
-            ],
-            "inputs_embeds",
-        )?;
-        let rows = positions.shape()[2];
-        ensure!(
-            embeds.dtype == DataType::Float32 && embeds.shape == [1, rows, self.width],
-            "windowed image splice returned {:?} {:?}; the admitted MRoPE spans require Float32 [1, {rows}, {}]",
-            embeds.dtype,
-            embeds.shape,
-            self.width
-        );
-        let ids = Tensor::from_i64(&positions.shape(), positions.ids())?;
-        let last = Tensor::from_i64(&[1], &[i64::try_from(rows - 1)?])?;
-        let logits_index = output_index(&self.decoder, "logits")?;
-        let mut inputs = vec![
-            ("inputs_embeds", &embeds),
-            ("position_ids", &ids),
-            (LOGITS_INDEX, &last),
-        ];
-        inputs.extend(
-            self.cache
-                .iter()
-                .map(|slot| (slot.port.name.as_str(), &slot.value)),
-        );
-        let mut outputs: Vec<_> = self
-            .decoder
-            .run(&inputs)
-            .context("run the windowed CPU image decoder append")?
-            .into_iter()
-            .map(Some)
-            .collect();
-        let logits = take_output(&mut outputs, logits_index, "logits")?;
-        ensure!(
-            logits.dtype == DataType::Float32 && logits.shape == [1, 1, self.output_vocab],
-            "windowed image decoder returned {:?} {:?} logits; expected Float32 [1, 1, {}]",
-            logits.dtype,
-            logits.shape,
-            self.output_vocab
-        );
-        let cursor = positions.continuation();
-        let mut next = Vec::with_capacity(self.cache.len());
-        for slot in &self.cache {
-            let port = &slot.port;
-            let value = take_output(&mut outputs, port.output, &port.name)?;
-            let expected = [1, port.heads, cursor.kv_rows(), port.width];
-            ensure!(
-                value.dtype == DataType::Float32 && value.shape == expected,
-                "windowed decoder cache for {:?} returned {:?} {:?}; expected Float32 {expected:?} at the committed physical row count",
-                port.name,
-                value.dtype,
-                value.shape
-            );
-            next.push(value);
-        }
-        // Append graphs return new present tensors. Publish them and the
-        // matching cursor only after every output shape has been validated.
-        for (slot, value) in self.cache.iter_mut().zip(next) {
-            slot.value = value;
-        }
-        self.cursor = cursor;
-        Ok(WindowedImageOutput {
-            logits,
-            cursor,
-            image_feature_rows,
-        })
-    }
-}
-
 impl WindowedImagePreparation {
     fn plan_image<'a>(&self, encoded: Cow<'a, [u8]>) -> anyhow::Result<PlannedEncodedImage<'a>> {
         let byte_budget = self
@@ -1017,7 +721,7 @@ impl WindowedImagePreparation {
             "image insertion boundary {insert_at} must leave text before and after the image within {} lexical rows; include the model's actual media delimiters",
             ids.len()
         );
-        self.validate_ids(ids, 0)?;
+        self.validate_ids(ids)?;
         let (before, after) = ids.split_at(insert_at);
         self.delimiters.check_span(before, after)?;
         MropeCursor::default().append_with_admission(
@@ -1084,30 +788,10 @@ impl WindowedImagePreparation {
         Ok(features)
     }
 
-    fn admit_kv_peak(&self, retained_rows: usize, replacement_rows: usize) -> anyhow::Result<()> {
-        let limit = self.max_peak_kv_bytes;
-        // A cold prefill can start at zero while an earlier turn's cache stays live.
-        let requested = retained_rows
-            .checked_add(replacement_rows)
-            .and_then(|rows| rows.checked_mul(self.kv_bytes_per_row))
-            .with_context(|| {
-                format!(
-                    "windowed CPU cache peak for {retained_rows} committed and {replacement_rows} replacement KV rows at {} bytes per row exceeds addressable memory and the {limit}-byte Host KV limit; shorten the request",
-                    self.kv_bytes_per_row
-                )
-            })?;
+    fn validate_ids(&self, ids: &[i64]) -> anyhow::Result<()> {
         ensure!(
-            requested <= limit.get(),
-            "windowed CPU cache peak requests {requested} bytes for {retained_rows} committed and {replacement_rows} replacement KV rows, exceeding the {limit}-byte Host KV limit; shorten the text or use a smaller image"
-        );
-        Ok(())
-    }
-
-    fn validate_ids(&self, ids: &[i64], past: usize) -> anyhow::Result<()> {
-        ensure!(
-            past.checked_add(ids.len())
-                .is_some_and(|rows| rows <= self.budget.get()),
-            "{} lexical rows with {past} cached rows exceed the {}-row physical context; use less text",
+            ids.len() <= self.budget.get(),
+            "{} lexical rows exceed the {}-row physical context; use less text",
             ids.len(),
             self.budget
         );
@@ -1161,11 +845,4 @@ pub(super) fn run_one(
         .into_iter()
         .nth(index)
         .with_context(|| format!("windowed image task did not return {output:?}"))
-}
-
-fn take_output(outputs: &mut [Option<Tensor>], index: usize, name: &str) -> anyhow::Result<Tensor> {
-    outputs
-        .get_mut(index)
-        .and_then(Option::take)
-        .with_context(|| format!("windowed image decoder did not return output for {name:?}"))
 }

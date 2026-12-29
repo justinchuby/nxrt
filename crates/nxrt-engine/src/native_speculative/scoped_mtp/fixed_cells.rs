@@ -2,7 +2,7 @@
 use crate::pipeline::WorkflowStateValue;
 use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::Context;
-use nxrt_decode::recurrent_head::MtpDecodeSession;
+use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
 use nxrt_metadata::{ShapeRecurrence, TensorDimension};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
@@ -164,7 +164,7 @@ impl FixedCells {
         self.initial.clone()
     }
     pub(super) fn new(
-        session: &MtpDecodeSession<'_>,
+        session: &ProposalSession<'_, RecurrentHead>,
         config: &crate::config::ResolvedMtpConfig,
         scope: ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
@@ -571,7 +571,7 @@ impl PendingCells {
     pub(super) fn capture_output(
         &mut self,
         name: &str,
-        value: nxrt_decode::recurrent_head::MtpTensorView<'_>,
+        value: nxrt_decode::ProposalTensorView<'_>,
     ) -> anyhow::Result<()> {
         let Some(index) = self.schema.specs.iter().position(|s| s.output == name) else {
             return Ok(());

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use nxrt_decode::recurrent_head::MtpDecodeSession;
+use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
 use nxrt_metadata::ProposalCacheMode;
 use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
 use nxrt_ort::Environment;
@@ -67,7 +67,7 @@ fn detects_mtp_head_signature() {
 #[test]
 fn single_step_produces_hidden_state() {
     let session = load_head();
-    let mut mtp = MtpDecodeSession::from_executor(
+    let mut mtp = ProposalSession::<RecurrentHead>::from_executor(
         session.proposal_executor().expect("reference executor"),
         MtpDecodeOptions::default(),
     )

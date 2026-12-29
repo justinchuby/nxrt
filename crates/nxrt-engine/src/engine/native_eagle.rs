@@ -12,8 +12,8 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, T
 use anyhow::Context;
 mod artifact;
 mod portable;
-use nxrt_decode::feature_draft::Eagle3DecodeSession;
-use nxrt_decode::feature_draft::Eagle3PastSnapshot;
+use nxrt_decode::ProposalSnapshot;
+use nxrt_decode::{ProposalSession, feature_draft::FeatureDraft};
 use nxrt_mobius::proposal::eagle3::Eagle3DecodeOptions;
 use portable::EaglePortableMetadata;
 pub(crate) use portable::{NativeEaglePortableLayout, ValidatedNativeEaglePortableLayout};
@@ -29,16 +29,16 @@ struct EagleHeadSteps(usize);
 // Keep the exact cache backing and imported frame owner together across aliases.
 // Ordinary Rc/container headers do not receive separate resource credits.
 struct EagleCacheMapOwner {
-    backing: Eagle3PastSnapshot,
+    backing: ProposalSnapshot,
     _portable_metadata: Option<Rc<EaglePortableMetadata>>,
 }
 #[derive(Clone)]
 struct OwnedEagleCache {
-    snapshot: Eagle3PastSnapshot,
+    snapshot: ProposalSnapshot,
     owner: Rc<EagleCacheMapOwner>,
 }
 impl std::ops::Deref for OwnedEagleCache {
-    type Target = Eagle3PastSnapshot;
+    type Target = ProposalSnapshot;
     fn deref(&self) -> &Self::Target {
         &self.snapshot
     }
@@ -157,7 +157,7 @@ pub(crate) struct NativeEagleExecutor {
 }
 struct EaglePhysical {
     artifact: Option<[u8; 32]>,
-    session: Eagle3DecodeSession<'static>,
+    session: ProposalSession<'static, FeatureDraft>,
     head: Arc<NativeProposerGraph>,
     embedder: LinearEmbedder,
     token_map: Option<crate::ProcessorArray<TokenId>>,
@@ -414,7 +414,7 @@ impl NativeEagleExecutor {
     ) -> anyhow::Result<Self> {
         head.require_cpu_snapshot_outputs()?;
         head.bind_semantic_payload_scope(scope.clone())?;
-        let session = Eagle3DecodeSession::from_executor(head.executor(), options)?;
+        let session = ProposalSession::<FeatureDraft>::from_executor(head.executor(), options)?;
         let signature = session.signature();
         anyhow::ensure!(
             !hidden_outputs.is_empty()

@@ -165,28 +165,13 @@ caller supplies the rotary continuation coordinate independently of the
 physical KV length. Ordinary GGUF builds retain the linear position contract;
 this opt-in graph does not enable multimodal serving.
 
-For an explicit Native CPU image request, `WindowedImageSession` pairs
-admitted decoder and projector sources. It accepts one encoded still-image
-prefill with caller-tokenized text and its image delimiters, then text-only
-appends. The decoder's own embedded `tokenizer.chat_template` must render one
-typed image as a literal opener, placeholder and closer, all distinct special
-tokens in its tokenizer. The complete image probe must contain this triple
-exactly once at the image boundary, and the text control must contain none of
-those tokens. A companion config cannot supply or override these
-roles. Remove the placeholder, keeping the opener and closer immediately around
-the feature insertion. Text-only appends must not contain any of the three
-image tokens. This checks token placement, not how the caller rendered the
-prompt. The same byte-bound image plan
-supplies the projected row count and rotary coordinates. The session returns
-last-row logits and keeps physical KV rows separate from rotary continuation.
-Set `WindowedImageOptions::max_peak_kv_bytes`
-to cap the combined Host payload of committed and replacement K/V tensors.
-Requests exceeding that cap are rejected before allocating the position tape,
-decoding pixels, or executing an append, independently of the physical context
-limit. The cap is not a memory reservation and does not include weights,
-activations, or workspace.
-This API is not a CLI or HTTP serving route and does not admit audio or mixed
-media.
+The decoder's embedded chat template must supply a distinct opener,
+placeholder and closer at the image boundary. A companion configuration
+cannot override them. For pretokenized input, remove the placeholder and
+pass its insertion point between the opener and closer. Text requests
+must omit all three tokens. Physical KV rows and rotary coordinates advance
+independently. The worker checks the combined committed, replacement and
+rollback KV payload before decoding pixels.
 
 For an explicit Native CPU Engine worker, prepare the original GGUF and its
 windowed `mmproj` with `GgufImportPolicy::windowed_image_max_peak_kv_bytes`.

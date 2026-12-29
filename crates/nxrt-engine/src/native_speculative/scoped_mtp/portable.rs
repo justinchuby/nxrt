@@ -802,7 +802,7 @@ pub(crate) fn read(
             &scope,
             Some(publication.clone()),
         )?;
-        // The formal MtpDecodeSession::import_past interface requires Arc<Value>
+        // The formal ProposalSession::<RecurrentHead>::import_past interface requires Arc<Value>
         // to share immutable snapshots. This does not make Value thread-safe.
         #[expect(
             clippy::arc_with_non_send_sync,

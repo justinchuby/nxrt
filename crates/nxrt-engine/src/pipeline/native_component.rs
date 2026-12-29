@@ -2945,7 +2945,7 @@ impl NativeProgramSources {
 #[cfg(test)]
 mod mtp_execution_tests {
     use super::*;
-    use nxrt_decode::recurrent_head::MtpDecodeSession;
+    use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
     use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
     use nxrt_ort::Environment;
     use nxrt_ort::Session;
@@ -3166,14 +3166,16 @@ mod mtp_execution_tests {
             portable_files: false,
         })?;
         let weak = Arc::downgrade(&head);
-        let mut native =
-            MtpDecodeSession::from_executor(head.executor(), MtpDecodeOptions::default())?;
+        let mut native = ProposalSession::<RecurrentHead>::from_executor(
+            head.executor(),
+            MtpDecodeOptions::default(),
+        )?;
         let reference_head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
 onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_head",path:&source,package_root:source.parent().context("fixture graph package root")?,graph_weights:&crate::keyed_weights::GraphWeightFiles::default(),device:&NativeDecodeDevice::Cpu,resources:// Compare storage policies under the same numerical execution
             // policy: retained prepacking may select a different GEMM route.
             nxrt_ep_cpu::CpuMemoryResources::default()
                 .with_cache_retention(nxrt_ep_cpu::CpuCacheRetention::new(false)),mapping_admission:None,portable_files:false})?;
-        let mut reference = MtpDecodeSession::from_executor(
+        let mut reference = ProposalSession::<RecurrentHead>::from_executor(
             reference_head.executor(),
             MtpDecodeOptions::default(),
         )?;
@@ -3266,7 +3268,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                     mapping_admission: None,
                     portable_files: false,
                 })?;
-                sessions.push(MtpDecodeSession::from_executor(
+                sessions.push(ProposalSession::<RecurrentHead>::from_executor(
                     head.executor(),
                     MtpDecodeOptions::default(),
                 )?);
@@ -3343,7 +3345,8 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                 mapping_admission: None,
                 portable_files: false,
             })?;
-            let mut native = MtpDecodeSession::from_executor(head.executor(), options.clone())?;
+            let mut native =
+                ProposalSession::<RecurrentHead>::from_executor(head.executor(), options.clone())?;
             let h = native.signature().hidden_size;
             let mut state = vec![0.1; h * options.hc_mult];
             let embeds = vec![0.25; h];
@@ -3360,7 +3363,7 @@ onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_he
                     &path,
                     SessionOptions::default().with_intra_op_threads(1),
                 )?);
-                reference = Some(MtpDecodeSession::from_executor(
+                reference = Some(ProposalSession::<RecurrentHead>::from_executor(
                     session.owned_proposal_executor()?,
                     options.clone(),
                 )?);
