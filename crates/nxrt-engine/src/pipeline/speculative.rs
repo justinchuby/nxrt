@@ -27,13 +27,15 @@
 //! no state cell, so it is recomputed from committed tokens on rejection rather
 //! than restored — which is why it never appears in `rollback_state`.
 
+mod chained;
+pub use chained::VerifiedChainedBlock;
+
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
 use nxrt_metadata::{
     CandidateTreeTopology, MaskedBlockStateCommit, MaskedBlockStructure, SpeculativeContract,
     SpeculativeProposalExecution, SpeculativeRecurrenceBinding, StatePortAccess, WorkflowSpec,
-    WorkflowStep,
 };
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
@@ -42,6 +44,7 @@ use rand::{RngExt as _, SeedableRng as _};
 
 use super::execution_admission::{
     CandidateTreeExecutionMode, CandidateTreeExecutionPlan, CandidateTreeTopologyInput,
+    component_invocation,
 };
 use super::workflow::WorkflowLoopHostOutcome;
 use super::{PipelineTensors, RetainedWorkflowPass, WorkflowRuntime};
@@ -145,6 +148,30 @@ pub struct ProposalAcceptance {
 }
 
 impl ProposalAcceptance {
+    // Position zero was selected by the target before verification. Each
+    // subsequent prediction verifies a draft or becomes the pending token.
+    fn from_predictions(proposal: &ChainedProposal, predictions: &[i64]) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !proposal.tokens.is_empty() && predictions.len() == proposal.tokens.len(),
+            "got {} predictions, select one per verified input ({}) without repeating the guaranteed token",
+            predictions.len(),
+            proposal.tokens.len()
+        );
+        let drafts = proposal
+            .drafts()
+            .iter()
+            .zip(predictions)
+            .take_while(|(draft, target)| draft == target)
+            .count();
+        let mut committed = Vec::with_capacity(drafts + 2);
+        committed.push(proposal.tokens[0]);
+        committed.extend_from_slice(&predictions[..=drafts]);
+        Ok(Self {
+            committed,
+            rejected: drafts < proposal.drafts().len(),
+        })
+    }
+
     /// Tokens to append to the logical output, including the pending token.
     pub fn committed(&self) -> &[i64] {
         &self.committed
@@ -1435,9 +1462,9 @@ struct ChainedPlan<'a> {
     /// The declared token-embedding source, when a folded carry is declared.
     token_embedding: Option<&'a nxrt_metadata::TokenEmbeddingSource>,
     /// Proposer port -> SSA value, from the workflow's own invocation of it.
-    proposer_bindings: BTreeMap<String, String>,
+    proposer_bindings: &'a BTreeMap<String, String>,
     /// Proposer port -> SSA value for its outputs, from the same invocation.
-    proposer_outputs: BTreeMap<String, String>,
+    proposer_outputs: &'a BTreeMap<String, String>,
     /// Proposer port -> cell whose final value it borrows from the retained pass.
     ///
     /// Overrides `proposer_bindings` for exactly those ports: see
@@ -1489,15 +1516,15 @@ impl<'a> DFlashPlan<'a> {
              version {version} / {structure:?} must be refused at admission"
         );
         let (proposer_bindings, proposer_outputs) =
-            component_invocation(workflow, &contract.proposer).with_context(|| {
+            component_invocation(&workflow.steps, &contract.proposer).with_context(|| {
                 format!(
                     "DFlash proposer '{}' is never invoked by the workflow, so its explicit \
                      bindings cannot be resolved",
                     contract.proposer
                 )
             })?;
-        let (target_bindings, target_outputs) = component_invocation(workflow, &contract.target)
-            .with_context(|| {
+        let (target_bindings, target_outputs) =
+            component_invocation(&workflow.steps, &contract.target).with_context(|| {
                 format!(
                     "DFlash target '{}' is never invoked by the workflow, so hidden and verifier \
                      outputs cannot be resolved",
@@ -1532,10 +1559,10 @@ impl<'a> DFlashPlan<'a> {
             shared_weights,
             accepted_prefix_state,
             structure,
-            proposer_bindings,
-            proposer_outputs,
-            target_bindings,
-            target_outputs,
+            proposer_bindings: proposer_bindings.clone(),
+            proposer_outputs: proposer_outputs.clone(),
+            target_bindings: target_bindings.clone(),
+            target_outputs: target_outputs.clone(),
             target_tokens_input: target_token_inputs
                 .into_iter()
                 .next()
@@ -4317,7 +4344,7 @@ impl WorkflowRuntime {
         // Fixed proposer bindings: everything the workflow binds except the
         // fused input the chain rebuilds each step.
         let mut fixed: Vec<(String, Value)> = Vec::new();
-        for (port, value_name) in &plan.proposer_bindings {
+        for (port, value_name) in plan.proposer_bindings {
             if port == plan.token_embedding_input {
                 continue;
             }
@@ -4676,23 +4703,14 @@ impl WorkflowRuntime {
             proposal.tokens.len() + 1,
             target_tokens.len()
         );
-        let accepted = proposal
-            .tokens
-            .iter()
-            .zip(target_tokens)
-            .take_while(|(draft, target)| draft == target)
-            .count();
         anyhow::ensure!(
-            accepted >= 1,
+            target_tokens[0] == proposal.tokens[0],
             "block position 0 must be the target's own guaranteed token, but the target says \
              {} and the block says {}",
             target_tokens[0],
             proposal.tokens[0]
         );
-        Ok(ProposalAcceptance {
-            committed: target_tokens[..=accepted].to_vec(),
-            rejected: accepted < proposal.tokens.len(),
-        })
+        ProposalAcceptance::from_predictions(proposal, &target_tokens[1..])
     }
 
     // A retained pass can outlive a session and can be inspected after
@@ -4752,15 +4770,7 @@ impl WorkflowRuntime {
         Ok(state)
     }
 
-    /// Select a common dense prefix of complete append histories. Truncation
-    /// requires a zero-based retained history. Trimmed windows, ring buffers,
-    /// recurrent values and compressed records require other recovery plans.
-    /// The caller's bundle remains unchanged on any error.
-    pub fn rollback_speculative_state(
-        &self,
-        state: &mut PipelineTensors,
-        length: usize,
-    ) -> anyhow::Result<()> {
+    fn dense_history(&self) -> anyhow::Result<(&SpeculativeContract, &[usize])> {
         let contract = self
             .plan
             .speculative
@@ -4775,6 +4785,20 @@ impl WorkflowRuntime {
             .get_or_init(|| dense_prefix_axes(plan, contract))
             .as_ref()
             .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+        Ok((contract, axes))
+    }
+
+    /// Select a common dense prefix of complete append histories. Truncation
+    /// requires a zero-based retained history. Trimmed windows, ring buffers,
+    /// recurrent values and compressed records require other recovery plans.
+    /// The caller's bundle remains unchanged on any error.
+    pub fn rollback_speculative_state(
+        &self,
+        state: &mut PipelineTensors,
+        length: usize,
+    ) -> anyhow::Result<()> {
+        let (contract, axes) = self.dense_history()?;
+        let plan = self.resolved_state_plan();
         let mut symbols = std::collections::HashMap::new();
         let mut operations = Vec::with_capacity(axes.len());
         let dynamic_symbols = Default::default();
@@ -5560,7 +5584,7 @@ impl<'a> ChainedPlan<'a> {
              `folded_carry_output`"
         );
         let (proposer_bindings, proposer_outputs) =
-            component_invocation(workflow, &contract.proposer).with_context(|| {
+            component_invocation(&workflow.steps, &contract.proposer).with_context(|| {
                 format!(
                     "speculative proposer '{}' is never invoked by the workflow, so its ports \
                      cannot be bound",
@@ -5575,13 +5599,13 @@ impl<'a> ChainedPlan<'a> {
                     seed.component,
                     contract.target
                 );
-                let (_, target_outputs) = component_invocation(workflow, &contract.target)
+                let (_, target_outputs) = component_invocation(&workflow.steps, &contract.target)
                     .with_context(|| {
-                        format!(
-                            "speculative target '{}' is never invoked by the workflow",
-                            contract.target
-                        )
-                    })?;
+                    format!(
+                        "speculative target '{}' is never invoked by the workflow",
+                        contract.target
+                    )
+                })?;
                 Some(
                     target_outputs
                         .get(&seed.output)
@@ -5631,47 +5655,6 @@ impl<'a> ChainedPlan<'a> {
     }
 }
 
-/// One component's `invoke` bindings: input ports then output ports, each
-/// mapping a declared port name to the SSA value the workflow bound it to.
-type ComponentBindings = (BTreeMap<String, String>, BTreeMap<String, String>);
-
-/// The workflow's own `invoke` bindings for a component, port -> SSA value.
-fn component_invocation(workflow: &WorkflowSpec, component: &str) -> Option<ComponentBindings> {
-    fn walk(steps: &[WorkflowStep], component: &str, found: &mut Option<ComponentBindings>) {
-        for step in steps {
-            match step {
-                WorkflowStep::Invoke {
-                    component: name,
-                    inputs,
-                    outputs,
-                    ..
-                } if name == component => {
-                    if found.is_none() {
-                        *found = Some((inputs.clone(), outputs.clone()));
-                    }
-                }
-                WorkflowStep::Sequence { steps } => walk(steps, component, found),
-                WorkflowStep::Loop { setup, steps, .. } => {
-                    walk(setup, component, found);
-                    walk(steps, component, found);
-                }
-                WorkflowStep::Branch { cases, default, .. } => {
-                    for case in cases.values() {
-                        walk(std::slice::from_ref(case), component, found);
-                    }
-                    if let Some(default) = default {
-                        walk(std::slice::from_ref(default), component, found);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut found = None;
-    walk(&workflow.steps, component, &mut found);
-    found
-}
-
 /// The shape symbol on the fused proposer input's position axis, if it has one.
 fn position_symbol(declaration: &nxrt_metadata::WorkflowComponent, port: &str) -> Option<String> {
     let shape = &declaration.ports.inputs.get(port)?.shape;
@@ -5719,7 +5702,7 @@ fn proposer_output_symbols(
 
     let mut hints: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut conflicted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (port, value_name) in &plan.proposer_outputs {
+    for (port, value_name) in plan.proposer_outputs {
         let Some(contract) = declaration.ports.outputs.get(port) else {
             continue;
         };
@@ -5895,6 +5878,7 @@ steps:
         tensors.insert(cell.clone(), Value::from_slice_i64(&[1], &[1])?);
         let error = runtime.retained_state_value(&tensors, cell).err().unwrap();
         let pass = RetainedWorkflowPass {
+            standalone: true,
             origin: runtime.worker.publication_origin.clone(),
             tensors,
         };

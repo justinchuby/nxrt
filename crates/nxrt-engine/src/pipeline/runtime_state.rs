@@ -139,6 +139,8 @@ pub(crate) struct WorkflowPlan {
     pub(crate) speculative: Option<nxrt_metadata::SpeculativeContract>,
     /// In immutable rollback_state order. Only the dense fallback populates this.
     pub(super) dense_prefix_axes: std::sync::OnceLock<anyhow::Result<Vec<usize>>>,
+    /// The direct target token input, resolved only for dense suffix execution.
+    pub(super) chained_prompt: std::sync::OnceLock<anyhow::Result<String>>,
 }
 
 // "Shared by every worker behind `Arc`, never mutated after load. These

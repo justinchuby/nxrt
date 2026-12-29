@@ -41,19 +41,15 @@ pub const HEAD_DIM: usize = 8;
 /// declared port contracts differ, and the request has to honor them.
 #[derive(Debug, Clone, Copy)]
 pub struct ChainedGeometry {
-    /// Per-layer `(group, head_dim)`, layer 0 first.
-    pub layers: [(&'static str, usize); 2],
+    /// Per-layer head width, layer 0 first.
+    pub head_dims: [usize; 2],
 }
 
 /// The homogeneous `gemma4_chained` package: both layers 2 heads x 8.
-pub const HOMOGENEOUS: ChainedGeometry = ChainedGeometry {
-    layers: [("sliding_attention", 8), ("full_attention", 8)],
-};
+pub const HOMOGENEOUS: ChainedGeometry = ChainedGeometry { head_dims: [8, 8] };
 
 /// The heterogeneous `gemma4_chained_mixed` package: sliding 8, full 16.
-pub const MIXED: ChainedGeometry = ChainedGeometry {
-    layers: [("sliding_attention", 8), ("full_attention", 16)],
-};
+pub const MIXED: ChainedGeometry = ChainedGeometry { head_dims: [8, 16] };
 /// A prompt inside the fixture's vocabulary and context bound.
 pub const PROMPT_TOKENS: &[i64] = &[3, 11, 7];
 
@@ -130,9 +126,26 @@ pub fn verification_request(
     past: usize,
     geometry: ChainedGeometry,
 ) -> anyhow::Result<PipelineGenerateRequest> {
-    let sequence = tokens.len();
+    let mut request = suffix_request(tokens.len(), past)?.with_input(
+        "request.input_ids",
+        Value::from_slice_i64(tokens, &[1, tokens.len() as i64])?,
+    );
+    for (layer, head_dim) in geometry.head_dims.iter().enumerate() {
+        for role in ["key", "value"] {
+            request = request.with_input(
+                format!("request.past_key_values.{layer}.{role}"),
+                kv_zeros(past, *head_dim)?,
+            );
+        }
+    }
+    Ok(request)
+}
+
+/// The application supplies only the fixture's mask, positions and assistant
+/// inputs. The engine binds target token IDs and all target state seeds.
+pub fn suffix_request(sequence: usize, past: usize) -> anyhow::Result<PipelineGenerateRequest> {
     let total = past + sequence;
-    let mut request = PipelineGenerateRequest::new(GenerateRequest {
+    let request = PipelineGenerateRequest::new(GenerateRequest {
         prompt: GeneratePrompt::TokenIds(vec![]),
         options: GenerateOptions {
             max_new_tokens: 1,
@@ -145,10 +158,6 @@ pub fn verification_request(
     .with_input("request.active", boolean(&[true])?)
     .with_input("request.done", boolean(&[false])?)
     .with_input("request.accepted_len", Value::from_slice_i64(&[0], &[1])?)
-    .with_input(
-        "request.input_ids",
-        Value::from_slice_i64(tokens, &[1, sequence as i64])?,
-    )
     .with_input(
         "request.attention_mask",
         Value::from_slice_i64(&vec![1; total], &[1, total as i64])?,
@@ -170,20 +179,6 @@ pub fn verification_request(
             &[1, sequence as i64, 2 * HIDDEN as i64],
         )?,
     );
-    for (layer, (group, head_dim)) in geometry.layers.iter().enumerate() {
-        for role in ["key", "value"] {
-            request = request.with_input(
-                format!("request.past_key_values.{layer}.{role}"),
-                kv_zeros(past, *head_dim)?,
-            );
-            // The assistant borrows the target's KV read-only; before the target
-            // has run it sees the same prefix the target does.
-            request = request.with_input(
-                format!("request.shared_kv.{group}.{role}"),
-                kv_zeros(total.max(1), *head_dim)?,
-            );
-        }
-    }
     Ok(request)
 }
 
@@ -297,12 +292,7 @@ impl ChainedFixture {
             .run_pipeline_retained(verification_request(&tokens, 0, self.geometry)?)
     }
 
-    /// Speculatively decode `budget` tokens: propose, verify, accept the
-    /// confirmed prefix, and roll the declared state back on every rejection.
-    ///
-    /// Returns the committed tokens and a tally of how the rounds went, so a
-    /// test can prove both branches were exercised rather than trusting that a
-    /// rejection ever happened.
+    /// Prefill once, verify only each proposal and resume with its pending token.
     pub fn speculative_decode(
         &mut self,
         budget: usize,
@@ -310,63 +300,48 @@ impl ChainedFixture {
     ) -> anyhow::Result<(Vec<i64>, SpeculativeTally)> {
         let mut committed: Vec<i64> = Vec::new();
         let mut tally = SpeculativeTally::default();
+        let mut pass = self.run(PROMPT_TOKENS)?;
+        let mut seed_token = *PROMPT_TOKENS.last().unwrap();
         while committed.len() < budget {
-            let mut context = PROMPT_TOKENS.to_vec();
-            context.extend_from_slice(&committed);
-
-            let values = self.engine.run_pipeline_retained(verification_request(
-                &context,
-                0,
-                self.geometry,
-            )?)?;
-            let guaranteed = i64::from(
-                values
-                    .get("logits")
-                    .expect("emitted target logits")
-                    .argmax_last_row()?,
-            );
-            let proposal = self.engine.propose_chained(
-                &values,
+            let position = PROMPT_TOKENS.len() + committed.len();
+            let guaranteed_token = i64::from(pass.get("logits").unwrap().argmax_last_row()?);
+            let block = self.engine.verify_chained_block(
+                pass,
                 ChainedProposalOptions {
-                    seed_token: *context.last().expect("context is non-empty"),
-                    guaranteed_token: guaranteed,
+                    seed_token,
+                    guaranteed_token,
                     width,
                 },
+                suffix_request(width, position)?,
+                predictions,
             )?;
-            tally.proposed += proposal.tokens.len();
-            tally.proposer_invocations += proposal.proposer_invocations;
-
-            // Verify the whole block in one pass on top of the committed prefix.
-            let mut block_context = context.clone();
-            block_context.extend_from_slice(&proposal.tokens);
-            let verified = self.engine.run_pipeline_retained(verification_request(
-                &block_context,
-                0,
-                self.geometry,
-            )?)?;
-            let target_tokens =
-                block_aligned_predictions(&verified, context.len(), proposal.tokens.len())?;
-            let acceptance = self
-                .engine
-                .accept_chained_proposal(&proposal, &target_tokens)?;
-            tally.accepted += acceptance.materialized().len();
-            if acceptance.requires_rollback() {
+            tally.proposed += block.proposal().tokens.len();
+            tally.proposer_invocations += block.proposal().proposer_invocations;
+            let decision = block.decision();
+            tally.accepted += decision.materialized().len();
+            if decision.requires_rollback() {
                 tally.rejections += 1;
-                let mut state = self.engine.speculative_rollback_state(verified)?;
-                let length = context.len() + acceptance.materialized().len();
-                self.engine.rollback_speculative_state(&mut state, length)?;
-                for (cell, value) in &state {
-                    assert_eq!(
-                        value.shape()[2] as usize,
-                        length,
-                        "state cell '{cell}' was not rolled back"
-                    );
-                }
-                tally.rolled_back_cells += state.len();
+                tally.rolled_back_cells += self
+                    .engine
+                    .speculative_contract()
+                    .unwrap()
+                    .rollback_state
+                    .len();
             } else {
                 tally.full_accepts += 1;
             }
-            committed.extend_from_slice(acceptance.committed());
+            committed.extend_from_slice(decision.committed());
+            if committed.len() >= budget {
+                break;
+            }
+            seed_token = decision.pending_token();
+            assert_eq!(
+                block.materialized_len(),
+                PROMPT_TOKENS.len() + committed.len() - 1
+            );
+            let request = suffix_request(1, block.materialized_len())?;
+            pass = self.engine.resume_chained_block(block, request)?;
+            assert_eq!(pass.get("logits").unwrap().shape()[1], 1);
         }
         committed.truncate(budget);
         Ok((committed, tally))
@@ -390,6 +365,12 @@ pub fn block_aligned_predictions(
     context_len: usize,
     block_len: usize,
 ) -> anyhow::Result<Vec<i64>> {
+    let predictions = predictions(values)?;
+    let start = context_len - 1;
+    Ok(predictions[start..start + block_len + 1].to_vec())
+}
+
+pub fn predictions(values: &RetainedWorkflowPass) -> anyhow::Result<Vec<i64>> {
     let logits = values.get("logits").expect("emitted target logits");
     let vocab = *logits.shape().last().expect("logits have a vocab axis") as usize;
     let data = logits
@@ -407,8 +388,7 @@ pub fn block_aligned_predictions(
             best as i64
         })
         .collect::<Vec<_>>();
-    let start = context_len - 1;
-    Ok(predictions[start..start + block_len + 1].to_vec())
+    Ok(predictions)
 }
 
 /// Plain greedy decoding of `budget` tokens from the fixture's own target map.

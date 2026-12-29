@@ -1065,6 +1065,39 @@ impl Engine {
         self.workflow_runtime().propose_chained(run, options)
     }
 
+    /// Verify just the proposal against a retained single-row dense prefix.
+    /// Supply the mask, positions and other application inputs for the block.
+    /// Leave the prompt and history inputs to the engine. Select one target
+    /// prediction per proposal input in order. The guaranteed token was
+    /// already selected from the preceding pass.
+    ///
+    /// This consumes the private prefix even on failure. Use anonymous
+    /// invocations with no adapter changes, external effects or overrides.
+    pub fn verify_chained_block(
+        &mut self,
+        prefix: RetainedWorkflowPass,
+        options: crate::pipeline::speculative::ChainedProposalOptions,
+        request: PipelineGenerateRequest,
+        select: impl FnOnce(&RetainedWorkflowPass) -> anyhow::Result<Vec<i64>>,
+    ) -> anyhow::Result<crate::pipeline::speculative::VerifiedChainedBlock> {
+        let request = self.apply_pipeline_request_defaults(request)?;
+        self.workflow_runtime_mut()
+            .verify_chained_block(prefix, options, request, select)
+    }
+
+    /// Consume a verified block and evaluate its pending prediction once.
+    /// Bind one position at the block's materialized length and provide its
+    /// auxiliary inputs. Use the returned pass to draft the next block.
+    pub fn resume_chained_block(
+        &mut self,
+        block: crate::pipeline::speculative::VerifiedChainedBlock,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<RetainedWorkflowPass> {
+        let request = self.apply_pipeline_request_defaults(request)?;
+        self.workflow_runtime_mut()
+            .resume_chained_block(block, request)
+    }
+
     pub fn accept_chained_proposal(
         &self,
         proposal: &crate::pipeline::speculative::ChainedProposal,

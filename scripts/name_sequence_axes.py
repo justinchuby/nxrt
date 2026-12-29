@@ -76,9 +76,7 @@ CACHE_AXES: dict[str, tuple[int, str]] = {
 #
 # Deliberately scoped to `components.<borrower>.ports` and applied nowhere else.
 # The narrowing decision reads the *component port* contract, and the two
-# namespaces are independent -- the repository's own canonical
-# `gemma4_chained` fixture declares `request.shared_kv...` as `sequence` while
-# the assistant's port declares `kv_sequence`. Applying an unqualified
+# namespaces are independent. Applying an unqualified
 # `attention_mask` rule at workflow-input scope would also rename the target's
 # mask, which is a different extent again.
 BORROWED_AXES: dict[str, tuple[int, str]] = {

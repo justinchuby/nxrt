@@ -322,7 +322,18 @@ that constructs and runs a canonical workflow.
   caller's pass intact for retry. Retained windows and recurrent state need
   an exact recovery mechanism from their owner.
 
-  Two interpreter facts had to become explicit for this to work:
+  [Suffix verification](../STATEFUL_INFERENCE.md#verify-only-new-tokens)
+  reuses that recovery contract for anonymous dense histories. The engine
+  resolves the target prompt and seed bindings from the plan, verifies the
+  block against the retained prefix, and checks the actual append length of
+  every layer. The application supplies auxiliary inputs and selects the
+  target predictions. The worker seals the recovered KV and pending token
+  together in a single-use `VerifiedChainedBlock`. Resume consumes that
+  block on the same worker. Both passes validate their output journals
+  privately so rejected rows cannot reach the public queue. Named sessions
+  and opaque slots retain their own transaction boundaries.
+
+  The interpreter also preserves these invariants:
   * [`Engine::run_pipeline_retained`](../STATEFUL_INFERENCE.md#use-one-retained-pass-for-drafting-and-recovery)
     seals the SSA bindings with the executing worker's identity. Drafting
     borrows the pass. Recovery consumes the verification pass and moves its
