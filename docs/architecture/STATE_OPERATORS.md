@@ -7843,12 +7843,21 @@ allocators that require an exact port size. The original shape keeps using
 the original table. Every dispatch compares the table with the current
 placement, including after another reader moved or evicted pages.
 
-For a sparse read, compile fewer columns and supply a full chronological
-Boolean padding row. When ordinary projection exceeds capacity, the reader
-can skip whole hidden pages if every query uses the same mask across all
-heads, with no causal or relative window. It keeps the original order
-and holes inside each retained page. A different mask, missing proof or
-too many visible pages can require a wider table. Keep the complete
+For a sparse read, compile fewer columns and pass the original Boolean
+mask or FP32 additive bias in chronological order. If ordinary placement
+cannot fit, the reader can skip a page only when **every** reader, head
+and query row excludes all its live keys. Boolean false and additive
+negative infinity exclude a key. Finite biases, NaNs and positive infinity
+never prove exclusion. Each reader keeps its own valid prefix, mask and
+scores. Shared mask inputs need only the longest live prefix for page
+selection. The reader scans the stored rows without broadcasting them
+into a dense matrix, and gathers scores by original key position.
+
+This optimization requires a read-only region with full key-axis masks
+and no causal, window or position-dependent rules. A different mask,
+missing proof or too many visible pages can require a wider table.
+See [per-head and per-query bias at 32K](../validation/state-kv/README.md#fit-a-sparse-additive-bias-in-two-pages).
+Keep the complete
 verifier available and use its own inputs. See the
 [sparse and full example](../validation/state-kv/README.md#share-pages-between-sparse-and-full-reads).
 

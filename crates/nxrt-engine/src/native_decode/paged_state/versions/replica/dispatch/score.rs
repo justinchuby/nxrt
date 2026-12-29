@@ -6,11 +6,68 @@ use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     DataType,
     state::{
-        KvAlignment, KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule, KvQueryRow,
-        KvReaderOptions, KvRowMask, KvRowRegion, KvScore, KvScoreKind, KvScoreRows, KvVisibility,
+        BoundKvRows, KvAlignment, KvAttentionOptions, KvIndexRule, KvMaskKeys, KvPositionRule,
+        KvQueryRow, KvReaderOptions, KvRowMask, KvRowRegion, KvScore, KvScoreKind, KvScoreRows,
+        KvVisibility,
     },
 };
 use std::{num::NonZeroUsize, ops::Range};
+
+// Inspect score operands only after ordinary placement runs out of space.
+// A missing page changes distances and alignment. Require position-independent
+// reads, then keep the union across all stored head and query rows. A broadcast
+// axis costs one scan, without building a dense mask or a page bitmap.
+pub(super) fn visible_pages(
+    row: &BoundKvRows<'_>,
+    end: usize,
+    page: usize,
+) -> Option<impl Iterator<Item = Range<usize>>> {
+    let region = row.region();
+    let mut readers = row.queries();
+    let length = row.read_len();
+    if region.appends() {
+        return None;
+    }
+    for q in readers {
+        let KvScore::Mask(KvRowMask::Boolean(shape, _) | KvRowMask::Additive(shape, _)) = q.score
+        else {
+            return None;
+        };
+        if shape[3] != length || q.options.visibility != KvVisibility::default() {
+            return None;
+        }
+    }
+    // The same score binding with different live lengths is covered by
+    // the longest prefix. Keep the physical stride for every stored row.
+    if readers.len() > 1 && identical(region.reader_score_sources()) {
+        readers = std::slice::from_ref(readers.iter().max_by_key(|q| q.valid_keys)?);
+    }
+    Some((0..end).step_by(page).filter_map(move |start| {
+        let stop = end.min(start + page);
+        readers
+            .iter()
+            .any(|q| {
+                let limit = stop.min(q.valid_keys);
+                if start >= limit {
+                    return false;
+                }
+                match q.score {
+                    KvScore::Mask(KvRowMask::Boolean(_, data)) => data
+                        .chunks_exact(length)
+                        .any(|mask| mask[start..limit].contains(&1)),
+                    KvScore::Mask(KvRowMask::Additive(_, data)) => {
+                        data.chunks_exact(length).any(|mask| {
+                            mask[start..limit]
+                                .iter()
+                                .any(|&bias| bias != f32::NEG_INFINITY)
+                        })
+                    }
+                    _ => unreachable!("checked explicit score masks"),
+                }
+            })
+            .then_some(start..stop)
+    }))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Policy {

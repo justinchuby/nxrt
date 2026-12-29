@@ -399,6 +399,168 @@ fn paired_bank(
 }
 
 #[test]
+fn compact_shared_bias_uses_the_longest_live_prefix() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=48 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let layout = ReplicaLayout {
+        blocks: 2,
+        blocks_per_sequence: 2,
+        queries: 2,
+        batch: 1,
+    };
+    let region = paired_bank(48, false, DataType::Float32, |_, read| {
+        read.attributes.clear()
+    });
+    let mut reader = boundary_reader(&store, None, layout, region, 4096)?;
+    let mut bias = [f32::NEG_INFINITY; 48];
+    bias[1] = 0.;
+    bias[32] = 0.;
+    let rows = [("q", &[0.; 8][..])];
+    for (a, b, first, second) in [
+        (33i64, 2i64, 17.5, 2.),
+        (0, 48, 0., 17.5),
+        (32, 48, 2., 17.5),
+    ] {
+        let masks = [
+            ("keep", KvRowMask::Additive([1, 1, 1, 48], &bias)),
+            ("a", KvRowMask::ValidLength(&a.to_le_bytes())),
+            ("b", KvRowMask::ValidLength(&b.to_le_bytes())),
+        ];
+        let (out, _) = reader.read(&[(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )])?;
+        assert_eq!(out.contexts[0][0], [first, -first].repeat(4));
+        assert_eq!(out.contexts[0][1], [second, -second].repeat(4));
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_pages_cover_all_masks_heads_and_queries() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for i in 1..=49 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let pin = head.pin()?;
+    let plan = || -> anyhow::Result<_> {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [k, v] = ["k", "v"]
+            .map(|name| g.create_named_value(name, DataType::Float32, static_shape([1, 1, 49, 2])));
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 2, 2, 2]));
+        g.set_inputs(vec![k, v, q]);
+        for (name, dtype) in [("keep", DataType::Bool), ("bias", DataType::Float32)] {
+            let mask = g.create_named_value(name, dtype, static_shape([1, 2, 2, 49]));
+            g.add_input(mask);
+            let out = g.create_named_value(
+                format!("{name}_out"),
+                DataType::Float32,
+                static_shape([1, 2, 2, 2]),
+            );
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), Some(k), Some(v), Some(mask)],
+                vec![out],
+            ));
+            g.add_output(out);
+        }
+        let graph = nxrt_ir::state::RecognizedKvGraph::new(
+            g,
+            &[nxrt_ir::state::KvBinding {
+                past: [k, v],
+                present: None,
+                capacity: 49.try_into()?,
+            }],
+        )
+        .map_err(anyhow::Error::msg)?;
+        let mut regions = graph.partition_kv_rows().unwrap().regions;
+        assert_eq!(regions.len(), 1);
+        Ok(regions.pop().unwrap().0)
+    };
+    let layout = |pages| ReplicaLayout {
+        blocks: pages,
+        blocks_per_sequence: pages,
+        batch: 1,
+        queries: 2,
+    };
+    let mut reference = boundary_reader(&store, None, layout(4), plan()?, 8192)?;
+    let mut narrow = boundary_reader(&store, None, layout(2), plan()?, 8192)?;
+    let rows = [("q", &[0.; 8][..])];
+    let mut keep = [0; 4 * 49];
+    let mut bias = [f32::NEG_INFINITY; 4 * 49];
+    // The final Boolean row alone needs the tail. Only the additive reader
+    // needs the first page. The other rows must stay fully masked.
+    keep[3 * 49 + 48] = 1;
+    bias[49] = -10000.;
+    bias[2 * 49 + 15] = 0.;
+    let shape = [1, 2, 2, 49];
+    for pass in 0..3 {
+        if pass == 1 {
+            bias[2 * 49 + 48] = 3f32.ln();
+        } else if pass == 2 {
+            bias.fill(f32::NEG_INFINITY);
+            keep.fill(0);
+        }
+        let masks = [
+            ("keep", KvRowMask::Boolean(shape, &keep)),
+            ("bias", KvRowMask::Additive(shape, &bias)),
+        ];
+        let batch = [(
+            pin.get(),
+            KvRowInputs {
+                rows: &rows,
+                masks: &masks,
+            },
+        )];
+        let (out, writes) = narrow.read(&batch)?;
+        let expected = reference.read(&batch)?.0.contexts;
+        for (context, full) in out.contexts[0].iter().zip(&expected[0]) {
+            assert_eq!(context.len(), full.len());
+            for (&a, &b) in context.iter().zip(full) {
+                assert!((a - b).abs() < 1e-5, "projected {a}, full {b}");
+            }
+        }
+        if pass == 0 {
+            assert_eq!(writes.kv_bytes, 17 * 16);
+            assert_eq!(out.contexts[0][0], [0., 0., 0., 0., 0., 0., 49., -49.]);
+            assert_eq!(out.contexts[0][1], [0., 0., 1., -1., 16., -16., 0., 0.]);
+            for live in [f32::MIN, f32::INFINITY, f32::NAN] {
+                let mut extra = bias;
+                extra[16] = live;
+                let over = [masks[0], ("bias", KvRowMask::Additive(shape, &extra))];
+                let err = narrow
+                    .read(&[(
+                        pin.get(),
+                        KvRowInputs {
+                            rows: &rows,
+                            masks: &over,
+                        },
+                    )])
+                    .unwrap_err();
+                assert!(err.to_string().contains("blocks_per_sequence"), "{err:#}");
+            }
+            assert_eq!(narrow.read(&batch)?.1, ReplicaWrites::default());
+        } else if pass == 1 {
+            assert!((out.contexts[0][1][4] - 40.75).abs() < 1e-5);
+            assert_eq!(writes.kv_bytes, 0);
+        } else {
+            assert!(out.contexts[0].iter().flatten().all(|&x| x == 0.));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_origins_preserve_independent_windows_over_the_same_query_and_mask() -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let head = store.start()?;

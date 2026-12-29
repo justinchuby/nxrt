@@ -1139,10 +1139,10 @@ impl Projection {
         let required = tail.offset + (tail.end - tail.start);
         self.spans.truncate(base + last + 1);
         if (compact || required > capacity)
-            && let Some(keep) = Self::padding(row)
+            && let Some(visible) = score::visible_pages(row, end, page)
         {
             ensure!(
-                self.fit_padding(&keep[..end], base, page, capacity),
+                self.fit_pages(visible, base, page, capacity),
                 "paged query {index} needs more than {} visible pages, increase blocks_per_sequence",
                 layout.blocks_per_sequence
             );
@@ -1157,46 +1157,23 @@ impl Projection {
         Ok(())
     }
 
-    // Only inspect mask bytes when the ordinary projection cannot fit.
-    // Dropping a column changes distances and query alignment. Every
-    // reader must be position independent and exclude the entire page.
-    fn padding<'a>(row: &BoundKvRows<'a>) -> Option<&'a [u8]> {
-        let region = row.region();
-        if region.appends() || !identical(region.reader_score_sources()) {
-            return None;
-        }
-        let mut shared = None;
-        for q in row.queries() {
-            let KvScore::Mask(KvRowMask::Boolean([1, 1, 1, width], keep)) = q.score else {
-                return None;
-            };
-            if width != row.read_len() || q.options.visibility != Default::default() {
-                return None;
-            }
-            shared = Some(keep);
-        }
-        shared
-    }
-
-    fn fit_padding(&mut self, keep: &[u8], base: usize, page: usize, capacity: usize) -> bool {
+    fn fit_pages(
+        &mut self,
+        visible: impl Iterator<Item = Range<usize>>,
+        base: usize,
+        page: usize,
+        capacity: usize,
+    ) -> bool {
         self.spans.truncate(base);
         let mut offset = 0;
-        for (i, visible) in keep.chunks(page).enumerate() {
-            if !visible.contains(&1) {
-                continue;
-            }
+        for Range { start, end } in visible {
             if offset == capacity {
                 return false;
             }
-            let start = i * page;
             if let Some(last) = self.spans[base..].last_mut().filter(|s| s.end == start) {
-                last.end += visible.len();
+                last.end = end;
             } else {
-                self.spans.push(PageSpan {
-                    start,
-                    end: start + visible.len(),
-                    offset,
-                });
+                self.spans.push(PageSpan { start, end, offset });
             }
             offset += page;
         }

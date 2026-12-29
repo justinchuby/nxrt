@@ -3121,6 +3121,49 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=mixed_reads_fit_ --test_output=all --nocache_test_results
 ```
 
+#### Fit a sparse additive bias in two pages
+
+For a read-only graph with FP32 input `bias` of shape `[1, 2, 3, 32768]`,
+keep the original chronological key axis. Each of two heads has three
+query rows. Suppose the application restricts these rows to the first
+and last 16-key pages. Use a narrow reader for that case.
+
+```rust
+let layout = ReplicaLayout { batch: 1, queries: 3, blocks: 2, blocks_per_sequence: 2 };
+let mut reader = store.compile_bound_rows(layout, region, builder, 1392, false)?;
+let masks = [("bias", KvRowMask::Additive([1, 2, 3, 32768], &bias))];
+let rows = [("q", &[0.; 12][..])];
+let (out, writes) = reader.read(&[(pin.get(), KvRowInputs { rows: &rows, masks: &masks })])?;
+```
+
+Use the model's actual bias values. Only `f32::NEG_INFINITY` excludes a
+key. A row containing a single finite value of `-10000.` still needs that
+key. The reader takes the union across readers, heads and query rows.
+If it spans three pages, retry with a wider table before consuming any
+output. Keep a full reader for unrestricted verification.
+
+The [32K CPU fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+uses one KV head, key and value widths of two, and FP32 storage.
+The 1,392-byte binding budget covers two pages and their table (520),
+the projected bias (768), one length (8), Q and context (96).
+On the first call only the last key is visible. The narrow reader uploads
+768 bias bytes, versus 786,432 for the full table. The next call also
+needs key zero and writes one new KV page (256 bytes). An identical
+third call writes no KV or bias bytes. Both readers return the same
+contexts. These counts exclude the caller's original bias, the CPU scan
+to identify hidden pages and provider workspace.
+
+The standard ONNX tests cover distinct Boolean and FP32 masks, a shared
+bias with unequal valid lengths and a changed mask that exceeds the grant.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=two_slots_span_a_32k_boundary --test_arg=compact_shared_bias_ \
+  --test_arg=compact_pages_cover_ --test_arg=mixed_reads_fit_ \
+  --test_output=all --nocache_test_results
+```
+
 #### Sparse ranges across layers
 
 In the 33-row CPU fixture, the second layer holds two FP32 key and three
