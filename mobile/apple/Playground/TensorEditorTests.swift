@@ -4,6 +4,25 @@ import NXRT
 import XCTest
 
 final class TensorEditorTests: XCTestCase {
+  func testContextGrowth() async throws {
+    let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "attention", withExtension: "onnx.textproto"))
+    let signature = try await Session.inspect(url).signature
+    let past = try XCTUnwrap(signature.inputs.first { $0.name == "pk" }?.shape?[2])
+    let names: Set<String> = ["pk", "pv"]
+    let growth = try signature.inputPayloadChange(names: names, from: [past: 0], to: [past: 131072])
+    XCTAssertEqual(growth.before.inputBytes, 0)
+    XCTAssertEqual(growth.after.inputBytes, 2097152)
+    XCTAssertEqual(growth.deltaBytes, 2097152)
+    let shrink = try signature.inputPayloadChange(names: names, from: [past: 16], to: [past: 8])
+    XCTAssertEqual(shrink.deltaBytes, -128)
+    let unknown = try signature.inputPayloadChange(names: names, from: [:], to: [past: Int64.max])
+    XCTAssertEqual(unknown.before.inputs.first?.unknown, .dimension)
+    XCTAssertEqual(unknown.after.inputs.first?.unknown, .overflow)
+    XCTAssertNil(unknown.deltaBytes)
+    XCTAssertThrowsError(try signature.inputPayloadChange(names: [], from: [:], to: [:]))
+    XCTAssertThrowsError(try signature.inputPayloadChange(names: ["pk", "absent"], from: [:], to: [:]))
+  }
+
   func testImageInput() async throws {
     let photo = try await Photo.load(nil)
     let tensor = try await photo.normalized(admission: HostAdmission(limit: 1))

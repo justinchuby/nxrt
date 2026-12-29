@@ -175,6 +175,10 @@ class PlaygroundTest {
         assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
         ui.onNodeWithText("Download TinyStories").performScrollTo().performClick()
         waitForText("Generate story", 90000)
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("95 rows · 389120 B", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
         ui.onNodeWithText("Generate story").performScrollTo().performClick()
         ui.waitUntil(45000) {
             ui.onAllNodes(hasText("Once upon a time, there was a little girl", substring = true))
@@ -184,6 +188,8 @@ class PlaygroundTest {
             ui.onAllNodesWithText("Prefill run", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("Token gap median", substring = true).assertExists()
+        ui.onNodeWithText("KV estimate · 35 rows · 143360 B", substring = true).assertExists()
+        ui.onNodeWithText("Returned KV · 143360 B", substring = true).assertExists()
         removeExample("Download TinyStories")
     }
 

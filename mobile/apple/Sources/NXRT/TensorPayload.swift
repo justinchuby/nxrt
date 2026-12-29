@@ -72,3 +72,34 @@ extension ModelSignature {
       outputs: outputs.map { TensorPayload.measure($0, sizes) })
   }
 }
+
+/// Logical bytes of selected inputs under two explicit shape bindings.
+/// Each tensor is packed independently. This excludes allocator and provider overhead.
+public struct InputPayloadChange: Sendable {
+  public let before: TensorPayload
+  public let after: TensorPayload
+
+  /// Signed difference. A missing total on either side leaves the change unknown.
+  public var deltaBytes: Int64? {
+    guard let first = before.inputBytes, let last = after.inputBytes else { return nil }
+    return last - first
+  }
+}
+
+extension ModelSignature {
+  /// Compare the same named feeds without counting unrelated inputs or outputs.
+  /// Selecting an initializer explicitly includes it. No tensor storage is allocated.
+  public func inputPayloadChange(
+    names: Set<String>, from: [Int64: Int64], to: [Int64: Int64]
+  ) throws -> InputPayloadChange {
+    guard !names.isEmpty else { throw NXRTError("Select at least one input to compare.") }
+    let selected = inputs.filter { names.contains($0.name) }
+    if let missing = names.subtracting(selected.map(\.name)).sorted().first {
+      throw NXRTError("Unknown input '\(missing)'. Select names from this model signature.")
+    }
+    let feeds = ModelSignature(inputs: selected, outputs: [])
+    return try InputPayloadChange(
+      before: feeds.tensorPayload(sizes: from, includeInitializers: true),
+      after: feeds.tensorPayload(sizes: to, includeInitializers: true))
+  }
+}

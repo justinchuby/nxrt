@@ -83,6 +83,7 @@ struct StreamTiming {
   private(set) var arrivals: [Double] = []
   private(set) var firstText: Double?
   var prefillRate: Double?
+  var cacheSummary: String?
 
   mutating func record(at seconds: Double, hasText: Bool) {
     arrivals.append(seconds)
@@ -103,6 +104,7 @@ struct StreamTiming {
       "After first \(speed(rate))",
     ]
     if let prefillRate { lines.append("Prefill run \(speed(prefillRate))") }
+    if let cacheSummary { lines.append(cacheSummary) }
     let gaps = zip(arrivals.dropFirst(), arrivals).map { $0 - $1 }.sorted()
     if !gaps.isEmpty {
       let median = (gaps[(gaps.count - 1) / 2] + gaps[gaps.count / 2]) / 2

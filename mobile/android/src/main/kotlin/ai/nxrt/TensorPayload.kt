@@ -62,3 +62,28 @@ fun ModelSignature.tensorPayload(sizes: Map<Long, Long> = emptyMap(), includeIni
     return TensorPayload(inputs.filter { includeInitializers || it.hasInitializer != true }.map { it.measure(sizes) },
         outputs.map { it.measure(sizes) })
 }
+
+/** Logical bytes of selected inputs under two explicit shape bindings.
+ * Each tensor is packed independently. This excludes allocator and provider overhead. */
+class InputPayloadChange internal constructor(val before: TensorPayload, val after: TensorPayload) {
+    /** Signed difference. A missing total on either side leaves the change unknown. */
+    val deltaBytes: Long? get() {
+        val first = before.inputBytes ?: return null
+        val last = after.inputBytes ?: return null
+        return last - first
+    }
+}
+
+/** Compare the same named feeds without counting unrelated inputs or outputs.
+ * Selecting an initializer explicitly includes it. No tensor storage is allocated. */
+fun ModelSignature.inputPayloadChange(
+    names: Set<String>, from: Map<Long, Long>, to: Map<Long, Long>
+): InputPayloadChange {
+    require(names.isNotEmpty()) { "Select at least one input to compare." }
+    val selected = inputs.filter { it.name in names }
+    val missing = (names - selected.map { it.name }.toSet()).minOrNull()
+    require(missing == null) { "Unknown input '$missing'. Select names from this model signature." }
+    val feeds = ModelSignature(selected, emptyList())
+    return InputPayloadChange(feeds.tensorPayload(from, includeInitializers = true),
+        feeds.tensorPayload(to, includeInitializers = true))
+}
