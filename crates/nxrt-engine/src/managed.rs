@@ -26,7 +26,7 @@ pub use workflow::{
     ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
     ProvisionalTensor, SlotScope, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff,
-    WorkflowPlacement,
+    WorkflowPlacement, WorkflowSlotPin,
 };
 
 /// Logical payloads for one source group of opaque slots. Each slot counts

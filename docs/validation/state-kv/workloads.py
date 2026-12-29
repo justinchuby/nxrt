@@ -376,6 +376,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",
         "invoke::slots::workflow::package::generation::live_slot_storage_counts_only_selected_branches_and_backing",
+        "invoke::slots::workflow::package::generation::slot_retention_counts_pinned_backing_after_the_writer_closes",
         "invoke::slots::workflow::package::generation::generation_storage_policy_follows_live_branches",
         "invoke::slots::workflow::package::generation::generation_storage_policy_rejects_invalid_pages_at_load",
         "invoke::slots::workflow::package::generation::generation_binds_governed_kv_and_prepared_components",

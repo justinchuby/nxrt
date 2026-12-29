@@ -341,6 +341,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
 | Compare the same checkpoint on several workers | [Estimate restore storage](#estimate-storage-before-restoring) |
 | Keep selected KV slots across an in-process reload | [Migratable slots](#reuse-kv-across-a-worker-reload) |
 | Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
+| Budget for pinned checkpoints after closing a session | [Measure extra storage](#how-much-storage-do-checkpoints-add) |
 | Check how much state forks still share | [Live storage](#measure-live-storage-across-branches) |
 | Start independent branches after closing the original tensor session | [Fork a saved turn](#fork-a-saved-turn-without-the-source-worker) |
 | Compare storage choices before the next tensor turn | [Workflow placement](#compare-storage-before-moving-a-tensor-workflow) |
@@ -1027,6 +1028,69 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=live_slot_storage_counts --test_arg=immutable_segments_cross \
   --test_arg=live_resume_shares --test_arg=live_storage_deduplicates \
+  --test_output=all --nocache_test_results
+```
+
+#### How much storage do checkpoints add?
+
+A checkpoint can keep old KV pages or recurrent fields alive after its
+source advances or closes. Measure the live sessions and saved turns
+together. Adding their separate totals would count shared backing twice.
+
+For a managed generation package, pin a committed version with
+`let saved = engine.checkpoint_session_at_version(&version)?;`. Call
+this helper on the same engine after advancing a branch. Pass only
+open sessions in `live`. Pass `&[]` to measure the checkpoint alone.
+
+```rust
+use nxrt_engine::{Engine, SessionCheckpoint, managed::{SlotScope, WorkflowSlotPin}};
+
+pub fn checkpoint_cost(
+    engine: &Engine,
+    live: &[&str],
+    saved: &SessionCheckpoint,
+) -> anyhow::Result<u64> {
+    let usage = engine.workflow_slot_retention(
+        live, &[WorkflowSlotPin::Session(saved)], SlotScope::All,
+    )?;
+    println!("live {} B, including saved turn {} B",
+             usage.live.unique_bytes, usage.combined.unique_bytes);
+    Ok(usage.additional_bytes())
+}
+```
+
+`additional_bytes()` and `additional_units()` count backing reachable
+through the selected pins alone relative to the live set. If a 96 B
+checkpoint still shares 64 B with a running branch, it adds 32 B.
+Dropping it may free less. Other owners outside the query can still
+hold those pages, and a pool may keep them for reuse.
+
+- For a pin from `checkpoint_workflow_session`, use
+  `WorkflowSlotPin::Workflow(&saved)`. Pass a cloned session pin only
+  once. Two separate captures count as two references even when they
+  share all their storage. A foreign engine or an uninitialized frame
+  cannot supply a committed slot.
+- For a tensor workflow, use
+  `ManagedWorkflowState::slot_retention(&[&branch], &[&saved], SlotScope::All)?`.
+  Supply checkpoints from `program.checkpoint(&state)?` or `into_checkpoint()`.
+  Each reference participates, including a saved turn on an earlier load.
+- During [a staged workflow](AUTHORING_GUIDE.md#retain-a-worker-only-where-you-might-rewind),
+  `attempt.slot_retention(SlotScope::All)?` compares the parent and latest
+  worker with the union including intermediate recovery points.
+- For raw values use `StateStorageUsage::measure_retention([&current], [&saved])?`
+  from `nxrt_session::state`. These queries cover opaque slot payloads.
+  Budget separately for output records, interpreter tables and execution
+  workspace. They never export rows or grant permission to restore.
+
+Run the [CPU examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+with ORT unavailable. Expect seven passes.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=slot_retention_counts --test_arg=live_slot_storage_counts \
+  --test_arg=checkpoint_fork_shares --test_arg=sparse_workflow_ \
+  --test_arg=immutable_segments_cross --test_arg=live_storage_rejects_unknown \
   --test_output=all --nocache_test_results
 ```
 

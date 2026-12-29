@@ -1961,6 +1961,94 @@ fn managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated(
 }
 
 #[test]
+fn slot_retention_counts_pinned_backing_after_the_writer_closes() -> anyhow::Result<()> {
+    use nxrt_engine::managed::{
+        ManagedKvStorage::{Contiguous, Dense, Paged},
+        SlotScope::{All, Group, Slot},
+        WorkflowSlotPin::{Session, Workflow},
+    };
+    let temp = tempfile::tempdir()?;
+    let package = handoff_package(temp.path())?;
+    for storage in [Dense, Paged, Contiguous] {
+        let mut engine = handoff_engine(&package, storage, 32, None)?;
+        let parent = engine.create_session()?;
+        let name = parent.to_string();
+        let empty = engine.checkpoint_workflow_session(&name)?;
+        let err = engine
+            .workflow_slot_retention(&[], &[Workflow(&empty)], All)
+            .unwrap_err();
+        assert!(err.to_string().contains("no committed slots"), "{err:#}");
+        engine.generate_in_session(parent, input("x").request)?;
+        let stamp = engine.session_version(parent)?;
+        let base = engine.checkpoint_session_at_version(&stamp)?;
+        let clone = base.clone();
+        let err = engine
+            .workflow_slot_retention(&[], &[Session(&base), Session(&clone)], All)
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate checkpoint"), "{err:#}");
+        let shared = engine.workflow_slot_retention(&[&name], &[Session(&base)], All)?;
+        assert_eq!(shared.additional_bytes(), 0);
+        assert_eq!(shared.additional_units(), 0);
+        assert_eq!(shared.combined.shared_bytes, shared.live.unique_bytes);
+        let child = base.fork(&mut engine)?;
+        engine.generate_in_session(parent, input("x").request)?;
+        engine.generate_in_session(child, input("x").request)?;
+        let child_name = child.to_string();
+        let local = engine.checkpoint_workflow_session(&child_name)?;
+        let child_version = engine.session_version(child)?;
+        let tip = engine.checkpoint_session_at_version(&child_version)?;
+        let scope = Slot("left");
+        let both = engine.workflow_slot_storage(&[&name, &child_name], scope)?;
+        let only_child = engine.workflow_slot_storage(&[&child_name], scope)?;
+        let only_parent = engine.workflow_slot_storage(&[&name], scope)?;
+        engine.close_session(child)?;
+        let report =
+            engine.workflow_slot_retention(&[&name], &[Session(&tip)], Group("history"))?;
+        assert_eq!(report.live, only_parent);
+        assert_eq!(report.combined, both);
+        assert_eq!(
+            report.additional_bytes(),
+            only_child.unique_bytes - both.shared_bytes
+        );
+        assert_eq!(
+            report.additional_units(),
+            only_child.unique_units - both.shared_units
+        );
+        assert!(report.additional_bytes() > 0);
+        // Distinct pins of the same worker count as two references but
+        // neither adds a second physical copy of any page or live split.
+        let saved = [Workflow(&local), Session(&tip)];
+        let union = engine.workflow_slot_retention(&[&name], &saved, All)?;
+        assert_eq!(union.additional_bytes(), report.additional_bytes());
+        assert_eq!(union.combined.cow_bytes, both.cow_bytes);
+        assert_eq!(
+            union.combined.referenced_bytes,
+            both.referenced_bytes + only_child.referenced_bytes
+        );
+        let alone = engine.workflow_slot_retention(&[], &saved, scope)?;
+        assert_eq!(alone.live.unique_bytes, 0);
+        assert_eq!(alone.additional_bytes(), only_child.unique_bytes);
+        assert_eq!(alone.combined.shared_bytes, only_child.unique_bytes);
+        let other = handoff_engine(&package, storage, 32, None)?;
+        for pin in saved {
+            let err = other.workflow_slot_retention(&[], &[pin], All).unwrap_err();
+            assert!(
+                err.to_string().contains("different plan or worker"),
+                "{err:#}"
+            );
+        }
+        let resumed = tip.fork(&mut engine)?;
+        assert_eq!(
+            engine.workflow_slot_storage(&[&resumed.to_string()], scope)?,
+            only_child
+        );
+        engine.close_session(resumed)?;
+        engine.close_session(parent)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn live_slot_storage_counts_only_selected_branches_and_backing() -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage::{Contiguous, Dense, Paged};
     use nxrt_engine::managed::SlotScope::{All, Group, Slot};

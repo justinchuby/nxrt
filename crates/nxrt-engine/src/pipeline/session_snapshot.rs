@@ -149,7 +149,7 @@ impl WorkflowRuntime {
         self.copy_session_snapshot(&checkpoint.snapshot)
     }
 
-    fn require_local_checkpoint(
+    pub(super) fn require_local_checkpoint(
         &self,
         checkpoint: &super::WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {

@@ -25,6 +25,32 @@ pub struct StateStorageUsage {
     pub cow_bytes: u64,
 }
 
+/// Compare the live selection with the union of live and saved references.
+/// Outside owners may retain any of these units after the selection drops.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateStorageRetention {
+    /// The first set of references alone.
+    pub live: StateStorageUsage,
+    /// Both sets of references together, including their shared storage.
+    pub combined: StateStorageUsage,
+}
+
+impl StateStorageRetention {
+    /// Backing reachable only through the additional references in this query.
+    pub fn additional_bytes(&self) -> u64 {
+        self.combined
+            .unique_bytes
+            .saturating_sub(self.live.unique_bytes)
+    }
+
+    /// Units reachable only through the additional references in this query.
+    pub fn additional_units(&self) -> usize {
+        self.combined
+            .unique_units
+            .saturating_sub(self.live.unique_units)
+    }
+}
+
 /// Describe one live allocation in a storage query. Use the same values
 /// for every alias, even when the pins expose different logical lengths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +80,18 @@ fn add(total: &mut u64, bytes: u64) -> Result<()> {
 }
 
 impl<'a> StateStorageUnits<'a> {
+    fn include(
+        &mut self,
+        values: impl IntoIterator<Item = &'a StateValue>,
+    ) -> Result<StateStorageUsage> {
+        for value in values {
+            add(&mut self.usage.logical_bytes, value.export_bytes()? as u64)?;
+            value.record_storage(self)?;
+        }
+        self.usage.unique_units = self.seen.len();
+        Ok(self.usage)
+    }
+
     /// Use the same live pool authority for every pin sharing its pages.
     /// Each index must name a stable unit with a fixed size for the borrow.
     /// Report each unit once per value. A dedicated bank can use index zero.
@@ -95,13 +133,20 @@ impl StateStorageUsage {
     /// Count every supplied reference, even when multiple branches still
     /// hold the identical snapshot. No persistent pins or payload exports.
     pub fn measure<'a>(values: impl IntoIterator<Item = &'a StateValue>) -> Result<Self> {
+        StateStorageUnits::default().include(values)
+    }
+
+    /// Visit each reference once, preserving backing identities across both
+    /// sets. Shared pages and banks contribute only once to the union.
+    pub fn measure_retention<'a>(
+        live: impl IntoIterator<Item = &'a StateValue>,
+        saved: impl IntoIterator<Item = &'a StateValue>,
+    ) -> Result<StateStorageRetention> {
         let mut units = StateStorageUnits::default();
-        for value in values {
-            add(&mut units.usage.logical_bytes, value.export_bytes()? as u64)?;
-            value.record_storage(&mut units)?;
-        }
-        units.usage.unique_units = units.seen.len();
-        Ok(units.usage)
+        Ok(StateStorageRetention {
+            live: units.include(live)?,
+            combined: units.include(saved)?,
+        })
     }
 
     /// Additional backing an independent copy of every reference would

@@ -370,6 +370,19 @@ impl crate::Engine {
         sessions: &[&str],
         scope: crate::managed::SlotScope<'_>,
     ) -> anyhow::Result<nxrt_session::state::StateStorageUsage> {
+        Ok(self.workflow_slot_retention(sessions, &[], scope)?.live)
+    }
+
+    /// Measure the union of selected live sessions and local checkpoints.
+    /// The source session may have advanced or closed. Supply a cloned pin
+    /// only once. Separate captures count as separate references.
+    pub fn workflow_slot_retention(
+        &self,
+        sessions: &[&str],
+        checkpoints: &[crate::managed::WorkflowSlotPin<'_>],
+        scope: crate::managed::SlotScope<'_>,
+    ) -> anyhow::Result<nxrt_session::state::StateStorageRetention> {
+        use crate::managed::WorkflowSlotPin;
         let runtime = self.workflow_runtime();
         let backend = runtime
             .backend
@@ -379,7 +392,7 @@ impl crate::Engine {
             .try_borrow()
             .context("wait for the active workflow turn to complete")?;
         let mut names = std::collections::HashSet::new();
-        scope.measure(sessions.iter().map(|&session| {
+        let live = sessions.iter().map(|&session| {
             anyhow::ensure!(
                 names.insert(session),
                 "duplicate session {session:?}, supply each session once when measuring {scope:?}"
@@ -388,7 +401,24 @@ impl crate::Engine {
                 format!("no committed history for session {session:?}, run a named turn first")
             })?;
             Ok((runtime, slots.as_ref()))
-        }))
+        });
+        let mut seen = std::collections::HashSet::new();
+        let saved = checkpoints.iter().enumerate().map(|(index, pin)| {
+            let cut = match *pin {
+                WorkflowSlotPin::Session(pin) => pin.workflow_pin()?,
+                WorkflowSlotPin::Workflow(cut) => cut,
+            };
+            runtime.require_local_checkpoint(cut)?;
+            anyhow::ensure!(
+                seen.insert(std::ptr::from_ref(cut)),
+                "duplicate checkpoint at index {index}, supply each pin only once"
+            );
+            let frame = cut.snapshot.managed.as_ref().context(
+                "checkpoint has no managed frame, select a checkpoint from a workflow with slot_groups"
+            )?;
+            Ok((runtime, backend.pinned_slots(frame)?))
+        });
+        scope.retention(live, saved)
     }
 
     /// Export independent Host copies from a committed, named workflow turn.

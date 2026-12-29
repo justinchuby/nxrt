@@ -235,8 +235,12 @@ fn live_storage_rejects_unknown_backing_without_exporting_rows() -> anyhow::Resu
     let opaque = KvOwner::with_store(8.try_into()?, counts.observe(pool));
     let unknown = bank(None, opaque, false)?.initial("bank", data(8, 0)?)?;
     assert_eq!(unknown.export_bytes()?, 192);
-    let err = StateStorageUsage::measure([&known, &unknown]).unwrap_err();
-    assert!(err.to_string().contains("record_storage"), "{err}");
+    for err in [
+        StateStorageUsage::measure([&known, &unknown]).unwrap_err(),
+        StateStorageUsage::measure_retention([&known], [&unknown]).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("record_storage"), "{err}");
+    }
     assert_eq!(counts.calls(), (1, 0, 0));
     assert_eq!(counts.reads(), 0);
     Ok(())

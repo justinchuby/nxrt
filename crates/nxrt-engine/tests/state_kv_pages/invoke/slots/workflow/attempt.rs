@@ -819,6 +819,12 @@ fn sparse_workflow_keeps_all_outputs_and_only_selected_workers() -> anyhow::Resu
                 .advance_replacing_tip(&mut p, step_inputs(Some(8.), 1)?)?;
             assert_eq!(attempt.turns(), 4);
             assert!(attempt.retained_turns().eq([two, four]));
+            // The two-row checkpoint shares the first pages with the
+            // four-row tip. Dense replacement keeps both older KV pairs.
+            let usage = attempt.slot_retention(nxrt_engine::managed::SlotScope::All)?;
+            assert_eq!(usage.live.logical_bytes, 128);
+            assert_eq!(usage.combined.logical_bytes, 192);
+            assert_eq!(usage.additional_bytes(), if pages == 0 { 64 } else { 0 });
             for (requested, expected) in [0, 0, 2, 2, 4, 4].into_iter().enumerate() {
                 assert_eq!(attempt.latest_retained_at_or_before(requested)?, expected);
             }
@@ -904,6 +910,11 @@ fn sparse_workflow_rejects_missing_cuts_and_replays_from_exact_worker() -> anyho
     let attempt = staged(&mut p, &mut state, control.clone())?;
     assert!(control.cancel());
     assert!(attempt.latest_retained_at_or_before(2).is_err());
+    assert!(
+        attempt
+            .slot_retention(nxrt_engine::managed::SlotScope::All)
+            .is_err()
+    );
     assert!(attempt.publish(limit).is_err());
     assert_eq!(state.turn(), 0);
     assert_eq!(store.live_page_counts()?, (0, 0));

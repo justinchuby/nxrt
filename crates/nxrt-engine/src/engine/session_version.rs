@@ -112,6 +112,15 @@ impl std::fmt::Debug for SessionCheckpoint {
 }
 
 impl SessionCheckpoint {
+    pub(crate) fn workflow_pin(&self) -> anyhow::Result<&crate::WorkflowSessionCheckpoint> {
+        match &*self.0 {
+            PinnedSession::Workflow(_, cut) => Ok(cut),
+            PinnedSession::Native(_) => anyhow::bail!(
+                "Native decoder checkpoint has no workflow slots, select a managed workflow checkpoint"
+            ),
+        }
+    }
+
     /// The original observation, even after one or more restorations.
     pub fn version(&self) -> SessionVersion {
         match &*self.0 {

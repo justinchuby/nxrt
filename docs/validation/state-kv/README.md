@@ -634,6 +634,14 @@ checkpoint bytes and subsequent outputs on a relocated package. Refuse
 changed inputs, weights or graphs. Share compatible payloads at zero copy
 budget and retry a failed mixed-slot import after releasing a page.
 
+[Checkpoint retention](../../genai/WORKFLOW_CHECKPOINTS.md#how-much-storage-do-checkpoints-add)
+compares the same two branches before and after closing one writer.
+Verify identical page, bank, split and byte counts when its checkpoint
+takes its place. Reject duplicate clones and foreign pins. Distinct
+captures may alias every unit. At four turns the intermediate two-row
+cut adds 64 B of dense KV and zero bytes of paged KV. A raw segmented
+append counts its extra 8 B chunk once.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

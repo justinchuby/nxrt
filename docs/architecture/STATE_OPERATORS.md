@@ -2493,6 +2493,13 @@ A single identity map spans the query. This preserves sharing between
 slots even in different groups. Only the selected stores participate.
 The raw graph path still takes explicit values without a workflow.
 
+For [checkpoint retention](../genai/WORKFLOW_CHECKPOINTS.md#how-much-storage-do-checkpoints-add),
+first record live references, then add saved references to the same
+identity map. Subtract the live union from the combined union to find
+the extra units and bytes. The sharing count alone cannot answer this
+question. Two old pins can share a page that no live session uses.
+The query visits each reference once and does not acquire another pin.
+
 A `StoredKv` implementation can opt in with `record_storage`. Report
 each reachable unit once per pin. Use a stable shared `Arc` owner and
 a fixed index within it. A dedicated bank can use index zero.
