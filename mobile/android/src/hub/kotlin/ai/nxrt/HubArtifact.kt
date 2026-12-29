@@ -17,7 +17,7 @@ data class InstallReport(
 data class HubFileLink(val repository: String, val revision: String, val filename: String) {
     companion object {
         fun parse(link: String): HubFileLink {
-            val file = JSONObject(HubNative.parseLink(link.encoded()).decodeToString())
+            val file = JSONObject(hubNative.parseLink(link.encoded()).decodeToString())
             return HubFileLink(file.getString("repository"), file.getString("revision"), file.getString("filename"))
         }
     }
@@ -34,10 +34,10 @@ class HubSnapshot private constructor(
 ) {
     companion object {
         fun search(query: String, checkCancelled: () -> Unit = {}): List<HubModel> {
-            val address = URL(HubNative.searchUrl(query.encoded()).decodeToString())
+            val address = URL(hubNative.searchUrl(query.encoded()).decodeToString())
             val data = ByteArrayOutputStream()
             read(address, 256L * 1024, checkCancelled) { bytes, count -> data.write(bytes, 0, count) }
-            val models = JSONArray(HubNative.searchResults(data.toByteArray()).decodeToString())
+            val models = JSONArray(hubNative.searchResults(data.toByteArray()).decodeToString())
             return List(models.length()) {
                 val item = models.getJSONObject(it)
                 HubModel(item.getString("repository"), item.getString("revision"), item.getBoolean("restricted"))
@@ -50,7 +50,7 @@ class HubSnapshot private constructor(
             val repo = repository.encoded()
             val rev = revision.encoded()
             val listing = metadata(repo, rev, checkCancelled)
-            val view = JSONObject(HubNative.browse(repo, rev, listing, maxFiles).decodeToString())
+            val view = JSONObject(hubNative.browse(repo, rev, listing, maxFiles).decodeToString())
             val entries = view.getJSONArray("files")
             val files = List(entries.length()) {
                 val file = entries.getJSONObject(it)
@@ -64,13 +64,13 @@ class HubSnapshot private constructor(
     /** Offline. Revalidate the exact path against the original listing and commit. */
     fun select(filename: String, maxBytes: Long): HubArtifact {
         require(maxBytes > 0)
-        val data = HubNative.resolve(repository.encoded(), revision.encoded(), filename.encoded(), listing, maxBytes, maxFiles)
+        val data = hubNative.resolve(repository.encoded(), revision.encoded(), filename.encoded(), listing, maxBytes, maxFiles)
         return HubArtifact(data.decodeToString(), maxBytes)
     }
 }
 
 private fun metadata(repo: ByteArray, rev: ByteArray, checkCancelled: () -> Unit): ByteArray {
-    val address = URL(HubNative.metadata(repo, rev).decodeToString())
+    val address = URL(hubNative.metadata(repo, rev).decodeToString())
     val listing = ByteArrayOutputStream()
     read(address, 8L * 1024 * 1024, checkCancelled) { data, count -> listing.write(data, 0, count) }
     return listing.toByteArray()
@@ -100,7 +100,7 @@ class HubGroup private constructor(
         /** Offline planning with an already fetched sized Hub listing. */
         fun plan(graph: HubArtifact, directory: File, listing: ByteArray, maxBytes: Long, maxFiles: Int = 10000): HubGroup {
             require(maxBytes > 0 && maxFiles > 0 && listing.size <= 8 * 1024 * 1024)
-            val plan = HubNative.planExternal(graph.descriptor.encoded(), directory.absolutePath.encoded(),
+            val plan = hubNative.planExternal(graph.descriptor.encoded(), directory.absolutePath.encoded(),
                 listing, maxBytes, maxFiles).decodeToString()
             val report = JSONObject(plan)
             val dependencies = report.getJSONArray("files")
@@ -117,7 +117,7 @@ class HubGroup private constructor(
         private fun path(plan: String, directory: File, maxBytes: Long, maxFiles: Int, publish: Boolean): File {
             val data = plan.encoded()
             require(maxBytes > 0 && maxFiles > 0 && data.size <= 8 * 1024 * 1024)
-            return File(HubNative.groupPath(data, directory.absolutePath.encoded(), maxBytes, maxFiles, publish).decodeToString())
+            return File(hubNative.groupPath(data, directory.absolutePath.encoded(), maxBytes, maxFiles, publish).decodeToString())
         }
     }
 
@@ -133,9 +133,9 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
     init {
         require(maxBytes > 0 && json.size <= 32768) { "Provide a positive byte limit and at most 32 KiB of JSON" }
     }
-    val url = URL(HubNative.url(json, maxBytes).decodeToString())
+    val url = URL(hubNative.url(json, maxBytes).decodeToString())
     val bytes = JSONObject(descriptor).getLong("bytes")
-    private val basename = HubNative.basename(json, maxBytes).decodeToString()
+    private val basename = hubNative.basename(json, maxBytes).decodeToString()
 
     companion object {
         /** Resolve metadata only. Obtain user consent before downloading the selected file. */
@@ -145,7 +145,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             val repo = repository.encoded()
             val rev = revision.encoded()
             val name = filename.encoded()
-            val data = HubNative.resolve(repo, rev, name, metadata(repo, rev, checkCancelled), maxBytes, maxFiles)
+            val data = hubNative.resolve(repo, rev, name, metadata(repo, rev, checkCancelled), maxBytes, maxFiles)
             return HubArtifact(data.decodeToString(), maxBytes)
         }
     }
@@ -174,7 +174,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
     fun inspectInstall(availableBytes: Long? = null): InstallReport {
         require(availableBytes == null || availableBytes >= 0) { "Provide a nonnegative disk budget or null" }
         require(bytes <= Long.MAX_VALUE / 2) { "Installation exceeds the storage counter. Choose a smaller file." }
-        val report = JSONObject(HubNative.inspect(json, maxBytes, availableBytes ?: -1L).decodeToString())
+        val report = JSONObject(hubNative.inspect(json, maxBytes, availableBytes ?: -1L).decodeToString())
         return InstallReport(report.getLong("downloadBytes"), report.getLong("installedBytes"),
             report.getLong("peakPayloadBytes"), availableBytes,
             if (report.isNull("shortfallBytes")) null else report.getLong("shortfallBytes"),
@@ -185,11 +185,11 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
     fun file(directory: File) = File(directory, basename)
 
     /** Revalidate an installed artifact without network access. */
-    fun open(directory: File) = File(HubNative.open(json, maxBytes, directory.absolutePath.encoded()).decodeToString())
+    fun open(directory: File) = File(hubNative.open(json, maxBytes, directory.absolutePath.encoded()).decodeToString())
 
     /** Import a caller-owned transfer. Retains the original file. */
     fun install(transfer: File, directory: File): File {
-        val path = HubNative.install(json, maxBytes, directory.absolutePath.encoded(), transfer.absolutePath.encoded())
+        val path = hubNative.install(json, maxBytes, directory.absolutePath.encoded(), transfer.absolutePath.encoded())
         return File(path.decodeToString())
     }
 
@@ -216,7 +216,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
         require(availableBytes == null || availableBytes >= 0) { "Provide a nonnegative disk budget or null" }
         checkCancelled()
         val position = LongArray(1)
-        val handle = HubNative.begin(json, maxBytes, cache.absolutePath.encoded(), position)
+        val handle = hubNative.begin(json, maxBytes, cache.absolutePath.encoded(), position)
         try {
             var offset = position[0]
             if (availableBytes != null) {
@@ -228,21 +228,21 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             progress(offset, bytes)
             if (offset < bytes) {
                 read(url, bytes, checkCancelled, offset, connect, accept = { status, range ->
-                    HubNative.accept(handle, status, range?.encoded())
+                    hubNative.accept(handle, status, range?.encoded())
                     if (status == 200 && offset != 0L) {
                         offset = 0
                         progress(0, bytes)
                     }
                 }) { buffer, count ->
-                    HubNative.write(handle, buffer, count)
+                    hubNative.write(handle, buffer, count)
                     offset += count
                     progress(offset, bytes)
                 }
             }
             checkCancelled()
-            return File(HubNative.finish(handle, directory.absolutePath.encoded()).decodeToString())
+            return File(hubNative.finish(handle, directory.absolutePath.encoded()).decodeToString())
         } finally {
-            HubNative.release(handle)
+            hubNative.release(handle)
         }
     }
 }
@@ -323,8 +323,9 @@ private fun readBody(request: HttpsURLConnection, status: Int, limit: Long, offs
     }
 }
 
+private val hubNative get() = nativeBinding(HubNative)
+
 private object HubNative {
-    init { System.loadLibrary("nxrt_jni") }
 
     external fun planExternal(graph: ByteArray, root: ByteArray, listing: ByteArray, limit: Long, count: Int): ByteArray
     external fun groupPath(plan: ByteArray, root: ByteArray, limit: Long, count: Int, publish: Boolean): ByteArray

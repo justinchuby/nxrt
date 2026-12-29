@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.NxrtLibraryException
 import ai.nxrt.Session
 import ai.nxrt.Tensor
 import android.content.Context
@@ -24,31 +25,46 @@ import kotlinx.coroutines.withContext
 
 class PlaygroundActivity : ComponentActivity() {
     private var paused by mutableStateOf(false)
-    private val host by lazy { PlaygroundHost(this) { paused = true } }
+    private var activeHost: PlaygroundHost? = null
 
     override fun onStart() {
-        host.start()
+        activeHost?.start()
         super.onStart()
     }
 
     override fun onStop() {
-        host.stop()
+        activeHost?.stop()
         super.onStop()
     }
 
     override fun onDestroy() {
-        host.retire()
+        activeHost?.retire()
         super.onDestroy()
     }
 
     @Deprecated("Legacy Android memory signal")
     override fun onLowMemory() {
         super.onLowMemory()
-        host.memoryWarning()
+        activeHost?.memoryWarning()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val host = try {
+            PlaygroundHost(this) { paused = true }
+        } catch (error: NxrtLibraryException) {
+            setContent {
+                MaterialTheme {
+                    Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("NXRT unavailable", style = MaterialTheme.typography.headlineMedium)
+                        Text(error.message.orEmpty())
+                    }
+                }
+            }
+            return
+        }
+        activeHost = host
         addOnTrimMemoryListener { host.trim(it) }
         setContent {
             MaterialTheme {

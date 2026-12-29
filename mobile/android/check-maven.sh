@@ -19,6 +19,22 @@ cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
 baseline=build/consumer/empty.apk
 cp "$work/build/outputs/apk/empty/release/consumer-empty-release.apk" "$baseline"
+missing=build/consumer/missingJni.apk
+cp "$work/build/outputs/apk/missingJni/release/consumer-missingJni-release.apk" "$missing"
+python3 - "$missing" <<'PYTHON'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    if any(name.endswith(".so") for name in apk.namelist()):
+        sys.exit("The missingJni negative test must exclude native libraries.")
+PYTHON
+if [[ -n "${ANDROID_SERIAL:-}" ]]; then
+    adb -s "$ANDROID_SERIAL" install -r "$missing"
+    result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w ai.nxrt.consumer/.Check)
+    echo "$result"
+    grep -q 'nxrt=missing-library-handled' <<<"$result"
+fi
 for variant in core hub text hubText genai; do
     artifact=${variant/hubText/hub-text}
     apk="build/consumer/$variant.apk"

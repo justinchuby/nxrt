@@ -19,6 +19,7 @@ android {
     }
     flavorDimensions += "sdk"
     productFlavors {
+        create("missingJni") { dimension = "sdk" }
         create("empty") { dimension = "sdk" }
         create("genai") { dimension = "sdk" }
         create("core") { dimension = "sdk" }
@@ -53,8 +54,13 @@ android {
     }
 }
 
+androidComponents.onVariants(androidComponents.selector().withFlavor("sdk" to "missingJni")) {
+    it.packaging.jniLibs.excludes.add("**/libnxrt_jni.so")
+}
+
 dependencies {
     val version = providers.gradleProperty("sdkVersion").get()
+    add("missingJniImplementation", "ai.nxrt:nxrt-genai:$version")
     add("genaiImplementation", "ai.nxrt:nxrt-genai:$version")
     add("coreImplementation", "ai.nxrt:nxrt-core:$version")
     add("textImplementation", "ai.nxrt:nxrt-text:$version")

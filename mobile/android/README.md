@@ -138,7 +138,8 @@ From this directory, maintainers with the build prerequisites above and Python
 3.11+ can run `./stage-maven.sh` followed by `./check-maven.sh`. The first
 command publishes to `build/maven` only. Keep `build/symbols` separately for
 native crash analysis. The second copies the [consumer](consumer) to a clean
-directory and builds five SDK variants plus an empty baseline. All six APKs
+directory and builds five SDK variants, an empty baseline and a deliberately
+incomplete APK for loader tests. All seven APKs
 use R8 minification and the same debug signing key. It checks
 the AAR and APK library inventory, ELF segments and ZIP alignment.
 For each variant it generates temporary JNI declarations from the compiled
@@ -199,7 +200,32 @@ implementation("ai.nxrt:nxrt-core:0.1.0-dev.9")
 All variants include the same core classes and JNI library name. Upgrade the whole
 coordinate together and refresh Gradle dependencies if restaging a dev version.
 No Rust or native build is required in the app. If Android reports
-`INSTALL_FAILED_NO_MATCHING_ABIS`, use an arm64-v8a device or emulator.
+`INSTALL_FAILED_NO_MATCHING_ABIS`, Android rejected installation before app
+code could run. Use an arm64-v8a device or emulator with API 26 or newer.
+
+If an installed app lacks its JNI library or Android cannot link it,
+SDK calls throw `NxrtLibraryException`. You can check availability on a
+worker before entering an inference screen.
+
+```kotlin
+val version = try {
+    ai.nxrt.Session.runtimeVersion
+} catch (error: ai.nxrt.NxrtLibraryException) {
+    // Keep non-inference features available. Show error.message to the developer.
+    null
+}
+```
+
+Inspect `error.cause` locally for the Android linker diagnostic. Check
+`lib/arm64-v8a/libnxrt_jni.so` in the installed APK or ABI split, remove
+packaging exclusions and deliver the complete matching split set. A failed
+load is retryable. Restart the process after replacing a loaded native library.
+This check covers library loading only. Keep the Kotlin wrapper and JNI binary
+from the same release to avoid missing methods.
+
+With `ANDROID_SERIAL` set, `check-maven.sh` exercises all six binding groups
+twice in a minified GenAI app with the JNI library omitted, then runs each
+normal SDK variant. Without a device it verifies the omission in the APK.
 
 ## Optional streaming text generation
 
