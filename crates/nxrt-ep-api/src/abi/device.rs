@@ -511,9 +511,9 @@ pub use io::{PluginCalls, PluginDeviceIo};
 mod replay;
 pub use bound::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
-    FixedFeedbackRun, PendingDeviceDispatch, PluginDeviceAllocation, PluginDevicePorts,
-    PluginDeviceStream, PluginHostReadback, PreparedBudgetedDispatch, PreparedDeviceDispatch,
-    StagedDeviceRefill,
+    FixedFeedbackRun, FixedRecording, PendingDeviceDispatch, PluginDeviceAllocation,
+    PluginDevicePorts, PluginDeviceStream, PluginHostReadback, PreparedBudgetedDispatch,
+    PreparedDeviceDispatch, StagedDeviceRefill,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -5108,9 +5108,13 @@ mod tests {
             let releases = STATE_RELEASES.load(Relaxed);
             // The image certifies ordered Compute but has no graph API.
             // A decline must publish the warmup without a second submission.
+            let mut recording = FixedRecording::Initial;
             fixed
-                .try_capture_and_run_during(|| panic!("declined capture has no replay"))
+                .run_with_recording_during(&mut recording, || {
+                    panic!("declined capture has no replay")
+                })
                 .unwrap();
+            assert_eq!(recording, FixedRecording::Attempted);
             assert!(!fixed.is_captured());
             assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
             assert_eq!(COMPUTES.load(Relaxed), computes + 3);
@@ -5138,8 +5142,13 @@ mod tests {
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(STATE_RELEASES.load(Relaxed), releases);
             let pending = scratch_bound[0].enqueue().unwrap();
-            let busy = fixed.run().unwrap_err();
+            let mut retry = FixedRecording::Recapture;
+            let busy = fixed
+                .run_with_recording_during(&mut retry, || unreachable!())
+                .unwrap_err();
             assert!(busy.to_string().contains("PendingDispatch"));
+            assert_eq!(retry, FixedRecording::Recapture);
+            assert!(!fixed.retire_capture().unwrap());
             pending.finish().unwrap();
             assert_eq!(fixed.readback(1, 0).unwrap(), 9_u32.to_ne_bytes());
 
@@ -5194,6 +5203,10 @@ mod tests {
             let mut failed = stream
                 .prepare_fixed_sequence(&mut [prepare(&seed, vec![])])
                 .unwrap();
+            let mut warmed = stream
+                .prepare_fixed_sequence(&mut [prepare(&seed, vec![])])
+                .unwrap();
+            warmed.run().unwrap();
             let releases = STATE_RELEASES.load(Relaxed);
             let frees = DEVICE_FREES.load(Relaxed);
             FAIL_FLUSH.store(true, Relaxed);
@@ -5201,6 +5214,12 @@ mod tests {
             FAIL_FLUSH.store(false, Relaxed);
             assert!(error.to_string().contains("quarantined"));
             assert!(failed.readback(0, 0).is_err());
+            for error in [
+                warmed.capture().unwrap_err(),
+                warmed.retire_capture().unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("Quarantined"), "{error}");
+            }
             assert!(
                 failed
                     .run()
@@ -5321,9 +5340,11 @@ mod tests {
                     let allocations = DEVICE_ALLOCS.load(Relaxed);
                     let flushes = FLUSHES.load(Relaxed);
                     WAITS.set(0);
+                    let mut recording = FixedRecording::Initial;
                     fixed
-                        .try_capture_and_run_during(|| panic!("multi-queue replay"))
+                        .run_with_recording_during(&mut recording, || panic!("multi-queue replay"))
                         .unwrap();
+                    assert_eq!(recording, FixedRecording::Attempted);
                     assert!(!fixed.is_captured());
                     assert_eq!(fixed.readback(2, 0).unwrap(), 10u32.to_ne_bytes());
                     assert_eq!(NOTIFICATIONS.get(), 0);

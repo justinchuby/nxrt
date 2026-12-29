@@ -316,6 +316,22 @@ pub struct CompletedDeviceDispatch {
     pub scratch: Vec<PluginDeviceAllocation>,
 }
 
+/// One-shot recording intent for fixed bindings. The owner chooses when to
+/// arm an attempt and may retain its history when rebuilding the bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixedRecording {
+    Unrequested,
+    Initial,
+    Recapture,
+    Attempted,
+}
+
+impl FixedRecording {
+    pub fn pending(self) -> bool {
+        matches!(self, Self::Initial | Self::Recapture)
+    }
+}
+
 /// A certified sequence with fixed, caller-owned Device bindings. Its
 /// outputs remain private because subsequent runs overwrite them in place.
 /// Readback returns an owned Host snapshot after a successful fence.
@@ -1303,14 +1319,24 @@ impl FixedDeviceSequence {
     /// Execute an uncaptured sequence and attempt to record it. On success
     /// the outputs are ready for readback whether or not recording was admitted.
     pub fn run_with_capture_attempt(&mut self) -> Result<()> {
-        self.try_capture_and_run_during(|| {})
+        let mut recording = FixedRecording::Initial;
+        self.run_with_recording_during(&mut recording, || {})
     }
 
     /// Fence warmup and recording before launching the first replay. Run
     /// independent work only after a successful launch, before its fence.
     /// A clean decline publishes the warmup and skips the callback. The
     /// caller must still schedule any work that did not run.
-    pub fn try_capture_and_run_during(&mut self, on_replay: impl FnOnce()) -> Result<()> {
+    /// Preflight refusals preserve the request. A failure after submission
+    /// invalidates the bindings and cannot be retried on this sequence.
+    pub fn run_with_recording_during(
+        &mut self,
+        recording: &mut FixedRecording,
+        independent: impl FnOnce(),
+    ) -> Result<()> {
+        if !recording.pending() {
+            return self.run_during(independent);
+        }
         if self.is_captured() {
             return Err(kernel_error(
                 "fixed Device sequence already has an executable; use run to replay it",
@@ -1320,8 +1346,9 @@ impl FixedDeviceSequence {
         // A clean decline preserves the fenced warmup. Only a successful
         // recording invalidates it and requires replay before publication.
         if self.capture()? {
-            self.run_during(on_replay)?;
+            self.run_during(independent)?;
         }
+        *recording = FixedRecording::Attempted;
         Ok(())
     }
 
@@ -1336,11 +1363,14 @@ impl FixedDeviceSequence {
         }
         // V1 records one native stream. The callback cannot record the
         // other streams or recreate one-shot notifications on graph replay.
-        if self.queues.is_some() {
-            return Ok(false);
-        }
         let runtime = &self.stream.stream.runtime;
-        let Some(query) = runtime.lib.extensions().query_bound_device_graph_api else {
+        let Some(query) = runtime
+            .lib
+            .extensions()
+            .query_bound_device_graph_api
+            .filter(|_| self.queues.is_none())
+        else {
+            self.stream.ensure_not_quarantined()?;
             return Ok(false);
         };
         let boundary = runtime.device.as_ref().expect("fixed Device runtime");
@@ -1432,23 +1462,29 @@ impl FixedDeviceSequence {
     /// ordinary execution and must succeed before recapturing. Returns false
     /// without changing the sequence if there was no executable.
     pub fn retire_capture(&mut self) -> Result<bool> {
-        if self.executable.is_none() {
-            return Ok(false);
+        Self::retire_on_stream(std::slice::from_mut(self)).map(|count| count != 0)
+    }
+
+    // Only called for one sequence or the two private directions prepared
+    // on the same stream. Reserve once before touching either executable.
+    fn retire_on_stream(sequences: &mut [Self]) -> Result<usize> {
+        let count = sequences.iter().filter(|s| s.is_captured()).count();
+        let stream = &sequences[0].stream;
+        if count == 0 {
+            stream.ensure_not_quarantined()?;
+            return Ok(0);
         }
-        let boundary = self
-            .stream
-            .stream
-            .runtime
-            .device
-            .as_ref()
-            .expect("fixed Device runtime");
+        let runtime = Arc::clone(&stream.stream.runtime);
+        let boundary = runtime.device.as_ref().expect("fixed Device runtime");
         let _reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-        // Graph upload and every replay were fenced before the handle could
-        // be used again. The prepared calls still own the backing at release.
-        self.completed = false;
-        drop(self.executable.take());
-        Ok(true)
+        for sequence in sequences {
+            if sequence.is_captured() {
+                sequence.completed = false;
+                drop(sequence.executable.take());
+            }
+        }
+        Ok(count)
     }
 
     /// Synchronously refill a resident input without changing its address or

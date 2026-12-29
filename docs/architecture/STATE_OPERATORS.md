@@ -4510,6 +4510,9 @@ let captured = cycle.captured_count(); // 0, 1 or 2 directions
   the same explicit, repeatable tensor transition as the regular path.
   Use `retire_captures()` to release recorded executables and disable future
   recording while retaining the bindings, committed state and snapshots.
+  Both directions share one retirement reservation. If the runtime is busy,
+  finish the pending submission before retrying retirement of a live graph.
+  A quarantined runtime rejects retirement even with no graph to release.
 - Feedback ports swap in pairs. Ordinary outputs share a single destination,
   so consume and drop them before launching again. Ordinary inputs keep
   stable addresses. To change one, release its original uploaded tensor and
