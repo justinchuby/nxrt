@@ -54,13 +54,44 @@ private func ports(_ session: OpaquePointer, output: Int32) throws -> [ModelPort
   }
 }
 
+/// Local, bounded aggregate. No graph identifiers or user data.
+public struct SessionDiagnostics: Sendable, Codable {
+  public let device: String
+  public let mixedPlacement, fallback: Bool
+  public let loadNanoseconds, successfulRuns, totalRunNanoseconds: Int64
+  public let lastRunNanoseconds: Int64?
+  public let cacheHits, cacheMisses, prebindHits: Int64
+  /// Complete activation plan only. Process memory is not measured.
+  public let plannedActivationBytes: Int64?
+
+  fileprivate init(_ value: NxrtSessionDiagnostics) {
+    device = String(decoding: UnsafeBufferPointer(start: value.device, count: value.device_len), as: UTF8.self)
+    mixedPlacement = value.mixed != 0
+    fallback = value.fallback != 0
+    loadNanoseconds = value.load_ns
+    successfulRuns = value.runs
+    totalRunNanoseconds = value.total_run_ns
+    lastRunNanoseconds = value.last_run_ns < 0 ? nil : value.last_run_ns
+    cacheHits = value.cache_hits
+    cacheMisses = value.cache_misses
+    prebindHits = value.prebind_hits
+    plannedActivationBytes = value.planned_activation_bytes < 0 ? nil : value.planned_activation_bytes
+  }
+}
+
 /// A CPU session for a local ONNX file. Each session owns one native thread.
 public final class Session: Sendable {
+  public static var runtimeVersion: String { String(cString: nxrt_get_version_string()) }
   private let worker = Worker()
 
   private init() {}
 
-  public static func load(_ model: URL) async throws -> Session {
+  /// maxLoadBytes tightens loader limits on source, expanded protobuf and inline tensors.
+  /// It does not limit external mappings or execution memory.
+  public static func load(_ model: URL, diagnostics: Bool = false, maxLoadBytes: Int? = nil) async throws -> Session {
+    if let maxLoadBytes, maxLoadBytes <= 0 {
+      throw NXRTError("Use a positive byte limit or omit maxLoadBytes for loader defaults.")
+    }
     try Task.checkCancellation()
     let path = model.path(percentEncoded: false)
     guard model.isFileURL, !path.isEmpty, !path.utf8.contains(0) else {
@@ -77,7 +108,18 @@ public final class Session: Sendable {
           worker.finished()
         }
         do {
-          try check(nxrt_create_session(path, &handle), "Loading \(path)")
+          if diagnostics || maxLoadBytes != nil {
+            var options: OpaquePointer?
+            try check(nxrt_create_session_options(&options), "Creating session options")
+            defer { nxrt_release_session_options(options) }
+            if diagnostics { try check(nxrt_enable_session_diagnostics(options), "Enabling diagnostics") }
+            if let maxLoadBytes {
+              try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Setting load limit")
+            }
+            try check(nxrt_create_session_with_options(path, options, &handle), "Loading \(path)")
+          } else {
+            try check(nxrt_create_session(path, &handle), "Loading \(path)")
+          }
           guard let handle else { throw NXRTError("Loading \(path) returned no session.") }
           ready.resume()
           while let job = worker.next() {
@@ -105,6 +147,15 @@ public final class Session: Sendable {
   public func signature() async throws -> ModelSignature {
     try await perform {
       try ModelSignature(inputs: ports($0, output: 0), outputs: ports($0, output: 1))
+    }
+  }
+
+  /// Requires diagnostics at load. Read before closing. The copy survives close.
+  public func diagnostics() async throws -> SessionDiagnostics {
+    try await perform { session in
+      var value = NxrtSessionDiagnostics()
+      try check(nxrt_session_diagnostics(session, &value), "Reading session diagnostics")
+      return SessionDiagnostics(value)
     }
   }
 

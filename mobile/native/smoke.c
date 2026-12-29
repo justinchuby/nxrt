@@ -46,6 +46,21 @@ int main(int argc, char **argv) {
     nxrt_release_status(status);
 
     TRY(nxrt_create_session(argv[1], &session));
+    NxrtSessionDiagnostics stats;
+    status = nxrt_session_diagnostics(session, &stats);
+    if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;
+    nxrt_release_status(status);
+    nxrt_release_session(session);
+    session = NULL;
+    nxrt_release_session_options(options);
+    options = NULL;
+    TRY(nxrt_create_session_options(&options));
+    TRY(nxrt_enable_session_diagnostics(options));
+    TRY(nxrt_limit_model_load_bytes(options, 65536));
+    TRY(nxrt_create_session_with_options(argv[1], options, &session));
+    TRY(nxrt_session_diagnostics(session, &stats));
+    if (stats.runs != 0 || stats.last_run_ns != -1 || stats.load_ns < 0 ||
+        stats.device_len != 3 || memcmp(stats.device, "cpu", 3)) goto cleanup;
     NxrtPort port;
     size_t count;
     for (int side = 0; side <= 1; side++) {
@@ -73,6 +88,9 @@ int main(int argc, char **argv) {
     }
     nxrt_release_status(status);
     TRY(nxrt_run(session, inputs, values, 1, outputs, 1, &output));
+    TRY(nxrt_session_diagnostics(session, &stats));
+    if (stats.runs != 1 || stats.last_run_ns < 0 || stats.total_run_ns != stats.last_run_ns)
+        goto cleanup;
     nxrt_release_session(session);
     session = NULL;
     nxrt_release_value(input);

@@ -4,9 +4,14 @@ import ai.nxrt.HubArtifact
 import ai.nxrt.ModelPort
 import ai.nxrt.ModelSignature
 import ai.nxrt.Session
+import ai.nxrt.SessionDiagnostics
 import ai.nxrt.Tensor
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -23,6 +28,8 @@ import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
 
 private const val limit = 64L * 1024 * 1024
 
@@ -119,9 +126,50 @@ private fun preview(outputs: Map<String, Tensor>): String = outputs.entries.join
     }
 }
 
+// Only this allowlisted payload can reach the system share sheet.
+private class Measurement(val session: SessionDiagnostics, val samples: List<Long>) {
+    fun json() = JSONObject().apply {
+        put("schema", "nxrt.mobile.run.v1")
+        put("platform", "Android")
+        put("osVersion", Build.VERSION.RELEASE)
+        put("runtime", Session.runtimeVersion)
+        put("samplesNanoseconds", JSONArray(samples))
+        put("session", JSONObject().apply {
+            put("device", session.device)
+            put("mixedPlacement", session.mixedPlacement)
+            put("fallback", session.fallback)
+            put("loadNanoseconds", session.loadNanoseconds)
+            put("successfulRuns", session.successfulRuns)
+            put("totalRunNanoseconds", session.totalRunNanoseconds)
+            put("lastRunNanoseconds", session.lastRunNanoseconds)
+            put("cacheHits", session.cacheHits)
+            put("cacheMisses", session.cacheMisses)
+            put("prebindHits", session.prebindHits)
+            put("plannedActivationBytes", session.plannedActivationBytes)
+        })
+    }.toString()
+
+    fun summary(): String {
+        fun ms(ns: Long) = "%.3f".format(ns / 1e6)
+        val device = if (session.mixedPlacement) "mixed" else session.device
+        val route = device + if (session.fallback) " · fallback" else ""
+        val activation = session.plannedActivationBytes?.let { "$it bytes" } ?: "unavailable"
+        return """
+            $route · ${session.successfulRuns} runs
+            Load ${ms(session.loadNanoseconds)} ms
+            First ${ms(samples.first())} ms
+            Next four (ms) ${samples.drop(1).joinToString { ms(it) }}
+            Kernel hits ${session.cacheHits} · misses ${session.cacheMisses} · prebound ${session.prebindHits}
+            Activation plan $activation
+            Process peak unavailable
+        """.trimIndent()
+    }
+}
+
 @Composable
-internal fun Models() {
-    val context = LocalContext.current.applicationContext
+internal fun Models(lifecycle: Lifecycle) {
+    val activity = LocalContext.current
+    val context = activity.applicationContext
     val slot = remember { Slot(context) }
     val scope = rememberCoroutineScope()
     var repo by remember { mutableStateOf("onnxmodelzoo/mnist-12") }
@@ -133,12 +181,21 @@ internal fun Models() {
     var message by remember { mutableStateOf<String?>(null) }
     var ports by remember { mutableStateOf<ModelSignature?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
+    var report by remember { mutableStateOf<Measurement?>(null) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) job?.cancel()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val edits = remember { mutableStateMapOf<String, String>() }
 
     fun start(action: suspend () -> Unit) {
         if (job != null) return
         message = null
         result = null
+        report = null
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 action()
@@ -158,19 +215,38 @@ internal fun Models() {
         if (uri != null) start { slot.install(null, uri); plan = null }
     }
 
-    fun inspect(run: Boolean) = start {
+    fun inspect(run: Boolean, measure: Boolean = false) = start {
         val inputs = edits.toMap()
-        val (signature, text) = withContext(Dispatchers.Default) {
-            Session.open(slot.open().absolutePath).use { session ->
+        val (signature, text, stats) = withContext(Dispatchers.Default) {
+            val path = slot.open().absolutePath
+            ensureActive()
+            Session.open(path, diagnostics = measure, maxLoadBytes = limit).use { session ->
+                ensureActive()
                 val signature = session.signature()
-                val text = if (!run) null else preview(
-                    session.run(feeds(signature, inputs), signature.outputs.map { it.name })
-                )
-                signature to text
+                if (!run) return@use Triple(signature, null, null)
+                val tensors = feeds(signature, inputs)
+                val names = signature.outputs.map { it.name }
+                val samples = mutableListOf<Long>()
+                var last: SessionDiagnostics? = null
+                var text: String? = null
+                val count = if (measure) 5 else 1
+                repeat(count) { index ->
+                    ensureActive()
+                    val outputs = session.run(tensors, names)
+                    ensureActive()
+                    if (measure) {
+                        val snapshot = session.diagnostics()
+                        samples.add(checkNotNull(snapshot.lastRunNanoseconds))
+                        last = snapshot
+                    }
+                    if (index == count - 1) text = preview(outputs)
+                }
+                Triple(signature, text, last?.let { Measurement(it, samples) })
             }
         }
         ports = signature
         result = text
+        report = stats
     }
 
     val idle = job == null
@@ -203,13 +279,26 @@ internal fun Models() {
                 Text("Inputs · leave blank for zeros", style = MaterialTheme.typography.titleMedium)
                 signature.inputs.forEach { port ->
                     Text(label(port))
-                    OutlinedTextField(edits[port.name].orEmpty(), { edits[port.name] = it; result = null },
+                    OutlinedTextField(edits[port.name].orEmpty(), { edits[port.name] = it; result = null; report = null },
                         label = { Text("Comma-separated floats") }, enabled = idle)
                 }
                 Text("Outputs", style = MaterialTheme.typography.titleMedium)
                 signature.outputs.forEach { Text(label(it)) }
                 Button({ inspect(true) }, enabled = idle) { Text("Run locally") }
+                OutlinedButton({ inspect(true, measure = true) }, enabled = idle) { Text("Measure 5 runs") }
                 result?.let { Text(it) }
+                report?.let { stats ->
+                    Text("Local measurements", style = MaterialTheme.typography.titleMedium)
+                    Text(stats.summary())
+                    Text("One session, same inputs. Native times exclude transfer to the app. Only the final output is shown.")
+                    TextButton({
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, stats.json())
+                        }
+                        activity.startActivity(Intent.createChooser(intent, "Share diagnostics"))
+                    }) { Text("Share diagnostics") }
+                }
             }
         } else {
             val selected = plan

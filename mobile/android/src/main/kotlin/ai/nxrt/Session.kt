@@ -44,19 +44,49 @@ class ModelPort internal constructor(utf8: ByteArray, val dtype: Int, dimensions
 
 data class ModelSignature(val inputs: List<ModelPort>, val outputs: List<ModelPort>)
 
+/** Bounded session aggregates. No graph names, paths or input data. */
+class SessionDiagnostics internal constructor(
+    deviceName: ByteArray, val mixedPlacement: Boolean, val fallback: Boolean,
+    val loadNanoseconds: Long, val successfulRuns: Long, val totalRunNanoseconds: Long,
+    lastRun: Long, val cacheHits: Long, val cacheMisses: Long, val prebindHits: Long,
+    activationBytes: Long
+) {
+    val device = deviceName.decodeToString()
+    val lastRunNanoseconds = lastRun.takeIf { it >= 0 }
+    /** Most recent complete activation plan. Process memory is not measured. */
+    val plannedActivationBytes = activationBytes.takeIf { it >= 0 }
+}
+
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
-class Session private constructor(path: String) : Closeable {
+class Session private constructor(path: String, diagnostics: Boolean, limit: Long) : Closeable {
     private val owner = Thread.currentThread()
-    private var handle = Native.open(path.utf8("Model path"))
+    private var handle = Native.open(path.utf8("Model path"), diagnostics, limit)
 
     companion object {
-        fun open(path: String): Session = Session(path)
+        val runtimeVersion: String get() = Native.version().decodeToString()
+
+        /** Limits source, expanded graph and inline tensors independently.
+         * External mappings and execution memory are separate.
+         */
+        fun open(path: String, diagnostics: Boolean = false, maxLoadBytes: Long? = null): Session {
+            require(maxLoadBytes == null || maxLoadBytes > 0) {
+                "Use a positive byte limit or omit maxLoadBytes for loader defaults."
+            }
+            return Session(path, diagnostics, maxLoadBytes ?: 0)
+        }
     }
 
     private fun checkOwner() {
         check(Thread.currentThread() === owner) {
             "Run and close this session on its original worker thread ${owner.name}"
         }
+    }
+
+    /** Requires opt-in at open. The snapshot survives close. */
+    fun diagnostics(): SessionDiagnostics {
+        checkOwner()
+        check(handle != 0L) { "Session is closed. Read diagnostics before closing." }
+        return Native.diagnostics(handle)
     }
 
     /** Copies names and shapes. No inference is performed. */
@@ -93,7 +123,9 @@ class Session private constructor(path: String) : Closeable {
 private object Native {
     init { System.loadLibrary("nxrt_jni") }
 
-    external fun open(path: ByteArray): Long
+    external fun version(): ByteArray
+    external fun open(path: ByteArray, diagnostics: Boolean, limit: Long): Long
+    external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>
     external fun run(
         session: Long,

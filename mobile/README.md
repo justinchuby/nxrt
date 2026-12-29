@@ -113,3 +113,54 @@ copies that survive session close. Each contains a name, ONNX element type
   Resolve all symbols to concrete sizes before constructing a Tensor.
 - Inspecting a prepared session requires loading the local model. It cannot
   certify that a given input will run, estimate peak memory or verify a device.
+
+## Session diagnostics and load limits
+
+Turn on local diagnostics when opening a session. Read a snapshot after a run
+and before closing the session. The copy remains usable after close. Sessions
+without diagnostics skip clock reads and allocate no timing history.
+
+```swift
+let session = try await Session.load(url, diagnostics: true, maxLoadBytes: 64 * 1024 * 1024)
+do {
+  _ = try await session.run(inputs, outputs: names)
+  let stats = try await session.diagnostics()
+  print(stats.device, stats.successfulRuns, stats.lastRunNanoseconds as Any)
+} catch {
+  await session.close()
+  throw error
+}
+await session.close()
+```
+
+```kotlin
+Session.open(path, diagnostics = true, maxLoadBytes = 64L * 1024 * 1024).use { session ->
+    session.run(inputs, names)
+    val stats = session.diagnostics()
+    println(listOf(stats.device, stats.successfulRuns, stats.lastRunNanoseconds))
+}
+```
+
+A positive `maxLoadBytes` tightens the existing source, expanded protobuf and
+inline payload limits independently. The Models tab uses 64 MiB. This does not cap
+mapped external weights, device allocations, execution workspace or process
+memory. An omitted limit preserves the loader defaults.
+
+In **Models**, tap **Measure 5 runs** for a new session with one set of inputs.
+The first execution and the next four are reported separately. Only the last
+output is previewed. Stateful or random operations can change between runs.
+The load measurement covers native session construction. Each execution
+measurement covers synchronous native inference, excluding host input
+preparation, app bridge copies, display, and snapshot queries. Successful
+calls alone contribute to run timings. Cache counters cover the lifetime of
+the executor, including work done before a failed call. A missing activation
+plan remains unavailable. The session device and mixed/fallback indicators
+do not establish per-operator accelerator coverage.
+
+Cancel or background the Models screen to stop submitting further passes.
+Already running native work may finish before teardown. Partial comparisons
+are discarded. Normal **Run locally** performs one run without timing.
+**Share diagnostics** opens the system share sheet with a versioned
+`nxrt.mobile.run.v1` JSON report. It contains platform, OS and runtime version,
+five durations and the session counters. It omits paths, repository and graph
+names, input values, outputs and credentials. No upload happens automatically.

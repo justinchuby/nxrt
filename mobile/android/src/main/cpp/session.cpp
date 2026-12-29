@@ -174,10 +174,21 @@ jobjectArray run(JNIEnv *env, NxrtSession *session, jobjectArray names, jobjectA
 }
 } // namespace
 
-extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path) {
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_Native_open(JNIEnv *env, jobject, jbyteArray path, jboolean diagnostics, jlong limit) {
     return guarded<jlong>(env, [&] {
         NxrtSession *session = nullptr;
-        check(env, nxrt_create_session(utf8(env, path).c_str(), &session));
+        auto model = utf8(env, path);
+        if (diagnostics || limit) {
+            NxrtSessionOptions *raw = nullptr;
+            check(env, nxrt_create_session_options(&raw));
+            std::unique_ptr<NxrtSessionOptions, decltype(&nxrt_release_session_options)>
+                options(raw, nxrt_release_session_options);
+            if (diagnostics) check(env, nxrt_enable_session_diagnostics(raw));
+            if (limit) check(env, nxrt_limit_model_load_bytes(raw, static_cast<size_t>(limit)));
+            check(env, nxrt_create_session_with_options(model.c_str(), raw, &session));
+        } else {
+            check(env, nxrt_create_session(model.c_str(), &session));
+        }
         return reinterpret_cast<jlong>(session);
     });
 }
@@ -286,5 +297,27 @@ Java_ai_nxrt_Native_ports(JNIEnv *env, jobject, jlong ptr, jboolean output) {
             checked(env);
         }
         return result;
+    });
+}
+
+extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_diagnostics(JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jobject>(env, [&] {
+        NxrtSessionDiagnostics d;
+        check(env, nxrt_session_diagnostics(reinterpret_cast<NxrtSession *>(ptr), &d));
+        auto type = required(env->FindClass("ai/nxrt/SessionDiagnostics"));
+        auto ctor = required(env->GetMethodID(type, "<init>", "([BZZJJJJJJJJ)V"));
+        return required(env->NewObject(type, ctor, bytes(env, d.device, d.device_len),
+            static_cast<jboolean>(d.mixed), static_cast<jboolean>(d.fallback),
+            static_cast<jlong>(d.load_ns), static_cast<jlong>(d.runs),
+            static_cast<jlong>(d.total_run_ns), static_cast<jlong>(d.last_run_ns),
+            static_cast<jlong>(d.cache_hits), static_cast<jlong>(d.cache_misses),
+            static_cast<jlong>(d.prebind_hits), static_cast<jlong>(d.planned_activation_bytes)));
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_Native_version(JNIEnv *env, jobject) {
+    return guarded<jbyteArray>(env, [&] {
+        const char *version = nxrt_get_version_string();
+        return bytes(env, version, std::strlen(version));
     });
 }
