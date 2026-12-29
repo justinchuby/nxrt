@@ -300,7 +300,7 @@ const SOFTMAX_SINK_TOTAL: &str = r#"
     }
 "#;
 
-const SOFTMAX_END: &str = r#"
+const SOFTMAX_DENOMINATOR: &str = r#"
     for (int slice = 0; slice < args.scores.Slices(); ++slice) {
       float4 scores = args.scores.Read(x, y, slice, 0);
       for (int lane = 0; lane < 4; ++lane) {
@@ -314,6 +314,9 @@ const SOFTMAX_END: &str = r#"
       }
     }
   }
+"#;
+
+const SOFTMAX_PROBABILITIES: &str = r#"
   for (int slice = 0; slice < args.scores.Slices(); ++slice) {
     float4 result = args.output::zero_value;
     if (nonfinite) {
@@ -330,6 +333,9 @@ const SOFTMAX_END: &str = r#"
         }
       }
     }
+"#;
+
+const SOFTMAX_WRITE: &str = r#"
     args.output.Write(result, x, y, slice, 0);
   }
 }
@@ -1031,6 +1037,135 @@ pub(crate) fn softmax<B: AttentionBuilder>(
     softmax_with_bound(builder, scores, sink, exporter, false, None)
 }
 
+// Keep most score tiles within 1 GiB. A query group must stay with its
+// KV head, even when that group alone exceeds the target.
+fn kv_heads_per_tile(heads: i32, kv_heads: i32, queries: i32, keys: i32) -> i32 {
+    let per_group = i64::from(heads / kv_heads) * i64::from(queries) * i64::from(keys);
+    ((1_i64 << 28) / per_group).clamp(1, i64::from(kv_heads)) as i32
+}
+
+#[test]
+fn score_tiles_keep_complete_query_groups() {
+    assert_eq!(kv_heads_per_tile(8, 4, 1024, 1024), 4);
+    assert_eq!(kv_heads_per_tile(128, 64, 2560, 2560), 20);
+    assert_eq!(kv_heads_per_tile(64, 2, 4096, 4096), 1);
+}
+
+pub(super) fn dense_row_attention(
+    builder: &mut crate::drift::builder::Builder,
+    query: &crate::drift::builder::Value,
+    key: &crate::drift::builder::Value,
+    value: &crate::drift::builder::Value,
+    scale: f32,
+) -> Result<crate::drift::builder::Value> {
+    let [_, heads, queries, depth] = query.shape();
+    let [_, kh, keys, width] = value.shape();
+    let group = heads / kh;
+    let per = kv_heads_per_tile(heads, kh, queries, keys);
+    let mut parts = vec![];
+    for start in (0..kh).step_by(per as usize) {
+        let end = (start + per).min(kh);
+        let q = builder.slice(
+            query,
+            [0, start * group, 0, 0],
+            [1, end * group, queries, depth],
+            [1; 4],
+        )?;
+        let k = builder.slice(key, [0, start, 0, 0], [1, end, keys, depth], [1; 4])?;
+        let v = builder.slice(value, [0, start, 0, 0], [1, end, keys, width], [1; 4])?;
+        parts.push(dense_row_tile(builder, &q, &k, &v, scale)?);
+    }
+    builder.concat(&parts, 1)
+}
+
+/// Share each key across two queries, then consume probabilities directly
+/// without storing a second [heads, queries, keys] tensor. The dot products,
+/// exponentials and value accumulation stay in their original FP32 order.
+fn dense_row_tile(
+    builder: &mut crate::drift::builder::Builder,
+    query: &crate::drift::builder::Value,
+    key: &crate::drift::builder::Value,
+    value: &crate::drift::builder::Value,
+    scale: f32,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [_, heads, queries, depth] = query.shape();
+    let [_, kh, keys, width] = value.shape();
+    let group = heads / kh;
+    let root = literal(scale.sqrt());
+    let slices = depth / 4;
+    let outputs = width / 4;
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int x = ucl::GetGlobalId<0>() * 2;
+  int head = ucl::GetGlobalId<1>();
+  int block = ucl::GetGlobalId<2>();
+  if (x >= {queries} || head >= {heads} || block >= {keys}/4) return;
+  int h = head / {group};
+  float4 a = float4(0.0f), b = float4(0.0f);
+  for (int d = 0; d < {slices}; ++d) {{
+    float4 q = args.query.Read(x, head, d, 0) * {root};
+    float4 r = args.query.Read(x+1, head, d, 0) * {root};
+    for (int j = 0; j < 4; ++j) {{
+      float4 k = args.key.Read(block*4+j, h, d, 0) * {root};
+      a[j] += dot(q, k);
+      b[j] += dot(r, k);
+    }}
+  }}
+  args.output.Write(a, x, head, block, 0);
+  args.output.Write(b, x+1, head, block, 0);
+}}
+"#
+    );
+    // SAFETY: admission requires complete query pairs, key vectors and
+    // channel slices. Head grouping is exact and all grid tails are checked.
+    let logits = unsafe {
+        builder.shader(
+            &source,
+            &[(c"query", query), (c"key", key)],
+            &[(
+                c"output",
+                Tensor::new([1, heads, queries, keys], Scalar::F32)?,
+            )],
+            Some([queries as u32 / 2, heads as u32, keys as u32 / 4]),
+            Some([32, 1, 4]),
+        )?
+    };
+    let source = format!(
+        r#"{SOFTMAX_START}{SOFTMAX_MAX}{SOFTMAX_TOTAL}{SOFTMAX_DENOMINATOR}
+  float4 sum[{outputs}] = {{}};
+{SOFTMAX_PROBABILITIES}
+    for (int j = 0; j < 4; ++j) {{
+      if (result[j] != 0.0f) {{
+        #pragma unroll
+        for (int d = 0; d < {outputs}; ++d) {{
+          sum[d] += result[j] * args.values.Read(slice * 4 + j, y / {group}, d, 0);
+        }}
+      }}
+    }}
+  }}
+  for (int d = 0; d < {outputs}; ++d) args.output.Write(sum[d], x, y, d, 0);
+}}
+"#
+    );
+    // SAFETY: each work item owns a complete output row. Keys and values
+    // share a token count divisible by four, so all four reads are valid.
+    let out = unsafe {
+        builder.shader(
+            &source,
+            &[(c"scores", &logits[0]), (c"values", value)],
+            &[(
+                c"output",
+                Tensor::new([1, heads, queries, width], Scalar::F32)?,
+            )],
+            Some([queries as u32, heads as u32, 1]),
+            Some([128, 1, 1]),
+        )?
+    };
+    Ok(out[0].clone())
+}
+
 /// Use one SIMD group per row to scan and normalize long attention rows.
 /// Broadcast exponentials in key order to keep the scalar FP32 sum.
 pub(crate) fn simd_row_softmax(
@@ -1138,11 +1273,10 @@ pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
             "slice < args.limit.Read(0, 0, 0, 0).x",
         );
     }
-    let end_code = if bound {
-        SOFTMAX_END.replace("slice < args.scores.Slices()", "slice < last_score_block")
-    } else {
-        SOFTMAX_END.to_owned()
-    };
+    let mut end_code = [SOFTMAX_DENOMINATOR, SOFTMAX_PROBABILITIES, SOFTMAX_WRITE].concat();
+    if bound {
+        end_code = end_code.replace("slice < args.scores.Slices()", "slice < last_score_block");
+    }
     let code = [
         SOFTMAX_START,
         if has_sink { SOFTMAX_SINK } else { "" },

@@ -18795,6 +18795,71 @@ fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::R
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_batched_attention_keeps_query_pairs_and_kv_groups() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let (n, m, d, v) = (1026, 1028, 12, 20);
+    let [q, k, value, y] = [[2, 4, n, d], [2, 2, m, d], [2, 2, m, v], [2, 4, n, v]]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    g.set_inputs(vec![q, k, value]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(value)],
+        vec![y],
+    ));
+    let sign = |i: usize| if i.is_multiple_of(2) { 1.0f32 } else { -1.0 };
+    let mut query = vec![0.; 8 * n * d];
+    let mut key = vec![0.; 4 * m * d];
+    for (i, row) in query.chunks_exact_mut(d).enumerate() {
+        row[d - 1] = if i / n < 4 {
+            sign(i + i / n) * (d as f32).sqrt()
+        } else {
+            1e30
+        };
+    }
+    for (i, row) in key.chunks_exact_mut(d).enumerate() {
+        row[d - 1] = match i / m {
+            0 | 1 => sign(i),
+            2 => sign(i) * 1e30,
+            _ => -1e30,
+        };
+    }
+    // Batch two has tied positive infinities or a fully blocked row.
+    // Zero probability must suppress NaN values at the other positions.
+    let factor = |h: usize, c: usize| (h * v + c + 1) as f32 / 128.;
+    let values = (0..4 * m * v)
+        .map(|i| {
+            let h = i / v / m;
+            if h == 3 || (h == 2 && sign(i / v) < 0.) {
+                f32::NAN
+            } else {
+                sign(i / v) * factor(h, i % v)
+            }
+        })
+        .collect::<Vec<_>>();
+    let result = run_static_metal(&g, &[&query, &key, &values])?;
+    for (i, actual) in result.into_iter().enumerate() {
+        let row = i / v;
+        let h = row / n / 2;
+        let expected = factor(h, i % v)
+            * match h {
+                0 | 1 => sign(row + row / n) * 1.0f32.tanh(),
+                2 => 1.,
+                _ => 0.,
+            };
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "lane {i}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn run_static_metal(g: &Graph, data: &[&[f32]]) -> anyhow::Result<Vec<f32>> {
     run_typed_metal(g, data, DataType::Float32, f32::NAN)
