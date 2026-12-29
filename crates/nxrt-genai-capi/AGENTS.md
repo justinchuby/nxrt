@@ -3,7 +3,8 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- C ABI surface for GenAI generation (`nxrt_*`), panic-fencing Rust errors into machine-parseable status codes and retrievable messages.
+- C ABI surface for GenAI generation (`oge_*`), panic-fencing Rust errors into machine-parseable status codes and retrievable messages.
+- Generate `include/onnx_genai.h` with `python3 scripts/generate_capi.py` after changing Rust exports.
 
 ## Does not own
 - Reference execution. Keep ORT selection and distribution outside the Native binding.

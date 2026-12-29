@@ -96,9 +96,11 @@ runtime availability and actual execution.
 ## Regenerate and verify the C ABI
 
 The Rust exports, `repr(C)` types and their safety documentation in
-`crates/nxrt-capi/src` define the standalone C API. Edit them there.
+`crates/nxrt-capi/src` define the standalone C API. The optional generation
+library has its own exports in `crates/nxrt-genai-capi/src`. Edit the Rust
+source in the corresponding crate.
 The generator uses the cbindgen version in Cargo.lock and the public names in
-[the binding configuration](../../crates/nxrt-capi/cbindgen.toml). The three
+[the binding configuration](../../crates/nxrt-capi/cbindgen.toml). All four
 headers stay in Git so app builds need no generator.
 
 From the repository root with Python 3.11 or later, run
@@ -112,7 +114,10 @@ python3 scripts/generate_capi.py --check --verify-exports
 Commit all headers with any ABI changes. `--check` compares bytes without
 writing. `--verify-exports` additionally builds host shared libraries on
 Linux or macOS and uses `nm` to compare the exported `nxrt_*` names to the
-Core, Hub, Text and combined declarations with and without archive support. CI also compiles the headers as C11 and C++17.
+Core, Hub, Text and combined declarations with and without archive support.
+It independently checks the GenAI library's `oge_*` exports against
+[onnx_genai.h](../../crates/nxrt-genai-capi/include/onnx_genai.h).
+CI also compiles the headers as C11 and C++17.
 These checks enforce agreement at one revision. Review compatibility with
 older client binaries separately.
 

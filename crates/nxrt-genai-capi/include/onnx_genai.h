@@ -1,21 +1,4 @@
-/*
- * onnx_genai.h — C ABI for onnx-genai (crate: onnx-genai-capi)
- *
- * Load a model, generate text, and — the point of this header — plug in your own
- * token sampler. The Rust generation loop still runs the full logit-processor
- * chain (temperature, top-k/top-p, min-p, repetition/frequency/presence
- * penalties, constraints) configured on the request; your sampler only replaces
- * the final token pick that would otherwise be greedy/categorical.
- *
- * Conventions
- * -----------
- *  - Fallible functions return a pointer that is NULL on failure; call
- *    oge_last_error() for a thread-local, human-readable message.
- *  - Every char* returned by this library must be freed with oge_string_free().
- *  - Opaque handles are freed exactly once with their matching *_free function,
- *    which is NULL-tolerant, so `free(x); x = NULL;` prevents double-free.
- *  - No panic/exception crosses the boundary.
- */
+/* Generated from nxrt-genai-capi by python3 scripts/generate_capi.py. Do not edit. */
 #ifndef ONNX_GENAI_H
 #define ONNX_GENAI_H
 
@@ -26,24 +9,28 @@
 extern "C" {
 #endif
 
-/* Opaque handles. */
+/*
+ Opaque handle to a loaded generation engine.
+ */
 typedef struct OgeEngine OgeEngine;
+
+/*
+ Opaque handle to a boxed foreign sampler.
+ */
 typedef struct OgeSampler OgeSampler;
 
 /*
- * Token-selection callback.
- *
- *  user_data      opaque pointer from OgeSamplerVTable.user_data
- *  logits         post-processor logits for this step (length == vocab size);
- *                 filtered-out tokens are -inf. Read-only, valid only for the
- *                 duration of the call.
- *  logits_len     vocabulary size
- *  generated      token ids generated so far this request (read-only)
- *  generated_len  number of generated tokens
- *  step           0-based decode step index
- *
- * Returns the chosen token id, which must satisfy 0 <= token < logits_len.
- * An invalid index fails the turn. User callback side effects cannot be undone.
+ C callback that selects a token id from processed logits.
+
+ Arguments:
+ * `user_data` — the pointer supplied in [`OgeSamplerVTable::user_data`].
+ * `logits` / `logits_len` — the post-processor logits for the current step
+   (length is the vocabulary size). Filtered-out tokens are `-inf`.
+ * `generated` / `generated_len` — token ids generated so far this request.
+ * `step` — 0-based decode step index.
+
+ Returns the chosen token id. It must be a valid index into `logits`
+ (`0 <= token < logits_len`); an invalid index fails generation before token publication.
  */
 typedef uint32_t (*OgeSampleFn)(void *user_data,
                                 const float *logits,
@@ -52,62 +39,125 @@ typedef uint32_t (*OgeSampleFn)(void *user_data,
                                 size_t generated_len,
                                 size_t step);
 
-/* Optional destructor for user_data, called once when the sampler is dropped. */
+/*
+ Optional destructor for [`OgeSamplerVTable::user_data`], invoked once when the
+ sampler is dropped (via `oge_sampler_free` or after generation consumes it).
+ */
 typedef void (*OgeFreeFn)(void *user_data);
 
-/* Description of a foreign sampler. */
+/*
+ `#[repr(C)]` description of a foreign sampler.
+ */
 typedef struct OgeSamplerVTable {
-  void *user_data;   /* passed to every callback; may be NULL              */
-  OgeSampleFn sample; /* required                                          */
-  const char *name;  /* optional (copied); NULL -> "foreign"              */
-  OgeFreeFn free;    /* optional; NULL -> library never frees user_data   */
+  /*
+   Opaque state passed back to every callback. May be null.
+   */
+  void *user_data;
+  /*
+   Required token-selection callback.
+   */
+  OgeSampleFn sample;
+  /*
+   Optional NUL-terminated name (borrowed, copied on construction). May be
+   null, in which case the sampler is named `"foreign"`.
+   */
+  const char *name;
+  /*
+   Optional destructor for `user_data`; null means the library never frees it.
+   */
+  OgeFreeFn free;
 } OgeSamplerVTable;
 
 /*
- * Create a sampler from a vtable. Returns NULL on failure. Free with
- * oge_sampler_free(), OR pass it to oge_engine_generate_with_sampler(), which
- * takes ownership and frees it for you.
- */
-OgeSampler *oge_sampler_new(OgeSamplerVTable vtable);
+ Borrow the most recent error message for the calling thread as a
+ NUL-terminated C string, or `NULL` if the last call on this thread succeeded.
 
-/* Free a sampler that was NOT consumed by a generate call. NULL-tolerant. */
-void oge_sampler_free(OgeSampler *sampler);
+ The pointer is owned by the library and valid until the next fallible call on
+ the same thread. Do **not** free it.
 
-/* Load a model directory. Returns NULL on failure. Free with oge_engine_free(). */
-OgeEngine *oge_engine_load(const char *model_dir);
-
-/* Free an engine. NULL-tolerant. */
-void oge_engine_free(OgeEngine *engine);
-
-/*
- * Generate with the engine's default sampler (greedy/categorical per request
- * options). max_new_tokens == 0 keeps the request default. Returns a heap char*
- * (free with oge_string_free) or NULL on failure.
- */
-char *oge_engine_generate(OgeEngine *engine, const char *prompt,
-                          size_t max_new_tokens);
-
-/*
- * Generate using your sampler. CONSUMES `sampler` (frees it on success and
- * failure); do not use or free it afterwards. Returns a heap char* (free with
- * oge_string_free) or NULL on failure.
- */
-char *oge_engine_generate_with_sampler(OgeEngine *engine, const char *prompt,
-                                       size_t max_new_tokens,
-                                       OgeSampler *sampler);
-
-/* Free a char* returned by this library. NULL-tolerant. */
-void oge_string_free(char *text);
-
-/*
- * Thread-local message for the most recent failure on this thread, or NULL if
- * the last call succeeded. Borrowed — do NOT free; valid until the next
- * fallible call on the same thread.
+ # Safety
+ Trivially safe; returns a borrowed pointer or null.
  */
 const char *oge_last_error(void);
 
+/*
+ Create a sampler from a vtable. Returns null on failure (see
+ [`oge_last_error`]). Free with `oge_sampler_free`, or hand it to
+ `oge_engine_generate_with_sampler`, which consumes it.
+
+ # Safety
+ Provide a non-null sample function. Keep callbacks and user data valid
+ on the generation and destruction threads until the sampler is dropped.
+ Callbacks must never unwind or retain borrowed arrays. A non-null name
+ must be a NUL-terminated string valid through this call.
+ */
+struct OgeSampler *oge_sampler_new(struct OgeSamplerVTable vtable);
+
+/*
+ Free a sampler created by `oge_sampler_new` that was **not** consumed by a
+ generation call. Null-tolerant. Invokes the vtable's `free`, if any.
+
+ # Safety
+ `sampler` must be null or a pointer previously returned by `oge_sampler_new`
+ and not yet freed/consumed.
+ */
+void oge_sampler_free(struct OgeSampler *sampler);
+
+/*
+ Load a model directory into an engine. Returns null on failure (see
+ [`oge_last_error`]). Free with `oge_engine_free`.
+
+ # Safety
+ `model_dir` must be a valid NUL-terminated UTF-8 path.
+ */
+struct OgeEngine *oge_engine_load(const char *model_dir);
+
+/*
+ Free an engine created by `oge_engine_load`. Null-tolerant.
+
+ # Safety
+ `engine` must be null or a pointer previously returned by `oge_engine_load`
+ and not yet freed.
+ */
+void oge_engine_free(struct OgeEngine *engine);
+
+/*
+ Generate text with the engine's default sampler (greedy/categorical per the
+ request options). Returns a heap `char*` (free with `oge_string_free`) or null
+ on failure (see [`oge_last_error`]). `max_new_tokens == 0` keeps the request
+ default.
+
+ # Safety
+ `engine` must be a valid engine pointer; `prompt` a valid NUL-terminated
+ UTF-8 string.
+ */
+char *oge_engine_generate(struct OgeEngine *engine, const char *prompt, size_t max_new_tokens);
+
+/*
+ Generate text using a caller-supplied sampler. **Consumes `sampler`** (it is
+ freed by this call, success or failure); do not use or free it afterwards.
+ Returns a heap `char*` (free with `oge_string_free`) or null on failure.
+
+ # Safety
+ `engine` must be a valid engine pointer; `prompt` a valid NUL-terminated
+ UTF-8 string; `sampler` a pointer from `oge_sampler_new` not yet freed/consumed.
+ */
+char *oge_engine_generate_with_sampler(struct OgeEngine *engine,
+                                       const char *prompt,
+                                       size_t max_new_tokens,
+                                       struct OgeSampler *sampler);
+
+/*
+ Free a `char*` returned by any function in this library. Null-tolerant.
+
+ # Safety
+ `text` must be null or a pointer previously returned by this library and not
+ yet freed.
+ */
+void oge_string_free(char *text);
+
 #ifdef __cplusplus
-} /* extern "C" */
+}
 #endif
 
 #endif /* ONNX_GENAI_H */

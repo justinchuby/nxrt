@@ -12,7 +12,9 @@ that would otherwise be greedy argmax or categorical sampling).
 
 ## Surface
 
-See [`include/nxrt.h`](include/nxrt.h) for the full, documented API.
+See [`include/onnx_genai.h`](include/onnx_genai.h) for the full API.
+Run `python3 scripts/generate_capi.py` at the repository root after changing Rust
+declarations. CI checks the header and the compiled library's exported symbols.
 
 | Function | Purpose |
 | --- | --- |
