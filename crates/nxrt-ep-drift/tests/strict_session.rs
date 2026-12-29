@@ -27032,14 +27032,26 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
     }
 
     // 3. Large finite FP32 activation (>65504) with FP16 weights must stay finite (not overflow to inf).
-    for (dtype, ic, oc, ih, iw, pad) in [
-        (DataType::Float16, 4usize, 4usize, 1usize, 34usize, 0usize),
-        (DataType::Float16, 32, 64, 5, 40, 1),
-        (DataType::BFloat16, 32, 64, 5, 64, 1),
+    for (dtype, batch, ic, oc, ih, iw, pad) in [
+        (
+            DataType::Float16,
+            1usize,
+            4usize,
+            4usize,
+            1usize,
+            34usize,
+            0usize,
+        ),
+        (DataType::Float16, 1, 32, 64, 5, 40, 1),
+        (DataType::BFloat16, 1, 32, 64, 5, 64, 1),
+        // Interleaved batches: incomplete final fragment group and
+        // complete groups at the wide output tile threshold.
+        (DataType::Float16, 3, 32, 128, 35, 40, 1),
+        (DataType::BFloat16, 4, 32, 128, 16, 64, 1),
     ] {
         let (kd, kh, kw) = (1usize, 1 + 2 * pad, 3usize);
         let (id, od, oh, ow) = (1usize, 1usize, ih, iw + 2 * pad - 2);
-        let x_vals: Vec<f32> = (0..ic * ih * iw)
+        let x_vals: Vec<f32> = (0..batch * ic * ih * iw)
             .map(|i| 70_000.0 + (i % 251) as f32 * 0.125)
             .collect();
         let mut w_raw = vec![0.0f32; oc * ic * kd * kh * kw];
@@ -27050,10 +27062,18 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
         }
         let mut g = Graph::new();
         g.set_opset_import(String::new(), 24);
-        let x = g.create_named_value("x", DataType::Float32, static_shape([1, ic, id, ih, iw]));
+        let x = g.create_named_value(
+            "x",
+            DataType::Float32,
+            static_shape([batch, ic, id, ih, iw]),
+        );
         let wh = g.create_named_value("w_h", dtype, static_shape([oc, ic, kd, kh, kw]));
         let wf = g.create_value(DataType::Float32, static_shape([oc, ic, kd, kh, kw]));
-        let y = g.create_named_value("y", DataType::Float32, static_shape([1, oc, od, oh, ow]));
+        let y = g.create_named_value(
+            "y",
+            DataType::Float32,
+            static_shape([batch, oc, od, oh, ow]),
+        );
         g.add_input(x);
         g.add_output(y);
         g.set_initializer(
@@ -27080,24 +27100,30 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
             .model_graph(g, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
-        let out = session.run(&[("x", &Tensor::from_f32(&[1, ic, id, ih, iw], &x_vals)?)])?;
+        let out = session.run(&[("x", &Tensor::from_f32(&[batch, ic, id, ih, iw], &x_vals)?)])?;
         let got = out[0].to_vec_f32();
-        for o in 0..oc {
-            for y in 0..oh {
-                for x in 0..ow {
-                    let offset = if o % 2 == 0 { 0 } else { 2 * pad };
-                    let expected =
-                        match ((y + offset).checked_sub(pad), (x + offset).checked_sub(pad)) {
-                            (Some(r), Some(c)) if r < ih && c < iw => {
-                                x_vals[(o % ic * ih + r) * iw + c]
-                            }
-                            _ => 0.,
-                        };
-                    assert_eq!(
-                        got[(o * oh + y) * ow + x],
-                        expected,
-                        "{dtype:?} at {o},{y},{x}"
-                    );
+        assert_eq!(got.len(), batch * oc * oh * ow);
+        for (x_vals, got) in x_vals
+            .chunks_exact(ic * ih * iw)
+            .zip(got.chunks_exact(oc * oh * ow))
+        {
+            for o in 0..oc {
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let offset = if o % 2 == 0 { 0 } else { 2 * pad };
+                        let expected =
+                            match ((y + offset).checked_sub(pad), (x + offset).checked_sub(pad)) {
+                                (Some(r), Some(c)) if r < ih && c < iw => {
+                                    x_vals[(o % ic * ih + r) * iw + c]
+                                }
+                                _ => 0.,
+                            };
+                        assert_eq!(
+                            got[(o * oh + y) * ow + x],
+                            expected,
+                            "{dtype:?} at {o},{y},{x}"
+                        );
+                    }
                 }
             }
         }
