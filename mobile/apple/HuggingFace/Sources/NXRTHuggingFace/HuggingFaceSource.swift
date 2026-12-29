@@ -9,6 +9,10 @@ private let endpoint = URL(string: "https://huggingface.co")!
 /// original repository listing for HubSnapshot.browse and HubArtifact.resolve.
 public enum HuggingFaceCatalog {
   public static func search(_ query: String) async throws -> [HubModel] {
+    #if TEST_HUB_RECOVERY
+    precondition(ProcessInfo.processInfo.environment["NXRT_RECOVERY_OFFLINE"] == nil,
+                 "Unexpected Hub search during cold recovery")
+    #endif
     _ = try HubSnapshot.searchURL(query)
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [SearchTransport.self]

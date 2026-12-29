@@ -249,6 +249,13 @@ public struct HubArtifact: Sendable {
       let start = offset
       try await read(url, maxBytes: bytes, offset: start, configuration: configuration, accept: { status, range in
         try checkTransfer(nxrt_hub_transfer_accept(transfer, status, range))
+        #if TEST_HUB_RECOVERY
+        if start > 0 {
+          // Report only the accepted range and status, never a signed URL.
+          let file = URL.applicationSupportDirectory.appendingPathComponent("recovery-response")
+          try Data("\(start) \(status)".utf8).write(to: file, options: .atomic)
+        }
+        #endif
         if status == 200 && start != 0 {
           offset = 0
           progress(offset, bytes)
@@ -364,6 +371,10 @@ private func read(_ url: URL, maxBytes: UInt64, offset: UInt64 = 0,
                   configuration: URLSessionConfiguration = .ephemeral,
                   preview: Bool = false, accept: ((UInt32, String?) throws -> Void)? = nil,
                   consume: (Data) throws -> Void) async throws {
+  #if TEST_HUB_RECOVERY
+  precondition(ProcessInfo.processInfo.environment["NXRT_RECOVERY_OFFLINE"] == nil,
+               "Unexpected Hub request during cold recovery")
+  #endif
   let session = URLSession(configuration: configuration, delegate: ManualRedirect(), delegateQueue: nil)
   defer { session.invalidateAndCancel() }
   let (stream, http) = try await openResponse(url, session: session, offset: offset, lastByte: preview ? maxBytes - 1 : nil)
