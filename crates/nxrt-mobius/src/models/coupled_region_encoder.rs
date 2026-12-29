@@ -54,21 +54,12 @@ impl PostNormAttention {
         let q = project(&self.query, x)?;
         let k = project(&self.key, memory)?;
         let v = project(&self.value, memory)?;
-        let k = op.transpose(&k, &[0, 1, 3, 2])?;
-        let scores = op.matmul(&q, &k)?;
-        let scores = op.onnx(
-            "Div",
-            &[(&scores).into(), Input::F32((head as f32).sqrt())],
+        // The finite additive mask preserves eager softmax on fully masked rows.
+        let y = op.onnx(
+            "Attention",
+            &[(&q).into(), (&k).into(), (&v).into(), mask.into()],
             &[],
         )?;
-        // Finite additive masking preserves eager softmax for fully masked rows.
-        let scores = op.add(&scores, mask)?;
-        let probs = op.onnx(
-            "Softmax",
-            &[(&scores).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let y = op.matmul(&probs, &v)?;
         let y = op.transpose(&y, &[0, 2, 1, 3])?;
         let y = op.reshape_to(&y, &[0, 0, width])?;
         let y = self.output.forward(op, y)?;
@@ -149,7 +140,7 @@ impl CoupledRegionEncoder {
         limits: Limits,
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
-        let [text, _, pooled] = self.forward(&mut graph)?;
+        let (text, _, pooled) = self.forward(&mut graph, false)?;
         let mut op = graph.ops();
         let prediction = prediction.forward(&mut op, text)?;
         let relationship = relationship.forward(&mut op, pooled.clone())?;
@@ -168,7 +159,7 @@ impl CoupledRegionEncoder {
 
     pub fn build_answer_scores(&self, head: &NormalizedReadout, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
-        let [_, _, pooled] = self.forward(&mut graph)?;
+        let (_, _, pooled) = self.forward(&mut graph, false)?;
         let answers = head.forward(&mut graph.ops(), pooled)?;
         graph.output("question_answering_score", &answers)?;
         graph.finish()
@@ -176,14 +167,19 @@ impl CoupledRegionEncoder {
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
-        let [text, vision, pooled] = self.forward(&mut graph)?;
+        let (text, vision, pooled) = self.forward(&mut graph, true)?;
+        let vision = vision.ok_or_else(|| invalid("missing requested vision output"))?;
         graph.output("language_output", &text)?;
         graph.output("vision_output", &vision)?;
         graph.output("pooled_output", &pooled)?;
         graph.finish()
     }
 
-    pub(super) fn forward(&self, graph: &mut GraphBuilder) -> Result<[Value; 3]> {
+    fn forward(
+        &self,
+        graph: &mut GraphBuilder,
+        emit_vision: bool,
+    ) -> Result<(Value, Option<Value>, Value)> {
         let heads =
             i64::try_from(self.heads.get()).map_err(|_| invalid("head count exceeds Int64"))?;
         let batch = graph.symbol("batch")?;
@@ -220,14 +216,22 @@ impl CoupledRegionEncoder {
             })?;
         }
         for (i, block) in self.cross.iter().enumerate() {
-            (text, vision) = op.with_scope(format!("cross/{i}"), |op| {
+            // Cross attention reads both original streams. The final reverse
+            // direction cannot affect a text-only prediction or pooled head.
+            let (next, next_vision) = op.with_scope(format!("cross/{i}"), |op| {
                 let x = block.cross.forward(op, &text, &vision, &vm, heads)?;
-                let y = block.cross.forward(op, &vision, &text, &tm, heads)?;
-                Ok((
-                    block.text.forward(op, &x, &tm, heads)?,
-                    block.vision.forward(op, &y, &vm, heads)?,
-                ))
+                let next_vision = if emit_vision || i + 1 < self.cross.len() {
+                    let y = block.cross.forward(op, &vision, &text, &tm, heads)?;
+                    Some(block.vision.forward(op, &y, &vm, heads)?)
+                } else {
+                    None
+                };
+                Ok((block.text.forward(op, &x, &tm, heads)?, next_vision))
             })?;
+            text = next;
+            if let Some(next_vision) = next_vision {
+                vision = next_vision;
+            }
         }
         let first = op.onnx(
             "Gather",
@@ -236,6 +240,6 @@ impl CoupledRegionEncoder {
         )?;
         let pooled = self.pooler.forward(&mut op, first)?;
         let pooled = op.unary("Tanh", &pooled)?;
-        Ok([text, vision, pooled])
+        Ok((text, emit_vision.then_some(vision), pooled))
     }
 }

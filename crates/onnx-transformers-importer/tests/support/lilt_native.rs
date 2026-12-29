@@ -177,6 +177,7 @@ fn lilt_embedding_streams_match_padding_and_box_projection_reference() {
     let text = Tensor::from_i64(&[1, 3], &IDS).unwrap();
     let segment = Tensor::from_i64(&[1, 3], &SEGMENTS).unwrap();
     let boxes = Tensor::from_i64(&[1, 3, 4], BOXES.as_flattened()).unwrap();
+    super::quality::assert_clean(&model.graph);
     let out = session(model.graph, model.weights, "none")
         .run(&[
             ("input_ids", &text),
@@ -454,6 +455,7 @@ fn lilt_shared_attention_and_each_checkpoint_head_match_scalar_reference() {
             ImportOptions::default(),
         )
         .unwrap_or_else(|e| panic!("{arch}: {e:#}"));
+        super::quality::assert_clean(&model.graph);
         let out = session(model.graph, model.weights, "none")
             .run(&[
                 ("input_ids", &ids),
