@@ -73,5 +73,11 @@ error details, thread ownership, double close and a refused run after close.
 
 With the same prerequisites, attach an ARM64 Android device and run
 `mobile/android/build-aar.sh :playground:installDebug` from the repository root.
-Open **NXRT Playground**. The bundled ReLU graph maps −1, 0, 2, 3 to 0, 0, 2, 3.
-Adjust the four sliders and run again. The sample requires no network permission.
+Open **NXRT Playground**. In Tensor Lab, the bundled ReLU graph maps −1, 0, 2, 3 to 0, 0, 2, 3.
+Adjust the four sliders and run again. Only Playground declares Internet access,
+for the [opt-in Digits download](../README.md). The AAR requires none.
+
+After building the host JNI library with the smoke commands, run
+`NXRT_MNIST_MODEL=download gradle -p mobile/android :playground:testDebugUnitTest`.
+Replace `download` with an absolute path to the pinned model to run offline.
+With this variable unset, the model-dependent test is skipped.

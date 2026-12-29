@@ -8,6 +8,10 @@ plugins {
 android {
     namespace = "ai.nxrt"
     compileSdk = 35
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
     ndkVersion = "28.2.13676358"
     defaultConfig {
         minSdk = 26

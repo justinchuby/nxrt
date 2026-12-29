@@ -5,7 +5,10 @@ import SwiftUI
 struct PlaygroundApp: App {
   var body: some Scene {
     WindowGroup {
-      TensorLab()
+      TabView {
+        Handwriting().tabItem { Label("Digits", systemImage: "pencil.tip") }
+        TensorLab().tabItem { Label("Tensor Lab", systemImage: "waveform.path.ecg") }
+      }
     }
   }
 }

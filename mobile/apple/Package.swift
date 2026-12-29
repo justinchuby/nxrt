@@ -4,7 +4,10 @@ import PackageDescription
 let package = Package(
   name: "NXRT",
   platforms: [.iOS(.v16), .macOS(.v13)],
-  products: [.library(name: "NXRT", targets: ["NXRT"])],
+  products: [
+    .library(name: "NXRT", targets: ["NXRT"]),
+    .library(name: "PlaygroundKit", targets: ["PlaygroundKit"]),
+  ],
   targets: [
     .binaryTarget(name: "CNXRT", path: "Artifacts/CNXRT.xcframework"),
     .target(
@@ -12,6 +15,7 @@ let package = Package(
       linkerSettings: [
         .linkedFramework("Accelerate"), .linkedLibrary("c++"),
       ]),
-    .testTarget(name: "NXRTTests", dependencies: ["NXRT"]),
+    .target(name: "PlaygroundKit", dependencies: ["NXRT"]),
+    .testTarget(name: "NXRTTests", dependencies: ["NXRT", "PlaygroundKit"]),
   ]
 )

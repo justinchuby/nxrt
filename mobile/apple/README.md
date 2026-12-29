@@ -19,7 +19,12 @@ open Playground/Playground.xcodeproj
 The script assembles the three development slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.
-Run the Playground scheme. The four initial inputs −1, 0, 2, 3 should produce 0, 0, 2, 3.
+Run the Playground scheme. The [Digits tab](../README.md) offers an optional
+Hugging Face download. To test the live download, integrity check, offline recognition
+and deletion from SwiftPM, run `NXRT_MNIST_MODEL=download swift test`.
+Set the variable to an absolute path to test using a previously downloaded model.
+
+In Tensor Lab the four initial inputs −1, 0, 2, 3 should produce 0, 0, 2, 3.
 Move a slider and tap **Run on device**. Inference is local and needs no downloads.
 
 To verify the device build without signing, run

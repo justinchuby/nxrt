@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="NXRT Playground" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".PlaygroundActivity" android:exported="true">
             <intent-filter>

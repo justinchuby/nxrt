@@ -27,7 +27,19 @@ class PlaygroundActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(Modifier.fillMaxSize()) { TensorLab() }
+                var digits by remember { mutableStateOf(true) }
+                Scaffold(
+                    bottomBar = {
+                        NavigationBar {
+                            NavigationBarItem(digits, { digits = true }, { Text("✎") }, label = { Text("Digits") })
+                            NavigationBarItem(!digits, { digits = false }, { Text("∑") }, label = { Text("Tensor Lab") })
+                        }
+                    }
+                ) { insets ->
+                    Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                        if (digits) Handwriting() else TensorLab()
+                    }
+                }
             }
         }
     }

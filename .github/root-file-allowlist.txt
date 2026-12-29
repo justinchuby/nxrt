@@ -55,6 +55,7 @@ conformance
 crates
 docs
 examples
+mobile
 python
 schema
 scripts
