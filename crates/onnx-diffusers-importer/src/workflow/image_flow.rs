@@ -195,8 +195,13 @@ pub(super) fn assemble(
     let limits = o.graph_limits;
     let f = DataType::Float32;
     let guided = o.guidance_scale.is_some();
-    let spatial = (discrete && !video).then_some(ImageGeometry {
-        batch: ImageBatch::Fixed,
+    let request_shape = [batch, channels, height, width];
+    let spatial = discrete.then_some(ImageGeometry {
+        batch: if video {
+            ImageBatch::Clips(std::num::NonZeroUsize::new(frames).context("invalid clip length")?)
+        } else {
+            ImageBatch::Fixed
+        },
         channels,
         patch: std::num::NonZeroUsize::new(patch).context("zero patch")?,
         expansion: factor,
@@ -209,7 +214,7 @@ pub(super) fn assemble(
         let wf = noise::spatial(
             WorkflowBuilder::new(),
             limits,
-            decode,
+            request_shape,
             profile,
             None,
             &mut stages,
@@ -318,12 +323,19 @@ pub(super) fn assemble(
     let scale = decoder.scaling_factor.recip();
     let normalize = if video {
         let mut g = GraphBuilder::new(limits);
-        let x = g.input("x", f, latent.iter().copied().map(Into::into).collect())?;
-        // The workflow publishes one clip. Fold its unit batch away and keep
-        // frame reordering and latent normalization in the same component.
-        let x = g.ops().reshape_to(
-            &x,
-            &[channels as i64, frames as i64, height as i64, width as i64],
+        let dims = vec![
+            batch.into(),
+            channels.into(),
+            frames.into(),
+            g.symbol("height")?,
+            g.symbol("width")?,
+        ];
+        let x = g.input("x", f, dims)?;
+        // One clip. Remove the unit batch without fixing the spatial axes.
+        let x = g.ops().onnx(
+            "Squeeze",
+            &[(&x).into(), nxrt_mobius::builder::Input::Ints(&[0])],
+            &[],
         )?;
         let y = g.ops().transpose(&x, &[1, 0, 2, 3])?;
         let y = g.ops().onnx("Mul", &[(&y).into(), scale.into()], &[])?;
@@ -346,9 +358,9 @@ pub(super) fn assemble(
     ]);
     let (wf, model) = register_stages(wf, primary, stages)?;
     let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
-    let (state, pixels) = if spatial.is_some() {
+    let (state, pixels) = if let Some(profile) = spatial {
         (
-            spatial_contract(&decode, "latent", false)?,
+            noise::latent_contract(&request_shape, profile.batch)?,
             spatial_contract(&image, "image", false)?,
         )
     } else {

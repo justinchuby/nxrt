@@ -86,6 +86,15 @@ pub(super) fn waveform(
     )
 }
 
+pub(super) fn latent_contract(latent: &[usize; 4], batch: ImageBatch) -> Result<TensorContract> {
+    let mut port = spatial_contract(latent, "latent", batch.dynamic())?;
+    if let Some(frames) = batch.frames() {
+        port.shape
+            .insert(2, TensorDimension::Fixed(i64::try_from(frames)?));
+    }
+    Ok(port)
+}
+
 pub(super) fn spatial(
     mut wf: WorkflowBuilder,
     limits: GraphLimits,
@@ -187,11 +196,7 @@ pub(super) fn spatial(
             feeds.push(("ids_2", "input_ids_2"));
         }
     }
-    selection(
-        wf,
-        spatial_contract(&latent, "latent", profile.batch.dynamic())?,
-        feeds,
-    )
+    selection(wf, latent_contract(&latent, profile.batch)?, feeds)
 }
 
 fn select(
