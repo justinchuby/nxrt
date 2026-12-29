@@ -125,8 +125,11 @@ class GenerationModel private constructor() : Closeable {
                 }
             } finally {
                 turn.cancel()
-                synchronized(this@GenerationModel) { active = null }
                 producer.cancel()
+                // Keep the model busy until the owner has released the request.
+                // Never join under the model lock or on a cancelled collector.
+                withContext(NonCancellable) { producer.join() }
+                synchronized(this@GenerationModel) { active = null }
             }
         }
     }

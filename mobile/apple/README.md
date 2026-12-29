@@ -344,9 +344,13 @@ for the next demand, so a slow UI never builds up a queue of text. A workflow
 may commit an entire turn before the first callback. An empty token fragment
 can represent pending UTF-8 or a special token. The sequence ends with a finish
 reason or throws. Breaking a loop drops its iterator. If retaining an iterator
-manually, call `cancel()` before abandoning it. Task cancellation is observed
-while awaiting or entering `next()`. Repeated `close()` calls are safe and wait
-for teardown even when the producer is paused.
+manually, `cancel()` signals the producer and returns immediately.
+Use `await iterator.cancelAndWait()` to wait for native request release
+before reusing the loaded model. This is safe before first demand and on
+repeat calls. Task cancellation observed entering or awaiting `next()`
+also drains the started request before throwing. Cancellation leaves
+previously committed work intact. Use `await model.close()` to additionally
+tear down the engine, even when the producer is paused.
 
 After building the generation XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.

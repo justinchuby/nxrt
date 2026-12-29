@@ -153,3 +153,23 @@ func fullHistoryChangesTheNextReply() async throws {
     #expect(fresh == [reply, .token(id: 4, text: " reply"), .token(id: 5, text: ""), .finished(.eos)])
   }
 }
+
+@Test(.timeLimit(.minutes(1)))
+func cancelAndWaitAllowsImmediateReuse() async throws {
+  let model = try await loadDecoder()
+  let sequence = model.generate("a", maxNewTokens: 4)
+  let baseline = try await collect(sequence)
+  for count in [0, 1, 2, 3] {
+    let iterator = sequence.makeAsyncIterator()
+    for expected in baseline.prefix(count) {
+      let next = try await iterator.next()
+      #expect(next == expected)
+    }
+    await iterator.cancelAndWait()
+    await iterator.cancelAndWait()
+    await #expect(throws: CancellationError.self) { try await iterator.next() }
+    let retry = try await collect(sequence)
+    #expect(retry == baseline)
+  }
+  await model.close()
+}

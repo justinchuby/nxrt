@@ -294,6 +294,18 @@ let events = try await GenerationModel.withModel(package) { decoder in
     chat.append(event)
   }
   precondition(chat == result)
+  for count in 0...2 {
+    let sequence = decoder.generate("user hello assistant", maxNewTokens: 3)
+    let iterator = sequence.makeAsyncIterator()
+    for expected in result.prefix(count) {
+      let token = try await iterator.next()
+      precondition(token == expected)
+    }
+    await iterator.cancelAndWait()
+    var retry: [GenerationEvent] = []
+    for try await event in sequence { retry.append(event) }
+    precondition(retry == result)
+  }
   return result
 }
 precondition(events == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])

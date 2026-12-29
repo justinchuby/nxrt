@@ -370,6 +370,10 @@ UTF-8 deltas can be empty. The flow emits one successful finish reason or
 throws. A managed workflow may commit its entire turn before delivering its
 first token. Ending collection early, cancelling its coroutine or throwing
 from the collector stops native delivery. Committed work stays committed.
+When collecting in a separate coroutine, use `job.cancelAndJoin()` before
+starting another turn. Collection cleanup holds the active slot until the
+producer releases the native request, even when the collector is cancelled.
+The model remains loaded for the next turn.
 
 `close()` cancels the active request and schedules resource destruction on
 the owner thread. It is safe to repeat and returns without waiting. To wait
