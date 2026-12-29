@@ -368,36 +368,44 @@ MAIN_FUNCTION($0) {{
                     "auto bank = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(w, dextents<int32_t, 2>(cols, {k})); auto rhs = bank.slice(col0, 0);"
                 )
             };
-            // Each explicit ONNX result rounds to its declared type. Reassociation
-            // across either narrowing changes a diffusion trajectory. Pairs fit
-            // even on the last tile because this path requires N divisible by 8.
-            let store = if self.epilogue == Epilogue::RoundedBiasResidual {
-                format!(
+            // Packed ports guarantee word alignment only. Use packed_uint2
+            // to access four halves without assuming an eight-byte offset.
+            // N is divisible by eight even on a partial final tile.
+            let finish = match self.epilogue {
+                Epilogue::None => String::new(),
+                Epilogue::GemmBias => format!(
                     r#"
-  device const {elem}2* bias = reinterpret_cast<device const {elem}2*>(args.bias.GetHandle());
-  device const {elem}2* residual = reinterpret_cast<device const {elem}2*>(args.residual.GetHandle());
-  for (int i = ucl::GetLocalId<0>() * 2; i < {area}; i += 256) {{
+      device const packed_uint2* bias = reinterpret_cast<device const packed_uint2*>(args.bias.GetHandle());
+      accum += float4(as_type<{elem}4>(uint2(bias[col / 4])));"#
+                ),
+                // Each explicit ONNX result rounds to its declared type.
+                // Reassociation across either narrowing changes a diffusion trajectory.
+                Epilogue::RoundedBiasResidual => format!(
+                    r#"
+      {{
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        device const packed_uint2* bias = reinterpret_cast<device const packed_uint2*>(args.bias.GetHandle());
+        device const packed_uint2* residual = reinterpret_cast<device const packed_uint2*>(args.residual.GetHandle());
+        {elem}4 product = {elem}4(accum);
+        {elem}4 shifted = {elem}4(float4(product) + float4(as_type<{elem}4>(uint2(bias[col / 4]))));
+        accum = float4(shifted) + float4(as_type<{elem}4>(uint2(residual[index])));
+      }}"#
+                ),
+            };
+            let store = format!(
+                r#"
+  for (int i = ucl::GetLocalId<0>() * 4; i < {area}; i += 128 * 4) {{
     int row = row0 + i / {tile};
     int col = col0 + i % {tile};
     if (row < rows && col < cols) {{
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      int index = (row * cols + col) / 2;
-      {elem}2 product = {elem}2(float2(tile[i], tile[i+1]));
-      {elem}2 shifted = {elem}2(float2(product) + float2(bias[col/2]));
-      reinterpret_cast<device {elem}2*>(y)[index] = {elem}2(float2(shifted) + float2(residual[index]));
+      int index = (row * cols + col) / 4;
+      float4 accum = float4(tile[i], tile[i+1], tile[i+2], tile[i+3]);
+      {finish}
+      reinterpret_cast<device packed_uint2*>(y)[index] = as_type<uint2>({elem}4(accum));
     }}
   }}"#
-                )
-            } else {
-                format!(
-                    r#"  for (int i = ucl::GetLocalId<0>(); i < {area}; i += 128) {{
-    int row = row0 + i / {tile};
-    int col = col0 + i % {tile};
-    if (row < rows && col < cols) y[row * cols + col] = {elem}(tile[i]{bias});
-  }}"#
-                )
-            };
+            );
             let trans = self.trans_b;
             let src = format!(
                 r#"{prefix}
@@ -647,6 +655,7 @@ mod tests {
             assert_eq!(group, Some([128, 1, 1]));
             assert!(src.contains(&format!("matmul2d_descriptor({side}, {side},")));
             assert!(src.contains(&format!("threadgroup float tile[{}]", side * side)));
+            assert!(src.contains("reinterpret_cast<device packed_uint2*>(y)[index]"));
         }
     }
 
@@ -714,6 +723,8 @@ mod tests {
                 (37, 64, 40, false, false),
                 (8, 32, 24, false, true),
                 (129, 128, 136, true, true),
+                (191, 136, 184, false, true),
+                (65, 72, 56, true, false),
                 (135, 136, 128, false, false),
             ] {
                 let g = graph(dtype, rows, k, n, trans, bias);
