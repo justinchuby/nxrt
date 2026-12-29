@@ -1,0 +1,68 @@
+# NXRT for Apple platforms
+
+This source build packages the native CPU session as a static XCFramework and wraps it in Swift 6.
+It targets Apple Silicon Macs (macOS 13+), arm64 iPhones and iPads (iOS 16+) and the arm64 iOS Simulator.
+The SwiftUI Playground runs the [same ONNX model](../native/relu.onnx.textproto) as the native smoke test.
+
+## Build and run
+
+Install Xcode with its iOS SDK, select it with `xcode-select`, and use the repository Rust toolchain.
+From `mobile/apple` on an Apple Silicon Mac, run
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+./build-xcframework.sh
+swift test
+open Playground/Playground.xcodeproj
+```
+
+The script assembles the three development slices in `Artifacts/CNXRT.xcframework`.
+Build them before opening the local package. Rebuild after Rust or header changes.
+For a physical device, select your signing team and a unique bundle identifier in Xcode.
+Run the Playground scheme. The [Digits tab](../README.md) offers an optional
+Hugging Face download. To test the live download, integrity check, offline recognition
+and deletion from SwiftPM, run `NXRT_MNIST_MODEL=download swift test`.
+Set the variable to an absolute path to test using a previously downloaded model.
+
+In Tensor Lab the four initial inputs −1, 0, 2, 3 should produce 0, 0, 2, 3.
+Move a slider and tap **Run on device**. Inference is local and needs no downloads.
+
+To verify the device build without signing, run
+
+```sh
+xcodebuild -project Playground/Playground.xcodeproj -scheme Playground \
+  -destination 'generic/platform=iOS' -configuration Debug \
+  -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+```
+
+## Use the Swift package
+
+Add `mobile/apple` as a local package in Xcode and link the NXRT product. For the ReLU example,
+add `mobile/native/relu.onnx.textproto` to Copy Bundle Resources.
+
+```swift
+import Foundation
+import NXRT
+
+func run(model: URL) async throws -> [Float]? {
+    let session = try await Session.load(model)
+    let x = Tensor([-1, 0, 2, 3], shape: [1, 4])
+    let outputs = try await session.run(["X": x], outputs: ["Y"])
+    await session.close()
+    return try outputs["Y"]?.floats()
+}
+```
+
+Supply the graph's exact input and output names. Raw tensors take a numeric ONNX data type,
+shape and little-endian bytes. Rust validates the byte length at execution. Native errors
+retain their status code and message in `NXRTError`. Returned tensors own their bytes.
+
+Each session opens, executes and releases native handles on one worker thread. Reuse a
+session for repeated calls. One call can wait behind an active run. Further submissions fail
+until the queue has space. Swift task cancellation is checked at call boundaries. A native
+call already submitted can finish. `close()` waits for accepted work and native teardown.
+Dropping the last reference also initiates shutdown, including on a thrown error.
+
+This initial CPU example covers local numeric ONNX inference. Hub downloads, managed
+`.nxrtpackage` workflows, generation, accelerator selection and remote binary distribution
+are separate milestones. Only run trusted local models.

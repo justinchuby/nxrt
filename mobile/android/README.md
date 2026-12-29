@@ -1,0 +1,83 @@
+# NXRT on Android
+
+This first library exposes the Native CPU session. It reads a local ONNX graph,
+accepts named dense tensors, and returns the requested outputs with owned bytes.
+There is no server, network permission, Hub dependency or embedded model in the
+SDK. Applications supply the model and associated external data files.
+
+Run the complete block on one worker thread, including opening and closing.
+For example, with an app-provided Kotlin coroutines dependency, keep the body of
+`withContext` synchronous so the session stays on the same thread.
+
+```kotlin
+import ai.nxrt.Session
+import ai.nxrt.Tensor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+suspend fun example(path: String): FloatArray = withContext(Dispatchers.Default) {
+    Session.open(path).use { session ->
+        val x = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
+        session.run(mapOf("X" to x), listOf("Y")).getValue("Y").toFloatArray()
+    }
+}
+```
+
+Replace X/Y and shapes with the actual graph ports. Use `Tensor(dtype, shape,
+data)` to supply raw little-endian bytes with an ONNX dtype code supported by
+the Native C ABI. String tensors are unsupported. Kotlin owns the raw arrays.
+Do not mutate them during a call. The C ABI copies input bytes, and the bridge
+copies outputs before releasing native handles. Errors from NXRT carry the
+C status code and original message in `NxrtException`. A session can run many
+times. Calls block until completion. Cancellation of a Kotlin coroutine cannot
+interrupt native execution in this version.
+
+## Build the library
+
+The initial target is arm64-v8a on API 26+. Use JDK 17, Gradle 8.11.1, Android
+SDK Platform 35, CMake 3.22.1, NDK 28.2.13676358, the repo Rust toolchain and
+the `aarch64-linux-android` Rust target. Set `ANDROID_HOME` to the SDK root.
+Run from the repository root on macOS or Linux.
+
+```sh
+mobile/android/build-aar.sh
+# With an attached arm64 device, also exercise the real JNI library.
+mobile/android/build-aar.sh connectedDebugAndroidTest
+```
+
+The script builds the Native Rust static archive and then links it into
+`libnxrt_jni.so` in the AAR under `mobile/android/build/outputs/aar/`. Rerun
+the script when changing Rust code. A local Kotlin Android app can consume
+the AAR with `implementation(files("libs/nxrt-release.aar"))` after copying it.
+The release AAR has consumer rules for JNI names. Before distribution, test
+a minified app and verify ELF and APK alignment on 4 KB and 16 KB devices
+using the [Android page size checklist](https://developer.android.com/guide/practices/page-sizes).
+The arm64 instrumented test and the host smoke below share the same ReLU model
+and assertions. A host pass alone says nothing about Android linkage or speed.
+
+## Check the bridge on a host JVM
+
+Use a JDK with JNI headers via `JAVA_HOME`, Kotlin 2.2.21 (`kotlinc` on PATH)
+and a C++17 compiler. The host test links the same C archive as the C smoke.
+
+```sh
+mobile/native/smoke.sh
+mobile/android/smoke.sh
+```
+
+The smoke test runs with JNI checks enabled. It validates tensor values and
+shape after session close, a missing graph, invalid sizes and names, UTF-8
+error details, thread ownership, double close and a refused run after close.
+
+## Playground
+
+With the same prerequisites, attach an ARM64 Android device and run
+`mobile/android/build-aar.sh :playground:installDebug` from the repository root.
+Open **NXRT Playground**. In Tensor Lab, the bundled ReLU graph maps −1, 0, 2, 3 to 0, 0, 2, 3.
+Adjust the four sliders and run again. Only Playground declares Internet access,
+for the [opt-in Digits download](../README.md). The AAR requires none.
+
+After building the host JNI library with the smoke commands, run
+`NXRT_MNIST_MODEL=download gradle -p mobile/android :playground:testDebugUnitTest`.
+Replace `download` with an absolute path to the pinned model to run offline.
+With this variable unset, the model-dependent test is skipped.

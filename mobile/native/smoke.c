@@ -1,0 +1,86 @@
+/* Shared host / device CPU smoke for the exact C ABI used by the SDKs. */
+#include "nxrt.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define TRY(call) do { \
+    status = (call); \
+    if (status != NULL) { \
+        fprintf(stderr, "%s failed (%d): %s\n", #call, \
+                nxrt_get_error_code(status), nxrt_get_error_message(status)); \
+        goto cleanup; \
+    } \
+} while (0)
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "Usage: %s path/to/relu.onnx.textproto\n", argv[0]);
+        return 2;
+    }
+    int result = 1;
+    NxrtSession *session = NULL;
+    NxrtSessionOptions *options = NULL;
+    NxrtValue *input = NULL, *output = NULL;
+    NxrtStatus *status = NULL;
+    float x[] = {-1, 0, 2, 3};
+    const float expected[] = {0, 0, 2, 3};
+    const int64_t shape[] = {1, 4};
+    const char *inputs[] = {"X"};
+    const char *outputs[] = {"Y"};
+    const char *invalid[] = {"missing"};
+    const int32_t onnx_float = 1;
+    int32_t dtype = 0;
+    size_t rank = 0, length = 0;
+    int64_t dims[2] = {0};
+    const void *bytes = NULL;
+
+    TRY(nxrt_create_session_options(&options));
+    TRY(nxrt_add_session_config_entry(options, "ep.context_enabel", "1"));
+    status = nxrt_create_session_with_options(argv[1], options, &session);
+    if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT || session != NULL) {
+        fprintf(stderr, "Expected invalid option rejection, got %s\n",
+                nxrt_get_error_message(status));
+        goto cleanup;
+    }
+    nxrt_release_status(status);
+
+    TRY(nxrt_create_session(argv[1], &session));
+    TRY(nxrt_create_tensor(x, sizeof(x), shape, 2, onnx_float, &input));
+    const NxrtValue *values[] = {input};
+    memset(x, 0, sizeof(x)); /* Inputs must outlive the source buffer. */
+
+    status = nxrt_run(session, inputs, values, 1, invalid, 1, &output);
+    if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT ||
+        !strstr(nxrt_get_error_message(status), "missing") || output != NULL) {
+        fprintf(stderr, "Expected an actionable missing output error, got %s\n",
+                nxrt_get_error_message(status));
+        goto cleanup;
+    }
+    nxrt_release_status(status);
+    TRY(nxrt_run(session, inputs, values, 1, outputs, 1, &output));
+    nxrt_release_session(session);
+    session = NULL;
+    nxrt_release_value(input);
+    input = NULL;
+
+    TRY(nxrt_get_tensor_dtype(output, &dtype));
+    TRY(nxrt_get_tensor_rank(output, &rank));
+    TRY(nxrt_get_tensor_shape(output, dims, 2));
+    TRY(nxrt_get_tensor_data(output, &bytes, &length));
+    if (dtype != onnx_float || rank != 2 || dims[0] != 1 || dims[1] != 4 ||
+        length != sizeof(expected) || !bytes || memcmp(bytes, expected, length)) {
+        fprintf(stderr, "Expected Y = FLOAT[1,4] {0, 0, 2, 3} for %s\n", argv[1]);
+        goto cleanup;
+    }
+    printf("NXRT %s Native CPU ReLU passed\n", nxrt_get_version_string());
+    result = 0;
+
+cleanup:
+    nxrt_release_status(status);
+    nxrt_release_value(output);
+    nxrt_release_value(input);
+    nxrt_release_session(session);
+    nxrt_release_session_options(options);
+    return result;
+}

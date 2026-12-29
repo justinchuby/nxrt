@@ -1,0 +1,12 @@
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_CFBundleDisplayName = NXRT Playground
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown
+PRODUCT_BUNDLE_IDENTIFIER = ai.nxrt.playground
+PRODUCT_NAME = Playground
+CURRENT_PROJECT_VERSION = 1
+MARKETING_VERSION = 0.1
+TARGETED_DEVICE_FAMILY = 1,2
+ALWAYS_SEARCH_USER_PATHS = NO
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64

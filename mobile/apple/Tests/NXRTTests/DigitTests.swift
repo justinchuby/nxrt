@@ -1,0 +1,44 @@
+import Foundation
+@testable import PlaygroundKit
+import Testing
+
+private func descriptor() throws -> DigitModel {
+  let catalog = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("../../../catalog/mnist.json")
+  return try JSONDecoder().decode(DigitModel.self, from: Data(contentsOf: catalog))
+}
+
+@Test func corruptedFileCannotReplaceInstalledModel() throws {
+  let model = try descriptor()
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let original = Data([1, 2, 3])
+  try original.write(to: model.file(in: dir))
+  #expect(throws: (any Error).self) {
+    try model.install(Data(repeating: 0, count: model.bytes), in: dir)
+  }
+  #expect(try Data(contentsOf: model.file(in: dir)) == original)
+  #expect(throws: (any Error).self) { try model.checkLocal(in: dir) }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["NXRT_MNIST_MODEL"] != nil))
+func classifyStroke() async throws {
+  let path = try #require(ProcessInfo.processInfo.environment["NXRT_MNIST_MODEL"])
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let model = try descriptor()
+  if path == "download" {
+    try await model.download(to: dir)
+  } else {
+    try model.install(Data(contentsOf: URL(fileURLWithPath: path)), in: dir)
+  }
+  var pixels = [Float](repeating: 0, count: 784)
+  for y in 4...23 {
+    for x in 13...15 { pixels[28 * y + x] = 1 }
+  }
+  let offline = try descriptor()
+  #expect(try await offline.classify(pixels, in: dir) == 1)
+  try FileManager.default.removeItem(at: offline.file(in: dir))
+  #expect(throws: (any Error).self) { try offline.checkLocal(in: dir) }
+}
