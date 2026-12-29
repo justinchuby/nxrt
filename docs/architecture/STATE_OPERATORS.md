@@ -2195,6 +2195,9 @@ isolation and independent forks.
 
 ### Managed checkpoint files
 
+For generation through `Engine`, follow the [workflow checkpoint tutorial](../genai/WORKFLOW_CHECKPOINTS.md).
+The explicit tensor API below takes its deployment identity from the caller.
+
 An edit within one run can reuse a pinned worker. Restarting after the
 process exits requires the logical values and a fresh owner. For explicit
 `ManagedWorkflow` execution, opt in on **every** opaque group under

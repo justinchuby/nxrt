@@ -1412,6 +1412,8 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
     Ok(())
 }
 
+#[path = "package/checkpoint_example.rs"]
+mod checkpoint_example;
 #[path = "package/generation.rs"]
 mod generation;
 

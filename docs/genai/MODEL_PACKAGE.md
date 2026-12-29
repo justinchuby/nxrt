@@ -393,6 +393,10 @@ graph. Leave store-only updates and direct row kernels unrouted. A failed
 route rejects the load before the first request. Placements retain their
 reservations until the last execution on the engine has finished.
 
+To save a turn, close the engine and restore on another KV store,
+follow the [workflow checkpoint tutorial](WORKFLOW_CHECKPOINTS.md).
+It includes the group permissions and a runnable example.
+
 Set `EngineConfig::managed_kv` before discovery or use `--managed-kv` on
 `nxrt generate` and `nxrt-server`. This selects Host storage for managed
 generation KV slots. The graph defines the logical dimensions, including

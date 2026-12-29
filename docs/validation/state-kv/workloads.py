@@ -280,6 +280,8 @@ CASES = {
         "invoke::slots::workflow::package::mixed::placement::placement_rechecks_staging_before_import",
         "invoke::slots::workflow::package::mixed::resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut",
         "invoke::slots::workflow::package::mixed::live_resume_shares_a_cut_and_retries_owner_migration",
+        "invoke::slots::workflow::package::checkpoint_example::resume_on_another_store",
+        "invoke::slots::workflow::package::checkpoint_example::stream_one_value",
         "invoke::kv_stream_respects_batch_order_and_slot_boundaries",
         "invoke::kv_stream_reblocks_asymmetric_rows_under_bounded_staging",
         "invoke::slots::workflow::package::mixed::kv_stream_failure_preserves_the_mixed_cut_and_never_retries_io",

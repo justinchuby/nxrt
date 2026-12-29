@@ -474,6 +474,9 @@ does not enable server slots or change `endpoint_slots`.
 
 ### Managed packages with opaque slots
 
+Start with [Save a workflow session and resume it on another KV store](genai/WORKFLOW_CHECKPOINTS.md)
+for the complete package settings, file handling and a runnable Native CPU example.
+
 The same Engine APIs can move a committed managed workflow between
 compatible owners. Declare `checkpoint: {adapter: pkg.nxrt.state.slots,
 version: '1'}` and permit branching on every opaque slot group. Keep all
