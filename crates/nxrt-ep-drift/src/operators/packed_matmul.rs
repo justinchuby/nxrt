@@ -3311,6 +3311,33 @@ MAIN_FUNCTION($0) {{
     Ok((o0, o1))
 }
 
+/// Attach only the ports used by this specialization. Each term is read
+/// after the full reduction, using the bank-local float4 slice index.
+fn pair_bias_ports<'a>(
+    ports: &mut Vec<(&'static std::ffi::CStr, &'a crate::drift::builder::Value)>,
+    biases: [Option<&'a crate::drift::builder::Value>; 2],
+    widths: [usize; 2],
+    slices: [&str; 2],
+) -> Result<[String; 2]> {
+    let mut terms = [String::new(), String::new()];
+    for (i, port) in [c"bias_a", c"bias_b"].into_iter().enumerate() {
+        if let Some(bias) = biases[i] {
+            if bias.shape() != [1, 1, 1, widths[i] as i32] {
+                return Err(invalid(
+                    "paired projection bias must match its output channel width",
+                ));
+            }
+            ports.push((port, bias));
+            terms[i] = format!(
+                " + args.{}.Read(0, 0, {})",
+                port.to_string_lossy(),
+                slices[i]
+            );
+        }
+    }
+    Ok(terms)
+}
+
 /// Fuse QSA `Q+gate` (`Q8SplitGate`) with paired `K+V` (`Q8KvPair`) sharing the
 /// exact same single-row activation into one 4-output Q8_0 shader (`-10` dispatches).
 #[allow(clippy::too_many_arguments)]
@@ -3332,6 +3359,7 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     out_v_shape: [i32; 4],
     out_g_flat: bool,
     apply_sigmoid: bool,
+    biases: [Option<&crate::drift::builder::Value>; 2],
 ) -> Result<(
     crate::drift::builder::Value,
     crate::drift::builder::Value,
@@ -3391,6 +3419,13 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     } else {
         format!("args.out_g.Write(result, head, 0, local_s - {half_slices});")
     };
+    let mut ports = vec![
+        (c"x", &act_wire),
+        (c"w_q", w_q),
+        (c"w_k", w_k),
+        (c"w_v", w_v),
+    ];
+    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [mk.n, mv.n], ["local_slice"; 2])?;
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -3452,9 +3487,9 @@ MAIN_FUNCTION($0) {{
         {write_out_g}
       }}
     }} else if (slice < {qk_slices}) {{
-      args.out_k.Write(result, 0, 0, local_slice);
+      args.out_k.Write(result{bias_a}, 0, 0, local_slice);
     }} else {{
-      args.out_v.Write(result, 0, 0, local_slice);
+      args.out_v.Write(result{bias_b}, 0, 0, local_slice);
     }}
   }}
 }}
@@ -3471,12 +3506,7 @@ MAIN_FUNCTION($0) {{
     let res = unsafe {
         builder.shader(
             &source,
-            &[
-                (c"x", &act_wire),
-                (c"w_q", w_q),
-                (c"w_k", w_k),
-                (c"w_v", w_v),
-            ],
+            &ports,
             &[
                 (c"out_q", oq_wire),
                 (c"out_g", og_wire),
@@ -3508,6 +3538,7 @@ pub(crate) fn emit_graph_q8_kv_pair(
     input_shape: &[usize],
     out_a_shape: [i32; 4],
     out_b_shape: [i32; 4],
+    biases: [Option<&crate::drift::builder::Value>; 2],
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
@@ -3544,6 +3575,12 @@ pub(crate) fn emit_graph_q8_kv_pair(
     let stride = sg_per_slice * 32;
     let wg_threads = stride as u32;
     let act_wire = builder.reshape(activation, [1, 1, 1, depth as i32])?;
+    let mut ports = vec![
+        (c"x", &act_wire),
+        (c"weights_a", weights_a),
+        (c"weights_b", weights_b),
+    ];
+    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [columns; 2], ["local_slice"; 2])?;
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -3592,9 +3629,9 @@ MAIN_FUNCTION($0) {{
     float4 sum = float4(0.0f);
     for (int s = 0; s < {sg_per_slice}; ++s) sum += partials[s];
     if (second) {{
-      args.out_b.Write(sum, 0, 0, local_slice);
+      args.out_b.Write(sum{bias_b}, 0, 0, local_slice);
     }} else {{
-      args.out_a.Write(sum, 0, 0, local_slice);
+      args.out_a.Write(sum{bias_a}, 0, 0, local_slice);
     }}
   }}
 }}
@@ -3605,11 +3642,7 @@ MAIN_FUNCTION($0) {{
     let res = unsafe {
         builder.shader(
             &source,
-            &[
-                (c"x", &act_wire),
-                (c"weights_a", weights_a),
-                (c"weights_b", weights_b),
-            ],
+            &ports,
             &[(c"out_a", wire), (c"out_b", wire)],
             Some([wg_threads, 1, total_slices as u32]),
             Some([wg_threads, 1, 1]),
@@ -3635,6 +3668,7 @@ pub(crate) fn emit_graph_q8_half_pair(
     input_shape: &[usize],
     out_q8_shape: [i32; 4],
     out_half_shape: [i32; 4],
+    biases: [Option<&crate::drift::builder::Value>; 2],
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
@@ -3686,6 +3720,12 @@ pub(crate) fn emit_graph_q8_half_pair(
     let w_b2 = widen("ushort4(h2[idx2 + 1])");
     let w_a3 = widen("ushort4(h3[idx2])");
     let w_b3 = widen("ushort4(h3[idx2 + 1])");
+    let mut ports = vec![
+        (c"x", &act_wire),
+        (c"w_q8", q8_weights),
+        (c"w_half", half_weights),
+    ];
+    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [mq.n, mh.n], ["slice", "hs"])?;
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -3729,7 +3769,7 @@ MAIN_FUNCTION($0) {{
     float r3 = ucl::SubGroupReduceAdd(t3);
     if (part == 0) {{
       float4 out_val = float4(r0, r1, r2, r3);
-      args.out_q8.Write(out_val, 0, 0, slice);
+      args.out_q8.Write(out_val{bias_a}, 0, 0, slice);
     }}
   }} else {{
     int hs = slice - {q8_slices};
@@ -3756,7 +3796,7 @@ MAIN_FUNCTION($0) {{
     float r3 = ucl::SubGroupReduceAdd((a3.x + a3.y) + (a3.z + a3.w));
     if (part == 0) {{
       float4 out_val = float4(r0, r1, r2, r3);
-      args.out_half.Write(out_val, 0, 0, hs);
+      args.out_half.Write(out_val{bias_b}, 0, 0, hs);
     }}
   }}
 }}
@@ -3768,11 +3808,7 @@ MAIN_FUNCTION($0) {{
     let res = unsafe {
         builder.shader(
             &source,
-            &[
-                (c"x", &act_wire),
-                (c"w_q8", q8_weights),
-                (c"w_half", half_weights),
-            ],
+            &ports,
             &[(c"out_q8", oq_wire), (c"out_half", oh_wire)],
             Some([wg_threads, 1, groups_z]),
             Some([wg_threads, 1, 1]),
