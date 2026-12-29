@@ -897,10 +897,7 @@ impl Engine {
                 }),
             );
             if let Some(id) = cache.invocation_owner() {
-                engine.retire_native_session(id);
-                if engine.native_active_session == Some(id) {
-                    engine.native_active_session = None;
-                }
+                engine.retire_invocation_owner(id);
             }
             result
         })
@@ -1542,6 +1539,13 @@ impl Engine {
             },
         );
         Ok(id)
+    }
+
+    fn retire_invocation_owner(&mut self, id: SessionId) {
+        self.retire_native_session(id);
+        if self.native_active_session == Some(id) {
+            self.native_active_session = None;
+        }
     }
 
     fn retire_native_session(&mut self, id: SessionId) {

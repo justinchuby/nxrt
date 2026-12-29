@@ -261,6 +261,8 @@ before submission to skip both lookup and publication for that row.
 
 `submit` and `submit_with_admission` use the unscoped partition, distinct
 even from an all-zero ID. Anonymous HTTP requests do not select a scope.
+For async Rust services, use [`Runtime::generate_in_scope` or
+`Chat::prefix_scope`](RUST_SERVING.md#partition-prefix-reuse-across-requests).
 An unsupported backend can still generate with zero reuse.
 [Check isolation and cancellation](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
 

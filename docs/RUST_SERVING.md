@@ -50,6 +50,83 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
 | `nxrt-serving` | Model discovery, loading, eviction, workers, admission, sessions and slot storage, cancellation, prompt preparation, tools and reasoning, media operations, adapter and speculative controls, telemetry |
 | `nxrt-engine` | Individual turns, token publication, continuous batch steps and backend execution |
 
+## Partition prefix reuse across requests
+
+Use this when independent requests share a long prompt, such as a coding
+agent's repository instructions. Send the full prompt each time. An eligible
+request can reuse committed work in its partition without inheriting another
+request's conversation. To resume or branch a particular conversation,
+use a [named session](#fork-a-committed-session).
+
+Run the [CPU example](../crates/nxrt-serving/examples/scoped_prefixes.rs)
+from the repository root. It uses the bundled tiny model.
+
+```sh
+cargo run -p nxrt-serving --example scoped_prefixes
+```
+
+```text
+first A reused 0 tokens
+next A reused 6 tokens
+first B reused 0 tokens
+```
+
+The example sets `RuntimeConfig.engine_config` to 1 MiB of RAM cache,
+zero disk bytes and three tokens per block. It waits for A to finish, then
+submits the same seven tokens concurrently in A and B. A restores two
+complete blocks and evaluates the last token for logits. B starts cold.
+The example checks that all three requests produce identical token IDs.
+
+In your service, assign a stable 32-byte ID **after authorizing the caller**.
+Only give requests the same ID if they may share cached prefixes. Never
+accept the ID from a request body or header. Omitting the scope selects a
+shared unscoped partition distinct from every explicit ID, including all
+zeros. The built-in HTTP API has no scope selector.
+
+```rust
+use nxrt_serving::{ChatMessage, GenerateRequest, PrefixCacheScope, Runtime};
+
+async fn run(runtime: &Runtime, authorized_id: [u8; 32], request: GenerateRequest)
+    -> anyhow::Result<()>
+{
+    let scope = PrefixCacheScope::new(authorized_id);
+    // An empty model name selects the default model.
+    let result = runtime.generate_in_scope("", scope, request).await?.result;
+    println!("restored {} prompt tokens", result.prefix_cache_hit_len);
+
+    let mut stream = runtime.chat(vec![ChatMessage::user("Hello")])
+        .prefix_scope(scope).max_tokens(4).stream().await?;
+    while let Some(delta) = stream.next().await {
+        print!("{}", delta?.content);
+    }
+    if let Some(result) = stream.result() {
+        println!("restored {} chat tokens", result.prefix_cache_hit_len);
+    }
+    Ok(())
+}
+```
+
+For buffered chat, replace `.stream()` with `.generate()` and read
+`response.generation.result.prefix_cache_hit_len`. Chat templates affect
+the token sequence. Sharing a scope alone never guarantees a hit.
+
+- **Zero hits** — Start with one worker (`.parallel(1)`), enable the cache
+  as in the example and repeat an identical prompt after it commits. A
+  different worker may have a cold cache. Set `request.options.cold_start`
+  to `true` to bypass reuse for a comparison. For recurrent models see
+  [exact checkpoints](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session).
+- **Rejected requests** — Use standalone Native text or token prompts.
+  Media and `.session(...)` cannot override the scope. For a persistent
+  conversation, pass `Some(scope)` to `EngineDriver::register_session` at
+  creation and use only the session ID on later turns.
+- **Custom transports** — Pass `Some(scope)` after `client_session_id` in
+  `conversation::submit_chat`, or use `EngineDriver::submit_in_scope`.
+  The worker carries the scope through queueing and batch slot reuse.
+  A direct `Engine::serve_in_scope` call releases its temporary owner on
+  return. An engine with a full LRU session table refuses the call to
+  protect live conversations. The serving registry counts only persistent
+  sessions against its named session limit.
+
 ## Fork a committed session
 
 Use `nxrt_serving::conversation::fork_session(runtime, source_id, position)`

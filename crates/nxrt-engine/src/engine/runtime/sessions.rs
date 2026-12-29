@@ -73,6 +73,44 @@ impl Engine {
         self.serve(turn, callbacks)
     }
 
+    /// Serve a complete text or token prompt in a trusted host's reuse domain.
+    /// The request has no persistent conversation. Only eligible committed
+    /// checkpoints may reach another request in this scope.
+    pub fn serve_in_scope(
+        &mut self,
+        scope: crate::PrefixCacheScope,
+        mut turn: crate::ServingRequest,
+        callbacks: crate::ServingCallbacks<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            turn.session_id.is_none() && turn.media.is_none(),
+            "serve_in_scope requires a standalone prompt without media. Use serve for a named session or a media request"
+        );
+        anyhow::ensure!(
+            self.holds_decode_core() && self.external_kv_request.is_none(),
+            "scoped prefix reuse requires an engine-owned Native decoder. Use serve for workflow or external KV execution"
+        );
+        self.require_nonresident_decoder("scoped standalone generation")?;
+        // A registry's limit counts named sessions only. On an LRU engine
+        // never let this transient owner displace a persistent conversation.
+        if matches!(self.native_retention, NativeSessionRetention::Lru(_)) {
+            self.check_native_session_capacity()?;
+        }
+        let id = self.create_native_session_state(Some(scope))?;
+        struct RequestOwner<'a>(&'a mut Engine, SessionId);
+        impl Drop for RequestOwner<'_> {
+            fn drop(&mut self) {
+                self.0.retire_invocation_owner(self.1);
+            }
+        }
+        let owner = RequestOwner(self, id);
+        turn.session_id = Some(id);
+        turn.request.options.session_prompt_mode = SessionPromptMode::Full;
+        let mut result = owner.0.serve(turn, callbacks)?;
+        result.retained_cache_tokens = 0;
+        Ok(result)
+    }
+
     fn validate_native_prompt(request: &GenerateRequest) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(

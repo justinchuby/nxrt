@@ -157,6 +157,103 @@ mod admission_tests {
         anyhow::bail!("missing terminal event")
     }
 
+    #[tokio::test]
+    async fn scoped_serving_preserves_partition_through_batch_and_backfill() -> anyhow::Result<()> {
+        use GenerationDelivery::{Buffered, Streaming};
+        let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm");
+        let (driver, ()) = EngineDriver::start(
+            move || {
+                let engine = Engine::from_dir(
+                    &model,
+                    nxrt_engine::EngineConfig {
+                        native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
+                        native_decode_batch: Some(2),
+                        native_max_sessions: 1,
+                        kv_cache_ram_bytes: Some(1 << 20),
+                        kv_cache_disk_bytes: Some(0),
+                        kv_cache_block_tokens: Some(3),
+                        ..Default::default()
+                    },
+                )?;
+                Ok((engine, ()))
+            },
+            2,
+            8,
+            Arc::new(Default::default()),
+        )?;
+        assert_eq!(driver.batching().effective_max_batch, 2);
+        let a = nxrt_engine::PrefixCacheScope::new([0; 32]);
+        let b = nxrt_engine::PrefixCacheScope::new([1; 32]);
+        let owner = driver.open_session(None, Some(a)).await?;
+        let leases = crate::lease::SessionLeases::with_shards(1);
+        let acquire = || {
+            leases
+                .acquire(driver.binding(owner), "scoped-serving")
+                .unwrap()
+        };
+        let request = |len: u32| {
+            let mut req =
+                GenerateRequest::new(nxrt_engine::GeneratePrompt::TokenIds((1..=len).collect()));
+            req.options.greedy = true;
+            req.options.stop_on_eos = false;
+            req.options.max_new_tokens = 2;
+            req
+        };
+        let submit = |scope, len, mode| {
+            driver.submit_in_scope(scope, request(len), ToolCallPolicy::Disabled, mode, None)
+        };
+        let named = |len| {
+            driver.generate_on(
+                Some(acquire()),
+                request(len),
+                ToolCallPolicy::Disabled,
+                None,
+                Buffered,
+                None,
+            )
+        };
+        let seed = finish(named(7).await?).await?;
+        let version = driver.session_version(&acquire()).await?;
+        // A lone streaming request must work even at the named-session limit.
+        let single = finish(submit(a, 7, Streaming).await?).await?;
+        assert_eq!(single.prefix_cache_hit_len, 6);
+        assert_eq!(single.token_ids, seed.token_ids);
+        assert_eq!(single.retained_cache_tokens, 0);
+
+        // Guarantee that a two-slot batch sees the first pair together.
+        // The queued third request is unscoped, distinct even from [0; 32].
+        let release = block_worker(&driver).await;
+        let extension = submit(a, 10, Buffered).await?;
+        let isolated = submit(b, 7, Streaming).await?;
+        let default = driver
+            .generate_on(
+                None,
+                request(4),
+                ToolCallPolicy::Disabled,
+                None,
+                Buffered,
+                None,
+            )
+            .await?;
+        release.send(())?;
+        let extension = finish(extension).await?;
+        assert_eq!(extension.prefix_cache_hit_len, 6);
+        let isolated = finish(isolated).await?;
+        assert_eq!(isolated.prefix_cache_hit_len, 0);
+        assert_eq!(isolated.token_ids, seed.token_ids);
+        assert_eq!(finish(default).await?.prefix_cache_hit_len, 0);
+        assert_eq!(driver.session_version(&acquire()).await?, version);
+        let peer = finish(submit(b, 10, Buffered).await?).await?;
+        assert_eq!(peer.prefix_cache_hit_len, 6);
+        assert_eq!(peer.token_ids, extension.token_ids);
+        let resumed = finish(named(10).await?).await?;
+        assert_eq!(resumed.prefix_cache_hit_len, 9);
+        assert_eq!(resumed.token_ids, extension.token_ids);
+        driver.shutdown();
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn versioned_native_turns_validate_the_leased_owner_before_admission()
     -> anyhow::Result<()> {
@@ -3231,9 +3328,9 @@ mod admission_tests {
         run_generation(
             &mut engine,
             &mut None,
-            None,
-            Some(GenerationMedia::Tensors(input)),
             PendingGeneration {
+                target: GenerationTarget::Request(None),
+                input: Some(GenerationMedia::Tensors(input)),
                 delivery_mode: GenerationDelivery::Buffered,
                 request,
                 tool_call_policy: ToolCallPolicy::Disabled,
@@ -3299,9 +3396,9 @@ mod admission_tests {
         run_generation(
             &mut engine,
             &mut completion,
-            None,
-            None,
             PendingGeneration {
+                target: GenerationTarget::Request(None),
+                input: None,
                 delivery_mode: GenerationDelivery::Buffered,
                 request,
                 tool_call_policy: ToolCallPolicy::Disabled,
@@ -3362,6 +3459,8 @@ mod admission_tests {
             let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             (
                 PendingGeneration {
+                    target: GenerationTarget::Request(None),
+                    input: None,
                     delivery_mode: GenerationDelivery::Buffered,
                     request,
                     tool_call_policy: ToolCallPolicy::Disabled,
@@ -3403,7 +3502,7 @@ mod admission_tests {
             // to enter the commit-only journal, so token one was already staged.
             engine.set_native_output_staging_limit_for_test(Some(1));
             let (pending_generation, mut admission_rx, mut events_rx) = pending(request.clone());
-            run_generation(&mut engine, &mut None, None, None, pending_generation);
+            run_generation(&mut engine, &mut None, pending_generation);
             assert!(
                 admission_rx
                     .try_recv()
@@ -3448,7 +3547,7 @@ mod admission_tests {
 
             engine.set_native_output_staging_limit_for_test(None);
             let (pending_generation, mut admission_rx, mut events_rx) = pending(request);
-            run_generation(&mut engine, &mut None, None, None, pending_generation);
+            run_generation(&mut engine, &mut None, pending_generation);
             assert!(
                 admission_rx
                     .try_recv()

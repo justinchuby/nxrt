@@ -641,6 +641,7 @@ async fn run_chat_completion(
         &handle,
         &request,
         client_session_id.as_deref(),
+        None,
         &id,
         crate::driver::GenerationDelivery::Buffered,
     )
@@ -761,6 +762,7 @@ async fn stream_chat_completion(
         &handle,
         &request,
         client_session_id.as_deref(),
+        None,
         &id,
         crate::driver::GenerationDelivery::Streaming,
     )

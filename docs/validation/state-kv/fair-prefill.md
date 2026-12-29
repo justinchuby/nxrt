@@ -145,6 +145,23 @@ each row three times in succession, finishing at steps 4, 7, 10 and 13.
 Rotating through all four rows finishes at 10, 11, 12 and 13. Completion
 spread drops from nine steps to three at the cost of a later first result.
 
+## Scoped serving
+
+Run the [Rust service example](../../RUST_SERVING.md#partition-prefix-reuse-across-requests)
+first. Then exercise the same partition boundary through the public client,
+worker queue and serial engine.
+
+```sh
+bazelisk test //:nxrt-engine-test //:nxrt-serving-test //:nxrt-serving-test-runtime \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=scoped_serving_ \
+  --test_output=all --nocache_test_results
+```
+
+Four tests check buffered and streamed chat, raw prompts, queue backfill
+and temporary owner cleanup. A different scope and the unscoped partition
+must miss. A cancelled standalone request must leave a live named session
+usable even at the registry limit.
+
 ## Sharing committed prefixes
 
 When reuse is authorized and the Native slot supports snapshots, one

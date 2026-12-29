@@ -70,9 +70,10 @@ pub(super) fn reject_shutdown_command(command: DriverCommand) {
         kind: DriverFailureKind::WorkerUnavailable,
     };
     match command {
-        DriverCommand::Generate {
-            admission, events, ..
-        } => {
+        DriverCommand::Generate(pending) => {
+            let PendingGeneration {
+                admission, events, ..
+            } = *pending;
             crate::metrics::generation_queue_cancelled();
             let _ = admission.send(Err(failure.clone()));
             let _ = events.try_send(DriverEvent::Error(failure));
@@ -169,16 +170,7 @@ pub(super) fn run_static_engine_driver(
 
         pins.reap();
         match first {
-            DriverCommand::Generate {
-                delivery_mode,
-                session: None,
-                request,
-                tool_call_policy,
-                input: None,
-                admission,
-                events,
-                permit,
-            } if !tool_call_policy.observes_output() => {
+            DriverCommand::Generate(pending) if pending.batchable() => {
                 run_static_batch_until_idle(
                     engine,
                     (&mut rx, &mut pins),
@@ -186,14 +178,7 @@ pub(super) fn run_static_engine_driver(
                     max_batch,
                     batch_admission,
                     resource_snapshot,
-                    PendingGeneration {
-                        delivery_mode,
-                        request: *request,
-                        tool_call_policy,
-                        admission,
-                        events,
-                        permit,
-                    },
+                    *pending,
                 );
                 refresh_resource_snapshot(resource_snapshot, engine);
             }
@@ -234,24 +219,8 @@ pub(super) fn run_static_batch_until_idle(
         let mut accepted = 0_usize;
         while initial.len() < max_batch {
             match deferred.pop_front() {
-                Some(DriverCommand::Generate {
-                    delivery_mode,
-                    session: None,
-                    request,
-                    tool_call_policy,
-                    input: None,
-                    admission,
-                    events,
-                    permit,
-                }) if !tool_call_policy.observes_output() => {
-                    initial.push(PendingGeneration {
-                        delivery_mode,
-                        request: *request,
-                        tool_call_policy,
-                        admission,
-                        events,
-                        permit,
-                    });
+                Some(DriverCommand::Generate(pending)) if pending.batchable() => {
+                    initial.push(*pending);
                     accepted += 1;
                 }
                 Some(command) => {
@@ -263,24 +232,8 @@ pub(super) fn run_static_batch_until_idle(
         }
         while initial.len() < max_batch {
             match rx.try_recv() {
-                Ok(DriverCommand::Generate {
-                    delivery_mode,
-                    session: None,
-                    request,
-                    tool_call_policy,
-                    input: None,
-                    admission,
-                    events,
-                    permit,
-                }) if !tool_call_policy.observes_output() => {
-                    initial.push(PendingGeneration {
-                        delivery_mode,
-                        request: *request,
-                        tool_call_policy,
-                        admission,
-                        events,
-                        permit,
-                    });
+                Ok(DriverCommand::Generate(pending)) if pending.batchable() => {
+                    initial.push(*pending);
                     accepted += 1;
                 }
                 Ok(command) => deferred.push_back(command),
@@ -365,7 +318,7 @@ pub(super) fn run_static_batch_until_idle(
         let pending = initial
             .pop()
             .expect("the first generation request was queued");
-        run_generation(engine, &mut None, None, None, pending);
+        run_generation(engine, &mut None, pending);
         return;
     }
 
@@ -416,28 +369,12 @@ pub(super) fn run_static_batch_until_idle(
         }
         while routes.len() + abandoned.len() < manager.max_batch() {
             match deferred.pop_front() {
-                Some(DriverCommand::Generate {
-                    delivery_mode,
-                    session: None,
-                    request,
-                    tool_call_policy,
-                    input: None,
-                    admission,
-                    events,
-                    permit,
-                }) if !tool_call_policy.observes_output() => {
+                Some(DriverCommand::Generate(pending)) if pending.batchable() => {
                     submit_to_continuous_manager(
                         &mut manager,
                         &mut routes,
                         &mut abandoned,
-                        PendingGeneration {
-                            delivery_mode,
-                            request: *request,
-                            tool_call_policy,
-                            admission,
-                            events,
-                            permit,
-                        },
+                        *pending,
                     );
                 }
                 Some(command) => {
@@ -449,53 +386,16 @@ pub(super) fn run_static_batch_until_idle(
         }
         while let Ok(command) = rx.try_recv() {
             match command {
-                DriverCommand::Generate {
-                    delivery_mode,
-                    session: None,
-                    request,
-                    tool_call_policy,
-                    input: None,
-                    admission,
-                    events,
-                    permit,
-                } => {
-                    if tool_call_policy.observes_output() {
-                        deferred.push_back(DriverCommand::Generate {
-                            delivery_mode,
-                            session: None,
-                            request,
-                            tool_call_policy,
-                            input: None,
-                            admission,
-                            events,
-                            permit,
-                        });
-                    } else if routes.len() + abandoned.len() < manager.max_batch() {
-                        submit_to_continuous_manager(
-                            &mut manager,
-                            &mut routes,
-                            &mut abandoned,
-                            PendingGeneration {
-                                delivery_mode,
-                                request: *request,
-                                tool_call_policy,
-                                admission,
-                                events,
-                                permit,
-                            },
-                        );
-                    } else {
-                        deferred.push_back(DriverCommand::Generate {
-                            delivery_mode,
-                            session: None,
-                            request,
-                            tool_call_policy,
-                            input: None,
-                            admission,
-                            events,
-                            permit,
-                        });
-                    }
+                DriverCommand::Generate(pending)
+                    if pending.batchable()
+                        && routes.len() + abandoned.len() < manager.max_batch() =>
+                {
+                    submit_to_continuous_manager(
+                        &mut manager,
+                        &mut routes,
+                        &mut abandoned,
+                        *pending,
+                    );
                 }
                 // MUST stay above the catch-all: anything this returns `None`
                 // for has been answered, and anything it hands back is parked
@@ -629,7 +529,7 @@ pub(super) fn deferred_permit_holder_count(deferred: &VecDeque<DriverCommand>) -
             }
             matches!(
                 command,
-                DriverCommand::Generate { .. }
+                DriverCommand::Generate(_)
                     | DriverCommand::GenerateImage { .. }
                     | DriverCommand::RunWorldWorkflow { .. }
                     | DriverCommand::GenerateFim { .. }
@@ -692,6 +592,8 @@ pub(super) fn submit_to_continuous_manager(
     pending: PendingGeneration,
 ) {
     let PendingGeneration {
+        target,
+        input: _,
         delivery_mode: _delivery_mode,
         mut request,
         tool_call_policy,
@@ -704,7 +606,16 @@ pub(super) fn submit_to_continuous_manager(
     // cancellation semantics. Carrying the wire mode to this boundary does not
     // make it a Native per-quantum streaming executor.
     debug_assert!(!tool_call_policy.observes_output());
-    match manager.submit(request) {
+    let submitted = match target {
+        GenerationTarget::Request(Some(scope)) => {
+            manager.submit_in_scope(request, scope, Default::default())
+        }
+        GenerationTarget::Request(None) => manager.submit(request),
+        GenerationTarget::Session(_) => Err(anyhow::anyhow!(
+            "a leased request cannot enter an anonymous batch"
+        )),
+    };
+    match submitted {
         Ok(handle) => {
             routes.insert(
                 handle.id,
@@ -903,9 +814,18 @@ pub(super) fn handle_driver_command(
         request.options.execution_ticket = Some(permit.execution_request.ticket());
     }
     match &mut command {
-        DriverCommand::Generate { permit, .. }
-        | DriverCommand::GenerateFim { permit, .. }
-        | DriverCommand::Prefill { permit, .. }
+        DriverCommand::Generate(pending) => {
+            pending.permit.start();
+            pending.request.options.execution_ticket =
+                Some(pending.permit.execution_request.ticket());
+        }
+        DriverCommand::GenerateFim {
+            options, permit, ..
+        } => {
+            permit.start();
+            options.execution_ticket = Some(permit.execution_request.ticket());
+        }
+        DriverCommand::Prefill { permit, .. }
         | DriverCommand::Transcribe { permit, .. }
         | DriverCommand::Decide { permit, .. }
         | DriverCommand::ScorePair { permit, .. }
@@ -913,15 +833,6 @@ pub(super) fn handle_driver_command(
         | DriverCommand::GenerateImage { permit, .. }
         | DriverCommand::RunWorldWorkflow { permit, .. }
         | DriverCommand::SynthesizeSpeech { permit, .. } => permit.start(),
-        _ => {}
-    }
-    match &mut command {
-        DriverCommand::Generate {
-            request, permit, ..
-        } => request.options.execution_ticket = Some(permit.execution_request.ticket()),
-        DriverCommand::GenerateFim {
-            options, permit, ..
-        } => options.execution_ticket = Some(permit.execution_request.ticket()),
         _ => {}
     }
     let _phase = nxrt_engine::execution_metrics::phase_for_worker_command(match &command {
@@ -1251,29 +1162,7 @@ pub(super) fn handle_driver_command(
             let result = engine.session_prefill_carry(session_id);
             complete_driver_reply(engine, completion, response, result, ());
         }
-        DriverCommand::Generate {
-            delivery_mode,
-            session,
-            request,
-            tool_call_policy,
-            input,
-            admission,
-            events,
-            permit,
-        } => run_generation(
-            engine,
-            completion,
-            session,
-            input,
-            PendingGeneration {
-                delivery_mode,
-                request: *request,
-                tool_call_policy,
-                admission,
-                events,
-                permit,
-            },
-        ),
+        DriverCommand::Generate(pending) => run_generation(engine, completion, *pending),
         DriverCommand::GenerateFim {
             delivery_mode,
             tokens,
@@ -1664,11 +1553,11 @@ pub(super) fn generation_control_for_events(events: &DriverEventSender) -> Gener
 pub(super) fn run_generation(
     engine: &mut Engine,
     completion: &mut Option<crate::slots::SlotExecution>,
-    session: Option<GenerationSession>,
-    input: Option<GenerationMedia>,
     pending: PendingGeneration,
 ) {
     let PendingGeneration {
+        target,
+        input,
         delivery_mode,
         request,
         tool_call_policy,
@@ -1699,11 +1588,10 @@ pub(super) fn run_generation(
     let stream = sink
         .as_mut()
         .map(|s| s as &mut dyn nxrt_engine::TokenBatchSink);
+    let session = target.session();
     let turn = nxrt_engine::ServingRequest {
         request,
-        session_id: session
-            .as_ref()
-            .map(|bound| bound.lease.placement().engine_session_id),
+        session_id: session.map(|bound| bound.lease.placement().engine_session_id),
         media: input,
         tool_call_policy,
         control: generation_control_for_events(&events),
@@ -1713,8 +1601,12 @@ pub(super) fn run_generation(
         token: Some(&mut callback),
         stream,
     };
-    let result = match session.as_ref().and_then(|bound| bound.receipt.as_ref()) {
-        Some(receipt) => {
+    let result = match &target {
+        GenerationTarget::Request(Some(scope)) => engine.serve_in_scope(*scope, turn, callbacks),
+        GenerationTarget::Session(GenerationSession {
+            receipt: Some(receipt),
+            ..
+        }) => {
             let expected = receipt.expected();
             let result = engine.serve_at_version(expected, turn, callbacks);
             // A failed observation cannot undo a committed result. Never
@@ -1726,7 +1618,7 @@ pub(super) fn run_generation(
             }
             result
         }
-        None => engine.serve(turn, callbacks),
+        _ => engine.serve(turn, callbacks),
     };
     // Commit the readable owner state before any terminal channel can wake a client.
     publish_slot_completion(engine, completion);
@@ -1737,7 +1629,7 @@ pub(super) fn run_generation(
     // otherwise race the guard's drop and be told its own completed turn is
     // still in flight. A turn admitted at this instant still runs after this
     // one — the worker that would run it is this thread, and it is here.
-    drop(session);
+    drop(target);
     // Completion also makes admission capacity available before the client can
     // observe its terminal event and immediately submit another request.
     drop(permit);

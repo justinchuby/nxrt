@@ -359,17 +359,7 @@ pub enum DriverCommand {
     /// tensors it arrived with (an image, an audio window). Either may be
     /// absent, and neither says anything about what kind of package is loaded —
     /// which is the point: a route no longer has to know.
-    Generate {
-        // The command keeps exclusive ownership until completion or drop.
-        session: Option<GenerationSession>,
-        request: Box<GenerateRequest>,
-        tool_call_policy: ToolCallPolicy,
-        delivery_mode: GenerationDelivery,
-        input: Option<GenerationMedia>,
-        admission: oneshot::Sender<Result<(), DriverFailure>>,
-        events: DriverEventSender,
-        permit: WorkerPermit,
-    },
+    Generate(Box<PendingGeneration>),
     StreamSpeech {
         request: Box<GenerateRequest>,
         audio_output: String,
@@ -973,13 +963,39 @@ pub(super) struct DriverRoute {
     pub(super) metrics: GenerationMetrics,
 }
 
-pub(super) struct PendingGeneration {
-    pub(super) request: GenerateRequest,
-    pub(super) tool_call_policy: ToolCallPolicy,
-    pub(super) delivery_mode: GenerationDelivery,
-    pub(super) admission: oneshot::Sender<Result<(), DriverFailure>>,
-    pub(super) events: DriverEventSender,
-    pub(super) permit: WorkerPermit,
+/// A leased conversation always uses its registered scope. Only a
+/// standalone request may bring a host-assigned partition of its own.
+pub enum GenerationTarget {
+    Request(Option<nxrt_engine::PrefixCacheScope>),
+    Session(GenerationSession),
+}
+
+impl GenerationTarget {
+    pub(super) fn session(&self) -> Option<&GenerationSession> {
+        match self {
+            Self::Session(session) => Some(session),
+            Self::Request(_) => None,
+        }
+    }
+}
+
+pub struct PendingGeneration {
+    pub target: GenerationTarget,
+    pub input: Option<GenerationMedia>,
+    pub request: GenerateRequest,
+    pub tool_call_policy: ToolCallPolicy,
+    pub delivery_mode: GenerationDelivery,
+    pub admission: oneshot::Sender<Result<(), DriverFailure>>,
+    pub events: DriverEventSender,
+    pub permit: WorkerPermit,
+}
+
+impl PendingGeneration {
+    pub(super) fn batchable(&self) -> bool {
+        matches!(self.target, GenerationTarget::Request(_))
+            && self.input.is_none()
+            && !self.tool_call_policy.observes_output()
+    }
 }
 
 pub struct WorkerPermit {

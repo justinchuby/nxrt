@@ -62,6 +62,7 @@ impl Runtime {
             runtime: self,
             request,
             session: None,
+            prefix_scope: None,
         }
     }
     /// Run a raw prompt on the default model. The caller owns sampling options.
@@ -69,6 +70,27 @@ impl Runtime {
         self.generate_on("", request).await
     }
     pub async fn generate_on(&self, model: &str, request: GenerateRequest) -> Result<Generation> {
+        self.generate_prompt(model, request, None).await
+    }
+
+    /// Submit a standalone Native prompt in a host-authorized prefix partition.
+    /// Use an empty model name for the default model. This never opens a
+    /// persistent conversation or accepts a scope from a transport payload.
+    pub async fn generate_in_scope(
+        &self,
+        model: &str,
+        scope: nxrt_engine::PrefixCacheScope,
+        request: GenerateRequest,
+    ) -> Result<Generation> {
+        self.generate_prompt(model, request, Some(scope)).await
+    }
+
+    async fn generate_prompt(
+        &self,
+        model: &str,
+        request: GenerateRequest,
+        scope: Option<nxrt_engine::PrefixCacheScope>,
+    ) -> Result<Generation> {
         anyhow::ensure!(
             request.options.max_new_tokens <= self.config.max_output_tokens,
             "max_new_tokens exceeds the configured output limit of {}, reduce the request budget",
@@ -76,17 +98,33 @@ impl Runtime {
         );
         let handle = self.registry.resolve_or_load(model).await?;
         let _lease = handle.acquire_lease();
-        let generation = handle
-            .engine
-            .generate_on(
-                None,
-                request,
-                ToolCallPolicy::Disabled,
-                None,
-                GenerationDelivery::Buffered,
-                None,
-            )
-            .await?;
+        let generation = match scope {
+            Some(scope) => {
+                handle
+                    .engine
+                    .submit_in_scope(
+                        scope,
+                        request,
+                        ToolCallPolicy::Disabled,
+                        GenerationDelivery::Buffered,
+                        None,
+                    )
+                    .await?
+            }
+            None => {
+                handle
+                    .engine
+                    .generate_on(
+                        None,
+                        request,
+                        ToolCallPolicy::Disabled,
+                        None,
+                        GenerationDelivery::Buffered,
+                        None,
+                    )
+                    .await?
+            }
+        };
         collect(admit(generation).await?).await
     }
 }
@@ -129,6 +167,7 @@ pub struct Chat<'a> {
     runtime: &'a Runtime,
     request: ChatCompletionRequest,
     session: Option<String>,
+    prefix_scope: Option<nxrt_engine::PrefixCacheScope>,
 }
 impl Chat<'_> {
     pub fn model(mut self, id: impl Into<String>) -> Self {
@@ -137,6 +176,12 @@ impl Chat<'_> {
     }
     pub fn session(mut self, id: impl Into<String>) -> Self {
         self.session = Some(id.into());
+        self
+    }
+    /// Authorize prefix sharing for standalone Native text chat. A named
+    /// session already owns its partition and cannot be relabeled here.
+    pub fn prefix_scope(mut self, scope: nxrt_engine::PrefixCacheScope) -> Self {
+        self.prefix_scope = Some(scope);
         self
     }
     pub fn max_tokens(mut self, limit: usize) -> Self {
@@ -164,6 +209,7 @@ impl Chat<'_> {
             &handle,
             &self.request,
             self.session.as_deref(),
+            self.prefix_scope,
             &id,
             delivery,
         )
