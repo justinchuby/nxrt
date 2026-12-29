@@ -2210,6 +2210,74 @@ fn causal_history(past: bool) -> Graph {
     g
 }
 
+fn cropped_positions(dtype: DataType) -> (Graph, ValueId, ValueId) {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 8]));
+    g.add_input(x);
+    let values = (0..32)
+        .map(|i| half_bits(dtype, i as f32))
+        .collect::<Vec<_>>();
+    let table = weight(&mut g, dtype, &[4, 8], &values);
+    let shape = weight(&mut g, DataType::Int64, &[3], &[1i64, 4, 8]);
+    let view = op(&mut g, "Reshape", &[table, shape], &[1, 4, 8], &[]);
+    let start = weight(&mut g, DataType::Int64, &[1], &[1i64]);
+    let end = weight(&mut g, DataType::Int64, &[1], &[3i64]);
+    let crop = op(&mut g, "Slice", &[view, start, end, start], &[1, 2, 8], &[]);
+    let input = op(
+        &mut g,
+        "Cast",
+        &[x],
+        &[1, 2, 8],
+        &[("to", Attribute::Int(dtype.to_onnx().into()))],
+    );
+    let sum = op(&mut g, "Add", &[input, crop], &[1, 2, 8], &[]);
+    for id in [view, crop, input, sum] {
+        g.value_mut(id).set_dtype(dtype);
+    }
+    let y = op(
+        &mut g,
+        "Cast",
+        &[sum],
+        &[1, 2, 8],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    (g, table, view)
+}
+
+#[test]
+fn cropped_projection_tables_require_matching_private_views() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let (mut g, table, _) = cropped_positions(dtype);
+        let p = plan(&g).unwrap();
+        assert_eq!(
+            p.graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+        g.add_input(table);
+        assert!(plan(&g).is_err());
+        let (mut g, _, view) = cropped_positions(dtype);
+        g.value_mut(view).set_dtype(DataType::Float32);
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_cropped_projection_tables_preserve_row_offsets() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let out = run_native(cropped_positions(dtype).0, &[&[0.5; 16]]);
+        for (i, &v) in out[0].iter().enumerate() {
+            assert_eq!(v, i as f32 + 8.5);
+        }
+    }
+}
+
 #[test]
 fn mixed_projection_requires_private_finite_parameters() {
     for dtype in [DataType::BFloat16, DataType::Float16] {
