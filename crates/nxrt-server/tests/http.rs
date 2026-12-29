@@ -59,9 +59,58 @@ async fn test_app() -> axum::Router {
     app(state)
 }
 
-async fn json_test_app() -> (tempfile::TempDir, axum::Router) {
+mod position_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/expand_position_table.rs"
+    ));
+}
+
+// The expanded chat template plus the requested completion or a second
+// turn exceeds the canonical tiny model's 16 physical positions.
+fn chat_package() -> tempfile::TempDir {
     let package = tempfile::tempdir().unwrap();
     copy_tree(&fixture_dir(), package.path());
+    let path = package.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value =
+        serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let old = metadata["model"]["max_sequence_length"].as_u64().unwrap();
+    let capacity = 64;
+    let graph = package.path().join("model.onnx.textproto");
+    std::fs::write(
+        &graph,
+        position_fixture::expand_position_table(
+            std::fs::read_to_string(&graph).unwrap(),
+            usize::try_from(old).unwrap(),
+            capacity,
+        ),
+    )
+    .unwrap();
+    metadata["model"]["max_sequence_length"] = serde_yaml::to_value(capacity).unwrap();
+    metadata["pipeline"]["workflow"]["inputs"]["package.sequence_capacity"]["default"] =
+        serde_yaml::to_value(capacity).unwrap();
+    std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+    package
+}
+
+fn chat_router(package: &tempfile::TempDir) -> axum::Router {
+    app(AppState::load_with_config(
+        package.path(),
+        Some("tiny-llm".into()),
+        ServerConfig {
+            parallel: nxrt_server::ParallelWorkerCount::ONE,
+            engine_config: nxrt_engine::EngineConfig {
+                decode_backend: nxrt_engine::EngineDecodeBackend::Native,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap())
+}
+
+async fn json_test_app() -> (tempfile::TempDir, axum::Router) {
+    let package = chat_package();
     let path = package.path().join("tokenizer.json");
     let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
@@ -69,15 +118,7 @@ async fn json_test_app() -> (tempfile::TempDir, axum::Router) {
     vocab.insert("{}".into(), json!(22));
     tokenizer["added_tokens"] = json!([{"id":3,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
     std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-    let router = app(AppState::load_with_config(
-        package.path(),
-        Some("tiny-llm".into()),
-        nxrt_server::ServerConfig {
-            parallel: nxrt_server::ParallelWorkerCount::ONE,
-            ..Default::default()
-        },
-    )
-    .unwrap());
+    let router = chat_router(&package);
     (package, router)
 }
 
@@ -2262,7 +2303,8 @@ async fn streaming_completions_returns_text_completion_chunks() {
 
 #[tokio::test]
 async fn streaming_chat_completions_stop_sequence_finishes_before_max_tokens() {
-    let app = test_app().await;
+    let package = chat_package();
+    let app = chat_router(&package);
     let session_id = create_http_session(app.clone()).await;
     let response = app
         .oneshot(
@@ -2277,6 +2319,8 @@ async fn streaming_chat_completions_stop_sequence_finishes_before_max_tokens() {
                         "messages": [{"role": "user", "content": "hello"}],
                         "max_tokens": 10,
                         "stream": true,
+                        "temperature": 0,
+                        "logit_bias": {"22": 100},
                         "stop": "tok22"
                     })
                     .to_string(),
@@ -2312,15 +2356,8 @@ async fn streaming_chat_completions_stop_sequence_finishes_before_max_tokens() {
 
 #[tokio::test]
 async fn native_chat_completions_reuses_persistent_session() {
-    let app = test_app_with_config(ServerConfig {
-        parallel: nxrt_server::ParallelWorkerCount::ONE,
-        engine_config: nxrt_engine::EngineConfig {
-            decode_backend: nxrt_engine::EngineDecodeBackend::Native,
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .await;
+    let package = chat_package();
+    let app = chat_router(&package);
     let session_id = create_http_session(app.clone()).await;
 
     let first = app
