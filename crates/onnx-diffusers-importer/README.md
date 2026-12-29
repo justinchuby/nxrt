@@ -23,7 +23,7 @@ The CLI defaults to 20 steps. The output limit is 67,108,864 pixels across the b
 sets a default at import or overrides the padded length for one request.
 For dynamic SD, SDXL, SD3, SD3.5, AuraFlow, PixArt and Latte prompt packages,
 `--guidance-scale` sets a default that each request may override.
-For FLUX supply a finite scale exactly when guidance embeddings are enabled.
+FLUX accepts a finite scale only when its transformer declares guidance embeddings.
 
 The export step count is the default for the optional INT64 scalar
 `steps`. Each request builds the full coefficient grid and derives its loop
@@ -60,7 +60,12 @@ and denoiser. Explicit token matrices for these packages always contain both
 groups, negative first. The workflow selects rows before text encoding.
 Batch admission reserves the token budget for both groups.
 Fixed profiles retain their exported layout and expose the input only
-when guidance is enabled. Dynamic FLUX shares the distilled guidance value across images.
+when guidance is enabled. Dynamic FLUX shares one distilled guidance value across images.
+For transformers with guidance embeddings, the default is 3.5 for text generation
+and 7 for editing. An edit package retains 3.5 for its `text2image` program.
+An explicit import scale sets both defaults. Request overrides affect only
+the current call. This scalar controls a model embedding and never doubles
+the batch for classifier-free guidance.
 
 SD and SDXL still-image text and token workflows accept
 optional scalar INT64 `width` and `height` in pixels. With a seed, omitted

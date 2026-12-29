@@ -121,7 +121,9 @@ fn check_isolation(pipeline: Pipeline, noise: NoiseInput) -> Result<()> {
     let standalone = exported.path().join("text-only");
     {
         let (root, mut options) = if flow {
-            (flow_text_snapshot()?, flow_options())
+            let mut options = flow_options();
+            options.guidance_scale = None;
+            (flow_text_snapshot()?, options)
         } else {
             let root = snapshot(pipeline == Pipeline::StableDiffusionXLPipeline);
             write_clip_tokenizers(root.path())?;

@@ -589,7 +589,11 @@ fn open_engine(path: &Path) -> Result<Engine> {
 }
 
 fn flow_snapshot() -> Result<TempDir> {
-    let root = flow::checkpoint(true);
+    flow_snapshot_with_guidance(true)
+}
+
+fn flow_snapshot_with_guidance(embedded: bool) -> Result<TempDir> {
+    let root = flow::checkpoint(embedded);
     let path = root.path();
     let decoder = vae::decoder_fixture(Pipeline::FluxPipeline, 4);
     let text = snapshot(false);
@@ -672,10 +676,51 @@ fn flow_options() -> TokenPipelineOptions {
 }
 
 #[test]
+fn flow_distilled_guidance_follows_checkpoint_and_program() -> Result<()> {
+    for embedded in [false, true] {
+        let root = flow_snapshot_with_guidance(embedded)?;
+        let build = |noise, scale| {
+            let mut o = flow_options();
+            o.noise = noise;
+            o.guidance_scale = scale;
+            import_token_pipeline(root.path(), Arc::new(Admission), o)
+        };
+        assert!(build(NoiseInput::Supplied, Some(f32::NAN)).is_err());
+        if !embedded {
+            assert!(build(NoiseInput::Supplied, Some(3.5)).is_err());
+            let artifact = build(NoiseInput::Supplied, None)?;
+            let pipeline = artifact.metadata().unwrap().pipeline.as_ref().unwrap();
+            assert!(!pipeline.workflow.inputs.contains_key("guidance_scale"));
+            continue;
+        }
+        for scale in [None, Some(1.25)] {
+            let model = build(NoiseInput::Edit { strength: 0.5 }, scale)?;
+            let pipeline = model.metadata().unwrap().pipeline.as_ref().unwrap();
+            for (workflow, default) in [
+                (&pipeline.workflow, 7.),
+                (&pipeline.additional_workflows["text2image"], 3.5),
+            ] {
+                assert_eq!(
+                    workflow.inputs["guidance_scale"].default,
+                    Some(nxrt_metadata::LiteralValue::Scalar(
+                        nxrt_metadata::ScalarValue::Float(scale.unwrap_or(default) as f64)
+                    ))
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
     let root = flow_snapshot()?;
     let path = root.path();
-    let build = || import_token_pipeline(path, Arc::new(Admission), flow_options());
+    let build = || {
+        let mut options = flow_options();
+        options.guidance_scale = None;
+        import_token_pipeline(path, Arc::new(Admission), options)
+    };
     let fixed = package(path, build()?)?;
     // Two packed tokens at this resolution give mu=0 and hence the
     // same sigmas as the independent shift=1 reference below.
