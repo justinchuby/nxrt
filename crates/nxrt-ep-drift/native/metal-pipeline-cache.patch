@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,819 @@
+@@ -268,9 +301,861 @@
      }
    }
  #endif
@@ -996,6 +996,20 @@
 +static_assert(ShouldCheckpoint(2, 1, true));
 +static_assert(!ShouldCheckpoint(32, 0, true));
 +
++// Once a substantial regular checkpoint is durable, keep it for lookup
++// and collect subsequent additions separately. Double the threshold after
++// each split so one process cannot fill the archive ring with small files.
++constexpr bool SealCheckpoint(size_t added, size_t sealed, size_t promoted) {
++  return added > promoted && added >= 128 && added >= 2 * sealed &&
++         added < kMaxArchivePipelines;
++}
++static_assert(!SealCheckpoint(127, 0, 0));
++static_assert(SealCheckpoint(128, 0, 0));
++static_assert(!SealCheckpoint(128, 0, 128));
++static_assert(!SealCheckpoint(255, 128, 0));
++static_assert(SealCheckpoint(256, 128, 0));
++static_assert(!SealCheckpoint(kMaxArchivePipelines, 0, 0));
++
 +// A file-backed Metal archive can fault inside serializeToURL after new
 +// pipelines are added. Keep disk snapshots strictly lookup-only. Every
 +// process serializes only its own initially empty in-memory archive.
@@ -1144,6 +1158,7 @@
 +  bool loaded_from_disk = false;
 +  bool frozen = false;
 +  size_t added_count = 0;
++  size_t sealed_count = 0;
 +  size_t hits = 0;
 +  size_t misses = 0;
 +  size_t pending = 0;
@@ -1159,6 +1174,35 @@
 +    return true;
 +  }
 +
++  // Only a missing entry is free. Leave inaccessible names untouched.
++  std::string FreeSlot(size_t begin, size_t end) const {
++    for (size_t i = begin; i < end; ++i) {
++      struct stat st {};
++      auto name = ArchiveSlot(base, i);
++      if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 &&
++          errno == ENOENT) return name;
++    }
++    return {};
++  }
++
++  // Both locks are held after a durable checkpoint. A caller-specified
++  // directory may be staging a single archive for package export. Split
++  // only the automatic cache and only with room for another snapshot.
++  void SealWriter() API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
++    if (!SealCheckpoint(added_count, sealed_count, promoted) ||
++        std::getenv("NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR") ||
++        FreeSlot(0, kRegularSlots).empty()) return;
++    id<MTLBinaryArchive> writer = static_cast<id<MTLBinaryArchive>>(archive);
++    MTLBinaryArchiveDescriptor* empty = [[MTLBinaryArchiveDescriptor alloc] init];
++    id<MTLBinaryArchive> next = [writer.device newBinaryArchiveWithDescriptor:empty
++                                                                      error:nullptr];
++    if (!next) return;
++    lookup = [lookup arrayByAddingObject:next];
++    archive = next;
++    checkpoint = {};
++    sealed_count = added_count;
++  }
++
 +  // Under both locks, prefer our own checkpoint, then a free slot. At
 +  // capacity only rotate a snapshot we opened, never a peer's new file.
 +  bool SelectSlot() {
@@ -1172,14 +1216,11 @@
 +      return true;
 +    const size_t begin = mirrors ? kRegularSlots : 0;
 +    const size_t end = mirrors ? kArchiveSlots : kRegularSlots;
-+    for (size_t i = begin; i < end; ++i) {
-+      auto name = ArchiveSlot(base, i);
-+      if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 &&
-+          errno == ENOENT) {
-+        filename = name;
-+        path = dir + "/" + name;
-+        return true;
-+      }
++    auto available = FreeSlot(begin, end);
++    if (!available.empty()) {
++      filename = available;
++      path = dir + "/" + filename;
++      return true;
 +    }
 +    Rotation rotation{mirrors};
 +    for (size_t i = begin; i < end; ++i) {
@@ -1430,6 +1471,7 @@
 +                  entry->checkpoint = Snapshot::From(st);
 +                  mirror_checkpoint = added_count == promoted;
 +                  PruneObsoleteArchivesLocked(entry->dir_fd, entry->filename);
++                  if (!closing) SealWriter();
 +                }
 +              } else {
 +                (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
@@ -1465,7 +1507,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1121,9 @@
+@@ -278,15 +1163,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1484,7 +1526,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1139,7 @@
+@@ -302,18 +1181,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1504,7 +1546,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1161,7 @@
+@@ -335,18 +1203,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;

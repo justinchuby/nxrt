@@ -670,13 +670,20 @@ via three controls:
   archive when at least 32 new pipelines have accumulated. Normal process
   teardown saves the remainder. After an abrupt exit, the next run may
   recompile pipelines added since the last checkpoint. Loaded archives
-  are read-only. Each process with misses checkpoints a separate archive
-  to avoid reserializing a file-backed Metal object. The per-device cache
-  has 32 regular snapshot slots per OS and language version. Four extra
-  slots hold small copies of frequently needed pipelines from archives
-  larger than 8 MiB. A writer can copy up to 64 pipelines before its
-  first miss. These copies rotate separately, so a full regular cache
-  can still avoid reopening large archives on subsequent runs.
+  are read-only. Each process collects misses in a fresh in-memory
+  archive. With automatic cache placement and a free regular slot, Drift
+  keeps a successful checkpoint available for lookup and starts a new
+  writer once the process has added at least 128 pipelines including
+  a compile miss. Each subsequent split requires at least twice the
+  cumulative count at the previous split. This limits repeated writes
+  when later graphs compile. An explicit directory keeps the original
+  single-writer behavior for staging a packaged archive.
+  The per-device cache has 32 regular snapshot slots per OS and
+  language version. Four extra slots hold small copies of frequently
+  needed pipelines from archives larger than 8 MiB. A writer can copy
+  up to 64 pipelines before its first miss. These copies rotate separately,
+  so a full regular cache can still avoid reopening large archives on
+  subsequent runs.
   When a set fills, a writer can atomically replace the oldest numbered
   snapshot it loaded in that set if the file still matches its original identity,
   size and modification time. Rotation skips the unnumbered archive,
