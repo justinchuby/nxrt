@@ -155,7 +155,7 @@ internal class CpuReference private constructor(
             return true
         }
 
-        fun measure(path: String, host: HostAdmission, inputs: Map<String, Tensor>, names: List<String>,
+        fun measure(path: String, limit: Long, host: HostAdmission, inputs: Map<String, Tensor>, names: List<String>,
                     candidate: Map<String, Tensor>, count: Int, checkCancelled: () -> Unit): CpuReference {
             val bytes = candidate.values.sumOf { it.data.size.toLong() }
             require(bytes <= 16 * 1024 * 1024) {

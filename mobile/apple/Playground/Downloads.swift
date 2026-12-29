@@ -6,6 +6,22 @@ import NXRTHub
 /// exposes it to the offline library. All windows share the writer guard.
 actor Downloads {
   static let limit: UInt64 = 64 * 1024 * 1024
+  static let ceiling: UInt64 = 4096 * 1024 * 1024
+  static let graphCeiling: UInt64 = 2048 * 1024 * 1024
+
+  static func check(_ files: [HubArtifact], budget: UInt64) throws {
+    var remaining = min(budget, ceiling)
+    for file in files {
+      guard file.bytes <= remaining else {
+        throw LabError("Download exceeds the model limit. Raise it or choose a smaller model.")
+      }
+      remaining -= file.bytes
+    }
+    if let graph = files.first, graph.url.pathExtension.lowercased() == "onnx", graph.bytes > graphCeiling {
+      throw LabError("Binary ONNX graphs must fit in 2 GiB. Use external weights or a package.")
+    }
+  }
+
   static let shared = Downloads(directory: .applicationSupportDirectory)
   private let directory: URL
   private var busy = Set<String>()
@@ -31,7 +47,8 @@ actor Downloads {
     else { throw CocoaError(.fileReadCorruptFile) }
     let data = try JSONDecoder().decode([Data].self, from: Data(contentsOf: url))
     guard (1...2).contains(data.count) else { throw CocoaError(.fileReadCorruptFile) }
-    let files = try data.map { try HubArtifact(descriptor: $0, maxBytes: Self.limit) }
+    let files = try data.map { try HubArtifact(descriptor: $0, maxBytes: Self.ceiling) }
+    try Self.check(files, budget: Self.ceiling)
     guard stage(files[0]).lastPathComponent == root.lastPathComponent else { throw CocoaError(.fileReadCorruptFile) }
     return files
   }
@@ -55,13 +72,14 @@ actor Downloads {
     try FileManager.default.removeItem(at: item.id)
   }
 
-  func install(_ pin: HubArtifact, companions: [HubArtifact], progress: Progress?) async throws -> URL {
+  func install(_ pin: HubArtifact, companions: [HubArtifact], progress: Progress?, budget: UInt64 = Downloads.limit) async throws -> URL {
     let root = stage(pin)
     guard busy.insert(root.lastPathComponent).inserted else { throw LabError("This download is already active.") }
     defer { busy.remove(root.lastPathComponent) }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let files = [pin] + companions
     guard files.count <= 2 else { throw LabError("Choose a model and at most one companion.") }
+    try Self.check(files, budget: budget)
     let destination = directory.appendingPathComponent("ModelLab-" + UUID().uuidString, isDirectory: true)
     try await ModelFiles.shared.reserving(destination, adding: files.reduce(0) { $0 + $1.bytes }) {
       try await self.transfer(files, into: root, destination: destination, progress: progress)

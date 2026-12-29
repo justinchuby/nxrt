@@ -15,6 +15,23 @@ import org.json.JSONArray
 /** One private staging directory per pinned URL. Only the final rename publishes a model. */
 internal class Downloads(private val directory: File) {
     companion object {
+        const val ceiling = 4096L * 1024 * 1024
+        const val graphCeiling = 2048L * 1024 * 1024
+
+        fun checkBudget(files: List<HubArtifact>, budget: Long) {
+            var remaining = minOf(budget, ceiling)
+            for (file in files) {
+                require(file.bytes <= remaining) {
+                    "Download exceeds the model limit. Raise it or choose a smaller model."
+                }
+                remaining -= file.bytes
+            }
+            val graph = files.first()
+            require(!graph.url.path.endsWith(".onnx", true) || graph.bytes <= graphCeiling) {
+                "Binary ONNX graphs must fit in 2 GiB. Use external weights or a package."
+            }
+        }
+
         private const val record = "download.json"
         private val names = Regex("HubDownload-[a-f0-9]{64}")
         private val active = ConcurrentHashMap.newKeySet<File>()
@@ -32,7 +49,8 @@ internal class Downloads(private val directory: File) {
         check(!Files.isSymbolicLink(file.toPath()) && file.isFile && file.length() in 1..131072L)
         val json = JSONArray(file.readText())
         check(json.length() in 1..2)
-        val files = List(json.length()) { HubArtifact(json.getString(it), limit) }
+        val files = List(json.length()) { HubArtifact(json.getString(it), ceiling) }
+        checkBudget(files, ceiling)
         check(stage(files.first()) == root)
         return files
     }
@@ -53,9 +71,10 @@ internal class Downloads(private val directory: File) {
         }
     }
 
-    suspend fun install(pin: HubArtifact, companions: List<HubArtifact>, progress: (Long, Long) -> Unit): File {
+    suspend fun install(pin: HubArtifact, companions: List<HubArtifact>, budget: Long = limit, progress: (Long, Long) -> Unit): File {
         val files = listOf(pin) + companions
         require(files.size <= 2)
+        checkBudget(files, budget)
         val dest = File(directory, "ModelLab-${UUID.randomUUID()}")
         return ModelFiles.reserving(dest, files.sumOf { it.bytes }) {
             transfer(pin, files, dest, progress)

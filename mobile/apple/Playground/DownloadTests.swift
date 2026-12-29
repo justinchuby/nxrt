@@ -125,6 +125,57 @@ final class DownloadTests: XCTestCase {
     }
   }
 
+  func testLargeModelBudget() async throws {
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    // Relu([1]) followed by a 64 MiB unknown protobuf field. Create a sparse suffix.
+    let header = try XCTUnwrap(Data(base64Encoded:
+      "CAtCAhAdOjYKDAoBWBIBWSIEUmVsdRIEdGVzdFoPCgFYEgoKCAgBEgQKAggBYg8KAVkSCgoICAESBAoCCAGiBoCAgCA="))
+    let size = Downloads.limit + UInt64(header.count)
+    let descriptor = """
+      {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "filename":"large.onnx","bytes":\(size),"sha256":"d3768241330bf0ee9d34558c4c50d40aff347bb16c5f16a2eb6955ed259b2d16"}
+      """
+    let pin = try HubArtifact(descriptor: Data(descriptor.utf8), maxBytes: size)
+    let store = Downloads(directory: directory)
+    let paused = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await store.install(pin, companions: [], progress: nil, budget: size)
+    }
+    do {
+      _ = try await paused.value
+      XCTFail("Cancelled install was published")
+    } catch is CancellationError {}
+    let items = try await store.list()
+    let item = try XCTUnwrap(items.first)
+    let saved = try XCTUnwrap(item.files.first)
+    let cache = item.id.appendingPathComponent(".transfers")
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    let part = saved.file(in: cache).appendingPathExtension("\(size).part")
+    try header.write(to: part)
+    let handle = try FileHandle(forWritingTo: part)
+    try handle.truncate(atOffset: size)
+    try handle.close()
+    do {
+      _ = try await store.install(saved, companions: [], progress: nil)
+      XCTFail("Resume bypassed the current model limit")
+    } catch let error as LabError {
+      XCTAssertTrue(error.message.contains("model limit"))
+    }
+    let root = try await store.install(saved, companions: [], progress: nil, budget: size)
+    let path = try saved.open(in: root)
+    do {
+      _ = try await Session.inspect(path, maxLoadBytes: Int(Downloads.limit))
+      XCTFail("Inspection bypassed the graph limit")
+    } catch is NXRTError {}
+    let source = try await Session.inspect(path, maxLoadBytes: Int(size))
+    XCTAssertEqual(source.irVersion, 11)
+    let session = try await Session.load(path, maxLoadBytes: Int(size))
+    let outputs = try await session.run(["X": Tensor([-3], shape: [1])], outputs: ["Y"])
+    await session.close()
+    XCTAssertEqual(try outputs["Y"]?.floats(), [0])
+  }
+
   func testResumeOffline() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
