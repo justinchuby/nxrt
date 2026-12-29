@@ -529,36 +529,57 @@ pub(super) fn build_host_candidate(
     }
 }
 
-pub(super) fn authorize_whole_fallback(
-    source: &Graph,
-    requested: Arc<dyn ExecutionProvider>,
-    environment: &BuildEnvironment,
-    placement: BuildPlacement,
-) -> Result<Arc<dyn ExecutionProvider>> {
-    let cpu = resolve_cpu_fallback(environment.fallback_ep.as_ref())?;
-    let providers = [
+fn provider_pair(primary: crate::Provider, cpu: crate::Provider) -> [ProviderPlacement; 2] {
+    [
         ProviderPlacement {
             ep: EpId(0),
-            provider: requested,
+            provider: primary,
         },
         ProviderPlacement {
             ep: EpId(1),
-            provider: Arc::clone(&cpu),
+            provider: cpu,
         },
-    ];
-    match crate::hetero::guard_heterogeneous_fallback(
-        source,
-        &providers,
-        placement.hetero_enabled,
-        &environment.load_limits,
-    ) {
-        Ok(()) => {}
-        Err(error @ SessionError::UnsupportedOp { .. }) if placement.unclaimed_host_discovery => {
-            tracing::trace!(%error, "letting the whole CPU provider prepare an unclaimed Host source");
+    ]
+}
+
+/// What remains to check if the primary later declines kernel coverage.
+/// This evidence cannot itself authorize a retry.
+pub(super) enum SplitSearch {
+    Pending,
+    UnclaimedHost,
+    // Only carry an owner when discovery used the actual replacement provider.
+    Settled(Option<crate::Provider>),
+}
+
+impl SplitSearch {
+    pub(super) fn fallback(
+        self,
+        source: &Graph,
+        requested: crate::Provider,
+        environment: &BuildEnvironment,
+        enabled: bool,
+    ) -> Result<crate::Provider> {
+        let resolve = || resolve_cpu_fallback(environment.fallback_ep.as_ref());
+        if let Self::Settled(cpu) = self {
+            return cpu.map_or_else(resolve, Ok);
         }
-        Err(error) => return Err(error),
+        let cpu = resolve()?;
+        match crate::hetero::guard_heterogeneous_fallback(
+            source,
+            &provider_pair(requested, cpu.clone()),
+            enabled,
+            &environment.load_limits,
+        ) {
+            Ok(()) => {}
+            Err(error @ SessionError::UnsupportedOp { .. })
+                if matches!(self, Self::UnclaimedHost) =>
+            {
+                tracing::trace!(%error, "letting the whole CPU provider prepare an unclaimed Host source");
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(cpu)
     }
-    Ok(cpu)
 }
 
 pub(super) fn compile_child(
@@ -571,7 +592,7 @@ pub(super) fn compile_child(
 
 pub(super) fn build_child(
     ChildBuildRequest {
-        graph,
+        mut graph,
         weights,
         ep,
         fallback_ep,
@@ -583,8 +604,9 @@ pub(super) fn build_child(
     runtime_policy: crate::SessionRuntimePolicy,
     hetero_enabled: bool,
 ) -> Result<SessionPlan> {
-    build_with_placement(
-        graph,
+    prepare_for_placement(&mut graph, fallback_ep.as_ref())?;
+    build_prepared(
+        Arc::new(graph),
         weights,
         ep,
         SessionBuildEnvironment {
@@ -593,7 +615,6 @@ pub(super) fn build_child(
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
-                unclaimed_host_discovery: false,
                 selection: Selection::Automatic,
                 preserve_single_opset: false,
             },
@@ -609,24 +630,13 @@ pub(super) fn build_child(
     )
 }
 
-pub(super) fn prepare_for_placement(
-    graph: &mut Graph,
-    fallback: Option<&Arc<dyn ExecutionProvider>>,
-) -> Result<()> {
-    if let Some(fallback) = fallback {
-        validate_cpu_fallback(fallback.as_ref())?;
-    }
-    Ok(prepare_execution(graph)?)
-}
-
 fn can_plan_single_host(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> bool {
-    matches!(mode.selection, Selection::Automatic)
-        && allows_host_region_selection(mode, selected)
+    allows_host_region_selection(mode, selected)
         && selected.fallback_ep.is_none()
         && crate::placement::compile_only_host_compiler(ep)
         && if graph.subgraphs().is_empty() {
@@ -669,20 +679,11 @@ fn build_explicit_host_pair(
         &weights,
         selected.execution_resources.as_ref(),
     )?;
-    let slots = [
-        ProviderPlacement {
-            ep: EpId(0),
-            provider: provider.clone(),
-        },
-        ProviderPlacement {
-            ep: EpId(1),
-            provider: fallback.clone(),
-        },
-    ];
+    let slots = provider_pair(provider.clone(), fallback);
     if let ControlFlow::Break(plan) = try_build_ordered_host_cover(
         &source,
         &slots,
-        &fallback,
+        &slots[1].provider,
         mode.preparation,
         mode.log_growing_symbols,
         &selected,
@@ -694,7 +695,7 @@ fn build_explicit_host_pair(
         placement_mode: mode,
         selected,
     }
-    .build_native(graph, weights, provider, None)
+    .build_native(graph, weights, provider, None, SplitSearch::Pending)
 }
 
 pub(super) fn build_terminal_candidate(
@@ -725,13 +726,13 @@ pub(super) fn build_terminal_candidate(
     build_whole_candidate(graph, weights, slot.provider, environment, None)
 }
 
-pub(super) fn build_with_placement(
-    mut graph: Graph,
+/// Automatic placement consumes the same prepared source as ordered search.
+pub(super) fn build_prepared(
+    graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     mut environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
     let exclusive = ep.requires_exclusive_graph_claim();
     let single_host = can_plan_single_host(
         &graph,
@@ -739,30 +740,34 @@ pub(super) fn build_with_placement(
         environment.placement_mode,
         &environment.selected,
     );
-    if matches!(environment.placement_mode.selection, Selection::Assigned(_))
-        || (exclusive && !single_host)
-    {
-        return build_whole_candidate(Arc::new(graph), weights, ep, environment, None);
+    if exclusive && !single_host {
+        return build_whole_candidate(graph, weights, ep, environment, None);
     }
-    let graph = Arc::new(graph);
-    let source = OrderedHostSource::new(
-        &graph,
-        &weights,
-        &environment.selected.load_limits,
-        environment.selected.model_path.as_deref(),
-    );
-    let mut homogeneous_host_discovery_attempted = false;
-    if !exclusive
-        && !environment.placement_mode.hetero_enabled
-        && let Some(exec) = try_build_homogeneous_host_cover(
+    let try_host = |env: &SessionBuildEnvironment, search: HomogeneousHostSearch<'_>| {
+        let selected = &env.selected;
+        let source = OrderedHostSource::new(
+            &graph,
+            &weights,
+            &selected.load_limits,
+            selected.model_path.as_deref(),
+        );
+        try_build_homogeneous_host_cover(
             &source,
             ProviderPlacement {
                 ep: EpId(0),
                 provider: ep.clone(),
             },
-            environment.placement_mode,
-            &environment.selected,
-            HomogeneousHostSearch::Automatic(&mut homogeneous_host_discovery_attempted),
+            env.placement_mode,
+            selected,
+            search,
+        )
+    };
+    let mut searched_host = false;
+    if !exclusive
+        && !environment.placement_mode.hetero_enabled
+        && let Some(exec) = try_host(
+            &environment,
+            HomogeneousHostSearch::Automatic(&mut searched_host),
         )?
     {
         return Ok(exec);
@@ -791,43 +796,34 @@ pub(super) fn build_with_placement(
         Some(AutomaticHostFallback::NoDeclaredFallback) => (None, true),
         None => (None, false),
     };
-    let may_plan_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
-    if !exclusive
-        && let Some(exec) = try_build(
+    let may_plan_host_cover = !searched_host && host_fallback.is_none();
+    let split = if exclusive {
+        SplitSearch::Pending
+    } else {
+        match try_build(
             &graph,
             &weights,
             &ep,
             &mut environment,
             host_fallback,
             no_declared_fallback,
-        )?
-    {
-        if let Some(scope) = &environment.selected.node_state_scope {
-            scope.mark_mixed_placement()?;
+        )? {
+            ControlFlow::Break(exec) => {
+                if let Some(scope) = &environment.selected.node_state_scope {
+                    scope.mark_mixed_placement()?;
+                }
+                return Ok(exec);
+            }
+            ControlFlow::Continue(split) => split,
         }
-        return Ok(exec);
-    }
+    };
     if single_host
         && may_plan_host_cover
-        && let Some(plan) = try_build_homogeneous_host_cover(
-            &OrderedHostSource::new(
-                &graph,
-                &weights,
-                &environment.selected.load_limits,
-                environment.selected.model_path.as_deref(),
-            ),
-            ProviderPlacement {
-                ep: EpId(0),
-                provider: ep.clone(),
-            },
-            environment.placement_mode,
-            &environment.selected,
-            HomogeneousHostSearch::PreferWhole,
-        )?
+        && let Some(plan) = try_host(&environment, HomogeneousHostSearch::PreferWhole)?
     {
         return Ok(plan);
     }
-    environment.build_native(graph, weights, ep, None)
+    environment.build_native(graph, weights, ep, None, split)
 }
 
 struct CertifiedDevice<'a> {
@@ -966,7 +962,7 @@ pub(super) fn build_whole_candidate(
         false,
     )?
     else {
-        return environment.build_native(graph, weights, ep, whole_decline);
+        return environment.build_native(graph, weights, ep, whole_decline, SplitSearch::Pending);
     };
     let search = whole_decline.map_or(DeviceSearch::Probe, |probe| {
         DeviceSearch::Record(&mut probe.device)
@@ -1232,8 +1228,7 @@ fn automatic_host_fallback(
         });
     }
     let cpu = configured?;
-    if !matches!(environment.placement_mode.selection, Selection::Automatic)
-        || ep.allows_implicit_cpu_retry()
+    if ep.allows_implicit_cpu_retry()
         || Arc::ptr_eq(ep, cpu)
         || !graph.subgraphs().is_empty()
         || !crate::placement::allows_implicit_host_compiler(ep.as_ref())
@@ -1278,39 +1273,35 @@ fn try_build(
     environment: &mut SessionBuildEnvironment,
     host_fallback: Option<HostPair>,
     no_declared_fallback: bool,
-) -> Result<Option<SessionPlan>> {
+) -> Result<ControlFlow<SessionPlan, SplitSearch>> {
+    use ControlFlow::{Break, Continue};
+    use SplitSearch::{Pending, Settled, UnclaimedHost};
     let BuildPlacement {
         require_cuda,
         log_growing_symbols,
         hetero_enabled,
         ..
     } = environment.placement_mode;
-    if require_cuda {
-        return Ok(None);
-    }
     let discover_host = host_fallback.is_some();
-    if ep.device_type() == DeviceType::Cpu && !discover_host {
-        return Ok(None);
+    if require_cuda || (ep.device_type() == DeviceType::Cpu && !discover_host) {
+        return Ok(Continue(Pending));
     }
     let managed_strings = needs_host_string_split(graph, ep.as_ref());
     if !(hetero_enabled || managed_strings) {
-        return Ok(None);
+        return Ok(Continue(Pending));
     }
-    let legacy_source_is_eligible = |mode: &mut BuildPlacement| {
+    let legacy_source_is_eligible = || {
         if managed_strings {
             return Ok(true);
         }
         match crate::hetero::validate_execution_subset(graph) {
             Ok(()) => Ok(true),
-            Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                mode.hetero_enabled = false;
-                Ok(false)
-            }
+            Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => Ok(false),
             Err(error) => Err(error),
         }
     };
-    if !discover_host && !legacy_source_is_eligible(&mut environment.placement_mode)? {
-        return Ok(None);
+    if !discover_host && !legacy_source_is_eligible()? {
+        return Ok(Continue(Settled(None)));
     }
     let sole_closed_host = !discover_host
         && environment.selected.fallback_ep.is_none()
@@ -1325,7 +1316,7 @@ fn try_build(
             &environment.selected.load_limits,
         )
         .graph(graph, 0)?;
-        return Ok(None);
+        return Ok(Continue(Pending));
     }
     let (cpu, retry_standalone) = match host_fallback {
         Some(HostPair {
@@ -1353,16 +1344,7 @@ fn try_build(
         )?;
     }
     let limits = &environment.selected.load_limits;
-    let mut providers = [
-        ProviderPlacement {
-            ep: EpId(0),
-            provider: Arc::clone(ep),
-        },
-        ProviderPlacement {
-            ep: EpId(1),
-            provider: Arc::clone(&cpu),
-        },
-    ];
+    let mut providers = provider_pair(ep.clone(), cpu.clone());
     if discover_host {
         let prepare = || {
             let Some(compiler) = compiled_host_fallback(&cpu, weights, limits)? else {
@@ -1391,10 +1373,7 @@ fn try_build(
                     environment.placement_mode.preparation,
                     &environment.selected,
                 )?;
-                if session.is_none() {
-                    environment.placement_mode.hetero_enabled = false;
-                }
-                return Ok(session);
+                return Ok(session.map_or(Continue(Settled(None)), Break));
             }
             decline @ (Ok(AutomaticHostCover::NoRetainedRegion | AutomaticHostCover::NoPrimary)
             | Err(
@@ -1403,10 +1382,11 @@ fn try_build(
             )) if retry_standalone => {
                 // No compiler has accepted a cover. Keep the original
                 // candidates and their resource scope for standalone discovery.
-                if ep.device_type() == DeviceType::Cpu
-                    || !legacy_source_is_eligible(&mut environment.placement_mode)?
-                {
-                    return Ok(None);
+                if ep.device_type() == DeviceType::Cpu {
+                    return Ok(Continue(Pending));
+                }
+                if !legacy_source_is_eligible()? {
+                    return Ok(Continue(Settled(None)));
                 }
                 if let Err(error) = decline {
                     tracing::trace!(%error, "checking standalone placement after Host discovery declined");
@@ -1414,14 +1394,14 @@ fn try_build(
                 environment.selected.execution_resources = original_resources;
             }
             Ok(AutomaticHostCover::NoRetainedRegion) => {
-                environment.placement_mode.unclaimed_host_discovery = true;
-                return Ok(None);
+                return Ok(Continue(UnclaimedHost));
             }
             Ok(AutomaticHostCover::NoPrimary)
-            | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => return Ok(None),
+            | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                return Ok(Continue(Pending));
+            }
             Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
-                environment.placement_mode.hetero_enabled = false;
-                return Ok(None);
+                return Ok(Continue(Settled(None)));
             }
             Err(error) => return Err(error),
         }
@@ -1439,23 +1419,32 @@ fn try_build(
         // Both a whole implicit CPU assignment and a leaf miss defer to
         // the requested compiler. Compatibility leaves can still form a split.
         source.topological_order()?;
-        return Ok(None);
+        return Ok(Continue(Pending));
     }
+    // A provider-nominated Host can complete a split without being the
+    // session's authorized CPU. Never carry that registration into replacement.
+    let same_cpu = !discover_host
+        || environment
+            .selected
+            .fallback_ep
+            .as_ref()
+            .is_some_and(|configured| Arc::ptr_eq(configured, &providers[1].provider));
+    let settled = || Settled(same_cpu.then(|| cpu.clone()));
     let plan = match crate::hetero::place_regions((source, legalized), &providers) {
-        Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(plan))) => *plan,
-        Ok(ControlFlow::Continue(PlacementDecision::SingleProvider(_))) => return Ok(None),
-        Ok(ControlFlow::Break(placement_summary)) => {
+        Ok(Continue(PlacementDecision::Heterogeneous(plan))) => *plan,
+        Ok(Continue(PlacementDecision::SingleProvider(_))) => {
+            return Ok(Continue(if same_cpu { settled() } else { Pending }));
+        }
+        Ok(Break(placement_summary)) => {
             if managed_strings {
                 return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
             }
             tracing::trace!(%placement_summary, "leaving this split to whole-graph preparation");
-            environment.placement_mode.hetero_enabled = false;
-            return Ok(None);
+            return Ok(Continue(settled()));
         }
         // Source leaf discovery cannot rule out whole-graph preparation.
         Err(SessionError::UnsupportedOp { .. }) if !managed_strings => {
-            environment.placement_mode.hetero_enabled = false;
-            return Ok(None);
+            return Ok(Continue(settled()));
         }
         Err(error) => return Err(error),
     };
@@ -1470,11 +1459,8 @@ fn try_build(
         shared_weights: environment.selected.shared_weights.clone(),
     };
     if managed_strings {
-        return builder.build(plan, graph).map(Some);
+        return builder.build(plan, graph).map(Break);
     }
     let session = builder.try_candidate(plan, graph, None)?;
-    if session.is_none() {
-        environment.placement_mode.hetero_enabled = false;
-    }
-    Ok(session)
+    Ok(session.map_or_else(|| Continue(settled()), Break))
 }

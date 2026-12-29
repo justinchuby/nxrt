@@ -32,6 +32,7 @@ fn ordered_coverage_decline_builds_only_the_terminal_candidate_after_rollback() 
                 .value_mut(y)
                 .set_shape(vec![nxrt_ir::Dim::Symbolic(n)]);
         }
+        let before = crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get();
         let fallback = configured.then(|| cpu_slot(2).provider);
         let mut session = crate::session_build::build_ordered_with_mode(
             graph,
@@ -45,6 +46,10 @@ fn ordered_coverage_decline_builds_only_the_terminal_candidate_after_rollback() 
             &OnnxLoadLimits::default(),
         )
         .unwrap();
+        assert_eq!(
+            crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get() - before,
+            usize::from(!configured)
+        );
         let compiled = audit.compiled.lock().unwrap().clone();
         assert_eq!(
             compiled.len(),
@@ -199,6 +204,62 @@ fn ordered_factory_probe_only_retries_a_missing_handler() {
                 "{error}"
             );
             assert!(audit.compiled.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn automatic_recovery_consumes_one_placement_decision() {
+    for (configured, implicit) in [(false, false), (false, true), (true, false)] {
+        for claimed in [false, true] {
+            let mut primary = AcceleratorEp::new(if claimed { vec!["Relu"] } else { vec![] });
+            primary.probe_kernels = true;
+            primary.implicit_cpu_retry = implicit;
+            primary.missing_leaf_handler = claimed;
+            let cpu = configured.then(|| cpu_slot(1).provider);
+            let builds = crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get();
+            let queries = SOURCE_LEAF_DISCOVERY_CALLS.get();
+            let result = crate::session_build::build_with_mode(
+                build_chain(&["Relu"]),
+                weights(),
+                Arc::new(primary),
+                false,
+                true,
+                cpu.clone(),
+                None,
+                &OnnxLoadLimits::default(),
+            );
+            assert_eq!(
+                (
+                    crate::session_build::IMPLICIT_CPU_FALLBACK_BUILDS.get() - builds,
+                    SOURCE_LEAF_DISCOVERY_CALLS.get() - queries
+                ),
+                (usize::from(!configured), if claimed { 1 } else { 2 }),
+                "configured={configured}, implicit={implicit}, claimed={claimed}"
+            );
+            if !configured && !implicit {
+                let error = result
+                    .err()
+                    .expect("split discovery cannot authorize replacement");
+                assert!(
+                    matches!(error, SessionError::OrderedProviderDeclined { .. }),
+                    "{error}"
+                );
+                continue;
+            }
+            let mut plan = result.unwrap();
+            let exec = plan.single().unwrap();
+            if let Some(cpu) = cpu {
+                assert!(Arc::ptr_eq(exec.provider(), &cpu));
+            }
+            let report = exec.execution_provider_fallback_report().unwrap();
+            assert_eq!(report.declines.len(), 1);
+            assert_eq!(report.declines[0].op_type, "Relu");
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
         }
     }
 }
