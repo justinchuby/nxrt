@@ -41,6 +41,13 @@ mod routing;
 mod vision;
 pub(super) use range::GroupNorm;
 use regions::Region;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Normalization {
+    pub(super) group: GroupNorm,
+    pub(super) stabilize_short: bool,
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -380,6 +387,7 @@ fn tiled_time(logical: &[usize], physical: &[usize]) -> bool {
     matches!((logical,physical),([b,c,n],[a,d,h,w]) if b==a && c==d && h.checked_mul(*w)==Some(*n))
 }
 struct Compiler<'a> {
+    stabilize_short: bool,
     range: range::RangePlan,
     g: &'a Source<'a>,
     b: Builder,
@@ -673,7 +681,7 @@ impl Compiler<'_> {
             "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
-                vision::instance_norm(g, b, n, &x)
+                vision::instance_norm(g, b, n, &x, self.stabilize_short)
             }
             "BatchNormalization" => vision::batch_norm(g, b, n, &x),
             "Sin" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(b.sin(&x)?),
@@ -983,10 +991,16 @@ impl Compiler<'_> {
                 }
             }
             _ => {
-                let args = n
+                let mut args = n
                     .input_values()
                     .map(|v| self.value(v))
                     .collect::<Result<Vec<_>>>()?;
+                if op == "LayerNormalization"
+                    && self.stabilize_short
+                    && let Some(x) = args.first_mut()
+                {
+                    *x = vision::stabilize_norm(&self.b, n, x, &[-1])?;
+                }
                 if op == "Attention"
                     && args.len() == 4
                     && n.input_values()
@@ -1019,9 +1033,9 @@ impl Compiler<'_> {
 }
 
 pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
-    GroupNorm::Strict.plan(g)
+    Normalization::default().plan(g)
 }
-impl GroupNorm {
+impl Normalization {
     pub(crate) fn plan(self, g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
         if g.outputs()
             .iter()
@@ -1355,16 +1369,16 @@ fn promoted_inputs(
 
 #[cfg(test)]
 fn build(g: &Graph) -> Result<lower::Plan> {
-    build_source(&Source::from(g), GroupNorm::Strict)
+    build_source(&Source::from(g), Normalization::default())
 }
 #[cfg(test)]
 pub(super) fn borrowed_plan(
     g: &Graph,
     weights: &PartitionWeights<'_>,
 ) -> nxrt_ep_api::Result<lower::Plan> {
-    GroupNorm::Strict.borrowed_plan(g, weights)
+    Normalization::default().borrowed_plan(g, weights)
 }
-impl GroupNorm {
+impl Normalization {
     pub(crate) fn borrowed_plan(
         self,
         g: &Graph,
@@ -1508,7 +1522,7 @@ fn private_comparison(g: &Graph, n: &Node, out: ValueId) -> bool {
         })
 }
 
-fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
+fn build_source(g: &Source, policy: Normalization) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }
@@ -1681,7 +1695,8 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
         }
     }
     let mut c = Compiler {
-        range: range::RangePlan::new(g, policy, &regions),
+        stabilize_short: policy.stabilize_short,
+        range: range::RangePlan::new(g, policy.group, &regions),
         g,
         b: Builder::new(),
         values: HashMap::new(),

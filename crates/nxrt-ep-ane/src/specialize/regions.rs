@@ -983,7 +983,11 @@ impl Compiler<'_> {
                     return Err("grouped spatial height exceeds MIL shape range".into());
                 }
                 let grouped = b.reshape(&x, [batch, groups, rows, w])?;
-                reshape(b, &vision::instance_norm(g, b, norm, &grouped)?, &shape)
+                reshape(
+                    b,
+                    &vision::instance_norm(g, b, norm, &grouped, self.stabilize_short)?,
+                    &shape,
+                )
             }
             Region::ChannelBias {
                 rows,
