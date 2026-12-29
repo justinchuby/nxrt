@@ -470,10 +470,44 @@ fn narrow_filter_tensor_product_keeps_fp32_ports_and_one_pixel_tile() {
                 let tiles = (5 * (width / 8) + 3) / 4;
                 assert_eq!(
                     p.workgroup.unwrap().0,
-                    [128, batch * tiles, if batch * tiles >= 8 { 1 } else { 2 }]
+                    [128 * tiles, batch, if batch * tiles >= 8 { 1 } else { 2 }]
                 );
             }
         }
+    }
+}
+
+#[test]
+fn fp32_tensor_convolution_reuses_metal_source_across_extents() {
+    use nxrt_ir::DataType;
+    let program = |batch, ic, oc, h, w, dtype| {
+        let shape = [1, h, w];
+        build_conv3d_half_program(
+            true,
+            true,
+            true,
+            batch,
+            ic,
+            Some(DataType::Float32),
+            dtype,
+            false,
+            shape,
+            [1, 3, 3],
+            shape,
+            [1; 3],
+            [1; 3],
+            [0, 1, 1],
+            oc,
+        )
+    };
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let first = program(1, 32, 64, 7, 40, dtype);
+        let next = program(2, 128, 256, 8, 64, dtype);
+        assert_eq!(first.workgroup.unwrap().0, [128 * 9, 1, 1]);
+        assert_eq!(next.workgroup.unwrap().0, [128 * 16, 2, 4]);
+        assert_eq!(first.code, next.code);
+        // A 32-channel output needs a different matrix descriptor.
+        assert_ne!(first.code, program(1, 32, 32, 7, 40, dtype).code);
     }
 }
 
@@ -1061,7 +1095,9 @@ pub(super) fn build_conv3d_half_program(
     // complete eight-pixel fragments on that path.
     let direct_filter = sharing
         && same_window
-        && (packed_input || ow % 8 == 0)
+        && (packed_input
+            || (ow % 8 == 0
+                && (i64::from(oh) * i64::from(ow) + 31) / 32 <= i64::from(i32::MAX / 128)))
         && ic % 32 == 0
         && oc % 32 == 0
         && [id, od, kd, pd] == [1, 1, 1, 0];
@@ -1274,8 +1310,20 @@ MAIN_FUNCTION($0) {{
     let tiles_per_group = batch_parts * spatial_parts;
     let weight_rows = 8 / tiles_per_group;
     let distinct_rows = i32::from(tile_rows > 1 || (spatial_parts > 1 && x_tiles % 2 != 0));
+    // The cache key covers the entire source, including the rarely
+    // executed nonfinite border repair. Keep its bounds dynamic too.
+    let runtime_extent = direct_filter && !packed_input;
+    let extent = |value: i32, name: &str| {
+        if runtime_extent {
+            name.to_owned()
+        } else {
+            value.to_string()
+        }
+    };
     // A direct dot includes all nine taps even for the first and last row.
-    let vertical_border = if distinct_rows != 0 || direct_filter {
+    let vertical_border = if runtime_extent {
+        "oy == 0 || oy == image_h - 1 || ".to_owned()
+    } else if distinct_rows != 0 || direct_filter {
         format!("oy == 0 || oy == {} || ", oh - 1)
     } else {
         String::new()
@@ -1288,6 +1336,10 @@ MAIN_FUNCTION($0) {{
         format!("{}[ix % 4]", read("src_row", "ic_w", "ix / 4"))
     };
     let border_repair = |vec_name: &str, base_col: &str| -> String {
+        let iw = extent(iw, "image_w");
+        let ih = extent(ih, "image_h");
+        let ow = extent(ow, "image_w");
+        let ic = extent(ic, "in_ch");
         if no_horizontal_pad {
             String::new()
         } else {
@@ -1357,13 +1409,52 @@ MAIN_FUNCTION($0) {{
         };
         let channels = 32 * blocks;
 
-        // A row may end inside a vector. Use scalar addresses for such rows
-        // so padding never aliases the next channel or row.
         let bank_ty = if weight_dtype == DataType::Float16 {
             "half"
         } else {
             "bfloat"
         };
+        // With FP32 ports the physical BHWC dimensions carry the logical
+        // NCHW extents. Use them as uniforms across shapes and batches.
+        // Dispatch one batch per grid row to avoid dividing by the plane size.
+        let (grid, coords) = if runtime_extent {
+            (
+                [128 * plane_tiles, batch, oc / channels],
+                r#"int image_h = args.src.Width(), image_w = args.src.Channels();
+  int in_ch = args.src.Height(), out_ch = args.output.Height();
+  int frag_id = ucl::GetGroupId<0>() * 4 + sub;
+  int frags = image_w / 8;
+  int batch_id[1] = {int(ucl::GetGroupId<1>())};
+  int row[1] = {frag_id / frags}, slice[1] = {(frag_id % frags) * 2};
+"#
+                .to_owned(),
+            )
+        } else {
+            (
+                [128, pixel_groups, oc / channels],
+                format!(
+                    r#"int batch_id[{tiles_per_group}], row[{tiles_per_group}], slice[{tiles_per_group}];
+  #pragma unroll
+  for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
+    int group_y = ucl::GetGroupId<1>() * {spatial_parts} + tile % {spatial_parts}
+                + (tile / {spatial_parts}) * ({y_groups} / {batch_parts});
+    int local_y = group_y % {y_per_batch};
+    batch_id[tile] = group_y / {y_per_batch};
+    int frag_id = local_y * 4 + sub;
+    row[tile] = frag_id / {fragments};
+    slice[tile] = (frag_id % {fragments}) * 2;
+  }}
+"#
+                ),
+            )
+        };
+        let ih = extent(ih, "image_h");
+        let oh = extent(oh, "image_h");
+        let ic = extent(ic, "in_ch");
+        let oc_expr = extent(oc, "out_ch");
+        let src_slices = extent(src_slices, "args.src.Slices()");
+        // Packed rows may end inside a vector. Use scalar addresses
+        // for those rows so padding cannot alias the next row.
         let (pixel_ty, load_pixels, store0, store1) = if !packed_input {
             (
                 "float4".to_owned(),
@@ -1437,22 +1528,11 @@ MAIN_FUNCTION($0) {{
   int sub = tid % 4;
   int oc0 = ucl::GetGroupId<2>() * {channels};
   int od_idx = 0;
-  int batch_id[{tiles_per_group}], row[{tiles_per_group}], slice[{tiles_per_group}];
-  #pragma unroll
-  for (int tile = 0; tile < {tiles_per_group}; ++tile) {{
-    int group_y = ucl::GetGroupId<1>() * {spatial_parts} + tile % {spatial_parts}
-                + (tile / {spatial_parts}) * ({y_groups} / {batch_parts});
-    int local_y = group_y % {y_per_batch};
-    batch_id[tile] = group_y / {y_per_batch};
-    int frag_id = local_y * 4 + sub;
-    row[tile] = frag_id / {fragments};
-    slice[tile] = (frag_id % {fragments}) * 2;
-  }}
-  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  {coords}  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
   device const {pixel_ty}* x_ptr = reinterpret_cast<device const {pixel_ty}*>(args.src.GetHandle());
   alignas(16) threadgroup {sram_ty}4 X[16][9][{slices}];
   using Bank = tensor<device {bank_ty}, dextents<int32_t, 2>, tensor_inline>;
-  auto bank = Bank(reinterpret_cast<device {bank_ty}*>(args.weights.GetHandle()), dextents<int32_t, 2>({ic}*9, {oc}));
+  auto bank = Bank(reinterpret_cast<device {bank_ty}*>(args.weights.GetHandle()), dextents<int32_t, 2>({ic}*9, {oc_expr}));
   using Matrix = tensor<threadgroup {sram_ty}, dextents<int32_t, 2>, tensor_inline>;
   auto shape = dextents<int32_t, 2>({pixels}, {channels});
   mpp::tensor_ops::matmul2d<
@@ -1516,7 +1596,7 @@ MAIN_FUNCTION($0) {{
             direct: packed_input,
             code,
             output_shape,
-            workgroup: Some(([128, pixel_groups, oc / channels], [128, 1, 1])),
+            workgroup: Some((grid, [128, 1, 1])),
         };
     }
     let mut grid = [128 * tiles_per_group, y_groups / tiles_per_group, z_groups];

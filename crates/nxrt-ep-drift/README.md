@@ -36,6 +36,9 @@ requires widths divisible by eight. Each workgroup stages a single
 32-pixel FP32 tile (18 KiB) while reading filters in their original
 precision. Inputs, accumulators and outputs stay FP32. This preserves
 values beyond the FP16 range while changing the order of accumulation.
+The FP32 path reads spatial and channel extents from the bound tensors.
+Resolutions and batches that select the same tile and filter format can
+reuse a Metal pipeline while dispatching different grid sizes.
 
 For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
 kernel treats the dense spatial plane as one dimension. It needs at
