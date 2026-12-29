@@ -93,18 +93,20 @@ fn top_k(ctx: &mut InferenceContext, k: Option<i64>) -> Result<(), ShapeInferErr
     Ok(())
 }
 
-/// `NonZero`: its second dimension is data-dependent, while the first is the
-/// statically-known rank of the input.
+/// Coordinates are always an int64 matrix. Missing input rank makes the
+/// first extent unknown, independently of the data-dependent cardinality.
 fn non_zero(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    let Some(rank) = ctx.input_rank(0) else {
-        return Ok(());
+    let rank = match ctx.input_rank(0) {
+        Some(rank) => {
+            DimExpr::constant(i64::try_from(rank).map_err(|_| ShapeInferError::Invalid {
+                op: "NonZero".into(),
+                detail: "input rank exceeds the supported integer range".into(),
+            })?)
+        }
+        None => ctx.fresh_dim(),
     };
-    let rank = i64::try_from(rank).map_err(|_| ShapeInferError::Invalid {
-        op: "NonZero".into(),
-        detail: "input rank exceeds the supported integer range".into(),
-    })?;
     let nnz = ctx.fresh_dim();
-    ctx.set_output(0, DataType::Int64, vec![DimExpr::constant(rank), nnz]);
+    ctx.set_output(0, DataType::Int64, vec![rank, nnz]);
     Ok(())
 }
 

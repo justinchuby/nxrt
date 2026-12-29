@@ -4070,6 +4070,18 @@ fn image_decoder_infers_channel_and_runtime_dimensions() {
 }
 
 #[test]
+fn nonzero_unknown_input_rank_still_produces_int64_coordinates() {
+    for opset in [9, 13, 29] {
+        let outs = run(&node("NonZero", 1, 1), vec![NodeIo::default()], opset);
+        assert_eq!(out_dtype(&outs), DataType::Int64);
+        let shape = out_shape(&outs);
+        assert_eq!(shape.len(), 2);
+        assert!(shape.iter().all(|dim| dim.as_symbol().is_some()));
+        assert_ne!(shape[0], shape[1]);
+    }
+}
+
+#[test]
 fn nonzero_rank_and_dynamic_nnz() {
     let n = node("NonZero", 1, 1);
     let outs = run(&n, vec![f32in(vec![c(2), c(3), c(4)])], 13);
@@ -4584,6 +4596,35 @@ fn gather_shape_data_selects_dim() {
     let outs = run(&n, vec![shape_out, idx], 13);
     let sd = outs[0].shape_data.as_ref().expect("gather shape-data");
     assert_eq!(sd.elems, vec![sym(0)]);
+}
+
+#[test]
+fn indexed_reads_keep_data_dtype_without_output_rank() {
+    for op in ["GatherND", "GatherElements"] {
+        let outs = run(
+            &node(op, 2, 1),
+            vec![tin(DataType::Float16, vec![c(2), c(3)]), NodeIo::default()],
+            29,
+        );
+        assert!(outs[0].type_info.is_none());
+        assert_eq!(
+            out_value_type(&outs),
+            &ValueType::Tensor(TensorType::dtype_only(DataType::Float16))
+        );
+    }
+    let outs = run(
+        &node("GatherND", 2, 1),
+        vec![
+            f32in(vec![c(3)]),
+            tin(DataType::Int64, vec![sym(0), sym(1)]),
+        ],
+        13,
+    );
+    assert!(outs[0].type_info.is_none());
+    assert_eq!(
+        out_value_type(&outs),
+        &ValueType::Tensor(TensorType::dtype_only(DataType::Float32))
+    );
 }
 
 #[test]
