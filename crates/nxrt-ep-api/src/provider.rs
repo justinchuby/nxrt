@@ -3595,12 +3595,16 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
-    /// Require closed region offers when placing ordinary source graph work.
-    /// The planner must not use standalone kernel capability as a substitute
-    /// for an offer. Direct dispatch and executor artifacts have separate
-    /// contracts. Legacy leaf providers leave this unset.
-    fn requires_closed_source_regions(&self) -> bool {
-        false
+    /// Opt in to offering independently executable source nodes. A positive
+    /// kernel probe alone never grants placement rights. Providers that only
+    /// compile closed regions leave this unset, even if they have internal
+    /// kernels for individual nodes.
+    ///
+    /// Keep this capability stable for the lifetime of a placement plan.
+    /// A wrapper may forward its configured fallback's registry when it
+    /// dispatches ordinary source nodes to that fallback.
+    fn independent_regions(&self) -> Option<crate::source_region::IndependentRegions<'_>> {
+        None
     }
 
     /// Optional downcasting seam for session-level wrapper inspection (e.g.

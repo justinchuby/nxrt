@@ -91,6 +91,10 @@ impl WeightSharingCpuEp {
 }
 
 impl ExecutionProvider for WeightSharingCpuEp {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn synchronous_host_workspace(&self) -> Option<&dyn nxrt_ep_api::SynchronousHostWorkspace> {
         self.inner.synchronous_host_workspace()
     }
@@ -374,6 +378,12 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
         device: DeviceId,
     }
     impl ExecutionProvider for MockEp {
+        fn independent_regions(
+            &self,
+        ) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+            Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+        }
+
         fn name(&self) -> &str {
             &self.name
         }
@@ -1027,6 +1037,12 @@ fn session_execution_honors_hard_placement_constraints_and_shares_weights_across
     }
 
     impl ExecutionProvider for CountingCpuEp {
+        fn independent_regions(
+            &self,
+        ) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+            Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+        }
+
         fn name(&self) -> &str {
             &self.name
         }

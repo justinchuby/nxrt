@@ -380,6 +380,10 @@ impl Kernel for FinalizationCheckingKernel {
 }
 
 impl ExecutionProvider for HostDownloadCountingEp {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn executor_artifact_policy(&self) -> EpResult<ExecutorArtifactPolicy> {
         let route_residency = match self.artifact_finalization {
             TestArtifactFinalization::Complete => ExecutorRouteResidencyConfig::Disabled,

@@ -2345,6 +2345,10 @@ impl Kernel for Projection {
 }
 
 impl ExecutionProvider for MixedPrecisionProvider {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn name(&self) -> &str {
         "ane-mixed"
     }

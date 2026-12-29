@@ -388,6 +388,10 @@ fn dense_output_match(outputs: usize) -> KernelMatch {
 }
 
 impl ExecutionProvider for AmdGpuExecutionProvider {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
         use nxrt_ir::graph_rewrite::OptimizerError;
         if self.governed.is_none() {

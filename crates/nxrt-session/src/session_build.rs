@@ -283,7 +283,7 @@ fn ordered_closed_region_candidates<'a>(
             .any(|slot| !slot.provider.device_id().is_host_accessible())
         || !requested
             .iter()
-            .all(|slot| slot.provider.requires_closed_source_regions())
+            .all(|slot| slot.provider.independent_regions().is_none())
     {
         return None;
     }
@@ -932,7 +932,7 @@ fn build_ordered_with_policy(
                 let fallback_is_compile_only = selected
                     .fallback_ep
                     .as_deref()
-                    .is_some_and(nxrt_ep_api::ExecutionProvider::requires_closed_source_regions);
+                    .is_some_and(|ep| ep.independent_regions().is_none());
                 if fallback_is_compile_only {
                     // This cohort has no standalone assignment. Preserve the
                     // eligibility of the optional Device retry, not the probe.

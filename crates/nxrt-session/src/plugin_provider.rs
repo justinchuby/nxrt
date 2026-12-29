@@ -2283,8 +2283,12 @@ impl ExecutionProvider for PluginExecutionProvider {
         self.spec().contract().host_accessible().then_some(self)
     }
 
-    fn requires_closed_source_regions(&self) -> bool {
-        !self.allows_cpu_fallback() || self.cpu.requires_closed_source_regions()
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        if self.allows_cpu_fallback() {
+            self.cpu.independent_regions()
+        } else {
+            None
+        }
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {

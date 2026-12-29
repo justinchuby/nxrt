@@ -58,6 +58,7 @@ struct MockEp {
     registry: OpRegistry,
     initialized: bool,
     closed_only: bool,
+    fallback: Option<Box<MockEp>>,
 }
 
 impl MockEp {
@@ -78,13 +79,18 @@ impl MockEp {
             registry,
             initialized: false,
             closed_only: false,
+            fallback: None,
         }
     }
 }
 
 impl ExecutionProvider for MockEp {
-    fn requires_closed_source_regions(&self) -> bool {
-        self.closed_only
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        if let Some(fallback) = &self.fallback {
+            return fallback.independent_regions();
+        }
+        (!self.closed_only)
+            .then(|| nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
     }
 
     fn name(&self) -> &str {
@@ -335,6 +341,36 @@ fn registry_order_preserves_closed_provider_declines_in_source_discovery() {
         assert!(offers.next().is_none());
     }
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn independent_discovery_uses_only_the_delegated_registry_for_source_nodes() {
+    use nxrt_ep_api::source_region::{NativeLeafDecline, independent_cover_gap};
+
+    let mut wrapper = MockEp {
+        fallback: Some(Box::new(MockEp::new())),
+        ..Default::default()
+    };
+    for (op, domain) in [("Private", ""), ("EPContext", "com.microsoft")] {
+        wrapper.registry.register(
+            OpKey::new(op, domain, 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(AddFactory),
+        );
+    }
+
+    let source = graph_chain(&[("Add", ""), ("EPContext", "com.microsoft")]);
+    assert!(
+        independent_cover_gap(source.view().graph(), &wrapper)
+            .unwrap()
+            .is_none()
+    );
+
+    let private = graph_chain(&[("Private", "")]);
+    assert!(matches!(
+        independent_cover_gap(private.view().graph(), &wrapper).unwrap(),
+        Some((_, NativeLeafDecline::Provider(_)))
+    ));
 }
 
 #[test]
