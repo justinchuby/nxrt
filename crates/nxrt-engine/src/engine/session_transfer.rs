@@ -2,6 +2,9 @@
 //! The caller owns routing, branch rights and publication of a new name.
 mod payload;
 use super::*;
+use crate::managed::{
+    HandoffLimit, ManagedSessionHandoff, SwitchBudget, SwitchEstimate, SwitchQuote,
+};
 use crate::{SessionRevision, SessionStateFileSummary};
 use payload::CheckpointPayload;
 pub use payload::SessionTransferStorage;
@@ -13,6 +16,46 @@ pub struct SessionTransferLimits {
     pub storage: SessionTransferStorage,
     pub native: crate::NativeStateFileLimits,
     pub workflow: crate::WorkflowStateFileLimits,
+}
+
+/// A generation handoff priced at two committed versions. Holds no slot pins,
+/// engine borrows or memory grants. Drop it to keep both sessions unchanged.
+#[must_use]
+#[derive(Debug)]
+pub struct ManagedSessionOffer {
+    source: SessionVersion,
+    target: SessionVersion,
+    quote: SwitchQuote,
+}
+
+impl ManagedSessionOffer {
+    /// Inspect a copy. Editing it cannot authorize a move.
+    pub fn quote(&self) -> SwitchQuote {
+        self.quote
+    }
+
+    /// Commit this cut without running a generation step. Recheck both
+    /// versions, the exact route and its storage bounds before staging.
+    /// As for [Engine::handoff_managed_session_at_version], a
+    /// [SessionRetirementFailure] means the destination has committed.
+    pub fn install(
+        self,
+        source: &mut Engine,
+        destination: &mut Engine,
+    ) -> anyhow::Result<ManagedSessionHandoff> {
+        anyhow::ensure!(
+            self.quote.eligible,
+            "ineligible managed handoff ({} peak Host bytes, {} ns net savings), keep the current session or replan with sufficient headroom and savings",
+            self.quote.peak_host_bytes,
+            self.quote.savings_ns
+        );
+        source.install_managed_handoff(
+            &self.source,
+            destination,
+            &self.target,
+            HandoffLimit::Quoted(self.quote),
+        )
+    }
 }
 
 enum Archive {
@@ -274,6 +317,34 @@ impl Engine {
         Ok(summary)
     }
 
+    /// Compare a live generation session with an authorized destination in
+    /// the same deployment. Supply estimates for the same future workload.
+    /// Includes retained outputs, padded storage and peak transfer scratch.
+    /// A changing store must offer an import bound. No session is moved and
+    /// no history is exported until [ManagedSessionOffer::install].
+    pub fn quote_managed_session_handoff(
+        &self,
+        source: &SessionVersion,
+        destination: &Engine,
+        target: &SessionVersion,
+        budget: SwitchBudget,
+        estimate: SwitchEstimate,
+    ) -> anyhow::Result<ManagedSessionOffer> {
+        self.check_managed_handoff(source, destination, target)?;
+        let quote = destination.workflow.quote_managed_handoff(
+            &target.session_id().to_string(),
+            &self.workflow,
+            &source.session_id().to_string(),
+            budget,
+            estimate,
+        )?;
+        Ok(ManagedSessionOffer {
+            source: source.clone(),
+            target: target.clone(),
+            quote,
+        })
+    }
+
     /// Move a committed managed workflow between exclusively borrowed engines
     /// in one trusted deployment. Both must admit the same checkpoint-enabled
     /// package. The caller authorizes sharing across their allocation domains.
@@ -289,7 +360,21 @@ impl Engine {
         destination: &mut Engine,
         target: &SessionVersion,
         max_host_bytes: u64,
-    ) -> anyhow::Result<crate::managed::ManagedSessionHandoff> {
+    ) -> anyhow::Result<ManagedSessionHandoff> {
+        self.install_managed_handoff(
+            source,
+            destination,
+            target,
+            HandoffLimit::Logical(max_host_bytes),
+        )
+    }
+
+    fn check_managed_handoff(
+        &self,
+        source: &SessionVersion,
+        destination: &Engine,
+        target: &SessionVersion,
+    ) -> anyhow::Result<usize> {
         let original = source.session_id();
         let id = target.session_id();
         self.require_session_version(original, source)?;
@@ -298,8 +383,20 @@ impl Engine {
             self.workflow_file_identity()? == destination.workflow_file_identity()?,
             "package identity differs, hand off only between the same workflow, weights and input assets"
         );
-        let tokens = runtime::hosted_logical_len(self, original)
-            .context("missing managed source session, create it before handoff")?;
+        runtime::hosted_logical_len(self, original)
+            .context("missing managed source session, create it before handoff")
+    }
+
+    fn install_managed_handoff(
+        &mut self,
+        source: &SessionVersion,
+        destination: &mut Engine,
+        target: &SessionVersion,
+        limit: HandoffLimit,
+    ) -> anyhow::Result<ManagedSessionHandoff> {
+        let tokens = self.check_managed_handoff(source, destination, target)?;
+        let original = source.session_id();
+        let id = target.session_id();
         let count = destination
             .workflow_sessions
             .get_mut(&id)
@@ -309,7 +406,7 @@ impl Engine {
             &self.workflow,
             &original.to_string(),
             tokens,
-            max_host_bytes,
+            limit,
         )?;
         *count = tokens;
         self.retire_migrated_session(original, id)?;

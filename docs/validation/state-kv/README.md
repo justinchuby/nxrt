@@ -660,6 +660,13 @@ forks a session onto a sibling worker before its first request and compares
 both first replies. The existing zero-token tensor workflow must still move
 its populated accumulator and both histories.
 
+The [generation offer test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+compares two peers with an 88 B logical copy. Check 112 B peak for pages
+versus 528 B for a fixed bank including the execution allowance. Reject
+stale source and destination stamps independently, a tie at the margin,
+a larger bank and extra scratch after quoting. Preserve both versions
+on refusal and compare the next reply with an uninterrupted fork.
+
 The [placement tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
 use synthetic times and a real mixed state transfer. Stay paged at break-even,
 reject insufficient headroom and retry after a denied allocation. Replace

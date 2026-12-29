@@ -196,46 +196,7 @@ fn placement_prices_padding_and_shared_storage() -> anyhow::Result<()> {
 
 #[test]
 fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
-    use nxrt_ir::state::KvHistory;
-    use nxrt_session::{
-        SessionError,
-        state::{HostTransferFootprint, KvBlocks, KvImport, KvRowStore, StoredKv},
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Store {
-        pool: PagedKvStore,
-        blocks: AtomicBool,
-        grown: AtomicBool,
-    }
-
-    impl KvRowStore for Store {
-        fn supports_replacements(&self) -> bool {
-            true
-        }
-        fn import_footprint(&self, h: KvHistory) -> Result<HostTransferFootprint, SessionError> {
-            let mut cost = self.pool.import_footprint(h)?;
-            if self.grown.load(Ordering::Relaxed) {
-                cost.retained_bytes += 32;
-            }
-            Ok(cost)
-        }
-        fn check_exact_import(&self, h: KvHistory) -> Result<KvImport, SessionError> {
-            self.pool.check_exact_import(h)?;
-            Ok(if self.blocks.load(Ordering::Relaxed) {
-                KvImport::Blocks(std::num::NonZeroUsize::MIN)
-            } else {
-                KvImport::Pair
-            })
-        }
-        fn import_blocks(&self, source: KvBlocks<'_>) -> Result<Box<dyn StoredKv>, SessionError> {
-            self.pool.import_blocks(source)
-        }
-        fn import(&self, _: KvHistory, _: &[Tensor; 2]) -> Result<Box<dyn StoredKv>, SessionError> {
-            panic!("must reject the larger staging requirement before copying")
-        }
-    }
-
+    use std::sync::atomic::AtomicBool;
     let dir = tempfile::tempdir()?;
     let archive = dir.path().join("quote.nxrtpackage");
     pack_resumable(tempfile::tempdir()?.path(), &archive)?;
@@ -243,7 +204,7 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
         &archive,
         KvOwner::with_store(16.try_into()?, Arc::new(pool(8)?)),
     )?;
-    let store = Arc::new(Store {
+    let store = Arc::new(ChangingStore {
         pool: pool(8)?,
         blocks: AtomicBool::new(true),
         grown: AtomicBool::default(),

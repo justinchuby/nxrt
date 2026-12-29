@@ -325,6 +325,68 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_output=all --nocache_test_results
 ```
 
+### Compare destinations for a live generation session
+
+Use `quote_managed_session_handoff` to decide whether the next calls
+justify moving a committed session. Open the same checkpoint-enabled
+package on each authorized engine. Here `source` owns session `from` and
+`pages` owns a replaceable session `to`. The timings are illustrative.
+Use estimates for the same workload on both engines.
+
+```rust
+use nxrt_engine::managed::{SwitchBudget, SwitchEstimate};
+
+let budget = SwitchBudget {
+    turns: 4.try_into()?,
+    current_turn_ns: 100.try_into()?,
+    min_savings_ns: 4,
+    host_headroom: 112,
+};
+let estimate = SwitchEstimate {
+    turn_ns: 60.try_into()?,
+    setup_ns: 0,
+    copy_bytes_per_second: 1_000_000_000.try_into()?,
+    execution_host_bytes: 8,
+};
+let a = source.session_version(from)?;
+let c = pages.session_version(to)?;
+let offer = source.quote_managed_session_handoff(&a, &pages, &c, budget, estimate)?;
+let quote = offer.quote();
+let result = if quote.eligible {
+    offer.install(&mut source, &mut pages)?;
+    pages.generate_in_session(to, next_request)?
+} else {
+    source.generate_in_session(from, next_request)?
+};
+```
+
+In the [generation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+both candidates copy 80 B of KV and 8 B of retained output. Four turns
+save 160 ns before the 88 ns transfer. The projected net saving of 72 ns
+must **exceed** the margin. Only one candidate fits the available memory.
+
+| Destination | New storage | Scratch | Execution allowance | Peak extra |
+| --- | ---: | ---: | ---: | ---: |
+| Two-row pages | 96 + 8 B | 0 B | 8 B | 112 B |
+| 32-row bank | 512 + 8 B | 0 B | 8 B | 528 B |
+
+Request one offer per peer and keep the eligible one with the largest
+`savings_ns`. An offer retains version stamps and a forecast. It reserves
+no memory. Budget for growth and private writes in `execution_host_bytes`.
+If either session advances or the transfer exceeds the quoted bounds,
+inspect both versions and replan. Actual allocation limits still apply.
+
+Installation replaces the destination and closes the source **before**
+the next generation call. If that call fails, continue recovery on the
+destination. The same [retirement exception](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines)
+as a direct handoff applies. To keep the original branch, fork it first.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=generation_offers_bind --test_output=all --nocache_test_results
+```
+
 ### Compare storage before moving a tensor workflow
 
 Use `ManagedWorkflow::placement` with authorized loads of the same

@@ -340,6 +340,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::managed_session_file_rebinds_history_without_publishing_failed_imports",
         "invoke::slots::workflow::package::generation::initial_transfer_clears_a_live_destination_without_materializing_slots",
         "invoke::slots::workflow::package::generation::managed_handoff_prices_real_rows_and_preserves_forks",
+        "invoke::slots::workflow::package::generation::generation_offers_bind_both_versions_and_price_physical_storage",
         "invoke::slots::workflow::package::generation::managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated",
         "invoke::slots::workflow::package::generation::versioned_pin_managed_keeps_private_slots_after_child_close",
         "invoke::slots::workflow::package::generation::managed_checkpoint_restores_empty_and_committed_frames_with_their_counts",

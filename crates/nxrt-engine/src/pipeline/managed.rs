@@ -284,14 +284,14 @@ impl CommittedWorkflowSessionState {
 
 impl WorkflowRuntime {
     // The caller has checked both package identities and observed versions.
-    pub(crate) fn handoff_managed(
-        &self,
+    fn handoff_backends<'a>(
+        &'a self,
         target: &str,
-        source: &Self,
-        from: &str,
-        logical_tokens: usize,
-        max_host_bytes: u64,
-    ) -> anyhow::Result<crate::managed::ManagedSessionHandoff> {
+        source: &'a Self,
+    ) -> anyhow::Result<(
+        std::cell::Ref<'a, crate::managed::ManagedBackend>,
+        std::cell::RefMut<'a, crate::managed::ManagedBackend>,
+    )> {
         self.require_session_idle(target)?;
         let unsupported = "direct handoff requires two managed workflows, use migrate_session_at_version for portable files";
         let from_backend = source
@@ -301,14 +301,38 @@ impl WorkflowRuntime {
             .context(unsupported)?
             .try_borrow()
             .context("wait for the source workflow turn to finish")?;
-        let mut backend = self
+        let backend = self
             .backend
             .managed
             .as_ref()
             .context(unsupported)?
             .try_borrow_mut()
             .context("wait for the destination workflow turn to finish")?;
-        let (slots, report) = backend.stage_handoff(&from_backend, source, from, max_host_bytes)?;
+        Ok((from_backend, backend))
+    }
+
+    pub(crate) fn quote_managed_handoff(
+        &self,
+        target: &str,
+        source: &Self,
+        from: &str,
+        budget: crate::managed::SwitchBudget,
+        estimate: crate::managed::SwitchEstimate,
+    ) -> anyhow::Result<crate::managed::SwitchQuote> {
+        let (from_backend, backend) = self.handoff_backends(target, source)?;
+        backend.quote_handoff(&from_backend, source, from, budget, estimate)
+    }
+
+    pub(crate) fn handoff_managed(
+        &self,
+        target: &str,
+        source: &Self,
+        from: &str,
+        logical_tokens: usize,
+        limit: crate::managed::HandoffLimit,
+    ) -> anyhow::Result<crate::managed::ManagedSessionHandoff> {
+        let (from_backend, mut backend) = self.handoff_backends(target, source)?;
+        let (slots, report) = backend.stage_handoff(&from_backend, source, from, limit)?;
         let maps = source.capture_committed_maps(from, &self.worker.session_allocation_scope)?;
         if slots.is_none() {
             maps.require_initial(logical_tokens)?;

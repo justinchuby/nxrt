@@ -2621,6 +2621,16 @@ the largest net saving, keeping the first offer on ties. For example, a
 40 ns gain per turn and a 40 ns copy break even in one turn. At four
 turns even a 56 ns copy leaves 104 ns. These are illustrative inputs.
 
+For named generation sessions use [one offer per peer](../genai/WORKFLOW_CHECKPOINTS.md#compare-destinations-for-a-live-generation-session).
+`Engine::quote_managed_session_handoff` uses the same slot plan and
+pricing rule. An initial or reset session has no committed frame and
+charges only the caller's execution allowance. The offer owns both
+version stamps and keeps its decision private. Installation checks both
+stamps, package identity and all three transfer bounds again. Publish
+the transfer before retiring the source. A later generation failure
+does not reverse that ownership change.
+
+For tensor workflow placement the first forward is part of the move.
 Use distinct labels and route the next call by the committed label.
 `None` means the incumbent ran this turn. A quote reserves nothing.
 Recheck copy, retained and staging bounds before moving and enforce grants

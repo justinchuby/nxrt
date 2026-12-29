@@ -45,13 +45,7 @@ impl<'a, K> WorkflowPlacement<'a, K> {
         estimate: SwitchEstimate,
     ) -> Result<SwitchQuote> {
         let plan = destination.plan_resume(self.state, u64::MAX)?;
-        let cost = plan.host_footprint()?;
-        let quote = self.budget.quote(
-            estimate,
-            plan.host_copy_bytes(),
-            cost.retained_bytes,
-            cost.scratch_bytes,
-        );
+        let quote = plan.slot_plan.quote(self.budget, estimate)?;
         drop(plan);
         if quote.eligible
             && self
@@ -89,20 +83,7 @@ impl<'a, K> WorkflowPlacement<'a, K> {
                 destination,
                 inputs,
                 Some(Transfer::Resume(quote.copy_bytes)),
-                |plan| {
-                    let cost = plan.host_footprint()?;
-                    ensure!(
-                        cost.retained_bytes <= quote.retained_bytes,
-                        "destination storage exceeds the quoted {} bytes, replan the workflow move",
-                        quote.retained_bytes
-                    );
-                    ensure!(
-                        cost.scratch_bytes <= quote.staging_bytes,
-                        "KV staging exceeds the quoted {} bytes, replan the workflow move",
-                        quote.staging_bytes
-                    );
-                    Ok(())
-                },
+                |plan| plan.slot_plan.check_quote(quote),
             )?
             .publish(one)?;
         Ok((Some(key), outputs.pop().expect("one accepted turn")))
