@@ -460,6 +460,9 @@ record what each wave landed and are not a statement about today.
   Keep this operation on a provider supporting string tensors.
 - Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
   `ai.onnx::StringConcat`, and `ai.onnx::StringSplit`.
+- `ai.onnx::MatMulInteger` returns the raw Int32 accumulators. The CUDA
+  `QLinearMatMul` kernel requantizes its output to Int8 or Uint8, so it
+  cannot serve this contract.
 - Open standard/contrib implementation gaps: `com.microsoft::CDist` and
   `com.microsoft::FusedAttention`.
 - Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
