@@ -5949,6 +5949,60 @@ fn spatial_norm(axes: &[i64], keep: bool) -> (Graph, ValueId) {
     (g, axis)
 }
 
+fn all_axes(kind: &str, noop: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [2, 2, 2];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let y = op(
+        &mut g,
+        kind,
+        &[x],
+        if noop == 1 { &shape } else { &[1; 3] },
+        &[("noop_with_empty_axes", Attribute::Int(noop))],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn omitted_reduction_axes_span_the_batch_unless_noop() {
+    for kind in [
+        "ReduceMax",
+        "ReduceMin",
+        "ReduceMean",
+        "ReduceSum",
+        "ReduceL2",
+        "ReduceSumSquare",
+    ] {
+        let p = plan(&all_axes(kind, 0)).unwrap();
+        assert_eq!(p.outputs[0].shape(), [1, 1, 1]);
+        let noop = plan(&all_axes(kind, 1));
+        if matches!(kind, "ReduceL2" | "ReduceSumSquare") {
+            assert!(noop.is_err());
+        } else {
+            assert_eq!(noop.unwrap().outputs[0].shape(), [2, 2, 2]);
+        }
+        assert!(plan(&all_axes(kind, 2)).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_all_axes_include_the_second_batch() {
+    let x = [-4., -3., -2., -1., 1., 2., 3., 8.];
+    for (kind, expected) in [
+        ("ReduceMax", 8.),
+        ("ReduceMin", -4.),
+        ("ReduceSum", 4.),
+        ("ReduceMean", 0.5),
+    ] {
+        let y = run_native(all_axes(kind, 0), &[&x]);
+        assert_eq!(y[0], [expected], "{kind}");
+    }
+}
+
 #[test]
 fn spatial_norm_checks_axis_metadata() {
     for keep in [true, false] {

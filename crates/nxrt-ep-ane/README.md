@@ -341,8 +341,9 @@ Constant and edge Pad can extend the last three axes of untiled tensors.
 
 With FP16 compute enabled, ordered float comparisons can supply private
 conditions for FP32 Where branches. Values that round to the same half may
-compare equal. ReduceL2 and ReduceSumSquare also accept omitted axes with
-the default full reduction.
+compare equal. ReduceMin, ReduceMax, ReduceMean, ReduceSum, ReduceL2 and
+ReduceSumSquare accept omitted axes for full reduction. The first four
+also preserve the input when axes are omitted and noop_with_empty_axes is set.
 
 Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and
