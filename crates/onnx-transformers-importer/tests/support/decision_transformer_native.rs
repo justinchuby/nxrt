@@ -177,8 +177,7 @@ fn decision_transformer_preserves_causal_triplets_and_rejects_invalid_timeline()
         expected[3].extend(linear(&w, "predict_return", &chunk[2]));
     }
     for opt in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph.clone(), model.weights.clone())
+        let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
             .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();

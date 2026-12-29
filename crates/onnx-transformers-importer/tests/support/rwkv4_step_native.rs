@@ -3,7 +3,7 @@ use super::{
     write_mapped_checkpoint,
 };
 use nxrt_metadata::{LiteralValue, ScalarValue, StateUpdate, TensorDimension};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_rwkv4_step_checkpoint};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
@@ -237,8 +237,7 @@ fn rwkv4_step_matches_original_logits_and_all_recurrent_successors() {
     let ids = [2, 0, 3, 1];
     let expected = reference(&source, &ids);
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(graph.clone(), imported.weights.clone())
+        let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap();

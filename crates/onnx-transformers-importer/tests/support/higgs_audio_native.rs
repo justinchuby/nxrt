@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_higgs_audio_v2_decoder_checkpoint,
     import_higgs_audio_v2_quantizer_checkpoint,
@@ -78,8 +78,7 @@ fn higgs_semantic_readout_averages_all_taps_and_selects_even_frames() {
             .external_mmap_provenance(bound.weight())
             .is_some()
     );
-    let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let mut session = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -161,8 +160,7 @@ fn higgs_quantizer_uses_residuals_and_original_euclidean_tie_order() {
                 .named_initializer("quantizer.quantizers.1.project_out.weight")
                 .is_none()
         );
-        let mut session = InferenceSession::builder()
-            .model_graph(m.graph, m.weights)
+        let mut session = crate::checked_model(m.graph, m.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -278,8 +276,7 @@ fn higgs_decoder_sums_projected_books_and_preserves_odd_stride_length() {
                 .is_some(),
             count == 2
         );
-        let mut session = InferenceSession::builder()
-            .model_graph(m.graph, m.weights)
+        let mut session = crate::checked_model(m.graph, m.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();

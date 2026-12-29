@@ -1,7 +1,7 @@
 use super::{
     Admission, EPSILON, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_dinov3_convnext_backbone_checkpoint,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
@@ -399,8 +399,7 @@ fn dinov3_convnext_preserves_tokens_pooling_and_backbone_stage_selection() {
         };
         let gamma = weights.named_initializer(key).unwrap();
         assert!(weights.external_mmap_provenance(gamma.weight()).is_some());
-        let mut session = InferenceSession::builder()
-            .model_graph(graph, weights)
+        let mut session = crate::checked_model(graph, weights)
             .device(DevicePreference::Cpu)
             .build()
             .unwrap();
@@ -517,16 +516,16 @@ fn convnext_layer_scale_and_v2_response_normalization_match_native() {
         };
         assert!(feature.weights.named_initializer(&norm_key).is_none());
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
-            let mut feature_session = InferenceSession::builder()
-                .model_graph(feature.graph.clone(), feature.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
+            let mut feature_session =
+                crate::checked_model(feature.graph.clone(), feature.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             for (h, width) in [(9, 13), (12, 14)] {
                 let pixels: Vec<_> = (0..CHANNELS * h * width)
                     .map(|i| ((i * 13 + 5) % 29) as f32 * 0.07 - 0.85)

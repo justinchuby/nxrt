@@ -64,7 +64,7 @@ impl CorrectedSigmoidRouter {
             ));
         }
         let k = i64::try_from(self.selected).map_err(|_| invalid("router top-k must fit Int64"))?;
-        let x = op.cast(&x, DataType::Float32)?;
+        let x = op.shared_f32(&x)?;
         let logits = self.router.forward(op, x)?;
         let prob = op.unary("Sigmoid", &logits)?;
         let bias = read_parameter(op, &self.correction, DataType::Float32)?;

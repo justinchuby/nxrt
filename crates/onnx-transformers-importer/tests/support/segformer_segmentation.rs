@@ -3,7 +3,7 @@ use super::{
     segformer::{Grid, LABELS, WIDTHS, config, fixture, legacy_key, stage_reference},
     write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_segformer_segmentation_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -181,8 +181,7 @@ fn segformer_segmentation_matches_multiscale_head_on_rectangles() {
             assert_eq!(model.weights.bytes(weight).unwrap(), expected.as_slice());
         }
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

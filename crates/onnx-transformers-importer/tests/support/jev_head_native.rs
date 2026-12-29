@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_jev_decision_head_checkpoint};
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -78,8 +78,7 @@ fn jev_reads_only_original_sidecar_and_compacts_marked_options() {
                 .collect::<Vec<_>>()
         );
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(model.graph, model.weights)
+    let mut session = crate::checked_model(model.graph, model.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

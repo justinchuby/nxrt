@@ -1,6 +1,6 @@
 use super::audio_reference::{Rows, filter, transpose};
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_hifi_gan_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -207,11 +207,11 @@ fn hifi_gan_matches_dilated_branches_and_exact_upsample_geometry() {
             );
         }
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             assert_eq!(session.outputs()[0].name, "waveform");
             for frames in [2, 4] {
                 let mel: Vec<_> = (0..2 * frames * BINS)
@@ -352,8 +352,7 @@ fn fastspeech2_hifi_gan_uses_family_defaults_and_admits_the_paired_namespace() {
         let input = Tensor::from_f32(&[1, 2, BINS], &mel).unwrap();
         let expected = reference(&w, &mel, !paired, &FAST_STAGES, &FAST_BRANCHES);
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

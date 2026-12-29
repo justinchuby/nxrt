@@ -2,7 +2,7 @@ use super::{
     Admission, HIDDEN, SourceTensor, Weights, clip_text, linear, siglip_classifier, siglip_text,
     tanh_gelu, write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, SiglipVisionInput, import_siglip_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -155,8 +155,7 @@ fn siglip_joint_preserves_learned_scale_and_bias_for_asymmetric_batches() {
     let mask = Tensor::from_i64(&[3, 5], keep.as_flattened()).unwrap();
     let pixels = Tensor::from_f32(&[2, 3, IMAGE, IMAGE], &pixels).unwrap();
     for opt in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph.clone(), model.weights.clone())
+        let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
             .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();

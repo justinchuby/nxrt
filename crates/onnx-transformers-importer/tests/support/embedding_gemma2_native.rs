@@ -115,8 +115,7 @@ fn embedding_gemma2_audio_encoder_matches_staged_execution_across_layers() {
             .is_some()
     );
     let session = |graph, weights| {
-        InferenceSession::builder()
-            .model_graph(super::quality::checked(graph), weights)
+        crate::checked_model(graph, weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
@@ -224,8 +223,7 @@ fn embedding_gemma2_audio_attention_matches_block_relative_scores() {
             .external_mmap_provenance(initializer.weight())
             .is_some()
     );
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.graph), m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -354,8 +352,7 @@ fn embedding_gemma2_audio_feed_forward_preserves_residual_and_stage_final_norm()
                 .is_some(),
             final_norm
         );
-        let mut session = InferenceSession::builder()
-            .model_graph(super::quality::checked(m.graph), m.weights)
+        let mut session = crate::checked_model(m.graph, m.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -453,8 +450,7 @@ fn embedding_gemma2_causal_audio_conv_keeps_left_context_and_original_scalar_bou
         .unwrap();
     assert!(bound.weight().dims().is_empty());
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.graph), m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -527,8 +523,7 @@ fn embedding_gemma2_audio_readout_projects_and_packs_valid_rows_in_batch_order()
             .unwrap();
         assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.graph), m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -607,8 +602,7 @@ fn embedding_gemma2_audio_stem_masks_before_striding_and_preserves_odd_length() 
             .named_initializer("audio_tower.output_proj.bias")
             .is_none()
     );
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.graph), m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -728,8 +722,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     let count = |op: &str| m.graph.nodes().values().filter(|n| n.op_type == op).count();
     assert_eq!(count("RotaryEmbedding"), 4);
     assert_eq!(count("Attention"), 1);
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.graph), m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -800,8 +793,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
             .values()
             .all(|n| !matches!(n.op_type.as_str(), "RotaryEmbedding" | "Attention"))
     );
-    let mut narrow_session = InferenceSession::builder()
-        .model_graph(super::quality::checked(bf.graph), bf.weights)
+    let mut narrow_session = crate::checked_model(bf.graph, bf.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -865,8 +857,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     .unwrap();
     let ids = Tensor::from_i64(&[1, 4, 2], &xy.concat()).unwrap();
     let run = |graph, weights, input_name, input: &Tensor| {
-        InferenceSession::builder()
-            .model_graph(super::quality::checked(graph), weights)
+        crate::checked_model(graph, weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
@@ -951,11 +942,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         import_gemma4_vision_checkpoint(standalone.path(), Arc::new(Admission), options).unwrap();
     let padded = [[3, 3], [-1, -1], [0, 2], [-1, -1]];
     let unpadded = [[3, 3], [0, 0], [0, 2], [1, 2]];
-    let mut unit = InferenceSession::builder()
-        .model_graph(
-            super::quality::checked(model.graph.clone()),
-            model.weights.clone(),
-        )
+    let mut unit = crate::checked_model(model.graph.clone(), model.weights.clone())
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1104,8 +1091,7 @@ fn embedding_gemma2_patch_stem_combines_original_xy_tables_and_masks_pad_positio
                 .is_some()
         );
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(imported.graph), imported.weights)
+    let mut session = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1157,11 +1143,7 @@ fn embedding_gemma2_position_pool_packs_xy_groups_without_padded_values() {
     let mut bad = xy;
     bad[0] = [-1, 0];
     assert!(m.validate_inputs([2, 8, 4], &bad, 32).is_err());
-    let mut session = InferenceSession::builder()
-        .model_graph(
-            super::quality::checked(m.graph),
-            Arc::new(nxrt_loader::WeightStore::new()),
-        )
+    let mut session = crate::checked_model(m.graph, Arc::new(nxrt_loader::WeightStore::new()))
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1262,8 +1244,7 @@ fn embedding_gemma2_media_connector_rounds_normalized_rows_before_projection() {
                 .is_some()
         );
         assert!(m.weights.named_initializer(roles[1 - i].0).is_none());
-        let mut session = InferenceSession::builder()
-            .model_graph(super::quality::checked(m.graph), m.weights)
+        let mut session = crate::checked_model(m.graph, m.weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap();
@@ -1385,8 +1366,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
         .named_initializer("language_model.ple.per_layer_model_projection.weight")
         .unwrap();
     assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
-    let mut session = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.model.graph), m.weights)
+    let mut session = crate::checked_model(m.model.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1451,8 +1431,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     };
     let m = import_sentence().unwrap();
     assert_eq!(m.model.output_name, "sentence_embedding");
-    let mut sentence = InferenceSession::builder()
-        .model_graph(super::quality::checked(m.model.graph), m.weights)
+    let mut sentence = crate::checked_model(m.model.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -1495,8 +1474,7 @@ fn check_media_sentence(root: &std::path::Path, sentence: &mut InferenceSession)
             .named_initializer("embed_audio.embedding_projection.weight")
             .is_none()
     );
-    let mut media = InferenceSession::builder()
-        .model_graph(super::quality::checked(model.model.graph), model.weights)
+    let mut media = crate::checked_model(model.model.graph, model.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

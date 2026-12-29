@@ -1,7 +1,7 @@
 use super::{
     Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint_with_positions,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_clip_text_checkpoint, import_clip_text_conditioning,
     import_sam3_prompt_checkpoint,
@@ -289,8 +289,7 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
         }
         let ids = Tensor::from_i64(&[2, 5], ids.as_flattened()).unwrap();
         let mask = Tensor::from_i64(&[2, 5], keep.as_flattened()).unwrap();
-        let mut conditioned = InferenceSession::builder()
-            .model_graph(selected.graph, selected.weights)
+        let mut conditioned = crate::checked_model(selected.graph, selected.weights)
             .execution_provider(crate::cpu_for_test("all"))
             .build()
             .unwrap();
@@ -307,11 +306,11 @@ fn clip_text_uses_causal_attention_and_source_eos_pooling_for_each_layout() {
             }
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             let output_names: Vec<_> = session
                 .outputs()
                 .iter()
@@ -411,8 +410,7 @@ fn sam3_prompt_projects_all_causal_clip_rows_at_detector_width() {
         .collect::<Vec<_>>();
     let ids = Tensor::from_i64(&[1, 5], &ids).unwrap();
     let keep = Tensor::from_i64(&[1, 5], &keep).unwrap();
-    let mut native = InferenceSession::builder()
-        .model_graph(model.graph, model.weights)
+    let mut native = crate::checked_model(model.graph, model.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -469,8 +467,7 @@ fn sam3_prompt_projects_all_causal_clip_rows_at_detector_width() {
             .named_initializer("tracker_neck.unused.weight")
             .is_none()
     );
-    let mut video = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+    let mut video = crate::checked_model(imported.graph, imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -603,8 +600,7 @@ fn standalone_clip_preserves_half_storage_and_matches_rounded_reference() {
                 weights[key].values.len() * 2
             );
         }
-        let mut session = InferenceSession::builder()
-            .model_graph(model.graph, model.weights)
+        let mut session = crate::checked_model(model.graph, model.weights)
             .execution_provider(crate::cpu_for_test("all"))
             .build()
             .unwrap();

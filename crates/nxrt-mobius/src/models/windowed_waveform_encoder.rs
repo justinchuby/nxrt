@@ -76,7 +76,7 @@ impl WindowedWaveformEncoder {
         )?;
         let query = unsqueeze(&mut op, &axis, &[1])?;
         let distance = op.sub(&query, &axis)?;
-        let valid_keys = unsqueeze(&mut op, &mask, &[1, 2])?;
+        let valid_keys = super::absolute_seq2seq::key_visibility(&mut op, &mask)?;
         let mut masks = BTreeMap::new();
         for (i, block) in self.blocks.iter().enumerate() {
             let [left, right] = block.window;

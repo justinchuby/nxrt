@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_step3p7_projected_vision_checkpoint, import_step3p7_projector_checkpoint,
     import_step3p7_stem_checkpoint, import_step3p7_vision_checkpoint,
@@ -171,8 +171,7 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
             y + z / (1. + (-1.702 * z).exp()) * weights[&format!("{block}.ls_2.gamma")].values[lane]
         }));
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+    let mut session = crate::checked_model(m.graph, m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -208,8 +207,7 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
         );
     }
     let session = |graph, weights| {
-        InferenceSession::builder()
-            .model_graph(graph, weights)
+        crate::checked_model(graph, weights)
             .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
             .build()
             .unwrap()
@@ -418,8 +416,7 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
         }
         values
     });
-    let mut session = InferenceSession::builder()
-        .model_graph(output.graph, output.weights)
+    let mut session = crate::checked_model(output.graph, output.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -498,8 +495,7 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
             }
         }
     }
-    let mut session = InferenceSession::builder()
-        .model_graph(stem.graph, stem.weights)
+    let mut session = crate::checked_model(stem.graph, stem.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();

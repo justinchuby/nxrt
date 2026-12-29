@@ -142,7 +142,9 @@ impl Module for ConformerConvolution {
         let right = op.unary("Sigmoid", &right)?;
         let x = op.mul(&left, &right)?;
         let x = round(op, x)?;
-        let mask = op.onnx("Unsqueeze", &[(&input.mask).into(), Input::Ints(&[1])], &[])?;
+        let mask = op.memo_value(&input.mask, b"conformer/conv_mask".to_vec(), |op| {
+            op.onnx("Unsqueeze", &[(&input.mask).into(), Input::Ints(&[1])], &[])
+        })?;
         let x = op.onnx("Where", &[(&mask).into(), (&x).into(), Input::F32(0.)], &[])?;
         let x = apply(op, &x, &self.depthwise, (kernel - 1) / 2, width)?;
         let mut args = vec![x];

@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_encoder_decoder_checkpoint};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, num::NonZeroUsize, sync::Arc};
@@ -437,8 +437,7 @@ fn assert_native(config: &Value, weights: Weights, head: &str, scale: f32, dupli
     for optimization in ["none", "all"] {
         let build = |index: usize| {
             let (graph, weights, _) = &branches[index];
-            InferenceSession::builder()
-                .model_graph(graph.clone(), weights.clone())
+            crate::checked_model(graph.clone(), weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap()
@@ -621,45 +620,44 @@ fn standalone_encoder_matches_masked_reference_and_rejects_decoder_tensors() {
         )
         .unwrap();
         for optimization in ["none", "all"] {
-            let output = InferenceSession::builder()
-                .model_graph(model.encoder.graph.clone(), model.encoder_weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap()
-                .run(&[
-                    ("input_ids", &Tensor::from_i64(&[1, 3], &ids).unwrap()),
-                    ("attention_mask", &Tensor::from_i64(&[1, 3], &mask).unwrap()),
-                ])
-                .unwrap();
+            let output =
+                crate::checked_model(model.encoder.graph.clone(), model.encoder_weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap()
+                    .run(&[
+                        ("input_ids", &Tensor::from_i64(&[1, 3], &ids).unwrap()),
+                        ("attention_mask", &Tensor::from_i64(&[1, 3], &mask).unwrap()),
+                    ])
+                    .unwrap();
             close(
                 &output[0].to_vec_f32(),
                 &expected.iter().flatten().copied().collect::<Vec<_>>(),
             );
-            let batched = InferenceSession::builder()
-                .model_graph(pair.encoder.graph.clone(), pair.encoder_weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap()
-                .run(&[
-                    (
-                        "input_ids",
-                        &Tensor::from_i64(&[2, 3], &[1, 3, 0, 2, 1, 3]).unwrap(),
-                    ),
-                    (
-                        "attention_mask",
-                        &Tensor::from_i64(&[2, 3], &[1, 1, 0, 1, 1, 1]).unwrap(),
-                    ),
-                ])
-                .unwrap();
+            let batched =
+                crate::checked_model(pair.encoder.graph.clone(), pair.encoder_weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap()
+                    .run(&[
+                        (
+                            "input_ids",
+                            &Tensor::from_i64(&[2, 3], &[1, 3, 0, 2, 1, 3]).unwrap(),
+                        ),
+                        (
+                            "attention_mask",
+                            &Tensor::from_i64(&[2, 3], &[1, 1, 0, 1, 1, 1]).unwrap(),
+                        ),
+                    ])
+                    .unwrap();
             assert_eq!(&batched[0].shape[..2], &[2, 3]);
-            let mut session = InferenceSession::builder()
-                .model_graph(
-                    dynamic.encoder.graph.clone(),
-                    dynamic.encoder_weights.clone(),
-                )
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut session = crate::checked_model(
+                dynamic.encoder.graph.clone(),
+                dynamic.encoder_weights.clone(),
+            )
+            .execution_provider(crate::cpu_for_test(optimization))
+            .build()
+            .unwrap();
             for n in [2, 1, 2] {
                 let active = session
                     .run(&[

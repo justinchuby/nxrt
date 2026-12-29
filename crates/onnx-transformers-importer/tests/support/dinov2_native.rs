@@ -3,7 +3,7 @@ use super::{
     vit::{CHANNELS, IMAGE, LABELS, PATCH, POSITIONS, fixture, reference_tokens},
     write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
     import_image_feature_checkpoint,
@@ -210,8 +210,7 @@ fn check_dinov2(with_registers: bool) {
                 assert!(mapped.external_mmap_provenance(bound.weight()).is_some());
             }
             for opt in ["none", "all"] {
-                let mut runtime = InferenceSession::builder()
-                    .model_graph(graph.clone(), mapped.clone())
+                let mut runtime = crate::checked_model(graph.clone(), mapped.clone())
                     .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();

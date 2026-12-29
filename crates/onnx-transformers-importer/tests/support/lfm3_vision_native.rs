@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_lfm3_vision_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -396,8 +396,7 @@ fn lfm3_vision_matches_raster_conv_grouped_attention_and_parent_projection() {
         assert_eq!(size, H * PATCH * if parent { 2 } else { 4 });
         let (vision, pooled) = reference(&w, &values, dtype);
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(m.graph.clone(), m.weights.clone())
+            let mut session = crate::checked_model(m.graph.clone(), m.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

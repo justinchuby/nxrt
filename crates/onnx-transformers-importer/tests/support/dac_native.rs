@@ -3,7 +3,7 @@ use super::{
     audio_reference::{Rows, filter, filter_strided, transpose},
     write_mapped_checkpoint,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_transformers_importer::{
     DacDecoderInput, ImportOptions, import_checkpoint, import_dac_decoder_checkpoint,
     import_dac_encoder_checkpoint,
@@ -200,8 +200,7 @@ fn dac_waveform_preserves_projected_codes_and_odd_stride_geometry() {
             }
         }
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
@@ -506,8 +505,7 @@ fn higgs_acoustic_analysis_matches_dac_stem_without_loading_quantizer() {
             .external_mmap_provenance(original.weight())
             .is_some()
     );
-    let mut session = InferenceSession::builder()
-        .model_graph(model.graph, model.weights)
+    let mut session = crate::checked_model(model.graph, model.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -575,8 +573,7 @@ fn dac_encoder_preserves_frame_geometry_and_residual_code_sequence() {
             );
         }
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
@@ -672,8 +669,7 @@ fn dac_encoder_normalizes_codes_and_preserves_first_tie() {
         NonZeroUsize::new(1),
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
-    let mut session = InferenceSession::builder()
-        .model_graph(model.graph, model.weights)
+    let mut session = crate::checked_model(model.graph, model.weights)
         .device(DevicePreference::Cpu)
         .build()
         .unwrap();

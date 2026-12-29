@@ -74,7 +74,7 @@ impl ClippedSwiGlu {
 
     pub fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
         let round = |op: &mut OpBuilder<'_>, x| round_source(op, x, self.dtype);
-        let x = op.cast(&x, DataType::Float32)?;
+        let x = op.shared_f32(&x)?;
         let gate = self.gate.forward(op, x.clone())?;
         let gate = round(op, gate)?;
         let gate = Activation::Silu.forward(op, gate)?;

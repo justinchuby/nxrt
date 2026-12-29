@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_glm_image_vq_encoder_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -115,8 +115,7 @@ fn glm_image_vq_matches_normalized_codes_and_loss_for_symbolic_latents() {
         .unwrap();
     assert_eq!(size, 60);
     for opt in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(imported.graph.clone(), imported.weights.clone())
+        let mut session = crate::checked_model(imported.graph.clone(), imported.weights.clone())
             .execution_provider(crate::cpu_for_test(opt))
             .build()
             .unwrap();

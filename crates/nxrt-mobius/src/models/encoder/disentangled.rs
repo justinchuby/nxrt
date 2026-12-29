@@ -50,7 +50,7 @@ fn bucket(delta: i64, buckets: Option<usize>, max_distance: usize) -> i64 {
 
 fn index_banks(
     op: &mut OpBuilder<'_>,
-    positions: &Value,
+    positions: [&Value; 2],
     context: i64,
     span: i64,
     spec: &DisentangledPosition,
@@ -66,11 +66,11 @@ fn index_banks(
         spec.buckets, spec.max_distance
     )
     .into_bytes();
-    op.memo_pair(positions, key, |o| {
+    // Both views come from one SequenceOrder, so the column identifies the pair.
+    let [query, keys] = positions;
+    op.memo_pair(query, key, |o| {
         o.check_inline_budget(size)?;
-        let query = o.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1])], &[])?;
-        let key = o.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[0])], &[])?;
-        let delta = o.sub(&query, &key)?;
+        let delta = o.sub(query, keys)?;
         let offset = o.onnx("Add", &[(&delta).into(), Input::I64(context - 1)], &[])?;
         let last = 2 * span - 1;
         let mut gather = |direction: i64| {
@@ -92,7 +92,7 @@ impl NonCausalEncoder {
         layer: &EncoderLayerDefinition,
         spec: &DisentangledPosition,
         [q, k, v]: [&Value; 3],
-        positions: &Value,
+        positions: [&Value; 2],
         key_mask: Option<&Value>,
     ) -> Result<Value> {
         if layer.heads != layer.kv_heads || layer.symmetric_window.is_some() {
@@ -133,7 +133,17 @@ impl NonCausalEncoder {
         }
         let embeddings = read_parameter(op, &table, DataType::Float32)?;
         let embeddings = if let Some(norm) = &spec.norm {
-            self.apply_norm(op, norm, embeddings)?
+            // Relative embeddings can share a table while using distinct affine parameters.
+            let key = format!(
+                "disentangled/norm/{:?}/{:?}/{:?}/{}",
+                norm.kind,
+                norm.weight,
+                norm.bias,
+                norm.epsilon.to_bits()
+            );
+            op.memo_value(&embeddings, key.into_bytes(), |op| {
+                self.apply_norm(op, norm, embeddings.clone())
+            })?
         } else {
             embeddings
         };
@@ -180,8 +190,10 @@ impl NonCausalEncoder {
             scores = op.add(&scores, &bias)?;
         }
         if let Some(keys) = key_mask {
-            let queries = op.transpose(keys, &[0, 1, 3, 2])?;
-            let keep = op.onnx("And", &[keys.into(), (&queries).into()], &[])?;
+            let keep = op.memo_value(keys, b"disentangled/pair_visibility".to_vec(), |op| {
+                let queries = op.transpose(keys, &[0, 1, 3, 2])?;
+                op.onnx("And", &[keys.into(), (&queries).into()], &[])
+            })?;
             // A fully masked query uses a uniform softmax in the source.
             scores = op.onnx(
                 "Where",

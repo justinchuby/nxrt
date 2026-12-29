@@ -1,9 +1,5 @@
 use super::*;
 
-fn session(graph: Graph, weights: Arc<WeightStore>, optimization: &str) -> InferenceSession {
-    super::session(quality::checked(graph), weights, optimization)
-}
-
 use onnx_transformers_importer::import_sam3_tracker_video_mask_override_checkpoint;
 #[path = "sam3_video_replay.rs"]
 mod video_replay;

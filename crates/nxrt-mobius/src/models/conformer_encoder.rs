@@ -132,7 +132,7 @@ pub fn build_conformer_encoder(
         } = readout
         {
             if i == index {
-                let wide = op.cast(&x, DataType::Float32)?;
+                let wide = op.shared_f32(&x)?;
                 logits = Some(projection.forward(op, wide)?);
             }
             if let Some((layer, head)) = boundary
@@ -145,7 +145,7 @@ pub fn build_conformer_encoder(
     let x = narrow_rms(op, &x, final_norm, dtype, epsilon)?;
     let mask = op.cast(&mask, DataType::Int32)?;
     let memory = if let ConformerReadout::DecoderMemory(bridge) = readout {
-        let wide = op.cast(&x, DataType::Float32)?;
+        let wide = op.shared_f32(&x)?;
         let memory = bridge.forward(op, wide)?;
         Some(op.cast(&memory, dtype)?)
     } else {

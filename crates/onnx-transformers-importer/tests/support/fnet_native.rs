@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HIDDEN, INTERMEDIATE, LAYERS, POSITIONS, SourceTensor, VOCAB, Weights, add,
     linear, norm, tanh_gelu, weights, write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_bert_pretraining_checkpoint, import_encoder_checkpoint,
 };
@@ -210,8 +210,7 @@ fn fnet_preserves_complex_mixing_until_both_axes_and_keeps_unmasked_token_geomet
 
     for opt in ["none", "all"] {
         let make_session = |model: &onnx_transformers_importer::ImportedEncoderCheckpoint| {
-            InferenceSession::builder()
-                .model_graph(model.model.graph.clone(), model.weights.clone())
+            crate::checked_model(model.model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap()

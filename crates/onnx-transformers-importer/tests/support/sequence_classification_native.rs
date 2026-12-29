@@ -1,6 +1,6 @@
 use super::{Admission, HIDDEN, masked_lm::Family, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_sequence_classification_checkpoint,
     import_token_classification_checkpoint,
@@ -174,8 +174,7 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             inputs.push(("token_type_ids", &types));
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), imported.weights.clone())
+            let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
@@ -327,8 +326,7 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
             inputs.push(("token_type_ids", &types));
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), imported.weights.clone())
+            let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

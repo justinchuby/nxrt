@@ -3,7 +3,7 @@ use super::{
     linear, norm, write_mapped_checkpoint,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImageFeatureLayout, ImportOptions, import_beit_masked_image_checkpoint,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
@@ -399,11 +399,11 @@ fn beit_native_preserves_relative_tables_and_original_pooling() {
         let expected = scalar_logits(&w, profile, &pixels);
         let input = Tensor::from_f32(&shape, &pixels).unwrap();
         for optimization in ["none", "all"] {
-            let mut runtime = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(optimization))
-                .build()
-                .unwrap();
+            let mut runtime =
+                crate::checked_model(imported.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(optimization))
+                    .build()
+                    .unwrap();
             assert_eq!(runtime.outputs()[0].name, "logits");
             let out = runtime.run(&[("pixel_values", &input)]).unwrap();
             assert_eq!(out.len(), 1);
@@ -549,8 +549,7 @@ fn data2vec_vision_classifier_binds_original_namespace_and_pooling() {
             .collect();
         let input = Tensor::from_f32(&shape, &pixels).unwrap();
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
@@ -737,8 +736,7 @@ fn relative_bias_features_keep_final_rows_and_omit_unused_weights() {
         }
         let input = Tensor::from_f32(&shape, &pixels).unwrap();
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();
@@ -847,8 +845,7 @@ fn beit_masked_image_matches_all_patch_logits_for_mixed_and_empty_masks() {
             );
         }
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(model.graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

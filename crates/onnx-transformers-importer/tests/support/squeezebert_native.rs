@@ -3,7 +3,7 @@ use super::{
     write_mapped_checkpoint,
 };
 use nxrt_ir::{Attribute, DataType};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
 };
@@ -257,8 +257,7 @@ fn squeezebert_native_preserves_grouped_convs_embedding_order_and_key_mask() {
         }
 
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), model.weights.clone())
+            let mut session = crate::checked_model(graph.clone(), model.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

@@ -1,5 +1,5 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_transformers_importer::{AstTask, ImportOptions, import_ast_checkpoint};
 use serde_json::json;
 use std::sync::Arc;
@@ -163,8 +163,7 @@ fn ast_preserves_patch_order_and_classifies_the_average_of_both_prefixes() {
                 .unwrap();
             assert_eq!(bytes, 12);
             assert_eq!(projection.weight().dims(), [3, 1, 1, 1]);
-            let mut session = InferenceSession::builder()
-                .model_graph(model.graph, model.weights)
+            let mut session = crate::checked_model(model.graph, model.weights)
                 .device(DevicePreference::Cpu)
                 .build()
                 .unwrap();

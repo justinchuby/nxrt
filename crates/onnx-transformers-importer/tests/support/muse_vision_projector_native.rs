@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_muse_vision_projector_checkpoint};
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -142,8 +142,7 @@ fn muse_vision_projector_preserves_both_activations_and_final_rms() {
             Tensor::from_f32(&[3, 2], &input).unwrap()
         };
         for optimization in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(m.graph.clone(), m.weights.clone())
+            let mut session = crate::checked_model(m.graph.clone(), m.weights.clone())
                 .execution_provider(crate::cpu_for_test(optimization))
                 .build()
                 .unwrap();

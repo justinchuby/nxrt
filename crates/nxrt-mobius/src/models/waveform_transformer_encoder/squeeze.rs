@@ -34,7 +34,7 @@ impl TemporalSqueeze {
         frames: &Value,
         visible: Option<&Value>,
         width: usize,
-    ) -> Result<(Value, Option<Value>, Value)> {
+    ) -> Result<(Value, Option<Value>)> {
         let PositionEmbedding::WeightNormalized(position) = &encoder.position else {
             return Err(invalid(
                 "temporal squeeze requires a strided weight-normalized position convolution",
@@ -42,9 +42,9 @@ impl TemporalSqueeze {
         };
         let stride = i64::try_from(self.factor.get())
             .map_err(|_| invalid("squeeze factor exceeds ONNX Int64"))?;
-        let length = dimension(op, frames, 1)?;
-        let pos = encoder.weight_normalized_position(op, frames, width, position, stride)?;
         let channels_first = op.transpose(frames, &[0, 2, 1])?;
+        let pos =
+            encoder.weight_normalized_position(op, &channels_first, width, position, stride)?;
         let attrs = [
             ("kernel_shape", Attribute::Ints(vec![stride])),
             ("strides", Attribute::Ints(vec![stride])),
@@ -64,7 +64,7 @@ impl TemporalSqueeze {
                 op.cast(&mask, DataType::Bool)
             })
             .transpose()?;
-        Ok((x, visible, length))
+        Ok((x, visible))
     }
 
     pub(super) fn restore(
@@ -72,7 +72,7 @@ impl TemporalSqueeze {
         encoder: &WaveformTransformerEncoder,
         op: &mut OpBuilder<'_>,
         hidden: Value,
-        original_length: &Value,
+        original_frames: &Value,
         width: usize,
     ) -> Result<Value> {
         let upsample = encoder.linear(&self.upsample)?;
@@ -91,7 +91,8 @@ impl TemporalSqueeze {
         }
         let expanded = op.reshape_to(&projected, &[0, -1, width as i64])?;
         let length = dimension(op, &expanded, 1)?;
-        let tail = op.sub(original_length, &length)?;
+        let original_length = dimension(op, original_frames, 1)?;
+        let tail = op.sub(&original_length, &length)?;
         let tail = unsqueeze(op, &tail, &[0])?;
         let pads = op.onnx(
             "Concat",

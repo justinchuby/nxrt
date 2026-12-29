@@ -3,7 +3,7 @@ use super::{
     gelu_exact, linear, norm, write_mapped_checkpoint, write_mapped_checkpoint_with_positions,
 };
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, ImportedEncoderCheckpoint, XlmFeaturePorts, import_xlm_feature_checkpoint,
 };
@@ -192,8 +192,7 @@ fn check_native(
         .map(|(name, input)| (*name, input))
         .collect::<Vec<_>>();
     for optimization in ["none", "all"] {
-        let mut session = InferenceSession::builder()
-            .model_graph(graph.clone(), imported.weights.clone())
+        let mut session = crate::checked_model(graph.clone(), imported.weights.clone())
             .execution_provider(crate::cpu_for_test(optimization))
             .build()
             .unwrap_or_else(|e| panic!("{e:#}"));

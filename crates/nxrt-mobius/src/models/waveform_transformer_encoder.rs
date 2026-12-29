@@ -346,7 +346,8 @@ impl WaveformTransformerEncoder {
     fn position(&self, op: &mut OpBuilder<'_>, input: &Value, width: usize) -> Result<Value> {
         match &self.position {
             PositionEmbedding::WeightNormalized(position) => {
-                self.weight_normalized_position(op, input, width, position, 1)
+                let channels_first = op.transpose(input, &[0, 2, 1])?;
+                self.weight_normalized_position(op, &channels_first, width, position, 1)
             }
             PositionEmbedding::LayerNormalizedStack {
                 layers,
@@ -411,8 +412,8 @@ impl WaveformTransformerEncoder {
         )?;
         let scale = op.div(&magnitude, &l2)?;
         let weight = op.mul(&direction, &scale)?;
-        let x = op.transpose(input, &[0, 2, 1])?;
-        let x = Self::same_position_conv(op, &x, &weight, &bias, kernel, position.groups, stride)?;
+        let x =
+            Self::same_position_conv(op, input, &weight, &bias, kernel, position.groups, stride)?;
         let x = self.stem_activation.forward(op, x)?;
         op.transpose(&x, &[0, 2, 1])
     }
@@ -604,19 +605,19 @@ impl WaveformTransformerEncoder {
             };
             let (x, visible) = if let Some(mask) = mask.as_ref() {
                 let mask = frame_mask(op, mask, &features, geometry)?;
-                let keep = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[2])], &[])?;
+                let keep=frame_rows(op,&mask)?;
                 let x = op.onnx("Where", &[(&keep).into(), (&x).into(), Input::F32(0.)], &[])?;
                 (x, Some(mask))
             } else {
                 (x, None)
             };
-            let (mut x, encoder_visible, original_length) = if let Some(squeeze) = &self.squeeze {
+            let original_frames=x.clone();
+            let (mut x, encoder_visible) = if let Some(squeeze) = &self.squeeze {
                 squeeze.set_minimum(&mut geometry)?;
-                let (x, keep, length) = squeeze.encode_input(self, op, &x, visible.as_ref(), width)?;
-                (x, keep, Some(length))
+                squeeze.encode_input(self, op, &x, visible.as_ref(), width)?
             } else {
                 let position = self.position(op, &x, width)?;
-                (op.add(&x, &position)?, visible.clone(), None)
+                (op.add(&x, &position)?, visible.clone())
             };
             let keys = encoder_visible.as_ref().map(|mask| {
                 op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 2])], &[])
@@ -691,7 +692,7 @@ impl WaveformTransformerEncoder {
             }
             let visible = if let Some(mixed) = mixed {
                 x = mixed;
-                if original_length.is_some() {
+                if self.squeeze.is_some() {
                     // Raw weighted taps remain at encoder rate. The source
                     // classification mask still compares against raw stem lengths.
                     visible.map(|mask| squeeze::prefix_for(op, &mask, &x)).transpose()?
@@ -702,8 +703,8 @@ impl WaveformTransformerEncoder {
                 if let EncoderNormalization::PreResidual { output } = &self.normalization {
                     x = self.norm(output, width)?.forward(op, x)?;
                 }
-                if let (Some(squeeze), Some(length)) = (&self.squeeze, original_length) {
-                    x = squeeze.restore(self, op, x, &length, width)?;
+                if let Some(squeeze) = &self.squeeze {
+                    x = squeeze.restore(self, op, x, &original_frames, width)?;
                 }
                 visible
             };
@@ -781,7 +782,7 @@ fn weighted(op: &mut OpBuilder<'_>, x: &Value, weights: &Value, index: usize) ->
 fn mean_frames(op: &mut OpBuilder<'_>, x: &Value, visible: Option<&Value>) -> Result<Value> {
     let axis = Input::Ints(&[1]);
     if let Some(mask) = visible {
-        let keep = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[2])], &[])?;
+        let keep = frame_rows(op, mask)?;
         let values = op.onnx("Where", &[(&keep).into(), x.into(), Input::F32(0.)], &[])?;
         let sum = op.onnx(
             "ReduceSum",
@@ -799,6 +800,12 @@ fn mean_frames(op: &mut OpBuilder<'_>, x: &Value, visible: Option<&Value>) -> Re
             &[("keepdims", Attribute::Int(0))],
         )
     }
+}
+
+fn frame_rows(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    op.memo_value(mask, b"waveform/frame_rows".to_vec(), |op| {
+        op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[2])], &[])
+    })
 }
 
 fn frame_mask(

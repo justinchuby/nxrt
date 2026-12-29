@@ -116,10 +116,16 @@ pub(crate) fn apply_first_layer_convolution(
     let residual = op.add(first_output, &branch)?;
     let x = normalize(op, residual)?;
     if let Some(mask) = mask {
-        let mask = op.cast(mask, DataType::Float32)?;
-        let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+        let mask = row_weights(op, mask)?;
         op.mul(&x, &mask)
     } else {
         Ok(x)
     }
+}
+
+pub(super) fn row_weights(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
+    op.memo_value(mask, b"encoder/row_weights".to_vec(), |op| {
+        let mask = op.cast(mask, DataType::Float32)?;
+        op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])
+    })
 }

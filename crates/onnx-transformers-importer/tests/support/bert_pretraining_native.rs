@@ -2,7 +2,7 @@ use super::{
     Admission, EPSILON, HIDDEN, SourceTensor, VOCAB, Weights, albert::check_native, linear,
     masked_lm::Family, norm, tanh_gelu, write_mapped_checkpoint,
 };
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{
     ImportOptions, import_bert_pretraining_checkpoint, import_encoder_checkpoint,
     import_masked_lm_checkpoint, import_next_sentence_prediction_checkpoint,
@@ -141,11 +141,11 @@ fn original_bert_pretraining_preserves_legacy_norms_and_both_task_ports() {
             );
         }
         for opt in ["none", "all"] {
-            let mut session = InferenceSession::builder()
-                .model_graph(imported.model.graph.clone(), imported.weights.clone())
-                .execution_provider(crate::cpu_for_test(opt))
-                .build()
-                .unwrap();
+            let mut session =
+                crate::checked_model(imported.model.graph.clone(), imported.weights.clone())
+                    .execution_provider(crate::cpu_for_test(opt))
+                    .build()
+                    .unwrap();
             assert!(
                 session
                     .outputs()

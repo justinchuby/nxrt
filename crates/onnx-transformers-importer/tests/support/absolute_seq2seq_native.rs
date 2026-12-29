@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoint};
 use nxrt_ir::DataType;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::Tensor;
 use onnx_transformers_importer::{ImportOptions, import_absolute_seq2seq_checkpoint};
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc};
@@ -811,8 +811,7 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
         .collect();
     let ids = Tensor::from_i64(&[2, 5], source.as_flattened()).unwrap();
     let mask = Tensor::from_i64(&[2, 5], source_mask.as_flattened()).unwrap();
-    let mut encoder = InferenceSession::builder()
-        .model_graph(imported.encoder, imported.encoder_weights)
+    let mut encoder = crate::checked_model(imported.encoder, imported.encoder_weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -843,11 +842,11 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
             Some(format!("present.0.{role}").as_str()),
         );
     }
-    let mut decoder = InferenceSession::builder()
-        .model_graph(imported.decoder.into_parts().0, imported.decoder_weights)
-        .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
-        .build()
-        .unwrap();
+    let mut decoder =
+        crate::checked_model(imported.decoder.into_parts().0, imported.decoder_weights)
+            .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
+            .build()
+            .unwrap();
     let width = HIDDEN / DECODER_HEADS;
     for ends in [[3].as_slice(), [2, 3].as_slice()] {
         let mut expected_logits = Vec::new();

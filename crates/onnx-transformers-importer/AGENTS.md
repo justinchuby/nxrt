@@ -15,3 +15,8 @@ Follow the repository [`RULES.md`](../../RULES.md), especially Rule 7.
 
 ## Dependency boundary
 - Depends downward on `nxrt-loader`, `nxrt-mobius`, `nxrt-ir`, `nxrt-memory-api`, and the portable `nxrt-metadata` contract. GGUF and sessions are test-only.
+
+## Native graph quality
+
+- In the BERT Native suite use `crate::checked_model(graph, weights)` before selecting the provider. In the Llama Native suite use the shared `session` helper. Both check authored graphs before runtime optimization.
+- For fixtures that need another session API, call `quality::assert_clean(&graph)` before handing the graph to the runtime. Keep model-specific numerical, state and fusion assertions alongside the shared checks.
