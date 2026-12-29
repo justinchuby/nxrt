@@ -985,6 +985,60 @@ fn managed_checkpoint_restores_empty_and_committed_frames_with_their_counts() ->
 }
 
 #[test]
+fn versioned_pin_managed_keeps_private_slots_after_child_close() -> anyhow::Result<()> {
+    use nxrt_engine::managed::ManagedKvStorage;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let archive = temp.path().join("generation.nxrtpackage");
+    pack(&root, &archive)?;
+    let step = |e: &mut Engine, id| e.generate_in_session(id, input("unused").request);
+    let rows = |e: &Engine, id: nxrt_engine::SessionId| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id.to_string(), "left")?
+            .map(|t| t.to_vec_f32()))
+    };
+    for managed_kv in [ManagedKvStorage::Paged, ManagedKvStorage::Contiguous] {
+        let config = EngineConfig {
+            managed_kv,
+            page_size: 2,
+            ..Default::default()
+        };
+        let mut engine =
+            Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
+        let parent = engine.create_session()?;
+        step(&mut engine, parent)?;
+        let base = engine.session_version(parent)?;
+        let original = engine.checkpoint_session_at_version(&base)?;
+        let prefix = rows(&engine, parent)?;
+        let plan = engine.prepare_session_fork_at_version(parent, &base)?;
+        let child = engine.fork_session(plan)?;
+        step(&mut engine, child)?;
+        let tip = engine.session_version(child)?;
+        let count = engine.session_token_count(child)?;
+        let saved = engine.checkpoint_session_at_version(&tip)?;
+        let pin = saved.clone();
+        drop(saved);
+        let accepted = rows(&engine, child)?;
+        let next = step(&mut engine, child)?.token_ids;
+        let advanced = rows(&engine, child)?;
+        assert_ne!(advanced, accepted);
+        engine.close_session(child)?;
+        assert_eq!(rows(&engine, parent)?, prefix);
+        let selected = pin.promote_at_version(&mut engine, &base)?;
+        assert_eq!(engine.session_token_count(parent)?, count);
+        assert_eq!(rows(&engine, parent)?, accepted);
+        assert_eq!(step(&mut engine, parent)?.token_ids, next);
+        assert_eq!(rows(&engine, parent)?, advanced);
+        assert!(original.restore_at_version(&mut engine, &selected).is_err());
+        let now = engine.session_version(parent)?;
+        let rolled = original.restore_at_version(&mut engine, &now)?;
+        assert_eq!(rows(&engine, parent)?, prefix);
+        assert!(pin.promote_at_version(&mut engine, &rolled).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated()
 -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage;

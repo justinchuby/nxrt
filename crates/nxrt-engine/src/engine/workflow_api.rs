@@ -856,18 +856,28 @@ impl Engine {
         session_id: &str,
         checkpoint: &crate::pipeline::WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
+        self.restore_workflow_checkpoint_turn(session_id, checkpoint)
+            .map(drop)
+    }
+
+    pub(super) fn restore_workflow_checkpoint_turn(
+        &mut self,
+        session_id: &str,
+        checkpoint: &crate::pipeline::WorkflowSessionCheckpoint,
+    ) -> anyhow::Result<crate::pipeline::SessionTurnVersion> {
         anyhow::ensure!(
             !self.holds_decode_core(),
             "a workflow checkpoint cannot restore a Native decoder session, use restore_native_session_checkpoint"
         );
         let count =
             workflow_owner_id(session_id).and_then(|id| self.workflow_sessions.get_mut(&id));
-        self.workflow
+        let turn = self
+            .workflow
             .restore_session_checkpoint(session_id, checkpoint)?;
         if let Some(count) = count {
             *count = checkpoint.counted_tokens;
         }
-        Ok(())
+        Ok(turn)
     }
 
     /// Release state created with PipelineGenerateRequest::with_session_id.

@@ -2540,6 +2540,75 @@ fn workflow_portable_declared_tokenizer_asset_uses_loaded_embedded_json_across_r
 }
 
 #[test]
+fn versioned_pin_workflow_retries_nested_selection_from_a_closed_child() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut engine = portable_component_engine(package.path())?;
+    let draw = |e: &mut Engine, id| -> anyhow::Result<_> {
+        Ok(e.generate_in_session(id, tokens(&[2, 4, 3], 1))?.token_ids[0])
+    };
+    let fork = |e: &mut Engine, v: &nxrt_engine::SessionVersion| {
+        let plan = e.prepare_session_fork_at_version(v.session_id(), v)?;
+        Ok::<_, anyhow::Error>(e.fork_session(plan)?)
+    };
+    let root = engine.create_session()?;
+    assert_eq!(draw(&mut engine, root)?, expected[0]);
+    let base = engine.session_version(root)?;
+    let initial = engine.checkpoint_session_at_version(&base)?;
+    let child = fork(&mut engine, &base)?;
+    let middle = engine.session_version(child)?;
+    let before = workflow_file(&engine, child)?;
+    let leaf = fork(&mut engine, &middle)?;
+    assert_eq!(draw(&mut engine, leaf)?, expected[1]);
+    let tip = engine.session_version(leaf)?;
+    let saved = workflow_file(&engine, leaf)?;
+    let pin = engine.checkpoint_session_at_version(&tip)?;
+    assert_eq!(draw(&mut engine, leaf)?, expected[2]);
+    assert!(engine.checkpoint_session_at_version(&tip).is_err());
+    engine.close_session(leaf)?;
+    assert_eq!(pin.version(), tip);
+    assert!(pin.promote_at_version(&mut engine, &base).is_err());
+    assert!(pin.restore_at_version(&mut engine, &middle).is_err());
+    engine.take_committed_workflow_publications();
+    let manager = engine.governor().process_memory_manager();
+    let baseline = manager.process_used(Tier::Host);
+    let limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, baseline)?;
+    let denied = pin.promote_at_version(&mut engine, &middle);
+    manager.set_process_limit(Tier::Host, limit)?;
+    assert!(denied.is_err());
+    assert_eq!(manager.process_used(Tier::Host), baseline);
+    assert_eq!(engine.session_version(child)?, middle);
+    assert!(workflow_file(&engine, child)? == before);
+    let chosen = pin.promote_at_version(&mut engine, &middle)?;
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    assert!(workflow_file(&engine, child)? == saved);
+    let inner = engine.checkpoint_session_at_version(&chosen)?;
+    assert_eq!(draw(&mut engine, child)?, expected[2]);
+    let later = engine.session_version(child)?;
+    let restored = inner.restore_at_version(&mut engine, &later)?;
+    assert_ne!(restored, chosen);
+    let selected = engine.checkpoint_session_at_version(&restored)?;
+    engine.close_session(child)?;
+    let result = selected.promote_at_version(&mut engine, &base)?;
+    assert!(workflow_file(&engine, root)? == saved);
+    for &token in expected.iter().skip(2).take(5) {
+        assert_eq!(draw(&mut engine, root)?, token);
+    }
+    assert!(initial.restore_at_version(&mut engine, &result).is_err());
+    let now = engine.session_version(root)?;
+    let rolled = initial.restore_at_version(&mut engine, &now)?;
+    assert_ne!(rolled, base);
+    assert!(selected.promote_at_version(&mut engine, &rolled).is_err());
+    assert_eq!(draw(&mut engine, root)?, expected[1]);
+    engine.reset_session(root)?;
+    let reset = engine.session_version(root)?;
+    assert!(initial.restore_at_version(&mut engine, &reset).is_err());
+    Ok(())
+}
+
+#[test]
 fn workflow_selection_checks_both_live_turns_and_nested_ancestry() -> anyhow::Result<()> {
     use nxrt_engine::SessionVersionConflict;
     let mut engine = Engine::from_dir(&decoder_package(), EngineConfig::default())?;

@@ -85,7 +85,123 @@ impl std::fmt::Debug for WorkflowSessionVersion {
     }
 }
 
+/// A reusable pin of one committed session version on this worker. Cloning
+/// shares the retained data. Drop the last pin to release its references.
+/// Use [SessionTransfer] for a portable or cross-worker handoff.
+#[derive(Clone)]
+pub struct SessionCheckpoint(std::rc::Rc<PinnedSession>);
+
+// Keep the stamp and the captured data inseparable. In particular a caller
+// cannot pair another child's content with a legitimate fork point.
+enum PinnedSession {
+    Native(NativeSessionCheckpoint),
+    Workflow(SessionId, crate::pipeline::WorkflowSessionCheckpoint),
+}
+
+enum WorkflowChild<'a> {
+    Live(&'a WorkflowSessionVersion),
+    Pinned(SessionId, &'a crate::pipeline::WorkflowSessionCheckpoint),
+}
+
+impl std::fmt::Debug for SessionCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCheckpoint")
+            .field("version", &self.version())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionCheckpoint {
+    /// The original observation, even after one or more restorations.
+    pub fn version(&self) -> SessionVersion {
+        match &*self.0 {
+            PinnedSession::Native(cut) => SessionVersion::Native(cut.version()),
+            PinnedSession::Workflow(session, cut) => {
+                SessionVersion::Workflow(WorkflowSessionVersion {
+                    session: *session,
+                    turn: cut.turn.clone(),
+                })
+            }
+        }
+    }
+
+    /// Roll this same owner back only if its current revision still matches
+    /// the caller's observation. Reset, close or owner replacement invalidates
+    /// the right to restore, even at an identical logical position.
+    pub fn restore_at_version(
+        &self,
+        engine: &mut Engine,
+        current: &SessionVersion,
+    ) -> anyhow::Result<SessionVersion> {
+        let session = current.session_id();
+        engine.require_session_version(session, current)?;
+        match (&*self.0, current) {
+            (PinnedSession::Native(cut), SessionVersion::Native(now))
+                if cut.session_id() == session
+                    && cut.version.origin == now.origin
+                    && cut.version.epoch == now.epoch =>
+            {
+                engine
+                    .restore_native_checkpoint_turn(cut)
+                    .map(SessionVersion::Native)
+            }
+            (PinnedSession::Workflow(owner, cut), SessionVersion::Workflow(now))
+                if *owner == session && cut.turn.same_owner(&now.turn) =>
+            {
+                let turn = engine.restore_workflow_checkpoint_turn(&session.to_string(), cut)?;
+                Ok(SessionVersion::Workflow(WorkflowSessionVersion {
+                    session,
+                    turn,
+                }))
+            }
+            _ => Err(SessionVersionConflict { session }.into()),
+        }
+    }
+
+    /// Select this exact cut of a direct child, even after the live child
+    /// advances or closes. An unchanged parent at the fork point is required.
+    pub fn promote_at_version(
+        &self,
+        engine: &mut Engine,
+        parent: &SessionVersion,
+    ) -> anyhow::Result<SessionVersion> {
+        engine.require_session_version(parent.session_id(), parent)?;
+        match (&*self.0, parent) {
+            (PinnedSession::Native(cut), SessionVersion::Native(base)) => engine
+                .promote_native_session_checkpoint(*base, cut)
+                .map(SessionVersion::Native),
+            (PinnedSession::Workflow(owner, cut), SessionVersion::Workflow(base)) => {
+                engine.select_workflow_child(base, WorkflowChild::Pinned(*owner, cut))
+            }
+            _ => Err(SessionVersionConflict {
+                session: parent.session_id(),
+            }
+            .into()),
+        }
+    }
+}
+
 impl Engine {
+    /// Retain the observed version before releasing a named session. A
+    /// stale stamp fails before capture or allocation of a state payload.
+    pub fn checkpoint_session_at_version(
+        &mut self,
+        expected: &SessionVersion,
+    ) -> anyhow::Result<SessionCheckpoint> {
+        let session = expected.session_id();
+        self.require_session_version(session, expected)?;
+        let pin = match expected {
+            SessionVersion::Native(_) => {
+                PinnedSession::Native(self.checkpoint_native_session(session)?)
+            }
+            SessionVersion::Workflow(_) => PinnedSession::Workflow(
+                session,
+                self.checkpoint_workflow_session(&session.to_string())?,
+            ),
+        };
+        Ok(SessionCheckpoint(std::rc::Rc::new(pin)))
+    }
+
     /// Observe a named owner before releasing it to another caller. This
     /// requires neither checkpoint permission nor a portable state codec.
     pub fn session_version(&self, session: SessionId) -> anyhow::Result<SessionVersion> {
@@ -131,19 +247,40 @@ impl Engine {
         else {
             anyhow::bail!("session kinds differ, select a direct fork on the same engine");
         };
+        self.select_workflow_child(parent, WorkflowChild::Live(child))
+    }
+
+    fn select_workflow_child(
+        &mut self,
+        parent: &WorkflowSessionVersion,
+        choice: WorkflowChild<'_>,
+    ) -> anyhow::Result<SessionVersion> {
+        let (source, child) = match choice {
+            WorkflowChild::Live(v) => (v.session, &v.turn),
+            WorkflowChild::Pinned(id, cut) => (id, &cut.turn),
+        };
+        let target = parent.session;
         anyhow::ensure!(
-            child.turn.branches_from(&parent.turn),
+            child.branches_from(&parent.turn),
             "workflow selection requires a direct child of unchanged session {target}, fork a new candidate or promote nested choices one edge at a time"
         );
         self.check_session_branch_policy(source)?;
-        let scope = self.processor_allocation_scope()?;
-        let snapshot = self
-            .workflow
-            .capture_session_state(&source.to_string(), &scope)?;
-        let count = *self
-            .workflow_sessions
-            .get(&source)
-            .context("workflow child disappeared, recheck both sessions before selecting")?;
+        let (snapshot, count) = if let WorkflowChild::Pinned(_, cut) = choice {
+            (
+                self.workflow.copy_local_checkpoint(cut)?,
+                cut.counted_tokens,
+            )
+        } else {
+            let scope = self.processor_allocation_scope()?;
+            let snapshot = self
+                .workflow
+                .capture_session_state(&source.to_string(), &scope)?;
+            let count = *self
+                .workflow_sessions
+                .get(&source)
+                .context("workflow child disappeared, recheck both sessions before selecting")?;
+            (snapshot, count)
+        };
         let destination = self
             .workflow_sessions
             .get_mut(&target)

@@ -110,8 +110,8 @@ pub mod transcription;
 pub use engine::{
     InvalidNativeSessionPrompt, NativeSessionCheckpoint, NativeSessionLimit, NativeSessionSnapshot,
     NativeSessionVersion, NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
-    SessionRetirementFailure, SessionTransfer, SessionTransferLimits, SessionTransferStorage,
-    SessionVersion, SessionVersionConflict, WorkflowSessionVersion,
+    SessionCheckpoint, SessionRetirementFailure, SessionTransfer, SessionTransferLimits,
+    SessionTransferStorage, SessionVersion, SessionVersionConflict, WorkflowSessionVersion,
 };
 pub use native_decode::NativeStateFileLimits;
 

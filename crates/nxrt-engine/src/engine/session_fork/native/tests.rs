@@ -491,6 +491,52 @@ fn extend(engine: &mut Engine, id: SessionId, count: usize) -> anyhow::Result<Ge
 }
 
 #[test]
+fn versioned_pin_native_selects_a_closed_child_and_guards_rollback() -> anyhow::Result<()> {
+    let mut host = engine("tiny-native-random-state")?;
+    let root = host.create_session()?;
+    host.generate_in_session(root, request([0], 2))?;
+    let base = host.session_version(root)?;
+    let original = host.checkpoint_session_at_version(&base)?;
+    let child = fork(&mut host, root)?;
+    let old = host.session_version(child)?;
+    extend(&mut host, child, 2)?;
+    assert!(
+        host.checkpoint_session_at_version(&old)
+            .unwrap_err()
+            .is::<crate::SessionVersionConflict>()
+    );
+    let tip = host.session_version(child)?;
+    let pin = host.checkpoint_session_at_version(&tip)?;
+    assert_eq!(pin.version(), tip);
+    assert!(original.restore_at_version(&mut host, &tip).is_err());
+    let accepted = host.native_sessions[&child].tokens.clone();
+    let next = extend(&mut host, child, 1)?.token_ids;
+    host.close_session(child)?;
+    let promoted = pin.promote_at_version(&mut host, &base)?;
+    assert_eq!(host.session_version(root)?, promoted);
+    assert_eq!(
+        host.native_sessions[&root].tokens.as_slice(),
+        accepted.as_slice()
+    );
+    assert_eq!(extend(&mut host, root, 1)?.token_ids, next);
+    let now = host.session_version(root)?;
+    assert!(
+        original
+            .restore_at_version(&mut host, &promoted)
+            .unwrap_err()
+            .is::<crate::SessionVersionConflict>()
+    );
+    let rolled = original.restore_at_version(&mut host, &now)?;
+    assert_eq!(host.session_version(root)?, rolled);
+    assert_ne!(rolled, base);
+    assert!(pin.promote_at_version(&mut host, &rolled).is_err());
+    host.reset_session(root)?;
+    let reset = host.session_version(root)?;
+    assert!(original.restore_at_version(&mut host, &reset).is_err());
+    Ok(())
+}
+
+#[test]
 fn native_promotion_selects_nested_pin_without_replaying_or_stealing_the_live_lane()
 -> anyhow::Result<()> {
     for fixture in [
