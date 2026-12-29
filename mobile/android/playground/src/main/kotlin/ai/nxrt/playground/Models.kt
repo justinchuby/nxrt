@@ -24,6 +24,8 @@ import ai.nxrt.ModelPort
 import ai.nxrt.Session
 import ai.nxrt.SessionDiagnostics
 import ai.nxrt.Tensor
+import ai.nxrt.ValidationScope
+import ai.nxrt.PreparationReport
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -255,6 +257,57 @@ private fun conditions(context: Context, host: ai.nxrt.HostAdmission): HostCondi
 internal fun environmentHint(hardware: String, product: String): String =
     if (hardware in setOf("goldfish", "ranchu", "cutf_cvm") ||
         product.startsWith("sdk_gphone") || product.startsWith("aosp_cf_")) "emulator" else "unknown"
+
+// Keep local history outside the export schema. Hash installed binaries on the worker
+// only after an eligible comparison, including native libraries delivered in splits.
+private object ValidationHistory {
+    private var build: String? = null
+
+    @Synchronized
+    fun compare(context: Context, replay: Replay, report: PreparationReport, stats: SessionDiagnostics,
+                before: HostConditions, agrees: Boolean): String {
+        if (stats.device != "cpu" || listOf(Build.HARDWARE, Build.MODEL, Build.FINGERPRINT).any {
+                it.isBlank() || it == Build.UNKNOWN
+            }) return ""
+        return try {
+            val app = context.applicationInfo
+            val id = build ?: (listOf(app.sourceDir) + app.splitSourceDirs.orEmpty()).joinToString(".") { path ->
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                File(path).inputStream().use { stream ->
+                    val buffer = ByteArray(1 shl 20)
+                    while (true) {
+                        val count = stream.read(buffer)
+                        if (count < 0) break
+                        digest.update(buffer, 0, count)
+                    }
+                }
+                android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP)
+            }.also { build = it }
+            val scope = ValidationScope.create(report, artifact = replay.recipe, adapter = "none", workflow = "graph",
+                workload = replay.recipe, precision = "as-authored/f32-input", runtimeBuild = id,
+                hardware = "${Build.HARDWARE}/${Build.MODEL}", osBuild = Build.FINGERPRINT, driver = "cpu/built-in",
+                providerOptions = "default", budget = "${replay.maxLoadBytes}/${before.summary()}", check = "cpu-final-5/v1")
+                ?: return ""
+            val outcome = if (agrees) ValidationScope.Outcome.Agreed else ValidationScope.Outcome.Differed
+            val record = scope.record(outcome, stats) ?: return ""
+            val file = android.util.AtomicFile(File(context.cacheDir, "nxrt-last-comparison"))
+            val previous = try { scope.previous(file.readFully()) } catch (_: java.io.IOException) { null }
+            val stream = file.startWrite()
+            try {
+                stream.write(record)
+                file.finishWrite(stream)
+            } catch (error: java.io.IOException) {
+                file.failWrite(stream)
+                throw error
+            }
+            when (previous) {
+                ValidationScope.Outcome.Agreed -> "\nPrevious comparison · final outputs agreed"
+                ValidationScope.Outcome.Differed -> "\nPrevious comparison · final outputs differed"
+                null -> "\nNo matching previous comparison"
+            }
+        } catch (_: java.io.IOException) { "" }
+    }
+}
 
 // Identify only pinned public models. Never export a digest of user content.
 private data class Replay(val recipe: String, val maxLoadBytes: Long)
@@ -576,7 +629,7 @@ internal fun Models(lifecycle: Lifecycle) {
                         if (mode == Inspection.Compare) candidate = outputs
                     }
                 }
-                Pair(text, last?.let {
+                val measurement = last?.let {
                     val after = conditions(context, host)
                     val reference = candidate?.let { final ->
                         session.close()
@@ -586,10 +639,17 @@ internal fun Models(lifecycle: Lifecycle) {
                     val replay = if (reference != null && inputs.isEmpty() && sizes.isEmpty() && attachment == null &&
                         requested in listOf("Automatic", "CPU only")) replayFor(File(path), graphLimit, tensors, names)
                         else null
-                    Measurement(requested, reference, it, samples, checkNotNull(before), after,
+                    checkNotNull(before)
+                    if (replay != null && reference != null &&
+                        before.assessment(listOf(after, reference.before, reference.after)) == "matched") {
+                        ensureActive()
+                        text += ValidationHistory.compare(context, replay, evidence, it, before, reference.agrees)
+                    }
+                    Measurement(requested, reference, it, samples, before, after,
                         RunMemory(checkNotNull(baseline), checkNotNull(loaded), checkNotNull(memorySamples)),
                         replay)
-                })
+                }
+                Pair(text, measurement)
             }
         }
         result = text

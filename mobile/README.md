@@ -37,7 +37,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
 | [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Verify [HubAccess](#authenticated-hub-access) with real gated accounts and server-side revocation. On phones test process loss and space reclamation after the last lease. |
-| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
+| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Extend [local comparison history](#local-comparison-history) to accelerators with reliable driver and option identities. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
 | [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify additional public replay recipes beyond MNIST. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
@@ -1012,6 +1012,31 @@ reads Mach task info and Android reads VmRSS and VmHWM from /proc/self/status.
 The largest post-run sample can miss temporary allocations. These values
 cannot isolate model memory or determine GPU use. Sampling happens outside
 native timings and may affect subsequent runs. Normal runs skip sampling.
+
+### Local comparison history
+
+Repeat **Compare 5 runs with CPU** under the same conditions to see the previous
+final-output comparison alongside the current run. Playground keeps one 32-byte
+record in the app cache, only for the two pinned zero-input replay recipes below,
+with CPU execution and matching host samples. Another eligible comparison replaces
+it. Edited inputs, attachments, missing thermal data and accelerator runs skip
+history. The result stays out of shared diagnostics. A match never grants
+admission, skips execution or upgrades a model to Verified.
+
+Swift and Kotlin hosts can use `ValidationScope` independently of Playground.
+
+1. Start from a fresh session preparation report. Supply immutable identities for
+   the complete artifact set, adapters, workflow, concrete workload (inputs,
+   shapes, context and outputs), precision, runtime build, hardware, OS build,
+   driver, provider options, budget and comparison procedure. Explicitly identify
+   inapplicable fields such as no adapters. Skip history for unknown identities.
+   The scope includes runtime version, requested policy and ordered placement
+   regions. Fallback, mixed and incomplete plans are ineligible.
+2. Call `previous` with private cached bytes. Changes to any field, corruption
+   and missing records are cache misses. These bytes cannot authenticate a report.
+3. After completing the check, call `record` with its outcome and that run's
+   diagnostics. Atomically replace the local record on success. The host owns
+   validation and must pair the correct session, outputs and reference.
 
 ### Standalone Lab replay
 

@@ -299,3 +299,49 @@ func cancelledConstructionReleasesBeforeThrowing() async throws {
   #expect(payload.inputs[5].unknown == .rank)
   #expect(try signature.tensorPayload(includeInitializers: true).inputs.first?.bytes == 4)
 }
+
+@Test func validationRequiresAnExactScope() async throws {
+  let session = try await Session.load(fixture, diagnostics: true)
+  let report = try await session.preparationReport()
+  let fields = ["artifact", "none", "graph", "zeros/1x4", "float32", "build", "device", "os",
+                "cpu", "default", "limit/2", "reference"]
+  func scope(_ values: [String], _ prepared: PreparationReport) -> ValidationScope? {
+    ValidationScope(prepared, artifact: values[0], adapter: values[1], workflow: values[2],
+                    workload: values[3], precision: values[4], runtimeBuild: values[5],
+                    hardware: values[6], osBuild: values[7], driver: values[8],
+                    providerOptions: values[9], budget: values[10], check: values[11])
+  }
+  let original = try #require(scope(fields, report))
+  let before = try await session.diagnostics()
+  #expect(original.record(.agreed, diagnostics: before) == nil)
+  let output = try await session.run(["X": input], outputs: ["Y"])
+  let y = try #require(output["Y"])
+  try #require(y.floats() == [0, 0, 2, 3])
+  let stats = try await session.diagnostics()
+  await session.close()
+  let record = try #require(original.record(.agreed, diagnostics: stats))
+  #expect(record.count == 32)
+  let next = try await Session.load(fixture)
+  let prepared = try await next.preparationReport()
+  await next.close()
+  #expect(scope(fields, prepared)?.previous(record) == .agreed)
+  let mismatch = try #require(original.record(.differed, diagnostics: stats))
+  #expect(original.previous(mismatch) == .differed)
+  #expect(original.previous(Data(record.dropLast())) == nil)
+  #expect(original.previous(Data(repeating: 0, count: 32)) == nil)
+  for i in fields.indices {
+    var changed = fields
+    changed[i] += "2"
+    #expect(scope(changed, prepared)?.previous(record) == nil)
+    changed[i] = ""
+    #expect(scope(changed, prepared) == nil)
+  }
+  let strict = try await Session.load(fixture, placement: .require(.cpu))
+  let requested = try await strict.preparationReport()
+  await strict.close()
+  #expect(scope(fields, requested)?.previous(record) == nil)
+  let fallback = try await Session.load(fixture, placement: .prefer(.qnn))
+  let partial = try await fallback.preparationReport()
+  await fallback.close()
+  #expect(scope(fields, partial) == nil)
+}
