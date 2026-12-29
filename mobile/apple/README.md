@@ -262,14 +262,23 @@ await model.close()
 The session rejects missing libraries and plans with any non-Drift regions.
 The provider name should be `ml_drift`. Host tensor ports can still display
 `cpu:0`. Transfer costs and device performance need measurement on real
-hardware. To run the packaged Add smoke test with a clean simulator, use
+hardware. To run the packaged Add UI test and the hosted attention test with a
+clean simulator, use
 
 ```sh
 xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
   -destination "platform=iOS Simulator,id=$UDID" NXRT_DRIFT_METAL=YES \
-  'OTHER_SWIFT_FLAGS=$(inherited) -DTEST_DRIFT_METAL' \
+  -only-testing:DriftTests \
   -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test
 ```
+
+The build setting also selects the test expectations. Omit it to test
+that the strict Metal request fails without the framework. Both builds run
+the [shared causal GQA graph](../native/tests/attention.onnx.textproto) on
+CPU. With Metal enabled, the test feeds each provider its own returned K/V
+tensors for three rounds (past lengths 3, 5 and 7) and compares all FP32
+outputs with absolute tolerance 1e-5. This exercises explicit tensor handoff.
+Opaque state storage and device residency require separate tests.
 
 ## Apple provider checks
 
