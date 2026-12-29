@@ -2206,14 +2206,23 @@ This also works when the Host budget cannot fund another fork.
 ```rust,ignore
 let mut trial = program.fork_for_promotion(&state)?;
 program.run_tensors(&mut trial, inputs)?;
-let selected = trial.into_checkpoint()?;
-program.promote_checkpoint(&mut state, selected)?;
+// This caller deliberately discards a refused candidate.
+use nxrt_engine::managed::WorkflowMoveError;
+let selected = trial.into_checkpoint().map_err(WorkflowMoveError::into_error)?;
+program.promote_checkpoint(&mut state, selected)
+    .map_err(WorkflowMoveError::into_error)?;
 ```
 
 To keep exploring past a possible winner, take `program.checkpoint(&trial)?`
-at that turn instead. Both paths require branch permission. Selection consumes
-the checkpoint even on refusal and changes the parent only on success. It
-moves the entire saved worker without copying carries, replaying graphs or
+at that turn instead. Both paths require branch permission. A refused move
+returns the original worker or checkpoint through `refusal.into_parts()`.
+The parent stays unchanged. The saved parent stamp cannot be refreshed
+by retrying. To [continue independently](../genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
+without a fork, consume the checkpoint with `into_independent_state()`.
+Both checkpoint constructors isolate the saved worker's incarnation.
+An independent run also clears its parent edge and starts a fresh lineage.
+
+Successful promotion moves the saved worker without copying carries, replaying graphs or
 moving slot payloads between devices. The next turn can reuse a device bank
 only if every slot identity matches. Otherwise it seeds from the selected
 Host values. Pinning a turn does not reserve a bank.

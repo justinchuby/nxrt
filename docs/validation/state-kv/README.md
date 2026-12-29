@@ -640,6 +640,14 @@ Check the next grant, LSTM state, pending draw, RNG and both KV histories.
 Release the intermediate owner on a round trip before publishing and
 reject promotion under the old lineage.
 
+[Refused workflow moves](../../genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
+must return the original committed worker on denied capture and the exact
+checkpoint on failed promotion. Retry against an unchanged direct parent.
+Advance a competing parent to the same turn with different draws. Refuse
+stale selection twice, consume the checkpoint under exhausted Host headroom
+and compare both continuations. Check page counts, store traffic, old
+children and replay rights for both capture paths.
+
 [Independent checkpoint forks](../../genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker)
 must work after the source closes or exhausts its Host budget. Verify
 that only the saved candidate can replace its parent. Compare canonical

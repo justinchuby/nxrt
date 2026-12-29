@@ -1100,8 +1100,9 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
 
 Use this for a tensor workflow when several requests start from the same
 completed turn. Capture it once with `let saved = source.checkpoint(&state)?;`.
-If you are finished with that writer, `let saved = state.into_checkpoint()?;`
-moves it into the checkpoint and avoids allocating a worker for capture.
+If you are finished with that writer, `state.into_checkpoint()` moves it
+into the checkpoint and avoids allocating a worker for capture.
+[Handle refusal](#keep-a-candidate-when-promotion-fails) to recover the writer.
 
 ```text
 one saved turn ──┬── same workflow ──────► independent branch A
@@ -1163,6 +1164,80 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=resumed_attempt_publishes_only_the_selected_owner \
   --test_output=all --nocache_test_results
 ```
+
+### Keep a candidate when promotion fails
+
+Suppose you scored a candidate, but its parent accepted another turn while
+you were deciding. Overwriting that parent would lose work. Retain the
+candidate so you can still use its result on a separate branch.
+
+Start with `let mut trial = program.fork_for_promotion(&parent)?;` and run
+the candidate with `program.run_tensors(&mut trial, inputs)?`. The example
+below gives the worker back to the application on either refusal. Call it
+with `select(&program, &mut parent, trial, |worker| pending.push(worker))`
+where `pending` is your own list of workers to revisit.
+
+```rust
+use nxrt_engine::managed::{ManagedWorkflow, ManagedWorkflowState};
+
+pub fn select(
+    program: &ManagedWorkflow,
+    parent: &mut ManagedWorkflowState,
+    trial: ManagedWorkflowState,
+    keep: impl FnOnce(ManagedWorkflowState),
+) -> anyhow::Result<()> {
+    let saved = match trial.into_checkpoint() {
+        Ok(saved) => saved,
+        Err(refusal) => {
+            let (original, cause) = refusal.into_parts();
+            keep(original);
+            return Err(cause);
+        }
+    };
+    if let Err(refusal) = program.promote_checkpoint(parent, saved) {
+        let (saved, cause) = refusal.into_parts();
+        keep(saved.into_independent_state());
+        return Err(cause);
+    }
+    Ok(())
+}
+```
+
+Choose the recovery policy before consuming the returned checkpoint.
+
+- **Wrong destination.** Keep `saved` itself to retry with the correct
+  program and direct parent. Its original version check still applies.
+- **Parent advanced.** The example consumes `saved` and reuses the worker
+  on the original program. Its KV, tensor carries, RNG and output cursors
+  stay together. This needs no new worker grant. The next turn still needs
+  its usual execution budget. The independent run loses its old promotion
+  and replay rights. Its former children cannot replace it either.
+- **Keep the checkpoint too.** Use [a checkpoint fork](#fork-a-saved-turn-without-the-source-worker).
+  This may fail if there is no room for a second worker.
+
+Both move APIs return `WorkflowMoveError<T>` on refusal. The error keeps
+the original object and its grants alive on the owner thread. Extract it
+before forwarding the diagnostic to another thread. To deliberately drop
+it and propagate only the cause, use
+`.map_err(WorkflowMoveError::into_error)?` with
+`nxrt_engine::managed::WorkflowMoveError` in scope.
+
+Run the [CPU checks](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+without a model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=refused_checkpoint_ --test_arg=managed_workflow_refuses_ambiguous \
+  --test_arg=checkpoint_promotion_rejects --test_arg=checkpoint_forks_outlive \
+  --test_arg=promote_earlier_mixed --test_arg=fixed_checkpoint_selection \
+  --test_output=all --nocache_test_results
+```
+
+Expect seven passes. Under exhausted Host headroom a separate fork fails.
+Taking over the saved worker leaves page counts and store traffic unchanged.
+After releasing the pressure, both branches produce the expected next draw
+and KV values.
 
 ### Compare storage before moving a tensor workflow
 

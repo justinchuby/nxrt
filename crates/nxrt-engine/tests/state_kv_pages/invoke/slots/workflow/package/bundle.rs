@@ -1,5 +1,6 @@
 //! One stochastic recurrence through named calls, slots and packaged execution.
 use super::*;
+use nxrt_engine::managed::WorkflowMoveError;
 use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
 use nxrt_session::state::{BundleOwner, FixedPoolAllocation, SlotRecovery};
 
@@ -1057,7 +1058,9 @@ fn fixed_checkpoint_selection_reuses_only_the_exact_device_pair() -> anyhow::Res
             p.run_tensors(&mut trial, feeds()?)?;
             pin
         } else {
-            trial.into_checkpoint()?
+            trial
+                .into_checkpoint()
+                .map_err(WorkflowMoveError::into_error)?
         };
         let traffic = || {
             [
@@ -1068,7 +1071,8 @@ fn fixed_checkpoint_selection_reuses_only_the_exact_device_pair() -> anyhow::Res
             ]
         };
         let before = traffic();
-        p.promote_checkpoint(&mut parent, selected)?;
+        p.promote_checkpoint(&mut parent, selected)
+            .map_err(WorkflowMoveError::into_error)?;
         assert_eq!(parent.turn(), 1);
         assert_eq!(traffic(), before);
         let output = p.run_tensors(&mut parent, feeds()?)?;
