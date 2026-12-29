@@ -10,15 +10,12 @@ pub(super) fn axis(n: &Node, rank: usize) -> Result<usize> {
 
 // Resolve ONNX axes once for spatial padding, video patches and mask packing.
 // MIL orders each before/after pair together, unlike ONNX.
-fn padding<const N: usize>(g: &Source, n: &Node) -> Result<([usize; N], ane::PadFillMode, f32)> {
-    let spec =
-        nxrt_ir::pad::Parameters::parse(n, g.effective_opset(n).ok_or("missing Pad opset")?)?;
-    let shape = dims(g, input(n, 0)?)?;
-    let mode = match spec.mode {
-        nxrt_ir::pad::Mode::Constant => ane::PadFillMode::Constant,
-        nxrt_ir::pad::Mode::Edge => ane::PadFillMode::Replicate,
-        _ => return Err("Pad requires constant or edge mode".into()),
-    };
+pub(super) fn padding_plan(
+    g: &Source,
+    n: &Node,
+    spec: &nxrt_ir::pad::Parameters,
+    shape: &[usize],
+) -> Result<Vec<nxrt_ir::pad::PackedAxis>> {
     let vector = |slot| -> Result<Vec<i64>> {
         let v = input(n, slot)?;
         if dims(g, v)?.len() != 1 {
@@ -39,15 +36,28 @@ fn padding<const N: usize>(g: &Source, n: &Node) -> Result<([usize; N], ane::Pad
     };
     let pads = vector(1)?;
     let axes = spec.axes_input.then(|| vector(3)).transpose()?;
-    let plan = spec.plan(&shape, Some(&pads), axes.as_deref())?;
+    let plan = spec.plan(shape, Some(&pads), axes.as_deref())?;
+    if pads.iter().any(|&v| !(0..=i32::MAX as i64).contains(&v)) {
+        return Err("Pad requires nonnegative INT32 widths".into());
+    }
+    Ok(plan)
+}
+
+fn padding<const N: usize>(g: &Source, n: &Node) -> Result<([usize; N], ane::PadFillMode, f32)> {
+    let spec =
+        nxrt_ir::pad::Parameters::parse(n, g.effective_opset(n).ok_or("missing Pad opset")?)?;
+    let shape = dims(g, input(n, 0)?)?;
+    let mode = match spec.mode {
+        nxrt_ir::pad::Mode::Constant => ane::PadFillMode::Constant,
+        nxrt_ir::pad::Mode::Edge => ane::PadFillMode::Replicate,
+        _ => return Err("Pad requires constant or edge mode".into()),
+    };
+    let plan = padding_plan(g, n, &spec, &shape)?;
     let fill = if spec.value_input {
         scalar_float(g, input(n, 2)?)?
     } else {
         0.
     };
-    if pads.iter().any(|&v| !(0..=i32::MAX as i64).contains(&v)) {
-        return Err("Pad requires nonnegative INT32 widths".into());
-    }
     if !plan
         .iter()
         .map(|a| a.output)
