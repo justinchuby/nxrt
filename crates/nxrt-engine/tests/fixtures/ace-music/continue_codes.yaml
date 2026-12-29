@@ -349,6 +349,8 @@ pipeline:
                     indices: [0]
                   scope: session
                   release_boundary: session
+            recovery:
+              branch_access: allowed
     steps:
     - kind: invoke
       component: condition

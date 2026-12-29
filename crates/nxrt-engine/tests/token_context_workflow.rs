@@ -1933,6 +1933,20 @@ fn branch_denial_on_a_recovery_dependency_refuses_the_whole_session() -> anyhow:
     let mut engine = Engine::from_dir(&root, EngineConfig::default())?;
     let parent = engine.create_session()?;
     engine.run_pipeline_retained(request(QWEN_REDUCED, &parent.to_string(), &[5, 7], 0)?)?;
+    let checkpoint = engine.checkpoint_workflow_session(&parent.to_string())?;
+    let sibling = engine.create_session()?;
+    let unchanged = engine.session_version(sibling)?;
+    let denied = engine
+        .restore_workflow_session_checkpoint(&sibling.to_string(), &checkpoint)
+        .unwrap_err();
+    assert!(
+        format!("{denied:#}").contains("branch_access"),
+        "{denied:#}"
+    );
+    assert_eq!(engine.session_version(sibling)?, unchanged);
+    for _ in 0..2 {
+        engine.restore_workflow_session_checkpoint(&parent.to_string(), &checkpoint)?;
+    }
     let portable = engine
         .check_session_branch_policy(parent)
         .expect_err("a complete checkpoint cannot grant branch access to a denied dependency");

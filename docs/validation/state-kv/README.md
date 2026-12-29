@@ -415,6 +415,14 @@ the tensor extent. Export after restoring an earlier conversation and verify
 the destination's history and position. A refused checkpoint import must
 release the worker's payload reference before replying to the caller.
 
+[Local workflow checkpoints](../../../crates/nxrt-engine/tests/workflow_session_continuation.rs)
+compare the complete file bytes before and after an in-memory restore, then
+continue a seeded component stream across owners. One draw can coincide
+even when the RNG advanced too far. Exhaust Host capacity and retry the same
+cut after checking both the version and bytes. Repeat a committed and empty
+restore on contiguous and paged opaque slots. Check denied dependencies,
+unchanged advisory counters and a second music take with a new draw offset.
+
 [Versioned forks and checkpoints](../../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
 use Native decoder and workflow owners with colliding local IDs. Reject
 foreign versions and equal-length edits, then compare both a local fork

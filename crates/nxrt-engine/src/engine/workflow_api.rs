@@ -22,6 +22,13 @@ use crate::pipeline::{
     WorkflowPerformanceDiagnostic, WorkflowRuntime,
 };
 
+// Raw workflow names are arbitrary strings. Only canonical Engine owner
+// keys address the accompanying generated-token counter.
+fn workflow_owner_id(name: &str) -> Option<crate::SessionId> {
+    let id = name.parse::<crate::SessionId>().ok()?;
+    (id.to_string() == name).then_some(id)
+}
+
 impl Engine {
     fn take_native_pipeline_request_inputs(
         &self,
@@ -571,13 +578,11 @@ impl Engine {
                 .unwrap_or(&self.speculative_mode),
             false,
         )?;
-        // Raw names share the interpreter namespace with Engine sessions.
-        // Only the exact spelling minted by create_session owns the cursor.
-        // Numeric aliases such as "01" and "+1" have independent state.
-        let owner = request.session_id.as_deref().and_then(|name| {
-            let id = name.parse::<crate::config::SessionId>().ok()?;
-            (self.workflow_sessions.contains_key(&id) && id.to_string() == name).then_some(id)
-        });
+        let owner = request
+            .session_id
+            .as_deref()
+            .and_then(workflow_owner_id)
+            .filter(|id| self.workflow_sessions.contains_key(id));
         let scheduler_session_id = owner.unwrap_or_else(|| self.workflow_session_ids.mint());
         let request = self.apply_interpreted_context_limit(self.workflow_runtime(), request)?;
         let (budget_cap, max_new_tokens) =
@@ -844,14 +849,25 @@ impl Engine {
         WorkflowRuntime::adapter_cache_max_entries(&self.workflow)
     }
 
-    /// Restore a workflow session checkpoint.
+    /// Restore a complete local workflow cut, including its generated-token
+    /// count when the target is an Engine-managed session.
     pub fn restore_workflow_session_checkpoint(
         &mut self,
         session_id: &str,
         checkpoint: &crate::pipeline::WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
-        self.workflow_runtime_mut()
-            .restore_session_checkpoint(session_id, checkpoint)
+        anyhow::ensure!(
+            !self.holds_decode_core(),
+            "a workflow checkpoint cannot restore a Native decoder session, use restore_native_session_checkpoint"
+        );
+        let count =
+            workflow_owner_id(session_id).and_then(|id| self.workflow_sessions.get_mut(&id));
+        self.workflow
+            .restore_session_checkpoint(session_id, checkpoint)?;
+        if let Some(count) = count {
+            *count = checkpoint.counted_tokens;
+        }
+        Ok(())
     }
 
     /// Release state created with PipelineGenerateRequest::with_session_id.
@@ -865,7 +881,17 @@ impl Engine {
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::pipeline::WorkflowSessionCheckpoint> {
-        self.workflow_runtime().checkpoint_session(session_id)
+        anyhow::ensure!(
+            !self.holds_decode_core(),
+            "a workflow checkpoint cannot capture a Native decoder session, use checkpoint_native_session"
+        );
+        let mut cut = self.workflow_runtime().checkpoint_session(session_id)?;
+        if let Some(count) =
+            workflow_owner_id(session_id).and_then(|id| self.workflow_sessions.get(&id))
+        {
+            cut.counted_tokens = *count;
+        }
+        Ok(cut)
     }
 
     /// Rewind a Native workflow's replayed decoder history while retaining

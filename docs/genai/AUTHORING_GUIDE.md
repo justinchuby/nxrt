@@ -602,7 +602,10 @@ let alternate = engine.run_generation_outputs(turn("alternate", 20, 7)?)?;
 The optional `draw_offset` rotates the exported random draws for this turn.
 It defaults to zero. Reuse the offset on later turns to keep that rotation.
 Checkpoints include the next token, cursor, score and hybrid LM state.
-Restore on the same engine. The caller owns checkpoint lifetime and lookup.
+Restore on the same worker. To branch a take under a new name, authorize
+`recovery.branch_access: allowed` on every participating group and its
+dependencies. The `continue_codes` publisher opts in by default and preserves
+explicit restrictions. The caller owns checkpoint lifetime and lookup.
 This workflow caches music codes and LM state only. Render a completed row
 separately to obtain audio.
 

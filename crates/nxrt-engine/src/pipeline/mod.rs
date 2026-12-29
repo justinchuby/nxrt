@@ -568,12 +568,13 @@ mod dflash_constructor_admission_tests {
     }
 }
 
-/// Semantic cells only; complete Engine/kernel state uses the session snapshot participant.
+/// A reusable, worker-local cut of the committed workflow participants.
+/// The session version is always issued by the destination on restore.
 pub struct WorkflowSessionCheckpoint {
-    semantic_state: Vec<(String, WorkflowStateValue)>,
-    plan: Arc<runtime_state::WorkflowPlan>,
-    encoder_epoch: Option<Arc<()>>,
-    _metadata: Arc<committed_state::WorkflowSnapshotFunding>,
+    snapshot: WorkflowSessionSnapshot,
+    worker: std::rc::Rc<()>,
+    origin: Arc<()>,
+    pub(crate) counted_tokens: usize,
 }
 
 use committed_state::CommittedWorkflowSessionState;
@@ -2257,14 +2258,6 @@ impl WorkflowRuntime {
         self.worker.session_leases.borrow().contains(session_id)
     }
 
-    fn require_tensor_checkpoint(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.backend.managed.is_none(),
-            "tensor checkpoints cannot capture or restore opaque slots, use Engine::prepare_session_fork or ManagedWorkflow::fork for in-memory branches"
-        );
-        Ok(())
-    }
-
     fn capture_committed_maps(
         &self,
         session_id: &str,
@@ -2278,107 +2271,30 @@ impl WorkflowRuntime {
         let state_map = self.worker.session_state.borrow();
         let effect_map = self.worker.session_effects.borrow();
         let output_map = self.worker.session_outputs.borrow();
-        let cells = state_plan
-            .session_cells()
-            .filter(|(_, cell)| {
-                cell.transaction.required
-                    && state_map.get_cell(session_id, &cell.identity.0).is_some()
-            })
-            .count();
-        let effects_count = effect_map
-            .iter()
-            .filter(|((owner, _), _)| owner == session_id)
-            .count();
-        let outputs_count = output_map
-            .iter()
-            .filter(|((owner, _, _), _)| owner == session_id)
-            .count();
-        let mut names = 0u64;
-        let mut add_name = |name: &str| -> anyhow::Result<()> {
-            names = names
-                .checked_add(u64::try_from(name.len())?)
-                .context("workflow capture name inventory overflows")?;
-            Ok(())
-        };
-        for (_, cell) in state_plan
-            .session_cells()
-            .filter(|(_, cell)| cell.transaction.required)
-        {
-            if state_map.get_cell(session_id, &cell.identity.0).is_some() {
-                add_name(&cell.identity.0)?;
-            }
-        }
-        for ((owner, name), _) in effect_map.iter() {
-            if owner == session_id {
-                add_name(name)?;
-            }
-        }
-        for ((owner, name, stream), _) in output_map.iter() {
-            if owner == session_id {
-                add_name(name)?;
-                add_name(&stream.0)?;
-            }
-        }
-        let metadata = scope.reserve_external(
-            CommittedWorkflowSessionState::metadata_bytes(cells, effects_count, outputs_count, names)?,
-            crate::ProcessorAllocationRole::History,
-        ).context("admit complete workflow snapshot entry/name descriptors before copying; release Host headroom")?;
-        let mut semantic_state = Vec::new();
-        semantic_state
-            .try_reserve_exact(cells)
-            .context("reserve admitted workflow snapshot state slots")?;
-        for (_, cell) in state_plan
-            .session_cells()
-            .filter(|(_, cell)| cell.transaction.required)
-        {
-            if let Some(value) = state_map.get_cell(session_id, &cell.identity.0) {
-                semantic_state.push((
-                    session_tables::owned_string(&cell.identity.0)?,
-                    value.try_clone(scope).with_context(|| {
-                        format!("capture governed workflow state '{}'", cell.identity.0)
-                    })?,
-                ));
-            }
-        }
-        let mut effects = Vec::new();
-        effects
-            .try_reserve_exact(effects_count)
-            .context("reserve admitted workflow snapshot effect slots")?;
-        for ((owner, name), cursor) in effect_map.iter() {
-            if owner == session_id {
-                effects.push((session_tables::owned_string(name)?, *cursor));
-            }
-        }
-        let mut outputs = Vec::new();
-        outputs
-            .try_reserve_exact(outputs_count)
-            .context("reserve admitted workflow snapshot output slots")?;
-        for ((owner, name, stream), state) in output_map.iter() {
-            if owner != session_id {
-                continue;
-            }
-            outputs.push((
-                session_tables::owned_string(name)?,
-                OutputStreamId(session_tables::owned_string(&stream.0)?),
-                turn_transaction::CommittedOutputState {
-                    head: state.head,
-                    cursor: state.cursor,
-                    lineage: state.lineage,
-                    closed: state.closed,
-                    payload: state
-                        .payload
-                        .as_ref()
-                        .map(|value| value.try_clone(scope))
-                        .transpose()?,
-                },
-            ));
-        }
-        CommittedWorkflowSessionState::fund_captured(
-            metadata,
-            semantic_state,
-            effects,
-            outputs,
+        CommittedWorkflowSessionState::capture(
+            scope,
             self.session_turn_version(session_id),
+            || {
+                state_plan
+                    .session_cells()
+                    .filter(|(_, cell)| cell.transaction.required)
+                    .filter_map(|(_, cell)| {
+                        let name = cell.identity.0.as_str();
+                        Some((name, state_map.get_cell(session_id, name)?))
+                    })
+            },
+            || {
+                effect_map
+                    .iter()
+                    .filter(|((owner, _), _)| owner == session_id)
+                    .map(|((_, name), cursor)| (name.as_str(), *cursor))
+            },
+            || {
+                output_map
+                    .iter()
+                    .filter(|((owner, _, _), _)| owner == session_id)
+                    .map(|((_, name, stream), value)| (name.as_str(), stream, value))
+            },
         )
     }
 
@@ -3007,187 +2923,6 @@ impl WorkflowRuntime {
         self.reject_candidate_tree_raw_execution("WorkflowRuntime::prepare_workflow_execution")?;
         self.reject_dflash_raw_execution("WorkflowRuntime::prepare_workflow_execution")?;
         WorkflowExecutionPlan::new(self, request)
-    }
-
-    pub fn checkpoint_session(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<WorkflowSessionCheckpoint> {
-        self.require_tensor_checkpoint()?;
-        let encoder_epoch = (self.plan.decode_backend == crate::EngineDecodeBackend::Native
-            && self.has_session_encoder_source())
-            .then(|| {
-                self.require_session_idle(session_id)?;
-                self.worker.session_turn_versions.borrow().get(session_id)
-                    .map(|stamp| Arc::clone(&stamp.incarnation))
-                    .with_context(|| format!("cannot checkpoint hosted encoder session '{session_id}' before admitting a named turn"))
-            })
-            .transpose()?;
-        let scope = &self.worker.session_allocation_scope;
-        let session_state = self.worker.session_state.borrow();
-        let mut cells = self
-            .plan
-            .workflow
-            .state
-            .iter()
-            .filter(|(name, declaration)| {
-                declaration.scope == nxrt_metadata::WorkflowStateScope::Session
-                    && declaration.class == nxrt_metadata::WorkflowStateClass::Semantic
-                    && session_state.get_cell(session_id, name).is_some()
-            });
-        let (count, names) = cells.try_fold((0usize, 0u64), |(count, names), (name, _)| {
-            Ok::<_, anyhow::Error>((
-                count
-                    .checked_add(1)
-                    .context("semantic checkpoint count overflows")?,
-                names
-                    .checked_add(u64::try_from(name.len())?)
-                    .context("semantic checkpoint name inventory overflows")?,
-            ))
-        })?;
-        let mut metadata = scope
-            .reserve_external(
-                CommittedWorkflowSessionState::metadata_bytes_for(
-                    std::mem::size_of::<WorkflowSessionCheckpoint>(),
-                    count,
-                    0,
-                    0,
-                    names,
-                )?,
-                crate::ProcessorAllocationRole::History,
-            )
-            .context(
-                "admit semantic checkpoint descriptors before copying; release Host headroom",
-            )?;
-        let mut semantic_state = Vec::new();
-        semantic_state
-            .try_reserve_exact(count)
-            .context("reserve admitted semantic checkpoint slots")?;
-        for (name, declaration) in &self.plan.workflow.state {
-            if declaration.scope == nxrt_metadata::WorkflowStateScope::Session
-                && declaration.class == nxrt_metadata::WorkflowStateClass::Semantic
-                && let Some(value) = session_state.get_cell(session_id, name)
-            {
-                semantic_state.push((session_tables::owned_string(name)?, value.try_clone(scope)?));
-            }
-        }
-        let actual_names = semantic_state.iter().try_fold(0u64, |bytes, (name, _)| {
-            bytes
-                .checked_add(u64::try_from(name.capacity())?)
-                .context("semantic checkpoint name capacity overflows")
-        })?;
-        let actual = CommittedWorkflowSessionState::metadata_bytes_for(
-            std::mem::size_of::<WorkflowSessionCheckpoint>(),
-            semantic_state.capacity(),
-            0,
-            0,
-            actual_names,
-        )?;
-        anyhow::ensure!(
-            actual <= metadata.bytes(),
-            "semantic checkpoint descriptor capacity exceeds its admission; use exact-capacity storage"
-        );
-        metadata.shrink_to(actual);
-        Ok(WorkflowSessionCheckpoint {
-            semantic_state,
-            plan: Arc::clone(&self.plan),
-            encoder_epoch,
-            _metadata: committed_state::WorkflowSnapshotFunding::captured(metadata),
-        })
-    }
-
-    pub fn restore_session_checkpoint(
-        &mut self,
-        session_id: &str,
-        checkpoint: &WorkflowSessionCheckpoint,
-    ) -> anyhow::Result<()> {
-        self.require_tensor_checkpoint()?;
-        self.require_session_idle(session_id)?;
-        if !self.plan.workflow.manifest.session_input_cells.is_empty()
-            || !checkpoint
-                .plan
-                .workflow
-                .manifest
-                .session_input_cells
-                .is_empty()
-        {
-            anyhow::ensure!(
-                Arc::ptr_eq(&self.plan, &checkpoint.plan),
-                "input-bound workflow checkpoint belongs to a different plan; restore on the original engine"
-            );
-        }
-        let mut encoder_version = None;
-        if self.plan.decode_backend == crate::EngineDecodeBackend::Native
-            && self.has_session_encoder_source()
-        {
-            anyhow::ensure!(
-                Arc::ptr_eq(&self.plan, &checkpoint.plan),
-                "hosted encoder checkpoint belongs to a different workflow plan; restore it on its original workflow"
-            );
-            self.validate_encoder_checkpoint(session_id, &checkpoint.semantic_state)?;
-            let current = self.worker.session_turn_versions.borrow().get(session_id).cloned()
-                .context("hosted encoder checkpoint owner is closed; capture a new checkpoint after admitting a turn")?;
-            anyhow::ensure!(
-                checkpoint
-                    .encoder_epoch
-                    .as_ref()
-                    .is_some_and(|epoch| Arc::ptr_eq(epoch, &current.incarnation)),
-                "hosted encoder checkpoint belongs to a different session or reset epoch; capture a checkpoint in the current epoch"
-            );
-            encoder_version = Some(self.prepare_session_version_advance(session_id, &current)?);
-        }
-        for (cell, _) in &checkpoint.semantic_state {
-            let declaration = self.plan.workflow.state.get(cell).with_context(|| format!("semantic checkpoint cell '{cell}' is absent from this workflow; restore its original declared contract"))?;
-            anyhow::ensure!(
-                declaration.scope == nxrt_metadata::WorkflowStateScope::Session
-                    && declaration.class == nxrt_metadata::WorkflowStateClass::Semantic,
-                "checkpoint cell '{cell}' is not semantic session state in this workflow; restore its original contract"
-            );
-            anyhow::ensure!(
-                checkpoint
-                    .plan
-                    .workflow
-                    .state
-                    .get(cell)
-                    .map(|old| &old.contract)
-                    == Some(&declaration.contract),
-                "semantic checkpoint cell '{cell}' tensor contract differs; restore a matching workflow checkpoint"
-            );
-        }
-        let version = encoder_version
-            .is_none()
-            .then(|| self.prepare_session_replacement_version(session_id))
-            .transpose()?;
-        let scope = &self.worker.session_allocation_scope;
-        let mut staged = session_tables::StagedSessionWrites::new(scope);
-        for (cell, value) in &checkpoint.semantic_state {
-            staged.push(
-                session_tables::PreparedSessionKey::cell(scope, session_id, cell)?,
-                value.try_clone(scope)?,
-            )?;
-        }
-        self.worker
-            .session_state
-            .borrow_mut()
-            .prepare(staged)?
-            .publish_replacing(|(owner, cell), _| {
-                owner != session_id
-                    || !self
-                        .plan
-                        .workflow
-                        .state
-                        .get(cell)
-                        .is_some_and(|declaration| {
-                            declaration.scope == nxrt_metadata::WorkflowStateScope::Session
-                                && declaration.class == nxrt_metadata::WorkflowStateClass::Semantic
-                        })
-            });
-        if let Some(version) = encoder_version {
-            version.commit();
-        } else if let Some(version) = version {
-            version.publish();
-        }
-        Ok(())
     }
 }
 

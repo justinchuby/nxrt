@@ -1735,6 +1735,58 @@ fn workflow_file(engine: &Engine, owner: nxrt_engine::SessionId) -> anyhow::Resu
 }
 
 #[test]
+fn local_checkpoint_retries_after_failed_admission_without_mixing_turns() -> anyhow::Result<()> {
+    use nxrt_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let mut source = portable_component_engine(package.path())?;
+    let owner = source.create_session()?;
+    let name = owner.to_string();
+    let draw = |e: &mut Engine, id| -> anyhow::Result<_> {
+        Ok(e.generate_in_session(id, tokens(&[2, 4, 3], 1))?.token_ids[0])
+    };
+    let expected = native_component_stream_reference(package.path())?;
+    assert_eq!(draw(&mut source, owner)?, expected[0]);
+    let cut = source.checkpoint_workflow_session(&name)?;
+    let original = workflow_file(&source, owner)?;
+    assert_eq!(draw(&mut source, owner)?, expected[1]);
+    let advanced = workflow_file(&source, owner)?;
+    let revision = source.observe_session_revision(owner)?;
+    let version = source.session_version(owner)?;
+    let manager = source.governor().process_memory_manager();
+    let baseline = manager.process_used(Tier::Host);
+    let limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, baseline)?;
+    let denied = source.restore_workflow_session_checkpoint(&name, &cut);
+    manager.set_process_limit(Tier::Host, limit)?;
+    assert!(denied.is_err());
+    assert_eq!(manager.process_used(Tier::Host), baseline);
+    assert_eq!(source.session_version(owner)?, version);
+    assert!(revision.is_current());
+    assert!(workflow_file(&source, owner)? == advanced);
+    let mut peer = portable_component_engine(package.path())?;
+    let other = peer.create_session()?;
+    let empty = peer.session_version(other)?;
+    let foreign = peer
+        .restore_workflow_session_checkpoint(&other.to_string(), &cut)
+        .unwrap_err();
+    assert!(
+        foreign.to_string().contains("different plan"),
+        "{foreign:#}"
+    );
+    assert_eq!(peer.session_version(other)?, empty);
+    let sibling = source.create_session()?;
+    for id in [sibling, owner, owner] {
+        source.restore_workflow_session_checkpoint(&id.to_string(), &cut)?;
+        assert!(workflow_file(&source, id)? == original);
+        for &token in expected.iter().skip(1).take(6) {
+            assert_eq!(draw(&mut source, id)?, token);
+        }
+    }
+    assert!(!revision.is_current());
+    Ok(())
+}
+
+#[test]
 fn workflow_file_uses_the_restored_conversation_position() -> anyhow::Result<()> {
     let package = native_random_component_package()?;
     let mut source = portable_component_engine(package.path())?;
@@ -1742,13 +1794,20 @@ fn workflow_file_uses_the_restored_conversation_position() -> anyhow::Result<()>
     let name = owner.to_string();
     source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
     let saved = source.checkpoint_workflow_session(&name)?;
+    let original = workflow_file(&source, owner)?;
     let history = source.session_conversation(owner)?.unwrap();
-    source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let next = source
+        .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+        .token_ids;
     assert!(source.session_token_count(owner)? > history.len());
     source.restore_workflow_session_checkpoint(&name, &saved)?;
     assert_eq!(source.session_token_count(owner)?, history.len());
 
     let bytes = workflow_file(&source, owner)?;
+    assert!(
+        bytes == original,
+        "checkpoint must restore the complete kernel, effect and output state"
+    );
     let mut destination = portable_component_engine(package.path())?;
     let target = destination.create_session()?;
     destination.restore_workflow_session_state(
@@ -1758,6 +1817,18 @@ fn workflow_file_uses_the_restored_conversation_position() -> anyhow::Result<()>
     )?;
     assert_eq!(destination.session_token_count(target)?, history.len());
     assert_eq!(destination.session_conversation(target)?, Some(history));
+    assert_eq!(
+        destination
+            .generate_in_session(target, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        next
+    );
+    assert_eq!(
+        source
+            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        next
+    );
     Ok(())
 }
 

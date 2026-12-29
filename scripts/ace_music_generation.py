@@ -884,6 +884,9 @@ def _continuation(out_dir, codes):
     }
     condition["inputs"]["frames"] = "request.frames"
     for group in program["serving"]["state_service"]["groups"].values():
+        # The continuation variant supports independent score takes. Preserve
+        # any explicit restriction and the group's recovery dependencies.
+        group.setdefault("recovery", {}).setdefault("branch_access", "allowed")
         for templates in group["binding"]["port_templates"].values():
             for port in templates:
                 port.update(scope="session", release_boundary="session")

@@ -1408,6 +1408,21 @@ class PackageTest(FloatWorkflowTest):
             fixed = pipeline["additional_workflows"]["sample_codes"]
             self.assertEqual(fixed["outputs"]["music_codes"]["contract"]["shape"], [1, "frames"])
 
+    def test_continuation_preserves_explicit_branch_restrictions(self):
+        import yaml
+        from ace_music_generation import _continuation
+        from build_ace_music_package_fixture import DEST
+
+        doc = yaml.safe_load((DEST / "codes.yaml").read_text())
+        workflow = doc["pipeline"]["workflow"]
+        group = workflow["serving"]["state_service"]["groups"]["prelude_conv"]
+        group["recovery"] = {"branch_access": "denied"}
+        with tempfile.TemporaryDirectory() as directory:
+            result = _continuation(Path(directory), workflow)
+        copied = result["serving"]["state_service"]["groups"]["prelude_conv"]
+        self.assertEqual(copied["recovery"]["branch_access"], "denied")
+        self.assertEqual(group["recovery"]["branch_access"], "denied")
+
     def test_variants_use_the_same_graphs_and_transfer_code_rows(self):
         import json
 
@@ -1439,6 +1454,7 @@ class PackageTest(FloatWorkflowTest):
                 workflows[name] = doc["pipeline"]["workflow"]
             continuation = workflows["continue_codes"]
             for group in continuation["serving"]["state_service"]["groups"].values():
+                self.assertEqual(group["recovery"]["branch_access"], "allowed")
                 for templates in group["binding"]["port_templates"].values():
                     for port in templates:
                         self.assertEqual(port["scope"], "session")

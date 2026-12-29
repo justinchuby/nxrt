@@ -294,7 +294,7 @@ impl Engine {
             self.check_native_branch_policy()
         } else {
             self.check_workflow_branch_kind(source)?;
-            check_workflow_branch_groups(&self.workflow, None)
+            self.workflow.require_checkpoint_branch_access()
         }
     }
 
@@ -525,6 +525,12 @@ fn workflow_fork_participants(
         (left.kind, left.name.as_str()).cmp(&(right.kind, right.name.as_str()))
     });
     Ok(participants)
+}
+
+impl crate::pipeline::WorkflowRuntime {
+    pub(crate) fn require_checkpoint_branch_access(&self) -> Result<(), SessionForkError> {
+        check_workflow_branch_groups(self, None)
+    }
 }
 
 // Export and restore need the closure check without building a second

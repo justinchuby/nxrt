@@ -677,6 +677,9 @@ graph {
         let scope = ProcessorAllocationScope::standalone(1024 * 1024);
         let mut set = load(&path, scope.clone())?;
         assert!(set.has_semantic_execution_state()?);
+        set.semantic_owners.enabled = false;
+        assert!(set.capture_fork_snapshot("stateful").is_err());
+        set.semantic_owners.enabled = true;
         set.semantic_owners.active = Some("physical-owner".into());
         let first = draw(&mut set)?;
         let saved = set.capture_execution_state()?;

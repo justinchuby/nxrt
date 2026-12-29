@@ -10,15 +10,6 @@ pub(super) struct WorkflowSnapshotFunding {
     _fresh: crate::ProcessorExternalAdmission,
 }
 
-impl WorkflowSnapshotFunding {
-    pub(super) fn captured(fresh: crate::ProcessorExternalAdmission) -> Arc<Self> {
-        Arc::new(Self {
-            _raw: None,
-            _fresh: fresh,
-        })
-    }
-}
-
 pub(crate) struct CommittedWorkflowSessionState {
     pub(super) semantic_state: Vec<(String, super::WorkflowStateValue)>,
     pub(super) effects: Vec<(String, u64)>,
@@ -33,16 +24,8 @@ impl CommittedWorkflowSessionState {
         outputs: usize,
         names: u64,
     ) -> anyhow::Result<u64> {
-        Self::metadata_bytes_for(std::mem::size_of::<Self>(), cells, effects, outputs, names)
-    }
-    pub(super) fn metadata_bytes_for(
-        wrapper: usize,
-        cells: usize,
-        effects: usize,
-        outputs: usize,
-        names: u64,
-    ) -> anyhow::Result<u64> {
         use anyhow::Context;
+        let wrapper = std::mem::size_of::<Self>();
         let header = (2 * std::mem::size_of::<usize>())
             .checked_next_multiple_of(std::mem::align_of::<WorkflowSnapshotFunding>())
             .context("workflow snapshot funding Arc header alignment overflows")?;
@@ -69,6 +52,115 @@ impl CommittedWorkflowSessionState {
             .checked_add(names)
             .context("workflow snapshot name capacity overflows")
     }
+    /// Iterate borrowed live tables or a retained checkpoint twice. Admit
+    /// all descriptors before cloning the first value into the new owner.
+    pub(super) fn capture<'a, C, E, O>(
+        scope: &crate::ProcessorAllocationScope,
+        turn_version: u64,
+        cells: impl Fn() -> C,
+        effects: impl Fn() -> E,
+        outputs: impl Fn() -> O,
+    ) -> anyhow::Result<Self>
+    where
+        C: Iterator<Item = (&'a str, &'a super::WorkflowStateValue)>,
+        E: Iterator<Item = (&'a str, u64)>,
+        O: Iterator<Item = (&'a str, &'a OutputStreamId, &'a CommittedOutputState)>,
+    {
+        use super::session_tables::owned_string;
+        use anyhow::Context;
+        let mut names = 0u64;
+        let mut count = |name: &str| -> anyhow::Result<()> {
+            names = names
+                .checked_add(u64::try_from(name.len())?)
+                .context("workflow capture name inventory overflows")?;
+            Ok(())
+        };
+        let (mut cell_count, mut effect_count, mut output_count) = (0, 0, 0);
+        for (name, _) in cells() {
+            count(name)?;
+            cell_count += 1;
+        }
+        for (name, _) in effects() {
+            count(name)?;
+            effect_count += 1;
+        }
+        for (name, stream, _) in outputs() {
+            count(name)?;
+            count(&stream.0)?;
+            output_count += 1;
+        }
+        let metadata = scope.reserve_external(
+            Self::metadata_bytes(cell_count, effect_count, output_count, names)?,
+            crate::ProcessorAllocationRole::History,
+        ).context("admit complete workflow snapshot entry/name descriptors before copying, release Host headroom")?;
+        let mut state = Vec::new();
+        state
+            .try_reserve_exact(cell_count)
+            .context("reserve admitted workflow snapshot state slots")?;
+        for (name, value) in cells() {
+            state.push((
+                owned_string(name)?,
+                value
+                    .try_clone(scope)
+                    .with_context(|| format!("capture governed workflow state '{name}'"))?,
+            ));
+        }
+        let mut cursors = Vec::new();
+        cursors
+            .try_reserve_exact(effect_count)
+            .context("reserve admitted workflow snapshot effect slots")?;
+        for (name, cursor) in effects() {
+            cursors.push((owned_string(name)?, cursor));
+        }
+        let mut streams = Vec::new();
+        streams
+            .try_reserve_exact(output_count)
+            .context("reserve admitted workflow snapshot output slots")?;
+        for (name, stream, value) in outputs() {
+            streams.push((
+                owned_string(name)?,
+                OutputStreamId(owned_string(&stream.0)?),
+                CommittedOutputState {
+                    head: value.head,
+                    cursor: value.cursor,
+                    lineage: value.lineage,
+                    closed: value.closed,
+                    payload: value
+                        .payload
+                        .as_ref()
+                        .map(|v| v.try_clone(scope))
+                        .transpose()?,
+                },
+            ));
+        }
+        Self::fund_captured(metadata, state, cursors, streams, turn_version)
+    }
+
+    pub(super) fn try_clone(
+        &self,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
+        Self::capture(
+            scope,
+            self.turn_version,
+            || {
+                self.semantic_state
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value))
+            },
+            || {
+                self.effects
+                    .iter()
+                    .map(|(name, cursor)| (name.as_str(), *cursor))
+            },
+            || {
+                self.outputs
+                    .iter()
+                    .map(|(name, stream, value)| (name.as_str(), stream, value))
+            },
+        )
+    }
+
     pub(super) fn fund_captured(
         mut funding: crate::ProcessorExternalAdmission,
         semantic_state: Vec<(String, super::WorkflowStateValue)>,
@@ -158,6 +250,16 @@ impl CommittedWorkflowSessionState {
         target: &str,
         version: super::PreparedSessionVersionReplacement<'_>,
     ) -> anyhow::Result<()> {
+        self.install_preserving(worker, target, version, |_| false)
+    }
+
+    pub(super) fn install_preserving(
+        self,
+        worker: &WorkerRuntimeState,
+        target: &str,
+        version: super::PreparedSessionVersionReplacement<'_>,
+        preserve_cell: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<()> {
         version.ensure_target(worker, target)?;
         let scope = &worker.session_allocation_scope;
         let mut states = super::session_tables::StagedSessionWrites::new(scope);
@@ -203,7 +305,7 @@ impl CommittedWorkflowSessionState {
         let states = state_map.prepare(states)?;
         let effects = effect_map.prepare(effects)?;
         let outputs = output_map.prepare(outputs)?;
-        states.publish_replacing(|(session, _), _| session != target);
+        states.publish_replacing(|(session, name), _| session != target || preserve_cell(name));
         effects.publish_replacing(|(session, _), _| session != target);
         outputs.publish_replacing(|(session, _, _), _| session != target);
         version.publish();

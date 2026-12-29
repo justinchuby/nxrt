@@ -244,11 +244,25 @@ truncate replayed decoder history while retaining frozen encoder state.
 
 Use `checkpoint_native_session` and `restore_native_session_checkpoint` for a
 supported exact Native boundary on its original live session and reset epoch.
-`checkpoint_workflow_session` and `restore_workflow_session_checkpoint` capture
-and restore declared semantic workflow cells under their own contract; they
-are not generic snapshots of every execution participant. A token position
-does not substitute for either checkpoint, an owner-affine snapshot, or a
-portable state file.
+Use `checkpoint_workflow_session` to retain a committed workflow turn on
+the current worker. `restore_workflow_session_checkpoint` installs its
+semantic cells, effect cursors, output heads and payloads, supported Native
+kernel state (including RNG), managed slots and generated-token count together.
+Local opaque slots share their immutable committed frame. A checkpoint taken
+before the first turn restores the empty frame. Restoring a checkpoint leaves
+advisory values alone and never redelivers an output.
+
+A checkpoint can be used repeatedly. Each successful restore issues a new
+revision and clears any right to promote the restored branch into its parent.
+A different owner or reset incarnation needs branch access for every recovery
+dependency. Managed slots also require permission to pin a branch at capture.
+A frozen encoder stays bound to its source and reset epoch. A missing state
+participant, unsupported speculative driver or insufficient staging capacity
+fails before publication. A raw workflow name only addresses an Engine counter
+when it exactly matches a registered session key.
+
+Use a portable state file or explicit handoff between workers, even when
+they share weights. A token position alone cannot recover an invocation.
 
 The ordinary Native-core frame includes every loaded independent Native MTP,
 Draft or CPU Eagle participant even when the request used explicit speculation
