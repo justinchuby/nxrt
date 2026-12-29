@@ -2520,6 +2520,45 @@ need space. Installation exchanges the worker and slots together, starts
 a fresh lineage and grants no promotion or replay rights from the previous
 worker. A failed import leaves the source runnable at the original turn.
 
+#### When is a move worth it?
+
+A faster worker can lose on a short run. A longer run can amortize the
+same move, provided both copies fit while the current writer is pinned.
+Use `placement` when the caller has comparable estimates for several
+authorized loads of the same checkpoint-enabled program. A normal turn
+performs no search. Keep the current worker if estimates are unavailable.
+
+```rust,ignore
+let mut plan = current.placement(&mut state, budget)?;
+let first = plan.consider("dense", &mut dense, dense_estimate)?;
+let second = plan.consider("bank", &mut bank, bank_estimate)?;
+let forecast = plan.selected();
+let (committed, outputs) = plan.run(inputs, control)?;
+```
+
+`SwitchBudget` gives remaining turns including this one, current time per
+turn, a minimum saving and additional Host headroom with existing pins live.
+`SwitchEstimate` supplies a candidate time per turn, setup cost, effective
+copy rate and additional Host bytes. Include unused capacity, packing,
+private writes and workspace in those additional bytes. The resume plan
+supplies logical copy bytes and peak provisional KV bytes across slots.
+
+```text
+net saving = turns × (current time − candidate time) − setup − ceil(copy time)
+peak extra = copy bytes + KV staging + additional Host bytes
+```
+
+Require a strict gain over the margin and a peak within headroom. Choose
+the largest net saving, keeping the first offer on ties. For example, a
+40 ns gain per turn and a 40 ns copy break even in one turn. At four
+turns even a 56 ns copy leaves 104 ns. These are illustrative inputs.
+
+Use distinct labels and route the next call by the committed label.
+`None` means the incumbent ran this turn. A quote reserves nothing.
+Recheck copy and staging bounds before moving and enforce actual grants
+during execution. Failure leaves the source in charge. Retry explicitly
+from that cut. The caller owns telemetry and isolation policy.
+
 #### Commit the provider change with its first successful turn
 
 When the first forward may exceed the new provider's capacity, keep the

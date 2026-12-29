@@ -273,6 +273,8 @@ CASES = {
         "invoke::slots::workflow::package::transfer::only_an_accepted_handoff_switches_the_writer",
         "invoke::slots::workflow::package::transfer::migration_prices_the_cut_before_staging_the_first_consumer_turn",
         "invoke::slots::workflow::package::mixed::resume_waits_for_a_successful_turn_before_transferring_authority",
+        "invoke::slots::workflow::package::mixed::placement::placement_weighs_the_live_cut_and_commits_only_a_verified_switch",
+        "invoke::slots::workflow::package::mixed::placement::placement_rechecks_staging_before_import",
         "invoke::slots::workflow::package::mixed::resume_paged_package_into_one_contiguous_bank_preserves_the_committed_cut",
         "invoke::slots::workflow::package::mixed::live_resume_shares_a_cut_and_retries_owner_migration",
         "invoke::slots::workflow::package::mixed::mixed_checkpoint_survives_projection_pressure_and_returns_to_rows",
@@ -416,6 +418,7 @@ CASES = {
         "value::reference_owner_tests::invalid_deferred_int64_cannot_expose_a_pointer_even_through_a_window",
     ],
     "nxrt-scheduler-test": [
+        "residency::tests::switching_requires_net_savings_and_peak_headroom",
         "prefill::tests::only_a_finishing_prompt_can_bypass_a_split_turn",
         "prefill::tests::sparse_slots_and_backfills_have_bounded_service_gaps",
         "policy::tests::admission_bounds_bypass_under_continuous_priority_arrivals",

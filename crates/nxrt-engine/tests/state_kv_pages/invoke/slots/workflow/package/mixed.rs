@@ -1,5 +1,7 @@
 //! A fixed carry supplies Q and K. Attention produces the next carry.
 //! Neither single-family executor can own this graph by itself.
+#[path = "mixed/placement.rs"]
+mod placement;
 use super::*;
 use nxrt_ir::state::{
     NativeKvInput, NativeStateGraph, inspect_kv, inspect_native, uses_state_domain,

@@ -623,6 +623,14 @@ forks a session onto a sibling worker before its first request and compares
 both first replies. The existing zero-token tensor workflow must still move
 its populated accumulator and both histories.
 
+The [placement tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
+use synthetic times and a real mixed state transfer. Stay paged at break-even,
+reject insufficient headroom and retry after a denied allocation. Replace
+a one-row import offer with a full pair between planning and execution.
+Reject the extra staging before import. On a successful switch compare
+the output and both histories with dense execution. Keep the old pages
+until the last checkpoint drops.
+
 The [two-program package tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/transfer.rs)
 stage a consumer forward before transferring the writer. Cancel after
 inspection, publish a local prefix without the switch, then switch and
