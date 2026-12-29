@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Build minified standalone apps using local Maven artifacts only for ai.nxrt.
+set -euo pipefail
+cd "$(dirname "$0")"
+repo="$PWD/build/maven"
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+for variant in core hub; do
+    test -s "$repo/ai/nxrt/nxrt-$variant/$version/nxrt-$variant-$version.aar" || {
+        echo "Missing nxrt-$variant $version. Run mobile/android/stage-maven.sh first." >&2
+        exit 1
+    }
+done
+work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cp -R consumer/src consumer/*.kts gradle.properties "$work/"
+mkdir -p "$work/src/main/assets" "$work/src/hub/assets" build/consumer
+cp ../native/relu.onnx.textproto "$work/src/main/assets/"
+cp ../catalog/mnist.json "$work/src/hub/assets/"
+cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/main/kotlin/"
+gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
+for variant in core hub; do
+    apk="build/consumer/$variant.apk"
+    cp "$work/build/outputs/apk/$variant/release/consumer-$variant-release.apk" "$apk"
+    python3 check-artifact.py "$variant" "$repo/ai/nxrt/nxrt-$variant/$version/nxrt-$variant-$version.aar" "$apk"
+    "${ANDROID_HOME:?}/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+    if [[ -n "${ANDROID_SERIAL:-}" ]]; then
+        adb -s "$ANDROID_SERIAL" install -r "$apk"
+        result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w ai.nxrt.consumer/.Check)
+        echo "$result"
+        grep -q 'nxrt=passed' <<<"$result"
+    fi
+done

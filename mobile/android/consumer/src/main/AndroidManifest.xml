@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="NXRT SDK check" android:allowBackup="false" />
+    <instrumentation android:name=".Check" android:targetPackage="ai.nxrt.consumer" />
+</manifest>

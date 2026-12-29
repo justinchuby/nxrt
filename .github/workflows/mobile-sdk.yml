@@ -1,0 +1,64 @@
+name: Mobile SDK consumers
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - mobile/**
+      - crates/nxrt-capi/**
+      - .github/workflows/mobile-sdk.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-sdk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustc -Vv
+          xcodebuild -version
+          mobile/apple/stage-swift.sh
+          mobile/apple/check-swift.sh
+          cd mobile/apple
+          xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
+            -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build
+
+  kotlin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          cache-disabled: true
+      - run: |
+          rustup target add aarch64-linux-android
+          rustc -Vv
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" \
+            "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
+          mobile/android/stage-maven.sh
+          mobile/android/check-maven.sh

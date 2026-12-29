@@ -1,4 +1,5 @@
 plugins {
+    `maven-publish`
     id("com.android.application") version "8.10.1" apply false
     id("org.jetbrains.kotlin.plugin.compose") version "2.2.21" apply false
     id("com.android.library") version "8.10.1"
@@ -36,6 +37,10 @@ android {
             version = "3.22.1"
         }
     }
+    publishing {
+        singleVariant("coreRelease") { withSourcesJar() }
+        singleVariant("hubRelease") { withSourcesJar() }
+    }
     sourceSets["androidTest"].apply {
         java.srcDir("src/check/kotlin")
         assets.srcDir("../native")
@@ -45,4 +50,38 @@ android {
 dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+}
+
+// Stage only into this build's output. No remote repository or credentials.
+val sdkVersion = providers.gradleProperty("nxrtVersion")
+if (sdkVersion.isPresent) {
+    publishing {
+        repositories {
+            maven {
+                name = "staging"
+                url = layout.buildDirectory.dir("maven").get().asFile.toURI()
+            }
+        }
+    }
+    afterEvaluate {
+        listOf("core", "hub").forEach { variant ->
+            publishing.publications.create<MavenPublication>(variant) {
+                groupId = "ai.nxrt"
+                artifactId = "nxrt-$variant"
+                version = sdkVersion.get()
+                from(components["${variant}Release"])
+                pom {
+                    name.set("NXRT Android $variant")
+                    description.set("In-process Native ONNX inference for Android arm64-v8a")
+                    url.set("https://github.com/justinchuby/nxrt")
+                    licenses {
+                        license {
+                            name.set("MIT")
+                            url.set("https://opensource.org/license/mit/")
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
