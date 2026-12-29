@@ -1072,29 +1072,11 @@ pub(super) fn handle_driver_command(
                 if let Some(expected) = expected {
                     engine.require_session_version(id, &expected)?;
                 }
-                let scope = engine.external_host_allocation_scope()?;
-                let prepare = |bytes| CheckpointPayload::new(&scope, limits.storage, bytes);
-                let (payload, archive, revision) = if engine.has_native_decode_session() {
-                    let (payload, revision, scope) =
-                        engine.write_native_session_checkpoint(id, prepare, limits.native)?;
-                    (
-                        payload,
-                        SessionArchive::Native {
-                            limits: limits.native,
-                            scope,
-                        },
-                        revision,
-                    )
-                } else {
-                    let (payload, revision) =
-                        engine.write_workflow_session_checkpoint(id, prepare, limits.workflow)?;
-                    (payload, SessionArchive::Workflow(limits.workflow), revision)
-                };
+                let (transfer, revision) = engine.capture_session_transfer(id, limits)?;
                 let point = SessionRecoveryPoint(Arc::new(SavedSession {
                     registry,
                     client_id,
-                    payload: payload.complete()?,
-                    archive,
+                    transfer,
                     owner: Mutex::new(RecoveryOwner {
                         binding: source.binding().clone(),
                         revision: Some(LiveRevision::on_owner(revision)?),
@@ -1135,30 +1117,20 @@ pub(super) fn handle_driver_command(
                             "cannot transfer a live session across model instances, park it first"
                         ),
                     }
-                    point.0.payload.check_funding(engine)?;
+                    point.0.transfer.check_funding(engine)?;
                 }
-                // The exact source lease serializes retries on a Disk cursor.
-                let mut file = point.0.payload.reader()?;
                 let worker = reservation.worker();
                 let committed = reservation.commit()?;
-                let session = match point.0.archive {
-                    SessionArchive::Native { scope, .. } => engine.create_native_session_for_restore(scope),
-                    SessionArchive::Workflow(_) => {
-                        anyhow::ensure!(!engine.has_native_decode_session(), "workflow checkpoint requires a workflow worker. Choose a matching destination");
-                        engine.create_session()
-                    }
-                }.context("create private session on the destination worker")?;
+                let session = point
+                    .0
+                    .transfer
+                    .create_destination(engine)
+                    .context("create private session on the destination worker")?;
                 let placement = SessionPlacement::new(worker, session, instance);
                 let binding = ModelSessionPlacement::new(source.model().clone(), placement);
                 let publication = (|| {
-                    match point.0.archive {
-                        SessionArchive::Native { limits, .. } => {
-                            engine.restore_native_session_state(session, &mut file, limits)?;
-                        }
-                        SessionArchive::Workflow(limits) => {
-                            engine.restore_workflow_session_state(session, &mut file, limits)?;
-                        }
-                    };
+                    let target = engine.session_version(session)?;
+                    point.0.transfer.restore_at_version(engine, &target)?;
                     let resume = match action {
                         SessionImport::Fork(child) => {
                             // The parent lease spans import and publication.
@@ -1169,14 +1141,7 @@ pub(super) fn handle_driver_command(
                         SessionImport::Move => None,
                         SessionImport::Resume(slot) => Some(slot),
                     };
-                    let revision = match point.0.archive {
-                        SessionArchive::Native { .. } => {
-                            engine.observe_native_session_revision(session)?
-                        }
-                        SessionArchive::Workflow(_) => {
-                            engine.observe_workflow_session_revision(session)?
-                        }
-                    };
+                    let revision = engine.observe_session_revision(session)?;
                     point.0.publish_move(
                         &source,
                         binding,

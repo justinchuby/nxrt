@@ -183,7 +183,10 @@ async fn workflow_reload_keeps_the_failed_binding_leased_after_disconnect() -> a
     };
     let point = save().await?;
     let mut damaged = save().await?;
-    Arc::get_mut(&mut damaged.0).unwrap().payload.truncate(1)?;
+    Arc::get_mut(&mut damaged.0)
+        .unwrap()
+        .transfer
+        .truncate_for_test(1)?;
     fail_owner(&first.engine, worker).await?;
     drop(first);
     runtime.registry.unload("workflow")?;

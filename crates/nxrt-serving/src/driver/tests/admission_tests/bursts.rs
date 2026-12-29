@@ -50,7 +50,10 @@ async fn failed_private_restore_returns_its_slot_before_reply() -> anyhow::Resul
             .await
             .is_err()
     );
-    Arc::get_mut(&mut bad.0).unwrap().payload.truncate(0)?;
+    Arc::get_mut(&mut bad.0)
+        .unwrap()
+        .transfer
+        .truncate_for_test(0)?;
     let failed = driver
         .resume_checkpoint(&bad, WorkerId::PRIMARY)
         .await

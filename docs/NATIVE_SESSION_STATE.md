@@ -452,7 +452,7 @@ consumes the same token without trusting an epoch from the input file.
 An ordinary interpreted Native CPU workflow can opt into the same load policy,
 using its separate `Engine::write_workflow_session_state(session, writer, limits)`
 and `Engine::restore_workflow_session_state(destination, reader, limits)` APIs.
-`WorkflowStateFileSummary.logical_tokens` comes from actual Engine accounting.
+`SessionStateFileSummary.logical_tokens` comes from actual Engine accounting.
 `materialized_tokens` is `None`: a workflow turn count, authored cell size, or
 logical conversation length does not declare a physical cache cursor. This API
 does not enable server slots or change `endpoint_slots`.
@@ -490,8 +490,42 @@ slots under local owners. A paged history can resume on a contiguous
 store. The new head receives a local incarnation even if the old and
 restored token counts match. Failed reads, checksums or reservations
 preserve the previous session. Generation accounting travels separately
-from KV row counts. For a move that closes the source after successful
-restore use `Engine::migrate_workflow_session_state`.
+from KV row counts.
+
+### Moving a committed session between engines
+
+Capture each version while you still own that engine. The source and
+destination may have the same local ID and token count. Only the original
+pair of observations authorizes the move.
+
+```rust,ignore
+let from = source.session_version(source_id)?;
+let to = destination.session_version(destination_id)?;
+// Other work may run here. Keep the original stamps.
+let moved = source.migrate_session_at_version(
+    &from, &mut destination, &to, Default::default(),
+)?;
+let next = destination.session_version(destination_id)?;
+```
+
+The same call moves a Native decoder or a workflow. It checks both owners
+before staging the file. A Native destination must have the same prefix
+cache scope. The source funds the exact encoded length on Host by default.
+Select `SessionTransferStorage::Disk` with an explicit spill budget to
+use a private file. Failure to obtain capacity never selects another tier.
+
+A `SessionVersionConflict` means at least one observation is stale or
+foreign. Reconcile both owners before making a new decision. A refused
+import leaves the source open and the destination unchanged. After a
+successful restore, Engine drops the temporary storage and closes the
+source. A downcastable `SessionRetirementFailure` means the destination
+already committed. Use it and resolve source cleanup separately.
+
+For deferred import, `Engine::capture_session_transfer` returns an immutable
+file and a freshness witness. `SessionTransfer::restore_at_version` checks
+the destination only. The caller owns source fencing, branch permission and
+routing. A Disk file allows one reader at a time and rewinds on retry.
+Use the serving registry below for named worker failover.
 
 ### Register, branch and retire a serving session
 
@@ -583,7 +617,7 @@ A Rust host can protect either a named Native decoder or a portable workflow.
 Enable state files when loading the model. The source worker selects its
 existing file format and applies the corresponding bounds in
 `nxrt_serving::driver::SessionTransferLimits`. The encoder reports its exact length
-before writing. The driver reserves that much capacity against the source
+before writing. Engine reserves that much capacity against the source
 worker's shared ledger and process quota. Ordinary sessions pay for no
 recovery points.
 

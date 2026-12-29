@@ -49,10 +49,10 @@ impl WorkflowStateFileLimits {
         require_supported_platform()
     }
 }
-/// Logical accounting is not a physical KV cursor. Generic workflows do not
+/// Logical accounting is independent of the optional decoder cursor. Generic workflows do not
 /// currently declare a portable materialized-cursor contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkflowStateFileSummary {
+pub struct SessionStateFileSummary {
     pub logical_tokens: usize,
     pub materialized_tokens: Option<usize>,
     pub bytes: u64,
@@ -263,7 +263,7 @@ struct FileContract {
 struct DecodedFile<C = native_component::NativeComponentSnapshot> {
     maps: CommittedWorkflowSessionState,
     components: C,
-    summary: WorkflowStateFileSummary,
+    summary: SessionStateFileSummary,
 }
 
 impl WorkflowRuntime {
@@ -556,7 +556,7 @@ impl WorkflowRuntime {
         writer: impl FnOnce(u64) -> anyhow::Result<W>,
         limits: WorkflowStateFileLimits,
         scope: &ProcessorAllocationScope,
-    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
+    ) -> anyhow::Result<(SessionStateFileSummary, W)> {
         limits.validate()?;
         if let Some(backend) = &self.backend.managed {
             let backend = backend
@@ -607,7 +607,7 @@ impl WorkflowRuntime {
         metadata_bound: u64,
         writer: impl FnOnce(u64) -> anyhow::Result<W>,
         append: impl FnOnce(&mut dyn Write) -> anyhow::Result<()>,
-    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
+    ) -> anyhow::Result<(SessionStateFileSummary, W)> {
         let FileContract { identity, limits } = contract;
         let logical_tokens = manifest.logical_tokens;
         self.validate_file_manifest(&manifest)?;
@@ -691,7 +691,7 @@ impl WorkflowRuntime {
             .write_all(&hash.finalize())
             .context("write workflow file checksum; discard partial output on I/O failure")?;
         Ok((
-            WorkflowStateFileSummary {
+            SessionStateFileSummary {
                 logical_tokens,
                 materialized_tokens: None,
                 bytes: total,
@@ -908,7 +908,7 @@ impl WorkflowRuntime {
                 0,
             )?,
             components,
-            summary: WorkflowStateFileSummary {
+            summary: SessionStateFileSummary {
                 logical_tokens: manifest.logical_tokens,
                 materialized_tokens: None,
                 bytes: total,
@@ -922,7 +922,7 @@ impl WorkflowRuntime {
         reader: &mut impl Read,
         limits: WorkflowStateFileLimits,
         scope: &ProcessorAllocationScope,
-    ) -> anyhow::Result<WorkflowStateFileSummary> {
+    ) -> anyhow::Result<SessionStateFileSummary> {
         anyhow::ensure!(
             !self.session_has_active_turn(target),
             "cannot restore workflow session '{target}' during an active turn; finish or abort it first"

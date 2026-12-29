@@ -589,7 +589,6 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
     };
     source.run_pipeline(turn(from.to_string(), 1.)?)?;
     peer.run_pipeline(turn(target.to_string(), 4.)?)?;
-    let stale = peer.prepare_session_fork(target, peer.session_position(target)?)?;
     let limits = Default::default();
     let mut file = vec![];
     source.write_workflow_session_state(from, &mut file, limits)?;
@@ -605,8 +604,46 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
             .export_workflow_kv(&other.to_string(), "left")
             .is_err()
     );
-    let result = source.migrate_workflow_session_state(from, &mut peer, target, limits)?;
+    let source_version = source.session_version(from)?;
+    let target_version = peer.session_version(target)?;
+    let (cut, live) = source.capture_session_transfer(from, Default::default())?;
+    let old = peer.observe_session_revision(target)?;
+    // Both sessions have zero logical tokens even after another opaque write.
+    peer.run_pipeline(turn(target.to_string(), 3.)?)?;
+    assert!(!old.is_current());
+    let replaced = peer.session_version(target)?;
+    let check = peer.observe_session_revision(target)?;
+    assert!(
+        cut.restore_at_version(&mut peer, &target_version)
+            .unwrap_err()
+            .is::<nxrt_engine::SessionVersionConflict>()
+    );
+    assert!(
+        source
+            .migrate_session_at_version(
+                &source_version,
+                &mut peer,
+                &target_version,
+                Default::default()
+            )
+            .unwrap_err()
+            .is::<nxrt_engine::SessionVersionConflict>()
+    );
+    assert!(live.is_current() && check.is_current());
+    let stale = peer.prepare_session_fork_at_version(target, &replaced)?;
+    drop(cut);
+    let result = source.migrate_session_at_version(
+        &source_version,
+        &mut peer,
+        &replaced,
+        nxrt_engine::SessionTransferLimits {
+            workflow: limits,
+            ..Default::default()
+        },
+    )?;
     assert_eq!(result.logical_tokens, 0);
+    assert!(result.materialized_tokens.is_none());
+    assert!(!live.is_current() && !check.is_current());
     assert!(source.session_position(from).is_err());
     // Both cuts have zero tokens. Only the local incarnation distinguishes them.
     assert!(matches!(

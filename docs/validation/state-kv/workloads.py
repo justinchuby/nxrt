@@ -200,7 +200,6 @@ CASES = {
         "driver::tests::admission_tests::version::workflow_versions_reject_colliding_owners_and_delayed_turns",
         "driver::tests::admission_tests::versioned_native_turns_validate_the_leased_owner_before_admission",
         "driver::tests::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
-        "driver::checkpoint::incomplete_host_checkpoint_refunds_capacity_before_retry",
         "driver::tests::admission_tests::portable_host_checkpoint_clones_share_one_grant_until_last_drop",
         "driver::tests::admission_tests::portable_disk_checkpoint_refuses_overcommit_and_survives_owner_exit",
         "registry::phase_d_multi_model_tests::contended_second_victim_leaves_first_pool_open",
@@ -387,10 +386,14 @@ CASES = {
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
     "nxrt-engine-test-workflow_session_continuation": [
+        "workflow_file_migration_refusal_preserves_source_and_success_resumes_at_destination",
         "workflow_file_uses_the_restored_conversation_position",
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
     ],
     "nxrt-engine-test": [
+        "engine::session_transfer::payload::incomplete_host_checkpoint_refunds_capacity_before_retry",
+        "engine::session_transfer::payload::disk_restore_holds_one_cursor_and_rewinds_after_failure",
+        "engine::runtime::tests::native_delta::migration_checks_both_live_versions_and_scope_before_funding",
         "engine::runtime::tests::raw_workflow_admission_uses_the_exact_session_name",
         "engine::runtime::tests::a_carried_conversation_is_charged_even_when_the_engine_map_forgot_the_session",
         "multimodal::media_binding_tests::versioned_tensor_turns_advance_the_named_workflow_position",

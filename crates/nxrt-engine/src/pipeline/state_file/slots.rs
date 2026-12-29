@@ -361,7 +361,7 @@ impl WorkflowRuntime {
         logical_tokens: usize,
         file: SlotFile<'_>,
         writer: impl FnOnce(u64) -> anyhow::Result<W>,
-    ) -> anyhow::Result<(WorkflowStateFileSummary, W)> {
+    ) -> anyhow::Result<(SessionStateFileSummary, W)> {
         let contract = file.contract(self)?;
         let scope = &self.worker.session_allocation_scope;
         let bound = add(self.metadata_bound(session)?, file.metadata_bound()?)?;
@@ -408,7 +408,7 @@ impl WorkflowRuntime {
         target: &str,
         reader: &mut impl Read,
         limits: WorkflowStateFileLimits,
-    ) -> anyhow::Result<WorkflowStateFileSummary> {
+    ) -> anyhow::Result<SessionStateFileSummary> {
         let decoded = self.decode_slot_file(backend.session_file(limits)?, reader)?;
         let (slots, _) = decoded.components;
         let publish = backend.prepare_restore(target, slots)?;
