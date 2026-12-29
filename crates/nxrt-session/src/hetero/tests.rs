@@ -23873,6 +23873,100 @@ fn compiled_host_boundary_failure_does_not_retry_placement() {
 }
 
 #[test]
+fn interleaved_extracted_boundaries_commit_in_source_order_or_stop_before_host_compile() {
+    let graph = Arc::new(build_chain(&["Relu", "Neg", "Tanh"]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for (decline, rollback_failure) in [(false, false), (true, false), (true, true)] {
+        let mut host = AcceleratorEp::new(vec!["Neg"]);
+        host.host_model_paths = Some(ModelPathLog::default());
+        host.return_host_artifact = true;
+        let host = Arc::new(host);
+        let mut leaf = AcceleratorEp::new(vec!["Relu", "Tanh"]);
+        if decline {
+            leaf.device_sized.push("Tanh");
+        }
+        let audit = Arc::new(RegionAudit::default());
+        leaf.audit = Some(audit.clone());
+        leaf.host_rollback_failure = rollback_failure;
+        let mut providers = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: host.clone(),
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: Arc::new(leaf),
+            },
+        ];
+        let plan = plan_ordered_host_cover(
+            &graph,
+            &mut providers,
+            &weights,
+            &limits,
+            None,
+            Default::default(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .map(Partition::is_extracted)
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        let result = RegionPlanBuilder {
+            weights: &weights,
+            providers: &providers,
+            memory_owner: &providers[0].provider,
+            execution_resources: None,
+            log_growing_symbols: false,
+            preparation: crate::PreparationOptions::Fixed,
+            limits: &limits,
+            shared_weights: None,
+        }
+        .try_candidate(plan, &graph, None);
+        let compiled = audit.compiled.lock().unwrap().clone();
+        assert_eq!(compiled.len(), 2);
+        assert_eq!(
+            host.compiled_host_claims.lock().unwrap().len(),
+            usize::from(!decline)
+        );
+        if rollback_failure {
+            let error = result.err().expect("failed rollback must stop placement");
+            assert!(
+                matches!(
+                    error,
+                    SessionError::ExecutionProviderArtifactRollbackFailed { .. }
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("DeviceWorkspace"), "{error}");
+            continue;
+        }
+        if decline {
+            assert!(result.unwrap().is_none());
+        } else {
+            let mut plan = result.unwrap().unwrap();
+            let ids = plan
+                .native_regions()
+                .map(Executor::instance_id)
+                .collect::<Vec<_>>();
+            assert_eq!([ids[0], ids[2]], [compiled[0].0, compiled[1].0]);
+            let x = Tensor::from_f32(&[4], &[-2., -1., 1., 2.]).unwrap();
+            let inputs = [("x", &x)];
+            assert_eq!(
+                plan.run(&inputs).unwrap()[0].as_bytes(),
+                reference(&graph, &inputs)[0].as_bytes()
+            );
+        }
+        assert_eq!(audit.drained.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn extracted_boundary_decline_precedes_compiled_host_work() {
     let graph = build_chain(&["Neg", "Relu"]);
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
@@ -25878,13 +25972,15 @@ fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
         limits: &limits,
         shared_weights: None,
     };
-    // Only the provisional cover may discard this boundary and try another.
-    assert!(
-        builder()
-            .try_candidate(plan.clone(), &graph, Some(&fallback))
-            .unwrap()
-            .is_none()
-    );
+    // Candidate status is independent of who supplies the leaf fallback.
+    for owner in [None, Some(&fallback)] {
+        assert!(
+            builder()
+                .try_candidate(plan.clone(), &graph, owner)
+                .unwrap()
+                .is_none()
+        );
+    }
     let error = builder()
         .build(plan, &graph)
         .err()
