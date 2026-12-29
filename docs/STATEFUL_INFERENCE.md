@@ -11,6 +11,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
+| A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
 
 ## Try it on CPU
 

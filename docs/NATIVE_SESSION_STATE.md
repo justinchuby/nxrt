@@ -192,6 +192,80 @@ The snapshot must match the prefix tokens, length, model, physical origin
 and conditioning. This cache skips graphs with hidden kernel progression or
 private proposer state requiring owner retention.
 
+#### Reuse a checkpoint after a prompt edit
+
+For a Native hybrid decoder, choose a stable prefix in the **final token
+sequence**, including any template and special tokens. Configure optional
+block storage before loading the engine. Pass the full revised prompt on
+each edit. The following helpers use a caller-owned session and request.
+
+```rust
+use nxrt_engine::{Engine, EngineConfig, GenerateRequest, GenerateResult, SessionId, SessionPromptMode};
+use std::path::PathBuf;
+
+pub fn enable_blocks(config: &mut EngineConfig, private_dir: PathBuf) {
+    config.kv_cache_dir = Some(private_dir);
+    config.kv_cache_ram_bytes = Some(256 << 20);
+    config.kv_cache_disk_bytes = Some(2 << 30);
+    config.kv_cache_block_tokens = Some(256);
+}
+
+pub fn run_edit(
+    engine: &mut Engine,
+    session: SessionId,
+    mut request: GenerateRequest,
+    stable_tokens: usize,
+) -> anyhow::Result<GenerateResult> {
+    request.options.session_prompt_mode = SessionPromptMode::Full;
+    request.options.semantic_prefix_len = Some(stable_tokens);
+    request.options.cold_start = false;
+    engine.generate_in_session(session, request)
+}
+```
+
+Use a private cache directory for persisted state. For RAM alone, set
+the RAM budget and leave both the directory and `NXRT_KV_CACHE_DIR`
+unset. The sizes above are examples. Use a budget that fits the complete
+state including the recurrent sidecar.
+
+When a requested boundary is ahead of the reusable live state, the engine
+compares that state with the longest matching in-memory recurrent checkpoint
+and eligible RAM/SSD blocks through the boundary. It can restore a block
+only with all required state. A tie favors live state, then the in-memory
+checkpoint. A fork that needs its inherited state keeps that lineage.
+
+For example, with three-token blocks and a ten-token prompt, ask to keep
+the state after token seven.
+
+```text
+token count       3       4       6       7       9       10
+candidate        live   radix   block   target   block    end
+                                  │        │
+                                  └─ run ─►│  capture privately
+                                           └─ finish prompt and commit
+```
+
+The six-token block saves two rows of prefill over the radix checkpoint.
+Restoring nine would skip the requested recurrent state at seven. An exact
+block at the target needs no extra prefill to capture it. On commit, a
+later session in the same scope can reuse the new checkpoint. Cancellation
+can warm RAM from SSD but cannot publish the private checkpoint. Editing
+token five invalidates the six-token block even if the suffix still matches.
+
+Check `result.prefix_cache_hit_len` for the request. Compare
+`engine.recurrent_prefix_cache_stats()` and `engine.tiered_prefix_cache_stats()`
+before and after a turn to see which store supplied rows. Counters include
+work performed on cancelled turns. Try both cases locally without a model
+download. Expect two passing tests.
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=recurrent_joint_prefix_ --test_output=all --nocache_test_results
+```
+
+#### Storage and publication
+
 Native recurrent checkpoints share completed, immutable Host tensors
 with their decoder and copy mutable bindings. Before capture, reserve the
 full radix key and any payload without matching Host and process grants.

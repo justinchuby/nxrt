@@ -728,6 +728,11 @@ the store and require a six-row SSD hit in a second session. During priority
 suspension require zero publications until the terminal response. Test
 private proposer state and request conditioning independently.
 
+[Combine live, radix and tiered checkpoints](../../NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit)
+under one semantic boundary. Check the selected row count, a cancelled
+replacement and retry, exact block reuse, ties without a second block
+read, and a middle edit against cold output.
+
 The [suffix replay cases](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
 keep the parent readable while recomputing two slots from an earlier
 checkpoint. Exhaust one slot, reclaim the trial pages, then compare a
