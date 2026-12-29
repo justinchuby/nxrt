@@ -441,9 +441,26 @@ fn checked_indices(bytes: &[u8], rows: usize) -> Result<&[[u8; 8]]> {
     Ok(lanes)
 }
 
+fn select_row(row: &[[u8; 8]], last: bool, target: Option<i64>) -> usize {
+    let score = |lane| {
+        let id = i64::from_ne_bytes(lane);
+        target.map_or(id, |t| i64::from(id == t))
+    };
+    let mut best = 0;
+    for j in 1..row.len() {
+        let v = score(row[j]);
+        let prior = score(row[best]);
+        if v > prior || (last && v == prior) {
+            best = j;
+        }
+    }
+    best
+}
+
 // Keep signed row indices exact, including beyond the ANE Gather limit.
-// The full table stays in its original mapping. Only selected rows are widened.
+// The full table stays in its original mapping. Only selected FP16 rows are widened.
 fn copy_embedding_rows(
+    dtype: DataType,
     indices: &[u8],
     table: &[u8],
     [rows, width]: [usize; 2],
@@ -452,15 +469,21 @@ fn copy_embedding_rows(
     let ids = checked_indices(indices, rows)?;
     if width == 0
         || ids.len().checked_mul(width) != Some(dst.len())
-        || nxrt_ir::checked_expected_bytes(DataType::Float16, &[rows, width]) != Some(table.len())
+        || !matches!(dtype, DataType::Float16 | DataType::Float32)
+        || nxrt_ir::checked_expected_bytes(dtype, &[rows, width]) != Some(table.len())
     {
         return Err(error("embedding table or surface has the wrong size"));
     }
-    let values = table.as_chunks::<2>().0;
     for (row, &index) in dst.chunks_exact_mut(width).zip(ids) {
         let start = i64::from_ne_bytes(index).rem_euclid(rows as i64) as usize * width;
-        for (x, &lane) in row.iter_mut().zip(&values[start..start + width]) {
-            *x = half::f16::from_ne_bytes(lane).to_f32();
+        if dtype == DataType::Float32 {
+            bytemuck::cast_slice_mut::<f32, u8>(row)
+                .copy_from_slice(&table[start * 4..(start + width) * 4]);
+        } else {
+            let values = table.as_chunks::<2>().0;
+            for (x, &lane) in row.iter_mut().zip(&values[start..start + width]) {
+                *x = half::f16::from_ne_bytes(lane).to_f32();
+            }
         }
     }
     Ok(())
@@ -537,7 +560,7 @@ impl FeedSpec {
             }
             return write_features(buf, |dst| mask.write(bytes, dst));
         }
-        if let Some(specialize::Transform::RowSelector { last }) = self.transform {
+        if let Some(specialize::Transform::RowSelector { last, target }) = self.transform {
             let [batch, seq] = self.shape[..] else {
                 return Err(error("expected matrix row selector"));
             };
@@ -547,31 +570,24 @@ impl FeedSpec {
             }
             let mut indices = Vec::with_capacity(batch);
             for (b, row) in ids.chunks_exact(seq).enumerate() {
-                let mut best = 0;
-                for j in 1..seq {
-                    let v = i64::from_ne_bytes(row[j]);
-                    let prior = i64::from_ne_bytes(row[best]);
-                    if v > prior || (last && v == prior) {
-                        best = j;
-                    }
-                }
+                let best = select_row(row, last, target);
                 indices.push((b * seq + best) as u16);
             }
             return buf.write_u16_from(&indices, |&v| v).map_err(error);
         }
-        if let Some(specialize::Transform::Embedding { rows, width, .. }) = self.transform {
+        if let Some(specialize::Transform::Embedding {
+            dtype, rows, width, ..
+        }) = self.transform
+        {
             let table = rhs.ok_or_else(|| error("missing embedding table"))?;
-            if table.dtype != DataType::Float16
-                || table.shape != [rows, width]
-                || !table.is_contiguous()
-            {
+            if table.dtype != dtype || table.shape != [rows, width] || !table.is_contiguous() {
                 return Err(error(
-                    "expected a dense FP16 embedding matrix matching the compiled dimensions",
+                    "expected a dense embedding matrix matching the compiled type and dimensions",
                 ));
             }
             let data = host::dense_bytes(table)?;
             return write_features(buf, |dst| {
-                copy_embedding_rows(bytes, data.as_ref(), [rows, width], dst)
+                copy_embedding_rows(dtype, bytes, data.as_ref(), [rows, width], dst)
             });
         }
         if let Some(specialize::Transform::Indices(rows)) = self.transform {
@@ -708,10 +724,11 @@ impl Kernel for Partition {
             feed.binding.validate(v.present, v.dtype, v.shape)?;
             if let Some(i) = feed.binding.auxiliary() {
                 let r = &inputs[i];
-                if let Some(specialize::Transform::Embedding { rows, width, .. }) =
-                    feed.binding.transform
+                if let Some(specialize::Transform::Embedding {
+                    dtype, rows, width, ..
+                }) = feed.binding.transform
                 {
-                    if !r.present || r.dtype != DataType::Float16 || r.shape != [rows, width] {
+                    if !r.present || r.dtype != dtype || r.shape != [rows, width] {
                         return Err(error("invalid embedding table"));
                     }
                 } else {

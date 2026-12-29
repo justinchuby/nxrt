@@ -384,7 +384,7 @@ pub(super) fn selected_rows(b: &Builder, flat: &Tensor, indices: &Tensor) -> Res
 
 // Resolve a row selector on the original integer feed. The result is
 // already rebased for a flat gather and must never escape to other users.
-pub(super) fn row_selector(g: &Graph, n: &Node) -> Option<(usize, usize, bool)> {
+fn row_selection(g: &Graph, n: &Node) -> Option<(ValueId, usize, bool)> {
     let [Some(ids)] = *n.inputs() else {
         return None;
     };
@@ -420,7 +420,46 @@ pub(super) fn row_selector(g: &Graph, n: &Node) -> Option<(usize, usize, bool)> 
         Some(Some(1)) => true,
         _ => return None,
     };
+    Some((ids, batch, last))
+}
+
+pub(super) fn row_selector(g: &Graph, n: &Node) -> Option<(usize, usize, bool)> {
+    let (ids, batch, last) = row_selection(g, n)?;
     Some((g.inputs().iter().position(|&v| v == ids)?, batch, last))
+}
+
+// Equal(ids, scalar) -> Cast(INT64) -> ArgMax selects the first or last
+// matching token. Keep both the comparison and tie breaking in integer space.
+pub(super) fn matching_selector(
+    g: &Source,
+    n: &Node,
+    private: &mut HashSet<ValueId>,
+) -> Option<(usize, usize, bool, i64)> {
+    let (candidates, batch, last) = row_selection(g, n)?;
+    let cast = producer(g, candidates, "Cast").ok()?;
+    let mask = input(cast, 0).ok()?;
+    let eq = producer(g, mask, "Equal").ok()?;
+    let [Some(ids), Some(token)] = *eq.inputs() else {
+        return None;
+    };
+    let slot = g.inputs().iter().position(|&v| v == ids)?;
+    let [target] = ints(g, token).ok()?[..] else {
+        return None;
+    };
+    if !casts_to(cast, DataType::Int64)
+        || !eq.attributes.is_empty()
+        || g.value(ids).dtype() != DataType::Int64
+        || g.value(mask).dtype() != DataType::Bool
+        || dims(g, ids).ok()? != dims(g, candidates).ok()?
+        || dims(g, mask).ok()? != dims(g, candidates).ok()?
+        || [mask, candidates]
+            .iter()
+            .any(|&v| g.value(v).is_graph_output() || g.uses(v).len() != 1)
+    {
+        return None;
+    }
+    private.extend([mask, candidates]);
+    Some((slot, batch, last, target))
 }
 
 // build_source validates every Reshape, including views folded into
@@ -434,8 +473,12 @@ fn embedding_source(g: &Graph, table: ValueId) -> Option<ValueId> {
     (g.is_constant_initializer(raw) && g.value(raw).dtype() == DataType::Float32).then_some(raw)
 }
 
-// Gather exact signed indices directly from an immutable half table into the feed.
-pub(super) fn embedding_feed(g: &Source, id: ValueId) -> Option<Transform> {
+// Gather exact signed indices directly from an immutable table into the feed.
+pub(super) fn embedding_feed(
+    g: &Source,
+    id: ValueId,
+    selector_values: &HashSet<ValueId>,
+) -> Option<Transform> {
     if g.value(id).dtype() != DataType::Int64
         || g.value(id).is_graph_output()
         || !(1..=2).contains(&dims(g, id).ok()?.len())
@@ -446,6 +489,12 @@ pub(super) fn embedding_feed(g: &Source, id: ValueId) -> Option<Transform> {
     for (node, slot) in g.uses(id) {
         let n = g.node(node);
         if slot == 0 && n.op_type == "ArgMax" && row_selector(g, n).is_some() {
+            continue;
+        }
+        if slot == 0
+            && n.op_type == "Equal"
+            && n.output_values().any(|out| selector_values.contains(&out))
+        {
             continue;
         }
         if feed.is_some()
@@ -459,7 +508,11 @@ pub(super) fn embedding_feed(g: &Source, id: ValueId) -> Option<Transform> {
         }
         let data = input(n, 0).ok()?;
         g.weights?.get(&data)?;
-        let [rows, width] = constant(g, data, DataType::Float16).ok()?.dims[..] else {
+        let dtype = g.value(data).dtype();
+        if !matches!(dtype, DataType::Float16 | DataType::Float32) {
+            return None;
+        }
+        let [rows, width] = constant(g, data, dtype).ok()?.dims[..] else {
             return None;
         };
         let mut expected = dims(g, id).ok()?;
@@ -467,11 +520,16 @@ pub(super) fn embedding_feed(g: &Source, id: ValueId) -> Option<Transform> {
         let [Some(y)] = *n.outputs() else {
             return None;
         };
-        if g.value(y).dtype() != DataType::Float16 || dims(g, y).ok()? != expected {
+        if g.value(y).dtype() != dtype || dims(g, y).ok()? != expected {
             return None;
         }
         let table = g.ports.iter().position(|&v| v == data)?;
-        feed = Some(Transform::Embedding { table, rows, width });
+        feed = Some(Transform::Embedding {
+            dtype,
+            table,
+            rows,
+            width,
+        });
     }
     feed
 }

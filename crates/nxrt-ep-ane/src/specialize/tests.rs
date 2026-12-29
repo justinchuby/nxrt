@@ -5971,6 +5971,7 @@ fn borrowed_embedding_preserves_slots_and_requires_a_private_widening() {
         && matches!(
             t,
             Some(Transform::Embedding {
+                dtype: DataType::Float16,
                 table: 0,
                 rows: 4099,
                 width: 8
@@ -5983,6 +5984,99 @@ fn borrowed_embedding_preserves_slots_and_requires_a_private_widening() {
 }
 
 #[test]
+fn borrowed_float_embedding_stages_only_selected_rows_above_native_gather_limit() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let table = g.create_value(f, static_shape([4099, 8]));
+    g.set_initializer(
+        table,
+        WeightRef::Unresolved {
+            dtype: f,
+            dims: vec![4099, 8],
+        },
+    );
+    let ids = g.create_value(DataType::Int64, static_shape([2, 2]));
+    g.set_inputs(vec![table, ids]);
+    let shape = [2, 2, 8];
+    let selected = op(&mut g, "Gather", &[table, ids], &shape, &[]);
+    let y = op(&mut g, "Add", &[selected, selected], &shape, &[]);
+    g.add_output(y);
+    let values = (0..4099 * 8).map(|n| n as f32 + 0.125).collect::<Vec<_>>();
+    let data = bytemuck::cast_slice(&values);
+    let plan = borrowed_plan(&g, &HashMap::from([(table, data)])).unwrap();
+    assert!(plan.inputs.values().any(|(slot, t)| *slot == 1
+        && matches!(
+            t,
+            Some(Transform::Embedding {
+                dtype: DataType::Float32,
+                table: 0,
+                rows: 4099,
+                width: 8
+            })
+        )));
+    // A second, private consumer may pool the first matching row.
+    let marker = weight(&mut g, DataType::Int64, &[], &[2049i64]);
+    let mask = g.create_value(DataType::Bool, static_shape([2, 2]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Equal",
+        vec![Some(ids), Some(marker)],
+        vec![mask],
+    ));
+    let scores = g.create_value(DataType::Int64, static_shape([2, 2]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(mask)], vec![scores]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(DataType::Int64.to_onnx().into()),
+    );
+    g.insert_node(cast);
+    let index = g.create_value(DataType::Int64, static_shape([2, 1]));
+    let mut arg = Node::new(NodeId(0), "ArgMax", vec![Some(scores)], vec![index]);
+    arg.attributes.insert("axis".into(), Attribute::Int(1));
+    g.insert_node(arg);
+    let pooled = op(
+        &mut g,
+        "GatherND",
+        &[y, index],
+        &[2, 8],
+        &[("batch_dims", Attribute::Int(1))],
+    );
+    g.add_output(pooled);
+    let weights = HashMap::from([(table, data)]);
+    let plan = borrowed_plan(&g, &weights).unwrap();
+    assert!(plan.inputs.values().any(|(slot, t)| *slot == 1
+        && matches!(
+            t,
+            Some(Transform::RowSelector {
+                target: Some(2049),
+                last: false
+            })
+        )));
+    g.add_output(scores);
+    assert!(borrowed_plan(&g, &weights).is_err());
+    let mut dst = [0f32; 32];
+    let ids = bytemuck::cast_slice(&[2049i64, 2050, -1, -4099]);
+    assert!(crate::copy_embedding_rows(DataType::Float16, ids, data, [4099, 8], &mut dst).is_err());
+    crate::copy_embedding_rows(f, ids, data, [4099, 8], &mut dst).unwrap();
+    for (actual, row) in dst.chunks_exact(8).zip([2049, 2050, 4098, 0]) {
+        assert_eq!(actual, &values[row * 8..row * 8 + 8]);
+    }
+}
+
+#[test]
+fn equality_selector_compares_exact_ids_and_preserves_argmax_ties() {
+    // 2048 and 2049 alias in FP16. Missing targets produce all-zero scores.
+    let ids = [2048i64, 2049, -1, 2049, 3000].map(i64::to_ne_bytes);
+    for (last, matched, missing) in [(false, 1, 0), (true, 3, 4)] {
+        assert_eq!(crate::select_row(&ids, last, Some(2049)), matched);
+        assert_eq!(crate::select_row(&ids, last, Some(3001)), missing);
+        assert_eq!(crate::select_row(&ids, last, Some(-1)), 2);
+        assert_eq!(crate::select_row(&ids, last, None), 4);
+    }
+}
+
+#[test]
 fn staged_embedding_checks_all_indices_before_writing_and_keeps_large_ids_exact() {
     let values = (0..4099 * 8)
         .map(|i| f16::from_f32((i % 251) as f32).to_bits())
@@ -5992,6 +6086,7 @@ fn staged_embedding_checks_all_indices_before_writing_and_keeps_large_ids_exact(
     for invalid in [4099i64, -4100, i64::MIN] {
         assert!(
             crate::copy_embedding_rows(
+                DataType::Float16,
                 bytemuck::cast_slice(&[2049, 2050, -1, invalid]),
                 bytes,
                 [4099, 8],
@@ -6002,6 +6097,7 @@ fn staged_embedding_checks_all_indices_before_writing_and_keeps_large_ids_exact(
         assert_eq!(dst, [0.; 32]);
     }
     crate::copy_embedding_rows(
+        DataType::Float16,
         bytemuck::cast_slice(&[2049i64, 2050, -1, -4099]),
         bytes,
         [4099, 8],
@@ -6041,11 +6137,14 @@ fn selected_embedding(last: bool, width: usize) -> Graph {
 fn embedding_row_selection_is_private_and_batch_aligned() {
     let mut g = selected_embedding(false, 259);
     let p = plan(&g).unwrap();
-    assert!(
-        p.inputs.values().any(
-            |(slot, t)| *slot == 1 && matches!(t, Some(Transform::RowSelector { last: false }))
-        )
-    );
+    assert!(p.inputs.values().any(|(slot, t)| *slot == 1
+        && matches!(
+            t,
+            Some(Transform::RowSelector {
+                last: false,
+                target: None
+            })
+        )));
     let gather = g.value(g.outputs()[1]).producer().unwrap();
     let index = g.node(gather).inputs()[1].unwrap();
     g.node_mut(gather).attributes_mut().clear();
