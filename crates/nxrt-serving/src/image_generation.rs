@@ -32,6 +32,11 @@ pub struct ImagePipelineSpec {
     pub denoising_strength: Option<ImageInputBinding>,
     pub application_inputs: std::collections::BTreeMap<String, ImageInputBinding>,
     pub samplers: Vec<String>,
+    /// Application aliases filled by the workflow's admitted tokenizers.
+    packaged_text: std::collections::BTreeSet<String>,
+    packaged_negative: bool,
+    /// The optional unsigned application control can be replaced by noise.
+    application_seed: bool,
 }
 
 impl ImagePipelineSpec {
@@ -75,7 +80,54 @@ impl ImagePipelineSpec {
                 })
                 .collect(),
             samplers: declared_samplers(spec),
+            packaged_text: Default::default(),
+            packaged_negative: false,
+            application_seed: false,
         })
+    }
+
+    pub(crate) fn from_directory(
+        directory: &nxrt_model_io::PipelineModelDirectory,
+    ) -> Option<Self> {
+        let mut spec = Self::from_pipeline(&directory.spec)?;
+        if let Some(preprocessing) = &directory.preprocessing {
+            spec.bind_text(&directory.spec, preprocessing);
+        }
+        Some(spec)
+    }
+
+    fn bind_text(
+        &mut self,
+        spec: &PipelineSpec,
+        preprocessing: &nxrt_metadata::schema::PreprocessingSpec,
+    ) {
+        use nxrt_metadata::schema::TextRow;
+        if self.prompt_tokens.is_some()
+            || !preprocessing
+                .text
+                .values()
+                .any(|t| t.rows.contains(&TextRow::Prompt))
+        {
+            return;
+        }
+        for (key, text) in &preprocessing.text {
+            if let Some(input) = spec.workflow.inputs.get(key)
+                && let WorkflowInputSource::Application { name } = &input.source
+            {
+                self.packaged_text.insert(name.clone());
+                self.packaged_negative |= text.rows.contains(&TextRow::NegativePrompt);
+            }
+        }
+        // Media packages also accept the CLI's unsigned scalar seed alias.
+        if self.seed.is_none()
+            && !self.packaged_text.is_empty()
+            && let Some(seed) = self.application_inputs.get("seed")
+            && seed.contract.dtype == "uint64"
+            && seed.contract.rank() == 0
+        {
+            self.seed = Some(seed.clone());
+            self.application_seed = true;
+        }
     }
 
     pub fn default_i64(binding: Option<&ImageInputBinding>) -> Option<i64> {
@@ -113,44 +165,50 @@ impl ImagePipelineSpec {
             );
         }
 
-        let prompt_binding = self
-            .prompt_tokens
-            .as_ref()
-            .context("image warmup requires a prompt_tokens runtime role")?;
-        let mut prompt = tokenizer
-            .encode("warmup")
-            .context("failed to tokenize image warmup prompt")?;
-        let mut negative = self
-            .negative_prompt_tokens
-            .as_ref()
-            .map(|binding| {
-                tokenizer
-                    .encode("")
-                    .context("failed to tokenize image warmup negative prompt")
-                    .map(|tokens| (binding, tokens))
-            })
-            .transpose()?;
-        if let Some((_, negative_tokens)) = negative.as_mut() {
-            let target = prompt.len().max(negative_tokens.len());
-            let pad = ["<pad>", "[PAD]", "<|pad|>"]
-                .into_iter()
-                .find_map(|token| tokenizer.token_id(token))
-                .unwrap_or(0);
-            prompt.resize(target, pad);
-            negative_tokens.resize(target, pad);
-        }
+        let mut inputs = Vec::new();
+        let prompt = if self.packaged_text.is_empty() {
+            let prompt_binding = self
+                .prompt_tokens
+                .as_ref()
+                .context("image warmup requires a prompt_tokens runtime role")?;
+            let mut prompt = tokenizer
+                .encode("warmup")
+                .context("failed to tokenize image warmup prompt")?;
+            let mut negative = self
+                .negative_prompt_tokens
+                .as_ref()
+                .map(|binding| {
+                    tokenizer
+                        .encode("")
+                        .context("failed to tokenize image warmup negative prompt")
+                        .map(|tokens| (binding, tokens))
+                })
+                .transpose()?;
+            if let Some((_, negative_tokens)) = negative.as_mut() {
+                let target = prompt.len().max(negative_tokens.len());
+                let pad = ["<pad>", "[PAD]", "<|pad|>"]
+                    .into_iter()
+                    .find_map(|token| tokenizer.token_id(token))
+                    .unwrap_or(0);
+                prompt.resize(target, pad);
+                negative_tokens.resize(target, pad);
+            }
 
+            inputs.push((
+                prompt_binding.name.clone(),
+                token_input(prompt_binding, &prompt)?,
+            ));
+            if let Some((binding, tokens)) = negative {
+                inputs.push((binding.name.clone(), token_input(binding, &tokens)?));
+            }
+            GeneratePrompt::TokenIds(prompt)
+        } else {
+            GeneratePrompt::Text("warmup".into())
+        };
         let seed = Self::default_i64(self.seed.as_ref()).unwrap_or(0).max(0);
         let steps = Self::default_i64(self.steps.as_ref()).unwrap_or(1).max(1);
-        let mut inputs = vec![(
-            prompt_binding.name.clone(),
-            token_input(prompt_binding, &prompt)?,
-        )];
-        if let Some((binding, tokens)) = negative {
-            inputs.push((binding.name.clone(), token_input(binding, &tokens)?));
-        }
         if let Some(binding) = &self.seed {
-            inputs.push((binding.name.clone(), scalar_i64(binding, seed)?));
+            inputs.push((binding.name.clone(), seed_input(binding, seed as u64)?));
         }
         if let Some(binding) = &self.steps {
             inputs.push((binding.name.clone(), scalar_i64(binding, steps)?));
@@ -161,7 +219,7 @@ impl ImagePipelineSpec {
 
         Ok(ImageExecutionRequest {
             request: GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(prompt),
+                prompt,
                 options: GenerateOptions {
                     max_new_tokens: usize::try_from(steps)?,
                     max_context,
@@ -170,6 +228,7 @@ impl ImagePipelineSpec {
                 },
             },
             inputs,
+            negative_prompt: None,
         })
     }
 }
@@ -215,6 +274,7 @@ pub struct ProducedImage {
 
 #[derive(Debug)]
 pub struct ImageExecutionRequest {
+    pub negative_prompt: Option<String>,
     pub request: GenerateRequest,
     pub inputs: Vec<(String, ImageInputValue)>,
 }
@@ -222,6 +282,7 @@ pub struct ImageExecutionRequest {
 impl ImageExecutionRequest {
     pub fn into_pipeline(self) -> anyhow::Result<PipelineGenerateRequest> {
         let mut request = PipelineGenerateRequest::new(self.request);
+        request.negative_prompt = self.negative_prompt;
         for (name, input) in self.inputs {
             request = request.with_input(name, input.into_value()?);
         }
@@ -267,6 +328,17 @@ impl ImageInputValue {
             } => Value::from_raw_bytes(bytes, &shape, dtype).map_err(Into::into),
         }
     }
+}
+
+fn seed_input(binding: &ImageInputBinding, value: u64) -> anyhow::Result<ImageInputValue> {
+    if binding.contract.dtype == "uint64" {
+        return Ok(ImageInputValue::Raw {
+            bytes: value.to_le_bytes().to_vec(),
+            shape: scalar_shape(&binding.contract)?,
+            dtype: DataType::Uint64,
+        });
+    }
+    scalar_i64(binding, value as i64)
 }
 
 pub fn scalar_i64(binding: &ImageInputBinding, value: i64) -> anyhow::Result<ImageInputValue> {

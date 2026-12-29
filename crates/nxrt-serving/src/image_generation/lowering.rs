@@ -123,10 +123,12 @@ pub fn image_spec(
         )
     })?;
     if require_http_roles
-        && (spec.prompt_tokens.is_none() || spec.steps.is_none() || spec.seed.is_none())
+        && ((spec.prompt_tokens.is_none() && spec.packaged_text.is_empty())
+            || spec.steps.is_none()
+            || spec.seed.is_none())
     {
         return Err(InputError::invalid_request(
-            "the image workflow must declare prompt_tokens, max_iterations, and seed runtime roles for HTTP generation",
+            "the image workflow must declare prompt_tokens or packaged text preprocessing, max_iterations, and a seed for HTTP generation",
         ));
     }
     Ok(spec)
@@ -147,7 +149,33 @@ pub fn lower(
     let mut prompt = Vec::new();
     let mut inputs = Vec::with_capacity(request.application_inputs.len() + 8);
     let mut shape_symbols = BTreeMap::from([("batch".to_string(), 1)]);
+    // A complete matrix override is still allowed. Never silently discard
+    // text by mixing raw token rows with package-driven tokenization.
+    let supplied_rows = spec
+        .packaged_text
+        .iter()
+        .any(|name| request.application_inputs.contains_key(name));
+    if supplied_rows && (!request.prompt.is_empty() || !request.negative_prompt.is_empty()) {
+        return Err(InputError::invalid_request(
+            "supply prompt text or token matrices separately",
+        ));
+    }
+    let use_text = !spec.packaged_text.is_empty() && !supplied_rows;
+    // The media CLI and HTTP both allow an optional application seed or
+    // explicit initial noise. Never synthesize a second source of randomness.
+    let supplied_seed = request.application_inputs.contains_key("seed");
+    let supplied_noise = request.application_inputs.contains_key("noise");
+    if spec.application_seed && supplied_seed && supplied_noise {
+        return Err(InputError::invalid_request(
+            "provide either initial noise or a seed",
+        ));
+    }
     for (name, binding) in &spec.application_inputs {
+        if (use_text && spec.packaged_text.contains(name))
+            || (spec.application_seed && name == "seed")
+        {
+            continue;
+        }
         if binding.required && !request.application_inputs.contains_key(name) {
             return Err(InputError::invalid_request(format!(
                 "required metadata application input '{name}' was not provided"
@@ -221,12 +249,15 @@ pub fn lower(
             token_input(binding, &prompt)
                 .map_err(|error| InputError::invalid_request(format!("{error:#}")))?,
         ));
-    } else if !request.prompt.is_empty() || request.application_inputs.is_empty() {
+    } else if !use_text && (!request.prompt.is_empty() || request.application_inputs.is_empty()) {
         return Err(InputError::invalid_request(
             "the image workflow declares no prompt_tokens runtime input; omit `prompt` and provide every required application input",
         ));
     }
-    if !request.negative_prompt.is_empty() && spec.negative_prompt_tokens.is_none() {
+    if !request.negative_prompt.is_empty()
+        && spec.negative_prompt_tokens.is_none()
+        && !(use_text && spec.packaged_negative)
+    {
         return Err(InputError::invalid_request(
             "the loaded workflow has no negative_prompt_tokens input; omit `negative_prompt`",
         ));
@@ -268,8 +299,14 @@ pub fn lower(
         ..GenerateOptions::default()
     };
     let mut lowered = ImageExecutionRequest {
+        negative_prompt: (use_text && !request.negative_prompt.is_empty())
+            .then(|| request.negative_prompt.clone()),
         request: GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(prompt.clone()),
+            prompt: if use_text {
+                GeneratePrompt::Text(request.prompt.clone())
+            } else {
+                GeneratePrompt::TokenIds(prompt)
+            },
             options,
         },
         inputs,
@@ -281,10 +318,12 @@ pub fn lower(
                 .map_err(|error| InputError::invalid_request(format!("{error:#}")))?,
         ));
     }
-    if let Some(binding) = &spec.seed {
+    if let Some(binding) = &spec.seed
+        && !(spec.application_seed && (supplied_seed || (supplied_noise && !binding.required)))
+    {
         lowered.inputs.push((
             binding.name.clone(),
-            scalar_i64(binding, request.seed as i64)
+            super::seed_input(binding, request.seed)
                 .map_err(|error| InputError::invalid_request(format!("{error:#}")))?,
         ));
     }
@@ -498,6 +537,159 @@ pub fn resolve_denoising_strength(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn package_tokenizers_receive_text_and_unsigned_seed_without_raw_rows() {
+        use nxrt_metadata::{
+            SemanticInputRole, WorkflowInputSource,
+            schema::{TextRow, TextTokenization},
+        };
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/comfyui_workflows/txt2img_sd15");
+        let state = crate::state::AppState::load(&path, Some("image-text".into())).unwrap();
+        let handle = state.registry.resolve("image-text").unwrap().unwrap();
+        let mut directory =
+            nxrt_model_io::PipelineModelDirectory::load(path, &Default::default()).unwrap();
+        // Adapt just the input contracts in memory. Two application aliases
+        // share a prompt but own different tokenizers and row layouts.
+        let mut preprocessing = nxrt_metadata::schema::PreprocessingSpec::default();
+        for (key, alias, rows) in [
+            (
+                "request.input_ids",
+                "first",
+                vec![TextRow::NegativePrompt, TextRow::Prompt],
+            ),
+            (
+                "request.negative_input_ids",
+                "second",
+                vec![TextRow::Prompt],
+            ),
+        ] {
+            let input = directory.spec.workflow.inputs.get_mut(key).unwrap();
+            input.role = SemanticInputRole::Opaque;
+            input.source = WorkflowInputSource::Application { name: alias.into() };
+            input.contract.shape = vec![
+                TensorDimension::Fixed(rows.len() as i64),
+                TensorDimension::Fixed(77),
+            ];
+            preprocessing.text.insert(
+                key.into(),
+                TextTokenization {
+                    component: alias.into(),
+                    tokenizer: format!("{alias}.json"),
+                    rows,
+                },
+            );
+        }
+        let seed = directory
+            .spec
+            .workflow
+            .inputs
+            .get_mut("request.seed")
+            .unwrap();
+        seed.role = SemanticInputRole::Opaque;
+        seed.source = WorkflowInputSource::Application {
+            name: "seed".into(),
+        };
+        seed.contract.dtype = "uint64".into();
+        seed.contract.shape.clear();
+        seed.default = None;
+        let mut noise = seed.clone();
+        noise.source = WorkflowInputSource::Application {
+            name: "noise".into(),
+        };
+        noise.contract.dtype = "float32".into();
+        directory
+            .spec
+            .workflow
+            .inputs
+            .insert("initial_noise".into(), noise);
+        directory.preprocessing = Some(preprocessing);
+        let spec = ImagePipelineSpec::from_directory(&directory).unwrap();
+        let mut request = NormalizedMediaRequest {
+            prompt: "alpine lake".into(),
+            negative_prompt: "fog".into(),
+            seed: u64::MAX,
+            steps: 4,
+            guidance_scale: 5.,
+            width: None,
+            height: None,
+            sampler: None,
+            init_image: None,
+            denoising_strength: None,
+            application_inputs: Default::default(),
+        };
+        let pipeline = lower(&handle, &spec, &request)
+            .unwrap()
+            .into_pipeline()
+            .unwrap();
+        assert!(
+            matches!(pipeline.request.prompt, GeneratePrompt::Text(text) if text == "alpine lake")
+        );
+        assert_eq!(pipeline.negative_prompt.as_deref(), Some("fog"));
+        assert!(!pipeline.inputs.contains_key("first") && !pipeline.inputs.contains_key("second"));
+        assert_eq!(pipeline.inputs["seed"].dtype(), DataType::Uint64);
+        assert_eq!(
+            pipeline.inputs["seed"].as_raw_bytes().unwrap(),
+            u64::MAX.to_le_bytes()
+        );
+        assert!(matches!(
+            spec.warmup_request(&handle.tokenizer, None)
+                .unwrap()
+                .request
+                .prompt,
+            GeneratePrompt::Text(_)
+        ));
+        request.application_inputs.insert(
+            "noise".into(),
+            ApplicationTensor {
+                dtype: "float32".into(),
+                shape: vec![],
+                data_b64: STANDARD.encode(0.25f32.to_le_bytes()),
+            },
+        );
+        let explicit = lower(&handle, &spec, &request)
+            .unwrap()
+            .into_pipeline()
+            .unwrap();
+        assert!(explicit.inputs.contains_key("noise") && !explicit.inputs.contains_key("seed"));
+        request.application_inputs.insert(
+            "seed".into(),
+            ApplicationTensor {
+                dtype: "uint64".into(),
+                shape: vec![],
+                data_b64: STANDARD.encode(3u64.to_le_bytes()),
+            },
+        );
+        assert!(lower(&handle, &spec, &request).is_err());
+        request.application_inputs.clear();
+        request.application_inputs.insert(
+            "first".into(),
+            ApplicationTensor {
+                dtype: "int64".into(),
+                shape: vec![2, 77],
+                data_b64: STANDARD.encode([0u8; 2 * 77 * 8]),
+            },
+        );
+        assert!(lower(&handle, &spec, &request).is_err());
+        request.prompt.clear();
+        request.negative_prompt.clear();
+        assert!(lower(&handle, &spec, &request).is_err());
+        request.application_inputs.insert(
+            "second".into(),
+            ApplicationTensor {
+                dtype: "int64".into(),
+                shape: vec![1, 77],
+                data_b64: STANDARD.encode([0u8; 77 * 8]),
+            },
+        );
+        let raw = lower(&handle, &spec, &request)
+            .unwrap()
+            .into_pipeline()
+            .unwrap();
+        assert!(raw.inputs.contains_key("first") && raw.inputs.contains_key("second"));
+        assert!(matches!(raw.request.prompt,GeneratePrompt::TokenIds(ids) if ids.is_empty()));
+    }
+
     #[test]
     fn application_tensor_treats_each_any_dimension_independently() {
         let tensor = ApplicationTensor {

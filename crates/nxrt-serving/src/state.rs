@@ -1415,7 +1415,7 @@ fn build_pipeline_handle(
 ) -> anyhow::Result<ModelHandle> {
     let model_dir = spec.path.as_ref();
 
-    let image_pipeline = crate::image_generation::ImagePipelineSpec::from_pipeline(&directory.spec);
+    let image_pipeline = crate::image_generation::ImagePipelineSpec::from_directory(&directory);
     let world_model = crate::world_model::WorldModelSpec::from_pipeline(&directory.spec);
     let metadata_path = nxrt_metadata::find_metadata_path(model_dir);
     let (tool_protocol, tool_protocol_metadata_path) =
