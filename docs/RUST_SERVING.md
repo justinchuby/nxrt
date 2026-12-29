@@ -199,8 +199,9 @@ committed positions after close were 11 and 12
 ```
 
 1. For a buffered named chat, read `response.receipt.as_ref()`. For a
-   stream, drain `next()` to completion, then read `stream.receipt()`.
-   A standalone chat has no session receipt.
+   named stream, clone `stream.receipt()` before reading if you might
+   disconnect. Drain `next()` and check `stream.result()` for successful
+   delivery. A standalone chat has no session receipt.
 2. Save `receipt.committed_version()` alongside the job. To guard the
    very first turn, read `conversation::session_version(runtime, id).await?`
    before preparing it. A later lookup may already describe another turn.
@@ -221,6 +222,53 @@ If a receipt lacks a version, a stream fails or the reply is lost, check
 what committed before sending more input. A stream may have published a
 prefix. A version check cannot tell you whether an external tool ran.
 See the [reproduction commands](validation/state-kv/fair-prefill.md#versioned-chat).
+
+## Check what survived an interrupted stream
+
+Suppose the user stops a reply. An already committed batch stays in the
+conversation. Even the last token can be committed just before cancellation
+prevents the worker from finishing the response. Reading the session later
+could show a different edit. Keep the receipt for **this** turn.
+
+Given a named `ChatStream`, this stops reading after the first visible delta.
+
+```rust
+use nxrt_serving::{ChatStream, driver::TurnOutcome};
+
+async fn interrupt(mut stream: ChatStream) -> anyhow::Result<()> {
+    let receipt = stream.receipt().cloned()
+        .ok_or_else(|| anyhow::anyhow!("open a named chat to track its history"))?;
+    let first = stream.next().await;
+    drop(stream);
+    match receipt.wait().await {
+        TurnOutcome::FailedAfterAdvance { version, token_count } => {
+            eprintln!("Reconcile the saved version {version:?} at {token_count:?}");
+        }
+        TurnOutcome::FailedUnchanged => eprintln!("The original version held"),
+        TurnOutcome::Conflict => eprintln!("Discard the stale request"),
+        TurnOutcome::Completed { .. } => eprintln!("The worker finished before cancellation"),
+        TurnOutcome::Indeterminate => eprintln!("Check the owner before retrying"),
+    }
+    first.transpose()?;
+    Ok(())
+}
+```
+
+**Drain or drop the stream before waiting.** The bounded queue needs a
+consumer. Use `receipt.outcome()` for a nonblocking check. It returns
+`None` while pending. Several tasks can await clones. Waiting gives no
+lease, and dropping a receipt does not cancel the turn.
+
+Native decoders and workflows with a declared conversation count prompt
+and generated tokens in the retained history. Other workflows count
+generated tokens. Neither count tells you which tokens a client received.
+For `FailedAfterAdvance`, compare the
+saved version with the current owner and reconcile the actual history.
+If you replace the prompt, guard the full replacement with the version
+you reconciled. Never resend a delta based on the count alone.
+`committed_version()` and `committed_token_count()` remain success-only.
+A receipt survives a client disconnect in the same process. It contains
+no response body, persistent replay log or proof of tool execution.
 
 ## Fork a committed session
 

@@ -377,9 +377,9 @@ impl ChatStream {
     pub fn result(&self) -> Option<&GenerateResult> {
         self.finished.as_ref()
     }
-    /// Present only for a named chat with a successfully delivered final result.
+    /// Clone before dropping a named stream to inspect the worker's outcome.
+    /// Only [Self::result] proves that the final result was delivered.
     pub fn receipt(&self) -> Option<&TurnReceipt> {
-        self.finished.as_ref()?;
         self.receipt.as_ref()
     }
     pub fn publications(&self) -> &[serde_json::Value] {

@@ -38,12 +38,16 @@ async fn main() -> Result<()> {
     // Save the version with an external job. No lease is held during the wait.
     // Here the user edits the conversation before the job returns.
     let mut stream = edit("tok2 tok3").if_version(&base).stream().await?;
+    // Save a handle before reading. On a disconnect, drop the stream
+    // first and call revised.wait().await to inspect the owner outcome.
+    let revised = stream
+        .receipt()
+        .context("missing named turn receipt")?
+        .clone();
     while let Some(delta) = stream.next().await {
         delta?;
     }
-    let revised = stream
-        .receipt()
-        .context("missing completed stream receipt")?;
+    stream.result().context("missing final chat result")?;
     let current = revised
         .committed_version()
         .context("missing edited revision")?;

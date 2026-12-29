@@ -1644,18 +1644,9 @@ pub(super) fn run_generation(
     let result = match &target {
         GenerationTarget::Request(Some(scope)) => engine.serve_in_scope(*scope, turn, callbacks),
         GenerationTarget::Session(GenerationSession {
-            receipt: Some(receipt),
+            observer: Some(observer),
             lease,
-        }) => {
-            let result = match receipt.expected() {
-                Some(expected) => engine.serve_at_version(expected, turn, callbacks),
-                None => engine.serve(turn, callbacks),
-            };
-            if result.is_ok() {
-                receipt.record(engine, lease.placement().engine_session_id);
-            }
-            result
-        }
+        }) => observer.serve(engine, lease.placement().engine_session_id, turn, callbacks),
         _ => engine.serve(turn, callbacks),
     };
     // Commit the readable owner state before any terminal channel can wake a client.

@@ -196,6 +196,24 @@ and worker-local ID collisions. One deliberately leaves a workflow response
 unread through a second HTTP turn and session deletion. Its count and
 revision must still match the first turn.
 
+For [interrupted streams](../../RUST_SERVING.md#check-what-survived-an-interrupted-stream)
+run the following from the repository root.
+
+```sh
+bazelisk test //:nxrt-serving-test //:nxrt-serving-test-runtime \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=disconnected_turn_reports --test_arg=abandoned_turn_wakes \
+  --test_arg=chat_revision --test_arg=versioned_native_turns \
+  --test_arg=workflow_versions_reject --test_output=all
+```
+
+Expect four driver tests and two client tests. The Native worker pauses
+after publishing one token. Disconnect before it can finish, both with
+a one-token budget and with more work pending. The saved position must
+stay at two (one prompt token and one generated token) after a successful
+three-token edit whose reply is discarded. A command dropped without an
+observation must wake both waiters with `Indeterminate`.
+
 ## Named branch selection
 
 Run the [Rust client](../../../crates/nxrt-serving/tests/runtime.rs)

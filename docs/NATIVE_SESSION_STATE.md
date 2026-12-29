@@ -204,6 +204,14 @@ streaming turn can use the same receipt protocol. After a move or restore,
 reconcile any pending application input and observe the destination again.
 A stamp from the source cannot follow the transfer.
 
+On failure, keep the `TurnReceipt` returned by `generate_at_version`.
+Drain or drop `turn.events`, then call `receipt.wait().await`. Inspect
+[`TurnOutcome`](RUST_SERVING.md#check-what-survived-an-interrupted-stream)
+to distinguish a rejected base, a failed turn that left the version
+unchanged, and a failure after publication. A worker that drops the
+command without reporting leaves an indeterminate outcome. An engine
+success may still be followed by a delivery error.
+
 Use Full for edited prompts. The ordinary HTTP routes still supply full
 rendered prompts. No version stamp crosses the wire. Media and workflow
 inputs keep their existing delivery paths.
