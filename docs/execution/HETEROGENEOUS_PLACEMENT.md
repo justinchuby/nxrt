@@ -2128,7 +2128,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   with two Flush calls. These are plugin ABI counts. Separate fixtures cover
   failed readback, capture and refusal to share opaque peer storage.
   Synchronous uploads move their descriptors directly into the Compute context.
-  The lane reclaims the ports after all readbacks succeed. Region feeds
+  The lane reclaims the ports after all readbacks succeed. Synchronous,
+  streamed and replayed calls use the same readback loop. Each call funds
+  only its Host destinations and borrows the compiled slot order. A complete
+  Host readback can publish its table directly. Region feeds
   and feedback sessions iterate in compiled order without a second input
   table. Ordinary feedback uploads reuse the stream's Host staging buffer.
   Forwarded and resident inputs use the same runtime, descriptor and geometry
@@ -2400,3 +2403,38 @@ cargo test --locked -p nxrt-session --features gpu-tests `
 
 Do not infer dynamic graph support, stateful decode support, or mixed capture
 support from either test.
+
+### Device plugin execution and readback
+
+The commands above skip the ignored plugin tests. On each Linux host, keep
+ORT unavailable, use the same Cargo profile for the plugin and test binary,
+and check the test names and nonzero pass count. Cross-compilation alone
+checks only the Rust callers.
+
+On NVIDIA hardware, check the shared runtime, Host consumers, replay refusal,
+private bindings and recapture. The last command measures capture cost and
+should run separately on an idle GPU with tracing disabled.
+
+```bash
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo build --locked --release -p nxrt-ep-cuda
+export NXRT_CUDA_PLUGIN_PATH="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)/libnxrt_ep_cuda.so"
+cargo test --locked --release -p nxrt-session --test trusted_cuda_plugin -- \
+  --ignored --test-threads=1 --nocapture selected_mixed_cuda_lane_ \
+  governed_cuda_selected_regions_share_one_device_runtime
+cargo test --locked --release -p nxrt-session --test trusted_cuda_plugin -- \
+  --ignored --exact --test-threads=1 --nocapture mixed_cuda_capture_cost_probe
+```
+
+On AMD hardware with ROCm, check placement across a Host region, bounded
+workspace and pointwise Device I/O. The test binary finds the AMD plugin
+in the Cargo profile directory. These checks do not establish HIP graph capture.
+
+```bash
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo build --locked --release -p nxrt-ep-amdgpu
+cargo test --locked --release -p nxrt-session --test trusted_amdgpu_plugin -- \
+  --ignored --test-threads=1 --nocapture governed_rocm_pointwise_ \
+  governed_rocm_orders_device_regions_around_a_listed_host \
+  governed_rocm_runs_budgeted_fixed_device_cover
+```

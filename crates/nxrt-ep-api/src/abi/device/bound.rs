@@ -254,15 +254,8 @@ impl BoundCall {
         self.context.acquired_device_outputs()
     }
 
-    fn record_completion(&self) {
-        self.state
-            .shared
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
     fn publish(self) -> CompletedDeviceDispatch {
-        self.record_completion();
+        self.state.record_completion();
         let Self {
             state, mut context, ..
         } = self;
@@ -1732,7 +1725,7 @@ impl FixedDeviceSequence {
             }
             if fixed.executable.is_none() {
                 for call in &fixed.calls {
-                    call.record_completion();
+                    call.state.record_completion();
                 }
             }
             fixed.completed = true;
@@ -1894,11 +1887,13 @@ pub(super) fn run_inline(
         Ok(written) => written,
         Err(error) => return Err(reservation.quarantine(call, error)),
     };
-    if let Err(error) = transfer.readback(shared.index, written.iter().zip(&mut readbacks)) {
+    if let Err(error) =
+        ReadbackPlan::Blocking.readback(&transfer, shared.index, written, &mut readbacks)
+    {
         return Err(reservation.quarantine((call, transfer, readbacks), error));
     }
     resources.transfers.readback.set(Some(transfer));
-    call.record_completion();
+    call.state.record_completion();
     drop(call.state);
     let (inputs, outputs) = call.context.into_device_ports();
     for output in outputs {

@@ -2005,16 +2005,8 @@ impl PreparedDeviceReplay {
             .collect::<Result<_>>()?;
         // Host funding may invoke external code. Reserve all destinations
         // before acquiring the submission right or changing the replay bank.
-        let mut readbacks = self
-            .host_slots
-            .iter()
-            .map(|&index| {
-                Ok((
-                    index,
-                    target.prepare_readback(&partition.outputs[index], &shared.host_provider)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let plan = ReadbackPlan::Prepared(&self.host_slots);
+        let mut readbacks = plan.prepare(&partition, &shared.host_provider, target)?;
         let reservation =
             bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         let generation = owner.generation.checked_add(1).ok_or_else(|| {
@@ -2108,14 +2100,7 @@ impl PreparedDeviceReplay {
                     SubmissionFailure::Quarantine(error)
                 }
             })?;
-            for (index, host) in &mut readbacks {
-                owner.transfer.copy(
-                    shared.index,
-                    "retained Host readback",
-                    &written[*index],
-                    host,
-                )?;
-            }
+            plan.readback(&owner.transfer, shared.index, written, &mut readbacks)?;
             Ok(())
         })();
         match outcome {
@@ -2133,10 +2118,10 @@ impl PreparedDeviceReplay {
         let mut result: Vec<_> = std::iter::repeat_with(|| None)
             .take(partition.outputs.len())
             .collect();
-        for (index, host) in readbacks {
+        for (index, host) in plan.slots(result.len()).zip(readbacks) {
             result[index] = Some(target.finish(host));
         }
-        shared.calls.fetch_add(1, Ordering::Relaxed);
+        state.record_completion();
         Ok((
             result,
             ReplayPosition {
