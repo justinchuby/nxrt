@@ -29,7 +29,7 @@ pub(super) fn supports(arity: usize, shapes: &[impl AsRef<[Dim]>], dtypes: &[Dat
 
 fn compatible_broadcast(left: &[Dim], right: &[Dim]) -> bool {
     if left.len().max(right.len()) > 4 {
-        return left == right || super::static_broadcast_supported(&[left, right]);
+        return left == right || super::broadcast_fits_wire(&[left, right]);
     }
     left.iter()
         .rev()
@@ -131,9 +131,7 @@ pub(super) enum NarrowBinaryGeometry {
 
 impl NarrowBinaryGeometry {
     pub(super) fn checked(left: &[usize], right: &[usize]) -> Result<Self> {
-        if (left.len().max(right.len()) <= 4 || left == right)
-            && (left.contains(&0) || right.contains(&0))
-        {
+        if left.contains(&0) || right.contains(&0) {
             return nxrt_ir::broadcast_shapes(left, right)
                 .map(Self::Empty)
                 .map_err(|error| {

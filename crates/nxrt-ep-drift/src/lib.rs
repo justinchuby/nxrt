@@ -957,12 +957,81 @@ fn folded_broadcast(shapes: &[impl AsRef<[usize]>]) -> Option<BroadcastViews> {
     Some((output, ports, view))
 }
 
-fn static_broadcast_supported(shapes: &[impl AsRef<[nxrt_ir::Dim]>]) -> bool {
-    shapes
+// An axis with a single distinct non-unit extent has a known set of
+// varying operands, even for a shared symbol. It can disappear when the
+// symbol specializes to one. Independent extents get their own slot since
+// either operand could become the singleton. Concrete binding always
+// rebuilds the views with folded_broadcast.
+fn broadcast_fits_wire(shapes: &[impl AsRef<[nxrt_ir::Dim]>]) -> bool {
+    use nxrt_ir::Dim;
+    if let Some(concrete) = shapes
         .iter()
         .map(|s| as_static_shape(s.as_ref()))
         .collect::<Option<Vec<_>>>()
-        .is_some_and(|s| folded_broadcast(&s).is_some())
+    {
+        return folded_broadcast(&concrete).is_some();
+    }
+    if shapes.len() > usize::BITS as usize {
+        return false;
+    }
+    let rank = shapes.iter().map(|s| s.as_ref().len()).max().unwrap_or(0);
+    let mut slots = 0;
+    let mut previous = None;
+    let mut minimum = 1usize;
+    for axis in 0..rank {
+        let mut varying = 0usize;
+        let mut known = None;
+        let mut first = None;
+        let mut uncertain = false;
+        for (port, shape) in shapes.iter().enumerate() {
+            let Some(&dim) = shape.as_ref().iter().rev().nth(axis) else {
+                continue;
+            };
+            if dim == Dim::Static(1) {
+                continue;
+            }
+            if let Some(n) = dim.as_static()
+                && known.replace(n).is_some_and(|old| old != n)
+            {
+                return false;
+            }
+            uncertain |= *first.get_or_insert(dim) != dim;
+            varying |= 1 << port;
+        }
+        if varying == 0 {
+            continue;
+        }
+        minimum = minimum.saturating_mul(known.unwrap_or(1));
+        if uncertain || previous != Some(varying) {
+            slots += 1;
+        }
+        previous = (!uncertain).then_some(varying);
+    }
+    slots <= 4 && minimum <= (i32::MAX - 3) as usize
+}
+
+#[test]
+fn symbolic_broadcast_bounds_each_possible_stride_pattern() {
+    use nxrt_ir::{
+        Dim::{Static as D, Symbolic},
+        SymbolId,
+    };
+    let b = Symbolic(SymbolId(0));
+    let t = Symbolic(SymbolId(1));
+    let x = [b, t, D(3), D(4), D(5), D(6)];
+    assert!(broadcast_fits_wire(&[&x[..], &[D(6)]]));
+    assert!(broadcast_fits_wire(&[
+        &x[..],
+        &[b, t, D(1), D(1), D(1), D(1)],
+        &[D(6)]
+    ]));
+    assert!(!broadcast_fits_wire(&[&x[..], &[D(7)]]));
+    assert!(!broadcast_fits_wire(&[
+        &x[..],
+        &[b, D(1), D(3), D(1), D(5), D(1)]
+    ]));
+    // Independent symbols can choose a different singleton on each axis.
+    assert!(!broadcast_fits_wire(&[[b; 5], [t; 5]]));
 }
 
 #[test]
@@ -1173,7 +1242,7 @@ fn batch_specializable(node: &Node, opset: u64) -> bool {
 }
 
 // Use representative dimensions only where they cannot change parameter
-// compatibility. Keep channel counts and Gemm contraction widths fixed.
+// compatibility. Keep channel counts fixed.
 // The runtime kernel repeats those checks on the actual input shapes.
 fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Vec<usize>> {
     let shape = shapes.first()?;
@@ -1211,41 +1280,6 @@ fn admission_input_shape(node: &Node, opset: u64, shapes: &[Shape]) -> Option<Ve
                 })
             })
             .collect();
-    }
-    if node.op_type == "Gemm" {
-        use nxrt_ir::gemm::{GemmAxes, ND_GEMM_OPSET};
-        if shape.len() < 2
-            || node.attr("transA").is_some_and(|v| v.as_int() != Some(0))
-            || shapes
-                .get(2)
-                .is_some_and(|bias| bias.iter().rev().skip(1).any(|d| d.as_static() != Some(1)))
-        {
-            return None;
-        }
-        let weights = shapes.get(1)?;
-        let trans_b = match node.attr("transB").map(|value| value.as_int()) {
-            None | Some(Some(0)) => false,
-            Some(Some(1)) => true,
-            _ => return None,
-        };
-        let axes = GemmAxes::new(
-            shape.len(),
-            weights.len(),
-            false,
-            trans_b,
-            opset >= ND_GEMM_OPSET,
-        )
-        .ok()?;
-        let k = weights[axes.b_k].as_static().filter(|&n| n > 0)?;
-        return Some(
-            shape
-                .iter()
-                .map(|d| {
-                    d.as_static()
-                        .unwrap_or(if *d == shape[axes.a_k] { k } else { 1 })
-                })
-                .collect(),
-        );
     }
     shape
         .iter()
@@ -2001,7 +2035,15 @@ impl ExecutionProvider for DriftProvider {
         {
             return contiguous_matmul();
         }
-        let dynamic_support = if let [left, right] = dtypes
+        let dynamic_support = if let Some(options) = region::GemmOptions::parse(node, opset) {
+            Some((
+                shapes.len() == node.inputs().len()
+                    && dtypes.len() == shapes.len()
+                    && dtypes.iter().all(|d| *d == DataType::Float32)
+                    && options.supports_shapes(&shapes.iter().collect::<Vec<_>>(), opset),
+                "ML Drift standalone Gemm needs compatible FP32 matrix and bias shapes within device index and broadcast limits",
+            ))
+        } else if let [left, right] = dtypes
             && left == right
             && bitwise::word_arithmetic(node, opset)
                 .is_some_and(|operation| operation.paired_opcode(*left).is_some())
@@ -2335,9 +2377,6 @@ impl ExecutionProvider for DriftProvider {
             if node.op_type == "BiasGelu" {
                 return float_inputs && region::BiasGelu::new(node, opset, shapes).is_some();
             }
-            if node.op_type == "Gemm" {
-                return float_inputs && region::Gemm::new(node, opset, shapes).is_some();
-            }
             if matches!(node.op_type.as_str(), "Sum" | "Mean" | "Max" | "Min") {
                 return float_inputs && region::Variadic::new(node, opset, shapes).is_some();
             }
@@ -2472,9 +2511,11 @@ impl ExecutionProvider for DriftProvider {
             return Ok(compress.prepare(Arc::clone(&self.backend)));
         }
         if batch_specializable(node, opset)
-            && shapes
+            && (shapes
                 .first()
                 .is_none_or(|s| s.is_empty() || s.contains(&0))
+                || (node.op_type == "Gemm"
+                    && shapes.iter().any(|s| s.contains(&0) || s.is_empty())))
         {
             let node = node.clone();
             let backend = Arc::clone(&self.backend);
@@ -3524,29 +3565,39 @@ mod tests {
     #[test]
     fn symbolic_gemm_uses_the_stored_weight_orientation() {
         use nxrt_ir::{Dim, SymbolId, static_shape};
-        let mut n = Node::new(NodeId(0), "Gemm", vec![], vec![]);
+        let mut n = Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+            vec![ValueId(3)],
+        );
         let seq = Dim::Symbolic(SymbolId(0));
-        let mut shapes = vec![
-            vec![Dim::Static(3), seq, Dim::Static(8)],
-            static_shape([8, 16]),
-            static_shape([1, 16]),
-        ];
-        assert_eq!(admission_input_shape(&n, 29, &shapes), Some(vec![3, 1, 8]));
-        assert_eq!(admission_input_shape(&n, 28, &shapes), None);
-        shapes[2] = static_shape([2, 16]);
-        assert_eq!(admission_input_shape(&n, 29, &shapes), None);
-        shapes.pop();
-        shapes[0][2] = seq;
-        assert_eq!(admission_input_shape(&n, 29, &shapes), Some(vec![3, 8, 8]));
-        shapes[0][2] = Dim::Symbolic(SymbolId(1));
+        let a = vec![Dim::Static(3), seq, Dim::Static(8)];
+        let fits = |node: &Node, v, w: Shape, c: Shape| {
+            region::GemmOptions::parse(node, v)
+                .unwrap()
+                .supports_shapes(&[&a, &w, &c], v)
+        };
+        assert!(fits(&n, 29, static_shape([8, 16]), static_shape([1, 16])));
+        assert!(!fits(&n, 28, static_shape([8, 16]), static_shape([1, 16])));
+        assert!(fits(&n, 29, static_shape([8, 16]), static_shape([2, 16])));
+        assert!(!fits(&n, 29, static_shape([7, 16]), static_shape([1, 16])));
         n.attributes.insert("transB".into(), Attribute::Int(1));
-        assert_eq!(admission_input_shape(&n, 29, &shapes), Some(vec![3, 1, 16]));
-        shapes[1][1] = seq;
-        assert_eq!(admission_input_shape(&n, 29, &shapes), None);
-        shapes[1] = static_shape([16, 8]);
-        shapes[0][2] = Dim::Static(8);
+        assert!(fits(
+            &n,
+            29,
+            static_shape([16, 8]),
+            vec![seq, Dim::Static(16)]
+        ));
+        assert!(!fits(&n, 29, static_shape([8, 16]), static_shape([1, 16])));
         n.attributes.insert("transA".into(), Attribute::Int(1));
-        assert_eq!(admission_input_shape(&n, 29, &shapes), None);
+        assert!(fits(
+            &n,
+            29,
+            vec![Dim::Static(16), seq],
+            static_shape([8, 16])
+        ));
+        assert!(!fits(&n, 29, static_shape([16, 8]), static_shape([7, 16])));
     }
 
     #[test]

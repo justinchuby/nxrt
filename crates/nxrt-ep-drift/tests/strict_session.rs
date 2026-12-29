@@ -27574,33 +27574,89 @@ fn strict_signed_unary_words() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_high_rank_broadcast_views() -> anyhow::Result<()> {
+    check_broadcast_views(false)?;
+    check_broadcast_views(true)
+}
+
+fn check_broadcast_views(dynamic: bool) -> anyhow::Result<()> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let shape = [2, 3, 4, 7, 8];
+    let mut dims = static_shape([2, 3, 4, 7, 8]);
+    if dynamic {
+        dims[0] = Dim::Symbolic(g.intern_symbol("batch"));
+    }
     let bias_shape = [1, 3, 1, 1, 8];
-    let x = g.create_named_value("x", DataType::Float32, static_shape(shape));
+    let x = g.create_named_value("x", DataType::Float32, dims.clone());
     let b = g.create_named_value("b", DataType::Float32, static_shape(bias_shape));
-    let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
-    let mask = g.create_named_value("mask", DataType::Bool, static_shape(shape));
+    let y = g.create_named_value("y", DataType::Float32, dims.clone());
+    let mask = g.create_named_value("mask", DataType::Bool, dims.clone());
     g.set_inputs(vec![x, b]);
     g.set_outputs(vec![y, mask]);
     for (id, op, out) in [(0, "Add", y), (1, "Less", mask)] {
         g.insert_node(Node::new(NodeId(id), op, vec![Some(x), Some(b)], vec![out]));
     }
     let mut session = strict_test_builder()?(g)?;
-    let values: Vec<_> = (0..shape.iter().product())
-        .map(|i: usize| (i % 29) as f32)
-        .collect();
-    let bias: Vec<_> = (0..24).map(|i| i as f32).collect();
-    let x = Tensor::from_f32(&shape, &values)?;
-    let b = Tensor::from_f32(&bias_shape, &bias)?;
-    let result = session.run(&[("x", &x), ("b", &b)])?;
-    let sums = result[0].to_vec_f32();
-    let flags = result[1].as_bytes();
-    for (i, &v) in values.iter().enumerate() {
-        let offset = bias[(i / (4 * 7 * 8)) % 3 * 8 + i % 8];
-        assert_eq!(sums[i], v + offset);
-        assert_eq!(flags[i], u8::from(v < offset));
+    for &batch in if dynamic { &[1, 5, 2][..] } else { &[2][..] } {
+        let shape = [batch, 3, 4, 7, 8];
+        let values: Vec<_> = (0..shape.iter().product())
+            .map(|i: usize| (i % 29) as f32)
+            .collect();
+        let bias: Vec<_> = (0..24).map(|i| i as f32).collect();
+        let x = Tensor::from_f32(&shape, &values)?;
+        let b = Tensor::from_f32(&bias_shape, &bias)?;
+        let result = session.run(&[("x", &x), ("b", &b)])?;
+        let sums = result[0].to_vec_f32();
+        let flags = result[1].as_bytes();
+        for (i, &v) in values.iter().enumerate() {
+            let offset = bias[(i / (4 * 7 * 8)) % 3 * 8 + i % 8];
+            assert_eq!(sums[i], v + offset);
+            assert_eq!(flags[i], u8::from(v < offset));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_rebind_gemm() -> anyhow::Result<()> {
+    for prefix in [vec![], vec![2usize, 3, 2]] {
+        let dims = |tail: &[Dim]| {
+            let mut d = static_shape(prefix.clone());
+            d.extend_from_slice(tail);
+            d
+        };
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let m = Dim::Symbolic(g.intern_symbol("rows"));
+        let k = Dim::Symbolic(g.intern_symbol("inner"));
+        let n = Dim::Static(3);
+        let x = g.create_named_value("x", DataType::Float32, dims(&[k, m]));
+        let w = g.create_named_value("w", DataType::Float32, vec![k, n]);
+        let b = g.create_named_value("b", DataType::Float32, vec![m, Dim::Static(1)]);
+        let y = g.create_named_value("y", DataType::Float32, dims(&[m, n]));
+        g.set_inputs(vec![x, w, b]);
+        g.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w), Some(b)], vec![y]);
+        node.attributes.insert("transA".into(), Attribute::Int(1));
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(0.5));
+        node.attributes.insert("beta".into(), Attribute::Float(-1.));
+        g.insert_node(node);
+        let mut session = strict_test_builder()?(g)?;
+        for (rows, inner) in [(3, 2), (7, 5), (1, 4), (3, 2)] {
+            let mut shape = prefix.clone();
+            shape.extend([inner, rows]);
+            let x = Tensor::from_f32(&shape, &vec![2.; shape.iter().product()])?;
+            let w = Tensor::from_f32(&[inner, 3], &[1., 2., 3.].repeat(inner))?;
+            let b = Tensor::from_f32(&[rows, 1], &(0..rows).map(|i| i as f32).collect::<Vec<_>>())?;
+            let y = session.run(&[("x", &x), ("w", &w), ("b", &b)])?;
+            let mut out = prefix.clone();
+            out.extend([rows, 3]);
+            assert_eq!(y[0].shape, out);
+            for (i, v) in y[0].to_vec_f32().into_iter().enumerate() {
+                assert_eq!(v, (inner * (1 + i % 3)) as f32 - (i / 3 % rows) as f32);
+            }
+        }
     }
     Ok(())
 }
