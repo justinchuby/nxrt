@@ -9,7 +9,8 @@ if [[ $# -gt 2 || "$simulator" == --playground || ( $# -eq 2 && ( "${2:-}" != --
     echo "Usage: $0 [--simulator|UDID [--playground]]" >&2
     exit 2
 fi
-if [[ -n "${NXRT_REPLAY_REPORT:-}" && -z "${simulator:-}" ]]; then
+window=$(python3 mobile/replay.py --window)
+if [[ ( "$window" != 0 || -n "${NXRT_REPLAY_REPORT:-}" ) && -z "${simulator:-}" ]]; then
     echo "Select a target for Lab replay." >&2
     exit 2
 fi
@@ -107,8 +108,9 @@ for platform in iphoneos iphonesimulator; do
                 "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json" | tee "$dir/result"
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
             if [[ "$variant" == core ]]; then
-                xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" | tee "$dir/replay"
+                xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" "$window" | tee "$dir/replay"
                 grep -qx 'NXRT replay passed' "$dir/replay"
+                python3 mobile/check-sustained.py "$window" "$replay" < "$dir/replay"
             fi
             if [[ "$variant" == hub ]]; then
                 xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" "$PWD/mobile/native" | tee "$dir/install"

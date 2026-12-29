@@ -1,11 +1,51 @@
 """Exercise the allowlist shared by both standalone consumer checks."""
 
 import json
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
 
-from replay import FIXTURES, arguments, stage_mnist
+from replay import FIXTURES, arguments, stage_mnist, window_seconds
+
+
+summarize = runpy.run_path(str(Path(__file__).with_name("check-sustained.py")))["summarize"]
+
+
+class SustainedTests(unittest.TestCase):
+    def setUp(self):
+        sample = {"thermal": "unavailable", "lowPower": False}
+        self.window = {"after": sample, "meanNs": 12.5, "stdDevNs": 0.5, "checked": 4, "elapsedNs": 1_000_000_000}
+        self.record = {
+            "schema": "nxrt.sustained.v1", "recipe": "external-zero-v1", "environment": "unknown", "os": "test",
+            "before": sample, "windows": [self.window] * 10, "config": "cpu", "route": "cpu:0", "runtime": "1",
+            "windowSeconds": 1,
+        }
+
+    def test_local_opt_in(self):
+        for value in (0, 1, 30):
+            self.assertEqual(window_seconds(str(value)), value)
+        for value in ("", "01", "-1", "31", "1.0", " 3", "1;echo", "2\n"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                window_seconds(value)
+        report = json.loads((FIXTURES / "replay.json").read_text())
+        self.assertEqual(arguments(report | {"window": 30}), arguments(report))
+
+    def test_honest_unavailable_and_complete(self):
+        self.assertIn("40 checked calls", summarize(self.record, 1, "cpu"))
+        with self.assertRaises(ValueError):
+            summarize(self.record, 2, "cpu")
+        with self.assertRaises(ValueError):
+            summarize(self.record, 1, "auto")
+
+    def test_reject_short_or_invalid_results(self):
+        for patch in ({"checked": False}, {"checked": 0}, {"stdDevNs": -1}, {"meanNs": float("nan")},
+                      {"elapsedNs": 999999999}, {"after": {"thermal": "critical", "lowPower": False}}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                summarize(self.record | {"windows": [self.window | patch] * 10}, 1, "cpu")
+        for count in (0, 9, 11):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                summarize(self.record | {"windows": [self.window] * count}, 1, "cpu")
 
 
 class ReplayTests(unittest.TestCase):

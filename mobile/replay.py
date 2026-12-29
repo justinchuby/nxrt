@@ -47,7 +47,20 @@ def arguments(report):
     return f"{policy}-{size}-{calls}{suffix}"
 
 
+def window_seconds(value):
+    # Only an explicit local option can request extra work. Bound each of ten windows.
+    if value not in {str(i) for i in range(31)}:
+        raise ReplayError("NXRT_SUSTAIN_WINDOW_SECONDS must be 0 (disabled) or 1 through 30.")
+    return int(value)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--window"]:
+        try:
+            print(window_seconds(os.environ.get("NXRT_SUSTAIN_WINDOW_SECONDS", "0")))
+        except ReplayError as error:
+            sys.exit(str(error))
+        sys.exit(0)
     fixture = FIXTURES / "external.nxrtpackage"
     if hashlib.sha256(fixture.read_bytes()).hexdigest() != "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf":
         sys.exit("Unexpected replay fixture revision")

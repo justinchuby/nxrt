@@ -40,7 +40,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Extend [local comparison history](#local-comparison-history) to accelerators with reliable driver and option identities. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Verify VoiceOver and TalkBack navigation across all screens after [automated checks](#device-ui-checks). Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
-| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify additional public replay recipes beyond MNIST. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
+| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead), [replay a public Lab report](#standalone-lab-replay) and [validate sustained runs](#sustained-lab-runs). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Qualify additional public replay recipes beyond MNIST. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
 
 ## Try Playground
 
@@ -1095,6 +1095,42 @@ variables unset for baseline package size checks.
 Reports for edited inputs, media or other models omit the recipe. Unsupported
 configurations fail before the build. No report content supplies a model path,
 download URL, input bytes or executable code.
+
+### Sustained Lab runs
+
+Set `NXRT_SUSTAIN_WINDOW_SECONDS` locally to run ten consecutive windows
+after a [standalone Lab replay](#standalone-lab-replay). The default is 0
+(disabled). Acceptable window lengths are 1 through 30 whole seconds. A
+shared report cannot enable the extra work. For example, run a minute with
+the bundled package, or set the two MNIST variables above to use MNIST.
+
+```bash
+NXRT_SUSTAIN_WINDOW_SECONDS=6 mobile/apple/check-ios.sh --simulator
+NXRT_SUSTAIN_WINDOW_SECONDS=6 ANDROID_SERIAL=emulator-5554 mobile/android/check-maven.sh
+```
+
+Use the same input, model revision, device and power conditions for repeats.
+The core consumer opens a third session with the requested candidate policy
+after closing the candidate and CPU reference sessions. It validates five
+warmup calls, then checks the shape and every output value on each timed call
+against the same fixed oracle. A mismatch fails the check. Each window finishes
+its last call before sampling the host. No per-call list grows with duration.
+
+The local `nxrtSustained` line contains a `nxrt.sustained.v1` JSON record.
+
+- `checked / (elapsedNs / 1e9)` gives checked calls per second. This wall
+  time includes SDK overhead, diagnostics and output validation.
+- `meanNs` and `stdDevNs` report native inference time and population
+  standard deviation within each window. They exclude the bridge and validation.
+- `before` and each `after` sample show power saving, platform thermal status
+  and process RSS in bytes when available. Missing RSS or unavailable thermal
+  status means unknown. Short transients can fall between samples. A critical
+  sample prevents the next window from starting. Fewer than ten windows fails
+  the host check, with the partial record retained in the command output.
+- Record the device model and SDK build separately when sharing results.
+  Android environment detection is a hint. A change in throughput alone does
+  not establish throttling. Simulator runs exercise correctness and reporting
+  only. The iOS script links an unsigned device slice and executes on Simulator.
 
 ### Text generation timing
 

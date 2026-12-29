@@ -9,7 +9,9 @@ import NXRTText
 #endif
 
 let arguments = CommandLine.arguments
-if arguments.count == 4 && arguments[1] == "--replay" {
+if [4, 5].contains(arguments.count) && arguments[1] == "--replay" {
+  let seconds = arguments.count == 5 ? Int(arguments[4]) : 0
+  guard let seconds, (0...30).contains(seconds) else { fatalError("Invalid sustained window") }
   let config = arguments[2].split(separator: "-")
   let mnist = config.count == 4 && config.last == "mnist"
   precondition((config.count == 3 || mnist) && ["auto", "cpu"].contains(String(config[0])))
@@ -25,18 +27,82 @@ if arguments.count == 4 && arguments[1] == "--replay" {
     0.14021875, -0.05528490, -0.04938382, 0.08432205, -0.05454041
   ] : [2]
   let cpu = PlacementPolicy.require(.cpu)
-  for (role, policy) in [("candidate", config[0] == "auto" ? .automatic : cpu), ("reference", cpu)] {
+  let candidate: PlacementPolicy = config[0] == "auto" ? .automatic : cpu
+  var runs = [("candidate", candidate), ("reference", cpu)]
+  if seconds > 0 { runs.append(("sustained", candidate)) }
+  for (role, policy) in runs {
     let session = try await Session.load(file, diagnostics: true, maxLoadBytes: limit,
                                          placement: policy, admission: admission)
     let evidence = try await session.preparationReport()
-    var samples: [Int64] = []
-    for _ in 0..<5 {
+    @MainActor func checkedRun() async throws -> Int64 {
       let y = try await session.run(inputs, outputs: [output])[output]!
       let values = try y.floats()
       precondition(y.shape == (mnist ? [1, 10] : [1]) && values.count == expected.count)
       precondition(zip(values, expected).allSatisfy { abs($0 - $1) <= (mnist ? 1e-5 : 0) })
       let stats = try await session.diagnostics()
-      samples.append(stats.lastRunNanoseconds!)
+      return stats.lastRunNanoseconds!
+    }
+    var samples: [Int64] = []
+    for _ in 0..<5 { samples.append(try await checkedRun()) }
+    if role == "sustained" {
+      let process = ProcessInfo.processInfo
+      func conditions() -> [String: Any] {
+        var sample: [String: Any] = ["lowPower": process.isLowPowerModeEnabled]
+        switch process.thermalState {
+        case .nominal: sample["thermal"] = "nominal"
+        case .fair: sample["thermal"] = "fair"
+        case .serious: sample["thermal"] = "serious"
+        case .critical: sample["thermal"] = "critical"
+        @unknown default: sample["thermal"] = "unavailable"
+        }
+        var info = mach_task_basic_info_data_t()
+        let capacity = MemoryLayout<mach_task_basic_info_data_t>.size / MemoryLayout<integer_t>.size
+        var size = mach_msg_type_number_t(capacity)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+          pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+            task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &size)
+          }
+        }
+        if status == KERN_SUCCESS, size == capacity, info.resident_size > 0 {
+          sample["rss"] = info.resident_size
+        }
+        return sample
+      }
+      var windows = [[String: Any]]()
+      let before = conditions()
+      var endpoint = before
+      for _ in 0..<10 {
+        if endpoint["thermal"] as? String == "critical" { break }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var elapsed: UInt64 = 0
+        var count = 0
+        var mean = 0.0
+        var m2 = 0.0
+        repeat {
+          let ns = Double(try await checkedRun())
+          count += 1
+          let delta = ns - mean
+          mean += delta / Double(count)
+          m2 += delta * (ns - mean)
+          elapsed = DispatchTime.now().uptimeNanoseconds - start
+        } while elapsed < UInt64(seconds) * 1_000_000_000
+        endpoint = conditions()
+        windows.append(["elapsedNs": elapsed, "checked": count, "meanNs": mean,
+                        "stdDevNs": sqrt(m2 / Double(count)), "after": endpoint])
+      }
+      #if targetEnvironment(simulator)
+      let environment = "simulator"
+      #else
+      let environment = "unknown"
+      #endif
+      let record: [String: Any] = [
+        "schema": "nxrt.sustained.v1", "environment": environment, "os": process.operatingSystemVersionString,
+        "before": before, "windows": windows, "config": arguments[2], "windowSeconds": seconds,
+        "recipe": mnist ? "mnist-zero-v1" : "external-zero-v1",
+        "runtime": Session.runtimeVersion, "route": evidence.routeSummary,
+      ]
+      let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+      print("nxrtSustained=" + String(decoding: data, as: UTF8.self))
     }
     await session.close()
     let warm = samples.dropFirst().sorted()
