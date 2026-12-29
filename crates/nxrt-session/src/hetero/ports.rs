@@ -1,0 +1,469 @@
+//! Bind region inputs, Device outputs and fixed sequence workspace.
+
+use super::*;
+
+pub(super) struct RegionInput {
+    pub(super) slot: RegionSlot,
+    pub(super) value: ValueId,
+    pub(super) name: String,
+    pub(super) owner: EpId,
+    pub(super) source: InputSource,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InputSource {
+    External,
+    Resident,
+    // The only fresh cross-provider input to an opaque Device call.
+    Upload(EpId, RegionSlot),
+    Materialize {
+        transfer: Transfer,
+        source: RegionSlot,
+        action: Materialization,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReadbackUse {
+    pub(super) private: bool,
+    pub(super) last_reader: bool,
+}
+
+impl RegionInput {
+    // Only a fresh upload can seed a private binding. Existing Device
+    // realizations must stay visible to their other planned readers.
+    pub(super) fn can_refill_from_host(&self) -> bool {
+        matches!(self.source, InputSource::External | InputSource::Upload(..))
+    }
+
+    pub(super) fn device_tensor<'a>(
+        &self,
+        residents: &'a RegionValues,
+    ) -> Result<&'a nxrt_ep_api::abi::PluginDeviceTensor> {
+        match residents.get(self.slot) {
+            Some(RegionValue::Opaque(tensor)) => Ok(tensor),
+            _ => Err(SessionError::Internal(format!(
+                "Device input '{}' has no resident tensor on planned EpId({})",
+                self.name, self.owner.0
+            ))),
+        }
+    }
+
+    /// Schedule one copy on the first consumer per destination. Subsequent
+    /// consumers borrow the realization until its planned release.
+    pub(super) fn plan(
+        graph: &Graph,
+        plan: &HeterogeneousPlan,
+        transfers: &RegionTransfers,
+        slots: &mut RegionSlots,
+        partition: &Partition,
+        value: ValueId,
+        name: String,
+    ) -> Result<Self> {
+        let destination = partition.ep;
+        let Some(node) = graph.value(value).producer() else {
+            let (slot, source) = slots.external(value, destination, partition.is_compiled_device());
+            return Ok(Self {
+                value,
+                name,
+                owner: destination,
+                slot,
+                source,
+            });
+        };
+        let Some(&producer) = plan.node_placement.get(&node) else {
+            return Err(SessionError::Internal(format!(
+                "producer node #{} of boundary value #{} has no selected provider; replan placement",
+                node.0, value.0,
+            )));
+        };
+        let owner = if plan
+            .shared_host_boundaries
+            .binary_search(&(producer, destination))
+            .is_ok()
+        {
+            producer
+        } else {
+            destination
+        };
+        let (slot, fresh) = slots.bind(value, owner);
+        let source = if producer == owner || !fresh {
+            InputSource::Resident
+        } else {
+            let (transfer, route) = transfers.get(value, producer, owner)?;
+            let source = slots.bind(value, producer).0;
+            match route {
+                TransferRoute::Upload => InputSource::Upload(producer, source),
+                TransferRoute::Materialize(action) => InputSource::Materialize {
+                    transfer,
+                    source,
+                    action,
+                },
+            }
+        };
+        Ok(Self {
+            value,
+            name,
+            owner,
+            slot,
+            source,
+        })
+    }
+}
+
+pub(super) fn resident_device_stream_requirement(graph: &Graph, value: ValueId) -> String {
+    let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+    format!(
+        "Device input #{} ('{name}') requires a resident Device value. Select a stream-aware registration",
+        value.0,
+    )
+}
+
+pub(super) fn synchronous_device_cut_resident_input(
+    plan: &HeterogeneousPlan,
+    graph: &Graph,
+) -> Result<Option<ValueId>> {
+    let mut slots = RegionSlots::default();
+    let transfers = plan.resolve_transfers(graph)?;
+    // Host consumers cannot reserve an upload on the Device slot.
+    for partition in &plan.partitions {
+        let PartitionExecution::CompiledDevice(_, inputs) = &partition.execution else {
+            continue;
+        };
+        for &value in inputs.values() {
+            let input = RegionInput::plan(
+                graph,
+                plan,
+                &transfers,
+                &mut slots,
+                partition,
+                value,
+                subgraph_value_name(value),
+            )?;
+            if matches!(input.source, InputSource::Resident) {
+                return Ok(Some(value));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One step per source partition in the same order. Keep the hot owner
+/// key here. Node lists and Host offers live only in the selected plan.
+pub(super) struct RegionStep {
+    pub(super) output_slots: Box<[RegionSlot]>,
+    pub(super) ep: EpId,
+    pub(super) input_feeds: Vec<RegionInput>,
+    pub(super) output_values: Vec<ValueId>,
+    pub(super) runner: RegionTarget,
+    pub(super) release_after: Vec<RegionRelease>,
+}
+
+impl RegionStep {
+    // Used only for indices admitted as Device calls by the region program.
+    pub(super) fn device_call(&self) -> &DeviceCall {
+        let RegionTarget::Device(call) = &self.runner else {
+            unreachable!("expected a planned Device call");
+        };
+        call
+    }
+}
+
+// A fixed submission owns uploads and internal outputs through their last
+// Device reader. A later Host transfer always needs a resident entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RegionRelease {
+    Resident(ValueId, EpId, RegionSlot),
+    DevicePort(ValueId, EpId, RegionSlot),
+}
+
+impl RegionRelease {
+    pub(super) fn slot(self) -> RegionSlot {
+        match self {
+            Self::Resident(_, _, slot) | Self::DevicePort(_, _, slot) => slot,
+        }
+    }
+    pub(super) fn key(self) -> (ValueId, EpId) {
+        match self {
+            Self::Resident(value, ep, _) | Self::DevicePort(value, ep, _) => (value, ep),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CompletedBatch {
+    Ordinary(usize),
+    PrivatePorts(usize),
+}
+
+impl CompletedBatch {
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Ordinary(count) | Self::PrivatePorts(count) => count,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeRegionId(pub(super) usize);
+
+pub(super) enum RegionTarget {
+    Native(NativeRegionId),
+    Device(DeviceCall),
+}
+
+pub(super) struct DeviceCall {
+    pub(super) invocation: nxrt_ep_api::abi::PreparedDeviceInvocation,
+    pub(super) ports: DevicePorts,
+    // Largest contiguous eager submission starting here, before stream certification.
+    pub(super) max_calls: usize,
+    // CPU-only suffix after THIS call, including when a stream declines
+    // the next candidate and shortens a planned submission.
+    pub(super) independent_cpu: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ProducerPort {
+    pub(super) region: usize,
+    pub(super) output: usize,
+}
+
+// A fixed binding must contain the origin and every Device reader.
+// Bounds are inclusive region indices. A Host mirror reads after the fence
+// and does not extend the Device submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FixedSpan {
+    pub(super) first: usize,
+    pub(super) last: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct InlineDestination {
+    pub(super) slot: RegionSlot,
+    pub(super) owner: EpId,
+}
+
+pub(super) struct DevicePorts {
+    pub(super) inline: Box<[Option<InlineDestination>]>,
+    pub(super) producers: Box<[Option<ProducerPort>]>,
+    pub(super) fixed: Option<FixedSpan>,
+    pub(super) fixed_readbacks: Box<[usize]>,
+}
+
+// Synchronous kernels download all outputs during Compute. Bind a private
+// download straight to its one Host realization. Materialize occurs only
+// on the first reader per destination, so later readers share that slot.
+pub(super) fn plan_inline_destinations(steps: &mut [RegionStep]) {
+    let mut destinations = HashMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        for (feed, input) in step.input_feeds.iter().enumerate() {
+            if let InputSource::Materialize {
+                source,
+                action: Materialization::Readback(usage),
+                ..
+            } = input.source
+                && usage.private
+            {
+                destinations
+                    .entry(source.0)
+                    .and_modify(|single| *single = None)
+                    .or_insert(Some((index, feed)));
+            }
+        }
+    }
+    for index in 0..steps.len() {
+        let (step, later) = steps[index..].split_first_mut().expect("in bounds");
+        let RegionTarget::Device(call) = &mut step.runner else {
+            continue;
+        };
+        call.ports.inline = step
+            .output_slots
+            .iter()
+            .map(|source| {
+                let (consumer, feed) = destinations.remove(&source.0)??;
+                let input = &mut later[consumer - index - 1].input_feeds[feed];
+                input.source = InputSource::Resident;
+                Some(InlineDestination {
+                    slot: input.slot,
+                    owner: input.owner,
+                })
+            })
+            .collect();
+    }
+}
+
+impl DevicePorts {
+    pub(super) fn plan(
+        region: usize,
+        ep: EpId,
+        inputs: &[ValueId],
+        outputs: &[ValueId],
+        produced: &mut HashMap<ValueId, (EpId, ProducerPort)>,
+    ) -> Self {
+        let producers = inputs
+            .iter()
+            .map(|id| {
+                produced
+                    .get(id)
+                    .filter(|(owner, _)| *owner == ep)
+                    .map(|(_, port)| *port)
+            })
+            .collect();
+        for (output, &value) in outputs.iter().enumerate() {
+            produced.insert(value, (ep, ProducerPort { region, output }));
+        }
+        Self {
+            producers,
+            inline: Box::default(),
+            fixed_readbacks: Box::default(),
+            fixed: Some(FixedSpan {
+                first: region,
+                last: region,
+            }),
+        }
+    }
+
+    // A previously submitted producer is already resident. Only outputs in
+    // this actual stream submission can be addressed by relative call index.
+    pub(super) fn forwarded(&self, slot: usize, first: usize) -> Option<(usize, usize)> {
+        let producer = self.producers[slot]?;
+        Some((producer.region.checked_sub(first)?, producer.output))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DeviceLane {
+    // Release graph handles and their resident bindings before the stream.
+    pub(super) fixed_sequences: Option<FixedSequences>,
+    // Only an explicitly retained lane can see the same region again.
+    pub(super) workspace: Option<Box<DeviceWorkspace>>,
+    pub(super) stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
+}
+
+impl DeviceLane {
+    pub(crate) fn retire_captures(&mut self) -> Result<bool> {
+        let mut retired = false;
+        if let Some(sequences) = &mut self.fixed_sequences {
+            for entry in sequences.starts.values_mut() {
+                retired |= entry.retire_capture()?;
+            }
+        }
+        Ok(retired)
+    }
+}
+
+pub(super) struct FixedSequences {
+    pub(super) starts: HashMap<usize, FixedSequence>,
+    pub(super) policy: FixedSequencePolicy,
+}
+
+impl FixedSequences {
+    pub(super) fn new(policy: FixedSequencePolicy) -> Self {
+        Self {
+            starts: HashMap::new(),
+            policy,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FixedSequencePolicy {
+    Automatic,
+    Reuse,
+    Capture,
+}
+
+#[derive(Default)]
+pub(super) struct DeviceWorkspace {
+    pub(super) region_scratch: HashMap<usize, Vec<PluginDeviceAllocation>>,
+    pub(super) bindings: DeviceBindings,
+    pub(super) dispatches: Vec<nxrt_ep_api::abi::PreparedDeviceDispatch>,
+}
+
+#[derive(Default)]
+pub(super) struct DeviceBindings {
+    pub(super) ports: PluginDevicePorts,
+    // Successful binding drains the allocations. Only capacity survives.
+    pub(super) output_slots: Vec<PluginDeviceAllocation>,
+}
+
+/// First use of a private upload. Later readers share that allocation.
+/// Both indices are relative to the fixed sequence, independent of Host addresses.
+pub(super) struct FixedRefill {
+    pub(super) call: usize,
+    pub(super) slot: usize,
+}
+
+pub(super) struct FixedSequencePlan {
+    pub(super) calls: usize,
+    pub(super) refills: Box<[FixedRefill]>,
+}
+
+pub(super) enum FixedSequence {
+    Declined,
+    Failed,
+    ReleasedAfterAttempt,
+    Prepared {
+        sequence: nxrt_ep_api::abi::FixedDeviceSequence,
+        plan: FixedSequencePlan,
+        recording: FixedRecording,
+    },
+}
+
+impl FixedSequence {
+    pub(super) fn retire_capture(&mut self) -> Result<bool> {
+        match self {
+            Self::Prepared { sequence, .. } => Ok(sequence.retire_capture()?),
+            Self::Declined | Self::Failed | Self::ReleasedAfterAttempt => Ok(false),
+        }
+    }
+}
+
+/// An eager submission cannot retain a binding beyond its scheduled release.
+pub(super) fn can_share_fence(
+    ep: EpId,
+    release_after: &[RegionRelease],
+    next: &[RegionInput],
+) -> bool {
+    !release_after.iter().any(|release| release.key().1 == ep)
+        && next.iter().all(|input| {
+            input.owner == ep
+                && (matches!(input.source, InputSource::Resident) || input.can_refill_from_host())
+        })
+}
+
+/// Output order and backing selection are fixed by the finalized cover.
+/// Only repeated positions need an independent copy of an earlier result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputSlot {
+    Forward(ValueId),
+    Resident(ValueId, EpId, RegionSlot),
+    Repeat(usize),
+}
+
+/// A Native producer publishes through its own provider. Only forwarding
+/// and repetition need a separate allocation from the Host output owner.
+pub(super) fn host_output_copy(
+    graph: &Graph,
+    positions: &OutputPositions,
+    index: usize,
+    value: ValueId,
+) -> Option<OutputSlot> {
+    if let Some(slot) = positions.repeated_from(index, value) {
+        return Some(OutputSlot::Repeat(slot));
+    }
+    graph
+        .try_value(value)
+        .and_then(|port| port.producer())
+        .is_none()
+        .then_some(OutputSlot::Forward(value))
+}
+
+pub(crate) fn host_regions_publish_all_outputs(graph: &Graph) -> bool {
+    let positions = OutputPositions::new(graph, |_| false);
+    graph
+        .outputs()
+        .iter()
+        .enumerate()
+        .all(|(index, &value)| host_output_copy(graph, &positions, index, value).is_none())
+}
