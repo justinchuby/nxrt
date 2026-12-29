@@ -20,3 +20,4 @@
 }
 -keep class ai.nxrt.StateNative { native <methods>; }
 -keep class ai.nxrt.TextNative { native <methods>; }
+-keep class ai.nxrt.AdmissionNative { native <methods>; }

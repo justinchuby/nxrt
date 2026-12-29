@@ -188,3 +188,27 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   #expect(stats.fallback)
   #expect(try output["Y"]?.floats() == [0, 0, 2, 3])
 }
+
+@Test func sharedHostAdmission() async throws {
+  let host = try HostAdmission(limit: 0)
+  await #expect(throws: NXRTError.self) { try await Session.load(fixture, admission: host) }
+  try host.setLimit(1)
+  let first = try await Session.load(fixture, diagnostics: true, admission: host)
+  let second = try await Session.load(fixture, admission: host)
+  try host.setLimit(0)
+  for session in [first, second] {
+    await #expect(throws: NXRTError.self) { try await session.run(["X": input], outputs: ["Y"]) }
+  }
+  #expect(try await first.diagnostics().successfulRuns == 0)
+  #expect(try host.snapshot().active == 0)
+  let independent = try await Session.load(fixture)
+  _ = try await independent.run(["X": input], outputs: ["Y"])
+  await independent.close()
+  try host.setLimit(1)
+  for session in [first, second] {
+    let result = try await session.run(["X": input], outputs: ["Y"])
+    #expect(try result["Y"]?.floats() == [0, 0, 2, 3])
+    await session.close()
+  }
+  #expect(try host.snapshot().active == 0)
+}

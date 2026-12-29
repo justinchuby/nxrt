@@ -91,7 +91,7 @@ public final class Session: Sendable {
   /// maxLoadBytes tightens loader limits on source, expanded protobuf and inline tensors.
   /// It does not limit external mappings or execution memory.
   public static func load(_ model: URL, diagnostics: Bool = false, maxLoadBytes: Int? = nil,
-                          placement: PlacementPolicy = .automatic) async throws -> Session {
+                          placement: PlacementPolicy = .automatic, admission: HostAdmission? = nil) async throws -> Session {
     if let maxLoadBytes, maxLoadBytes <= 0 {
       throw NXRTError("Use a positive byte limit or omit maxLoadBytes for loader defaults.")
     }
@@ -104,10 +104,13 @@ public final class Session: Sendable {
     let session = Session()
     try await session.worker.start(release: { nxrt_release_session($0) }) {
       var handle: OpaquePointer?
-      if diagnostics || maxLoadBytes != nil || placement != .automatic {
+      if diagnostics || maxLoadBytes != nil || placement != .automatic || admission != nil {
         var options: OpaquePointer?
         try check(nxrt_create_session_options(&options), "Creating session options")
         defer { nxrt_release_session_options(options) }
+        if let admission {
+          try check(nxrt_set_session_admission(options, admission.handle), "Binding host admission")
+        }
         try placement.apply(options)
         if diagnostics { try check(nxrt_enable_session_diagnostics(options), "Enabling diagnostics") }
         if let maxLoadBytes {

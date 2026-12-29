@@ -97,10 +97,13 @@ class SessionPlacement internal constructor(
 }
 
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
-class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy) : Closeable {
+class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy,
+                                  admission: HostAdmission?) : Closeable {
     private val owner = Thread.currentThread()
-    private var handle = Native.open(path.utf8("Model path"), diagnostics, limit,
-        placement.device?.wire?.encodeToByteArray(), placement is PlacementPolicy.Prefer)
+    private var handle = admission.withGrant { host ->
+        Native.open(path.utf8("Model path"), diagnostics, limit, placement.device?.wire?.encodeToByteArray(),
+            placement is PlacementPolicy.Prefer, host)
+    }
 
     companion object {
         val runtimeVersion: String get() = Native.version().decodeToString()
@@ -118,11 +121,11 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
          * External mappings and execution memory are separate.
          */
         fun open(path: String, diagnostics: Boolean = false, maxLoadBytes: Long? = null,
-                 placement: PlacementPolicy = PlacementPolicy.Automatic): Session {
+                 placement: PlacementPolicy = PlacementPolicy.Automatic, admission: HostAdmission? = null): Session {
             require(maxLoadBytes == null || maxLoadBytes > 0) {
                 "Use a positive byte limit or omit maxLoadBytes for loader defaults."
             }
-            return Session(path, diagnostics, maxLoadBytes ?: 0, placement)
+            return Session(path, diagnostics, maxLoadBytes ?: 0, placement, admission)
         }
     }
 
@@ -182,7 +185,7 @@ private object Native {
 
     external fun version(): ByteArray
     external fun inspect(path: ByteArray, limit: Long): ModelDeclaration
-    external fun open(path: ByteArray, diagnostics: Boolean, limit: Long, device: ByteArray?, fallback: Boolean): Long
+    external fun open(path: ByteArray, diagnostics: Boolean, limit: Long, device: ByteArray?, fallback: Boolean, host: Long): Long
     external fun placement(session: Long): SessionPlacement
     external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>

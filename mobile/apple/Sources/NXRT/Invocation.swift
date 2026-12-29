@@ -88,7 +88,7 @@ public final class InvocationSession: Sendable {
   private init() {}
 
   public static func load(_ model: URL, owners: [String: StateOwner],
-                          maxLoadBytes: Int? = nil) async throws -> InvocationSession {
+                          maxLoadBytes: Int? = nil, admission: HostAdmission? = nil) async throws -> InvocationSession {
     try Task.checkCancellation()
     let path = model.path(percentEncoded: false)
     guard model.isFileURL, !path.isEmpty, !path.utf8.contains(0), (maxLoadBytes ?? 1) > 0 else {
@@ -98,7 +98,7 @@ public final class InvocationSession: Sendable {
     try await session.worker.start(release: { nxrt_release_invocation($0) }) {
       try withBindings(owners, make: { NxrtOwnerInput(name: $0, owner: $1.handle) }) { bindings in
         var raw: OpaquePointer?
-        try check(nxrt_create_invocation(path, maxLoadBytes ?? 0, bindings, bindings.count, &raw),
+        try check(nxrt_create_invocation(path, maxLoadBytes ?? 0, bindings, bindings.count, admission?.handle, &raw),
                   "Loading state graph")
         guard let raw else { throw NXRTError("Missing invocation session.") }
         return raw

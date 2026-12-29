@@ -14,7 +14,10 @@ use std::{
 
 pub struct NxrtStateOwner(StateOwner);
 pub struct NxrtState(StateValue);
-pub struct NxrtInvocation(InvocationSession);
+pub struct NxrtInvocation(
+    InvocationSession,
+    Option<nxrt_session::admission::Admission>,
+);
 pub struct NxrtResults {
     tensors: HashMap<String, SessionOutput>,
     states: HashMap<String, StateValue>,
@@ -104,18 +107,22 @@ pub unsafe extern "C" fn nxrt_create_state_owner(
 /// loader defaults. Keep mapped model files immutable through last use.
 /// # Safety
 /// Provide a live path, count borrowed bindings with live names and owners,
-/// and an independent writable output. Release with nxrt_release_invocation.
+/// an optional live admission handle and an independent writable output.
+/// Release with nxrt_release_invocation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_create_invocation(
     path: *const c_char,
     max_bytes: usize,
     owners: *const NxrtOwnerInput,
     count: usize,
+    host: *const super::admission::NxrtAdmission,
     out: *mut *mut NxrtInvocation,
 ) -> *mut OrtStatus {
     // SAFETY: arguments are borrowed for this call only.
     unsafe {
         create(out, || {
+            let admission = host.as_ref().map(|host| &host.0);
+            let _permit = super::admission::enter(admission)?;
             let mut bindings = Vec::new();
             for binding in inputs(owners, count)? {
                 let owner = binding
@@ -131,7 +138,7 @@ pub unsafe extern "C" fn nxrt_create_invocation(
             .map_err(|e| (map_loader_error(&e), e.to_string()))?;
             let providers = ExecutionProviderOrder::new(nxrt_session::cpu_allocator());
             InvocationSession::new(graph, weights, providers, &bindings)
-                .map(NxrtInvocation)
+                .map(|session| NxrtInvocation(session, admission.cloned()))
                 .map_err(session_err)
         })
     }
@@ -153,6 +160,7 @@ pub unsafe extern "C" fn nxrt_empty_state(
             let session = session
                 .as_ref()
                 .ok_or_else(|| invalid("missing invocation"))?;
+            let _permit = super::admission::enter(session.1.as_ref())?;
             session
                 .0
                 .empty(text(name)?)
@@ -180,6 +188,7 @@ pub unsafe extern "C" fn nxrt_initial_fields(
             let session = session
                 .as_ref()
                 .ok_or_else(|| invalid("missing invocation"))?;
+            let _permit = super::admission::enter(session.1.as_ref())?;
             let mut values = Vec::new();
             for field in inputs(fields, count)? {
                 let value = field
@@ -224,6 +233,7 @@ pub unsafe extern "C" fn nxrt_invoke(
             let session = session
                 .as_mut()
                 .ok_or_else(|| invalid("missing invocation"))?;
+            let _permit = super::admission::enter(session.1.as_ref())?;
             let mut feeds = Vec::new();
             for input in inputs(tensors, n_tensors)? {
                 let value = input
