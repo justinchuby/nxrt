@@ -48,7 +48,7 @@ jobs:
           mobile/apple/check-swift.sh
           mobile/apple/stage-swift.sh --genai
           mobile/apple/check-swift.sh --genai
-          mobile/apple/check-ios.sh --simulator
+          mobile/apple/check-ios.sh --simulator --playground
           cd mobile/apple
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
             -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath DerivedData build
@@ -79,5 +79,6 @@ jobs:
           CXX_aarch64_linux_android="$tools/aarch64-linux-android26-clang++" \
           AR_aarch64_linux_android="$tools/llvm-ar" \
           cargo check --locked -p nxrt-genai-capi --target aarch64-linux-android
-          mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest
+          mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest \
+            :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest
           mobile/android/check-maven.sh

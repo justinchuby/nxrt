@@ -31,6 +31,16 @@ struct RunMemory: Encodable {
 
   private func size(_ bytes: UInt64?) -> String { bytes.map { "\($0) B" } ?? "unavailable" }
 
+  func activationSummary(_ bytes: Int64?, planning: Bool = true) -> String {
+    let estimate = planning ? (bytes.map { "\($0) bytes" } ?? "unavailable for this run")
+      : "unavailable for partitioned execution"
+    return """
+    Activation estimate · \(estimate)
+    Excludes weights, persistent state and workspace. RSS covers the whole process.
+    \(summary)
+    """
+  }
+
   var loadSummary: String {
     "Process RSS · before \(size(beforeLoad.residentBytes)) · loaded \(size(afterLoad.residentBytes))"
   }

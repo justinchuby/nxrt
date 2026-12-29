@@ -63,6 +63,7 @@ let report: [String: Any] = [
 let jsonReport = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
 print("nxrtStartup=" + String(decoding: jsonReport, as: UTF8.self))
 print("NXRT standalone inference passed")
+
 #if CHECK_HUB
 let descriptor = try Data(contentsOf: URL(fileURLWithPath: arguments[3]))
 let pin = try HubArtifact(descriptor: descriptor, maxBytes: 1_000_000)
@@ -87,10 +88,19 @@ for pixel in 0..<area {
   rgb[3 * pixel] = pixel % 224 < 112 ? 255 : 0
   rgb[3 * pixel + 1] = 128
 }
-let prepare = try await Session.load(recipe, admission: host)
+let prepare = try await Session.load(recipe, diagnostics: true, admission: host)
+let enabled = try await prepare.enableActivationMemoryPlan()
+precondition(enabled)
+let initial = try await prepare.diagnostics()
+precondition(initial.plannedActivationBytes == nil && initial.successfulRuns == 0)
 let prepared = try await prepare.run(["rgb": Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: rgb)],
                                      outputs: ["input"])
+let plan = try await prepare.diagnostics()
 await prepare.close()
+guard let bytes = plan.plannedActivationBytes, bytes > 0, plan.successfulRuns == 1 else {
+  fatalError("Missing activation estimate for RGB preprocessing")
+}
+print("NXRT image activation estimate · \(bytes) bytes")
 guard let image = prepared["input"], image.shape == [1, 3, 224, 224] else {
   fatalError("Expected NCHW MobileNet input")
 }

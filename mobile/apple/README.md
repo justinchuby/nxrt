@@ -257,8 +257,11 @@ for teardown even when the producer is paused.
 
 After building the generation XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
-Mobile CI uses `./check-ios.sh --simulator` to run all four consumers on an
-available iPhone simulator. It prefers an already booted device and shuts down
+Mobile CI uses `./check-ios.sh --simulator --playground` to run all four
+consumers and the Playground metrics and packaged graph tests on an
+available iPhone simulator. The UI test requires an empty model library.
+Omit `--playground` to run the consumers without installing the app.
+The script prefers an already booted device and shuts down
 only one it started. Use `./check-ios.sh <simulator-UDID>` to target a booted
 simulator explicitly. Each configuration checks repeated inference, admission,
 `external.nxrtpackage` and `history.nxrtpackage`. The full consumer also streams

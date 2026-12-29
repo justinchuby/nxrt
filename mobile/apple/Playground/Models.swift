@@ -269,7 +269,8 @@ private struct Measurement: Encodable {
     let route = placement + (session.fallback ? " · fallback" : "")
     func decimal(_ ns: Double) -> String { String(format: "%.3f", ns / 1e6) }
     let tail = warm.p95Nanoseconds.map { " · p95 \(ms($0))" } ?? ""
-    let activation = session.plannedActivationBytes.map { "\($0) bytes" } ?? "unavailable"
+    let activation = session.plannedActivationBytes.map { "Activation plan · \($0) bytes" }
+      ?? "Use Estimate activations for a separate run."
     return """
     \(route) · \(session.successfulRuns) runs
     Environment \(environment) · \(pageSizeBytes) B pages
@@ -277,7 +278,7 @@ private struct Measurement: Encodable {
     First \(ms(samplesNanoseconds[0])) ms
     Warm \(warm.count) (ms) · median \(decimal(warm.medianNanoseconds)) · SD \(decimal(warm.populationStdDevNanoseconds))\(tail)
     Kernel hits \(session.cacheHits) · misses \(session.cacheMisses) · prebound \(session.prebindHits)
-    Activation plan \(activation)
+    \(activation)
     \(memory.summary)
     Before · \(before.summary)
     After · \(after.summary)
@@ -804,6 +805,8 @@ struct Models: View {
           .disabled(missing)
         Button("Compare 5 runs with CPU") { useModel(entry) { try await inspect(entry, .compare) } }
           .disabled(missing)
+        Button("Estimate activations · 1 run") { useModel(entry) { try await inspect(entry, .activations) } }
+          .disabled(missing)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
       if let report {
@@ -821,7 +824,7 @@ struct Models: View {
     }
   }
 
-  private enum Inspection { case source, placement, run, measure, extended, compare }
+  private enum Inspection { case source, placement, run, measure, extended, compare, activations }
 
   private func inspect(_ selected: Entry, _ mode: Inspection) async throws {
     let count = mode == .extended ? 51 : (mode == .measure || mode == .compare ? 5 : 1)
@@ -855,7 +858,7 @@ struct Models: View {
       return
     }
     let before = measure ? try HostConditions(admission) : nil
-    let sampleLoad = measure || mode == .placement
+    let sampleLoad = measure || mode == .placement || mode == .activations
     let baseline = sampleLoad ? ProcessMemory.read() : nil
     let session = try await Session.load(path, diagnostics: sampleLoad, maxLoadBytes: graphLimit, placement: choice.policy, admission: admission)
     do {
@@ -873,6 +876,7 @@ struct Models: View {
         result = summary
         return
       }
+      let planning = mode == .activations ? try await session.enableActivationMemoryPlan() : false
       let ports = declaration.usingDefaults(evidence.signature)
       let inputs = try feeds(declaration.signature, ports, edits, dimensions)
       let names = ports.outputs.map(\.name)
@@ -883,8 +887,8 @@ struct Models: View {
         try Task.checkCancellation()
         outputs.removeAll()
         outputs = try await session.run(inputs, outputs: names)
+        if measure || mode == .activations { memorySamples.append(.read()) }
         if measure {
-          memorySamples.append(.read())
           let snapshot = try await session.diagnostics()
           guard let ns = snapshot.lastRunNanoseconds else { throw LabError("No native timing available.") }
           samples.append(ns)
@@ -916,7 +920,14 @@ struct Models: View {
           before: before, after: after,
           memory: RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples))
       }
-      result = "\(evidence.routeSummary)\n\(previewText)"
+      var summary = evidence.routeSummary
+      if mode == .activations, let baseline, let loaded {
+        let stats = try await session.diagnostics()
+        let memory = RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples)
+        summary += "\n" + memory.activationSummary(stats.plannedActivationBytes, planning: planning)
+      }
+      try Task.checkCancellation()
+      result = "\(summary)\n\(previewText)"
     } catch {
       await session.close()
       throw error
