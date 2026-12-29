@@ -333,6 +333,7 @@ struct Models: View {
   @State private var plan: HubArtifact?
   @State private var entries: [Entry]?
   @State private var selected: Entry?
+  @State private var storyPrompt = "Once upon a time"
   @State private var showingLibrary = false
   @State private var picker = false
   @State private var pending: [Downloads.Item] = []
@@ -452,7 +453,7 @@ struct Models: View {
         }
       }
       .onDisappear { job?.cancel() }
-      .onChange(of: phase) { if $0 == .background { job?.cancel() } }
+      .onChange(of: phase) { if $0 == .background { job?.cancel(); storyPrompt = "" } }
       .task {
         guard entries == nil else { return }
         do { try await refresh() } catch { message = error.localizedDescription }
@@ -669,6 +670,7 @@ struct Models: View {
 
   private func select(_ entry: Entry?) {
     selected = entry
+    storyPrompt = "Once upon a time"
     weights = nil
     dimensions = [:]
     browser = nil
@@ -735,9 +737,18 @@ struct Models: View {
     }
   }
 
+  private var openStory: ((String) -> Void)? {
+    guard let stories = Stories.pins,
+          let destination = entries?.first(where: { $0.source == stories.model.url }) else { return nil }
+    return { text in
+      select(destination)
+      storyPrompt = text
+    }
+  }
+
   @ViewBuilder private func library(_ entry: Entry) -> some View {
     if let stories = Stories.pins, entry.source == stories.model.url {
-      StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+      StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
     }
     Section("On this device") {
       Text(entry.label)
@@ -760,10 +771,10 @@ struct Models: View {
       }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
-      SpeechLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+      SpeechLab(pin: pin, root: entry.id, admission: admission, openStory: openStory, start: { useModel(entry, $0) })
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
-      PhotoLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+      PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory, start: { useModel(entry, $0) })
     }
     if let declaration {
       Section("Source declarations") {

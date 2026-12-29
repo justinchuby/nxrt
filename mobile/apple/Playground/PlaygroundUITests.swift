@@ -232,11 +232,15 @@ extension PlaygroundUITests {
     resume.tap()
     #endif
     let sample = app.buttons["Transcribe sample"]
-    XCTAssertTrue(sample.waitForExistence(timeout: 90), app.debugDescription)
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90), app.debugDescription)
+    if !sample.exists { app.swipeUp() }
+    XCTAssertTrue(sample.waitForExistence(timeout: 10), app.debugDescription)
     #if TEST_HUB_RECOVERY
     app.terminate()
     app.launch()
     app.tabBars.buttons["Models"].tap()
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 10), app.debugDescription)
+    if !sample.exists { app.swipeUp() }
     XCTAssertTrue(sample.waitForExistence(timeout: 10), app.debugDescription)
     XCTAssertFalse(resume.exists)
     #endif
@@ -259,6 +263,62 @@ extension PlaygroundUITests {
 }
 
 extension PlaygroundUITests {
+  @MainActor
+  func testStoryInputs() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    if !app.buttons["Check Hub file"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+      return XCTFail(app.debugDescription)
+    }
+    func tap(_ title: String, afterDownload: Bool = false) throws {
+      let button = app.buttons[title]
+      if afterDownload {
+        XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90), app.debugDescription)
+      }
+      if !button.waitForExistence(timeout: 2) || !button.isHittable { app.swipeUp() }
+      guard button.waitForExistence(timeout: 10) else { return XCTFail(app.debugDescription) }
+      button.tap()
+    }
+    func generate(_ prompt: String) throws {
+      let field = app.textFields["Story prompt"]
+      XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+      XCTAssertEqual(field.value as? String, prompt)
+      XCTAssertFalse(app.staticTexts["story"].exists)
+      try tap("Generate story")
+      let timing = app.staticTexts["storyTiming"]
+      if !timing.waitForExistence(timeout: 3) { app.swipeUp() }
+      XCTAssertTrue(timing.waitForExistence(timeout: 45), app.debugDescription)
+      let text = app.staticTexts["story"].label
+      XCTAssertTrue(text.hasPrefix(prompt) && text.count > prompt.count)
+    }
+    try tap("Download TinyStories")
+    try tap("Add model", afterDownload: true)
+    try tap("Download MobileNetV2")
+    try tap("Try sample photo", afterDownload: true)
+    let labels = app.staticTexts["photoLabels"]
+    if !labels.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(labels.waitForExistence(timeout: 40), app.debugDescription)
+    let subject = try XCTUnwrap(labels.label.components(separatedBy: " ·").first)
+    try tap("Use top label in story")
+    try generate("Once upon a time, there was a \(subject)")
+    app.swipeDown()
+    try tap("Add model")
+    try tap("Download NeMo")
+    try tap("Transcribe sample", afterDownload: true)
+    let transcript = app.staticTexts["transcript"]
+    if !transcript.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(transcript.waitForExistence(timeout: 45), app.debugDescription)
+    try tap("Use transcript in story")
+    try generate("where is my brother now")
+    for count in (1...3).reversed() {
+      XCTAssertTrue(app.buttons["Library (\(count))"].waitForExistence(timeout: 5))
+      try tap("Delete from Models")
+    }
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 5))
+  }
+
   @MainActor
   func testStories() throws {
     let app = XCUIApplication()

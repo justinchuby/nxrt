@@ -60,7 +60,7 @@ private struct Photo: Transferable {
     rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: pixels)
   }
 
-  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (CGImage, String) {
+  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (preview: CGImage, labels: String, subject: String) {
     let photo: Photo
     if let item {
       guard let imported = try await item.loadTransferable(type: Photo.self) else { throw PhotoError.image }
@@ -100,10 +100,12 @@ private struct Photo: Transferable {
     let weights = scores.map { exp(Double($0) - Double(best)) }
     let total = weights.reduce(0, +)
     let top = weights.indices.sorted { weights[$0] > weights[$1] }.prefix(3)
+    func name(_ i: Int) -> String { String(labels[i].dropFirst(10).prefix { $0 != "," }) }
+    guard let first = top.first else { throw PhotoError.scores }
     return (photo.preview, top.map { i in
-      let label = labels[i].dropFirst(10).prefix { $0 != "," }
+      let label = name(i)
       return "\(label) · " + String(format: "%.1f%%", 100 * weights[i] / total)
-    }.joined(separator: "\n"))
+    }.joined(separator: "\n"), name(first))
   }
 }
 
@@ -115,9 +117,10 @@ struct PhotoLab: View {
   let pin: HubArtifact
   let root: URL
   let admission: HostAdmission
+  let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
-  @State private var result: (CGImage, String)?
+  @State private var result: (preview: CGImage, labels: String, subject: String)?
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
@@ -128,8 +131,13 @@ struct PhotoLab: View {
         .onChange(of: item) { selected in
           if let selected { item = nil; predict(selected) }
         }
-      if let (preview, labels) = result {
+      if let (preview, labels, subject) = result {
         Text(labels).accessibilityIdentifier("photoLabels")
+        if let openStory {
+          Button("Use top label in story") { openStory("Once upon a time, there was a \(subject)") }
+        } else {
+          Text("Install TinyStories first to write a story from the top label.").font(.footnote)
+        }
         Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
       }
     }

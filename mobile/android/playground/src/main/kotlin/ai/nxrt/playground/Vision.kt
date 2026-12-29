@@ -97,7 +97,9 @@ private fun Bitmap.input(): Tensor {
     return Tensor(2, longArrayOf(1, 224, 224, 3), pixels)
 }
 
-private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): String {
+private data class Prediction(val labels: String, val subject: String)
+
+private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): Prediction {
     val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
     val inputs = try {
         assets.open("mobilenet_input.onnx.textproto").use { src -> graph.outputStream().use { src.copyTo(it) } }
@@ -118,16 +120,19 @@ private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.
     val best = scores.max().toDouble()
     val weights = scores.map { exp(it - best) }
     val total = weights.sum()
-    return weights.indices.sortedByDescending { weights[it] }.take(3).joinToString("\n") {
-        val name = labels[it].substringAfter(' ').substringBefore(',')
-        String.format(Locale.ROOT, "%s · %.1f%%", name, 100 * weights[it] / total)
+    val top = weights.indices.sortedByDescending { weights[it] }.take(3)
+    fun name(i: Int) = labels[i].substringAfter(' ').substringBefore(',')
+    val summary = top.joinToString("\n") {
+        String.format(Locale.ROOT, "%s · %.1f%%", name(it), 100 * weights[it] / total)
     }
+    return Prediction(summary, name(top.first()))
 }
 
 @Composable
-internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
+                      openStory: ((String) -> Unit)?, start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
-    var result by remember { mutableStateOf<Pair<Bitmap, String>?>(null) }
+    var result by remember { mutableStateOf<Pair<Bitmap, Prediction>?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) result = null }
         lifecycle.addObserver(observer)
@@ -151,8 +156,15 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
     OutlinedButton({ picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }, enabled = idle) {
         Text("Choose photo")
     }
-    result?.let { (preview, labels) ->
-        Text(labels)
+    result?.let { (preview, prediction) ->
+        Text(prediction.labels)
+        if (openStory != null) {
+            Button({ openStory("Once upon a time, there was a ${prediction.subject}") }, enabled = idle) {
+                Text("Use top label in story")
+            }
+        } else {
+            Text("Install TinyStories first to write a story from the top label.")
+        }
         Image(preview.asImageBitmap(), "Center crop", Modifier.size(224.dp))
     }
 }
