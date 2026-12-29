@@ -5,7 +5,7 @@ use super::*;
 
 use std::collections::BTreeMap;
 
-#[must_use = "publish a nonempty row prefix or drop to reject the entire chunk"]
+#[must_use = "select or publish a nonempty row prefix, or drop to reject the chunk"]
 pub struct PendingAppendChunk {
     pending: PendingInvocation,
     rows: NonZeroUsize,
@@ -153,6 +153,14 @@ impl PendingAppendChunk {
     /// Publish only state. Drop this object to accept zero rows without
     /// spending an epoch. Failed cuts release every private version.
     pub fn publish(self, accepted: NonZeroUsize) -> Result<VersionPin<StateSlots>> {
+        Ok(self.select_prefix(accepted)?.publish()?.state)
+    }
+
+    /// Keep the selected state private under the original writer. Continue
+    /// with [PendingInvocation::then] or [PendingInvocation::retain].
+    /// The result has no tensor outputs, even at full width. Inspect the
+    /// original chunk before selection. A failed selection aborts the writer.
+    pub fn select_prefix(self, accepted: NonZeroUsize) -> Result<PendingInvocation> {
         let PendingInvocation { ticket, point } = self.pending;
         ticket.ensure_active()?;
         if accepted > self.rows {
@@ -186,6 +194,13 @@ impl PendingAppendChunk {
                 };
             }
         }
-        Ok(ticket.publish_pinned(state)?)
+        ticket.ensure_active()?;
+        Ok(PendingInvocation {
+            ticket,
+            point: Candidate {
+                state,
+                outputs: HashMap::new(),
+            },
+        })
     }
 }

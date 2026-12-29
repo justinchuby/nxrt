@@ -18,6 +18,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A rejected suffix that needs replacement before commit | [Rewind a private trajectory](#rewind-a-private-trajectory) under the same writer |
+| Only some rows of one call are valid | [Select a row prefix](#select-a-row-prefix) and optionally run a correction |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
 | A callback failed while delivering a reply | [Check what the workflow committed](#check-what-the-workflow-committed) before retrying |
@@ -653,6 +654,68 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=invoke::slots::recovery::rewind_ \
   --test_arg=invoke::slots::workflow::package::bundle::rewind_ \
   --test_output=all --nocache_test_results
+```
+
+### Select a row prefix
+
+Suppose one call appends four rows. You accept two and already have a
+replacement for the third. Publishing twice would let a reader see an
+incomplete correction. Keep the two accepted rows private, run the next
+session on them, then publish once.
+
+Use `stage_append_chunk` when the graph can prove each accepted row is
+independent of later rows in the append. You must know that row 2 means
+the same decision in every slot and batch lane. Each slot can have its
+own starting length. For a recurrent update or another graph without
+that proof, keep [whole calls](#rewind-a-private-trajectory) or rerun
+the shorter input.
+
+Start with a [bound writer](#bind-named-slots) and a compatible correction
+session. Pass the proposal inputs to
+`writer.stage_append_chunk(head.reserve(&base)?, &proposal)?`, where
+`base` is the current version. Inspect the returned chunk to decide
+how many rows to keep. For this example, pass `2.try_into()?` as
+`accepted` and the new row as `inputs`.
+
+```rust
+use std::num::NonZeroUsize;
+use nxrt_session::state::{BoundInvocation, PendingAppendChunk, SlotResults, StateInputs};
+
+pub fn correct_chunk(
+    chunk: PendingAppendChunk,
+    accepted: NonZeroUsize,
+    correction: &mut BoundInvocation,
+    inputs: StateInputs<'_>,
+) -> anyhow::Result<SlotResults> {
+    let prefix = chunk.select_prefix(accepted)?;
+    Ok(prefix.then(correction, &[], inputs)?.publish()?)
+}
+```
+
+The empty link list matters. Even the first query may have read all four
+rows. Selection discards every ordinary output, including at full width.
+Only the correction's outputs accompany the new state.
+
+- **Accept zero** by dropping the chunk. **Finish immediately** with
+  `chunk.publish(accepted)?` to receive just the state pin.
+- **Use managed components** by staging with
+  `components.stage_append_chunk("verify", &state, &base, &proposal)?`.
+  Call `chunk.select_prefix(accepted, 2.try_into()?)?` to get a trajectory.
+  The selected state is step 1. Run
+  `components.advance("correct", trial, &inputs)?` and publish step 2.
+  Use your component names in place of `verify` and `correct`.
+- **Handle failure** by starting a new attempt from the current head.
+  Selection and correction consume the attempt. An invalid count, a
+  failed correction or cancellation leaves the committed state unchanged.
+
+Run the [direct and managed examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+on CPU. They compare all four nonempty prefixes to shorter executions,
+check the next read and exercise a failed correction.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::chunk:: --test_output=all --nocache_test_results
 ```
 
 ### Release earlier choices under memory pressure
