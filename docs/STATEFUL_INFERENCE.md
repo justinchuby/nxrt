@@ -10,6 +10,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
+| A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
@@ -216,6 +217,55 @@ assert_eq!(fork.pin()?.get().get("first")?.history()?.length, 1);
   and decide whether the request still applies. A fork has its own version.
 - See [creating the head and binding the producer](architecture/STATE_OPERATORS.md#managed-slots-in-memory)
   and [budgeting concurrent writes](genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
+
+## Publish a descendant
+
+Suppose you try several corrections to a sensor reading. One correction
+itself has two alternatives. You want one of those alternatives on the
+main stream and still need the original correction for comparison.
+
+Starting from `head`, `step` and `value` in the [streaming sum example](../crates/nxrt-engine/examples/streaming_sum.rs),
+replace the code from `// Try a corrected reading` up to `Ok(())` with
+the following code. The root starts at 2.
+
+```rust
+let (trial, outer) = head.pin()?.fork_for_promotion();
+let intermediate = step.run(
+    trial.reserve(&trial.version()?)?, &[("sample", &value(3.)?)],
+)?;
+let (leaf, inner) = intermediate.state.fork_for_promotion();
+let winner = step.run(
+    leaf.reserve(&leaf.version()?)?, &[("sample", &value(4.)?)],
+)?;
+let selected = head.reserve(outer.parent())?
+    .promote_path(&outer, &[(&trial, &inner)], &winner.state)?;
+assert_eq!(&trial.version()?, intermediate.state.version());
+assert!(matches!(head.reserve(base.version()), Err(StateConflict::Stale { .. })));
+assert_eq!(head.version()?, *selected.version());
+println!("accepted descendant -> {}", total(&winner.outputs)?);
+```
+
+```text
+root     2 ──────────────────────────► 9   one commit
+         └─ outer                     ▲
+trial       2 + 3 = 5                 │    still 5
+                    └─ inner          │
+leaf                   5 + 4 = 9 ─────┘
+```
+
+Pair each live intermediate with the fork point it issued. List the
+pairs from the root's child toward the selected snapshot. For one direct
+child, use `promote`. For managed components, use
+`root.promote_path(&outer, &[(&trial, &inner)], &winner)?` with a
+`ManagedSnapshot`. A [workflow checkpoint](genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
+carries its own fork points.
+
+The selected pin can outlive its leaf. The root and each intermediate
+must still match the versions at which their forks were authorized.
+Restoring the same data advances the version. On conflict, keep the
+candidate for inspection and reevaluate it against the latest inputs.
+See [atomic selection and replay](architecture/STATE_OPERATORS.md#selecting-a-descendant-in-one-commit)
+for failure cases and a runnable two-slot test.
 
 ## Keep selected calls private until a decision
 
