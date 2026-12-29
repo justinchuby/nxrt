@@ -499,7 +499,7 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
         // Keep temporal attention joint and bound spatial working memory
         // independently of the requested clip length.
         let calls = engine.component_invocations();
-        assert_eq!(calls["latent_row"], frames as u64);
+        assert_eq!(calls["latent_rows"], frames as u64);
         assert_eq!(calls["vae"], frames as u64);
         assert_eq!(calls["pixels"], frames as u64);
         if checked {
@@ -557,6 +557,31 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
     assert_eq!(pixels.len(), row * 4);
     for (i, j) in [0, 1, 3, 4].into_iter().enumerate() {
         assert_eq!(pixels[i * row..(i + 1) * row], full[j * row..(j + 1) * row]);
+    }
+    for (size, batches) in [(1, 4), (2, 2), (3, 2), (5, 1)] {
+        let out = engine
+            .run_pipeline_outputs(select(4)?.with_input("decode_batch_size", scalar(size)?))?;
+        let calls = engine.component_invocations();
+        for stage in ["latent_rows", "vae", "pixels"] {
+            assert_eq!(calls[stage], batches, "{stage} at decode batch size {size}");
+        }
+        if checked {
+            assert_eq!(calls["checker"], batches);
+        }
+        assert_eq!(out.aggregate("image").unwrap().to_vec_f32()?, pixels);
+        if checked {
+            assert_eq!(
+                out.aggregate("flagged").unwrap().to_vec_bool()?,
+                vec![false; 4]
+            );
+        }
+    }
+    for size in [i64::MIN, 0, 6, i64::MAX] {
+        assert!(
+            engine
+                .run_pipeline_outputs(select(4)?.with_input("decode_batch_size", scalar(size)?))
+                .is_err()
+        );
     }
     for n in [i64::MIN, 0, 1, 6, i64::MAX] {
         assert!(engine.run_pipeline_outputs(select(n)?).is_err());
