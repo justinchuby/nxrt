@@ -346,7 +346,11 @@ impl ExecutionProvider for AcceleratorEp {
             return Ok(Vec::new());
         };
         if let Some(events) = &self.host_search_events {
-            events.lock().unwrap().push("offers");
+            events.lock().unwrap().push(if retained.is_empty() {
+                "offers"
+            } else {
+                "retained"
+            });
         }
         if let Some(addresses) = &self.host_source_addresses {
             addresses
@@ -3245,12 +3249,9 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
     assert!(
         matches!(
             &error,
-            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
-                operation, source, ..
-            }) if operation.contains("compiling selected Host nodes")
-                && matches!(source.downcast_ref::<nxrt_ep_api::EpError>(),
-                    Some(nxrt_ep_api::EpError::KernelFailed(message))
-                        if message == "second CPU region failed to compile")
+            SessionError::RegionBuild { provider, region, source: nxrt_ep_api::EpError::KernelFailed(message) }
+                if provider == "cpu_ep" && region.contains("ai.onnx::Neg@29")
+                    && message == "second CPU region failed to compile"
         ),
         "{error}"
     );
@@ -9728,7 +9729,7 @@ fn caller_bound_compiler(
 }
 
 #[test]
-fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline() {
+fn ordered_host_cover_keeps_private_control_flow_ahead_of_terminal_fallback() {
     let graph = fixed_private_if_graph();
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
@@ -9817,25 +9818,19 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             continue;
         }
         let mut session = built.expect("an exact Host offer can own both private branches");
-        if let Some(fallback) = &fallback {
-            assert!(queries.lock().unwrap().is_empty());
-            assert!(Arc::ptr_eq(session.allocation_provider(), fallback));
-        } else {
-            assert_eq!(queries.lock().unwrap().len(), 1);
-            let routing = session.routing().expect("bind the admitted Host region");
-            let [region] = routing.program.plan.partitions.as_slice() else {
-                panic!("private bodies must stay in one Host region");
-            };
-            assert_eq!(region.ep, EpId(1));
-            assert_eq!(region.nodes, nodes);
-            assert!(matches!(
-                region.execution,
-                PartitionExecution::CompiledHost(_)
-            ));
-            let source = routing.program.plan.legalized_graph.as_deref().unwrap();
-            assert_eq!(source.opset_import(""), Some(11));
-            assert_eq!(source.subgraphs().len(), 2);
-        }
+        assert_eq!(queries.lock().unwrap().len(), 1);
+        let owner: Arc<dyn ExecutionProvider> = cpu.clone();
+        assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+        let routing = session.routing().expect("bind the admitted Host region");
+        let [region] = routing.program.plan.partitions.as_slice() else {
+            panic!("private bodies must stay in one Host region");
+        };
+        assert_eq!(region.ep, EpId(1));
+        assert_eq!(region.nodes, nodes);
+        assert!(region.is_compiled_host());
+        let source = routing.program.plan.legalized_graph.as_deref().unwrap();
+        assert_eq!(source.opset_import(""), Some(11));
+        assert_eq!(source.subgraphs().len(), 2);
         check_branches(&mut session);
     }
 
@@ -13697,12 +13692,8 @@ fn ordered_host_completion_backtracks_without_replacing_priority_regions() {
                 provider: tail.clone(),
             },
         ];
-        let plan = plan_ordered_host_cover(
-            &Arc::new(graph.clone()),
+        let plan = OrderedHostSource::new(&Arc::new(graph.clone()), &weights, &limits, None).plan(
             &mut providers,
-            &weights,
-            &limits,
-            None,
             Default::default(),
             None,
         );
@@ -18634,14 +18625,16 @@ fn ordered_session_keeps_host_region_cover_after_discrete_decline() {
             assert!(Arc::ptr_eq(session.allocation_provider(), fallback));
             assert!(session.routing().is_none());
             for host in &host_providers {
-                assert!(
+                assert_eq!(
                     host.host_model_paths
                         .as_ref()
                         .unwrap()
                         .lock()
                         .unwrap()
-                        .is_empty()
+                        .len(),
+                    1
                 );
+                assert!(host.compiled_host_claims.lock().unwrap().is_empty());
             }
         } else {
             let routes = session.routing().expect("retain the declared Host regions");
@@ -18711,17 +18704,10 @@ fn ordered_host_cover_prefers_a_valid_whole_offer_over_its_fragments() {
             vec![head.clone(), tail.clone(), whole]
         };
         providers.push(provider(1, offers));
-        let plan = plan_ordered_host_cover(
-            &Arc::new(graph.clone()),
-            &mut providers,
-            &weights,
-            &limits,
-            None,
-            Default::default(),
-            None,
-        )
-        .unwrap()
-        .expect("complete Host cover");
+        let plan = OrderedHostSource::new(&Arc::new(graph.clone()), &weights, &limits, None)
+            .plan(&mut providers, Default::default(), None)
+            .unwrap()
+            .expect("complete Host cover");
         let selected: Vec<_> = plan
             .partitions
             .iter()
@@ -18815,12 +18801,8 @@ fn priority_host_covers_skip_unusable_overlapping_offers() {
         for ordered in [true, false] {
             let mut providers = providers.clone();
             let plan = if ordered {
-                plan_ordered_host_cover(
-                    &graph,
+                OrderedHostSource::new(&graph, &weights, &limits, None).plan(
                     &mut providers,
-                    &weights,
-                    &limits,
-                    None,
                     Default::default(),
                     None,
                 )
@@ -18939,12 +18921,8 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
             },
         ];
         let result = if ordered {
-            plan_ordered_host_cover(
-                &graph,
+            OrderedHostSource::new(&graph, &weights, &limits, None).plan(
                 &mut providers,
-                &weights,
-                &limits,
-                None,
                 Default::default(),
                 Some((HostTerminal::Configured, &prepare)),
             )
@@ -19136,17 +19114,10 @@ fn priority_host_recovery_tries_the_gap_before_optional_cuts() {
             provider: Arc::new(terminal),
         },
     ];
-    let plan = plan_ordered_host_cover(
-        &graph,
-        &mut providers,
-        &weights(),
-        &OnnxLoadLimits::default(),
-        None,
-        Default::default(),
-        None,
-    )
-    .unwrap()
-    .expect("recovery must try the only offer for the gap within the trial limit");
+    let plan = OrderedHostSource::new(&graph, &weights(), &OnnxLoadLimits::default(), None)
+        .plan(&mut providers, Default::default(), None)
+        .unwrap()
+        .expect("recovery must try the only offer for the gap within the trial limit");
     let [head, tail] = plan.partitions.as_slice() else {
         panic!("the unique complete cover uses both providers");
     };
@@ -19218,17 +19189,10 @@ fn priority_host_recovery_keeps_pivot_order_when_deduplicating_invocations() {
     ];
     // Moving node 0 ahead of the mandatory gap after deduplication would
     // spend the trial budget on all the flexible choices below its dead end.
-    let plan = plan_ordered_host_cover(
-        &graph,
-        &mut providers,
-        &weights(),
-        &OnnxLoadLimits::default(),
-        None,
-        Default::default(),
-        None,
-    )
-    .unwrap()
-    .expect("dropping estimate variants must not make the valid cover unreachable");
+    let plan = OrderedHostSource::new(&graph, &weights(), &OnnxLoadLimits::default(), None)
+        .plan(&mut providers, Default::default(), None)
+        .unwrap()
+        .expect("dropping estimate variants must not make the valid cover unreachable");
     assert_eq!(
         plan.node_placement,
         nodes
@@ -19240,23 +19204,17 @@ fn priority_host_recovery_keeps_pivot_order_when_deduplicating_invocations() {
 }
 
 #[test]
-fn later_whole_provider_wins_without_discovering_earlier_partial_offers() {
-    let graph = build_chain(&["Neg", "Relu"]);
-    let id = graph.nodes().keys().next().unwrap();
-    let mut provider = AcceleratorEp::new(vec![]);
-    let queries = ModelPathLog::default();
-    provider.host_model_paths = Some(queries.clone());
-    provider.host_offers = Some(vec![SourceRegionClaim {
-        node_ids: vec![id, id],
-        input_values: Vec::new(),
-        output_values: Vec::new(),
-        lowered_work: None,
-    }]);
-    let whole = cpu_slot(1).provider;
-    let plan = crate::session_build::build_ordered_with_mode(
-        graph,
+fn ordered_host_selection_preserves_custom_context_preparation() {
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    primary.device = DeviceId::cpu();
+    primary.handles_ep_context = true;
+    primary.host_model_paths = Some(ModelPathLog::default());
+    let primary = Arc::new(primary);
+    let owner: Arc<dyn ExecutionProvider> = primary.clone();
+    let mut session = crate::session_build::build_ordered_with_mode(
+        build_chain(&["Neg"]),
         weights(),
-        crate::ExecutionProviderOrder::new(Arc::new(provider)).then(whole.clone()),
+        crate::ExecutionProviderOrder::new(owner.clone()).then(cpu_slot(1).provider),
         false,
         true,
         None,
@@ -19264,13 +19222,77 @@ fn later_whole_provider_wins_without_discovering_earlier_partial_offers() {
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    assert!(plan.single().is_some());
-    assert!(Arc::ptr_eq(plan.allocation_provider(), &whole));
-    assert!(queries.lock().unwrap().is_empty());
+    assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+    assert!(
+        primary
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-1., 2., -3., 4.]
+    );
 }
 
 #[test]
-fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
+fn ordered_whole_selection_distinguishes_incomplete_and_invalid_earlier_offers() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let id = graph.topological_order().unwrap()[0];
+    let node = graph.node(id);
+    let whole = cpu_slot(1).provider;
+    for invalid in [false, true] {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(vec![SourceRegionClaim {
+            node_ids: if invalid { vec![id, id] } else { vec![id] },
+            input_values: node.input_values().collect(),
+            output_values: node.output_values().collect(),
+            lowered_work: None,
+        }]);
+        let provider = Arc::new(provider);
+        let result = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(provider.clone()).then(whole.clone()),
+            false,
+            true,
+            None,
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+        assert_eq!(
+            provider
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        if invalid {
+            let error = result.err().expect("invalid claims cannot grant a retry");
+            assert!(
+                matches!(&error, SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(message))
+                if message.contains("accel_ep") && message.contains("is repeated")),
+                "{error}"
+            );
+        } else {
+            let plan = result.unwrap();
+            assert!(plan.single().is_some());
+            assert!(Arc::ptr_eq(plan.allocation_provider(), &whole));
+        }
+    }
+}
+
+#[test]
+fn ordered_session_accepts_a_whole_host_offer_after_a_previous_registration_declines() {
     let graph = build_chain(&["Neg"]);
     let (id, node) = graph.nodes().iter().next().unwrap();
     let offer = SourceRegionClaim {
@@ -19537,7 +19559,7 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
             let plan = crate::session_build::build_ordered_with_mode(
                 graph.clone(),
                 weights.clone(),
-                crate::ExecutionProviderOrder::new(provider.clone()).then(whole.clone()),
+                crate::ExecutionProviderOrder::new(provider.clone()).then(whole),
                 false,
                 false,
                 None,
@@ -19545,9 +19567,23 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 &limits,
             )
             .unwrap();
-            assert!(plan.single().is_some());
-            assert!(Arc::ptr_eq(plan.allocation_provider(), &whole));
-            assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+            assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
+            let selected = &plan
+                .routing()
+                .expect("first registration covers both nodes")
+                .program
+                .plan;
+            assert_eq!(selected.partitions.len(), 2);
+            assert!(
+                selected
+                    .partitions
+                    .iter()
+                    .all(|part| part.ep == EpId(0) && part.is_compiled_host())
+            );
+            assert_eq!(
+                std::mem::take(&mut *provider.compiled_host_claims.lock().unwrap()),
+                offers
+            );
         }
         for hetero_enabled in [false, true] {
             let source_addresses = provider.host_source_addresses.as_ref().unwrap();
@@ -21757,6 +21793,26 @@ fn ordered_host_cover_keeps_a_complete_installed_prefix_without_rediscovery() {
         };
         assert_eq!(queries(&head), 1);
         assert_eq!(queries(&tail), usize::from(split));
+        assert_eq!(
+            tail.host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&event| event == "retained")
+                .count(),
+            usize::from(split)
+        );
+        assert_eq!(
+            head.host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains(&"whole decline"),
+            split
+        );
         assert_eq!(forks.load(Ordering::SeqCst), 0);
         let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
         assert_eq!(
@@ -22080,7 +22136,8 @@ fn ordered_host_cover_retains_compilers_when_the_cpu_tail_needs_session_state() 
             assert_eq!(ep.compiled_host_claims.lock().unwrap().len(), 1);
             assert_eq!(
                 ep.host_model_paths.as_ref().unwrap().lock().unwrap().len(),
-                2
+                2 + usize::from(index == 1 && !fork_middle),
+                "slot {index}, fork={fork_middle}, configured={configured}, compilerless={compilerless}"
             );
         }
         assert_eq!(forks.load(Ordering::Relaxed), usize::from(fork_middle));
@@ -22183,15 +22240,12 @@ fn ordered_host_completion_checks_authority_before_probing_the_remainder() {
             },
         ];
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
-        let plan = plan_ordered_host_cover(
-            &graph,
-            &mut slots,
-            &weights(),
-            &OnnxLoadLimits::default(),
-            None,
-            Default::default(),
-            Some((authority, &|| Ok(Some(issuer(vec![]))))),
-        );
+        let plan = OrderedHostSource::new(&graph, &weights(), &OnnxLoadLimits::default(), None)
+            .plan(
+                &mut slots,
+                Default::default(),
+                Some((authority, &|| Ok(Some(issuer(vec![]))))),
+            );
         assert_eq!(
             SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
             usize::from(probe)
@@ -22209,7 +22263,7 @@ fn ordered_host_completion_checks_authority_before_probing_the_remainder() {
 
 #[test]
 fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
-    let graph = build_chain(&["Neg", "Abs", "Relu", "Neg", "Relu"]);
+    let graph = Arc::new(build_chain(&["Neg", "Abs", "Relu", "Neg", "Relu"]));
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let nodes = view.nodes().collect::<Vec<_>>();
@@ -22259,15 +22313,8 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
             slot(3, trailing_offers.0, trailing_offers.1, false),
         ];
         let trailing = std::cell::Cell::new(0);
-        let regions = discover_ordered_host_cover_with_compilers(
-            &graph,
-            &providers,
-            &weights(),
-            &OnnxLoadLimits::default(),
-            None,
-            1,
-            None,
-            &|index| {
+        let regions = OrderedHostSource::new(&graph, &weights(), &OnnxLoadLimits::default(), None)
+            .discover_with_compilers(&providers, 1, None, &|index| {
                 Ok(Some(match index {
                     1 => &first_fork,
                     2 => {
@@ -22280,10 +22327,9 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
                     }
                     _ => &providers[index],
                 }))
-            },
-        )
-        .unwrap()
-        .expect("the requested forks can finish without mixing an exclusive provider");
+            })
+            .unwrap()
+            .expect("the requested forks can finish without mixing an exclusive provider");
         let mut assignments = regions
             .iter()
             .map(|region| (region.ep, region.nodes.len()))
@@ -22398,7 +22444,8 @@ fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
                 .iter()
                 .filter(|&&event| event == "offers")
                 .count(),
-            usize::from(!seeded)
+            1,
+            "an exclusive compiler can win its own slot before any split"
         );
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -22413,7 +22460,7 @@ fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
 
 #[test]
 fn ordered_host_cover_skips_exclusive_slot_without_unlocking_prefix_recovery() {
-    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let graph = Arc::new(build_chain(&["Neg", "Abs", "Relu"]));
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let nodes = view.nodes().collect::<Vec<_>>();
@@ -22444,21 +22491,13 @@ fn ordered_host_cover_skips_exclusive_slot_without_unlocking_prefix_recovery() {
         },
         compiler(2, vec![offer(&nodes[2..])]),
     ];
-    let regions = discover_ordered_host_cover_with_compilers(
-        &graph,
-        &providers,
-        &weights(),
-        &OnnxLoadLimits::default(),
-        None,
-        1,
-        None,
-        &|index| {
+    let regions = OrderedHostSource::new(&graph, &weights(), &OnnxLoadLimits::default(), None)
+        .discover_with_compilers(&providers, 1, None, &|index| {
             assert_ne!(index, 1);
             Ok(Some(&providers[index]))
-        },
-    )
-    .unwrap()
-    .expect("the installed tail can complete the original prefix");
+        })
+        .unwrap()
+        .expect("the installed tail can complete the original prefix");
     assert_eq!(
         regions
             .iter()
@@ -22543,7 +22582,7 @@ fn ordered_host_cover_recovers_the_earlier_fork_before_querying_completion() {
 
 #[test]
 fn ordered_host_cover_exhausts_requested_recovery_before_terminal_completion() {
-    let graph = build_chain(&["Neg", "Abs", "Relu", "Neg"]);
+    let graph = Arc::new(build_chain(&["Neg", "Abs", "Relu", "Neg"]));
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let nodes = view.nodes().collect::<Vec<_>>();
@@ -22573,15 +22612,8 @@ fn ordered_host_cover_exhausts_requested_recovery_before_terminal_completion() {
         let terminal_index = providers.len();
         providers.push(slot(3, vec![offer(&nodes[1..])], Some(vec![])));
         let terminal_queries = std::cell::Cell::new(0);
-        let result = discover_ordered_host_cover_with_compilers(
-            &graph,
-            &providers,
-            &weights(),
-            &OnnxLoadLimits::default(),
-            None,
-            1,
-            Some(HostTerminal::Implicit),
-            &|index| {
+        let result = OrderedHostSource::new(&graph, &weights(), &OnnxLoadLimits::default(), None)
+            .discover_with_compilers(&providers, 1, Some(HostTerminal::Implicit), &|index| {
                 if index == terminal_index {
                     terminal_queries.set(terminal_queries.get() + 1);
                 }
@@ -22590,8 +22622,7 @@ fn ordered_host_cover_exhausts_requested_recovery_before_terminal_completion() {
                 } else {
                     &providers[index]
                 }))
-            },
-        );
+            });
         if final_requested {
             let regions = result
                 .unwrap()
@@ -22610,7 +22641,7 @@ fn ordered_host_cover_exhausts_requested_recovery_before_terminal_completion() {
 
 #[test]
 fn ordered_host_cover_implicit_completion_requires_a_second_requested_owner() {
-    let graph = build_chain(&["Neg", "Relu"]);
+    let graph = Arc::new(build_chain(&["Neg", "Relu"]));
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let nodes = view.nodes().collect::<Vec<_>>();
@@ -22649,17 +22680,9 @@ fn ordered_host_cover_implicit_completion_requires_a_second_requested_owner() {
         (HostTerminal::Implicit, false),
         (HostTerminal::Configured, true),
     ] {
-        let regions = discover_ordered_host_cover_with_compilers(
-            &graph,
-            &providers,
-            &weights,
-            &limits,
-            None,
-            0,
-            Some(terminal),
-            &prepare,
-        )
-        .unwrap();
+        let regions = OrderedHostSource::new(&graph, &weights, &limits, None)
+            .discover_with_compilers(&providers, 0, Some(terminal), &prepare)
+            .unwrap();
         assert_eq!(regions.is_some(), admitted);
         assert_eq!(terminal_queries.get(), usize::from(admitted));
     }
@@ -23925,17 +23948,10 @@ fn interleaved_extracted_boundaries_commit_in_source_order_or_stop_before_host_c
                 provider: Arc::new(leaf),
             },
         ];
-        let plan = plan_ordered_host_cover(
-            &graph,
-            &mut providers,
-            &weights,
-            &limits,
-            None,
-            Default::default(),
-            None,
-        )
-        .unwrap()
-        .unwrap();
+        let plan = OrderedHostSource::new(&graph, &weights, &limits, None)
+            .plan(&mut providers, Default::default(), None)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             plan.partitions
                 .iter()
@@ -30643,7 +30659,7 @@ fn grouped_host_fallback_joins_before_discovery_only_when_needed() {
             if count == 2 {
                 assert!(events.is_empty());
             } else {
-                assert_eq!(*events, ["group", "offers"]);
+                assert_eq!(*events, ["group", "retained"]);
             }
             let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
             assert_eq!(
@@ -31336,17 +31352,10 @@ fn ordered_host_plugins_discover_and_compile_around_retained_work() {
         unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
     let mut before = [0; 3];
     unsafe { counters(before.as_mut_ptr()) };
-    let plan = plan_ordered_host_cover(
-        &graph,
-        &mut providers,
-        &weights,
-        &limits,
-        None,
-        crate::PreparationOptions::Fixed,
-        None,
-    )
-    .expect("the second plugin can cover the Add outside the retained first offer")
-    .unwrap();
+    let plan = OrderedHostSource::new(&graph, &weights, &limits, None)
+        .plan(&mut providers, crate::PreparationOptions::Fixed, None)
+        .expect("the second plugin can cover the Add outside the retained first offer")
+        .unwrap();
     let mut after = [0; 3];
     unsafe { counters(after.as_mut_ptr()) };
     assert_eq!(
@@ -38661,7 +38670,11 @@ fn ordered_symbolic_terminal_cover_recovers_after_device_decline() {
                 .unwrap()
                 .lock()
                 .unwrap(),
-            ["offers"]
+            [if fail_after_device_compile {
+                "retained"
+            } else {
+                "offers"
+            }]
         );
         if fail_after_device_compile {
             let Err(error) = result else {

@@ -17,7 +17,7 @@ use crate::executor::{
     RegionBoundary, SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
-use crate::hetero::{DeviceBuild, ProviderPlacement, RegionPlanBuilder};
+use crate::hetero::{DeviceBuild, OrderedHostSource, ProviderPlacement, RegionPlanBuilder};
 use crate::session_plan::SessionPlan;
 use crate::{Result, SessionError};
 
@@ -671,8 +671,30 @@ fn build_ordered_with_policy(
     let mut whole_declines: Vec<_> = std::iter::repeat_with(mixed::WholeProbe::default)
         .take(1 + additional.len())
         .collect();
+    let mut source =
+        OrderedHostSource::new(&graph, &weights, limits, selected.model_path.as_deref());
+    if hetero_enabled && graph.subgraphs().is_empty() && !preserve_single_opset {
+        source = source.with_requested_slots(whole_declines.len());
+    }
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
         if let Some(exec) = probe_requested_host_root(&graph, ep)? {
+            return Ok(exec);
+        }
+        let slot = ProviderPlacement {
+            ep: EpId(index as u32),
+            provider: ep.clone(),
+        };
+        let mode = whole(Selection::Ordered(slot.ep));
+        // Give each registration its full turn on the immutable source.
+        // Once a complete region cover wins, no candidate gets a private
+        // mutable graph or a second chance to override the selection.
+        if let Some(exec) = mixed::try_build_homogeneous_host_cover(
+            &source,
+            slot,
+            mode,
+            &selected,
+            mixed::HomogeneousHostSearch::PreferWhole,
+        )? {
             return Ok(exec);
         }
         match mixed::build_whole_candidate(
@@ -680,15 +702,8 @@ fn build_ordered_with_policy(
             Arc::clone(&weights),
             Arc::clone(ep),
             SessionBuildEnvironment {
-                placement_mode: whole(Selection::Ordered(EpId(index as u32))),
-                selected: BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep: selected.fallback_ep.clone(),
-                    node_state_scope: None,
-                    execution_resources: selected.execution_resources.clone(),
-                    model_path: selected.model_path.clone(),
-                    shared_weights: selected.shared_weights.clone(),
-                },
+                placement_mode: mode,
+                selected: selected.clone(),
             },
             Some(&mut whole_declines[index]),
         ) {
@@ -747,28 +762,6 @@ fn build_ordered_with_policy(
     // type alone cannot authorize retrying a failed preparation.
     let primary_coverage = whole_declines[0].coverage.take();
     let no_terminal_whole_fallback = primary_coverage.is_none() && selected.fallback_ep.is_none();
-    // Private bodies prohibit cuts, not an exact whole Host offer. Keep
-    // the existing whole-probe priority and do not replace a fallback.
-    if (split_eligible && !hetero_enabled)
-        || (no_terminal_whole_fallback && !graph.subgraphs().is_empty())
-    {
-        let providers = std::iter::once(&primary)
-            .chain(&additional)
-            .zip(0_u32..)
-            .map(|(provider, id)| ProviderPlacement {
-                ep: EpId(id),
-                provider: Arc::clone(provider),
-            });
-        if let Some(exec) = mixed::try_build_ordered_homogeneous_host_cover(
-            &graph,
-            &weights,
-            providers,
-            placement_mode,
-            &selected,
-        )? {
-            return Ok(exec);
-        }
-    }
     let mut use_configured_whole_fallback = false;
     if split_eligible && hetero_enabled {
         let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
@@ -782,18 +775,15 @@ fn build_ordered_with_policy(
             })
             .collect::<Vec<_>>();
         let compiled_host_eligible = !preserve_single_opset;
-        let portable_host_audit = std::cell::OnceCell::new();
         let try_host_cover = |slots, full_order| {
             mixed::try_build_ordered_host_cover(
-                &graph,
-                &weights,
+                &source,
                 slots,
                 &cpu,
                 preparation,
                 log_growing_symbols,
                 &selected,
                 full_order,
-                &portable_host_audit,
             )
         };
         let retained = if compiled_host_eligible {
@@ -809,8 +799,7 @@ fn build_ordered_with_policy(
             #[cfg(test)]
             crate::hetero::note_ordered_device_cover_attempt();
             mixed::try_build_ordered_device_host_cover(
-                &graph,
-                &weights,
+                &source,
                 &slots,
                 placement_mode,
                 &selected,
@@ -821,7 +810,7 @@ fn build_ordered_with_policy(
         let mut custom_device_declined = false;
         if primary_coverage.is_none()
             && selected.fallback_ep.is_some()
-            && portable_host_audit.get() == Some(&true)
+            && source.portable.get() == Some(&true)
             && let [requested @ .., _] = slots.as_slice()
             && requested
                 .iter()
@@ -874,14 +863,14 @@ fn build_ordered_with_policy(
                 && compiled_host_eligible
                 && (*has_resident_device
                     || crate::hetero::can_skip_closed_provider_leaf_discovery(&graph)
-                    || portable_host_audit.get() == Some(&true))
+                    || source.portable.get() == Some(&true))
             {
                 match crate::hetero::standalone_shape_refusal(&graph) {
                     Ok(shape_refusal) if shape_refusal.is_none() || known_rank_tensors() => {
                         // Only static standalone geometry needs
                         // legalization. Device admission still checks the
                         // source budget before discovery for all geometry.
-                        if shape_refusal.is_none() && portable_host_audit.get() != Some(&true) {
+                        if shape_refusal.is_none() && source.portable.get() != Some(&true) {
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
                         }

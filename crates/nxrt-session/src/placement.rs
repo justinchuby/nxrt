@@ -3288,15 +3288,14 @@ impl PlacementPlanner {
                         crate::hetero::validate_portable_host_calls(&source, limits)?;
                     }
                     let mut candidates = [slot.clone()];
-                    let cover = match crate::hetero::plan_ordered_host_cover(
+                    let cover = match crate::hetero::OrderedHostSource::new(
                         &Arc::new(source),
-                        &mut candidates,
                         weights,
                         limits,
                         context.model_path,
-                        context.preparation,
-                        None,
-                    ) {
+                    )
+                    .plan(&mut candidates, context.preparation, None)
+                    {
                         Ok(Some(plan)) if plan.is_compiled_host_cover() => Some(plan),
                         Ok(_) if region_only_admission => {
                             let detail = if whole_only {
