@@ -12912,7 +12912,7 @@ fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, Da
 
 /// Identifies `Cast(BF16|FP16 -> F32)` outputs consumed exclusively as weight
 /// or bias operands of rank-4/5 ungrouped `Conv` nodes so whole-graph lowering
-/// binds the raw half-precision port directly into `emit_graph_conv3d_half`.
+/// binds the raw half-precision port directly into `try_emit_flat_conv3d`.
 /// Bias casts are only elided when every consumer Conv actually fuses its weight.
 fn half_conv_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
     if let Some(found) = half_conv_weight_source(graph, value) {
@@ -13479,22 +13479,29 @@ fn emit_graph_conv2d_or_3d(
         .ok_or_else(|| unsupported(node, "Conv id*ih overflow"))?;
     let x_4d = builder.reshape(x, [b_i32, ic_i32, id_ih, in_dhw[2]])?;
 
-    let conv_out = if let Some((_, w_dtype)) = half_conv_source(graph, w_id) {
-        let bias_arg = match (bias, b_id) {
-            (Some(b_val), Some(bid)) => {
-                if let Some((_, b_dtype)) = half_conv_source(graph, bid) {
-                    Some((b_val.clone(), b_dtype))
-                } else {
-                    Some((
-                        builder.reshape(b_val, [1, oc_i32, 1, 1])?,
-                        DataType::Float32,
-                    ))
-                }
-            }
-            _ => None,
-        };
-        let bias_ref = bias_arg.as_ref().map(|(v, dt)| (v, *dt));
-        crate::region::spatial::emit_graph_conv3d_half(
+    let channels_last = channels_last_filter(graph, node).is_some();
+    let dense = !channels_last
+        && dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape());
+    let flat_dtype = half_conv_source(graph, w_id)
+        .map(|(_, dtype)| dtype)
+        .or_else(|| dense.then_some(DataType::Float32));
+    let b_4d = if let Some((b_val, bid)) = bias.zip(b_id) {
+        if matches!(flat_dtype, Some(DataType::Float16 | DataType::BFloat16))
+            && let Some((_, dtype)) = half_conv_source(graph, bid)
+        {
+            Some((b_val.clone(), dtype))
+        } else {
+            Some((
+                builder.reshape(b_val, [1, oc_i32, 1, 1])?,
+                DataType::Float32,
+            ))
+        }
+    } else {
+        None
+    };
+    let flat = if let Some(w_dtype) = flat_dtype {
+        let bias_ref = b_4d.as_ref().map(|(v, dt)| (v, *dt));
+        crate::region::spatial::try_emit_flat_conv3d(
             builder,
             subgroup,
             &x_4d,
@@ -13510,32 +13517,33 @@ fn emit_graph_conv2d_or_3d(
             oc_i32,
         )?
     } else {
+        None
+    };
+    let conv_out = if let Some(out) = flat {
+        out
+    } else {
         let kd_kh = k_dhw[0]
             .checked_mul(k_dhw[1])
             .ok_or_else(|| unsupported(node, "Conv kd*kh overflow"))?;
         let w_ic_i32 = i32::try_from(w_ic).map_err(|_| unsupported(node, "Conv w_ic overflow"))?;
         let group_i32 =
             i32::try_from(group).map_err(|_| unsupported(node, "Conv group overflow"))?;
-        let channels_last = channels_last_filter(graph, node).is_some();
         let layout = if channels_last {
             [oc_i32, kd_kh, k_dhw[2], w_ic_i32]
         } else {
             [oc_i32, w_ic_i32, kd_kh, k_dhw[2]]
         };
-        let w_4d = if dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape()) {
+        let w_4d = if dense {
             expand_filter_rows(builder, w, layout)?
         } else {
             builder.reshape(w, layout)?
         };
-        let b_4d = bias
-            .map(|b_val| builder.reshape(b_val, [1, oc_i32, 1, 1]))
-            .transpose()?;
         crate::region::spatial::emit_graph_conv3d(
             builder,
             subgroup,
             &x_4d,
             &w_4d,
-            b_4d.as_ref(),
+            b_4d.as_ref().map(|(v, _)| v),
             in_dhw,
             k_dhw,
             out_dhw,
@@ -19030,6 +19038,62 @@ fn flat_filter_requires_private_complete_word_vectors() {
     assert!(dense_filter_port(&g, w).is_none());
     let g = three_tap_filter_graph(11, 9);
     assert!(dense_filter_port(&g, g.inputs()[1]).is_none());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_flat_float_filter_preserves_padded_edges_and_channel_tiles() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    // The short plane has an incomplete final tile. The larger one
+    // assigns 128 output channels to each workgroup on tensor hardware.
+    for (batch, height, width, outputs) in [(2, 5, 40, 64), (1, 64, 64, 128)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, w, y] = [
+            [batch, 32, height, width],
+            [outputs, 32, 3, 3],
+            [batch, outputs, height, width],
+        ]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+        let bias = g.create_value(DataType::Float32, static_shape([outputs]));
+        g.set_inputs(vec![x, w, bias]);
+        g.set_outputs(vec![y]);
+        let mut n = Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(x), Some(w), Some(bias)],
+            vec![y],
+        );
+        n.attributes
+            .insert("pads".into(), nxrt_ir::Attribute::Ints(vec![1; 4]));
+        g.insert_node(n);
+        let area = height * width;
+        let x: Vec<_> = (0..batch * 32 * area)
+            .map(|i| (i % 127) as f32 - 63.)
+            .collect();
+        let mut w = vec![0.; outputs * 32 * 9];
+        let bias: Vec<_> = (0..outputs).map(|i| i as f32 * 0.25).collect();
+        // Keep a low FP32 bit that narrowing the filter would lose.
+        let gain = 1. + 1. / 8192.;
+        for c in 0..outputs {
+            w[(c * 32 + c % 32) * 9 + c % 9] = gain;
+        }
+        let out = run_static_metal(&g, &[&x, &w, &bias])?;
+        assert_eq!(out.len(), batch * outputs * area);
+        for (i, actual) in out.into_iter().enumerate() {
+            let b = i / (outputs * area);
+            let c = i / area % outputs;
+            let iy = (i / width % height + c % 9 / 3).wrapping_sub(1);
+            let ix = (i % width + c % 3).wrapping_sub(1);
+            let value = if iy < height && ix < width {
+                x[(b * 32 + c % 32) * area + iy * width + ix]
+            } else {
+                0.
+            };
+            assert_eq!(actual, value * gain + bias[c], "index={i}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

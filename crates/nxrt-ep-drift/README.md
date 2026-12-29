@@ -40,12 +40,15 @@ The FP32 path reads spatial and channel extents from the bound tensors.
 Resolutions and batches that select the same tile and filter format can
 reuse a Metal pipeline while dispatching different grid sizes.
 
-For a private FP32 OIHW filter with three taps per row, Metal can
-import the original four-byte-aligned words and expand each row to a
-four-lane vector in transient GPU storage immediately before convolution.
-This avoids retaining a padded upload for every layer. This path requires
-one group, at least eight input and output channels, and an input channel
-count divisible by four. The convolution retains its accumulation order.
+For private FP32 OIHW filters with three taps per row, Metal can import
+the original four-byte-aligned words. This requires one group, at least
+eight input and output channels, and an input channel count divisible by
+four. On tensor-capable Metal devices, same-size 3×3 convolutions with
+unit stride and dilation, one pixel of padding, widths divisible by eight
+and channel counts divisible by 32 can read those words directly. The
+tensor kernel accumulates in FP32 with a different reduction order.
+Other shapes expand each row to a four-lane vector in transient GPU
+storage before convolution. Neither path retains a padded upload.
 
 For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
 kernel treats the dense spatial plane as one dimension. It needs at
