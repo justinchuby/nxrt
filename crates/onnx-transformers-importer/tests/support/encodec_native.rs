@@ -482,7 +482,10 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_synthesis() {
         let scale = Tensor::from_f32(&[2, 1], &scales).unwrap();
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+                .model_graph(
+                    super::quality::checked(model.graph.clone()),
+                    model.weights.clone(),
+                )
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
@@ -767,7 +770,10 @@ fn encodec_encoder_uses_exact_strided_padding_and_source_residual_codebooks() {
         }
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(model.graph.clone(), model.weights.clone())
+                .model_graph(
+                    super::quality::checked(model.graph.clone()),
+                    model.weights.clone(),
+                )
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

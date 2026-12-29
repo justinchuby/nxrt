@@ -1153,8 +1153,7 @@ impl NonCausalEncoder {
             && let Some(mask) = &attention_mask
         {
             let mut op = graph.ops();
-            let mask = op.cast(mask, DataType::Float32)?;
-            let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
+            let mask = convolution::row_weights(&mut op, mask)?;
             x = op.mul(&x, &mask)?;
         }
 
@@ -1361,9 +1360,10 @@ impl NonCausalEncoder {
                     match &layer.positional {
                         EncoderPosEncoding::None => {}
                         EncoderPosEncoding::Disentangled(spec) => {
-                            let positions_1d = order.indices(ascope, &seq_port)?;
+                            let query_positions=order.column(ascope,&seq_port)?;
+                            let key_positions=order.row(ascope,&seq_port)?;
                             let ctx = self.disentangled_context(
-                                ascope, layer, spec, [&q, &k, &v], &positions_1d, padding_mask.as_ref(),
+                                ascope, layer, spec, [&q, &k, &v], [&query_positions,&key_positions], padding_mask.as_ref(),
                             )?;
                             return self.encoder_attention_output(ascope, layer, ctx, batch);
                         }

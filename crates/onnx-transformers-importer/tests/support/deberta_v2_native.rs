@@ -371,7 +371,10 @@ fn original_deberta_preserves_grouped_qkv_and_separate_query_value_biases() {
             );
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
-                    .model_graph(model.model.graph.clone(), model.weights.clone())
+                    .model_graph(
+                        super::quality::checked(model.model.graph.clone()),
+                        model.weights.clone(),
+                    )
                     .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
@@ -514,7 +517,10 @@ fn deberta_v2_preserves_signed_relative_scores_and_fully_masked_queries() {
             );
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
-                    .model_graph(model.model.graph.clone(), model.weights.clone())
+                    .model_graph(
+                        super::quality::checked(model.model.graph.clone()),
+                        model.weights.clone(),
+                    )
                     .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
@@ -688,7 +694,10 @@ fn deberta_v2_preserves_grouped_first_layer_convolution_and_projected_mlm() {
     for (model, expected, width) in [(&features, &hidden, HIDDEN), (&mlm, &logits, VOCAB)] {
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(model.model.graph.clone(), model.weights.clone())
+                .model_graph(
+                    super::quality::checked(model.model.graph.clone()),
+                    model.weights.clone(),
+                )
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();

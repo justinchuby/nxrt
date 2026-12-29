@@ -325,20 +325,20 @@ fn pad_chunk(
     trailing: Option<&Value>,
     padding: CodecPadding,
 ) -> Result<Value> {
-    let right = op.onnx(
-        "Add",
-        &[
-            Input::I64(right),
-            trailing.map_or(Input::I64(0), Input::Value),
-        ],
-        &[],
-    )?;
-    let right_axis = unsqueeze(op, &right, &[0])?;
-    let pads = op.onnx(
-        "Concat",
-        &[Input::Ints(&[left]), (&right_axis).into()],
-        &[("axis", Attribute::Int(0))],
-    )?;
+    // The checked convolution geometry bounds left + right + stride.
+    // Only a strided layer needs a runtime tail for the last partial step.
+    let (pads, dynamic_right) = if let Some(extra) = trailing {
+        let right = if right == 0 {
+            extra.clone()
+        } else {
+            op.onnx("Add", &[Input::I64(right), extra.into()], &[])?
+        };
+        let tail = unsqueeze(op, &right, &[0])?;
+        let pads = op.concatenate_dims(&[Input::Ints(&[left]), (&tail).into()])?;
+        (pads, Some(right))
+    } else {
+        (op.literal_value(Input::Ints(&[left, right]))?, None)
+    };
     if matches!(padding, CodecPadding::Constant) {
         return op.onnx(
             "Pad",
@@ -348,8 +348,12 @@ fn pad_chunk(
     }
     // The source extends short chunks on the right so reflect is defined,
     // then removes the temporary extension before the convolution.
-    let largest = op.onnx("Max", &[Input::I64(left), (&right).into()], &[])?;
-    let extent = op.onnx("Add", &[(&largest).into(), Input::I64(1)], &[])?;
+    let extent = if let Some(right) = &dynamic_right {
+        let largest = op.onnx("Max", &[Input::I64(left), right.into()], &[])?;
+        op.onnx("Add", &[(&largest).into(), Input::I64(1)], &[])?
+    } else {
+        op.literal_value(Input::I64(left.max(right) + 1))?
+    };
     let needed = op.sub(&extent, length)?;
     let extra = op.onnx("Max", &[(&needed).into(), Input::I64(0)], &[])?;
     let extra = unsqueeze(op, &extra, &[0])?;
@@ -378,8 +382,12 @@ fn pad_chunk(
         ],
         &[("mode", Attribute::String(b"reflect".to_vec()))],
     )?;
-    let end = op.onnx("Add", &[length.into(), Input::I64(left)], &[])?;
-    let end = op.add(&end, &right)?;
+    let end = if let Some(right) = &dynamic_right {
+        let end = op.onnx("Add", &[length.into(), Input::I64(left)], &[])?;
+        op.add(&end, right)?
+    } else {
+        op.onnx("Add", &[length.into(), Input::I64(left + right)], &[])?
+    };
     let end = unsqueeze(op, &end, &[0])?;
     op.onnx(
         "Slice",

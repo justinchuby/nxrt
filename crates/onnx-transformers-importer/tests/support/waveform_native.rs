@@ -619,7 +619,7 @@ fn waveform_features_and_mask_match_scalar_oracle() {
                 }
             }
             let mut session = InferenceSession::builder()
-                .model_graph(imported.graph, imported.weights)
+                .model_graph(super::quality::checked(imported.graph), imported.weights)
                 .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
                 .build()
                 .unwrap();
@@ -899,7 +899,10 @@ fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
             }
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
-                    .model_graph(imported.graph.clone(), imported.weights.clone())
+                    .model_graph(
+                        super::quality::checked(imported.graph.clone()),
+                        imported.weights.clone(),
+                    )
                     .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
@@ -1074,7 +1077,10 @@ fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
         let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .model_graph(
+                    super::quality::checked(imported.graph.clone()),
+                    imported.weights.clone(),
+                )
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
@@ -1382,7 +1388,7 @@ fn sew_restores_tail_and_classifies_source_weighted_taps() {
             };
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
-                    .model_graph(graph.clone(), weights.clone())
+                    .model_graph(super::quality::checked(graph.clone()), weights.clone())
                     .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
@@ -1873,7 +1879,7 @@ fn sewd_preserves_signed_relative_scores_and_key_only_visibility() {
             .collect();
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(graph.clone(), weights.clone())
+                .model_graph(super::quality::checked(graph.clone()), weights.clone())
                 .execution_provider(crate::cpu_for_test(opt))
                 .build()
                 .unwrap();
@@ -2146,7 +2152,10 @@ fn waveform_xvector_uses_dilated_taps_and_source_sample_statistics() {
             }
             for opt in ["none", "all"] {
                 let mut session = InferenceSession::builder()
-                    .model_graph(imported.graph.clone(), imported.weights.clone())
+                    .model_graph(
+                        super::quality::checked(imported.graph.clone()),
+                        imported.weights.clone(),
+                    )
                     .execution_provider(crate::cpu_for_test(opt))
                     .build()
                     .unwrap();
@@ -2280,7 +2289,7 @@ fn wavlm_features_preserve_signed_buckets_and_per_layer_gates_on_a_shared_table(
     let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
     let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
     let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+        .model_graph(super::quality::checked(imported.graph), imported.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -2364,7 +2373,7 @@ fn data2vec_audio_feature_graph_preserves_the_grouped_position_stack() {
         );
     }
     let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+        .model_graph(super::quality::checked(imported.graph), imported.weights)
         .device(DevicePreference::Cpu)
         .build()
         .unwrap();
@@ -2454,7 +2463,7 @@ fn higgs_nested_hubert_retains_original_namespace_and_both_hidden_taps() {
             .is_some()
     );
     let mut session = InferenceSession::builder()
-        .model_graph(m.graph, m.weights)
+        .model_graph(super::quality::checked(m.graph), m.weights)
         .execution_provider(nxrt_session::CpuExecutionProvider::unfused().unwrap())
         .build()
         .unwrap();
@@ -2496,7 +2505,7 @@ fn hubert_base_exposes_only_original_hidden_frames() {
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     let mut session = InferenceSession::builder()
-        .model_graph(imported.graph, imported.weights)
+        .model_graph(super::quality::checked(imported.graph), imported.weights)
         .device(DevicePreference::Cpu)
         .build()
         .unwrap();
