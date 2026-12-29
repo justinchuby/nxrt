@@ -2071,6 +2071,7 @@ fn incomplete_candidate_tool_output_aborts_and_same_session_disabled_retry_is_cl
     install_tool_protocol_tokenizer(&root, &[(2, incomplete)])?;
     let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
+    let before = engine.session_version(session)?;
     let mut delivered = Vec::new();
     let mut callback = |token: nxrt_engine::GenerateToken| {
         delivered.push(token.token_id);
@@ -2092,25 +2093,40 @@ fn incomplete_candidate_tool_output_aborts_and_same_session_disabled_retry_is_cl
         "{error}"
     );
     assert!(delivered.is_empty());
+    assert_eq!(engine.session_version(session)?, before);
     assert_eq!(engine.session_token_count(session)?, 0);
     assert!(engine.take_committed_workflow_publications().is_empty());
 
-    let retry = engine.generate_with_pipeline_request(
+    let disabled = |id: String| {
         PipelineGenerateRequest::new(greedy_request(1))
-            .with_session_id(session.to_string())
-            .with_tool_call_policy(ToolCallPolicy::Disabled),
-    )?;
+            .with_session_id(id)
+            .with_tool_call_policy(ToolCallPolicy::Disabled)
+    };
+    let retry = engine.generate_with_pipeline_request(disabled(session.to_string()))?;
     assert_eq!(retry.token_ids, vec![2]);
     assert_eq!(retry.text, incomplete);
     assert_eq!(retry.finish_reason, FinishReason::MaxTokens);
     assert!(retry.tool_calls.is_empty());
-    assert_eq!(engine.session_token_count(session)?, 0);
+    // No prompt continuation is declared. Only committed generated tokens count.
+    assert_ne!(engine.session_version(session)?, before);
+    assert_eq!(engine.session_token_count(session)?, retry.token_ids.len());
+    assert_eq!(
+        published_token_ids(&engine.take_committed_workflow_publications(), "tokens")?,
+        retry.token_ids
+    );
     assert_eq!(
         engine
             .contract_executions()
             .get("onnx-genai.speculative-block")
             .copied(),
         Some(1)
+    );
+    let fresh = engine.create_session()?;
+    let reference = engine.generate_with_pipeline_request(disabled(fresh.to_string()))?;
+    assert_eq!(retry.token_ids, reference.token_ids);
+    assert_eq!(
+        engine.session_token_count(session)?,
+        engine.session_token_count(fresh)?
     );
     Ok(())
 }
