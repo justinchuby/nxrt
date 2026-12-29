@@ -262,6 +262,11 @@ extension PlaygroundUITests {
     let done = XCTNSPredicateExpectation(predicate: ready, object: sample)
     XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 45), .completed)
     XCTAssertTrue(story.label.hasPrefix("Once upon a time, there was a little girl"), story.label)
+    let stats = app.staticTexts["storyTiming"]
+    if !stats.exists { app.swipeUp() }
+    XCTAssertTrue(stats.waitForExistence(timeout: 5))
+    XCTAssertTrue(stats.label.contains("Prefill run"))
+    XCTAssertTrue(stats.label.contains("Token gap median"))
     if !app.buttons["Delete from Models"].isHittable { app.swipeUp() }
     app.buttons["Delete from Models"].tap()
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
@@ -370,6 +375,12 @@ extension PlaygroundUITests {
       generate.tap()
       XCTAssertTrue(app.staticTexts["Finished · EOS"].waitForExistence(timeout: 10), app.debugDescription)
       XCTAssertTrue(app.staticTexts["reply"].exists)
+      let stats = app.staticTexts["packageTiming"]
+      if !stats.waitForExistence(timeout: 2) { app.swipeUp() }
+      XCTAssertTrue(stats.waitForExistence(timeout: 5))
+      XCTAssertTrue(stats.label.contains("2 token events"))
+      XCTAssertFalse(stats.label.contains("Prefill run"))
+      if !generate.isHittable { app.swipeDown() }
     }
     app.swipeDown()
     app.buttons["Delete from Models"].tap()

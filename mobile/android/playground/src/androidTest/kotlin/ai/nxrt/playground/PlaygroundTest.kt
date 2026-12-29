@@ -127,6 +127,10 @@ class PlaygroundTest {
             ui.onAllNodes(hasText("Once upon a time, there was a little girl", substring = true))
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        ui.waitUntil(45000) {
+            ui.onAllNodesWithText("Prefill run", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("Token gap median", substring = true).assertExists()
         removeExample("Download TinyStories")
     }
 
@@ -215,6 +219,10 @@ class PlaygroundTest {
             ui.onNodeWithText("Generate up to 128 tokens").performScrollTo().performClick()
             waitForText("Finished · EOS")
             ui.onNodeWithTag("generation-output").assertTextEquals("reply")
+            ui.waitUntil(10000) {
+                ui.onAllNodesWithText("2 token events", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithText("Prefill run", substring = true).assertDoesNotExist()
         }
         removeExample(add)
     }

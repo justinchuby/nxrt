@@ -5,6 +5,7 @@ import ai.nxrt.Session
 import ai.nxrt.Tensor
 import ai.nxrt.Tokenizer
 import android.content.Context
+import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -32,6 +33,8 @@ internal class Stories(context: Context) {
     // Keep every native call, including close, on the same worker.
     suspend fun generate(root: File, host: ai.nxrt.HostAdmission, prompt: String, update: (String) -> Unit) = coroutineScope {
         val ui = this
+        val start = elapsedRealtimeNanos()
+        val timing = StreamTiming()
         withContext(Dispatchers.IO) {
             require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
             val path = model.open(root)
@@ -45,6 +48,7 @@ internal class Stories(context: Context) {
                     val names = ports.outputs.map { it.name }
                     var past = emptyMap<String, Tensor>()
                     var offset = 0
+                    var previous = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
                     for (step in 0 until 32) {
                         ensureActive()
                         val inputs = ports.inputs.associate { port ->
@@ -60,22 +64,33 @@ internal class Stories(context: Context) {
                                 }
                             }
                         }
+                        val runStart = elapsedRealtimeNanos()
                         past = session.run(inputs, names)
+                        if (step == 0) {
+                            val seconds = (elapsedRealtimeNanos() - runStart) / 1e9
+                            if (seconds > 0) timing.prefillRate = next.size / seconds
+                        }
                         ensureActive()
                         val logits = past.getValue("logits").toFloatArray()
                         val vocab = 50257
                         check(logits.size == vocab * next.size)
                         val id = (0 until vocab).maxBy { logits[logits.size - vocab + it].also { check(it.isFinite()) } }
-                        if (id == 50256) break
+                        if (id == 50256) {
+                            timing.record((elapsedRealtimeNanos() - start) / 1e9, false)
+                            break
+                        }
                         offset += next.size
                         next = longArrayOf(id.toLong())
                         sequence.add(id.toLong())
                         val text = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
+                        timing.record((elapsedRealtimeNanos() - start) / 1e9, text != previous)
+                        previous = text
                         ui.launch { update(text) }
                     }
                 }
             }
         }
+        timing
     }
 }
 
@@ -84,12 +99,14 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
                       start: (suspend () -> Unit) -> Unit) {
     val host = LocalAdmission.current
     var prompt by remember { mutableStateOf("Once upon a time") }
+    var timing by remember { mutableStateOf<StreamTiming?>(null) }
     var story by remember { mutableStateOf("") }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 story = ""
                 prompt = ""
+                timing = null
             }
         }
         lifecycle.addObserver(observer)
@@ -100,13 +117,15 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         return
     }
     Text("TinyStories · CPU · up to 32 new tokens")
-    OutlinedTextField(prompt, { prompt = it; story = "" }, label = { Text("Story prompt") }, enabled = idle)
+    OutlinedTextField(prompt, { prompt = it; story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
     Button({
         val input = prompt
         start {
             story = ""
-            stories.generate(root, host, input) { story = it }
+            timing = null
+            timing = stories.generate(root, host, input) { story = it }
         }
     }, enabled = idle) { Text("Generate story") }
     if (story.isNotEmpty()) Text(story)
+    timing?.let { Text(it.summary()) }
 }

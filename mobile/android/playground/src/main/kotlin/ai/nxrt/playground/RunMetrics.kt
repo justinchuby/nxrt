@@ -75,3 +75,43 @@ internal class WarmLatency(samples: List<Long>) {
         .put("populationStdDevNanoseconds", populationStdDevNanoseconds)
         .put("p95Nanoseconds", p95Nanoseconds)
 }
+
+/** Elapsed seconds from request start. Generation is capped at 32 or 128 events.
+ * Include empty deltas and never retain text or token IDs. */
+internal class StreamTiming {
+    private val arrivals = mutableListOf<Double>()
+    var firstText: Double? = null
+        private set
+    var prefillRate: Double? = null
+
+    fun record(seconds: Double, hasText: Boolean) {
+        arrivals.add(seconds)
+        if (hasText && firstText == null) firstText = seconds
+    }
+
+    val rate: Double?
+        get() {
+            if (arrivals.isEmpty()) return null
+            val span = arrivals.last() - arrivals.first()
+            return if (span > 0) (arrivals.size - 1) / span else null
+        }
+
+    fun summary(): String {
+        fun ms(seconds: Double?) = seconds?.let { "%.2f ms".format(it * 1000) } ?: "unavailable"
+        fun speed(rate: Double?) = rate?.let { "%.1f tok/s".format(it) } ?: "unavailable"
+        val lines = mutableListOf(
+            "${arrivals.size} token events · includes EOS if emitted",
+            "TTFT ${ms(arrivals.firstOrNull())} · first text ${ms(firstText)}",
+            "After first ${speed(rate)}"
+        )
+        prefillRate?.let { lines.add("Prefill run ${speed(it)}") }
+        val gaps = arrivals.zipWithNext { a, b -> b - a }.sorted()
+        val n = gaps.size
+        if (n > 0) {
+            val median = (gaps[(n - 1) / 2] + gaps[n / 2]) / 2
+            val tail = if (n >= 20) " · p95 ${ms(gaps[(95 * n - 1) / 100])}" else ""
+            lines.add("Token gap median ${ms(median)}$tail")
+        }
+        return lines.joinToString("\n")
+    }
+}

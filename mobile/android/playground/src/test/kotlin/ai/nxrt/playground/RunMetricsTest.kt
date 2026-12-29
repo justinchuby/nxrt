@@ -5,6 +5,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RunMetricsTest {
+    @Test fun emptyTokenAndFirstTextHaveDistinctTimestamps() {
+        val timing = StreamTiming()
+        assertEquals(null, timing.rate)
+        timing.record(1.0, false)
+        assertEquals(null, timing.firstText)
+        timing.record(1.0, true)
+        assertEquals(null, timing.rate)
+        timing.record(1.5, false)
+        assertEquals(4.0, timing.rate)
+        assertTrue(!timing.summary().contains("p95"))
+        val stream = StreamTiming()
+        for (index in 1..21) stream.record(index.toDouble(), index > 1)
+        assertEquals(2.0, stream.firstText)
+        assertEquals(1.0, stream.rate)
+        assertTrue(stream.summary().contains("p95"))
+    }
+
     @Test fun speechFactorIncludesAllStages() {
         val timing = SpeechTiming(32640, 20_000_000, 190_000_000, 800_000_000, 10_000_000)
         assertEquals(2.04, timing.audioSeconds, 1e-12)
