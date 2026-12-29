@@ -2429,12 +2429,18 @@ impl ProjectorModule {
                     AvgPoolProj::Standard(linear) => linear.forward(op, normed),
                     AvgPoolProj::Transposed { weight, bias } => {
                         let w = nn::read_parameter(op, weight, DataType::Float32)?;
-                        let mut out = op.gemm(&normed, &w)?;
-                        if let Some(bp) = bias {
-                            let b = nn::read_parameter(op, bp, DataType::Float32)?;
-                            out = op.add(&out, &b)?;
-                        }
-                        Ok(out)
+                        let b = bias
+                            .as_ref()
+                            .map(|bp| nn::read_parameter(op, bp, DataType::Float32))
+                            .transpose()?;
+                        nn::project(
+                            op,
+                            &normed,
+                            &w,
+                            b.as_ref(),
+                            crate::functional::WeightOrientation::InputOutput,
+                            weight,
+                        )
                     }
                 }
             }

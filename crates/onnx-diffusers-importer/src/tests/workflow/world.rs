@@ -163,6 +163,15 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
             "{name}"
         );
     }
+    if frames > 1 {
+        let name = |id| model.graph.value(id).name.as_deref();
+        assert!(model.graph.nodes().values().any(|n| {
+            n.op_type == "Gemm"
+                && matches!(n.inputs(), [Some(_), Some(w), Some(b)]
+                    if name(*w) == Some("blocks.0.attn.gate_proj.weight")
+                        && name(*b) == Some("blocks.0.attn.gate_proj.bias"))
+        }));
+    }
     assert_eq!(
         model
             .graph

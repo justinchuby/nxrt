@@ -495,7 +495,7 @@ fn linear_opset29_keeps_original_external_parameters_and_native_results() {
         let graph = stateless_linear::graph(with_bias);
         assert_eq!(graph.opset_import(""), Some(29));
         assert!(graph.model_metadata_props.is_empty());
-        assert_eq!(graph.nodes().len(), 1 + usize::from(with_bias));
+        assert_eq!(graph.nodes().len(), 1);
         assert_eq!(graph.initializers().len(), 1 + usize::from(with_bias));
         let &[x] = graph.inputs() else {
             panic!("expected only x")
@@ -505,34 +505,28 @@ fn linear_opset29_keeps_original_external_parameters_and_native_results() {
         };
         assert_eq!(graph.value(x).name.as_deref(), Some("x"));
         assert_eq!(graph.value(y).name.as_deref(), Some("out"));
-        let last = graph.node(graph.value(y).producer().unwrap());
-        let gemm = if with_bias {
-            assert_eq!(last.op_type, "Add");
-            assert!(last.is_default_domain());
-            let &[Some(projected), Some(bias)] = last.inputs() else {
-                panic!("expected Add of the projection and bias");
-            };
+        let gemm = graph.node(graph.value(y).producer().unwrap());
+        assert_eq!(graph.effective_opset(gemm), Some(29));
+        assert_eq!(nxrt_ir::gemm::linear_trans_b(&graph, gemm), Some(true));
+        assert_eq!(gemm.inputs().len(), 2 + usize::from(with_bias));
+        assert_eq!(gemm.inputs()[0], Some(x));
+        let weight = gemm.inputs()[1].unwrap();
+        let mut shapes = vec![static_shape([2, 3]), static_shape([4, 3])];
+        if with_bias {
+            let bias = gemm.inputs()[2].unwrap();
             assert_eq!(graph.value(bias).name.as_deref(), Some("bias"));
             assert!(matches!(
                 graph.initializer(bias),
                 Some(WeightRef::Unresolved { .. })
             ));
-            graph.node(graph.value(projected).producer().unwrap())
-        } else {
-            last
-        };
-        assert_eq!(graph.effective_opset(gemm), Some(29));
-        assert_eq!(nxrt_ir::gemm::projection_trans_b(&graph, gemm), Some(true));
-        let &[Some(a), Some(weight)] = gemm.inputs() else {
-            panic!("expected Gemm with only activation and weight");
-        };
-        assert_eq!(a, x);
+            shapes.push(static_shape([4]));
+        }
         let cpu = CpuExecutionProvider::new().unwrap();
         let claim = cpu.supports_op(
             gemm,
             29,
-            &[static_shape([2, 3]), static_shape([4, 3])],
-            &[DataType::Float32; 2],
+            &shapes,
+            &vec![DataType::Float32; shapes.len()],
             &[],
         );
         assert!(claim.is_supported(), "{claim:?}");
