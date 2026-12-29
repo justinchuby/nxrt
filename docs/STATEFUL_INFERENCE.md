@@ -9,6 +9,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | --- | --- |
 | No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
+| Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
@@ -175,6 +176,70 @@ pins the same version. Drop unused pins to let the store reclaim space.
   For [random draws](architecture/STATE_OPERATORS.md#stochastic-workloads),
   retaining the same stream state permits replay. Split the stream to
   draw independently on sibling branches.
+
+## Read a paged history from ONNX Attention
+
+Use this when a standard ONNX graph reads existing keys and values.
+The [runnable example](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/extents.rs)
+builds an opset 29 graph with inputs `q, k, v` in that order and output
+`y`. It needs no inference metadata, model download or ORT library.
+Run it from the repository root.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::paired::extents:: --test_output=all
+```
+
+For your own loaded `graph` and `weights`, resolve the two input IDs
+on that graph. Replace the example's input positions and dimensions with yours.
+Here the history holds one head with two floats per key and per value.
+The pool has eight pages of two rows each. The owner limits one history
+to eight rows.
+
+```rust
+use nxrt_engine::native_decode::PagedKvStore;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::DataType;
+use nxrt_kv::{KvDType, LayerTensorConfig, PagedKvCache};
+use nxrt_session::{ExecutionProviderOrder, Tensor, state::{InvocationSession, KvOwner, TensorKvBinding}};
+use std::sync::Arc;
+
+let past = [graph.inputs()[1], graph.inputs()[2]]; // k, v in this example
+let pool = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+    2, KvDType::F32, vec![LayerTensorConfig::with_widths(1, 2, 2)], 8,
+))?;
+let owner = KvOwner::with_store(8.try_into()?, Arc::new(pool));
+let providers = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?));
+let mut reader = InvocationSession::from_tensor_kv(
+    graph, weights, providers,
+    &[TensorKvBinding { input: "memory", past, present: None, owner }],
+)?;
+let q = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
+let k = Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?;
+let v = Tensor::from_f32(&[1, 1, 3, 2], &[2., 1., 4., 1., 12., 1.])?;
+let history = reader.initial("memory", [k, v])?;
+let result = reader.invoke(&[("q", &q)], &[("memory", &history)])?;
+assert_eq!(result.tensor("y")?.to_vec_f32(), [6., 1.]);
+```
+
+With `present: None`, reuse `history` for the next query. To append,
+[bind the two present outputs](architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph)
+and pass the returned state to the next call.
+
+**Check the result.** This graph passes the full key length to the
+seventh Attention input. The single causal query sees all three rows,
+so the first output is (2 + 4 + 12) / 3 = 6. Omitting that input on
+this graph gives 2. The masked example feeds three flags
+`[false, false, true]` and gets 12.
+
+**Check the execution path.** For this example, `reader.row_provider()`
+identifies the row kernel and `reader.has_tensor_projection()` stays
+false after the call. The private broadcast can consume the flags
+directly. Exposing the computed lengths as an output preserves them
+and can require tensor execution. If binding fails, check K/V order
+and [how the graph computes valid lengths](architecture/STATE_OPERATORS.md#express-full-lengths-in-standard-onnx).
+Use an ordinary tensor session if the state transition cannot be proven.
 
 ## Bind named slots
 

@@ -1549,6 +1549,8 @@ survive. Reading the concatenated bank with no past or length inputs gives
 let a fused reader use the native end alignment. Recheck shared symbols
 when binding. No position rule can shorten the published history.
 
+#### Express full lengths in standard ONNX
+
 Native input four is the optional INT64 graph input `nonpad_kv_seqlen[B]`.
 Omit slot three with an empty name when no mask is needed. Export maps
 this to standard input seven, including on noncausal reads. Both ingress
@@ -1556,11 +1558,33 @@ paths record `KvAlignment::External` on that reader. The seventh standard
 input can provide a frontier in two ways.
 
 - `Expand(Shape(K, 2:3), Shape(K, 0:1))` proves the entire key is valid.
-  The row proof can absorb all three nodes, including shared ones.
+  The row proof can absorb the private shape computation.
 - A public INT64 `nonpad_kv_seqlen[B]` supplies a valid prefix per lane.
   Keep its graph edge on each read. Recheck values against that version
   on every binding, even when shapes are unchanged. Other computed lengths
   still require the original tensor operators.
+
+For a standard reader without past inputs, the following expressions
+also describe a full bank. Both dimensions must come from the **same
+K value** consumed by the reader. For K of shape `[B,Hkv,L,D]`, use
+immutable scalar indices and one-element INT64 axes.
+
+```text
+shape   = Shape(K)
+length  = Gather(shape, -2)           # scalar L
+batch   = Unsqueeze(Gather(shape, 0), [0])   # vector [B]
+lengths = Expand(length, batch)       # B copies of L
+y       = Attention(Q, K, V, "", "", "", lengths, is_causal=1)
+```
+
+`Expand` accepts a scalar or a one-element vector as data. Its shape
+input and each `Concat` operand for a [mask grid](#broadcast-masks-in-row-plans)
+require vectors. Use `Unsqueeze(length, [-1])` to reuse that scalar in a
+grid. A vector index such as `Gather(shape, [-2])` gives a vector directly.
+For a scalar range limit, `Squeeze(Shape(K, 2:3), [0])` also works.
+Keep indices and axes as inline constants outside graph inputs.
+Exposing a shape result prevents the whole row program from dropping it.
+See the [CPU walkthrough](../STATEFUL_INFERENCE.md#read-a-paged-history-from-onnx-attention).
 
 For a prefix N and U queries, query i aligns to N − U + i, which can
 be negative. Intersect its window with [0, N) and any explicit mask. Keep

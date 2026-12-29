@@ -108,30 +108,8 @@ fn interval(g: &Graph, id: ValueId) -> Option<(ValueId, ValueId)> {
     (range.attributes.is_empty() && fixed_prefix::scalar(g, *step, 1)).then_some((*start, *limit))
 }
 
-fn extent_source(g: &Graph, limit: ValueId) -> Option<ValueId> {
-    if g.node(g.value(limit).producer()?).op_type == "Gather" {
-        return extent::scalar_length(g, limit);
-    }
-    let squeeze = derived(g, limit, "Squeeze", DataType::Int64)?;
-    let [Some(extent), Some(axis)] = squeeze.inputs() else {
-        return None;
-    };
-    let WeightRef::Inline(axis) = immutable(g, *axis)? else {
-        return None;
-    };
-    if !squeeze.attributes.is_empty()
-        || axis.dtype != DataType::Int64
-        || axis.dims != [1]
-        || axis.data.as_slice() != 0i64.to_le_bytes()
-    {
-        return None;
-    }
-    let e = extent::vector(g, *extent)?;
-    (e.start == 2 && e.end == 3).then_some(e.source)
-}
-
 fn key_length(g: &Graph, limit: ValueId, state: KvSource) -> Option<()> {
-    observed_key(g, extent_source(g, limit)?, state)
+    observed_key(g, extent::scalar_length(g, limit)?, state)
 }
 
 fn observed_key(g: &Graph, key: ValueId, state: KvSource) -> Option<()> {
@@ -251,7 +229,7 @@ fn trailing_indices(
     if !fixed_prefix::scalar(g, zero, 0)
         || total != end
         || total != length
-        || extent_source(g, count)? != query
+        || extent::scalar_length(g, count)? != query
     {
         return None;
     }
