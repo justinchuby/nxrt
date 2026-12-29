@@ -1638,6 +1638,18 @@ impl OpBuilder<'_> {
         self.unary("Shape", x)
     }
 
+    /// Broadcast the exact cosine/sine pair over the head axis. The query,
+    /// key and indexer projections can share this view, even across layers.
+    pub(crate) fn rotary_head_views(&mut self, cos: &Value, sin: &Value) -> Result<(Value, Value)> {
+        let mut key = b"rotary_head_views/".to_vec();
+        key.extend_from_slice(&self.builder.check(sin)?.0.to_le_bytes());
+        self.memo_pair(cos, key, |op| {
+            let cos = op.onnx("Unsqueeze", &[cos.into(), Input::Ints(&[2])], &[])?;
+            let sin = op.onnx("Unsqueeze", &[sin.into(), Input::Ints(&[2])], &[])?;
+            Ok((cos, sin))
+        })
+    }
+
     /// Layers with different frequency tables can still share the position
     /// conversion. Do not share weight casts across independent EP regions.
     pub(crate) fn float_positions(&mut self, x: &Value) -> Result<Value> {

@@ -55,9 +55,9 @@ pub struct PooledKeyIndexerInputs<P = Value, T = Value> {
     /// Actual old pooled key table [B,P,D], P may be0 on first invocation.
     pub pooled_keys: P,
 }
-pub struct PooledKeyIndexerOutputs<P = Value, T = Value> {
+pub struct PooledKeyIndexerOutputs<P = Value, T = Value, S = Value> {
     /// F32 [B,S,Pnew], sum_h ReLU(q_h dot k), divided by sqrt(D).
-    pub scores: Value,
+    pub scores: S,
     pub pooled_keys: P,
     pub tail: T,
     /// Real raw candidate groups; caller may retain these for speculation rewind.
@@ -68,7 +68,8 @@ pub struct PooledKeyIndexerOutputs<P = Value, T = Value> {
     pub completed_groups: Value,
 }
 pub(crate) type IndexerStepInputs = PooledKeyIndexerInputs<PooledKeyTable, CompressionTail>;
-pub(super) type IndexerStepOutputs = PooledKeyIndexerOutputs<PooledKeyTable, CompressionTail>;
+pub(super) type IndexerStepOutputs =
+    PooledKeyIndexerOutputs<PooledKeyTable, CompressionTail, Option<Value>>;
 
 impl From<PooledKeyIndexerInputs> for IndexerStepInputs {
     fn from(input: PooledKeyIndexerInputs) -> Self {
@@ -200,8 +201,7 @@ impl PooledKeyIndexer {
             &[(&negative).into(), (&left).into()],
             &[("axis", Attribute::Int(-1))],
         )?;
-        let cos = unsqueeze(op, cos, 2)?;
-        let sin = unsqueeze(op, sin, 2)?;
+        let (cos, sin) = op.rotary_head_views(cos, sin)?;
         let a = op.mul(&rotating, &cos)?;
         let b = op.mul(&rotated, &sin)?;
         let rotary = op.add(&a, &b)?;
@@ -220,9 +220,11 @@ impl Module for PooledKeyIndexer {
     type Inputs = PooledKeyIndexerInputs;
     type Outputs = PooledKeyIndexerOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Self::Inputs) -> Result<Self::Outputs> {
-        let next = self.forward_with_count_window(op, input.into(), None, false)?;
+        let next = self.forward_with_count_window(op, input.into(), None, false, true)?;
         Ok(PooledKeyIndexerOutputs {
-            scores: next.scores,
+            scores: next
+                .scores
+                .ok_or_else(|| invalid("requested index scores were not produced"))?,
             pooled_keys: next.pooled_keys.value().clone(),
             tail: next.tail.value().clone(),
             raw_groups: next.raw_groups,
@@ -241,8 +243,9 @@ impl PooledKeyIndexer {
         input: IndexerStepInputs,
         logical_length: Option<&Value>,
         fixed_pool: bool,
+        score_queries: bool,
     ) -> Result<IndexerStepOutputs> {
-        let query_window = logical_length.is_some();
+        let query_window = fixed_pool || logical_length.is_some();
         if let Some(length) = logical_length
             && !op
                 .type_info(length)?
@@ -350,13 +353,17 @@ impl PooledKeyIndexer {
         }
         let (q, k) = match &self.projection {
             Projection::Separate(q, k) => (
-                q.forward(op, input.hidden.clone())?,
+                score_queries
+                    .then(|| q.forward(op, input.hidden.clone()))
+                    .transpose()?,
                 k.forward(op, input.hidden.clone())?,
             ),
             Projection::Concatenated(linear) => {
                 let combined = linear.forward(op, input.hidden.clone())?;
                 (
-                    slice(op, &combined, 0, self.q_width as i64, -1)?,
+                    score_queries
+                        .then(|| slice(op, &combined, 0, self.q_width as i64, -1))
+                        .transpose()?,
                     slice(
                         op,
                         &combined,
@@ -367,17 +374,22 @@ impl PooledKeyIndexer {
                 )
             }
         };
-        let q = op.reshape_to(
-            &q,
-            &[
-                0,
-                0,
-                self.config.query_heads as i64,
-                self.config.head_width as i64,
-            ],
-        )?;
-        let q = self.query_norm.forward(op, q)?;
-        let q = self.rotary(op, &q, &input.cos, &input.sin)?;
+        let q = if let Some(q) = q {
+            let q = op.reshape_to(
+                &q,
+                &[
+                    0,
+                    0,
+                    self.config.query_heads as i64,
+                    self.config.head_width as i64,
+                ],
+            )?;
+            let q = self.query_norm.forward(op, q)?;
+            let q = self.rotary(op, &q, &input.cos, &input.sin)?;
+            Some(q)
+        } else {
+            None
+        };
         // Validation above requires aligned sequence axes. Only a singleton
         // position batch may need broadcasting to the actual hidden batch.
         let (cos, sin) =
@@ -546,25 +558,32 @@ impl PooledKeyIndexer {
             };
             input.pooled_keys.scatter(op, &indices, &keys)?
         };
-        let q = op.cast(&q, DataType::Float32)?;
-        let keys32 = op.cast(pooled.value(), DataType::Float32)?;
-        let keys32 = op.transpose(&keys32, &[0, 2, 1])?;
-        let keys32 = unsqueeze(op, &keys32, 1)?;
-        let dots = op.matmul(&q, &keys32)?;
-        let rectified = op.unary("Relu", &dots)?;
-        let sum = op.onnx(
-            "ReduceSum",
-            &[(&rectified).into(), Input::Ints(&[2])],
-            &[("keepdims", Attribute::Int(0))],
-        )?;
-        let scores = op.onnx(
-            "Div",
-            &[
-                (&sum).into(),
-                Input::F32((self.config.head_width as f32).sqrt()),
-            ],
-            &[],
-        )?;
+        // A growing bank must still publish the pooled keys and raw tail
+        // when the attention budget covers every group. No ranks are read.
+        let scores = if let Some(q) = q {
+            let q = op.cast(&q, DataType::Float32)?;
+            let keys32 = op.cast(pooled.value(), DataType::Float32)?;
+            let keys32 = op.transpose(&keys32, &[0, 2, 1])?;
+            let keys32 = unsqueeze(op, &keys32, 1)?;
+            let dots = op.matmul(&q, &keys32)?;
+            let rectified = op.unary("Relu", &dots)?;
+            let sum = op.onnx(
+                "ReduceSum",
+                &[(&rectified).into(), Input::Ints(&[2])],
+                &[("keepdims", Attribute::Int(0))],
+            )?;
+            let scores = op.onnx(
+                "Div",
+                &[
+                    (&sum).into(),
+                    Input::F32((self.config.head_width as f32).sqrt()),
+                ],
+                &[],
+            )?;
+            Some(scores)
+        } else {
+            None
+        };
         Ok(PooledKeyIndexerOutputs {
             scores,
             pooled_keys: pooled,

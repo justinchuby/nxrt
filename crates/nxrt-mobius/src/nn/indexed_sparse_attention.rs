@@ -79,11 +79,15 @@ impl IndexedAttentionCache {
 pub(crate) struct IndexedAttentionResult {
     pub context: Value,
     pub cache: IndexedAttentionCache,
-    pub physical_indices: Value,
-    pub visibility: Value,
+    pub selection: Option<Selection>,
     pub index: QsaIndexHistory,
     pub indexer_raw_groups: Value,
     pub indexer_raw_states: Value,
+}
+
+pub(crate) struct Selection {
+    pub physical_indices: Value,
+    pub visibility: Value,
     pub query_counts: Value,
     pub sequence_starts: Value,
 }
@@ -149,19 +153,22 @@ impl Module for IndexedSparseAttention {
             None,
             None,
         )?;
+        let selection = result
+            .selection
+            .ok_or_else(|| invalid("explicit indexed attention requires selection diagnostics"))?;
         let [present_key, present_value] = result.cache.operands().clone();
         Ok(IndexedSparseAttentionOutputs {
             context: result.context,
             present_key,
             present_value,
-            physical_indices: result.physical_indices,
-            visibility: result.visibility,
+            physical_indices: selection.physical_indices,
+            visibility: selection.visibility,
             indexer_keys: result.index.pool.value().clone(),
             indexer_tail: result.index.tail.value().clone(),
             indexer_raw_groups: result.indexer_raw_groups,
             indexer_raw_states: result.indexer_raw_states,
-            query_counts: result.query_counts,
-            sequence_starts: result.sequence_starts,
+            query_counts: selection.query_counts,
+            sequence_starts: selection.sequence_starts,
         })
     }
 }
@@ -225,8 +232,8 @@ impl IndexedSparseAttention {
     ) -> Result<IndexedAttentionResult> {
         // Complete groups consume the budget. An unfinished tail is always
         // visible, up to one position before the next group becomes complete.
-        let all_visible =
-            contiguous_context.is_some_and(|(ceiling, _)| self.all_groups_visible(ceiling));
+        let all_visible = fixed_positions.is_none()
+            && contiguous_context.is_some_and(|(ceiling, _)| self.all_groups_visible(ceiling));
         let [past_key, past_value] = cache.operands();
         // Every outside handle is checked BEFORE the first indexer projection/node.
         for operand in [
@@ -291,92 +298,107 @@ impl IndexedSparseAttention {
             ));
         }
         let full_boundaries = indexer.boundary_counts.clone();
-        let contiguous = contiguous_context.is_some();
+        let contiguous = contiguous_context.is_some() || fixed_positions.is_some();
         let indexed = self.indexer.forward_with_count_window(
             op,
             indexer,
-            contiguous_context.map(|(_, length)| length),
+            contiguous_context
+                .filter(|_| fixed_positions.is_none())
+                .map(|(_, length)| length),
             fixed_positions.is_some(),
+            !all_visible,
         )?;
-        let boundaries = if contiguous {
-            super::compression_boundaries::contiguous_query_boundaries(
+        let selection = if let Some(scores) = indexed.scores {
+            let boundaries = if contiguous {
+                super::compression_boundaries::contiguous_query_boundaries(
+                    op,
+                    &scores,
+                    full_boundaries,
+                )?
+            } else {
+                self.boundaries.forward(
+                    op,
+                    CompressionQueryInputs {
+                        scores: scores.clone(),
+                        boundary_counts: full_boundaries,
+                    },
+                )?
+            };
+            let ranks = self.selection.forward(
                 op,
-                &indexed.scores,
-                full_boundaries,
-            )?
-        } else {
-            self.boundaries.forward(
-                op,
-                CompressionQueryInputs {
-                    scores: indexed.scores.clone(),
-                    boundary_counts: full_boundaries,
+                GroupSelectionInputs {
+                    scores,
+                    query_counts: boundaries.query_counts.clone(),
+                    sequence_starts: boundaries.sequence_starts.clone(),
                 },
-            )?
-        };
-        let ranks = self.selection.forward(
-            op,
-            GroupSelectionInputs {
-                scores: indexed.scores,
-                query_counts: boundaries.query_counts.clone(),
-                sequence_starts: boundaries.sequence_starts.clone(),
-            },
-        )?;
-        let physical = if contiguous {
-            // Grouped selection emits -1 or ranks inside the actual prefix.
-            // The contiguous prefix's logical ranks are physical positions.
-            ranks
-        } else {
-            RankToPhysical.forward(
-                op,
-                RankToPhysicalInputs {
-                    selected_ranks: ranks,
-                    boundary_counts: boundaries.full_boundaries,
+            )?;
+            let physical = if contiguous {
+                // Grouped selection emits -1 or ranks inside the actual prefix.
+                // The contiguous prefix's logical ranks are physical positions.
+                ranks
+            } else {
+                RankToPhysical.forward(
+                    op,
+                    RankToPhysicalInputs {
+                        selected_ranks: ranks,
+                        boundary_counts: boundaries.full_boundaries,
+                    },
+                )?
+            };
+            // One full KV table is the actual decoder past plus current query rows.
+            let prefix = op.shape_span(query, 0..2)?;
+            let old = op.shape_span(past_key, 2..3)?;
+            let length = if fixed_positions.is_some() {
+                old
+            } else {
+                let queries = op.shape_span(query, 1..2)?;
+                op.add(&old, &queries)?
+            };
+            let mask_shape = op.onnx(
+                "Concat",
+                &[(&prefix).into(), (&length).into()],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            let empty = fill_i64(op, &mask_shape)?;
+            let valid_low = op.onnx("GreaterOrEqual", &[(&physical).into(), Input::I64(0)], &[])?;
+            let valid_high = op.onnx("Less", &[(&physical).into(), (&length).into()], &[])?;
+            let valid = op.onnx("And", &[(&valid_low).into(), (&valid_high).into()], &[])?;
+            let updates = op.cast(&valid, DataType::Int64)?;
+            let last = op.onnx("Sub", &[(&length).into(), Input::I64(1)], &[])?;
+            let safe = op.onnx("Max", &[(&physical).into(), Input::I64(0)], &[])?;
+            let safe = op.onnx("Min", &[(&safe).into(), (&last).into()], &[])?;
+            // Add counts then nonzero is exact OR, including duplicate physical indices
+            // and all-invalid rows. No O(selected_width * KV_length) comparison cube.
+            let counts = op.onnx(
+                "ScatterElements",
+                &[(&empty).into(), (&safe).into(), (&updates).into()],
+                &[
+                    ("axis", Attribute::Int(-1)),
+                    ("reduction", Attribute::String(b"add".to_vec())),
+                ],
+            )?;
+            let visibility = op.onnx("Greater", &[(&counts).into(), Input::I64(0)], &[])?;
+            let mask = op.onnx("Unsqueeze", &[(&visibility).into(), Input::Ints(&[1])], &[])?;
+            Some((
+                mask,
+                Selection {
+                    physical_indices: physical,
+                    visibility,
+                    query_counts: boundaries.query_counts,
+                    sequence_starts: boundaries.sequence_starts,
                 },
-            )?
-        };
-        // One full KV table is the actual decoder past plus current query rows.
-        let prefix = op.shape_span(query, 0..2)?;
-        let old = op.shape_span(past_key, 2..3)?;
-        let length = if fixed_positions.is_some() {
-            old
+            ))
         } else {
-            let queries = op.shape_span(query, 1..2)?;
-            op.add(&old, &queries)?
+            None
         };
-        let mask_shape = op.onnx(
-            "Concat",
-            &[(&prefix).into(), (&length).into()],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let empty = fill_i64(op, &mask_shape)?;
-        let valid_low = op.onnx("GreaterOrEqual", &[(&physical).into(), Input::I64(0)], &[])?;
-        let valid_high = op.onnx("Less", &[(&physical).into(), (&length).into()], &[])?;
-        let valid = op.onnx("And", &[(&valid_low).into(), (&valid_high).into()], &[])?;
-        let updates = op.cast(&valid, DataType::Int64)?;
-        let last = op.onnx("Sub", &[(&length).into(), Input::I64(1)], &[])?;
-        let safe = op.onnx("Max", &[(&physical).into(), Input::I64(0)], &[])?;
-        let safe = op.onnx("Min", &[(&safe).into(), (&last).into()], &[])?;
-        // Add counts then nonzero is exact OR, including duplicate physical indices
-        // and all-invalid rows. No O(selected_width * KV_length) comparison cube.
-        let counts = op.onnx(
-            "ScatterElements",
-            &[(&empty).into(), (&safe).into(), (&updates).into()],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("reduction", Attribute::String(b"add".to_vec())),
-            ],
-        )?;
-        let visibility = op.onnx("Greater", &[(&counts).into(), Input::I64(0)], &[])?;
-        let mask = op.onnx("Unsqueeze", &[(&visibility).into(), Input::Ints(&[1])], &[])?;
+        let mask = selection.as_ref().map(|(mask, _)| mask);
         let (context, cache) = if let Some(positions) = fixed_positions {
-            if contiguous_context.is_none() {
-                return Err(invalid("fixed sparse QSA requires contiguous counts"));
-            }
+            let mask =
+                mask.ok_or_else(|| invalid("fixed sparse attention requires a selection mask"))?;
             let (context, next) =
-                self.forward_fixed(op, qkv, cache.declared()?, positions, &mask)?;
+                self.forward_fixed(op, qkv, cache.declared()?, positions, mask)?;
             (context, IndexedAttentionCache::Declared(next))
         } else {
-            let mask = (!all_visible).then_some(&mask);
             let attrs = [
                 ("is_causal", Attribute::Int(i64::from(all_visible))),
                 (
@@ -402,16 +424,13 @@ impl IndexedSparseAttention {
         Ok(IndexedAttentionResult {
             context,
             cache,
-            physical_indices: physical,
-            visibility,
+            selection: selection.map(|(_, selection)| selection),
             index: QsaIndexHistory {
                 pool: indexed.pooled_keys,
                 tail: indexed.tail,
             },
             indexer_raw_groups: indexed.raw_groups,
             indexer_raw_states: indexed.raw_states,
-            query_counts: boundaries.query_counts,
-            sequence_starts: boundaries.sequence_starts,
         })
     }
 }

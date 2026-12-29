@@ -5,6 +5,13 @@ use std::collections::{HashMap, HashSet};
 
 #[track_caller]
 pub fn checked(graph: Graph) -> Graph {
+    assert_clean(&graph);
+    graph
+}
+
+/// Inspect an imported model in place before the runtime rewrites its graph.
+#[track_caller]
+pub fn assert_clean(graph: &Graph) {
     check(graph, false)
 }
 
@@ -12,19 +19,19 @@ pub fn checked(graph: Graph) -> Graph {
 /// module with the same operands. Check sharing within each output in those tests.
 #[track_caller]
 pub fn comparison(graph: Graph) -> Graph {
-    check(graph, true)
+    check(&graph, true);
+    graph
 }
 
 #[track_caller]
-fn check(graph: Graph, comparison: bool) -> Graph {
+fn check(graph: &Graph, comparison: bool) {
     let mut issues = Vec::new();
-    inspect(&graph, &mut issues, comparison);
+    inspect(graph, &mut issues, comparison);
     assert!(
         issues.is_empty(),
         "Mobius graph quality violations:\n{}",
         issues.join("\n")
     );
-    graph
 }
 
 // Only compare deterministic, single-result expressions with exact operands,

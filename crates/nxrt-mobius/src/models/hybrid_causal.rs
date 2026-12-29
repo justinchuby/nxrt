@@ -43,6 +43,84 @@ impl IndexedCacheProfile {
     }
 }
 
+impl IndexedCacheProfile {
+    pub(super) fn queries(
+        self,
+        op: &mut crate::builder::OpBuilder<'_>,
+        context: usize,
+        ids: &Value,
+        positions: &Value,
+        first_key: Option<&Value>,
+        valid_tokens: Option<&Value>,
+    ) -> Result<QueryLayout> {
+        if matches!(self, Self::FixedDense) {
+            return Ok(QueryLayout::FixedDense { capacity: context });
+        }
+        let fixed_sparse_qsa = matches!(self, Self::FixedSparse);
+        let (length, _) = query_length(op, ids)?;
+        let start = if fixed_sparse_qsa {
+            let start = op.onnx(
+                "Gather",
+                &[positions.into(), Input::I64(0)],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            op.onnx("Squeeze", &[(&start).into(), Input::Ints(&[0])], &[])?
+        } else if let Some(key) = first_key {
+            let shape = op.shape(key)?;
+            op.onnx(
+                "Gather",
+                &[(&shape).into(), Input::I64(2)],
+                &[("axis", Attribute::Int(0))],
+            )?
+        } else {
+            op.literal_value(Input::I64(0))?
+        };
+        let total = if !fixed_sparse_qsa && first_key.is_some() {
+            op.add(&start, &length)?
+        } else {
+            length.clone()
+        };
+        let counts = if fixed_sparse_qsa {
+            let extent = op.onnx("Add", &[(&length).into(), Input::I64(1)], &[])?;
+            let local = op.onnx(
+                "Range",
+                &[Input::I64(0), (&extent).into(), Input::I64(1)],
+                &[],
+            )?;
+            let local = if let Some(vt) = valid_tokens {
+                op.onnx("Min", &[(&local).into(), vt.into()], &[])?
+            } else {
+                local
+            };
+            op.add(&local, &start)?
+        } else {
+            let end = op.onnx("Add", &[(&total).into(), Input::I64(1)], &[])?;
+            op.onnx(
+                "Range",
+                &[(&start).into(), (&end).into(), Input::I64(1)],
+                &[],
+            )?
+        };
+        let counts = op.onnx("Unsqueeze", &[(&counts).into(), Input::Ints(&[0])], &[])?;
+        Ok(QueryLayout::Indexed {
+            counts,
+            // Fixed positions already identify a contiguous query window.
+            // Only growing pools use the logical end for allocation.
+            contiguous: (!fixed_sparse_qsa).then_some((context, total)),
+        })
+    }
+}
+
+// Sparse attention, valid-prefix masking and bounded verification can all
+// consume the same sequence extent. A plain dense decode needs neither view.
+fn query_length(op: &mut crate::builder::OpBuilder<'_>, ids: &Value) -> Result<(Value, Value)> {
+    op.memo_pair(ids, b"hybrid/query_length".to_vec(), |op| {
+        let extent = op.shape_span(ids, 1..2)?;
+        let length = op.onnx("Squeeze", &[(&extent).into(), Input::Ints(&[0])], &[])?;
+        Ok((length, extent))
+    })
+}
+
 impl HybridBackbone {
     fn cache_profile(&self, context: usize, dense: bool, sparse: bool) -> IndexedCacheProfile {
         IndexedCacheProfile::select(context, dense && self.fixed_qsa_eligible(context), sparse)
@@ -124,20 +202,11 @@ impl IndexedBinding {
         Ok(Self { cache, index })
     }
 
-    pub(super) fn state(
-        &self,
-        unused_index: impl FnOnce() -> Result<(Value, Value)>,
-    ) -> Result<IndexedLayerState> {
-        let index = if let Some(index) = &self.index {
-            index.clone()
-        } else {
-            let (pooled, tail) = unused_index()?;
-            QsaIndexHistory::external(pooled, tail)
-        };
-        Ok(IndexedLayerState {
+    pub(super) fn state(&self) -> IndexedLayerState {
+        IndexedLayerState {
             cache: IndexedAttentionCache::Declared(self.cache.clone()),
-            index,
-        })
+            index: self.index.clone(),
+        }
     }
 
     pub(super) fn bind(self, graph: &mut GraphBuilder, state: IndexedLayerState) -> Result<()> {
@@ -147,8 +216,10 @@ impl IndexedBinding {
             ));
         };
         graph.kv_output(&self.cache, &next)?;
-        if let Some(index) = self.index {
-            graph.qsa_index_outputs(&index, &state.index)?;
+        match (self.index, state.index) {
+            (Some(index), Some(next)) => graph.qsa_index_outputs(&index, &next)?,
+            (None, None) => {}
+            _ => return Err(invalid("QSA successor changed the index feedback layout")),
         }
         Ok(())
     }
@@ -299,7 +370,6 @@ impl HybridCausalLMTask {
         let context = task.effective_context(g.context);
         let profile = module.cache_profile(context, prefer_fixed_qsa, prefer_fixed_sparse_qsa);
         let fixed_kv = profile.fixed();
-        let fixed_sparse_qsa = matches!(profile, IndexedCacheProfile::FixedSparse);
         if valid_tokens_input.is_some() && !fixed_kv {
             return Err(invalid(
                 "valid_tokens prefix masking requires fixed-capacity QSA",
@@ -370,22 +440,7 @@ impl HybridCausalLMTask {
                         context,
                         profile,
                     )?;
-                    let state = binding.state(|| {
-                        // The all-visible profile has no live indexer state.
-                        // These shape witnesses are pruned from the executable.
-                        let pooled_keys = graph.ops().constant(&TensorData::from_raw(
-                            DataType::Float32,
-                            vec![1, 0, g.index_width],
-                            vec![],
-                        ))?;
-                        let tail_width = g.index_width + 2 * g.rope_width;
-                        let tail = graph.ops().constant(&TensorData::from_raw(
-                            DataType::Float32,
-                            vec![1, g.compression, tail_width],
-                            vec![0; g.compression * tail_width * 4],
-                        ))?;
-                        Ok((pooled_keys, tail))
-                    })?;
+                    let state = binding.state();
                     if !fixed_kv {
                         first_key.get_or_insert_with(|| state.cache.operands()[0].clone());
                     }
@@ -447,57 +502,16 @@ impl HybridCausalLMTask {
         )?;
         let cos = op.unary("Cos", &angle)?;
         let sin = op.unary("Sin", &angle)?;
-        let shape = op.shape(&ids)?;
-        let length = op.onnx(
-            "Gather",
-            &[(&shape).into(), Input::I64(1)],
-            &[("axis", Attribute::Int(0))],
+        let queries = profile.queries(
+            &mut op,
+            context,
+            &ids,
+            &positions,
+            first_key.as_ref(),
+            valid_tokens.as_ref(),
         )?;
-        let start = if fixed_sparse_qsa {
-            let start = op.onnx(
-                "Gather",
-                &[(&positions).into(), Input::I64(0)],
-                &[("axis", Attribute::Int(1))],
-            )?;
-            op.onnx("Squeeze", &[(&start).into(), Input::Ints(&[0])], &[])?
-        } else if let Some(key) = &first_key {
-            let shape = op.shape(key)?;
-            op.onnx(
-                "Gather",
-                &[(&shape).into(), Input::I64(2)],
-                &[("axis", Attribute::Int(0))],
-            )?
-        } else {
-            op.literal_value(Input::I64(0))?
-        };
-        let total = if fixed_sparse_qsa || first_key.is_some() {
-            op.add(&start, &length)?
-        } else {
-            length.clone()
-        };
-        let counts = if fixed_sparse_qsa {
-            let extent = op.onnx("Add", &[(&length).into(), Input::I64(1)], &[])?;
-            let local = op.onnx(
-                "Range",
-                &[Input::I64(0), (&extent).into(), Input::I64(1)],
-                &[],
-            )?;
-            let local = if let Some(vt) = &valid_tokens {
-                op.onnx("Min", &[(&local).into(), vt.into()], &[])?
-            } else {
-                local
-            };
-            op.add(&local, &start)?
-        } else {
-            let end = op.onnx("Add", &[(&total).into(), Input::I64(1)], &[])?;
-            op.onnx(
-                "Range",
-                &[(&start).into(), (&end).into(), Input::I64(1)],
-                &[],
-            )?
-        };
-        let counts = op.onnx("Unsqueeze", &[(&counts).into(), Input::Ints(&[0])], &[])?;
         let valid_prefix_values = if let Some(vt) = &valid_tokens {
+            let (length, _) = query_length(&mut op, &ids)?;
             let indices = op.onnx(
                 "Range",
                 &[Input::I64(0), (&length).into(), Input::I64(1)],
@@ -529,13 +543,12 @@ impl HybridCausalLMTask {
         let result = module.forward_with_options(
             &mut op,
             HybridInputs {
-                token_ids: ids,
+                token_ids: ids.clone(),
                 cos,
                 sin,
-                boundary_counts: counts,
+                boundary_counts: queries,
                 states,
             },
-            Some((context, &total)),
             fixed_kv.then_some(&positions),
             valid_tokens.as_ref(),
             valid_prefix,
@@ -575,6 +588,7 @@ impl HybridCausalLMTask {
         };
         let mut verify_outputs: Vec<(String, Value)> = Vec::new();
         if extras.export_verify_trajectories {
+            let (length, length_1d) = query_length(&mut op, &ids)?;
             let gt1 = op.onnx("Greater", &[(&length).into(), Input::I64(1)], &[])?;
             let lt_cap = op.onnx(
                 "Less",
@@ -585,7 +599,6 @@ impl HybridCausalLMTask {
                 &[],
             )?;
             let active = op.onnx("And", &[(&gt1).into(), (&lt_cap).into()], &[])?;
-            let length_1d = op.onnx("Unsqueeze", &[(&length).into(), Input::Ints(&[0])], &[])?;
             let gdn_channels = (2 * g.linear_key_heads * g.linear_key_width
                 + g.linear_value_heads * g.linear_value_width)
                 as i64;
