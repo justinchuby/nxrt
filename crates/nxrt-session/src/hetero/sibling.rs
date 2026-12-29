@@ -140,12 +140,11 @@ impl<'a> MappedRegion<'a> {
             ControlFlow::Continue(region) => region,
             ControlFlow::Break(error) => return Err(error),
         };
-        if built.outputs != self.step.output_values
-            || !built.inputs.iter().map(|(id, name)| (*id, name)).eq(self
-                .step
-                .input_feeds
-                .iter()
-                .map(|feed| (feed.value, &feed.name)))
+        if !built.inputs.iter().map(|(id, name)| (*id, name)).eq(self
+            .step
+            .input_feeds
+            .iter()
+            .map(|feed| (feed.value, &feed.name)))
         {
             return Err(SessionError::Internal(format!(
                 "verify region {index} changed its ordered boundary ports. Rebuild the session with stable provider offers"

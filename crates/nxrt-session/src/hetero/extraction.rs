@@ -57,7 +57,6 @@ pub(super) struct SubgraphExtraction {
     pub(super) graph: Graph,
     pub(super) leaf: Option<Arc<dyn ExecutionProvider>>,
     pub(super) input_feeds: Vec<(ValueId, String)>,
-    pub(super) output_values: Vec<ValueId>,
 }
 
 pub(super) fn extract_subgraph(parent: &Graph, partition: &Partition) -> SubgraphExtraction {
@@ -123,7 +122,6 @@ pub(super) fn extract_subgraph(parent: &Graph, partition: &Partition) -> Subgrap
         graph: sub,
         leaf: None,
         input_feeds,
-        output_values: partition.outputs.clone(),
     }
 }
 
@@ -274,6 +272,5 @@ pub(super) fn extract_compiled_host_region(
         graph,
         leaf,
         input_feeds,
-        output_values: partition.outputs.clone(),
     })
 }

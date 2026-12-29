@@ -48,7 +48,12 @@ impl BoundaryLayout {
 pub(super) struct BoundaryLayouts(Box<[Option<Arc<BoundaryLayout>>]>);
 
 impl BoundaryLayouts {
-    pub(super) fn plan(graph: &Graph, steps: &[RegionStep], count: usize) -> Result<Self> {
+    pub(super) fn plan(
+        graph: &Graph,
+        partitions: &[Partition],
+        steps: &[RegionStep],
+        count: usize,
+    ) -> Result<Self> {
         if !steps
             .iter()
             .any(|step| matches!(step.runner, RegionTarget::Native(_)))
@@ -60,7 +65,7 @@ impl BoundaryLayouts {
             let shape = static_region_value_shape(graph, value)?;
             BoundaryLayout::new(graph.value(value).dtype(), shape).map(Arc::new)
         };
-        for step in steps {
+        for (step, partition) in steps.iter().zip(partitions) {
             if !matches!(step.runner, RegionTarget::Native(_)) {
                 continue;
             }
@@ -73,7 +78,7 @@ impl BoundaryLayouts {
                     slots[input.slot.0] = slots[source.0].clone();
                 }
             }
-            for (&value, slot) in step.output_values.iter().zip(&step.output_slots) {
+            for (&value, slot) in partition.outputs.iter().zip(&step.output_slots) {
                 if graph.value(value).dtype() != DataType::String {
                     slots[slot.0] = Some(layout(value)?);
                 }

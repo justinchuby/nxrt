@@ -125,7 +125,7 @@ impl<'a> SessionExecutionLane<'a> {
                 )));
             }
             let inputs: Vec<_> = part.input_feeds.iter().map(|f| f.value).collect();
-            let outputs = part.output_values.as_slice();
+            let outputs = execution.program.plan.partitions[region].outputs.as_slice();
             let writer = call.invocation.kernel();
 
             if inputs.len() != 6 || outputs.len() != 3 {

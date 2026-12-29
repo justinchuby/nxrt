@@ -172,11 +172,11 @@ impl RegionRouting {
                 ports,
                 |slot| destinations[slot].map(|dest| &self.program.providers[&dest.owner]),
             )?;
-            if outputs.len() != part.output_values.len() {
+            if outputs.len() != part.output_slots.len() {
                 return Err(SessionError::Internal(format!(
                     "synchronous Device region {index} returned {} of {} outputs. Check the compiled port list",
                     outputs.len(),
-                    part.output_values.len()
+                    part.output_slots.len()
                 )));
             }
             for (slot, output) in outputs.into_iter().enumerate() {
@@ -534,7 +534,7 @@ impl RegionRouting {
         outputs: Vec<nxrt_ep_api::abi::PluginDeviceTensor>,
         residents: &mut RegionValues,
     ) -> Result<()> {
-        if outputs.len() != part.output_values.len() {
+        if outputs.len() != part.output_slots.len() {
             return Err(SessionError::Internal(
                 "selected Device region did not produce its full output boundary".into(),
             ));

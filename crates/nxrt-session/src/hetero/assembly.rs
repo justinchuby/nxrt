@@ -5,7 +5,6 @@ use super::*;
 pub(super) struct BuiltRegion {
     pub(super) executor: Executor,
     pub(super) inputs: Vec<(ValueId, String)>,
-    pub(super) outputs: Vec<ValueId>,
 }
 
 impl NativeRegionBuild {
@@ -91,11 +90,11 @@ impl NativeRegionBuild {
                 )));
             }
             executor.validate_routed_host_program(self.execution_resources.as_ref())?;
-        } else if compiled.outputs().len() != extraction.output_values.len()
+        } else if compiled.outputs().len() != partition.outputs.len()
             || compiled
                 .outputs()
                 .iter()
-                .zip(&extraction.output_values)
+                .zip(&partition.outputs)
                 .any(|(&id, &source)| {
                     compiled.value(id).name.as_deref() != Some(subgraph_value_name(source).as_str())
                 })
@@ -108,7 +107,6 @@ impl NativeRegionBuild {
         Ok(ControlFlow::Continue(BuiltRegion {
             executor,
             inputs: extraction.input_feeds,
-            outputs: extraction.output_values,
         }))
     }
 }
@@ -450,7 +448,6 @@ impl RegionPlanBuilder<'_> {
                     input_feeds,
                     output_slots: slots.outputs(&partition.outputs, partition.ep),
                     string_slots: Box::default(),
-                    output_values: partition.outputs.clone(),
                     release_after: Vec::new(),
                     runner: RegionTarget::Device(DeviceCall {
                         invocation: kernel.prepare_device_invocation(&dispositions)?,
@@ -464,7 +461,6 @@ impl RegionPlanBuilder<'_> {
             let BuiltRegion {
                 executor,
                 inputs: input_feeds,
-                outputs: output_values,
             } = if preflight && partition.is_extracted() {
                 extracted
                     .next()
@@ -485,15 +481,15 @@ impl RegionPlanBuilder<'_> {
                         )
                     })
                     .collect::<Result<_>>()?,
-                output_slots: slots.outputs(&output_values, partition.ep),
-                string_slots: output_values
+                output_slots: slots.outputs(&partition.outputs, partition.ep),
+                string_slots: partition
+                    .outputs
                     .iter()
                     .enumerate()
                     .filter_map(|(i, &value)| {
                         (graph.value(value).dtype() == DataType::String).then_some(i)
                     })
                     .collect(),
-                output_values,
                 runner: {
                     let index = NativeRegionId(native.len());
                     native.push(executor);
@@ -503,14 +499,14 @@ impl RegionPlanBuilder<'_> {
             });
         }
 
-        let outputs = plan_outputs(&graph, &steps, &slots)?;
-        let layouts = BoundaryLayouts::plan(&graph, &steps, slots.len())?;
+        let outputs = plan_outputs(&graph, &plan.partitions, &steps, &slots)?;
+        let layouts = BoundaryLayouts::plan(&graph, &plan.partitions, &steps, slots.len())?;
         if device_disposition == Some(PluginOutputDisposition::Host) {
             plan_inline_destinations(&mut steps);
         }
-        let fixed_ports = plan_releases(&outputs, &mut steps);
+        let fixed_ports = plan_releases(&outputs, &plan.partitions, &mut steps);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
-            plan_fixed_spans(&mut steps);
+            plan_fixed_spans(&plan.partitions, &mut steps);
             plan_device_submissions(&plan, &mut steps, &native);
         }
         let program = Arc::new(RegionProgram {
