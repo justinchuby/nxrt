@@ -172,12 +172,7 @@ impl FixedDeviceFeedback {
             )));
         }
         let [first, other] = &mut self.directions;
-        first.refill_target(
-            0,
-            index,
-            len,
-            other.calls.as_deref().ok_or_else(invalidated)?,
-        )
+        first.refill_target(0, index, len, other.calls().ok_or_else(invalidated)?)
     }
 
     fn device_refill_target(
@@ -187,7 +182,7 @@ impl FixedDeviceFeedback {
         tensor: &PluginDeviceTensor,
     ) -> Result<RefillTarget<'_>> {
         let target = self.refill_target(index, tensor.byte_len())?;
-        let calls = target.sequence.calls.as_ref().ok_or_else(invalidated)?;
+        let calls = target.sequence.calls().ok_or_else(invalidated)?;
         source.check_input_source(tensor, partition(&calls[0]), index)?;
         Ok(target)
     }
@@ -237,7 +232,7 @@ impl FixedDeviceFeedback {
     pub fn try_run(&mut self, base: &[PluginDeviceTensor]) -> Result<FixedFeedbackRun> {
         let mut selected = None;
         for (index, direction) in self.directions.iter().enumerate() {
-            let calls = direction.calls.as_ref().ok_or_else(invalidated)?;
+            let calls = direction.calls().ok_or_else(invalidated)?;
             if base.len() == self.inputs.len() && self.inputs.iter().zip(base).all(|(&i, tensor)| {
                 matches!(&tensor.0.storage, HostOrtValueStorage::Resident(buffer) if Rc::ptr_eq(input(&calls[0], i), buffer))
             }) {
@@ -248,7 +243,7 @@ impl FixedDeviceFeedback {
             "fixed Device feedback requires one complete input bank in pair order; prepare another cycle for a different history"
         ))?;
         let direction = &mut self.directions[index];
-        let call = &direction.calls.as_ref().expect("live calls")[0];
+        let call = &direction.calls().expect("live calls")[0];
         // Exactly one Rc per call: a paired destination is read by the
         // opposite direction, ordinary destinations are shared writes.
         // Nothing can acquire a new loan during this exclusive thread-local
@@ -260,7 +255,7 @@ impl FixedDeviceFeedback {
             }
         }
         direction.run_with_recording_during(&mut self.recording[index], || {})?;
-        let call = &direction.calls.as_ref().expect("completed calls")[0];
+        let call = &direction.calls().expect("completed calls")[0];
         let outputs = partition(call)
             .outputs
             .iter()

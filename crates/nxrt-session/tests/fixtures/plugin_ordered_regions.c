@@ -2,7 +2,7 @@
 #include "plugin_device_profile.c"
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
-static bool allow_record;
+static bool allow_record, fail_record_fence;
 static bool disable_streams;
 static size_t declined_recordings, graph_replays;
 static bool independent_enabled = true;
@@ -117,7 +117,8 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
         free(call);
         return api->CreateStatus(ORT_FAIL, "expected all recorded Deferred calls");
     }
-    stream->recorded = true;
+    stream->recorded = !fail_record_fence;
+    if (fail_record_fence) stream->fail_flush = true;
     *out = call;
     return NULL;
 }
@@ -155,7 +156,8 @@ static OrtStatus *governed(const void *memory, const char *name,
     single_token_attention = name && !strcmp(name, "single-token-attention");
     reports_device_work = priced_negating || priced_relu;
     require_scope = name && !strcmp(name, "scoped");
-    allow_record = require_scope || (name && !strcmp(name, "record"));
+    fail_record_fence = name && !strcmp(name, "fail-record-fence");
+    allow_record = require_scope || fail_record_fence || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     synchronous_deferred = synchronous_relu ||
         (name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure")));

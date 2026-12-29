@@ -415,10 +415,12 @@ notifications, streams and calls. Ordinary session scheduling, caller-certified
 unsafe dispatch and fixed graph capture still use one stream.
 
 `prepare_fixed_sequence` retains the same certified compiled states and Device
-bindings across fenced runs. A fixed sequence with certified queue changes
-retains the transition order and uses fresh one-shot notifications on each
-run. If renewal fails before submission, the bindings and any still-valid
-fenced results remain available. V1 graph recording takes one stream, so
+bindings across fenced runs. Each submission owns the calls, executable
+and bound addresses until completion. A fixed sequence with certified queue
+changes retains the transition order and reuses the notification array.
+Each run gets fresh one-shot notifications. A failed renewal releases all
+partially prepared notifications before returning. The previous fenced
+outputs remain readable if no refill has invalidated them. V1 graph recording takes one stream, so
 capture declines for these sequences and the fenced warmup remains usable.
 The sequence exposes outputs through owned
 Host snapshots or scoped reads, so a later run can overwrite its private
@@ -447,9 +449,11 @@ An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
 call on that native stream. The CUDA pilot accepts the warmed direct unary
 path and returns a retained executable without installing a shared graph slot.
-The host owns the executable and all captured bindings together, fences each
-replay before publishing Host snapshots, and can refill inputs in place.
-Recording does not execute or publish outputs. A clean decline keeps the
+The host uses the same completion receipt for ordered Compute, successful
+recording and replay. The recording fence must succeed before the sequence
+can install its executable. A failed fence quarantines the executable and
+its bound addresses together. Only a completed Compute or replay permits
+readback. Inputs can be refilled in place. A clean decline keeps the
 completed warmup readable and the bindings reusable. The session lane
 publishes that result directly. Later calls still use ordered Compute on the
 same stream. `is_captured()` reports whether the sequence owns a replay

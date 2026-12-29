@@ -7,7 +7,7 @@ use crate::abi::host::check_status;
 // the fixed plan. Only the notifications are consumed by each submission.
 pub(super) struct FixedQueues {
     transitions: Box<[Transition]>,
-    initial: Vec<QueueEdge>,
+    edges: Vec<QueueEdge>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,24 +30,44 @@ impl FixedQueues {
             .collect();
         Some(Box::new(Self {
             transitions,
-            initial,
+            edges: initial,
         }))
     }
 
     pub(super) fn prepare(&mut self, calls: &[BoundCall]) -> Result<Vec<QueueEdge>> {
-        if !self.initial.is_empty() {
-            return Ok(std::mem::take(&mut self.initial));
+        // First admission supplied the notifications. Subsequent runs
+        // reuse just their storage and renew all edges before launch.
+        if self.edges.is_empty() {
+            for &Transition { before, first_use } in &self.transitions {
+                match QueueEdge::create(
+                    before,
+                    calls[before - 1].stream(),
+                    calls[before].stream(),
+                    first_use,
+                ) {
+                    Ok(edge) => self.edges.push(edge),
+                    Err(error) => {
+                        self.edges.clear();
+                        return Err(error);
+                    }
+                }
+            }
         }
-        let mut edges = Vec::with_capacity(self.transitions.len());
-        for &Transition { before, first_use } in &self.transitions {
-            edges.push(QueueEdge::create(
-                before,
-                calls[before - 1].stream(),
-                calls[before].stream(),
-                first_use,
-            )?);
-        }
-        Ok(edges)
+        Ok(std::mem::take(&mut self.edges))
+    }
+
+    pub(super) fn recycle(&mut self, edges: Vec<QueueEdge>) {
+        debug_assert!(edges.is_empty());
+        self.edges = edges;
+    }
+}
+
+#[cfg(test)]
+impl FixedDeviceSequence {
+    pub(in crate::abi::device) fn notification_storage(&self) -> *const () {
+        let edges = &self.queues.as_ref().unwrap().edges;
+        assert!(edges.capacity() >= 2);
+        edges.as_ptr().cast()
     }
 }
 
