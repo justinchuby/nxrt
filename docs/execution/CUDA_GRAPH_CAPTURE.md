@@ -194,6 +194,14 @@ singleton Flash nodes, not row or eager fallback.
 
 ## Replay lifetime
 
+Direct kernel calls and executor calls share CUDA recording, segment launch,
+and retirement. Their registry keys remain disjoint even if the host and
+plugin independently mint the same numeric owner. A direct call selects the
+current local slot. An executor call uses its original generation without
+consulting the local slot. Before recording, both paths validate all workspace
+pins against the provider context before deduplicating owners. A direct call
+with no workspace pins needs no allocation domain.
+
 Each installed executable is named by an immutable executor owner, a
 scheduling role and a monotonically increasing installation generation.
 The provider ABI encodes the role as a slot number. A running executor
