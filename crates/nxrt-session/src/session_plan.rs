@@ -68,7 +68,7 @@ impl RecordingOwner<'_> {
     pub(super) fn reset(self, lane: Option<&mut DeviceLane>) -> Result<bool> {
         match self {
             Self::Session(native) => Ok(native.executors[0].reset_device_graph()?),
-            Self::Lane(_) => lane.map_or(Ok(false), DeviceLane::retire_captures),
+            Self::Lane(_) => lane.map_or(Ok(false), |lane| lane.retire_captures(None)),
         }
     }
 }

@@ -154,7 +154,10 @@ impl FixedDeviceFeedback {
     /// Release recorded executables while preserving both bindings. Disable
     /// future capture attempts, including for a direction that has not run.
     pub fn retire_captures(&mut self) -> Result<usize> {
-        let retired = FixedDeviceSequence::retire_on_stream(&mut self.directions)?;
+        let [first, second] = &mut self.directions;
+        let retired = first
+            .stream
+            .retire_fixed(first.fixed.iter_mut().chain(&mut second.fixed))?;
         self.recording.fill(FixedRecording::Unrequested);
         Ok(retired)
     }

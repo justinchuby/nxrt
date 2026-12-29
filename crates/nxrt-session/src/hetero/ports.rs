@@ -341,14 +341,25 @@ pub(crate) struct DeviceLane {
 }
 
 impl DeviceLane {
-    pub(crate) fn retire_captures(&mut self) -> Result<bool> {
-        let mut retired = false;
-        if let Some(sequences) = &mut self.fixed_sequences {
-            for entry in sequences.starts.values_mut() {
-                retired |= entry.retire_capture()?;
-            }
+    pub(crate) fn retire_captures(&mut self, only: Option<usize>) -> Result<bool> {
+        let Some(FixedSequences { starts, .. }) = &mut self.fixed_sequences else {
+            return Ok(false);
+        };
+        let mut batch = smallvec::SmallVec::<_, 4>::new();
+        match only {
+            Some(index) => batch.extend(starts.get_mut(&index).and_then(FixedSequence::prepared)),
+            None => batch.extend(starts.values_mut().filter_map(FixedSequence::prepared)),
         }
-        Ok(retired)
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        let stream = self.stream.as_ref().ok_or_else(|| {
+            SessionError::Internal(
+                "fixed Device bindings lost their recording stream. Recreate the execution lane"
+                    .into(),
+            )
+        })?;
+        Ok(stream.retire_captures(&mut batch)? != 0)
     }
 }
 
@@ -411,10 +422,10 @@ pub(super) enum FixedSequence {
 }
 
 impl FixedSequence {
-    pub(super) fn retire_capture(&mut self) -> Result<bool> {
+    fn prepared(&mut self) -> Option<&mut nxrt_ep_api::abi::FixedDeviceSequence> {
         match self {
-            Self::Prepared { sequence, .. } => Ok(sequence.retire_capture()?),
-            Self::Declined | Self::Failed | Self::ReleasedAfterAttempt => Ok(false),
+            Self::Prepared { sequence, .. } => Some(sequence),
+            Self::Declined | Self::Failed | Self::ReleasedAfterAttempt => None,
         }
     }
 }

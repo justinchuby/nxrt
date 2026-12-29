@@ -134,8 +134,8 @@ impl<'a> SessionExecutionLane<'a> {
     /// Retire all installed graphs for this execution context. A direct
     /// plan resets the session graph. A routed plan retires only this lane's
     /// recordings, keeping its fixed bindings, policy and pending attempts.
-    /// Returns true if at least one graph was retired. An error may leave
-    /// some recordings retired and must be propagated before further use.
+    /// Returns true if at least one graph was retired. A refused lane reset
+    /// leaves all of its recordings installed.
     pub fn reset_device_graph(&mut self) -> Result<bool> {
         self.plan.recording_owner()?.reset(Some(&mut self.device))
     }
@@ -145,8 +145,8 @@ impl<'a> SessionExecutionLane<'a> {
     /// leave other sequences unchanged. Returns `false` if the Device region
     /// does not start a live capture. To record it again, request recapture.
     pub fn retire_fixed_sequence_capture(&mut self, first_region: usize) -> Result<bool> {
-        self.fixed_sequence_at(first_region)?
-            .map_or(Ok(false), FixedSequence::retire_capture)
+        self.require_device_region(first_region)?;
+        self.device.retire_captures(Some(first_region))
     }
 
     /// Request one warm-and-record attempt the next time this prepared
@@ -176,10 +176,7 @@ impl<'a> SessionExecutionLane<'a> {
         Ok(true)
     }
 
-    pub(super) fn fixed_sequence_at(
-        &mut self,
-        first_region: usize,
-    ) -> Result<Option<&mut FixedSequence>> {
+    fn require_device_region(&mut self, first_region: usize) -> Result<()> {
         if !matches!(self.plan.recording_owner()?,
             RecordingOwner::Lane(routes) if routes.program.steps.get(first_region)
                 .is_some_and(|part| matches!(part.runner, RegionTarget::Device(_)))
@@ -190,6 +187,14 @@ impl<'a> SessionExecutionLane<'a> {
                 ),
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn fixed_sequence_at(
+        &mut self,
+        first_region: usize,
+    ) -> Result<Option<&mut FixedSequence>> {
+        self.require_device_region(first_region)?;
         Ok(self
             .device
             .fixed_sequences
