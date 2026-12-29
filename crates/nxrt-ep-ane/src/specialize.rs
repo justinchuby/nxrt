@@ -7,6 +7,7 @@ use nxrt_ep_api::provider::PartitionWeights;
 use nxrt_ir::{DataType, Graph, Node, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
+mod experts;
 mod mask;
 #[derive(Clone)]
 pub(super) enum Transform {
@@ -1644,7 +1645,7 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
-        if n.op_type == "ScatterElements"
+        if matches!(n.op_type.as_str(), "ScatterElements" | "ScatterND")
             && let Some(region) = regions.get(&out)
         {
             live.extend(region.sources());

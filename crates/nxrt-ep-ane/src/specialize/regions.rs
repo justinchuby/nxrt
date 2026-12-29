@@ -4,6 +4,7 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    Experts(experts::Experts),
     SortedMass(ValueId),
     MaskedSoftmax([ValueId; 2]),
     PrefixAttention([ValueId; 3], usize),
@@ -88,6 +89,7 @@ impl Region {
     pub(super) fn sources(&self) -> &[ValueId] {
         std::slice::from_ref(match self {
             Self::QueryTiles { inputs, .. } | Self::PrefixAttention(inputs, _) => return inputs,
+            Self::Experts(e) => return &e.inputs,
             Self::Stack(values) => return values,
             Self::MaskedSoftmax(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
@@ -875,6 +877,7 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::Experts(e) => e.lower(g, b, &x, &others[0]),
             Region::SortedMass(_) => routing::mass(b, &x, &shape),
             Region::PrefixAttention(inputs, offset) => {
                 for (id, tensor) in inputs.into_iter().zip(std::iter::once(&x).chain(&others)) {
