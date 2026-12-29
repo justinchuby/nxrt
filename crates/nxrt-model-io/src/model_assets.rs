@@ -627,9 +627,9 @@ impl crate::PipelineAssets {
     /// Preserve an explicitly named archive when routing model arguments.
     /// The suffix selects the loader. It does not validate the package.
     pub fn is_archive_path(path: &Path) -> bool {
-        path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            e.eq_ignore_ascii_case("nxpkg") || e.eq_ignore_ascii_case("nxrtpackage")
-        })
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nxrtpackage"))
     }
 
     /// Recognize explicit single-file packages and ordinary directories whose
@@ -644,7 +644,7 @@ impl crate::PipelineAssets {
         if let Some(key) = entrypoint {
             if !root.is_dir() && !Self::is_archive_path(root) {
                 return Err(ModelIoError::InvalidArgument(format!(
-                    "workflow {key:?} requires a package directory or .nxpkg/.nxrtpackage archive, got '{}'",
+                    "workflow {key:?} requires a package directory or .nxrtpackage archive, got '{}'",
                     root.display()
                 )));
             }
@@ -1844,6 +1844,20 @@ fn resolve_relative_file(root: &Path, relative: &str, description: &str) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_canonical_package_suffix_routes_workflows() {
+        for name in ["model.nxrtpackage", "model.NXRTPackage"] {
+            assert!(crate::PipelineAssets::is_archive_path(
+                std::path::Path::new(name)
+            ));
+        }
+        for name in ["model.nxpkg", "model.zip", "model.nxrtpackage.tmp", "model"] {
+            assert!(!crate::PipelineAssets::is_archive_path(
+                std::path::Path::new(name)
+            ));
+        }
+    }
+
     #[test]
     fn estimated_model_bytes_count_only_the_exact_numbered_group() {
         let dir = tempfile::tempdir().unwrap();

@@ -349,7 +349,7 @@ struct GenerateArgs {
     /// Maximum raw decoded PCM work and resident PCM bytes per audio attachment.
     #[arg(long, default_value_t = nxrt_preprocess::audio::AudioDecodeLimits::APPLICATION_POLICY.max_decoded_bytes)]
     max_decoded_audio_bytes: std::num::NonZeroUsize,
-    /// Model directory, config file, GGUF source or .nxpkg/.nxrtpackage workflow.
+    /// Model directory, config file, GGUF source or .nxrtpackage workflow.
     model: PathBuf,
 
     /// Exact workflow key under pipeline.additional_workflows. Defaults to the root.
@@ -499,7 +499,7 @@ struct TranscribeArgs {
 
 #[derive(Debug, Args)]
 struct ShowArgs {
-    /// Model directory, config file or .nxpkg/.nxrtpackage archive.
+    /// Model directory, config file or .nxrtpackage archive.
     model: PathBuf,
 
     /// Inspect an exact additional workflow key instead of the default root.
@@ -702,7 +702,7 @@ mod tests {
         let gguf = root.path().join("arbitrary-source.data");
         std::fs::write(&gguf, b"GGUFdamaged-header").unwrap();
         assert_eq!(super::resolve_model_dir(&gguf).unwrap(), gguf);
-        for name in ["model.nxpkg", "model.NXRTpackage"] {
+        for name in ["model.nxrtpackage", "model.NXRTpackage"] {
             let archive = root.path().join(name);
             std::fs::write(&archive, b"corrupt package").unwrap();
             assert_eq!(super::resolve_model_dir(&archive).unwrap(), archive);
@@ -769,11 +769,12 @@ mod tests {
         assert!(
             matches!(media.command, Commands::Generate(args) if args.workflow.as_deref() == Some(key))
         );
-        let show = Cli::try_parse_from(["nxrt", "show", "model.nxpkg", "--workflow", key]).unwrap();
+        let show =
+            Cli::try_parse_from(["nxrt", "show", "model.nxrtpackage", "--workflow", key]).unwrap();
         let generate = Cli::try_parse_from([
             "nxrt",
             "generate",
-            "model.nxpkg",
+            "model.nxrtpackage",
             "--workflow",
             key,
             "hello",
@@ -819,7 +820,7 @@ mod tests {
         );
         let resolve = |flags: &[&str]| {
             let cli = Cli::try_parse_from(
-                ["nxrt", "generate", "a.nxpkg", "hello"]
+                ["nxrt", "generate", "a.nxrtpackage", "hello"]
                     .into_iter()
                     .chain(flags.iter().copied()),
             )

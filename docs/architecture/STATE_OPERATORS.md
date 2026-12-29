@@ -2652,7 +2652,7 @@ promotion rights survive. No failed dispatch implicitly runs a second time.
 
 A selected program can own its graph bindings. The application supplies
 providers, allocation scopes, history limits and optional per-slot storage
-overrides. The directory or single .nxpkg file supplies the program and the model files.
+overrides. The directory or single .nxrtpackage file supplies the program and the model files.
 
 ```text
 inference_metadata.json  -> select root or named program

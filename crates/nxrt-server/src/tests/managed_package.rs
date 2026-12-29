@@ -410,7 +410,7 @@ fn malformed_packages_fail_before_publication() -> anyhow::Result<()> {
         dir.path().join("chat.jinja"),
         outside.path().join("chat.jinja"),
     )?;
-    let archive = outside.path().join("model.nxpkg");
+    let archive = outside.path().join("model.nxrtpackage");
     pack(dir.path(), &archive)?;
     reject(&archive, "chat.jinja")?;
     reject(dir.path(), "chat.jinja")?;
@@ -508,7 +508,7 @@ async fn declared_protocol_delivers_the_selected_tool_over_http() -> anyhow::Res
         reply,
     );
     fs::write(path, serde_json::to_vec(&tokenizer)?)?;
-    let archive = clean.path().join("tool.nxpkg");
+    let archive = clean.path().join("tool.nxrtpackage");
     pack(source.path(), &archive)?;
     source.close()?;
     let router = app(AppState::load(&archive, Some("served".into()))?);
