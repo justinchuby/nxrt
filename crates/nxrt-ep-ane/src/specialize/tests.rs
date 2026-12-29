@@ -2973,11 +2973,111 @@ fn static_shape_program_is_folded_only_on_the_private_partition() {
     assert!(g.initializer(shape).is_none());
 }
 
+fn image_group_norm() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [1, 8, 4, 6];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let scale = weight(
+        &mut g,
+        DataType::Float32,
+        &[8],
+        &[1f32, 2., 1., 2., 1., 2., 1., 2.],
+    );
+    let bias = weight(
+        &mut g,
+        DataType::Float32,
+        &[8],
+        &[0f32, 1., 0., 1., 0., 1., 0., 1.],
+    );
+    let y = op(
+        &mut g,
+        "GroupNormalization",
+        &[x, scale, bias],
+        &shape,
+        &[("num_groups", Attribute::Int(4))],
+    );
+    g.add_output(y);
+    g
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_image_group_norm_reduces_across_channels_and_pixels() {
+    let graph = image_group_norm();
+    let ep = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        allow_fp16_group_norm: true,
+        ..Default::default()
+    };
+    let input: Vec<f32> = (0..192)
+        .map(|i| (i % 48) as f32 - 24. + (i / 48) as f32 * 2.)
+        .collect();
+    let out = run_native(ep.compute_graph(&graph).unwrap().into_owned(), &[&input]);
+    let std = ((48f32.powi(2) - 1.) / 12. + 1e-5).sqrt();
+    for (i, actual) in out[0].iter().enumerate() {
+        let normalized = ((i % 48) as f32 - 23.5) / std;
+        let expected = if i % 48 < 24 {
+            normalized
+        } else {
+            normalized * 2. + 1.
+        };
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "pixel {i}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn group_norm_precision_is_opt_in_and_preserves_explicit_stash() {
+    let mut g = image_group_norm();
+    let shape = [1, 8, 4, 6];
+    let y = g.outputs()[0];
+    let id = g.value(y).producer().unwrap();
+    let mut ep = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+        ..Default::default()
+    };
+    assert!(plan(&ep.compute_graph(&g).unwrap()).is_err());
+    ep.allow_fp16_group_norm = true;
+    let compiled = ep.compute_graph(&g).unwrap();
+    assert!(g.node(id).attr("stash_type").is_none());
+    let result = plan(&compiled).unwrap();
+    assert_eq!(result.outputs[0].shape(), shape);
+    for stash in [1, 10, 11] {
+        g.node_mut(id)
+            .attributes_mut()
+            .insert("stash_type".into(), Attribute::Int(stash));
+        let graph = ep.compute_graph(&g).unwrap();
+        assert_eq!(
+            graph.node(id).attr("stash_type").unwrap().as_int(),
+            Some(stash)
+        );
+        assert_eq!(plan(&graph).is_ok(), stash == 10);
+    }
+}
+
 #[test]
 fn invalid_compiler_policy_is_rejected_before_probing_ane() {
     use nxrt_ep_api::{EpConfig, ExecutionProvider};
     let mut provider = crate::AneExecutionProvider::default();
-    for key in ["allow_fp16_compute", "require_cached_model"] {
+    let config = EpConfig {
+        options: [("allow_fp16_group_norm".into(), "1".into())].into(),
+    };
+    assert!(
+        provider
+            .initialize(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("requires ep.ane.allow_fp16_compute")
+    );
+    for key in [
+        "allow_fp16_compute",
+        "allow_fp16_group_norm",
+        "require_cached_model",
+    ] {
         let config = EpConfig {
             options: [(key.into(), "true".into())].into(),
         };

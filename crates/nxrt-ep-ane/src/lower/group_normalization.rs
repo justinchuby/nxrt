@@ -74,23 +74,33 @@ pub(super) fn lower(b: &Builder, node: &Node, opset: u64, args: &[Tensor]) -> Re
         ));
     }
 
-    let x_grouped = b
-        .reshape(x, [*batch, groups, width_for(groups)?])
-        .map_err(error)?;
-    // Normalize each flattened group together. E[x²] - E[x]² can overflow
-    // or cancel in FP16 even when every centered value is small. The channel
-    // affine follows the reshape because its axis differs from the reduction.
+    // Keep convolution activations rank four through normalization and
+    // affine application. Flattening to rank three between convolutions
+    // leaves the ANE compiler without a compatible dimension order.
+    let grouped = |v: &Tensor, count| -> Result<Tensor> {
+        let width = width_for(count)?;
+        match spatial {
+            [_, w] => b.reshape(v, [*batch, count, width / *w, *w]),
+            _ => b.reshape(v, [*batch, count, width]),
+        }
+        .map_err(error)
+    };
+    let affine = |v: &Tensor| {
+        match spatial {
+            [_, _] => b.reshape(v, [1, affine_channels, 1, 1]),
+            _ => b.reshape(v, [1, affine_channels, 1]),
+        }
+        .map_err(error)
+    };
+    let axes: &[i64] = if spatial.len() == 2 { &[-2, -1] } else { &[-1] };
+    let x_grouped = grouped(x, groups)?;
+    // Center before squaring to avoid cancellation and FP16 overflow.
     let result = b
-        .layer_norm(&x_grouped, &[-1], None, None, epsilon.to_f32())
+        .layer_norm(&x_grouped, axes, None, None, epsilon.to_f32())
         .map_err(error)?;
-    let result = b
-        .reshape(
-            &result,
-            [*batch, affine_channels, width_for(affine_channels)?],
-        )
-        .map_err(error)?;
-    let scale = b.reshape(scale, [1, affine_channels, 1]).map_err(error)?;
-    let bias = b.reshape(bias, [1, affine_channels, 1]).map_err(error)?;
+    let result = grouped(&result, affine_channels)?;
+    let scale = affine(scale)?;
+    let bias = affine(bias)?;
     let result = b
         .multiplication(&result, &scale)
         .and_then(|v| b.addition(&v, &bias))

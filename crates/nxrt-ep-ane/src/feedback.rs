@@ -359,7 +359,7 @@ impl AneExecutionProvider {
                 .ok_or_else(|| error("feedback bank size overflow, reduce bank count"))?,
         )?;
         probe()?;
-        let g = &*current_opset(graph)?;
+        let g = &*self.compute_graph(graph)?;
         if g.inputs() != graph.inputs() || g.outputs() != graph.outputs() {
             return Err(error(
                 "opset conversion changed the feedback interface. Supply a graph with stable opset 29 ports",
