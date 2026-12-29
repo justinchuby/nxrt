@@ -1,4 +1,4 @@
-//! Fixed-grid patch transformers with external labels or caption states.
+//! Patch transformers with external labels or caption states.
 use super::*;
 mod joint;
 mod joy;
@@ -111,6 +111,7 @@ impl PatchImageModel {
             admission,
             Prediction::Standalone,
         )
+        .map(|(model, _)| model)
     }
 
     pub(crate) fn bind_transformer(
@@ -121,7 +122,7 @@ impl PatchImageModel {
         budget: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
         prediction: Prediction,
-    ) -> Result<ComponentGraph> {
+    ) -> Result<(ComponentGraph, Option<nxrt_ir::Graph>)> {
         let c: Config =
             serde_json::from_value(source.config.clone()).context("transformer/config.json")?;
         let d = c
@@ -389,12 +390,15 @@ impl PatchImageModel {
             conditioning,
             output: linear(output, d, output_width)?,
         };
-        let graph = if prediction != Prediction::Standalone {
-            transformer.build_noise_prediction(budget)?
-        } else {
-            transformer.build(budget)?
+        let (graph, positions) = match prediction {
+            Prediction::Standalone => (transformer.build(budget)?, None),
+            Prediction::Noise { .. } if frames.is_none() => {
+                let (graph, positions) = transformer.build_spatial_prediction(budget)?;
+                (graph, Some(positions))
+            }
+            Prediction::Noise { .. } => (transformer.build_noise_prediction(budget)?, None),
         };
-        bind.finish(graph, inspected, admission)
+        Ok((bind.finish(graph, inspected, admission)?, positions))
     }
 }
 

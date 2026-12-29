@@ -71,7 +71,7 @@ pub fn import_conditioned_image_flow(
     assemble(root, Captions::Flow(text_tokens), admission, o)
 }
 
-/// Fixed-grid DDIM with precomputed PixArt or Latte caption states.
+/// DDIM with precomputed PixArt or Latte caption states.
 pub fn import_conditioned_patch(
     root: &Path,
     text_tokens: usize,
@@ -195,19 +195,44 @@ pub(super) fn assemble(
     let limits = o.graph_limits;
     let f = DataType::Float32;
     let guided = o.guidance_scale.is_some();
-    let (mut wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &latent)?;
-    let mut stages = vec![
+    let spatial = (discrete && !video).then_some(ImageGeometry {
+        batch: ImageBatch::Fixed,
+        channels,
+        patch: std::num::NonZeroUsize::new(patch).context("zero patch")?,
+        expansion: factor,
+        max_pixels: o.max_output_pixels,
+        max_side: None,
+        time_id_rows: None,
+    });
+    let mut stages = Vec::new();
+    let (mut wf, draw) = if let Some(profile) = spatial {
+        let wf = noise::spatial(
+            WorkflowBuilder::new(),
+            limits,
+            decode,
+            profile,
+            None,
+            &mut stages,
+        )?;
+        (wf, Stage::policy("draw_noise", profile.draw(limits)?))
+    } else {
+        noise::choice(WorkflowBuilder::new(), limits, &latent)?
+    };
+    stages.extend([
         draw,
         Stage::policy("prepare", shape.prepare(limits, guided, f)?),
         Stage::policy("solver", shape.solver(limits, f)?),
-    ];
+    ]);
     if let Some(scale) = o.guidance_scale {
         ensure!(scale.is_finite(), "expected finite guidance");
         wf = guidance_control(wf, scale)?;
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
-    wf = scheduled(wf, o.steps, &grid, None, None, "sampling_grid")?;
-    stages.push(Stage::policy("sampling_grid", grid.build(limits, None)?));
+    wf = scheduled(wf, o.steps, &grid, spatial, None, "sampling_grid")?;
+    stages.push(Stage::policy(
+        "sampling_grid",
+        grid.build_with_geometry(limits, None, spatial)?,
+    ));
     let (text_tokens, assets) = if let Some(tokens) = text_tokens {
         (tokens, None)
     } else {
@@ -223,7 +248,7 @@ pub(super) fn assemble(
         rows: height / patch,
         columns: width / patch,
     };
-    let component = if discrete {
+    let (component, positions) = if discrete {
         let kind = if video {
             PatchImageModel::Latte { text_tokens }
         } else {
@@ -246,13 +271,28 @@ pub(super) fn assemble(
         } else {
             crate::flow::aura::prediction
         };
-        build(&model, geometry, o.weight_limits, limits, admission.clone())?
+        (
+            build(&model, geometry, o.weight_limits, limits, admission.clone())?,
+            None,
+        )
     };
+    if let Some(graph) = positions {
+        stages.push(Stage::policy("patch_positions", graph));
+        wf = wf.step(invoke(
+            "patch_positions",
+            [("latent", "initial_noise")],
+            [("positions", "positions")],
+        ));
+    }
     let primary = Stage::learned("transformer", component)?;
     let mut feeds = vec![("sample", "sample"), ("timestep", "time")];
     for (name, port) in primary.ports()?.inputs {
         let input = match name.as_str() {
             "sample" | "timestep" => continue,
+            "positions" if spatial.is_some() => {
+                feeds.push(("positions", "positions"));
+                continue;
+            }
             "encoder_hidden_states" => "encoder_hidden_states",
             "encoder_attention_mask" if assets.is_some() => "encoder_attention_mask",
             "pooled_projections" => "pooled_projections",
@@ -267,7 +307,7 @@ pub(super) fn assemble(
         source: &vae,
         channels,
         default_scale: None,
-        fixed_grid: Some([images, height, width]),
+        fixed_grid: spatial.is_none().then_some([images, height, width]),
         default_shift: (!sd3).then_some(0.),
     }
     .build(None, o.weight_limits, limits, admission, false, Some(f))?;
@@ -306,12 +346,17 @@ pub(super) fn assemble(
     ]);
     let (wf, model) = register_stages(wf, primary, stages)?;
     let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
-    let wf = wf
-        .state(
-            "state",
-            state_cell(contract("float32", &latent)?, "initial_noise"),
+    let (state, pixels) = if spatial.is_some() {
+        (
+            spatial_contract(&decode, "latent", false)?,
+            spatial_contract(&image, "image", false)?,
         )
-        .output_raw("image", rgb_output(contract("float32", &image)?, video))
+    } else {
+        (contract("float32", &latent)?, contract("float32", &image)?)
+    };
+    let wf = wf
+        .state("state", state_cell(state, "initial_noise"))
+        .output_raw("image", rgb_output(pixels, video))
         .step(first_order_loop(
             prediction,
             guided.then_some(if assets.is_some() {
