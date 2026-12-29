@@ -26,15 +26,21 @@ compatibility on the oldest supported OS. The checks below use locally
 staged artifacts. Public distribution and physical device qualification
 remain open.
 
-| Capability | iOS | Android | Evidence boundary |
+Use this table to review [#6381](https://github.com/justinchuby/nxrt/issues/6381)
+by workstream. Each issue owns its full acceptance criteria. The linked changes
+are implementation examples. Record simulator, emulator and physical runs
+separately, including model revision, OS, device, build flags, actual provider
+and any failures. Include a constrained device in the hardware matrix.
+
+| Workstream | Reproduce locally | Merged changes | Remaining checks |
 | --- | --- | --- | --- |
-| [Packaging](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM and XCFramework | Maven AAR and minified consumer | CPU and optional modules, [inventory checks](#offline-sdk-inventory) |
-| [Inference](https://github.com/justinchuby/nxrt/issues/6383) | Swift sessions and async generation | Kotlin sessions and Flow | Explicit state, dense tensors and selected package workflows |
-| [Public Hub](https://github.com/justinchuby/nxrt/issues/6384) | URLSession | HTTPS on a worker | [Pinned files](#search-and-browse), resumable transfers and external ONNX weights. No private login or general repository import |
-| [Inspection](https://github.com/justinchuby/nxrt/issues/6385) | Swift inspection APIs | Kotlin inspection APIs | [Activation estimate](#estimate-activation-storage-for-a-concrete-input) for concrete inputs. Full peak memory and device suitability remain workload dependent |
-| [Playground](https://github.com/justinchuby/nxrt/issues/6386) | SwiftUI | Jetpack Compose | [Local demos](#try-playground) and simulator UI checks |
-| [Acceleration](https://github.com/justinchuby/nxrt/issues/6387) | Optional Drift Metal | Optional Drift GLES | Strict placement exercises provider selection. Simulator results cannot establish GPU speed or QNN execution |
-| [Resource management](https://github.com/justinchuby/nxrt/issues/6388) | Scene and memory notifications | Activity and trim callbacks | [Lab comparisons](#load-limits-and-timing-comparisons) and simulated pressure. Sustained thermal and power measurements require hardware |
+| [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
+| [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Exercise explicit state across sessions, [packaged graphs](#run-a-packaged-graph) and cancellable text streams. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6595](https://github.com/justinchuby/nxrt/pull/6595) | Compare direct and packaged output for the same pinned model and stress slow readers, cancellation and concurrent close. |
+| [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Use local files or [browse the Hub](#search-and-browse). Verify pins and sidecars, then [interrupt a transfer](#test-interruption-during-a-live-download). | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6644](https://github.com/justinchuby/nxrt/pull/6644) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6650](https://github.com/justinchuby/nxrt/pull/6650) | On both phones kill and relaunch offline, invoke, delete and check reclamation after the last lease. Exercise failed updates. |
+| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Calibrate peak estimates against observed device memory. Keep unknowns explicit. A storage fit gives no evidence of execution support. |
+| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Track live camera and streaming speech separately from photo and file inference. |
+| [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
+| [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Exercise [pressure handling](#playground-resource-policy), then compare [timings and memory](#load-limits-and-timing-comparisons) with a CPU reference. | [#6568](https://github.com/justinchuby/nxrt/pull/6568) · [#6597](https://github.com/justinchuby/nxrt/pull/6597) · [#6600](https://github.com/justinchuby/nxrt/pull/6600) | Reproduce a redacted report from a clean app. Measure sustained runs, thermal throttling and diagnostics overhead on hardware. |
 
 ## Try Playground
 
