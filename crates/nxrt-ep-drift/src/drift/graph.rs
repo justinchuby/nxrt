@@ -18659,25 +18659,27 @@ fn metal_channel_statistics_reduce_only_the_spatial_suffix() -> anyhow::Result<(
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, static_shape};
-    for (batch, channels, taps, stride) in [
-        (1usize, 3, 1, 1),
-        (2, 5, 1, 1),
-        (1, 3, 3, 1),
-        (2, 3, 3, 1),
-        (2, 33, 2, 1),
-        (1, 35, 3, 2),
-        (2, 33, 4, 2),
-        (1, 9, 5, 1),
+    for (batch, channels, outputs, taps, stride, input_width) in [
+        (1usize, 3, 35, 1, 1, 35),
+        (2, 5, 35, 1, 1, 35),
+        (1, 3, 35, 3, 1, 35),
+        (2, 3, 35, 3, 1, 35),
+        (2, 33, 35, 2, 1, 35),
+        (1, 35, 35, 3, 2, 35),
+        (2, 33, 35, 4, 2, 35),
+        (1, 9, 35, 5, 1, 35),
+        (2, 33, 128, 3, 1, 35),
+        (2, 33, 128, 3, 1, 64),
     ] {
         let pad = taps / 2;
-        let width = (35 + 2 * pad - taps) / stride + 1;
+        let width = (input_width + 2 * pad - taps) / stride + 1;
         let row = 2 * width;
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let shapes = [
-            [batch, channels, 2, 35],
-            [35, channels, 1, taps],
-            [batch, 35, 2, width],
+            [batch, channels, 2, input_width],
+            [outputs, channels, 1, taps],
+            [batch, outputs, 2, width],
         ];
         let [x, w, y] = shapes.map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
         g.set_inputs(vec![x, w]);
@@ -18692,24 +18694,26 @@ fn metal_batched_convolution_preserves_tiles_and_tails() -> anyhow::Result<()> {
         g.insert_node(conv);
         assert_eq!(conv_matrix_port(&g, w).is_some(), taps == 1 && batch == 1);
         let data = [
-            (0..batch * channels * 70)
+            (0..batch * channels * 2 * input_width)
                 .map(|i| (i % 19) as f32)
                 .collect::<Vec<_>>(),
-            (0..35 * channels * taps)
+            (0..outputs * channels * taps)
                 .map(|i| (i % 11) as f32 - 5.)
                 .collect(),
         ];
         let result = run_static_metal(&g, &data.each_ref().map(Vec::as_slice))?;
         for (i, &actual) in result.iter().enumerate() {
-            let b = i / (35 * row);
-            let c = i / row % 35;
+            let b = i / (outputs * row);
+            let c = i / row % outputs;
             let mut expected = 0.;
             for ic in 0..channels {
                 for tap in 0..taps {
                     let ix = (i % width) * stride + tap;
-                    if (pad..pad + 35).contains(&ix) {
-                        expected += data[0]
-                            [(b * channels + ic) * 70 + (i / width % 2) * 35 + ix - pad]
+                    if (pad..pad + input_width).contains(&ix) {
+                        expected += data[0][(b * channels + ic) * 2 * input_width
+                            + (i / width % 2) * input_width
+                            + ix
+                            - pad]
                             * data[1][(c * channels + ic) * taps + tap];
                     }
                 }
