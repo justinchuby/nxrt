@@ -176,10 +176,10 @@ use priority::{
     select_priority_regions, standalone_regions,
 };
 pub(crate) use priority::{
-    can_skip_closed_provider_leaf_discovery, check_whole_completion,
-    has_fixed_source_budget_geometry, host_source_fits_function_expansion_budget,
-    is_flat_host_region_source, is_plain_region_source, is_portable_host_region_tree,
-    is_unprepared_region_source, standalone_policy, validate_portable_host_calls,
+    RegionSourceKind, check_whole_completion, has_fixed_source_ports,
+    host_source_fits_function_expansion_budget, is_flat_host_region_source,
+    is_portable_host_region_tree, is_unprepared_region_source, standalone_policy,
+    validate_portable_host_calls,
 };
 pub(crate) use program::RegionRouting;
 use program::{MappedRegion, NativeRegionBuild, ProgramPlan, RegionProgram};

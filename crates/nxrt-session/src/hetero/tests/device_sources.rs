@@ -463,6 +463,28 @@ fn retained_device_projection_source(tamper: bool) -> (Graph, NodeId) {
 }
 
 #[test]
+fn region_source_tracks_live_calls_and_preserves_artifact_diagnostics() {
+    let (mut graph, id) = retained_device_projection_source(false);
+    let classify = RegionSourceKind::classify;
+    assert_eq!(classify(&graph), RegionSourceKind::LiveCalls);
+    let mut prepared = graph.clone();
+    let mut context = Node::new(NodeId(1), "EPContext", vec![], vec![]);
+    context.set_domain("com.microsoft");
+    prepared.insert_node(context);
+    assert_eq!(classify(&prepared), RegionSourceKind::Prepared);
+    assert!(!classify(&prepared).can_skip_closed_leaf_discovery());
+
+    // An unused function catalog does not force expansion or exclude custom ops.
+    graph.node_mut(id).set_op_type("Extension");
+    assert_eq!(classify(&graph), RegionSourceKind::Custom);
+    assert!(classify(&graph).can_skip_closed_leaf_discovery());
+    graph.node_mut(id).set_domain("ai.onnx.ml");
+    assert_eq!(classify(&graph), RegionSourceKind::Standard);
+    graph.node_mut(id).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    assert_eq!(classify(&graph), RegionSourceKind::Prepared);
+}
+
+#[test]
 fn device_projection_checks_repeated_function_bodies_once_per_opset() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "device-projection-retention-cache",

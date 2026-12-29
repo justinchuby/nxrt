@@ -37,6 +37,12 @@ Candidates that need mutable preparation still get an independent graph.
 The public Device entry points that borrow a graph take an owned snapshot
 when they have a cover to bind, so the caller can release the original.
 
+Ordered and constrained placement classify the current source before choosing
+a cover. Standard and custom operators without live calls can skip standalone
+probes for closed providers. Live calls require a function audit. A prepared
+artifact or EPContext in the same scope takes precedence so its provider can
+report binding errors. Expansion produces a new snapshot with its own checks.
+
 Automatic, ordered and assigned placement check the source load limits before
 probing standalone operators. Without live model-local calls they borrow
 the graph, including any unused function catalog. Live calls get a private

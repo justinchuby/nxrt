@@ -6,18 +6,13 @@ pub(super) struct Source<'a> {
     pub(super) graph: &'a Graph,
     pub(super) pinned: &'a HashMap<NodeId, (EpId, String)>,
     pub(super) pinned_owners: &'a BTreeSet<EpId>,
-    pub(super) plain: bool,
-    pub(super) unprepared: bool,
+    pub(super) kind: RegionSourceKind,
 }
 
 fn pinned_live_functions(
     source: &Graph,
     pinned: &HashMap<NodeId, (EpId, String)>,
 ) -> Option<Vec<(NodeId, EpId)>> {
-    if !crate::hetero::is_unprepared_region_source(source) {
-        return None;
-    }
-
     let calls = source
         .nodes()
         .iter()
@@ -94,9 +89,9 @@ impl PlacementPlanner {
             graph: source,
             pinned,
             pinned_owners,
-            plain: plain_source,
-            unprepared: unprepared_source,
+            kind,
         } = input;
+        let unprepared_source = kind.can_skip_closed_leaf_discovery();
         let fully_pinned = pinned.len() == source.num_nodes();
         let unpinned = pinned.is_empty();
         let whole_only = !source.subgraphs().is_empty();
@@ -134,18 +129,12 @@ impl PlacementPlanner {
         // Pin every live call before deciding which calls need portable
         // expansion and which must be retained by the Device. A complete
         // owner assignment does not replace that cumulative audit.
-        let pinned_calls = (!whole_only
-            && !unprepared_source
-            && (!fully_pinned || closed_cohort)
-            && hard.pins_use_source_node_ids())
-        .then(|| pinned_live_functions(source, pinned))
-        .flatten();
-        let unpinned_portable_source = can_compete
-            && !unprepared_source
-            && !whole_only
-            && unpinned
-            && hard.pins_use_source_node_ids()
-            && crate::hetero::is_unprepared_region_source(source);
+        let exact_calls =
+            kind == RegionSourceKind::LiveCalls && !whole_only && hard.pins_use_source_node_ids();
+        let pinned_calls = (exact_calls && (!fully_pinned || closed_cohort))
+            .then(|| pinned_live_functions(source, pinned))
+            .flatten();
+        let unpinned_portable_source = can_compete && exact_calls && unpinned;
         let region_only = !whole_only
             && closed_cohort
             && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
@@ -192,7 +181,7 @@ impl PlacementPlanner {
         let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
         // Infer only missing owners for custom source. For a complete
         // custom assignment, keep clean decline on the compatibility path.
-        let infer_owners = region_only && (!fully_pinned || plain_source);
+        let infer_owners = region_only && (!fully_pinned || kind == RegionSourceKind::Standard);
         let mut assignment = if infer_owners {
             match crate::hetero::propagate_fixed_cut_pins(source, assignment) {
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })

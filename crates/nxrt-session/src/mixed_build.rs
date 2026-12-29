@@ -1108,8 +1108,7 @@ pub(super) fn try_build_ordered_device_host_cover(
         return Ok(None);
     }
     if audit_function_cuts
-        && (!crate::hetero::is_unprepared_region_source(graph)
-            || !crate::hetero::is_flat_host_region_source(graph)
+        && (!crate::hetero::is_flat_host_region_source(graph)
             || !*source
                 .portable
                 .get_or_init(|| audit_flat_host_source(graph, &selected.load_limits)))
