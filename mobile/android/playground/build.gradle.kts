@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val driftDir = providers.gradleProperty("nxrtDriftDir")
+
 android {
     namespace = "ai.nxrt.playground"
     compileSdk = 35
@@ -19,12 +21,33 @@ android {
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "BUNDLED_DRIFT_GLES", driftDir.isPresent.toString())
         versionCode = 1
         versionName = "0.1"
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     androidResources { noCompress += "wav" }
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("fixture"))
+}
+
+// Bundle only these three trusted native libraries, never an arbitrary download tree.
+if (driftDir.isPresent) {
+    val libs = listOf("libnxrt_ep_drift.so", "libnxrt_drift_opengl_es.so", "libc++_shared.so")
+        .map { file(driftDir.get()).resolve(it) }
+    val checkDrift by tasks.registering(Exec::class) {
+        inputs.files(libs)
+        commandLine("python3", "../android_elf.py", *libs.toTypedArray())
+    }
+    val bundleDrift by tasks.registering(Sync::class) {
+        dependsOn(checkDrift)
+        from(libs)
+        into(layout.buildDirectory.dir("drift/arm64-v8a"))
+    }
+    android.sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("drift"))
+    tasks.named("preBuild") { dependsOn(bundleDrift) }
 }
 
 val copyFixture by tasks.registering(Sync::class) {

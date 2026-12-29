@@ -3250,6 +3250,12 @@ fn bundled_backend(
     dir: Option<&Path>,
     expected: Option<&[u8]>,
 ) -> std::result::Result<PathBuf, String> {
+    // Native libraries mapped directly from an APK have no filesystem
+    // sibling to canonicalize. Retain sibling lookup for extracted plugins.
+    #[cfg(target_os = "android")]
+    if dir.is_none() && expected == Some(b"opengl_es") {
+        return Ok(PathBuf::from("libnxrt_drift_opengl_es.so"));
+    }
     let dir = dir.ok_or_else(|| {
         format!("Cannot locate the Drift plugin. Register its absolute path or set {BACKEND_PATH}")
     })?;

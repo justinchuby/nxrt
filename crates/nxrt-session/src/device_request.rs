@@ -13,6 +13,9 @@ pub enum DeviceRequest {
     Automatic,
     Prefer(DeviceId),
     Require(DeviceId),
+    /// Explicit bundled provider with Host I/O. Never selected automatically.
+    #[cfg(target_os = "android")]
+    RequireDriftGles,
 }
 
 /// Summary of the prepared session. Partition counts are unavailable for a
@@ -38,6 +41,10 @@ impl SessionBuilder {
     ) -> Result<(InferenceSession, DevicePlacement)> {
         let mut unavailable = None;
         let builder = match request {
+            #[cfg(target_os = "android")]
+            DeviceRequest::RequireDriftGles => self.execution_provider(std::sync::Arc::new(
+                crate::plugin_interop::bundled_drift_gles()?,
+            )),
             DeviceRequest::Automatic => self.device(DevicePreference::Auto),
             DeviceRequest::Prefer(device) | DeviceRequest::Require(device) => {
                 let preference = DevicePreference::Explicit {
@@ -98,6 +105,26 @@ impl DevicePlacement {
                 reason.get_or_insert_with(|| {
                     "Some graph operations require CPU execution.".to_owned()
                 });
+            }
+        }
+        // Host ports use cpu:0 even for exclusive plugin execution. Verify
+        // ownership independently of the storage device.
+        #[cfg(target_os = "android")]
+        if request == DeviceRequest::RequireDriftGles {
+            let count = plan.map_or(1, |p| p.partitions.len());
+            if count == 0
+                || session.host_graph_op().is_some()
+                || reason.is_some()
+                || !(0..count).all(|index| {
+                    session
+                        .execution_region(index)
+                        .is_some_and(|r| r.provider == "ml_drift")
+                })
+            {
+                return Err(SessionError::ExecutionProviderUnavailable(
+                    "The bundled GLES provider did not own the entire plan. Select CPU explicitly."
+                        .into(),
+                ));
             }
         }
         Ok(Self {

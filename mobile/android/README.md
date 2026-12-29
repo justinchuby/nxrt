@@ -214,6 +214,48 @@ the owner thread. It is safe to repeat and returns without waiting. To wait
 for native teardown call `awaitClosed()` after close. The app still owns any
 work it started inside the collector.
 
+## Bundle OpenGL ES explicitly
+
+To qualify a development build, use the trusted `drift-android-arm64` artifact
+from the same revision as the SDK. Set `nxrtDriftDir` to its extracted directory
+at build time. From the repository root with one arm64 device attached, run
+
+```bash
+mobile/android/build-aar.sh :playground:connectedDebugAndroidTest \
+  -PnxrtDriftDir="$PWD/drift-android-arm64" \
+  -Pandroid.testInstrumentationRunnerArguments.class=ai.nxrt.playground.DriftTest
+```
+
+The Playground build checks ARM64 ELF alignment and packages exactly
+`libnxrt_ep_drift.so`, `libnxrt_drift_opengl_es.so` and `libc++_shared.so`.
+For your own app place those trusted files in `src/main/jniLibs/arm64-v8a`.
+Keep a single compatible C++ runtime in the application. The SDK AAR includes
+none of these libraries. Do not load code from a model repository.
+
+In **Models**, inspect a graph and choose **Require Drift GLES**. For the same
+policy in Kotlin use the regular session API on a worker thread.
+
+```kotlin
+Session.open(path, placement = PlacementPolicy.RequireDriftGles).use { session ->
+    val plan = session.placement()
+    for (i in 0L until (plan.regions ?: 1L)) {
+        check(session.executionRegion(i).provider == "ml_drift")
+    }
+    val outputs = session.run(inputs, outputNames)
+}
+```
+
+Automatic selection stays on CPU. The explicit request uses Android's native
+library namespace with fixed names. Missing libraries, failed compilation and
+unclaimed nodes fail the request. The host ports still report `cpu:0`.
+Provider ownership cannot establish physical GPU usage or speed. The test
+compares a packaged Add graph with CPU across inputs and reopened sessions.
+It also reuses the previous FP32 Attention outputs as the next key and value
+inputs, comparing all three outputs with CPU as history grows from 3 to 9.
+This tensor test does not qualify opaque state, lower precision or an entire
+decoder.
+Omit the Gradle property and repeat to check refusal without the plugin.
+
 ## Test the standalone Drift provider
 
 Use the extracted `drift-android-arm64` artifact from a trusted build of
@@ -253,7 +295,7 @@ before enabling any accelerated route.
 | Standalone Drift checks | 4 KiB | 16 KiB |
 | --- | --- | --- |
 | GLES baseline | 7/7 | 7/7 |
-| GLES multi-row append and dynamic half Attention | declined | declined |
+| GLES multi-row suite across precisions and dynamic half Attention | incomplete coverage | incomplete coverage |
 | GLES packed spatial convolution | declined | declined |
 | GLES CausalConvWithState | FP32 replay passed, packed partition assertion failed | same |
 | GLES full session | Add/Mul fusion assertion failed | same |

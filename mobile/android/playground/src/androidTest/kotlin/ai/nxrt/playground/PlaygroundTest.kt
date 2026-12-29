@@ -208,11 +208,16 @@ class PlaygroundTest {
         waitForText("Inspect model")
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
         waitForText("Package default graph · weights checked at load")
+        if (BuildConfig.BUNDLED_DRIFT_GLES) {
+            ui.onNodeWithText("Placement · Automatic").performScrollTo().performClick()
+            ui.onNodeWithText("Require Drift GLES").performClick()
+        }
         ui.onNodeWithText("Run locally").performScrollTo().performClick()
         ui.waitUntil(10000) {
             ui.onAllNodesWithText("Y · [1] · 4 bytes\n2.0", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
-        ui.onNodeWithText("Provider · ", substring = true).assertExists()
+        val owner = if (BuildConfig.BUNDLED_DRIFT_GLES) "Provider · ml_drift" else "Provider · "
+        ui.onNodeWithText(owner, substring = true).assertExists()
         ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
         waitForText("Add bundled .nxrtpackage")
     }
