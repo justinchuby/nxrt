@@ -386,7 +386,7 @@
    // From Apple documentation:
    // For buffers in the device address space, align the offset to the data type
    // consumed by the compute function (which is always less than or equal to 16
-@@ -318,18 +450,116 @@
+@@ -318,18 +450,133 @@
    }
  
    ObjectsAssignment<size_t> buffer_assignment;
@@ -420,9 +420,22 @@
 +      }
 +    }
 +  }
++  // Larger contiguous allocations can hurt compression. Only expand the
++  // search for cacheable plans, and require at least 1/8 fewer bytes than
++  // separate objects above the normal cap. Round the saving up.
++  constexpr auto search_limit = [](size_t normal, size_t cap, size_t objects) {
++    return std::max(normal, std::min(cap, objects - objects / 8 - (objects % 8 != 0)));
++  };
++  static_assert(search_limit(128, 512, 100) == 128);
++  static_assert(search_limit(128, 512, 257) == 224);
++  static_assert(search_limit(128, 384, 512) == 384);
++  const bool cacheable = buffer_usage_records.size() <= OffsetPlanCache::kMaxRecords;
++  const size_t large_limit = cacheable
++      ? std::min<size_t>(512ull << 20, env.GetInfo().GetMaxBufferSize())
++      : offset_limit;
 +  static OffsetPlanCache offset_cache;
-+  const bool reused = buffer_usage_records.size() <= OffsetPlanCache::kMaxRecords &&
-+      offset_cache.Find(buffer_usage_records, min_common_alignment, offset_limit,
++  const bool reused = cacheable &&
++      offset_cache.Find(buffer_usage_records, min_common_alignment, large_limit,
 +                        &offset_assignment);
 +  bool use_offset_assignment = reused;
 +  bool try_offsets = false;
@@ -430,8 +443,8 @@
 +  size_t peak = 0;
 +  size_t fast_bytes = 0;
 +  if (!reused) {
-+    try_offsets = FitsOffsetBudget(buffer_usage_records, offset_limit, &peak);
-+    if (try_offsets) {
++    const bool fits = FitsOffsetBudget(buffer_usage_records, large_limit, &peak);
++    if (fits && peak <= offset_limit) {
 +      ABSL_RETURN_IF_ERROR(PlanBuffersInOrder(
 +          buffer_usage_records, min_common_alignment, &offset_assignment));
 +      fast_bytes = offset_assignment.total_size;
@@ -443,16 +456,19 @@
 +    } else {
 +      ABSL_RETURN_IF_ERROR(AssignObjectsToTensors(
 +          buffer_usage_records, MemoryStrategy::kGreedyBest, &buffer_assignment));
++      const size_t objects = TotalSize(buffer_assignment);
++      const size_t limit = search_limit(offset_limit, large_limit, objects);
++      try_offsets = fits && peak <= limit;
 +      if (try_offsets) {
 +        ABSL_RETURN_IF_ERROR(AssignOffsetsToTensors(
 +            buffer_usage_records, MemoryStrategy::kGreedyBySize, &offset_assignment,
 +            min_common_alignment));
-+        use_offset_assignment = offset_assignment.total_size <= offset_limit &&
-+                                offset_assignment.total_size <= TotalSize(buffer_assignment);
++        use_offset_assignment = offset_assignment.total_size <= limit &&
++                                offset_assignment.total_size <= objects;
 +      }
 +    }
 +    if (use_offset_assignment) {
-+      offset_cache.Insert(buffer_usage_records, min_common_alignment, offset_limit,
++      offset_cache.Insert(buffer_usage_records, min_common_alignment, large_limit,
 +                          offset_assignment);
 +    }
 +  }
@@ -469,7 +485,8 @@
 -      offset_assignment.total_size <= kMaxTotalOffsetSizeToEnableOffsetAssignment &&
 -      offset_assignment.total_size <= env.GetInfo().GetMaxBufferSize()) {
 -    use_offset_assignment = true;
-+  if (use_offset_assignment && gpu_model.subgraphs.empty() &&
++  if (use_offset_assignment && offset_assignment.total_size < offset_limit &&
++      gpu_model.subgraphs.empty() &&
 +      std::getenv("NXRT_DRIFT_METAL_CONCURRENT_GRAPH")) {
 +    // Keep the existing plan and move overlapping input spans into its unused tail.
 +    // The bridge still verifies the actual storage and mapping identity before reuse.
