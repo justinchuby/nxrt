@@ -8,3 +8,4 @@
 }
 -keep class ai.nxrt.NxrtException { <init>(int, byte[]); }
 -keep class ai.nxrt.HubNative { native <methods>; }
+-keep class ai.nxrt.ModelPort { <init>(byte[], int, long[]); }

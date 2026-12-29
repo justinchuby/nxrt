@@ -51,6 +51,21 @@ NxrtStatus *nxrt_create_session_with_options(const char *model_path,
                                              NxrtSession **out);
 void nxrt_release_session(NxrtSession *session);
 
+/* Prepared graph facts, not an execution guarantee. Set output to 0 for
+ * inputs or 1 for outputs. Call with dimensions=NULL and capacity=0 first.
+ * For a known rank, repeat with a buffer of rank int64_t elements.
+ * Negative extents identify symbolic axes within this session only.
+ * Equal negative values denote the same symbol. Do not feed them to Run. */
+typedef struct NxrtPort {
+    const uint8_t *name; /* borrowed UTF-8, copy before next session call */
+    size_t name_len;
+    int32_t data_type;   /* ONNX type, 0 if no known tensor type */
+    int64_t rank;        /* -1 unknown/non-tensor, 0 scalar */
+} NxrtPort;
+NxrtStatus *nxrt_session_port_count(const NxrtSession *session, int32_t output, size_t *count);
+NxrtStatus *nxrt_session_port(const NxrtSession *session, int32_t output, size_t index,
+                              NxrtPort *port, int64_t *dimensions, size_t capacity);
+
 /* The input bytes and shape are copied. data_type uses ONNX TensorProto
  * DataType codes. Use little-endian bytes. A scalar has rank zero and may
  * pass NULL for shape. data may be NULL only for an empty buffer. */

@@ -10,11 +10,17 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
 
 @Test func runAndRelease() async throws {
   let session = try await Session.load(fixture)
+  let signature = try await session.signature()
   let outputs = try await session.run(["X": input], outputs: ["Y"])
   let second = try await session.run(["X": Tensor([4, -5, 6, -7], shape: [1, 4])], outputs: ["Y"])
   async let firstClose: Void = session.close()
   async let secondClose: Void = session.close()
   _ = await (firstClose, secondClose)
+  #expect(signature.inputs.map(\.name) == ["X"])
+  #expect(signature.outputs.map(\.name) == ["Y"])
+  #expect(signature.inputs.first?.shape == [1, 4])
+  #expect(signature.outputs.first?.dataType == 1)
+  await #expect(throws: NXRTError.self) { try await session.signature() }
   let result = try #require(outputs["Y"])
   #expect(result.shape == [1, 4])
   #expect(try result.floats() == [0, 0, 2, 3])
@@ -50,5 +56,29 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
 @Test func loadFailure() async {
   await #expect(throws: NXRTError.self) {
     try await Session.load(fixture.appendingPathExtension("missing"))
+  }
+}
+
+@Test func symbolicAndScalarSignatures() async throws {
+  let text = try String(contentsOf: fixture, encoding: .utf8)
+  let dims = "dim { dim_value: 1 } dim { dim_value: 4 }"
+  for replacement in ["", "dim { dim_param: \"batch\" } dim { dim_value: 4 }"] {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("\(UUID().uuidString).onnx.textproto")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try text.replacingOccurrences(of: dims, with: replacement)
+      .write(to: url, atomically: true, encoding: .utf8)
+    let session = try await Session.load(url)
+    let signature = try await session.signature()
+    await session.close()
+    let shape = try #require(signature.inputs.first?.shape)
+    #expect(signature.outputs.first?.shape == shape)
+    if replacement.isEmpty {
+      #expect(shape.isEmpty)
+    } else {
+      #expect(shape.count == 2)
+      #expect(try #require(shape.first) < 0)
+      #expect(shape.last == 4)
+    }
   }
 }

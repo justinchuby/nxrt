@@ -254,3 +254,37 @@ Java_ai_nxrt_HubNative_install(JNIEnv *env, jobject, jbyteArray json, jlong limi
     });
 }
 #endif
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_ai_nxrt_Native_ports(JNIEnv *env, jobject, jlong ptr, jboolean output) {
+    return guarded<jobjectArray>(env, [&] {
+        auto session = reinterpret_cast<NxrtSession *>(ptr);
+        size_t count;
+        check(env, nxrt_session_port_count(session, output, &count));
+        auto type = required(env->FindClass("ai/nxrt/ModelPort"));
+        auto ctor = required(env->GetMethodID(type, "<init>", "([BI[J)V"));
+        auto result = required(env->NewObjectArray(arraySize(count), type, nullptr));
+        for (size_t i = 0; i < count; ++i) {
+            Frame frame(env);
+            NxrtPort port;
+            check(env, nxrt_session_port(session, output, i, &port, nullptr, 0));
+            auto name = bytes(env, port.name, port.name_len);
+            jlongArray shape = nullptr;
+            if (port.rank >= 0) {
+                const auto rank = arraySize(port.rank);
+                shape = required(env->NewLongArray(rank));
+                if (rank) {
+                    std::vector<int64_t> dims(rank);
+                    check(env, nxrt_session_port(session, output, i, &port, dims.data(), dims.size()));
+                    std::vector<jlong> sizes(dims.begin(), dims.end());
+                    env->SetLongArrayRegion(shape, 0, rank, sizes.data());
+                    checked(env);
+                }
+            }
+            auto value = required(env->NewObject(type, ctor, name, static_cast<jint>(port.data_type), shape));
+            env->SetObjectArrayElement(result, static_cast<jsize>(i), value);
+            checked(env);
+        }
+        return result;
+    });
+}

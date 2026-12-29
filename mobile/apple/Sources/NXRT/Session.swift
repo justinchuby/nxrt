@@ -20,6 +20,40 @@ func check(_ status: OpaquePointer?, _ operation: String) throws {
   throw NXRTError("\(operation) failed: \(message)", code: nxrt_get_error_code(status).rawValue)
 }
 
+/// Prepared session port. A nil shape means unknown rank or a non-tensor.
+/// An empty shape denotes a scalar. Equal negative dimensions identify one
+/// symbol within this session. Substitute concrete extents before inference.
+public struct ModelPort: Sendable, Equatable {
+  public let name: String
+  public let dataType: Int32  // ONNX tensor type, 0 if unavailable.
+  public let shape: [Int64]?
+}
+
+public struct ModelSignature: Sendable {
+  public let inputs: [ModelPort]
+  public let outputs: [ModelPort]
+}
+
+private func ports(_ session: OpaquePointer, output: Int32) throws -> [ModelPort] {
+  var count = 0
+  try check(nxrt_session_port_count(session, output, &count), "Reading port count")
+  return try (0..<count).map { index in
+    var port = NxrtPort()
+    try check(nxrt_session_port(session, output, index, &port, nil, 0), "Reading port")
+    let name = String(decoding: UnsafeBufferPointer(start: port.name, count: port.name_len), as: UTF8.self)
+    var shape: [Int64]?
+    if port.rank >= 0 {
+      var dims = [Int64](repeating: 0, count: Int(port.rank))
+      try dims.withUnsafeMutableBufferPointer { buffer in
+        try check(nxrt_session_port(session, output, index, &port, buffer.baseAddress, buffer.count),
+                  "Reading dimensions for \(name)")
+      }
+      shape = dims
+    }
+    return ModelPort(name: name, dataType: port.data_type, shape: shape)
+  }
+}
+
 /// A CPU session for a local ONNX file. Each session owns one native thread.
 public final class Session: Sendable {
   private let worker = Worker()
@@ -64,12 +98,23 @@ public final class Session: Sendable {
   /// Pass exact ONNX names. Inputs and results are independent Swift values.
   /// Cancellation is observed at call boundaries. An in-flight native call runs to completion.
   public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
+    try await perform { try invoke($0, inputs, outputs) }
+  }
+
+  /// Copied graph facts. A successful query does not prove execution for a given input.
+  public func signature() async throws -> ModelSignature {
+    try await perform {
+      try ModelSignature(inputs: ports($0, output: 0), outputs: ports($0, output: 1))
+    }
+  }
+
+  private func perform<T: Sendable>(_ operation: @escaping @Sendable (OpaquePointer) throws -> T) async throws -> T {
     try Task.checkCancellation()
     let result = try await withCheckedThrowingContinuation {
-      (reply: CheckedContinuation<[String: Tensor], Error>) in
+      (reply: CheckedContinuation<T, Error>) in
       do {
         try worker.submit { session in
-          reply.resume(with: Result { try invoke(session, inputs, outputs) })
+          reply.resume(with: Result { try operation(session) })
         }
       } catch {
         reply.resume(throwing: error)

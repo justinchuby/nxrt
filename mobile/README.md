@@ -85,3 +85,17 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
 Omit the liveHub property to skip the network test. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
+
+## Read prepared model ports
+
+Call `try await session.signature()` in Swift or `session.signature()` on
+the Kotlin session thread. The returned `inputs` and `outputs` are ordered
+copies that survive session close. Each contains a name, ONNX element type
+(`dataType` in Swift, `dtype` in Kotlin, zero when unknown) and optional shape.
+
+- Missing shape means unknown rank or a non-tensor. An empty shape means scalar.
+- A nonnegative dimension is a concrete extent, including zero. Negative values
+  mark symbols. Equal symbols within this session must receive the same extent.
+  Resolve all symbols to concrete sizes before constructing a Tensor.
+- Inspecting a prepared session requires loading the local model. It cannot
+  certify that a given input will run, estimate peak memory or verify a device.
