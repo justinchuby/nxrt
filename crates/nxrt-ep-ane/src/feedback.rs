@@ -366,7 +366,7 @@ impl AneExecutionProvider {
             ));
         }
         let (plan, dtype) = self.partition_plan(g, &Default::default(), true)?;
-        let program = compile_program(g, &plan, dtype, self.require_cached_model)?;
+        let program = compile_program(g, &plan, dtype, self.program_policy)?;
         let feeds = partition_feeds(g, &plan, dtype, &program)?;
         // Resolve the compiler's feed order once for both bank allocation
         // and import. Reject pruned or converted state before provisioning.

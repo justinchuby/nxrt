@@ -23,6 +23,11 @@ pub struct Executable {
 }
 
 impl Executable {
+    /// Whether both executables dispatch through the same native model.
+    pub fn shares_loaded_program_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.program, &other.program)
+    }
+
     /// Share a loaded, externally state-bound program without sharing
     /// request mappings or the IOSurfaces they retain. Graph-owned variables
     /// would still alias through the procedure and cannot be isolated here.
@@ -48,18 +53,19 @@ impl Executable {
         let mil = MilProgram::new(functions)?;
         let mil_bytes = mil.text.len() + mil.weights.len();
         let outputs = mil.outputs.clone();
-        let program = Arc::new(LoadedProgram::new(mil, descriptor).map_err(|source| {
-            Error::Compilation {
-                operations: operations
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                source: Box::new(source),
-            }
-        })?);
+        let program =
+            LoadedProgram::new(mil, descriptor, graph_states.is_empty()).map_err(|source| {
+                Error::Compilation {
+                    operations: operations
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    source: Box::new(source),
+                }
+            })?;
         let attributes = program.model_attributes()?;
         let mut variables = HashMap::new();
         let procedures = functions

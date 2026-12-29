@@ -51,6 +51,16 @@ By default each new ANE partition attempts to load its compiled model from
 the macOS compiler cache. A miss permits compilation. If a cached entry
 fails to load, the binding purges that entry and attempts a fresh build.
 
+For overlapping sessions in the same plugin instance, set
+`ep.ane.share_loaded_program=1` on each session to reuse a live stateless
+model with identical MIL, weights and quality of service. The index holds
+SHA-256 digests of MIL and ordered weight chunks plus a weak reference.
+The last owner releases the model. A hit skips native descriptor creation and loading. Each session
+still lowers the graph and owns its requests and surfaces. Synchronous
+evaluations on the same model serialize, so leave this off (the default)
+when independent dispatch matters. The option is mutually exclusive with
+`ep.ane.require_cached_model=1`.
+
 For a session that must avoid compiling ANE programs, set
 `ep.ane.require_cached_model=1` in `PluginSessionOptions` and use exclusive
 placement. Warm the exact partition and weights on this host first with

@@ -4192,6 +4192,20 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
                 .contains("requires ep.ane.allow_fp16_compute")
         );
     }
+    let conflict = EpConfig {
+        options: [
+            ("require_cached_model".into(), "1".into()),
+            ("share_loaded_program".into(), "1".into()),
+        ]
+        .into(),
+    };
+    assert!(
+        provider
+            .initialize(&conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot both be enabled")
+    );
     for key in [
         "stabilize_rms",
         "stabilize_short_norm",
@@ -4199,6 +4213,7 @@ fn invalid_compiler_policy_is_rejected_before_probing_ane() {
         "allow_fp16_compute",
         "allow_fp16_group_norm",
         "require_cached_model",
+        "share_loaded_program",
     ] {
         let config = EpConfig {
             options: [(key.into(), "true".into())].into(),

@@ -212,7 +212,7 @@ impl<P> Shapes<P> {
 
 pub(super) struct Dynamic {
     normalization: specialize::Normalization,
-    require_cached_model: bool,
+    program_policy: ProgramPolicy,
     source: Graph,
     weights: Vec<usize>,
     constants: Vec<bool>,
@@ -227,7 +227,7 @@ impl Dynamic {
     ) -> Self {
         Self {
             normalization: provider.normalization,
-            require_cached_model: provider.require_cached_model,
+            program_policy: provider.program_policy,
             source: graph.clone(),
             weights: graph
                 .inputs()
@@ -331,7 +331,7 @@ impl Kernel for Dynamic {
                 // Only the bound shape and real weights identify the cached program.
                 // Admission requires a nonempty, uniform output type.
                 let dtype = graph.value(graph.outputs()[0]).dtype();
-                let mut p = compile(graph, &plan, dtype, self.require_cached_model)?;
+                let mut p = compile(graph, &plan, dtype, self.program_policy)?;
                 p.set_constant_inputs(&self.constants);
                 Ok(p)
             })?
@@ -611,20 +611,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires Apple Neural Engine"]
-    fn strict_cache_checks_each_concrete_shape_and_retries_misses() -> Result<()> {
-        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
-        use nxrt_ir::{DeviceId, TensorData, WeightRef};
-        // Isolate the test without purging another session's cached program.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let bias: [f32; 16] = std::array::from_fn(|i| ((nonce >> (4 * i)) & 15) as f32 / 16.);
+    fn biased_add(bias: [f32; 16], rows: Option<usize>) -> Graph {
+        use nxrt_ir::{TensorData, WeightRef};
         let mut g = Graph::new();
         g.set_opset_import("", 29);
-        let rows = Dim::Symbolic(g.intern_symbol("rows"));
+        let rows = rows
+            .map(Dim::Static)
+            .unwrap_or_else(|| Dim::Symbolic(g.intern_symbol("rows")));
         let [x, y] = std::array::from_fn(|_| {
             g.create_value(
                 DataType::Float32,
@@ -646,41 +639,85 @@ mod tests {
         g.add_input(x);
         g.add_output(y);
         g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(b)], vec![y]));
+        g
+    }
+
+    fn check_add(kernel: &dyn Kernel, n: usize, value: f32, bias: &[f32; 16]) -> Result<()> {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let shape = [1, n, 16];
+        let strides = [(n * 16) as i64, 16, 1];
+        let input = vec![value; n * 16];
+        let mut out = vec![0f32; n * 16];
+        kernel.execute(
+            &[TensorView::new(
+                DevicePtr(input.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )],
+        )?;
+        for (i, v) in out.iter().enumerate() {
+            assert_eq!(*v, value + bias[i % 16]);
+        }
+        Ok::<_, EpError>(())
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn native_share_only_identical_live_models() -> Result<()> {
+        let build = |bias, policy| {
+            let g = biased_add([bias; 16], Some(3));
+            let plan = specialize::plan(&g)?;
+            compile(&g, &plan, DataType::Float32, policy)
+        };
+        let shared = ProgramPolicy::ShareLoaded;
+        let other = std::thread::spawn(move || build(0.25, shared));
+        let a = build(0.25, shared)?;
+        let b = other.join().unwrap()?;
+        assert!(a.program.shares_loaded_program_with(&b.program));
+        let changed = build(0.5, shared)?;
+        assert!(!a.program.shares_loaded_program_with(&changed.program));
+        let separate = build(0.25, ProgramPolicy::Independent)?;
+        assert!(!a.program.shares_loaded_program_with(&separate.program));
+        check_add(&a, 3, 1., &[0.25; 16])?;
+        check_add(&changed, 3, 2., &[0.5; 16])?;
+        drop(a);
+        check_add(&b, 3, 3., &[0.25; 16])
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn strict_cache_checks_each_concrete_shape_and_retries_misses() -> Result<()> {
+        // Isolate the test without purging another session's cached program.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bias: [f32; 16] = std::array::from_fn(|i| ((nonce >> (4 * i)) & 15) as f32 / 16.);
+        let g = biased_add(bias, None);
         let build = |require_cached_model| {
             AneExecutionProvider {
                 allow_fp16_compute: true,
-                require_cached_model,
+                program_policy: if require_cached_model {
+                    ProgramPolicy::RequireCached
+                } else {
+                    ProgramPolicy::Independent
+                },
                 ..Default::default()
             }
             .compile_claimed_partition(&g, &Default::default())
             .map(|k| k.unwrap())
         };
-        let run = |kernel: &dyn Kernel, n: usize, value: f32| {
-            let shape = [1, n, 16];
-            let strides = [(n * 16) as i64, 16, 1];
-            let input = vec![value; n * 16];
-            let mut out = vec![0f32; n * 16];
-            kernel.execute(
-                &[TensorView::new(
-                    DevicePtr(input.as_ptr().cast()),
-                    DataType::Float32,
-                    &shape,
-                    &strides,
-                    DeviceId::cpu(),
-                )],
-                &mut [TensorMut::new(
-                    DevicePtrMut(out.as_mut_ptr().cast()),
-                    DataType::Float32,
-                    &shape,
-                    &strides,
-                    DeviceId::cpu(),
-                )],
-            )?;
-            for (i, v) in out.iter().enumerate() {
-                assert_eq!(*v, value + bias[i % 16]);
-            }
-            Ok::<_, EpError>(())
-        };
+        let run = |kernel: &dyn Kernel, n, value| check_add(kernel, n, value, &bias);
         let strict = build(true)?;
         for rows in [3, 7] {
             for _ in 0..2 {
@@ -764,12 +801,12 @@ mod tests {
         g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(y)], vec![z]));
         let provider = AneExecutionProvider {
             allow_fp16_compute: true,
-            require_cached_model: true,
+            program_policy: ProgramPolicy::RequireCached,
             ..Default::default()
         };
         assert!(provider.borrow_partition_initializers(&g));
         let kernel = Dynamic::new(&g, &Default::default(), &provider);
-        assert!(kernel.require_cached_model);
+        assert_eq!(kernel.program_policy, ProgramPolicy::RequireCached);
         assert!(crate::has_explicit_state_ports(&kernel));
         let resolve = |a: &[usize], b: &[usize]| {
             kernel.resolve_output_shapes(&[

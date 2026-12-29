@@ -65,13 +65,21 @@ pub unsafe extern "C" fn nxrt_get_semantic_state_api(
     unsafe { API.publish(version, out_api, error, capacity) }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProgramPolicy {
+    #[default]
+    Independent,
+    RequireCached,
+    ShareLoaded,
+}
+
 /// The host owns boundary tensors. Independent feedback instances may
 /// share loaded code while keeping request bindings and surfaces private.
 #[derive(Clone, Default)]
 pub struct AneExecutionProvider {
     allow_fp16_compute: bool,
     normalization: specialize::Normalization,
-    require_cached_model: bool,
+    program_policy: ProgramPolicy,
     feedback_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
 }
 
@@ -122,6 +130,7 @@ impl ExecutionProvider for AneExecutionProvider {
             "stabilize_short_norm",
             "stabilize_attention",
             "require_cached_model",
+            "share_loaded_program",
         ]
     }
     fn initialize(&mut self, config: &EpConfig) -> Result<()> {
@@ -156,7 +165,16 @@ impl ExecutionProvider for AneExecutionProvider {
                         .map(String::as_str),
                 )?,
             },
-            require_cached_model: flag("require_cached_model")?,
+            program_policy: match (flag("require_cached_model")?, flag("share_loaded_program")?) {
+                (false, false) => ProgramPolicy::Independent,
+                (true, false) => ProgramPolicy::RequireCached,
+                (false, true) => ProgramPolicy::ShareLoaded,
+                (true, true) => {
+                    return Err(error(
+                        "ep.ane.require_cached_model and ep.ane.share_loaded_program cannot both be enabled",
+                    ));
+                }
+            },
             feedback_funding: self.feedback_funding.clone(),
         };
         if !settings.allow_fp16_compute {
@@ -239,7 +257,7 @@ impl ExecutionProvider for AneExecutionProvider {
             g,
             &plan,
             dtype,
-            self.require_cached_model,
+            self.program_policy,
         )?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
@@ -296,7 +314,7 @@ impl AneExecutionProvider {
             g,
             &self.normalization.plan(g)?,
             DataType::Float32,
-            self.require_cached_model,
+            self.program_policy,
         )?))
     }
 }
@@ -335,19 +353,20 @@ fn compile_program(
     g: &Graph,
     plan: &lower::Plan,
     dtype: DataType,
-    require_cached_model: bool,
+    program_policy: ProgramPolicy,
 ) -> Result<ane::Executable> {
     let surface_dtype = surface_dtype(dtype);
     let descriptor = ane::CompilationDescriptor {
         output_types: Some(vec![surface_dtype; plan.outputs.len()]),
-        require_cached_model,
+        require_cached_model: program_policy == ProgramPolicy::RequireCached,
+        share_loaded_program: program_policy == ProgramPolicy::ShareLoaded,
         ..Default::default()
     };
     let program = plan
         .graph
         .compile(&plan.outputs, &[], Some(&descriptor))
         .map_err(|e| {
-            let hint = if require_cached_model {
+            let hint = if descriptor.require_cached_model {
                 "warm this partition with ep.ane.require_cached_model=0 on the same host"
             } else {
                 "verify ANE access and supported shapes"
@@ -365,9 +384,9 @@ fn compile(
     g: &Graph,
     plan: &lower::Plan,
     dtype: DataType,
-    require_cached_model: bool,
+    program_policy: ProgramPolicy,
 ) -> Result<Partition> {
-    let program = compile_program(g, plan, dtype, require_cached_model)?;
+    let program = compile_program(g, plan, dtype, program_policy)?;
     let feeds = partition_feeds(g, plan, dtype, &program)?
         .into_iter()
         .map(|binding| {
