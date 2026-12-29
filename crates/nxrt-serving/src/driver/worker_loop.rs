@@ -95,7 +95,10 @@ pub(super) fn run_fallback_engine_driver(
     resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
     slot: Option<&Arc<crate::slots::NativeSlot>>,
 ) {
-    while let Some(command) = rx.blocking_recv() {
+    let mut pins = LocalPins::default();
+    while let Some(command) = pins.recv(&mut rx, || {
+        refresh_resource_snapshot(resource_snapshot, engine)
+    }) {
         if stopping.load(std::sync::atomic::Ordering::Acquire) {
             rx.close();
             reject_shutdown_command(command);
@@ -105,7 +108,7 @@ pub(super) fn run_fallback_engine_driver(
             break;
         }
         let mut completion = slot.map(crate::slots::NativeSlot::begin);
-        handle_driver_command(engine, command, &mut completion);
+        handle_driver_command(engine, command, &mut completion, &mut pins);
         // Covers closed consumers and commands with owner-side handshakes.
         // Published terminal paths already completed this guard, so this is a no-op.
         publish_slot_completion(engine, &mut completion);
@@ -121,6 +124,7 @@ pub(super) fn run_static_engine_driver(
     resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
 ) {
     let stopping = batch_admission.stopping;
+    let mut pins = LocalPins::default();
     // The current ContinuousBatchManager API accepts GenerateRequest only.
     // X-Session-Id requests keep using the driver's per-request engine path so
     // persistent engine KV/session semantics are preserved until the manager
@@ -141,7 +145,11 @@ pub(super) fn run_static_engine_driver(
             }
             return;
         }
-        let Some(first) = deferred.pop_front().or_else(|| rx.blocking_recv()) else {
+        let Some(first) = deferred.pop_front().or_else(|| {
+            pins.recv(&mut rx, || {
+                refresh_resource_snapshot(resource_snapshot, engine)
+            })
+        }) else {
             break;
         };
 
@@ -159,6 +167,7 @@ pub(super) fn run_static_engine_driver(
             return;
         }
 
+        pins.reap();
         match first {
             DriverCommand::Generate {
                 delivery_mode,
@@ -172,7 +181,7 @@ pub(super) fn run_static_engine_driver(
             } if !tool_call_policy.observes_output() => {
                 run_static_batch_until_idle(
                     engine,
-                    &mut rx,
+                    (&mut rx, &mut pins),
                     &mut deferred,
                     max_batch,
                     batch_admission,
@@ -189,7 +198,7 @@ pub(super) fn run_static_engine_driver(
                 refresh_resource_snapshot(resource_snapshot, engine);
             }
             command => {
-                handle_driver_command(engine, command, &mut None);
+                handle_driver_command(engine, command, &mut None, &mut pins);
                 refresh_resource_snapshot(resource_snapshot, engine);
             }
         }
@@ -207,7 +216,7 @@ pub(super) fn refresh_resource_snapshot(
 
 pub(super) fn run_static_batch_until_idle(
     engine: &mut Engine,
-    rx: &mut mpsc::Receiver<DriverCommand>,
+    (rx, pins): (&mut mpsc::Receiver<DriverCommand>, &mut LocalPins),
     deferred: &mut VecDeque<DriverCommand>,
     max_batch: usize,
     admission: MicrobatchAdmission<'_>,
@@ -386,6 +395,7 @@ pub(super) fn run_static_batch_until_idle(
     }
 
     loop {
+        pins.reap();
         if stopping.load(std::sync::atomic::Ordering::Acquire) {
             for &id in routes.keys().chain(abandoned.keys()) {
                 if let Err(error) = manager.cancel(ContinuousBatchHandle { id }) {
@@ -874,6 +884,7 @@ pub(super) fn handle_driver_command(
     engine: &mut Engine,
     mut command: DriverCommand,
     completion: &mut Option<crate::slots::SlotExecution>,
+    pins: &mut LocalPins,
 ) {
     if let DriverCommand::StreamSpeech {
         authority, events, ..
@@ -1014,6 +1025,30 @@ pub(super) fn handle_driver_command(
                 Err(refusal)
             })();
             complete_driver_reply(engine, completion, response, result, source);
+        }
+        DriverCommand::PinSession {
+            source,
+            expected,
+            response,
+        } => {
+            if response.is_closed() {
+                return;
+            }
+            let result = pins.capture(engine, &source, &expected);
+            complete_driver_reply(engine, completion, response, result, source);
+        }
+        DriverCommand::ApplyPin {
+            target,
+            expected,
+            pin,
+            action,
+            response,
+        } => {
+            if response.is_closed() {
+                return;
+            }
+            let result = pins.apply(engine, &target, &pin, &expected, action);
+            complete_driver_reply(engine, completion, response, result, (target, pin));
         }
         DriverCommand::PromoteSession {
             parent,

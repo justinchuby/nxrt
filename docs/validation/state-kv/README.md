@@ -542,6 +542,14 @@ a nested RNG branch one edge at a time. Check wrong leases, colliding worker
 IDs, queue cancellation, a lost success reply and retry against a stale
 base. After closing the child, continue from the parent and compare output.
 
+[Local serving pins](../../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+retain a scored version, run another turn, close the child, then compare
+the selected parent's next output with the child's. Check private package
+slots without portable access. Refuse mismatched registries and workers,
+exercise cancellation on both sides of publication and hold every command
+permit while the last clone drops. Check slot recovery on idle release,
+shutdown and owner failure.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

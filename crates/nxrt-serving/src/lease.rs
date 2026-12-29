@@ -123,18 +123,27 @@ impl fmt::Debug for ModelSessionPlacement {
 /// tasks rarely contend for one lock.
 pub struct SessionLeases {
     shards: Vec<Mutex<HashSet<ModelSessionPlacement>>>,
+    pin_limit: usize,
+    local_pins: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
 }
 
 impl SessionLeases {
     /// The lease map for one server: every model loaded into one registry.
-    pub(crate) fn new() -> Arc<Self> {
-        Self::with_shards(DEFAULT_SHARDS)
+    pub(crate) fn new(max_sessions: usize) -> Arc<Self> {
+        Self::build(DEFAULT_SHARDS, max_sessions)
     }
 
     /// A lease map with an explicit shard count, for tests that want every key
     /// to land in one shard.
+    #[cfg(test)]
     pub(crate) fn with_shards(shards: usize) -> Arc<Self> {
+        Self::build(shards, 1)
+    }
+
+    fn build(shards: usize, pin_limit: usize) -> Arc<Self> {
         Arc::new(Self {
+            pin_limit,
+            local_pins: Default::default(),
             shards: (0..shards.max(1))
                 .map(|_| Mutex::new(HashSet::new()))
                 .collect(),
@@ -233,6 +242,18 @@ pub struct SessionLeaseGuard {
 impl SessionLeaseGuard {
     pub(crate) fn belongs_to(&self, leases: &Arc<SessionLeases>) -> bool {
         Arc::ptr_eq(&self.leases, leases)
+    }
+
+    /// Each registry gives local snapshots their own capacity. A permit
+    /// also identifies the lease domain that may use the snapshot.
+    pub(crate) fn local_pin_capacity(&self) -> &Arc<tokio::sync::Semaphore> {
+        self.leases.local_pins.get_or_init(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                self.leases
+                    .pin_limit
+                    .min(tokio::sync::Semaphore::MAX_PERMITS),
+            ))
+        })
     }
 
     /// The leased conversation, model and placement together.

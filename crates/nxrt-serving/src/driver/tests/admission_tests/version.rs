@@ -364,9 +364,292 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
     driver
         .close_session(sessions.take_for_close("local")?)
         .await?;
+    // Private slots can outlive a closed candidate without portable export.
+    let undo = driver
+        .pin_session_at_version(lease(), advanced.clone())
+        .await?;
+    fork(advanced.clone()).await?;
+    session_turn(driver, sessions, "local", vec![1, 2, 3]).await?;
+    let tip = driver.session_version(&child()).await?;
+    let chosen = driver.pin_session_at_version(child(), tip).await?;
+    let count = driver.session_token_count(child().placement()).await?;
+    driver
+        .close_session(sessions.take_for_close("local")?)
+        .await?;
+    let next = chosen.promote_at_version(driver, lease(), advanced).await?;
+    assert_eq!(
+        driver.session_token_count(binding.placement()).await?,
+        count
+    );
+    undo.restore_at_version(driver, lease(), next).await?;
+    assert_eq!(
+        driver.session_token_count(binding.placement()).await?,
+        branch.len() + 2 + output.len()
+    );
     driver
         .close_session(sessions.take_for_close("package")?)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_pin_selects_closed_candidates_and_rejects_stale_or_foreign_targets()
+-> anyhow::Result<()> {
+    for driver in [portable_decoder(2)?, portable_driver(2)?] {
+        let registry = SessionRegistry::new(3);
+        let parent = driver
+            .register_session(&registry, "parent".into(), Some(WorkerId::PRIMARY), None)
+            .await?
+            .binding;
+        let peer = driver
+            .register_session(&registry, "other".into(), Some(WorkerId::new(1)), None)
+            .await?
+            .binding;
+        assert_eq!(
+            parent.placement().engine_session_id,
+            peer.placement().engine_session_id
+        );
+        let lease = || registry.acquire(parent.clone(), "parent").unwrap();
+        let remote = || registry.acquire(peer.clone(), "other").unwrap();
+        let mut prompt = vec![1, 2, 3];
+        prompt.extend(session_turn(&driver, &registry, "parent", prompt.clone()).await?);
+        let count = driver.session_token_count(parent.placement()).await?;
+        let base = driver.session_version(&lease()).await?;
+        let undo = driver.pin_session_at_version(lease(), base.clone()).await?;
+        let foreign = driver.session_version(&remote()).await?;
+        assert!(
+            undo.restore_at_version(&driver, remote(), foreign.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(driver.session_version(&remote()).await?, foreign);
+        driver
+            .fork_session(registry.clone(), lease(), base.clone(), "candidate".into())
+            .await?;
+        let child = || {
+            registry
+                .acquire(registry.get("candidate").unwrap().unwrap(), "candidate")
+                .unwrap()
+        };
+        let first = driver.session_version(&child()).await?;
+        prompt.push(1);
+        prompt.extend(session_turn(&driver, &registry, "candidate", prompt.clone()).await?);
+        let tip = driver.session_version(&child()).await?;
+        assert!(
+            driver
+                .pin_session_at_version(child(), first)
+                .await
+                .unwrap_err()
+                .is::<nxrt_engine::SessionVersionConflict>()
+        );
+        let pin = driver.pin_session_at_version(child(), tip.clone()).await?;
+        assert_eq!(pin.version(), &tip);
+        let accepted = driver.session_token_count(child().placement()).await?;
+        prompt.push(2);
+        let oracle = session_turn(&driver, &registry, "candidate", prompt.clone()).await?;
+        driver
+            .close_session(registry.take_for_close("candidate")?)
+            .await?;
+        assert_eq!(registry.leases().held(), 0);
+        assert!(
+            pin.restore_at_version(&driver, lease(), base.clone())
+                .await
+                .is_err()
+        );
+        let chosen = pin
+            .promote_at_version(&driver, lease(), base.clone())
+            .await?;
+        assert_eq!(driver.session_version(&lease()).await?, chosen);
+        assert_eq!(
+            driver.session_token_count(parent.placement()).await?,
+            accepted
+        );
+        assert_eq!(
+            session_turn(&driver, &registry, "parent", prompt).await?,
+            oracle
+        );
+        let now = driver.session_version(&lease()).await?;
+        assert!(
+            undo.restore_at_version(&driver, lease(), chosen)
+                .await
+                .unwrap_err()
+                .is::<nxrt_engine::SessionVersionConflict>()
+        );
+        let rolled = undo.restore_at_version(&driver, lease(), now).await?;
+        assert_ne!(rolled, base);
+        assert!(
+            pin.promote_at_version(&driver, lease(), rolled.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(driver.session_version(&lease()).await?, rolled);
+        assert_eq!(driver.session_token_count(parent.placement()).await?, count);
+        for id in ["parent", "other"] {
+            driver.close_session(registry.take_for_close(id)?).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_pin_capacity_follows_last_clone_and_owner_lifetime() -> anyhow::Result<()> {
+    for driver in [portable_decoder(1)?, portable_driver(1)?] {
+        let registry = SessionRegistry::new(1);
+        let owner = driver
+            .register_session(&registry, "only".into(), None, None)
+            .await?
+            .binding;
+        let lease = || registry.acquire(owner.clone(), "only").unwrap();
+        session_turn(&driver, &registry, "only", vec![1, 2, 3]).await?;
+        let version = driver.session_version(&lease()).await?;
+        let capacity = lease().local_pin_capacity().clone();
+        let capture = || driver.pin_session_at_version(lease(), version.clone());
+        let first = capture().await?;
+        let wrong =
+            crate::lease::SessionLeases::with_shards(1).acquire(owner.clone(), "foreign")?;
+        let refusal = first
+            .restore_at_version(&driver, wrong, version.clone())
+            .await
+            .unwrap_err();
+        assert!(format!("{refusal:#}").contains("another session registry"));
+        assert_eq!(driver.session_version(&lease()).await?, version);
+        let keep = first.clone();
+        drop(first);
+        assert_eq!(capacity.available_permits(), 0);
+        let err = capture().await.unwrap_err();
+        assert!(format!("{err:#}").contains("pin capacity"), "{err:#}");
+        assert_eq!(registry.leases().held(), 0);
+        // Exhaust every ordinary send permit without sending another command.
+        // Final release must still wake the idle owner and refund the slot.
+        let commands = driver.workers.primary_sender()?;
+        let permits = commands
+            .reserve_many(commands.max_capacity())
+            .await
+            .unwrap();
+        assert_eq!(commands.capacity(), 0);
+        drop(keep);
+        let credit = tokio::time::timeout(Duration::from_secs(5), capacity.acquire()).await??;
+        drop(credit);
+        drop(permits);
+        let retained = capture().await?;
+        driver
+            .close_session(registry.take_for_close("only")?)
+            .await?;
+        assert_eq!(capacity.available_permits(), 0);
+        driver.shutdown();
+        assert_eq!(capacity.available_permits(), 1);
+        assert_eq!(retained.version(), &version);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_pin_concurrent_release_reclaims_all_slots_with_a_full_queue() -> anyhow::Result<()> {
+    const PINS: usize = 8;
+    let driver = portable_decoder(1)?;
+    let registry = SessionRegistry::new(PINS);
+    let owner = driver
+        .register_session(&registry, "only".into(), None, None)
+        .await?
+        .binding;
+    let lease = || registry.acquire(owner.clone(), "only").unwrap();
+    session_turn(&driver, &registry, "only", vec![1, 2, 3]).await?;
+    let version = driver.session_version(&lease()).await?;
+    let capacity = lease().local_pin_capacity().clone();
+    let mut cuts = Vec::new();
+    for _ in 0..PINS {
+        cuts.push(
+            driver
+                .pin_session_at_version(lease(), version.clone())
+                .await?,
+        );
+    }
+    assert_eq!(capacity.available_permits(), 0);
+    let release = block_worker(&driver).await;
+    let commands = driver.workers.primary_sender()?;
+    let permits = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    let ready = std::sync::Barrier::new(PINS);
+    std::thread::scope(|scope| {
+        for cut in cuts {
+            let barrier = &ready;
+            scope.spawn(move || {
+                barrier.wait();
+                drop(cut);
+            });
+        }
+    });
+    assert_eq!(capacity.available_permits(), 0);
+    release.send(()).unwrap();
+    let all =
+        tokio::time::timeout(Duration::from_secs(5), capacity.acquire_many(PINS as u32)).await??;
+    drop(all);
+    drop(permits);
+    assert_eq!(driver.session_version(&lease()).await?, version);
+    driver
+        .close_session(registry.take_for_close("only")?)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_pin_disconnect_respects_lease_and_publication_boundary() -> anyhow::Result<()> {
+    let driver = portable_driver(1)?;
+    let sessions = SessionRegistry::new(1);
+    let owner = driver
+        .register_session(&sessions, "s".into(), None, None)
+        .await?
+        .binding;
+    let lease = || sessions.acquire(owner.clone(), "s").unwrap();
+    session_turn(&driver, &sessions, "s", vec![1, 2, 3]).await?;
+    let initial = driver.session_version(&lease()).await?;
+    let capacity = lease().local_pin_capacity().clone();
+    let release = block_worker(&driver).await;
+    let mut capture = Box::pin(driver.pin_session_at_version(lease(), initial.clone()));
+    tokio::select! {
+        biased;
+        done = &mut capture => panic!("blocked owner replied {done:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    drop(capture);
+    assert_eq!(sessions.leases().held(), 1);
+    release.send(()).unwrap();
+    wait_for_prior_commands(&driver).await;
+    assert_eq!(capacity.available_permits(), 1);
+    let saved = driver
+        .pin_session_at_version(lease(), initial.clone())
+        .await?;
+    let count = driver.session_token_count(owner.placement()).await?;
+    session_turn(&driver, &sessions, "s", vec![2, 3]).await?;
+    let advanced = driver.session_version(&lease()).await?;
+    assert_ne!(driver.session_token_count(owner.placement()).await?, count);
+    for cancel_before_admission in [true, false] {
+        let release = block_worker(&driver).await;
+        let mut pending = Box::pin(saved.restore_at_version(&driver, lease(), advanced.clone()));
+        tokio::select! {
+            biased;
+            done = &mut pending => panic!("blocked owner replied {done:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let mut reply = Some(pending);
+        if cancel_before_admission {
+            drop(reply.take());
+        }
+        assert_eq!(sessions.leases().held(), 1);
+        release.send(()).unwrap();
+        wait_for_prior_commands(&driver).await;
+        drop(reply);
+        assert_eq!(sessions.leases().held(), 0);
+        let current = driver.session_version(&lease()).await?;
+        assert_eq!(current == advanced, cancel_before_admission);
+        assert_ne!(current, initial);
+    }
+    assert_eq!(driver.session_token_count(owner.placement()).await?, count);
+    fail_owner(&driver, WorkerId::PRIMARY).await?;
+    assert_eq!(capacity.available_permits(), 1);
+    assert_eq!(saved.version(), &initial);
     Ok(())
 }
 

@@ -22,10 +22,16 @@ use crate::worker_backing::WorkerBacking;
 use crate::world_model::{ProducedWorldOutput, WorldExecutionRequest};
 use nxrt_engine::multimodal::MultimodalInput;
 
+mod pins;
 #[cfg(test)]
 mod tests;
 mod types;
 mod worker_loop;
+
+use pins::LocalPins;
+pub use pins::LocalSessionPin;
+#[cfg(feature = "test-support")]
+pub use pins::PinAction;
 
 #[cfg(not(feature = "test-support"))]
 pub(crate) use types::DriverCommand;
@@ -1152,11 +1158,7 @@ impl EngineDriver {
         selected: nxrt_engine::SessionVersion,
     ) -> anyhow::Result<nxrt_engine::SessionVersion> {
         for (lease, version) in [(&parent, &expected_parent), (&child, &selected)] {
-            self.validate_session_binding(lease.binding())?;
-            let session = lease.placement().engine_session_id;
-            if version.session_id() != session {
-                return Err(nxrt_engine::SessionVersionConflict { session }.into());
-            }
+            self.validate_leased_version(lease, version)?;
         }
         anyhow::ensure!(
             parent.placement().worker == child.placement().worker,
