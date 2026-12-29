@@ -4,6 +4,9 @@
 //! 2. Zero consecutive `Reshape -> Reshape` chains in built graphs
 //! 3. Namescoped node names, `graph.name` model identifier, and `ai.ggml.gguf.*` metadata
 //! 4. Both plain F32 and packed Q4_0 weight execution
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use nxrt_ir::{DataType, Dim, Graph};
 use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
@@ -449,7 +452,10 @@ fn build_and_run_prefill_decode(
     }
 
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            quality::checked(built.graph),
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
@@ -1354,7 +1360,10 @@ fn run_session_tokens(
     token_steps: &[Vec<i64>],
 ) -> Vec<Vec<f32>> {
     let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
+        .model_graph_with_keyed_weights(
+            quality::checked(graph),
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
         .external_weight_mapping_admission(policy)
         .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
         .build()
@@ -4421,7 +4430,7 @@ fn check_shared_readers(second_owner_local: bool) {
             }
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(
-                    built.graph,
+                    quality::checked(built.graph),
                     vec![KeyedWeightFile::gguf_source(source.clone())],
                 )
                 .external_weight_mapping_admission(policy.clone())

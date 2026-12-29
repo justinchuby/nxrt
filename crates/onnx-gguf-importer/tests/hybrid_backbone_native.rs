@@ -4,6 +4,9 @@
 mod fixture {
     include!("support/qwen4exp_fixture.rs");
 }
+#[allow(dead_code)]
+#[path = "../../nxrt-mobius/tests/support/quality.rs"]
+mod quality;
 use fixture::{SyntheticQwen4Fixture, TOKENS};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{KeyedWeightFile, gguf_index};
@@ -431,7 +434,10 @@ fn lower(
     }
     g.output("next_logits", &logits).unwrap();
     names.push("logits");
-    (g.finish_component().unwrap().into_parts().0, names)
+    (
+        quality::checked(g.finish_component().unwrap().into_parts().0),
+        names,
+    )
 }
 struct Execution {
     hidden: Vec<f32>,
