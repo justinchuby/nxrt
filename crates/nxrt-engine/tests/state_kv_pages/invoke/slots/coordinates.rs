@@ -9,6 +9,10 @@ use nxrt_mobius::{
 use nxrt_session::state::{BundleOwner, StateOwner};
 
 pub(super) fn model() -> anyhow::Result<Graph> {
+    model_with_concat_axis(1)
+}
+
+fn model_with_concat_axis(axis: i64) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 32,
         max_inline_bytes: 512,
@@ -48,7 +52,7 @@ pub(super) fn model() -> anyhow::Result<Graph> {
     let all = op.onnx(
         "Concat",
         &[(&old).into(), (&step).into()],
-        &[("axis", Attribute::Int(1))],
+        &[("axis", Attribute::Int(axis))],
     )?;
     let mask = PositionCausalMask::new(None)?
         .forward(
@@ -80,12 +84,13 @@ fn coords(x: &[i32]) -> anyhow::Result<Tensor> {
 }
 
 fn position_writer(
+    graph: Graph,
     owner: &KvOwner,
     bundle: &BundleOwner,
     paged: bool,
 ) -> anyhow::Result<nxrt_session::state::BoundInvocation> {
     let session = InvocationSession::new(
-        model()?,
+        graph,
         Arc::new(nxrt_loader::WeightStore::new()),
         cpu()?,
         &[
@@ -109,8 +114,10 @@ fn interior_cuts_keep_kv_and_positions_at_one_decision() -> anyhow::Result<()> {
         (false, KvOwner::dense(cap)),
     ] {
         let bundle = BundleOwner::new();
-        let mut writer = position_writer(&owner, &bundle, paged)?;
-        let mut reader = position_writer(&owner, &bundle, paged)?;
+        // The same coordinate tensor drives StateReplace and the score rule.
+        // A reader using the positive axis must resume every accepted cut.
+        let mut writer = position_writer(model_with_concat_axis(-1)?, &owner, &bundle, paged)?;
+        let mut reader = position_writer(model()?, &owner, &bundle, paged)?;
         let zeros = |n| Tensor::zeros(DataType::Float32, vec![1, 1, n, 2]);
         let kv = writer.session().initial(
             "kv",
@@ -184,7 +191,7 @@ fn one_cut_keeps_equal_length_forks_distinct_across_sessions() -> anyhow::Result
         (false, KvOwner::dense(cap)),
     ] {
         let bundle = BundleOwner::new();
-        let open = || position_writer(&owner, &bundle, paged);
+        let open = || position_writer(model()?, &owner, &bundle, paged);
         let mut prefill = open()?;
         let empty = prefill.session().empty_with(
             "kv",

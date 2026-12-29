@@ -222,6 +222,36 @@ fn compare(full: Graph, bounded: Graph, positions: &[i64], other: usize) -> Vec<
 }
 
 #[test]
+fn signed_axes_keep_bounded_reads_and_both_full_banks() -> Result<()> {
+    let mut full = causal(false, false)?;
+    let [k, v] = [2, 3].map(|i| full.value(full.outputs()[i]).producer().unwrap());
+    let start = full.node(k).inputs()[2].unwrap();
+    let gather = full.value(start).producer().unwrap();
+    full.node_mut(gather)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(-1));
+    full.node_mut(k)
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(-2));
+    full.node_mut(v).attributes_mut().remove("axis");
+    full.node_mut(v).attributes_mut().remove("mode");
+    for (id, axis) in [(gather, -2), (k, -3), (v, -6)] {
+        let mut wrong = full.clone();
+        wrong
+            .node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), Attribute::Int(axis));
+        assert!(lower_fixed_attention_prefix(&mut wrong, 8).is_err());
+        assert_eq!(wrong.num_nodes(), full.num_nodes());
+    }
+    let mut bounded = full.clone();
+    lower_fixed_attention_prefix(&mut bounded, 8).unwrap();
+    assert!(!bounded.nodes().values().any(|n| n.op_type == "LessOrEqual"));
+    compare(full, bounded, &[1, 2], 2);
+    Ok(())
+}
+
+#[test]
 fn aligned_queries_share_one_end_and_keep_observable_masks() -> Result<()> {
     for (tap, peer) in [
         (false, Peer::Shared),

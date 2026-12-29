@@ -408,7 +408,8 @@ fn fixed_kv_body(
             if !gather.is_default_domain()
                 || gather.op_type != "Gather"
                 || !gather.overload.is_empty()
-                || !matches!(gather.attr("axis"), Some(Attribute::Int(1)))
+                || body.value(*slot).tensor_shape()?.len() != 2
+                || !matches!(gather.attr("axis"), Some(Attribute::Int(1 | -1)))
                 || !constant_graph.is_constant_initializer(*index)
                 || !index_value.dims.is_empty()
                 || index_value.dtype != DataType::Int64
@@ -2777,14 +2778,13 @@ pub(super) mod fixed_slot_tests {
             body.add_input(positions);
             body.add_input(update);
             body.add_output(present);
-            let mut gather = Node::new(
+            let gather = Node::new(
                 NodeId(0),
                 "Gather",
                 vec![Some(positions), Some(first)],
                 vec![offset],
             );
-            gather.attributes.insert("axis".into(), Attribute::Int(1));
-            body.insert_node(gather);
+            let gather = body.insert_node(gather);
             let mut scatter = Node::new(
                 NodeId(1),
                 "TensorScatter",
@@ -2802,10 +2802,15 @@ pub(super) mod fixed_slot_tests {
                     .insert("mode".into(), Attribute::String(mode.as_bytes().to_vec()));
             }
             body.insert_node(scatter);
-            assert_eq!(
-                fixed_slot_body(&body, past, present, "positions").is_some(),
-                expected
-            );
+            for axis in [1, -1, -2, 3] {
+                body.node_mut(gather)
+                    .attributes_mut()
+                    .insert("axis".into(), Attribute::Int(axis));
+                assert_eq!(
+                    fixed_slot_body(&body, past, present, "positions").is_some(),
+                    expected && matches!(axis, 1 | -1)
+                );
+            }
         }
     }
 }

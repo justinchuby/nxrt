@@ -1,5 +1,6 @@
 //! Opt-in slicing of fixed causal attention reads, preserving full scatter outputs.
 
+use super::{IndexedMode, recognize};
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef};
 
 fn input(node: &Node, index: usize) -> Result<ValueId, String> {
@@ -94,7 +95,7 @@ fn first_position(graph: &Graph, start: ValueId) -> Result<ValueId, String> {
     if !super::standard_output(gather, start)
         || gather.inputs().len() != 2
         || gather.attributes.len() != 1
-        || gather.attr("axis").and_then(Attribute::as_int) != Some(1)
+        || !matches!(gather.attr("axis"), Some(Attribute::Int(1 | -1)))
         || !scalar(graph, input(gather, 1)?, 0)
     {
         return Err(format!(
@@ -105,24 +106,14 @@ fn first_position(graph: &Graph, start: ValueId) -> Result<ValueId, String> {
 }
 
 fn writes_positions(graph: &Graph, scatter: &Node, positions: ValueId) -> Result<bool, String> {
-    if !scatter.domain().is_empty()
-        || !matches!(scatter.attributes.get("axis"), Some(Attribute::Int(2)))
-    {
-        return Ok(false);
-    }
     match scatter.op_type.as_str() {
-        "ScatterElements" => {
+        "ScatterElements" if recognize::assigns_rows(scatter) => {
             let indices = producer(graph, input(scatter, 1)?, "Expand")?;
-            let rows = position_rows(graph, input(indices, 0)?)?;
-            Ok(rows == positions
-                && scatter
-                    .attr("reduction")
-                    .is_none_or(|attr| matches!(attr, Attribute::String(mode) if mode == b"none")))
+            Ok(position_rows(graph, input(indices, 0)?)? == positions)
         }
-        "TensorScatter" => Ok(
-            matches!(scatter.attributes.get("mode"), Some(Attribute::String(mode)) if mode == b"linear")
-                && first_position(graph, input(scatter, 2)?)? == positions,
-        ),
+        "TensorScatter" if IndexedMode::tensor_scatter(scatter) == Some(IndexedMode::Linear) => {
+            Ok(first_position(graph, input(scatter, 2)?)? == positions)
+        }
         _ => Ok(false),
     }
 }

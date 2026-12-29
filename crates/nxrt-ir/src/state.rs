@@ -95,8 +95,21 @@ impl IndexedMode {
         }
     }
 
-    fn parse(attr: Option<&Attribute>) -> Option<Self> {
-        match attr?.as_str()? {
+    // Only TensorScatter defaults to the penultimate axis and linear mode.
+    // Both recognition and bounded reads require rank-four BNSH banks.
+    fn tensor_scatter(n: &Node) -> Option<Self> {
+        if !matches!(n.attr("axis"), None | Some(Attribute::Int(2 | -2)))
+            || !n
+                .attributes
+                .keys()
+                .all(|k| matches!(k.as_str(), "mode" | "axis"))
+        {
+            return None;
+        }
+        let Some(mode) = n.attr("mode") else {
+            return Some(Self::Linear);
+        };
+        match mode.as_str()? {
             "linear" => Some(Self::Linear),
             "circular" => Some(Self::Circular),
             _ => None,
@@ -246,6 +259,15 @@ fn require_revisions(g: &Graph) -> Result<(), String> {
     }
     g.validate()
         .map_err(|e| format!("invalid source graph {e:?}"))
+}
+
+// Only standard ONNX axes are relative to rank. A state declaration
+// such as append_axis is already a canonical, nonnegative index.
+fn concat_axis(node: &Node, rank: usize) -> Option<usize> {
+    if node.attributes.len() != 1 {
+        return None;
+    }
+    crate::try_resolve_axis(node.attr("axis")?.as_int()?, rank)
 }
 
 fn standard_output(n: &Node, value: ValueId) -> bool {

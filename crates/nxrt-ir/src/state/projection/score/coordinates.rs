@@ -158,7 +158,7 @@ fn position_rule(
     let [Some(past), Some(step)] = cat.inputs() else {
         return None;
     };
-    if cat.attributes.len() != 1 || cat.attr("axis")?.as_int()? != 1 || current != *step {
+    if concat_axis(cat, 2)? != 1 || current != *step {
         return None;
     }
     let feeds = [feed(g, *past, fields.get(past))?, feed(g, current, None)?];
