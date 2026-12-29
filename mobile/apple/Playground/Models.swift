@@ -3,6 +3,7 @@ import Foundation
 import NXRT
 import NXRTHub
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 struct LabError: LocalizedError {
@@ -35,6 +36,10 @@ private enum Library {
   static let prefix = "ModelLab-"
   static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
+  static let mediaGraphs = [
+    (name: "mobilenet_input.onnx.textproto", title: "Add RGB preprocessing"),
+    (name: "nemo_features.onnx.textproto", title: "Add speech features"),
+  ]
 
   static let generation = "chat.nxrtpackage"
   static let package = "external.nxrtpackage"
@@ -45,7 +50,7 @@ private enum Library {
   }
 
   static func localFile(in root: URL) -> URL {
-    for name in [package, generation, "generation.nxrtpackage", "local.nxrtpackage"] {
+    for name in mediaGraphs.map(\.name) + [package, generation, "generation.nxrtpackage", "local.nxrtpackage"] {
       let url = root.appendingPathComponent(name)
       if FileManager.default.fileExists(atPath: url.path) { return url }
     }
@@ -344,6 +349,7 @@ struct Models: View {
   @State private var dimensions: [Int64: String] = [:]
   @State private var packageCheck: (canGenerate: Bool, details: String)?
   @State private var declaration: ModelDeclaration?
+  @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
   @State private var result: String?
 
@@ -361,6 +367,7 @@ struct Models: View {
           .onChange(of: modelLimit) { _ in
             weights = nil
             declaration = nil
+            media = nil
             packageCheck = nil
             report = nil
             result = nil
@@ -453,7 +460,13 @@ struct Models: View {
         }
       }
       .onDisappear { job?.cancel() }
-      .onChange(of: phase) { if $0 == .background { job?.cancel(); storyPrompt = "" } }
+      .onChange(of: phase) {
+        if $0 == .background {
+          job?.cancel()
+          storyPrompt = ""
+          if media != nil { media = nil; result = nil; report = nil }
+        }
+      }
       .task {
         guard entries == nil else { return }
         do { try await refresh() } catch { message = error.localizedDescription }
@@ -644,6 +657,14 @@ struct Models: View {
     }
     Section {
       Button("Choose local ONNX or package") { picker = true }
+      ForEach(Library.mediaGraphs, id: \.name) { graph in
+        Button(graph.title) {
+          start {
+            let root = try await Library.install(hub: nil, localFile: nil, bundled: graph.name)
+            try await refresh(preferred: root)
+          }
+        }
+      }
       Button("Add text generation example") {
         start {
           let root = try await Library.install(hub: nil, localFile: nil, bundled: Library.generation)
@@ -678,6 +699,7 @@ struct Models: View {
     declaration = nil
     packageCheck = nil
     edits = [:]
+    media = nil
     result = nil
     report = nil
     message = nil
@@ -801,9 +823,21 @@ struct Models: View {
           let port = signature.inputs[i]
           Text(label(port) + (port.hasInitializer == true ? " · initializer" : ""))
           if port.hasInitializer != true {
-            TextField("Comma-separated values", text: Binding(
-              get: { edits[port.name, default: ""] },
-              set: { edits[port.name] = $0; result = nil; report = nil }))
+            if let media, media.name == port.name {
+              Text("Media attached · \(media.tensor.shape.description)")
+              Button("Remove media") { self.media = nil; result = nil; report = nil }
+            } else {
+              TextField("Comma-separated values", text: Binding(
+                get: { edits[port.name, default: ""] },
+                set: { edits[port.name] = $0; result = nil; report = nil }))
+              if media == nil, let format = MediaFormat(port) {
+                MediaPicker(format: format, admission: admission, start: start) { tensor in
+                  let feed = try MediaFeed(port, tensor)
+                  dimensions.merge(feed.sizes) { _, new in new }
+                  media = feed
+                }
+              }
+            }
           }
         }
       }
@@ -879,6 +913,7 @@ struct Models: View {
         try Task.checkCancellation()
         packageCheck = (available, details.joined(separator: "\n"))
       }
+      media = nil
       declaration = graph
       return
     }
@@ -903,7 +938,7 @@ struct Models: View {
       }
       let planning = mode == .activations ? try await session.enableActivationMemoryPlan() : false
       let ports = declaration.usingDefaults(evidence.signature)
-      let inputs = try feeds(declaration.signature, ports, edits, dimensions)
+      let inputs = try feeds(declaration.signature, ports, edits, dimensions, media: media)
       let names = ports.outputs.map(\.name)
       var outputs: [String: Tensor] = [:]
       var samples: [Int64] = []
@@ -979,6 +1014,51 @@ struct Models: View {
       catch { message = error.localizedDescription }
       if let items = try? await Downloads.shared.list() { pending = items }
       budget = try? await ModelFiles.shared.budget(Library.directory)
+    }
+  }
+}
+
+private struct MediaPicker: View {
+  let format: MediaFormat
+  let admission: HostAdmission
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  let attach: (Tensor) throws -> Void
+  @State private var item: PhotosPickerItem?
+  @State private var pickAudio = false
+
+  var body: some View {
+    DisclosureGroup("Use media input") {
+      Text(format.description).font(.caption)
+      Text("Overrides typed values while attached and sets shared sizes. Check the model’s preprocessing requirements.").font(.caption)
+      if format == .waveform {
+        Button("Attach sample WAV") { audio(nil) }
+        Button("Attach WAV") { pickAudio = true }
+          .fileImporter(isPresented: $pickAudio, allowedContentTypes: [.wav]) { audio($0) }
+      } else {
+        Button("Attach sample photo") { photo(nil) }
+        PhotosPicker("Attach photo", selection: $item, matching: .images)
+          .onChange(of: item) { selected in
+            if let selected { item = nil; photo(selected) }
+          }
+      }
+    }
+  }
+
+  private func audio(_ selection: Result<URL, Error>?) {
+    start {
+      let url = try selection?.get() ?? Speech.resource("brother.wav")
+      let tensor = try await Task.detached { try Speech.waveform(url) }.value
+      try Task.checkCancellation()
+      try attach(tensor)
+    }
+  }
+
+  private func photo(_ item: PhotosPickerItem?) {
+    start {
+      let image = try await Photo.load(item)
+      let tensor = format == .rgb ? image.rgb : try await image.normalized(admission: admission)
+      try Task.checkCancellation()
+      try attach(tensor)
     }
   }
 }

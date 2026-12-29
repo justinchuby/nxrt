@@ -107,9 +107,11 @@ if [[ "${2:-}" == --playground ]]; then
     xcodebuild -project mobile/apple/Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
         -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$work/playground" \
         -parallel-testing-enabled NO -only-testing:DriftTests/RunMetricsTests \
+        -only-testing:DriftTests/TensorEditorTests \
+        -only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
-    for name in testUnavailablePlanIsDistinctFromZero testPackagedGraph; do
+    for name in testUnavailablePlanIsDistinctFromZero testMixedFeeds testImageInput testMediaInputs testPackagedGraph; do
         grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {
             echo "$name did not pass. Use an iPhone simulator with an empty Playground library." >&2
             exit 1

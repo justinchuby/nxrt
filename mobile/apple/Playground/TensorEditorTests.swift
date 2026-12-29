@@ -4,6 +4,21 @@ import NXRT
 import XCTest
 
 final class TensorEditorTests: XCTestCase {
+  func testImageInput() async throws {
+    let photo = try await Photo.load(nil)
+    let tensor = try await photo.normalized(admission: HostAdmission(limit: 1))
+    XCTAssertEqual(tensor.shape, [1, 3, 224, 224])
+    let values = try tensor.floats()
+    let mean: [Float] = [0.485, 0.456, 0.406]
+    let std: [Float] = [0.229, 0.224, 0.225]
+    for pixel in [0, 25144, 50175] {
+      for channel in 0..<3 {
+        let unit = Float(photo.rgb.bytes[pixel * 3 + channel]) / 255
+        XCTAssertEqual(values[channel * 224 * 224 + pixel], (unit - mean[channel]) / std[channel], accuracy: 1e-5)
+      }
+    }
+  }
+
   func testMixedFeeds() async throws {
     let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "typed", withExtension: "onnx.textproto"))
     let source = try await Session.inspect(url).signature
@@ -18,6 +33,15 @@ final class TensorEditorTests: XCTestCase {
     XCTAssertEqual(inputs["mask"]?.shape, [1, 2])
     XCTAssertEqual(inputs["image"]?.shape, [3, 2])
     XCTAssertEqual(inputs["gain"]?.shape, [])
+    let port = try XCTUnwrap(source.inputs.first { $0.name == "image" })
+    XCTAssertNil(MediaFormat(port))
+    let feed = try MediaFeed(port, Tensor(dataType: 2, shape: [3, 2], bytes: Data(repeating: 42, count: 6)))
+    XCTAssertEqual(feed.sizes, [-3: "3"])
+    let mixed = try feeds(source, plan, edits, sizes, media: feed)
+    XCTAssertEqual(mixed["ids"]?.bytes, inputs["ids"]?.bytes)
+    XCTAssertEqual(mixed["image"]?.bytes, feed.tensor.bytes)
+    XCTAssertThrowsError(try feeds(source, plan, edits, sizes.merging([-3: "2"]) { _, n in n }, media: feed))
+    XCTAssertThrowsError(try MediaFeed(port, Tensor(dataType: 2, shape: [3, 1], bytes: Data(count: 3))))
     let outputs = try await session.run(inputs, outputs: plan.outputs.map(\.name))
     await session.close()
     for (name, input) in inputs {

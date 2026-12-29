@@ -38,7 +38,7 @@ private struct Transcript {
   let timing: SpeechTiming
 }
 
-private enum Speech {
+enum Speech {
   static func resource(_ name: String) throws -> URL {
     guard let url = Bundle.main.url(forResource: name, withExtension: nil) else { throw SpeechError.model }
     return url
@@ -74,7 +74,7 @@ private enum Speech {
     }
   }
 
-  static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> Transcript {
+  fileprivate static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> Transcript {
     let start = ContinuousClock.now
     let samples = try waveform(file)
     let path = try pin.open(in: root)

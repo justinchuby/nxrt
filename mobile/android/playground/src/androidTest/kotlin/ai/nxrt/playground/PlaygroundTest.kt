@@ -145,6 +145,35 @@ class PlaygroundTest {
         transcribeAndRemove()
     }
 
+    @Test fun mediaInputs() {
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Add RGB preprocessing").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        fun tap(title: String) {
+            val action = hasText(title) and isEnabled() and hasClickAction()
+            ui.waitUntil(15000) { ui.onAllNodes(action).fetchSemanticsNodes().size == 1 }
+            ui.onNode(action).performScrollTo().performClick()
+        }
+        fun run(graph: String, sample: String, shape: String, output: String) {
+            tap(graph)
+            tap("Inspect model")
+            tap("Use media input")
+            tap(sample)
+            waitForText("Media attached · " + shape)
+            tap("Run locally")
+            ui.waitUntil(30000) { ui.onAllNodesWithText(output, substring = true).fetchSemanticsNodes().isNotEmpty() }
+            tap("Remove media")
+            ui.onNodeWithText(output, substring = true).assertDoesNotExist()
+            tap("Delete from Models")
+            waitForText(graph)
+        }
+        run("Add RGB preprocessing", "Attach sample photo", "[1, 224, 224, 3]", "input · [1, 3, 224, 224] · 602112 bytes")
+        run("Add speech features", "Attach sample WAV", "[1, 32640]", "audio_signal · [1, 80,")
+    }
+
     @Test fun storyInputs() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

@@ -264,6 +264,45 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testMediaInputs() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    if !app.buttons["Check Hub file"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
+      return XCTFail(app.debugDescription)
+    }
+    func tap(_ name: String, upward: Bool = true) throws {
+      let button = app.buttons[name]
+      for _ in 0..<4 {
+        if button.waitForExistence(timeout: 1), button.isHittable { break }
+        if upward { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
+      }
+      try XCTUnwrap(button.isHittable ? button : nil, app.debugDescription).tap()
+    }
+    func run(_ graph: String, sample: String, shape: String, output: String) throws {
+      try tap(graph)
+      try tap("Inspect model")
+      try tap("Use media input")
+      try tap(sample)
+      XCTAssertTrue(app.staticTexts["Media attached · " + shape].waitForExistence(timeout: 5), app.debugDescription)
+      try tap("Run locally")
+      let result = app.staticTexts["modelResult"]
+      if !result.waitForExistence(timeout: 2) { app.swipeUp() }
+      XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+      XCTAssertTrue(result.label.contains(output), result.label)
+      try tap("Remove media", upward: false)
+      XCTAssertFalse(result.exists)
+      try tap("Delete from Models", upward: false)
+      XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 5))
+    }
+    try run("Add RGB preprocessing", sample: "Attach sample photo", shape: "[1, 224, 224, 3]",
+            output: "input · [1, 3, 224, 224] · 602112 bytes")
+    try run("Add speech features", sample: "Attach sample WAV", shape: "[1, 32640]",
+            output: "audio_signal · [1, 80,")
+  }
+
+  @MainActor
   func testStoryInputs() throws {
     let app = XCUIApplication()
     app.launch()

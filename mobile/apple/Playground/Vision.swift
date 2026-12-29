@@ -15,7 +15,7 @@ private enum PhotoError: LocalizedError {
   }
 }
 
-private struct Photo: Transferable {
+struct Photo: Transferable {
   let preview: CGImage
   let rgb: Tensor
 
@@ -60,7 +60,7 @@ private struct Photo: Transferable {
     rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: pixels)
   }
 
-  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (preview: CGImage, labels: String, subject: String) {
+  static func load(_ item: PhotosPickerItem?) async throws -> Photo {
     let photo: Photo
     if let item {
       guard let imported = try await item.loadTransferable(type: Photo.self) else { throw PhotoError.image }
@@ -70,19 +70,30 @@ private struct Photo: Transferable {
       photo = try Photo(url)
     }
     try Task.checkCancellation()
+    return photo
+  }
+
+  func normalized(admission: HostAdmission) async throws -> Tensor {
     guard let graph = Bundle.main.url(forResource: "mobilenet_input.onnx", withExtension: "textproto") else {
       throw LabError("Missing MobileNet preprocessing graph. Reinstall Playground.")
     }
     let prepare = try await Session.load(graph, admission: admission)
     let inputs: [String: Tensor]
     do {
-      inputs = try await prepare.run(["rgb": photo.rgb], outputs: ["input"])
+      inputs = try await prepare.run(["rgb": rgb], outputs: ["input"])
     } catch {
       await prepare.close()
       throw error
     }
     await prepare.close()
     try Task.checkCancellation()
+    guard let input = inputs["input"] else { throw LabError("Missing normalized pixels. Reinstall Playground.") }
+    return input
+  }
+
+  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (preview: CGImage, labels: String, subject: String) {
+    let photo = try await load(item)
+    let inputs = ["input": try await photo.normalized(admission: admission)]
     let session = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
     let output: [String: Tensor]
     do {
