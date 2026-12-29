@@ -245,13 +245,11 @@ impl BoundCall {
     }
 
     fn compute(&mut self) -> Result<()> {
-        self.compute_outputs().map(|_| ())
-    }
-
-    fn compute_outputs(&mut self) -> Result<&[HostOrtValue]> {
+        // Validate descriptors now so later calls can consume them. The
+        // sequence fences and publishes all calls together.
         self.state.compute(&mut self.context)?;
         self.context.device_scratch().require_complete()?;
-        self.context.acquired_device_outputs()
+        self.context.acquired_device_outputs().map(|_| ())
     }
 
     fn publish(self) -> CompletedDeviceDispatch {
@@ -1883,17 +1881,19 @@ pub(super) fn run_inline(
         bound.slots.push(Some(input.0));
     }
     let mut call = prepare_call(shared, contract, bound, &mut outputs, None)?;
-    let written = match call.compute_outputs() {
+    let written = match call
+        .state
+        .compute_fenced(&mut call.context, SubmissionFailure::Quarantine)
+    {
         Ok(written) => written,
-        Err(error) => return Err(reservation.quarantine(call, error)),
+        Err(failure) => return Err(failure.resolve(reservation, call)),
     };
     if let Err(error) =
-        ReadbackPlan::Blocking.readback(&transfer, shared.index, written, &mut readbacks)
+        ReadbackPlan::Blocking.complete(&call.state, Some(&transfer), written, &mut readbacks)
     {
         return Err(reservation.quarantine((call, transfer, readbacks), error));
     }
     resources.transfers.readback.set(Some(transfer));
-    call.state.record_completion();
     drop(call.state);
     let (inputs, outputs) = call.context.into_device_ports();
     for output in outputs {

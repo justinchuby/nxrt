@@ -2082,17 +2082,15 @@ impl PreparedDeviceReplay {
         })();
         let outcome = (|| -> std::result::Result<(), SubmissionFailure> {
             upload?;
-            state.compute_and_flush(&mut context)?;
-            let written = context.acquired_device_outputs().map_err(|error| {
-                // Only these layouts can discard the successor or overwrite
-                // provisional rows after a fenced descriptor rejection.
+            let written = state.compute_fenced(
+                &mut context,
                 if self.mode.is_turn() || append.is_some() {
-                    SubmissionFailure::Retire(error)
+                    SubmissionFailure::Retire
                 } else {
-                    SubmissionFailure::Quarantine(error)
-                }
-            })?;
-            plan.readback(&owner.transfer, shared.index, written, &mut readbacks)?;
+                    SubmissionFailure::Quarantine
+                },
+            )?;
+            plan.complete(state, Some(&owner.transfer), written, &mut readbacks)?;
             Ok(())
         })();
         match outcome {
@@ -2113,7 +2111,6 @@ impl PreparedDeviceReplay {
         for (index, host) in plan.slots(result.len()).zip(readbacks) {
             result[index] = Some(target.finish(host));
         }
-        state.record_completion();
         Ok((
             result,
             ReplayPosition {
