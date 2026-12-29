@@ -4,7 +4,7 @@
 mod grid;
 use crate::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
-    pipeline::PipelineTensors,
+    managed::PreparedWorkflowPackage, pipeline::PipelineTensors,
 };
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_ir::DataType;
@@ -31,14 +31,13 @@ pub struct ApplicationSession {
 }
 
 impl ApplicationSession {
+    /// Open the root workflow. For an initially empty KV history, set
+    /// `EngineConfig::context_limit` if the package does not bound the history.
+    /// Each `run` starts a fresh invocation, including its private state.
     pub fn open(path: &Path, config: EngineConfig) -> Result<Self> {
-        let engine = if !path.is_dir() && nxrt_model_io::PipelineAssets::is_archive_path(path) {
-            // Explicit archives carry a root workflow. The directory loader
-            // would treat a regular file as an imported weight source.
-            let capacity = config.context_limit.unwrap_or(std::num::NonZeroUsize::MIN);
-            Engine::from_workflow_package(path, None, &config, capacity, None)?
-        } else {
-            Engine::from_dir(path, config)?
+        let engine = match PreparedWorkflowPackage::discover(path, None, &config)? {
+            Some(package) => package.into_application_engine()?,
+            None => Engine::from_dir(path, config)?,
         };
         let program = engine
             .metadata()

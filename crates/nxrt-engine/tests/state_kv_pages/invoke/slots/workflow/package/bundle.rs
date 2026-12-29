@@ -332,6 +332,31 @@ pipeline:
 }
 
 #[test]
+fn application_empty_bundle_needs_no_kv_limit() -> anyhow::Result<()> {
+    use nxrt_engine::application::{ApplicationSession, Argument, Inputs};
+    let root = tempfile::tempdir()?;
+    let graph = super::super::super::coordinates::features_graph(false, true)?;
+    fs::write(
+        root.path().join("step.onnx"),
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
+    )?;
+    let mut doc = bundle_document()?;
+    let workflow = &mut doc["pipeline"]["workflow"];
+    workflow["inputs"]["x"]["contract"]["shape"] = json!([3, 2]);
+    workflow["outputs"]["total"]["contract"]["shape"] = json!([3, 2]);
+    workflow["slot_groups"]["history"]["binding"]["slots"]["carry"]["initializer"] = json!("empty");
+    workflow["steps"][0]["inputs"] = json!({"features":"x"});
+    workflow["steps"][0]["outputs"] = json!({"also_visible":"result"});
+    save(root.path(), &doc)?;
+    let mut app = ApplicationSession::open(root.path(), Default::default())?;
+    let frames = [1., 2., 3., 4., 5., 6.];
+    let input = Argument::Tensor(Tensor::from_f32(&[3, 2], &frames)?);
+    let out = app.run(Inputs::from([("x".into(), input)]))?;
+    assert_eq!(out["total"].to_vec_f32(), frames);
+    Ok(())
+}
+
+#[test]
 fn moved_scan_package_starts_from_declared_zeros_and_forks_after_a_chunk() -> anyhow::Result<()> {
     use nxrt_mobius::builder::ScanAxis::Forward;
     let limits = Limits {

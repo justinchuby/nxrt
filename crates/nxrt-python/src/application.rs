@@ -27,10 +27,32 @@ fn worker_error(error: CallError) -> PyErr {
 }
 
 impl ModelPackage {
-    pub(super) fn open(py: Python<'_>, path: std::path::PathBuf) -> PyResult<Self> {
+    pub(super) fn open(
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        limit: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let context_limit = limit
+            .map(|value| {
+                let invalid =
+                    || PyValueError::new_err("context_limit must be a positive integer in KV rows");
+                if value.is_instance_of::<PyBool>() {
+                    return Err(invalid());
+                }
+                value
+                    .extract::<std::num::NonZeroUsize>()
+                    .map_err(|_| invalid())
+            })
+            .transpose()?;
         py.detach(|| {
             let inner = ThreadOwned::new("nxrt-application", move || {
-                ApplicationSession::open(&path, Default::default())
+                ApplicationSession::open(
+                    &path,
+                    nxrt_engine::EngineConfig {
+                        context_limit,
+                        ..Default::default()
+                    },
+                )
             })
             .map_err(|e| match e {
                 SpawnError::Build(e) => PyValueError::new_err(format!("open model package: {e:#}")),

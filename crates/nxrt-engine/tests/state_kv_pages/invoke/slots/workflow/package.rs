@@ -121,6 +121,39 @@ fn inputs(delta: f32) -> anyhow::Result<nxrt_engine::PipelineTensors> {
     Ok(inputs)
 }
 
+#[test]
+fn application_runs_opaque_loop_from_directory_and_archive() -> anyhow::Result<()> {
+    use nxrt_engine::application::{ApplicationSession, Argument, Inputs};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("loop");
+    let mut doc = write_package(&root)?;
+    doc["model"] = json!({"max_sequence_length": 2});
+    save(&root, &doc)?;
+    let archive = tmp.path().join("loop.nxrtpackage");
+    pack(&root, &archive)?;
+    let run = |app: &mut ApplicationSession| -> anyhow::Result<Vec<f32>> {
+        let args = Inputs::from([
+            (
+                "increment".into(),
+                Argument::Tensor(Tensor::from_f32(&[1, 1, 1, 2], &[1., 1.])?),
+            ),
+            (
+                "query".into(),
+                Argument::Tensor(Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?),
+            ),
+        ]);
+        Ok(app.run(args)?["average"].to_vec_f32())
+    };
+    for path in [&archive, &root] {
+        let mut app = ApplicationSession::open(path, Default::default())?;
+        // Zero query averages the two biased rows [5,7] and [6.5,9].
+        for _ in 0..2 {
+            assert_eq!(run(&mut app)?, [5.75, 8., 5.75, 8.]);
+        }
+    }
+    Ok(())
+}
+
 fn with_consumer(root: &Path) -> anyhow::Result<serde_json::Value> {
     let mut doc = write_package(root)?;
     artifact_seed(root, &mut doc)?;

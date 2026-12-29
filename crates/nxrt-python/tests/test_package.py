@@ -129,3 +129,100 @@ def test_tensor_iteration(tmp_path):
     packed = nxrt.load(archive)
     assert packed.describe() == session.describe()
     np.testing.assert_array_equal(packed.run({"start": x})["result"], x + 1.5)
+
+
+def test_opaque_history_limits(tmp_path):
+    domain = "pkg.nxrt.state"
+
+    def history(name):
+        port = onnx.ValueInfoProto(name=name)
+        port.type.opaque_type.domain = domain
+        port.type.opaque_type.name = "KVCache"
+        return port
+
+    rows = {"dtype": "float32", "shape": [1, 1, 2, 1]}
+    row = {"dtype": "float32", "shape": [1, 1, 1, 1]}
+    step = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "KVAppend", ["past", "x", "x"], ["next"], domain=domain
+                ),
+                helper.make_node("KVAttention", ["q", "next"], ["y"], domain=domain),
+            ],
+            "read",
+            [
+                history("past"),
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, rows["shape"]),
+                helper.make_tensor_value_info("q", TensorProto.FLOAT, row["shape"]),
+            ],
+            [
+                history("next"),
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, row["shape"]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", 29), helper.make_opsetid(domain, 2)],
+        ir_version=14,
+    )
+    onnx.save(step, tmp_path / "step.onnx")
+    slot = {
+        "value_type": {"domain": domain, "name": "KVCache"},
+        "initializer": "empty",
+        "bindings": {"read": {"input": "past", "successor": "next"}},
+    }
+    workflow = {
+        "inputs": {
+            name: {
+                "contract": contract,
+                "source": {"kind": "application", "name": name},
+                "role": {"kind": "opaque"},
+            }
+            for name, contract in [("rows", rows), ("query", row)]
+        },
+        "outputs": {
+            "mean": {"contract": row, "role": "tensor", "stage": "pre_adapter"}
+        },
+        "components": {
+            "read": {"implementation": {"kind": "onnx", "artifact": "step.onnx"}}
+        },
+        "slot_groups": {"history": {"binding": {"slots": {"bank": slot}}}},
+        "steps": [
+            {
+                "kind": "invoke",
+                "component": "read",
+                "inputs": {"x": "rows", "q": "query"},
+                "outputs": {"y": "observed"},
+            },
+            {"kind": "emit", "value": "observed", "output": "mean", "mode": "replace"},
+        ],
+    }
+    doc = {"schema_version": "v2", "pipeline": {"workflow": workflow}}
+    metadata = tmp_path / "inference_metadata.json"
+    metadata.write_text(json.dumps(doc))
+    feeds = {
+        "rows": np.array([2, 6], dtype=np.float32).reshape(rows["shape"]),
+        "query": np.zeros(row["shape"], dtype=np.float32),
+    }
+    with pytest.raises(ValueError, match="bank.*context_limit"):
+        nxrt.load(tmp_path)
+    for bad in (True, 0, -1, 1.5):
+        with pytest.raises(ValueError, match="context_limit"):
+            nxrt.load(tmp_path, context_limit=bad)
+    with pytest.raises(ValueError, match="context_limit"):
+        nxrt.load(tmp_path / "step.onnx", context_limit=2)
+
+    app = nxrt.load(tmp_path, context_limit=2)
+    assert set(app.inputs) == set(feeds)
+    np.testing.assert_array_equal(app.run(feeds)["mean"], 4)
+    np.testing.assert_array_equal(app.run(feeds)["mean"], 4)
+
+    archive = tmp_path / "reader.nxrtpackage"
+    for declared, host in [(1, 2), (2, 1)]:
+        doc["model"] = {"max_sequence_length": declared}
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr(metadata.name, json.dumps(doc))
+            z.write(tmp_path / "step.onnx", "step.onnx")
+        # The component always writes two rows. Reject the smaller bound at load.
+        with pytest.raises(ValueError, match=r"KV write.*1\.\.=1 new rows"):
+            nxrt.load(archive, context_limit=host)
+    np.testing.assert_array_equal(nxrt.load(archive).run(feeds)["mean"], 4)
