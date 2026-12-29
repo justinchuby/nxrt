@@ -362,11 +362,14 @@ vector or matrix, and additive ScatterND selects and sums all updates
 per row, including duplicates. The dense selection is limited to
 1,048,576 elements (rows × updates × channels).
 
-For a borrowed immutable FP16 embedding matrix with a private FP32 widening,
+For a borrowed immutable FP32 embedding matrix or an FP16 matrix with a private FP32 widening,
 the host validates signed INT64 vector or matrix indices and stages only the
 selected rows into the input surface. This avoids rounding large token IDs
 and keeps the full table in the checkpoint. Constant position lookups fold
-at specialization. Batched ArgMax followed by GatherND still uses the
+at specialization. Private `Equal → Cast → ArgMax` row selectors compare
+the original signed IDs against a constant before any narrowing. Duplicate
+or missing matches follow the declared first/last tie policy.
+Batched ArgMax followed by GatherND still uses the
 bounded native row domain, tiling wide features without splitting that domain.
 
 Gemm can read an immutable reshaped matrix directly from the checkpoint,

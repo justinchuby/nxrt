@@ -17,11 +17,13 @@ pub(super) enum Transform {
     Coordinates(fourier::Coordinates),
     Indices(usize),
     Embedding {
+        dtype: DataType,
         table: usize,
         rows: usize,
         width: usize,
     },
     RowSelector {
+        target: Option<i64>,
         last: bool,
     },
     Mask(mask::Visibility),
@@ -1328,16 +1330,7 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         .iter()
         .filter_map(|&id| mask::Visibility::detect(g, g.node(id), &mut captured))
         .collect::<HashMap<_, _>>();
-    let indices = g
-        .inputs()
-        .iter()
-        .filter_map(|&id| {
-            movement::index_rows(g, id)
-                .map(Transform::Indices)
-                .or_else(|| movement::embedding_feed(g, id))
-                .map(|t| (id, t))
-        })
-        .collect::<HashMap<_, _>>();
+    let mut selector_values = HashSet::new();
     let selectors = order
         .iter()
         .filter_map(|&id| {
@@ -1345,10 +1338,27 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             if n.op_type != "ArgMax" {
                 return None;
             }
-            let spec = movement::row_selector(g, n)?;
+            let spec = if let Some((slot, batch, last)) = movement::row_selector(g, n) {
+                (slot, batch, last, None)
+            } else {
+                let (slot, batch, last, target) =
+                    movement::matching_selector(g, n, &mut selector_values)?;
+                (slot, batch, last, Some(target))
+            };
             Some((n.outputs()[0]?, spec))
         })
         .collect::<HashMap<_, _>>();
+    let indices = g
+        .inputs()
+        .iter()
+        .filter_map(|&id| {
+            movement::index_rows(g, id)
+                .map(Transform::Indices)
+                .or_else(|| movement::embedding_feed(g, id, &selector_values))
+                .map(|t| (id, t))
+        })
+        .collect::<HashMap<_, _>>();
+    captured.extend(selector_values);
     let offsets = order
         .iter()
         .filter_map(|&id| mask::Offsets::detect(g, g.node(id), &mut captured))
@@ -1427,7 +1437,11 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
-        if masks.contains_key(&out) || offsets.contains_key(&out) || converted.contains_key(&out) {
+        if selectors.contains_key(&out)
+            || masks.contains_key(&out)
+            || offsets.contains_key(&out)
+            || converted.contains_key(&out)
+        {
             // Only the transformed branch skips the original feed.
             continue;
         }
@@ -1616,9 +1630,9 @@ fn build_source(g: &Source) -> Result<lower::Plan> {
             );
             continue;
         }
-        if let Some(&(slot, batch, last)) = selectors.get(&out) {
+        if let Some(&(slot, batch, last, target)) = selectors.get(&out) {
             let port = c.b.placeholder([batch], ane::DataType::UInt16)?;
-            inputs.insert(port, (slot, Some(Transform::RowSelector { last })));
+            inputs.insert(port, (slot, Some(Transform::RowSelector { last, target })));
             c.values.insert(out, port);
             continue;
         }
