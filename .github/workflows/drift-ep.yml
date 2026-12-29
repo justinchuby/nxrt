@@ -222,6 +222,7 @@ jobs:
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift.dylib"
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact \
             drift::graph::half_attention::tests::metal_direct_half_attention \
+            drift::graph::half_attention::tests::metal_wide_prefill_matches_two_value_stripes \
             drift::graph::half_projection::tests::metal_direct_half_projection \
             drift::graph::math29::tests::metal_math29 \
             drift::graph::math29::tests::metal_math29_half \
