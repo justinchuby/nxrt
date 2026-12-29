@@ -220,8 +220,10 @@ Use `import_token_pipeline` for packages without tokenizer assets.
 
 `import_token_pipeline(root, admission, options)` assembles a portable model
 with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
-VAE and RGB normalization. The SD reference profile accepts an unclipped
-epsilon DDIM or skipped-PRK PNDM scheduler. SD and SDXL accept F16,
+VAE and RGB normalization. Unclipped DDIM and discrete Euler support both
+`epsilon` and `v_prediction`. The sampling graph folds velocity conversion
+into the state and prediction gains before the denoising loop. Skipped-PRK
+PNDM requires `epsilon`. SD and SDXL accept F16,
 BF16 and F32 checkpoints for the UNet and VAE. Scheduler state and
 normalized RGB stay in FP32. Boundary casts adapt activations to the
 component arithmetic, including the VAE upcast policy. Original weight
@@ -578,8 +580,8 @@ width. Image encoding, the sampler and video decoding are separate stages.
 ## Unconditional pixel diffusion
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local
-`DDIMPipeline` with `UNet2DModel` and an unclipped epsilon
-`DDIMScheduler` with leading, trailing or linspace spacing. Supply a UINT64 `seed` or standard normal FP32 `noise`
+`DDIMPipeline` with `UNet2DModel` and an unclipped
+`DDIMScheduler` with `epsilon` or `v_prediction` and leading, trailing or linspace spacing. Supply a UINT64 `seed` or standard normal FP32 `noise`
 in [batch,3,height,width]. Read FP32 `image` in [0,1] with the same shape.
 Optional INT64 controls `batch`, `height` and `width` override the export
 defaults for a seeded request. Explicit noise determines omitted extents
