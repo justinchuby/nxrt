@@ -1,0 +1,41 @@
+package ai.nxrt.playground
+
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+
+class PlaygroundTest {
+    @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
+
+    private fun waitForText(text: String, timeout: Long = 10000) {
+        ui.waitUntil(timeout) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun bundledGraph() {
+        ui.onNodeWithText("Tensor Lab").performClick()
+        waitForText("Output Y\n0.0    0.0    2.0    3.0")
+    }
+
+    @Test fun downloadAndRecognize() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        val download = "Download from Hugging Face"
+        waitForText(download)
+        ui.onNodeWithText(download).performScrollTo().performClick()
+        waitForText("Recognize", 45000)
+        repeat(2) { pass ->
+            if (pass != 0) ui.activityRule.scenario.recreate()
+            waitForText("Recognize")
+            ui.onNodeWithContentDescription("Handwriting area").performScrollTo().performTouchInput {
+                swipe(Offset(width * 0.515f, height * 0.16f), Offset(width * 0.515f, height * 0.84f))
+            }
+            ui.onNodeWithText("Recognize").performScrollTo().performClick()
+            waitForText("Prediction  1")
+        }
+        ui.onNodeWithText("Delete model").performScrollTo().performClick()
+        waitForText(download)
+    }
+}

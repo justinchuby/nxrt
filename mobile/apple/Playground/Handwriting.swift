@@ -28,6 +28,7 @@ struct Handwriting: View {
             if ready {
               if let prediction {
                 Text("Prediction  \(prediction)").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                  .accessibilityIdentifier("prediction")
               }
               HStack {
                 Button("Clear") { reset() }.buttonStyle(.bordered)
@@ -116,7 +117,9 @@ struct Handwriting: View {
       }
       .background(.black, in: RoundedRectangle(cornerRadius: 14))
       .contentShape(Rectangle())
+      .accessibilityElement(children: .ignore)
       .accessibilityLabel("Handwriting area")
+      .accessibilityIdentifier("digitCanvas")
       .gesture(DragGesture(minimumDistance: 0).onChanged { value in
         let scale = 28 / max(proxy.size.width, 1)
         let point = CGPoint(x: value.location.x * scale, y: value.location.y * scale)

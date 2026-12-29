@@ -15,7 +15,7 @@
             productRefGroup = 100000000000000000000004;
             projectDirPath = "";
             projectRoot = "";
-            targets = (100000000000000000000005,);
+            targets = (100000000000000000000005, 200000000000000000000001,);
         };
         100000000000000000000002 = {
             isa = XCConfigurationList;
@@ -25,12 +25,12 @@
         };
         100000000000000000000003 = {
             isa = PBXGroup;
-            children = (100000000000000000000011, 100000000000000000000035, 100000000000000000000015, 100000000000000000000012, 100000000000000000000031, 100000000000000000000004,);
+            children = (200000000000000000000002, 100000000000000000000011, 100000000000000000000035, 100000000000000000000015, 100000000000000000000012, 100000000000000000000031, 100000000000000000000004,);
             sourceTree = "<group>";
         };
         100000000000000000000004 = {
             isa = PBXGroup;
-            children = (100000000000000000000013,);
+            children = (100000000000000000000013, 200000000000000000000003,);
             name = Products;
             sourceTree = "<group>";
         };
@@ -101,6 +101,40 @@
         100000000000000000000020 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000016, 100000000000000000000036,); runOnlyForDeploymentPostprocessing = 0; };
         100000000000000000000021 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000018, 100000000000000000000034,); runOnlyForDeploymentPostprocessing = 0; };
         100000000000000000000022 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000017, 100000000000000000000033,); runOnlyForDeploymentPostprocessing = 0; };
+
+        200000000000000000000001 = {
+            isa = PBXNativeTarget;
+            name = PlaygroundUITests;
+            productName = PlaygroundUITests;
+            productReference = 200000000000000000000003;
+            productType = "com.apple.product-type.bundle.ui-testing";
+            buildConfigurationList = 200000000000000000000004;
+            buildPhases = (200000000000000000000005,);
+            buildRules = ();
+            dependencies = (200000000000000000000006,);
+        };
+        200000000000000000000002 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaygroundUITests.swift; sourceTree = "<group>"; };
+        200000000000000000000003 = { isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = PlaygroundUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+        200000000000000000000004 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (200000000000000000000007, 200000000000000000000008,);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        200000000000000000000005 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (200000000000000000000009,); runOnlyForDeploymentPostprocessing = 0; };
+        200000000000000000000006 = { isa = PBXTargetDependency; target = 100000000000000000000005; targetProxy = 200000000000000000000010; };
+        200000000000000000000007 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = PlaygroundUITests; PRODUCT_BUNDLE_IDENTIFIER = ai.nxrt.playground.uitests; TEST_TARGET_NAME = Playground; };
+            name = Debug;
+        };
+        200000000000000000000008 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = PlaygroundUITests; PRODUCT_BUNDLE_IDENTIFIER = ai.nxrt.playground.uitests; TEST_TARGET_NAME = Playground; };
+            name = Release;
+        };
+        200000000000000000000009 = { isa = PBXBuildFile; fileRef = 200000000000000000000002; };
+        200000000000000000000010 = { isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 100000000000000000000005; remoteInfo = Playground; };
     };
     rootObject = 100000000000000000000001;
 }
