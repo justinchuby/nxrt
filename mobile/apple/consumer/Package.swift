@@ -10,6 +10,7 @@ let package = Package(
       name: "Check",
       dependencies: [
         .product(name: "NXRT", package: "apple"),
+        .product(name: "NXRTText", package: "apple"),
         .product(name: "NXRTHub", package: "apple"),
       ])
   ]

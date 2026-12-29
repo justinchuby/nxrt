@@ -67,6 +67,23 @@ This initial CPU example covers local numeric ONNX inference. Hub downloads, man
 `.nxrtpackage` workflows, generation, accelerator selection and remote binary distribution
 are separate milestones. Only run trusted local models.
 
+## Local tokenization
+
+Link the optional `NXRTText` product and pass size-limited, trusted Hugging
+Face tokenizer.json bytes. Load and reuse the tokenizer off the UI thread.
+This works without Hub. Pass the model's special-token policy explicitly.
+
+```swift
+import NXRTText
+
+let tokenizer = try Tokenizer(json: json)
+let ids = try tokenizer.encode("Once upon a time", addSpecialTokens: false)
+let text = try tokenizer.decode(ids, skipSpecialTokens: false)
+```
+
+IDs are Int64. Decode the accumulated sequence when a single token can end
+inside a UTF-8 character. The tokenizer handle is released on deinitialization.
+
 ## Optional public Hub files
 
 Link the NXRTHub product for explicit downloads. The base NXRT Swift module

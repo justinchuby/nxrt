@@ -1,6 +1,7 @@
 import Foundation
 import NXRT
 import NXRTHub
+import NXRTText
 
 let arguments = CommandLine.arguments
 precondition(arguments.count == 4, "Provide SDK version, model file and pinned Hub descriptor")
@@ -22,7 +23,12 @@ precondition(stats.successfulRuns == 2)
 let descriptor = try Data(contentsOf: URL(fileURLWithPath: arguments[3]))
 let pin = try HubArtifact(descriptor: descriptor, maxBytes: 1_000_000)
 precondition(pin.url.host == "huggingface.co", "Hub SDK failed to restore the pin")
-print("NXRT \(Session.runtimeVersion) standalone SwiftPM inference and Hub checks passed")
+let json = #"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"hi":1},"unk_token":"[UNK]"}}"#
+let tokenizer = try Tokenizer(json: Data(json.utf8))
+let ids = try tokenizer.encode("hi")
+let text = try tokenizer.decode(ids)
+precondition(ids == [1] && text == "hi")
+print("NXRT \(Session.runtimeVersion) standalone SwiftPM inference, Text and Hub checks passed")
 
 let history = file.deletingLastPathComponent().appendingPathComponent("history.onnx.textproto")
 let owner = try StateOwner(.kvCache(capacity: 2))

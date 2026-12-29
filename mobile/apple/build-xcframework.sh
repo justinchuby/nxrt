@@ -9,11 +9,12 @@ target_dir="$(cd "$target_dir" && pwd)"
 work="$(mktemp -d "$root/mobile/apple/Artifacts/build.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/Headers"
-cp crates/nxrt-capi/include/nxrt{,_hub}.h "$work/Headers/"
+cp crates/nxrt-capi/include/nxrt{,_hub,_text}.h "$work/Headers/"
 cat > "$work/Headers/module.modulemap" <<'MAP'
 module CNXRT {
     header "nxrt.h"
     header "nxrt_hub.h"
+    header "nxrt_text.h"
     export *
 }
 MAP
@@ -30,7 +31,7 @@ case "${1:-}" in
 esac
 args=()
 for target in aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim; do
-    cargo rustc "${cargo_args[@]}" -p nxrt-capi --features hub --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
+    cargo rustc "${cargo_args[@]}" -p nxrt-capi --features hub,text --lib --crate-type staticlib --target "$target" --target-dir "$target_dir"
     args+=(-library "$target_dir/$target/$profile/libnxrt_capi.a" -headers "$work/Headers")
 done
 xcodebuild -create-xcframework "${args[@]}" -output "$work/CNXRT.xcframework"

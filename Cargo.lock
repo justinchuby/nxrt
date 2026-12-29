@@ -2669,6 +2669,7 @@ dependencies = [
  "nxrt-loader",
  "nxrt-session",
  "prost",
+ "tokenizers 1.0.1",
 ]
 
 [[package]]

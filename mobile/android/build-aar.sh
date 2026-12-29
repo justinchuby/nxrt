@@ -18,5 +18,5 @@ export CXX_aarch64_linux_android="$tools/aarch64-linux-android26-clang++"
 export AR_aarch64_linux_android="$tools/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 cargo rustc --locked --target aarch64-linux-android --target-dir target \
-    --release -p nxrt-capi --features hub --lib --crate-type staticlib
+    --release -p nxrt-capi --features hub,text --lib --crate-type staticlib
 gradle -p mobile/android :assembleRelease "$@"

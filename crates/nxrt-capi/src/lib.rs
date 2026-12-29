@@ -41,6 +41,8 @@ pub mod hub;
 pub mod placement;
 pub mod ports;
 pub mod state;
+#[cfg(feature = "text")]
+pub mod text;
 
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
 

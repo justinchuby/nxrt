@@ -40,7 +40,7 @@ runtime availability and actual execution.
 The Rust exports, `repr(C)` types and their safety documentation in
 `crates/nxrt-capi/src` define the standalone C API. Edit them there.
 The generator uses the cbindgen version in Cargo.lock and the public names in
-[the binding configuration](../../crates/nxrt-capi/cbindgen.toml). The two
+[the binding configuration](../../crates/nxrt-capi/cbindgen.toml). The three
 headers stay in Git so app builds need no generator.
 
 From the repository root with Python 3.11 or later, run
@@ -51,16 +51,27 @@ python3 scripts/generate_capi.py
 python3 scripts/generate_capi.py --check --verify-exports
 ```
 
-Commit both headers with any ABI changes. `--check` compares bytes without
+Commit all headers with any ABI changes. `--check` compares bytes without
 writing. `--verify-exports` additionally builds host shared libraries on
 Linux or macOS and uses `nm` to compare the exported `nxrt_*` names to the
-core and Hub declarations. CI also compiles the headers as C11 and C++17.
+Core, Hub, Text and combined declarations. CI also compiles the headers as C11 and C++17.
 These checks enforce agreement at one revision. Review compatibility with
 older client binaries separately.
 
 For Hub support build with `--features hub` and include
 [`nxrt_hub.h`](../../crates/nxrt-capi/include/nxrt_hub.h), which includes
 the core declarations. The core header alone exposes no Hub calls.
+
+## Local tokenizers
+
+Enable `--features text` independently of Hub and include
+[`nxrt_text.h`](../../crates/nxrt-capi/include/nxrt_text.h). Pass trusted, size-limited
+Hugging Face tokenizer.json bytes to `nxrt_tokenizer_create`. Encode one UTF-8
+string to rank-one INT64 IDs or decode IDs to rank-one UINT8 UTF-8 bytes.
+Use `nxrt_get_tensor_data` with its returned byte count, including embedded NULs.
+Release every result with `nxrt_release_value` and the handle with
+`nxrt_tokenizer_release`. Model input shapes, special tokens and stopping rules
+belong to the caller.
 
 ## Explicit state
 
