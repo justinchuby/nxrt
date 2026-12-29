@@ -46,7 +46,6 @@ pub struct WorkflowExecutionPlan<'a> {
     pub(super) private_host_workspace: bool,
     pub(super) generation_output: Option<GenerationTokenOutput>,
     pub(super) values: PipelineTensors,
-    pub(super) input_aliases: HashMap<String, String>,
     pub(super) initial_symbols: HashMap<String, i64>,
     pub(super) dynamic_symbols: std::collections::HashSet<String>,
     pub(super) request_count: usize,

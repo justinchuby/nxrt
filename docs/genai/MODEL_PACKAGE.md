@@ -346,8 +346,19 @@ bytes but each counts toward the total because it can become writable.
 Each turn receives a private tensor. Existing state reuse and publication
 rules decide when a carry consumes its initializer.
 
-Omit the input from requests unless the workflow explicitly sets
-`externally_suppliable: true`. A replacement is local to that request.
+By default the caller cannot replace this tensor. To allow substitutions,
+add `externally_suppliable: true` alongside `required: true` under `seed`.
+The package must still include a valid asset. The application interface
+then lists `seed` as **optional** because the package supplies its value
+when omitted. Pass a tensor with the declared dtype and shape under the
+workflow input key. See the [Python example](../../crates/nxrt-python/README.md#replace-a-packaged-tensor-for-one-call).
+
+An `ApplicationSession::run` replacement lasts one call. In Rust,
+`WorkflowExecutionPlan::set_input` replaces the input on that prepared
+plan until the next update or plan drop. A rejected update leaves the
+previous value usable. The [prepared plan test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+exercises both permissions with a tensor carry and two opaque histories.
+
 An artifact supplies tensor data only. A required opaque slot still takes
 a live value from the caller. Use `ManagedWorkflow::open_package` to resolve
 assets. The in-memory API has no implicit filesystem access.

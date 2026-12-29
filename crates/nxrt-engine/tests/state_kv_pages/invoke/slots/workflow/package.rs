@@ -859,6 +859,63 @@ fn compare_packaged_calls(zip: bool, fixture: Fixture) -> anyhow::Result<()> {
 }
 
 #[test]
+fn prepared_aliases_preserve_package_seed_authority() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("loop");
+    let mut doc = write_package(&root)?;
+    let input = &mut doc["pipeline"]["workflow"]["inputs"]["increment"];
+    input["source"]["name"] = json!("delta");
+    let row = |x| Value::from_slice_f32(&[x; 2], &[1, 1, 1, 2]);
+    for allowed in [false, true] {
+        doc["pipeline"]["workflow"]["inputs"]["seed"]["externally_suppliable"] = json!(allowed);
+        artifact_seed(&root, &mut doc)?;
+        let mut engine = nxrt_engine::Engine::from_workflow_package(
+            &root,
+            None,
+            &Default::default(),
+            2.try_into()?,
+            None,
+        )?;
+        let mut call = request(1.)?;
+        call.inputs.remove("seed");
+        call.inputs.remove("increment");
+        let mut plan = engine.prepare_pipeline(call.with_input("delta", row(1.)?))?;
+        assert_eq!(
+            plan.execute()?["average"].to_vec_f32()?,
+            [5.75, 8., 5.75, 8.]
+        );
+        plan.set_input("delta", row(3.)?)?;
+        assert_eq!(
+            plan.execute()?["average"].to_vec_f32()?,
+            [8.75, 11., 8.75, 11.]
+        );
+        let update = plan.set_input("seed", row(0.)?);
+        let expected = if allowed {
+            update?;
+            [5.75, 7., 5.75, 7.]
+        } else {
+            assert!(
+                update
+                    .unwrap_err()
+                    .to_string()
+                    .contains("externally_suppliable")
+            );
+            [8.75, 11., 8.75, 11.]
+        };
+        assert!(plan.set_input("missing", row(0.)?).is_err());
+        assert_eq!(plan.execute()?["average"].to_vec_f32()?, expected);
+        plan.set_input("increment", row(1.)?)?;
+        let expected = if allowed {
+            [2.75, 4., 2.75, 4.]
+        } else {
+            [5.75, 8., 5.75, 8.]
+        };
+        assert_eq!(plan.execute()?["average"].to_vec_f32()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn supplied_artifact_seed_is_private_to_the_authorized_turn() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("model");

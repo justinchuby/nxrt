@@ -8,6 +8,7 @@ use crate::state_plan::{ResolvedStatePlan, StateCarrySourceKind, resolve_with_sl
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledWorkflow {
+    input_aliases: BTreeMap<String, String>,
     initial_effects: BTreeMap<String, String>,
     graph: WorkflowNode,
     state_plan: ResolvedStatePlan,
@@ -15,6 +16,12 @@ pub struct CompiledWorkflow {
 }
 
 impl CompiledWorkflow {
+    /// Resolve a public alias. Unaliased names pass through for lookup in
+    /// the workflow's own declarations, which reject unknown keys.
+    pub fn input_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.input_aliases.get(name).map_or(name, String::as_str)
+    }
+
     /// Initial effect tokens seeded for every effect domain referenced by the workflow.
     #[must_use]
     pub fn initial_effects(&self) -> &BTreeMap<String, String> {
@@ -41,6 +48,7 @@ impl CompiledWorkflow {
 }
 
 pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflow, String> {
+    let input_aliases = crate::application::input_aliases(view.program)?;
     let resolved = view.resolved_program();
     let workflow = &resolved;
     let state_plan = resolve_with_slots(workflow, view.resolve_slots()?);
@@ -84,6 +92,7 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
     let mut effects = initial_effects.clone();
     let graph = compiler.lower_sequence(&workflow.steps, &mut effects)?;
     Ok(CompiledWorkflow {
+        input_aliases,
         initial_effects,
         graph,
         session_state: crate::session_state::classify_resolved(&state_plan),

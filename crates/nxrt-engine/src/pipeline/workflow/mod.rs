@@ -802,22 +802,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 );
             }
         }
-        let input_aliases = workflow
-            .inputs
-            .iter()
-            .filter_map(|(name, input)| match &input.source {
-                WorkflowInputSource::Application { name: alias } => {
-                    Some((alias.clone(), name.clone()))
-                }
-                _ => None,
-            })
-            .chain(
-                workflow
-                    .inputs
-                    .keys()
-                    .map(|name| (name.clone(), name.clone())),
-            )
-            .collect();
         let session_turn_version = session_id
             .as_deref()
             .map(|session| engine.bind_session_turn_version(session))
@@ -829,7 +813,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 == nxrt_metadata::WorkflowStoragePolicy::PrivateHost,
             generation_output: None,
             values,
-            input_aliases,
             initial_symbols,
             dynamic_symbols,
             request_count,
@@ -843,17 +826,12 @@ impl<'a> WorkflowExecutionPlan<'a> {
 
     /// Replace a prepared package/application input without rebuilding the plan.
     pub fn set_input(&mut self, name: &str, value: Value) -> anyhow::Result<()> {
-        let package_name = self
-            .input_aliases
-            .get(name)
-            .with_context(|| format!("workflow execution plan has no input '{name}'"))?;
-        let input = self
-            .engine
-            .plan
+        let plan = &self.engine.plan;
+        let (package_name, input) = plan
             .workflow
             .inputs
-            .get(package_name)
-            .with_context(|| format!("workflow package input '{package_name}' is undeclared"))?;
+            .get_key_value(plan.compiled_workflow.input_name(name))
+            .with_context(|| format!("workflow execution plan has no input '{name}'"))?;
         check_artifact_override(package_name, input)?;
         let mut symbols = self.initial_symbols.clone();
         validate_workflow_value(

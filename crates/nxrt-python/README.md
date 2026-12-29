@@ -337,6 +337,28 @@ its use, bounds and omission rules. Inspect `model.describe()` for alternate
 input groups and preprocessing geometry. See the [grid example](../../examples/weathernext2/)
 for an iterative program that publishes selected physical fields.
 
+### Replace a packaged tensor for one call
+
+A package can ship a tensor such as an initial accumulator. If the author
+[permits substitution](../../docs/genai/MODEL_PACKAGE.md#tensor-input-assets),
+`model.inputs` lists it under its workflow key with `required=False` and
+`source["kind"] == "artifact"`. Pass the tensor itself. The package
+resolves the file internally. Private assets stay out of the dictionary.
+
+The [loop test](tests/test_package.py) starts at `[1, 2]` and adds 0.5
+three times. An override changes only the middle call.
+
+```python
+import numpy as np
+import nxrt
+
+model = nxrt.load("loop.nxrtpackage")
+print(model.run({})["result"])  # [2.5 3.5]
+seed = np.array([8, 9], dtype=np.float32)
+print(model.run({"initial": seed, "cycles": 1})["result"])  # [8.5 9.5]
+print(model.run({})["result"])  # [2.5 3.5]
+```
+
 ### Run a workflow with private KV history
 
 For a package with `slot_groups`, pass only the public application inputs.

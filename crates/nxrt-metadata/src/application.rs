@@ -132,6 +132,9 @@ pub enum Input {
     Tensor {
         #[serde(flatten)]
         port: Port,
+        /// The declared source. An exposed artifact is a request-local
+        /// override, so its bytes stay with the package when omitted.
+        source: WorkflowInputSource,
         required: bool,
         default: Option<LiteralValue>,
         role: SemanticInputRole,
@@ -158,6 +161,32 @@ pub enum Input {
     },
 }
 
+// Initial binding accepts both package keys and application names. Validate
+// the shared namespace before either binding or updating a prepared request.
+// Identity mappings need no storage.
+pub(crate) fn input_aliases(w: &WorkflowSpec) -> Result<BTreeMap<String, String>, String> {
+    let mut aliases = BTreeMap::new();
+    for (key, input) in &w.inputs {
+        let WorkflowInputSource::Application { name } = &input.source else {
+            continue;
+        };
+        if name == key {
+            continue;
+        }
+        if w.inputs.contains_key(name) {
+            return Err(format!(
+                "application input {name:?} for {key:?} shadows another workflow input, choose a distinct source.name"
+            ));
+        }
+        if let Some(other) = aliases.insert(name.clone(), key.clone()) {
+            return Err(format!(
+                "duplicate application input {name:?} for {other:?} and {key:?}, choose distinct source names"
+            ));
+        }
+    }
+    Ok(aliases)
+}
+
 impl ApplicationIo {
     /// Ordinary workflows already have input contracts, including controls
     /// read inside Loop. Keep these declarations authoritative.
@@ -167,9 +196,14 @@ impl ApplicationIo {
             shape: c.shape.clone(),
         };
         let mut inputs = BTreeMap::new();
-        for i in w.inputs.values() {
-            let WorkflowInputSource::Application { name } = &i.source else {
-                continue;
+        input_aliases(w)?;
+        for (key, i) in &w.inputs {
+            let (name, required) = match &i.source {
+                WorkflowInputSource::Application { name } => {
+                    (name, i.required && i.default.is_none())
+                }
+                WorkflowInputSource::Artifact { .. } if i.externally_suppliable => (key, false),
+                _ => continue,
             };
             let minimum = matches!(
                 i.role,
@@ -181,16 +215,13 @@ impl ApplicationIo {
             .then_some(1);
             let input = Input::Tensor {
                 port: port(&i.contract),
-                required: i.required && i.default.is_none(),
+                source: i.source.clone(),
+                required,
                 default: i.default.clone(),
                 role: i.role.clone(),
                 minimum,
             };
-            if inputs.insert(name.clone(), input).is_some() {
-                return Err(format!(
-                    "duplicate application input {name:?}, declare a single source"
-                ));
-            }
+            inputs.insert(name.clone(), input);
         }
         Ok(Self {
             inputs,
