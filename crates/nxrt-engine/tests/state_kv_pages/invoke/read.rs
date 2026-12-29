@@ -344,3 +344,156 @@ fn unused_read_exports_neither_field() -> anyhow::Result<()> {
     assert_eq!(counts.calls(), (1, 0, 0));
     Ok(())
 }
+
+fn descriptor_graph(return_keys: bool) -> anyhow::Result<Graph> {
+    use nxrt_ir::Attribute::Int;
+
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 0,
+    });
+    let history = g.kv_state_input("kv_tensor_0")?;
+    let [k, v] = history.read(&mut g.ops())?;
+    if return_keys {
+        g.output("old_k", &k)?;
+    }
+    // Equivalent slices and a name collision exercise private feed sharing.
+    for (name, start, end) in [("length", -2, -1), ("kv_descriptor_0", 2, 3)] {
+        let len = g.ops().onnx(
+            "Shape",
+            &[(&k).into()],
+            &[("start", Int(start)), ("end", Int(end))],
+        )?;
+        g.output(name, &len)?;
+    }
+    let shape = g.ops().unary("Shape", &v)?;
+    let size = g.ops().unary("Size", &v)?;
+    g.output("value_shape", &shape)?;
+    g.output("elements", &size)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    Ok(nxrt_loader::load_model_ir_bytes(
+        &bytes,
+        &Default::default(),
+    )?)
+}
+
+#[test]
+fn descriptor_queries_follow_the_bound_history_without_export_at_32k() -> anyhow::Result<()> {
+    const N: usize = 32 * 1024;
+    let pages = bounded_pages(
+        128,
+        N / 128 + 1,
+        nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3),
+    )?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(N.try_into()?, counts.observe(pages));
+    let graph = descriptor_graph(false)?;
+    let mut s = session(graph, cpu()?, &owner)?;
+    // Equal slices share one Int64. Full value shape and Size add five.
+    let (allocator, _, memory) = staging_allocator(48)?;
+    s.set_state_allocator(allocator);
+    for length in [0, N, 3] {
+        let history = s.initial(
+            "kv_tensor_0",
+            [
+                Tensor::zeros(DataType::Float32, vec![1, 2, length, 2])?,
+                Tensor::zeros(DataType::Float32, vec![1, 2, length, 3])?,
+            ],
+        )?;
+        let n = length as i64;
+        let out = s.invoke(&[], &[("kv_tensor_0", &history)])?;
+        for name in ["length", "kv_descriptor_0"] {
+            assert_eq!(out.tensor(name)?.to_vec_i64(), [n]);
+        }
+        assert_eq!(out.tensor("value_shape")?.to_vec_i64(), [1, 2, n, 3]);
+        assert!(out.tensor("elements")?.shape.is_empty());
+        assert_eq!(out.tensor("elements")?.to_vec_i64(), [6 * n]);
+        drop(out);
+        memory.trim_idle(u64::MAX)?;
+    }
+    assert_eq!(counts.calls().1, 0);
+    assert_eq!(counts.exported_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn descriptor_queries_keep_live_keys_and_skip_values() -> anyhow::Result<()> {
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(
+        8.try_into()?,
+        counts.observe(limited_pool(
+            4,
+            nxrt_kv::LayerTensorConfig::with_widths(1, 2, 3),
+        )?),
+    );
+    let mut s = session(descriptor_graph(true)?, cpu()?, &owner)?;
+    let keys = [1., 2., 3., 4., 5., 6.];
+    let prior = s.initial(
+        "kv_tensor_0",
+        [
+            Tensor::from_f32(&[1, 1, 3, 2], &keys)?,
+            Tensor::zeros(DataType::Float32, vec![1, 1, 3, 3])?,
+        ],
+    )?;
+    let out = s.invoke(&[], &[("kv_tensor_0", &prior)])?;
+    assert_eq!(out.tensor("old_k")?.to_vec_f32(), keys);
+    assert_eq!(out.tensor("length")?.to_vec_i64(), [3]);
+    assert_eq!(out.tensor("value_shape")?.to_vec_i64(), [1, 1, 3, 3]);
+    assert_eq!(out.tensor("elements")?.to_vec_i64(), [9]);
+    assert_eq!(counts.calls().1, 1);
+    assert_eq!(counts.exported_bytes(), 24);
+    Ok(())
+}
+
+#[test]
+fn descriptor_feeds_match_portable_onnx_and_retry_a_denied_budget() -> anyhow::Result<()> {
+    use nxrt_ir::{
+        Node, NodeId,
+        state::{NativeKvInput, lower_kv},
+        static_shape,
+    };
+    let mut graph = descriptor_graph(false)?;
+    let length = graph.outputs()[0];
+    let elements = graph.outputs()[3];
+    let sum = graph.create_named_value("sum", DataType::Int64, static_shape([1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(length), Some(elements)],
+        vec![sum],
+    ));
+    // Both metadata results feed ordinary graph code. Neither is a public result.
+    graph.set_outputs(vec![sum]);
+    let input = graph.inputs()[0];
+    let capacity = 8.try_into()?;
+    let flat = lower_kv(graph.clone(), &[NativeKvInput { input, capacity }])
+        .map_err(anyhow::Error::msg)?;
+    let [k, v] = flat.ports[&input].map(|id| flat.graph.value(id).name.clone().unwrap());
+    let mut reference = InferenceSession::from_graph(flat.graph)?;
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(
+        capacity,
+        counts.observe(limited_pool(
+            4,
+            nxrt_kv::LayerTensorConfig::with_widths(1, 2, 3),
+        )?),
+    );
+    let mut s = session(graph, cpu()?, &owner)?;
+    let keys = Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?;
+    let values = Tensor::zeros(DataType::Float32, vec![1, 1, 3, 3])?;
+    let oracle = reference.run(&[(&k, &keys), (&v, &values)])?;
+    let history = s.initial("kv_tensor_0", [keys, values])?;
+    let inputs = [("kv_tensor_0", &history)];
+    let (small, books, memory) = staging_allocator(7)?;
+    s.set_state_allocator(small);
+    assert!(s.invoke(&[], &inputs).is_err());
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(books.used(Tier::Host), 0);
+    let (enough, _, _) = staging_allocator(48)?;
+    s.set_state_allocator(enough);
+    let out = s.invoke(&[], &inputs)?;
+    assert_eq!(oracle[0].to_vec_i64(), [12]);
+    assert_eq!(out.tensor("sum")?.to_vec_i64(), oracle[0].to_vec_i64());
+    assert_eq!(counts.calls().1, 0);
+    Ok(())
+}

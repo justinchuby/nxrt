@@ -9,6 +9,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | --- | --- |
 | No model yet | [Run a streaming sum](#run-a-streaming-sum) from graph construction to a committed branch |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
+| A graph that needs only the logical length or element count | [Query history length without reading the rows](#query-history-length-without-reading-the-rows) |
 | A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
@@ -239,6 +240,73 @@ for dense, paged and contiguous histories, shared inputs and failed exports.
 
 ```sh
 bazelisk test //:nxrt-engine-test-state_kv_pages --test_arg=invoke::read::
+```
+
+### Query history length without reading the rows
+
+If only your Rust application needs the length, use
+`let rows = state.history()?.length;` on the bound `StateValue`. This reads
+no payload. Avoid exporting K and V just to inspect their dimensions.
+
+To compute positions or construct a mask, the graph may only need the
+length of a history. Apply standard ONNX `Shape` to the K or V returned by
+`KVRead`. Both have layout `[batch, heads, length, width]`. Slice axis 2 to
+get one INT64, or call `Size` to get a scalar count of **elements**.
+
+The following CPU example starts with two rows. Run the code inside
+a function returning `anyhow::Result<()>`.
+
+```rust
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::Attribute::Int;
+use nxrt_mobius::builder::{GraphBuilder, Limits};
+use nxrt_session::{ExecutionProviderOrder, Tensor, state::{InvocationSession, KvOwner}};
+use std::sync::Arc;
+
+let mut g = GraphBuilder::new(Limits { max_nodes: 8, max_inline_bytes: 0 });
+let history = g.kv_state_input("history")?;
+let [keys, values] = history.read(&mut g.ops())?;
+let length = g.ops().onnx(
+    "Shape", &[(&keys).into()], &[("start", Int(2)), ("end", Int(3))],
+)?;
+let elements = g.ops().unary("Size", &values)?;
+g.output("length", &length)?;
+g.output("elements", &elements)?;
+let graph = g.finish()?;
+
+let providers = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?));
+let owner = KvOwner::dense(32.try_into()?);
+let weights = Arc::new(nxrt_loader::WeightStore::new());
+let mut session = InvocationSession::new(graph, weights, providers, &[("history", owner)])?;
+let k = Tensor::from_f32(&[1, 1, 2, 2], &[1., 2., 3., 4.])?;
+let v = Tensor::from_f32(&[1, 1, 2, 3], &[5., 6., 7., 8., 9., 10.])?;
+let state = session.initial("history", [k, v])?;
+assert_eq!(state.history()?.length, 2);
+let output = session.invoke(&[], &[("history", &state)])?;
+assert_eq!(output.tensor("length")?.to_vec_i64(), [2]);
+assert_eq!(output.tensor("elements")?.to_vec_i64(), [6]);
+Ok(())
+```
+
+The capacity is 32, but the history holds two rows. `Shape` returns a
+one-element vector `[2]`. `Size` returns the scalar `6` because each value
+row has three elements. A sliding window or padding mask on a reader
+does not change the logical dimensions of the bound snapshot.
+
+On a flat native graph with a Host-accessible primary provider, tensor
+fallback can supply these results directly from the input snapshot.
+Every use of that field must be a supported `Shape` or `Size` query
+directly after the read. Other uses, nested graphs and reads of an appended
+successor keep ordinary execution. No inference manifest or option is needed.
+
+The [32K test](../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs)
+asks for two equivalent length slices, a four-axis value shape and an
+element count. These fit in 48 bytes of Host input storage because the
+length slices share one scalar-sized vector. No KV payload is exported.
+The input budget excludes graph outputs and execution workspace.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages --test_arg=invoke::read::descriptor_
 ```
 
 ## Read a paged history from ONNX Attention
