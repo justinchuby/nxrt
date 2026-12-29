@@ -9,6 +9,31 @@ import NXRTText
 #endif
 
 let arguments = CommandLine.arguments
+#if CHECK_HUB
+// The second process receives only the installation directory.
+if arguments.count >= 3 && arguments[1] == "--package" {
+  let directory = URL(fileURLWithPath: arguments[2], isDirectory: true)
+  let descriptor = directory.appendingPathComponent("pin.json")
+  if arguments.count == 4 {
+    let fixtures = URL(fileURLWithPath: arguments[3], isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    let data = try Data(contentsOf: fixtures.appendingPathComponent("external.pin.json"))
+    let pin = try HubArtifact(descriptor: data, maxBytes: 4096)
+    try pin.install(transfer: fixtures.appendingPathComponent("external.nxrtpackage"), in: directory)
+    try data.write(to: descriptor, options: .atomic)
+  } else {
+    precondition(arguments.count == 3)
+  }
+  let pin = try HubArtifact(descriptor: Data(contentsOf: descriptor), maxBytes: 4096)
+  let session = try await Session.load(pin.open(in: directory))
+  let outputs = try await session.run(["X": Tensor([0], shape: [1])], outputs: ["Y"])
+  let values = try outputs["Y"]?.floats()
+  precondition(values == [2])
+  await session.close()
+  print(arguments.count == 4 ? "NXRT package installed" : "NXRT package reopened")
+  exit(0)
+}
+#endif
 precondition(arguments.count == 4, "Provide SDK version, model file and pinned Hub descriptor")
 let file = URL(fileURLWithPath: arguments[2])
 func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }

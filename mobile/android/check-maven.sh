@@ -12,7 +12,7 @@ mkdir -p "$work/src/sdkChecks/assets" "$work/src/hub/assets" build/consumer
 cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
-cp ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
+cp ../native/external.pin.json ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
 mkdir -p "$work/src/genai/assets/tiny-llm"
 cp ../native/{generation,chat}.nxrtpackage "$work/src/genai/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
@@ -42,11 +42,25 @@ for variant in core hub text hubText genai; do
     cp "$work/build/outputs/apk/$variant/release/consumer-$variant-release.apk" "$apk"
     python3 check-artifact.py "$variant" "$repo/ai/nxrt/nxrt-$artifact/$version/nxrt-$artifact-$version.aar" "$apk" "$baseline"
     "${ANDROID_HOME:?}/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+    # CI also verifies runner registration when no emulator is attached.
+    manifest=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
+    grep -Fq '.Check"' <<<"$manifest" || { echo "Missing Check runner in $variant" >&2; exit 1; }
+    if [[ "$variant" == hub ]]; then
+        grep -Fq '.PackageCheck"' <<<"$manifest" || { echo "Missing PackageCheck runner" >&2; exit 1; }
+    fi
     if [[ -n "${ANDROID_SERIAL:-}" ]]; then
         adb -s "$ANDROID_SERIAL" install -r "$apk"
         result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w ai.nxrt.consumer/.Check)
         echo "$result"
         grep -q 'nxrt=passed' <<<"$result"
         python3 ../check-startup.py "android/$variant" <<<"$result"
+        if [[ "$variant" == hub ]]; then
+            for phase in install reopen; do
+                adb -s "$ANDROID_SERIAL" shell am force-stop ai.nxrt.consumer
+                result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e phase "$phase" ai.nxrt.consumer/.PackageCheck)
+                echo "$result"
+                grep -q "nxrtPackage=$phase" <<<"$result"
+            done
+        fi
     fi
 done
