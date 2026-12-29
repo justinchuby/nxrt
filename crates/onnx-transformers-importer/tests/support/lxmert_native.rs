@@ -122,6 +122,7 @@ fn lxmert_encoder_crosses_both_original_streams_with_distinct_key_masks() {
     let vm = Tensor::from_i64(&[2, 3], &[1, 0, 0, 0, 1, 0]).unwrap();
     let v = [words[2], words[0], words[1]].concat().repeat(2);
     let feats = Tensor::from_f32(&[2, 3, 3], &v).unwrap();
+    assert_graph(&model.graph);
     let out = session(model.graph, model.weights, "none")
         .run(&[
             ("input_ids", &ids),
@@ -193,6 +194,7 @@ fn lxmert_encoder_crosses_both_original_streams_with_distinct_key_masks() {
         panic!("expected original QA head weight")
     };
     assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    assert_graph(&model.graph);
     let out = session(model.graph, model.weights, "none")
         .run(&[
             ("input_ids", &ids),
@@ -272,6 +274,7 @@ fn lxmert_encoder_crosses_both_original_streams_with_distinct_key_masks() {
                 .named_initializer("answer_head.logit_fc.3.weight")
                 .is_none()
         );
+        assert_graph(&model.graph);
         let out = session(model.graph, model.weights, "none")
             .run(&[
                 ("input_ids", &ids),
@@ -396,10 +399,16 @@ fn lxmert_region_embeddings_average_independent_affine_norms() {
         };
         assert_eq!((path, *offset), (&windows[&key].0, windows[&key].1));
         assert_eq!(dims, &[3, 1]);
+        assert_graph(&model.graph);
         let out = session(model.graph, model.weights, "none")
             .run(&[("visual_feats", &visual), ("visual_pos", &pos)])
             .unwrap();
         assert_eq!(out[0].shape, [2, 2, 3]);
         near(&out[0].to_vec_f32(), &want, "LXMERT region embeddings");
     }
+}
+
+fn assert_graph(graph: &nxrt_ir::Graph) {
+    super::quality::assert_clean(graph);
+    assert!(graph.nodes().values().all(|node| node.op_type != "Softmax"));
 }

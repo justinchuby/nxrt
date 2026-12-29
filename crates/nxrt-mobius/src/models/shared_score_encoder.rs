@@ -23,7 +23,7 @@ pub struct ScoreStream {
 }
 
 impl ScoreStream {
-    fn heads(&self, op: &mut OpBuilder<'_>, x: &Value, heads: i64) -> Result<([Value; 3], i64)> {
+    fn scores(&self, op: &mut OpBuilder<'_>, x: &Value, heads: i64) -> Result<(Value, i64)> {
         let width = i64::try_from(self.query.output_width()).map_err(|_| {
             MobiusError::InvalidArgument(
                 "query width exceeds the ONNX Int64 dimension limit".into(),
@@ -39,30 +39,34 @@ impl ScoreStream {
             ));
         }
         let head_width = width / heads;
-        let mut project = |linear: &Linear| {
-            let y = linear.forward(op, x.clone())?;
-            let split = op.reshape_to(&y, &[0, 0, heads, head_width])?;
-            op.transpose(&split, &[0, 2, 1, 3])
-        };
-        Ok((
-            [
-                project(&self.query)?,
-                project(&self.key)?,
-                project(&self.value)?,
-            ],
-            head_width,
-        ))
+        let query = self.query.forward(op, x.clone())?;
+        let query = op.reshape_to(&query, &[0, 0, heads, head_width])?;
+        let query = op.transpose(&query, &[0, 2, 1, 3])?;
+        let key = self.key.forward(op, x.clone())?;
+        let key = op.reshape_to(&key, &[0, 0, heads, head_width])?;
+        let key = op.transpose(&key, &[0, 2, 3, 1])?;
+        let dot = op.matmul(&query, &key)?;
+        let score = op.onnx(
+            "Div",
+            &[(&dot).into(), Input::F32((head_width as f32).sqrt())],
+            &[],
+        )?;
+        Ok((score, head_width))
     }
 
     fn advance(
         &self,
         op: &mut OpBuilder<'_>,
         probs: &Value,
-        value: &Value,
         residual: &Value,
-        width: i64,
+        heads: i64,
+        head_width: i64,
     ) -> Result<Value> {
-        let context = op.onnx("MatMul", &[probs.into(), value.into()], &[])?;
+        let width = heads * head_width;
+        let value = self.value.forward(op, residual.clone())?;
+        let value = op.reshape_to(&value, &[0, 0, heads, head_width])?;
+        let value = op.transpose(&value, &[0, 2, 1, 3])?;
+        let context = op.matmul(probs, &value)?;
         let context = op.transpose(&context, &[0, 2, 1, 3])?;
         let context = op.reshape_to(&context, &[0, 0, width])?;
         let projected = self.projection.forward(op, context)?;
@@ -87,20 +91,12 @@ impl SharedScoreLayer {
         layout: &Value,
         mask: &Value,
         heads: i64,
-    ) -> Result<(Value, Value)> {
-        let ([tq, tk, tv], tw) = self.text.heads(op, text, heads)?;
-        let ([lq, lk, lv], lw) = self.layout.heads(op, layout, heads)?;
-        let scaled_scores = |op: &mut OpBuilder<'_>, q: &Value, k: &Value, width: i64| {
-            let transposed = op.transpose(k, &[0, 1, 3, 2])?;
-            let dot = op.onnx("MatMul", &[q.into(), (&transposed).into()], &[])?;
-            op.onnx(
-                "Div",
-                &[(&dot).into(), Input::F32((width as f32).sqrt())],
-                &[],
-            )
-        };
-        let text_score = scaled_scores(op, &tq, &tk, tw)?;
-        let layout_score = scaled_scores(op, &lq, &lk, lw)?;
+        advance_layout: bool,
+    ) -> Result<(Value, Option<Value>)> {
+        // Both streams contribute scores even on the last layer. Only the
+        // next layer needs a layout value projection and residual update.
+        let (text_score, tw) = self.text.scores(op, text, heads)?;
+        let (layout_score, lw) = self.layout.scores(op, layout, heads)?;
         let shared = op.add(&text_score, &layout_score)?;
         let masked = op.add(&shared, mask)?;
         let probs = op.onnx(
@@ -109,8 +105,10 @@ impl SharedScoreLayer {
             &[("axis", Attribute::Int(-1))],
         )?;
         Ok((
-            self.text.advance(op, &probs, &tv, text, heads * tw)?,
-            self.layout.advance(op, &probs, &lv, layout, heads * lw)?,
+            self.text.advance(op, &probs, text, heads, tw)?,
+            advance_layout
+                .then(|| self.layout.advance(op, &probs, layout, heads, lw))
+                .transpose()?,
         ))
     }
 }
@@ -146,9 +144,20 @@ impl SharedScoreEncoder {
         let keep = key_visibility(&mut op, &mask)?;
         let mask = additive_mask(&mut op, &keep)?;
         for (index, layer) in self.layers.iter().enumerate() {
-            (text, layout) = op.with_scope(format!("coupled/{index}"), |op| {
-                layer.forward(op, &text, &layout, &mask, heads)
+            let (next, next_layout) = op.with_scope(format!("coupled/{index}"), |op| {
+                layer.forward(
+                    op,
+                    &text,
+                    &layout,
+                    &mask,
+                    heads,
+                    index + 1 < self.layers.len(),
+                )
             })?;
+            text = next;
+            if let Some(next_layout) = next_layout {
+                layout = next_layout;
+            }
         }
         let pool = |op: &mut OpBuilder<'_>, weights: &Linear| {
             let first = op.onnx(
