@@ -645,17 +645,44 @@ let reloaded = models.load("decoder").await?;
 let placement = reloaded.engine.resume_checkpoint(&point, worker).await?;
 ```
 
-Only a parked point can cross model instances. The model key, Host and
+Both planned resume and recovery after worker failure can cross model
+instances. The model key, Host and
 Disk ledgers and process memory manager must match. The original encoded
 bytes stay charged once throughout the wait. The new worker restores
 privately under the Engine's normal file identity, content and capacity
-checks. A mismatched model leaves the point parked for retry. Use state
+checks. A mismatched model leaves the point unchanged for retry. Use state
 files for a different server or process.
 
 Publication uses the original session registry and the **new** model
 instance, even if worker numbers and local session IDs repeat. Discard
 old placements and version stamps. Resume restores model state. The host
 still owns compatibility of any external tool protocol or application data.
+
+#### Recover when the last worker fails
+
+Keep a current checkpoint and the original registry entry. If no worker
+survives, reload the same model in the same server. A registered session
+keeps its name throughout recovery. Do not close it or open a replacement.
+
+```rust,ignore
+// The original owner failed and exited. The server process is still up.
+drop(handle);
+models.unload("decoder")?;
+let replacement = models.load("decoder").await?;
+let placement = replacement.engine.recover_session(&point, worker).await?;
+```
+
+The point pairs a revision with a passive observation of its owner thread.
+A failed exit is reported only after the worker has released its backing.
+Losing a handle, orderly shutdown and an owner still unwinding grant no
+recovery rights. For planned reload, park before shutdown instead.
+
+Recovery takes the original placement lease, checks the revision, and
+restores privately. Publication replaces that exact binding. Even when
+worker and local session numbers repeat, only the recovered point and
+its clones follow the new instance and observe its next exit. A refused
+restore leaves the old entry available for retry. After a lost reply,
+inspect the entry before issuing new work.
 
 #### Branch on a peer
 
@@ -696,7 +723,7 @@ Choose the operation by source status and whether a current point exists.
 | Live, with a point | `fork_checkpoint` restores a new child on a peer. | The point stays with the parent. |
 | Live, with a point | `migrate_checkpoint` imports that point under its original limits. | The same point follows the move. |
 | Live, without a point | `migrate_session` exports and imports under one lease. | Save a new point on the destination if needed. |
-| Failed and exited | `recover_session` requires the latest committed point. | The same point follows recovery. |
+| Failed and exited | `recover_session` on a survivor or compatible reload requires the latest committed point. | The same point follows recovery. |
 
 A live move publishes before closing the old session. A retirement error
 identifies the committed destination. Keep using it. Retrying the move

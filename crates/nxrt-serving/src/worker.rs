@@ -232,6 +232,36 @@ pub struct WorkerHandle {
     state: Arc<WorkerState>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerExit {
+    Pending,
+    Stopped,
+    Failed,
+}
+
+/// A passive observation survives pool teardown without retaining a worker,
+/// command sender, package or authority to request shutdown.
+pub(crate) struct OwnerExit(tokio::sync::watch::Receiver<WorkerExit>);
+
+impl OwnerExit {
+    /// Sample the actual thread publishing the checkpoint or replacement.
+    /// Local worker numbers may repeat across model loads.
+    pub(crate) fn current() -> anyhow::Result<Self> {
+        OWNER
+            .with(|cell| cell.get().and_then(std::sync::Weak::upgrade))
+            .map(|state| Self(state.exited.subscribe()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing session owner thread, publish checkpoints on the serving worker"
+                )
+            })
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        *self.0.borrow() == WorkerExit::Failed
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerExitWitness {
     handle: std::sync::Weak<WorkerHandle>,
@@ -241,7 +271,7 @@ impl WorkerExitWitness {
     pub fn is_complete(&self) -> bool {
         self.state
             .upgrade()
-            .is_none_or(|state| *state.exited.borrow())
+            .is_none_or(|state| *state.exited.borrow() != WorkerExit::Pending)
     }
     pub fn request_shutdown(&self) {
         if let Some(handle) = self.handle.upgrade() {
@@ -258,9 +288,12 @@ impl WorkerExitWitness {
         } else if let Some(state) = self.state.upgrade() {
             let mut exited = state.exited.subscribe();
             state.request_stop();
-            exited.wait_for(|exited| *exited).await.map_err(|error| {
-                anyhow::anyhow!("detached worker lost its actual backing-exit witness: {error}")
-            })?;
+            exited
+                .wait_for(|exited| *exited != WorkerExit::Pending)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("detached worker lost its actual backing-exit witness: {error}")
+                })?;
         }
         Ok(())
     }
@@ -278,7 +311,12 @@ impl Drop for WorkerExitGuard {
         } else {
             self.0.mark_stopped();
         }
-        self.0.exited.send_replace(true);
+        let exit = if self.0.health() == WorkerHealth::Failed {
+            WorkerExit::Failed
+        } else {
+            WorkerExit::Stopped
+        };
+        self.0.exited.send_replace(exit);
     }
 }
 fn run_worker_thread<State, Ready, Error, Initialize, Run>(
@@ -389,7 +427,7 @@ struct WorkerState {
     callbacks: std::sync::atomic::AtomicUsize,
     lifecycle: Mutex<WorkerLifecycle>,
     shutdown: tokio::sync::watch::Sender<bool>,
-    exited: tokio::sync::watch::Sender<bool>,
+    exited: tokio::sync::watch::Sender<WorkerExit>,
     generation_stopping: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
@@ -425,7 +463,7 @@ impl WorkerState {
                 package: None,
             }),
             shutdown: tokio::sync::watch::channel(false).0,
-            exited: tokio::sync::watch::channel(false).0,
+            exited: tokio::sync::watch::channel(WorkerExit::Pending).0,
             generation_stopping: Mutex::new(None),
         }
     }
@@ -859,7 +897,7 @@ impl WorkerHandle {
                     package: None,
                 }),
                 shutdown: tokio::sync::watch::channel(false).0,
-                exited: tokio::sync::watch::channel(true).0,
+                exited: tokio::sync::watch::channel(WorkerExit::Stopped).0,
                 generation_stopping: Mutex::new(None),
             }),
         })
@@ -969,8 +1007,9 @@ impl WorkerHandle {
     }
 
     /// Failure alone can be visible while the owner is still unwinding.
+    #[cfg(test)]
     pub(crate) fn failed_and_exited(&self) -> bool {
-        *self.state.exited.borrow() && lock(&self.state.lifecycle).health == WorkerHealth::Failed
+        *self.state.exited.borrow() == WorkerExit::Failed
     }
 
     pub fn status(&self) -> WorkerStatusSnapshot {
@@ -1970,14 +2009,14 @@ mod exit_witness_tests {
         );
         assert!(weak_capture.upgrade().is_some());
         assert!(
-            !*observed.exited.borrow(),
+            *observed.exited.borrow() == WorkerExit::Pending,
             "unused run closure still owns backing"
         );
         release.send(()).unwrap();
         owner.join().unwrap();
         assert!(weak_capture.upgrade().is_none());
         assert!(
-            *observed.exited.borrow(),
+            *observed.exited.borrow() != WorkerExit::Pending,
             "completion survives an external state observer"
         );
     }

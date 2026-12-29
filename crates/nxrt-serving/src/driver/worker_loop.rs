@@ -1085,7 +1085,7 @@ pub(super) fn handle_driver_command(
                     archive,
                     owner: Mutex::new(RecoveryOwner {
                         binding: source.binding().clone(),
-                        revision: Some(revision),
+                        revision: Some(LiveRevision::on_owner(revision)?),
                         branch: engine.check_session_branch_policy(id),
                     }),
                 }));
@@ -1112,13 +1112,17 @@ pub(super) fn handle_driver_command(
                 }
                 let instance = reservation.instance();
                 if instance != source.placement().instance() {
-                    // A live placement never crosses pools. A detached cut
-                    // can change pools only within the original budget. The
-                    // file reader checks content identity before publication.
-                    anyhow::ensure!(
-                        matches!(action, SessionImport::Resume(_)) && point.is_parked()?,
-                        "live sessions cannot cross model instances, park the current checkpoint first"
-                    );
+                    // Across pools a registered cut must still own its exact
+                    // binding and prove failure of the original thread.
+                    match &action {
+                        SessionImport::Move => {
+                            point.0.live_owner(&source)?.require_failed_exit()?
+                        }
+                        SessionImport::Resume(_) if point.is_parked()? => {}
+                        _ => anyhow::bail!(
+                            "cannot transfer a live session across model instances, park it first"
+                        ),
+                    }
                     point.0.payload.check_funding(engine)?;
                 }
                 // The exact source lease serializes retries on a Disk cursor.
@@ -1161,9 +1165,13 @@ pub(super) fn handle_driver_command(
                             engine.observe_workflow_session_revision(session)?
                         }
                     };
-                    point
-                        .0
-                        .publish_move(&source, binding, revision, branch, resume)
+                    point.0.publish_move(
+                        &source,
+                        binding,
+                        LiveRevision::on_owner(revision)?,
+                        branch,
+                        resume,
+                    )
                 })();
                 if let Err(error) = publication {
                     if let Err(close) = engine.close_session(session) {

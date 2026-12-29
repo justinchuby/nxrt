@@ -1037,6 +1037,8 @@ mod admission_tests {
         crate::Runtime::load_from_specs(specs, config)
     }
 
+    mod reload;
+
     #[tokio::test]
     async fn model_lru_protects_pending_and_idle_sessions_until_parked() -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
