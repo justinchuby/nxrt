@@ -234,6 +234,43 @@ Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
 With an already booted simulator, `./check-ios.sh <simulator-UDID>` also runs
 the consumer there. Linking the device binary alone does not test a phone.
 
+## Bundle Metal explicitly
+
+For an arm64 iOS app with the base SDK built as above, install Bazelisk and
+build the optional provider from a trusted checkout. From `mobile/apple` run
+
+```sh
+git clone https://github.com/google-ai-edge/ml-drift.git /tmp/ml-drift-ios
+git -C /tmp/ml-drift-ios checkout a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a
+./build-metal.sh /tmp/ml-drift-ios
+```
+
+Set the Playground **build setting** `NXRT_DRIFT_METAL=YES` to embed and
+sign both frameworks for the selected platform. In Models select **Require
+Drift Metal**. In another app, embed and sign both `NXRTDrift.framework`
+and `NXRTMetal.framework` from `Artifacts/metal/$PLATFORM_NAME` under
+the app’s Frameworks directory. Keep the simulator and device builds separate.
+The SDK loads these fixed names only on explicit request.
+
+```swift
+let model = try await Session.load(url, placement: .requireDriftMetal)
+let first = try await model.executionRegion(at: 0)
+print(first.provider)
+await model.close()
+```
+
+The session rejects missing libraries and plans with any non-Drift regions.
+The provider name should be `ml_drift`. Host tensor ports can still display
+`cpu:0`. Transfer costs and device performance need measurement on real
+hardware. To run the packaged Add smoke test with a clean simulator, use
+
+```sh
+xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
+  -destination "platform=iOS Simulator,id=$UDID" NXRT_DRIFT_METAL=YES \
+  'OTHER_SWIFT_FLAGS=$(inherited) -DTEST_DRIFT_METAL' \
+  -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test
+```
+
 ## Apple provider checks
 
 The mobile SDK ships the CPU provider. The research ANE provider and its

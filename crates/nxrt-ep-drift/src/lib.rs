@@ -3250,6 +3250,13 @@ fn bundled_backend(
     dir: Option<&Path>,
     expected: Option<&[u8]>,
 ) -> std::result::Result<PathBuf, String> {
+    // iOS signs each dynamic library as a separate application framework.
+    #[cfg(target_os = "ios")]
+    if expected == Some(b"metal") {
+        return Ok(PathBuf::from(
+            "@executable_path/Frameworks/NXRTMetal.framework/NXRTMetal",
+        ));
+    }
     // Native libraries mapped directly from an APK have no filesystem
     // sibling to canonicalize. Retain sibling lookup for extracted plugins.
     #[cfg(target_os = "android")]

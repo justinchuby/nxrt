@@ -16,6 +16,17 @@ pub enum DeviceRequest {
     /// Explicit bundled provider with Host I/O. Never selected automatically.
     #[cfg(target_os = "android")]
     RequireDriftGles,
+    /// Exclusive Metal plugin in the iOS application bundle.
+    #[cfg(target_os = "ios")]
+    RequireDriftMetal,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+impl DeviceRequest {
+    #[cfg(target_os = "android")]
+    const BUNDLED_DRIFT: Self = Self::RequireDriftGles;
+    #[cfg(target_os = "ios")]
+    const BUNDLED_DRIFT: Self = Self::RequireDriftMetal;
 }
 
 /// Summary of the prepared session. Partition counts are unavailable for a
@@ -41,10 +52,9 @@ impl SessionBuilder {
     ) -> Result<(InferenceSession, DevicePlacement)> {
         let mut unavailable = None;
         let builder = match request {
-            #[cfg(target_os = "android")]
-            DeviceRequest::RequireDriftGles => self.execution_provider(std::sync::Arc::new(
-                crate::plugin_interop::bundled_drift_gles()?,
-            )),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            DeviceRequest::BUNDLED_DRIFT => self
+                .execution_provider(std::sync::Arc::new(crate::plugin_interop::bundled_drift()?)),
             DeviceRequest::Automatic => self.device(DevicePreference::Auto),
             DeviceRequest::Prefer(device) | DeviceRequest::Require(device) => {
                 let preference = DevicePreference::Explicit {
@@ -109,8 +119,8 @@ impl DevicePlacement {
         }
         // Host ports use cpu:0 even for exclusive plugin execution. Verify
         // ownership independently of the storage device.
-        #[cfg(target_os = "android")]
-        if request == DeviceRequest::RequireDriftGles {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if request == DeviceRequest::BUNDLED_DRIFT {
             let count = plan.map_or(1, |p| p.partitions.len());
             if count == 0
                 || session.host_graph_op().is_some()
@@ -122,7 +132,7 @@ impl DevicePlacement {
                 })
             {
                 return Err(SessionError::ExecutionProviderUnavailable(
-                    "The bundled GLES provider did not own the entire plan. Select CPU explicitly."
+                    "The bundled Drift provider did not own the entire plan. Select CPU explicitly."
                         .into(),
                 ));
             }

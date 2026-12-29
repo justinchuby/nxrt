@@ -361,10 +361,18 @@ extension PlaygroundUITests {
     inspect.tap()
     XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
     app.swipeUp()
+    #if TEST_DRIFT_METAL
+    app.buttons["placement"].tap()
+    app.buttons["Require Drift Metal"].tap()
+    #endif
     app.buttons["Run locally"].tap()
     let result = app.staticTexts["modelResult"]
     XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+    #if TEST_DRIFT_METAL
+    XCTAssertTrue(result.label.contains("Provider · ml_drift"), result.label)
+    #else
     XCTAssertTrue(result.label.contains("Provider · "))
+    #endif
     XCTAssertTrue(result.label.contains("Y · [1] · 4 bytes\n2.0"))
     app.swipeDown()
     app.buttons["Delete from Models"].tap()

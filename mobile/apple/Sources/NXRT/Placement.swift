@@ -6,12 +6,20 @@ public enum ExecutionDevice: String, Sendable {
 }
 
 public enum PlacementPolicy: Sendable, Equatable {
+  #if os(iOS)
+  /// Requires the app to embed both Drift Metal frameworks. No CPU fallback.
+  case requireDriftMetal
+  #endif
   case automatic
   case prefer(ExecutionDevice)
   case require(ExecutionDevice)
 
   func apply(_ options: OpaquePointer?) throws {
     switch self {
+    #if os(iOS)
+    case .requireDriftMetal:
+      try check(nxrt_set_session_device(options, "ml_drift:metal", 0), "Requiring Drift Metal")
+    #endif
     case .automatic: break
     case .prefer(let device):
       try check(nxrt_set_session_device(options, device.rawValue, 1), "Preferring device")
