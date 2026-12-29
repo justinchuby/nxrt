@@ -3,7 +3,7 @@ use nxrt_serving::conversation;
 pub(crate) async fn create_session(
     State(state): State<AppState>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let id = conversation::create_session(&state.runtime).await?;
+    let id = conversation::create_session(&state.runtime, "", None).await?;
     Ok(Json(SessionResponse {
         id,
         object: "session",

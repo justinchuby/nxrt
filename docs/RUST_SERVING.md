@@ -35,7 +35,8 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
   and backend capabilities. See [parallel serving](PARALLEL_SERVING.md).
 - Choose `chat(...).generate()` for buffered chat, `chat_request(...)` for
   structured inputs, or `generate_on(...)` for raw engine requests.
-  Use `.model(id)` and `.session(id)` on chat for routing and session affinity.
+  Use `.model(id)` for routing and `.session(id)` to continue a
+  [registered conversation](#open-and-resume-a-named-session).
 - Keep the stream in the response body. Pull deltas as the client reads and
   drop the stream on disconnect to cancel it. The example exposes only
   assistant content. A tool-aware transport can read terminal publications
@@ -56,7 +57,7 @@ Use this when independent requests share a long prompt, such as a coding
 agent's repository instructions. Send the full prompt each time. An eligible
 request can reuse committed work in its partition without inheriting another
 request's conversation. To resume or branch a particular conversation,
-use a [named session](#fork-a-committed-session).
+use a [named session](#open-and-resume-a-named-session).
 
 Run the [CPU example](../crates/nxrt-serving/examples/scoped_prefixes.rs)
 from the repository root. It uses the bundled tiny model.
@@ -69,6 +70,8 @@ cargo run -p nxrt-serving --example scoped_prefixes
 first A reused 0 tokens
 next A reused 6 tokens
 first B reused 0 tokens
+named A reused 12 of 13 chat tokens
+closed session refused
 ```
 
 The example sets `RuntimeConfig.engine_config` to 1 MiB of RAM cache,
@@ -76,6 +79,8 @@ zero disk bytes and three tokens per block. It waits for A to finish, then
 submits the same seven tokens concurrently in A and B. A restores two
 complete blocks and evaluates the last token for logits. B starts cold.
 The example checks that all three requests produce identical token IDs.
+It then renders a system message and user turn, opens a named session in A,
+checks its answer against the standalone chat and closes the session.
 
 In your service, assign a stable 32-byte ID **after authorizing the caller**.
 Only give requests the same ID if they may share cached prefixes. Never
@@ -117,15 +122,56 @@ the token sequence. Sharing a scope alone never guarantees a hit.
   [exact checkpoints](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session).
 - **Rejected requests** — Use standalone Native text or token prompts.
   Media and `.session(...)` cannot override the scope. For a persistent
-  conversation, pass `Some(scope)` to `EngineDriver::register_session` at
-  creation and use only the session ID on later turns.
-- **Custom transports** — Pass `Some(scope)` after `client_session_id` in
+  conversation, assign the scope at creation and use only the session ID
+  on later turns.
+- **Custom transports** — Pass `ChatTarget::Standalone(Some(scope))` to
   `conversation::submit_chat`, or use `EngineDriver::submit_in_scope`.
   The worker carries the scope through queueing and batch slot reuse.
   A direct `Engine::serve_in_scope` call releases its temporary owner on
   return. An engine with a full LRU session table refuses the call to
   protect live conversations. The serving registry counts only persistent
   sessions against its named session limit.
+
+## Open and resume a named session
+
+For an already loaded model, call `conversation::create_session` once.
+An empty model ID selects the default. Use `None` for an unscoped session.
+With multiple models, pass the same model ID at creation and to `.model(id)`.
+
+```rust
+use nxrt_serving::{ChatMessage, PrefixCacheScope, Runtime, conversation};
+
+async fn chat(runtime: &Runtime, scope: PrefixCacheScope) -> anyhow::Result<()> {
+    let id = conversation::create_session(runtime, "", Some(scope)).await?;
+    let reply = runtime.chat(vec![ChatMessage::user("Hello")])
+        .session(&id).max_tokens(2).generate().await;
+    conversation::delete_session(runtime, &id).await?;
+    println!("{}", reply?.output.content);
+    Ok(())
+}
+```
+
+Keep the ID between turns. Drain each stream before starting another turn.
+Choose the input according to the model's session contract.
+
+| Execution | What to send on each turn |
+| --- | --- |
+| Native decoder | Send the full message list, including system instructions and previous replies. The engine matches the rendered tokens against its committed cache. Editing an earlier message can shorten the reusable prefix. |
+| Workflow with prompt continuation | For plain chat, send the new content in the last message. The workflow prepends its history. The combined length counts toward the context window. |
+
+**Missing ID.** Rust `.session(id)` requires a registered name. A closed or
+evicted name returns `conversation::ConversationError::NotFound` before a
+stream opens. Restore a checkpoint or create a new session under the same
+policy and rebuild the history. Keep session names private and unique.
+Names resolve to the current binding. Use the driver's version-checked
+turns when an edit must apply to a specific committed version.
+
+**Concurrent first turns.** The HTTP server allows a new `X-Session-Id`
+to start an unscoped session. If another request binds that name while
+the first prompt is being admitted, the losing request gets HTTP 409.
+Check what committed before retrying. Custom transports can select
+`ChatTarget::Existing(id)` for strict lookup or
+`ChatTarget::OpenOrResume(id)` for the HTTP behavior.
 
 ## Fork a committed session
 

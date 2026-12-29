@@ -7413,7 +7413,9 @@ async fn a_decode_core_conversation_past_the_window_is_refused_not_answered_empt
     .expect("load fixture");
     let router = app(state);
     let session = "sess-decode-core-window";
-    let message = "the quick brown fox jumps over the lazy dog";
+    // Five content tokens plus eight framing tokens and three output tokens
+    // fill this fixture's window exactly. Doubling just the content exceeds it.
+    let message = "the quick brown fox jumps";
 
     let (status, first) = chat_turn_for(router.clone(), "tiny-llm", Some(session), message).await;
     assert_eq!(status, StatusCode::OK, "{first}");

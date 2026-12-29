@@ -162,6 +162,22 @@ and temporary owner cleanup. A different scope and the unscoped partition
 must miss. A cancelled standalone request must leave a live named session
 usable even at the registry limit.
 
+## Session admission
+
+Check the [named session contract](../../RUST_SERVING.md#open-and-resume-a-named-session)
+with the Native CPU fixture and an interpreted workflow.
+
+```sh
+bazelisk test //:nxrt-serving-test //:nxrt-serving-test-runtime //:nxrt-server-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=session_admission_ \
+  --test_arg=concurrent_turns_on_one_session_do_not_lose_a_conversation \
+  --test_output=all --nocache_test_results
+```
+
+Four tests check that an earlier message edit matches full rendering, a
+missing ID cannot evict a replacement, a late first turn cannot overwrite
+a committed version, and concurrent HTTP turns preserve every admitted turn.
+
 ## Sharing committed prefixes
 
 When reuse is authorized and the Native slot supports snapshots, one

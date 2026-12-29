@@ -1,8 +1,9 @@
 //! Run with `cargo run -p nxrt-serving --example scoped_prefixes`.
 use anyhow::{Result, ensure};
 use nxrt_serving::{
-    EngineConfig, GeneratePrompt, GenerateRequest, NativeDecodeDevice, PrefixCacheScope, Runtime,
-    RuntimeConfig,
+    ChatMessage, EngineConfig, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
+    PrefixCacheScope, Runtime, RuntimeConfig,
+    conversation::{ConversationError, create_session, delete_session},
 };
 use std::path::Path;
 
@@ -42,7 +43,6 @@ async fn main() -> Result<()> {
         runtime.generate_in_scope("", a, request.clone()),
         runtime.generate_in_scope("", b, request),
     );
-    runtime.shutdown().await?;
     for (name, result, expected) in [
         ("first A", &seed, 0),
         ("next A", &peer?.result, 6),
@@ -58,5 +58,44 @@ async fn main() -> Result<()> {
             "output changed for {name}"
         );
     }
-    Ok(())
+    // A named decoder receives the full history, including system instructions.
+    // Seed the same rendered prompt independently before opening the session.
+    let chat = || {
+        runtime
+            .chat(vec![
+                ChatMessage {
+                    role: "system".into(),
+                    ..ChatMessage::user("tok1")
+                },
+                ChatMessage::user("tok5"),
+            ])
+            .max_tokens(2)
+    };
+    let reference = chat().prefix_scope(a).generate().await?;
+    let id = create_session(&runtime, "", Some(a)).await?;
+    let named = chat().session(&id).generate().await?;
+    ensure!(
+        named.prompt_tokens == reference.prompt_tokens,
+        "prompt history changed"
+    );
+    ensure!(
+        named.generation.result.token_ids == reference.generation.result.token_ids,
+        "named chat changed the output"
+    );
+    let restored = named.generation.result.prefix_cache_hit_len;
+    ensure!(restored > 0, "named chat missed its authorized prefix");
+    println!(
+        "named A reused {restored} of {} chat tokens",
+        named.prompt_tokens
+    );
+    delete_session(&runtime, &id).await?;
+    let Err(error) = chat().session(&id).stream().await else {
+        anyhow::bail!("resuming a closed session unexpectedly opened a stream");
+    };
+    ensure!(
+        matches!(error.downcast_ref(), Some(ConversationError::NotFound(_))),
+        "{error:#}"
+    );
+    println!("closed session refused");
+    runtime.shutdown().await
 }

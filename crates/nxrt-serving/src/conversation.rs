@@ -37,19 +37,31 @@ pub enum ConversationError {
     Invalid(String),
 }
 use ConversationError as Error;
-pub async fn create_session(state: &Runtime) -> Result<String, Error> {
+/// Register a conversation on a loaded model (empty name for the default).
+/// Assign a trusted prefix partition once, at creation. A scoped session
+/// requires a Native decoder.
+pub async fn create_session(
+    state: &Runtime,
+    model: &str,
+    scope: Option<nxrt_engine::PrefixCacheScope>,
+) -> Result<String, Error> {
     let handle = state
         .registry
-        .resolve("")
+        .resolve(model)
         .map_err(Error::Registry)?
-        .ok_or_else(|| Error::Internal("no model loaded".into()))?;
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "model {model:?} is not loaded. Load the model before creating a session"
+            ))
+        })?;
+    let _model = handle.acquire_lease();
     let client_id = state
         .sessions
         .next_client_id()
         .map_err(|err| Error::Internal(format!("session id generation failed: {err}")))?;
     let registered = handle
         .engine
-        .register_session(&state.sessions, client_id.clone(), None, None)
+        .register_session(&state.sessions, client_id.clone(), None, scope)
         .await
         .map_err(|error| match error.downcast::<SessionRegistryError>() {
             Ok(error) => Error::Session(error),
@@ -117,35 +129,82 @@ pub async fn delete_session(state: &Runtime, client_id: &str) -> Result<(), Erro
 
     Ok(())
 }
-/// Take this turn's exclusive lease on an already-bound session, before the
-/// request does anything a busy session would make it wait for.
-///
-/// This is the first thing a session-bearing request does, and deliberately so.
-/// Everything below it — reading the conversation's carry, charging admission,
-/// building a command, enqueuing it — either round-trips to the worker that is
-/// still running the turn in flight, or occupies a slot behind it. A refusal
-/// decided after any of that would arrive as a slow 200's worth of waiting
-/// followed by a 409, which is not what refusing means.
-///
-/// A client id that names no session yet takes no lease here, because there is
-/// no conversation to overlap with. That turn's lease is taken where the
-/// session is opened, by [`open_session_after_admission`].
-pub fn lease_bound_session(
-    handle: &ModelHandle,
-    sessions: &SessionRegistry,
-    client_session_id: Option<&str>,
-) -> Result<Option<SessionLeaseGuard>, Error> {
-    let Some(client_id) = client_session_id else {
-        return Ok(None);
-    };
-    let Some(binding) = sessions.get(client_id).map_err(Error::Session)? else {
-        return Ok(None);
-    };
-    ensure_session_belongs_to_model(handle, &binding, client_id)?;
-    sessions
-        .acquire(binding, client_id)
-        .map(Some)
-        .map_err(Error::Package)
+/// Only standalone prompts may specify a prefix partition at submission.
+/// Choose the missing-name policy before looking up a conversation.
+#[derive(Clone, Copy)]
+pub enum ChatTarget<'a> {
+    Standalone(Option<nxrt_engine::PrefixCacheScope>),
+    /// Require a registered name. No implicit creation after eviction.
+    Existing(&'a str),
+    /// Allow a first turn to create an unscoped conversation after admission.
+    OpenOrResume(&'a str),
+}
+
+impl<'a> ChatTarget<'a> {
+    /// For transports that accept an optional client-chosen conversation ID.
+    pub fn open_or_resume(id: Option<&'a str>) -> Self {
+        id.map_or(Self::Standalone(None), Self::OpenOrResume)
+    }
+}
+
+/// A prompt admitted with zero carry may only start a fresh conversation.
+/// A prompt charged for history must retain that exact lease until dispatch.
+enum SessionAdmission<'a> {
+    Standalone,
+    Fresh(&'a str),
+    Bound(SessionLeaseGuard),
+}
+
+impl<'a> SessionAdmission<'a> {
+    fn begin(
+        handle: &ModelHandle,
+        sessions: &SessionRegistry,
+        target: ChatTarget<'a>,
+    ) -> Result<Self, Error> {
+        let client_id = match target {
+            ChatTarget::Standalone(_) => return Ok(Self::Standalone),
+            ChatTarget::Existing(id) | ChatTarget::OpenOrResume(id) => id,
+        };
+        let Some(binding) = sessions.get(client_id)? else {
+            return match target {
+                ChatTarget::OpenOrResume(_) => Ok(Self::Fresh(client_id)),
+                _ => Err(Error::NotFound(format!(
+                    "session {client_id} is no longer registered. Restore a checkpoint or create a session and resend the full history"
+                ))),
+            };
+        };
+        ensure_session_belongs_to_model(handle, &binding, client_id)?;
+        Ok(Self::Bound(sessions.acquire(binding, client_id)?))
+    }
+
+    async fn carry(&self, handle: &ModelHandle) -> Result<nxrt_engine::SessionPrefillCarry, Error> {
+        let Self::Bound(lease) = self else {
+            return Ok(nxrt_engine::SessionPrefillCarry::default());
+        };
+        handle
+            .engine
+            .session_prefill_carry(lease.placement())
+            .await
+            .map_err(|err| Error::Internal(format!("session prefill carry failed: {err}")))
+    }
+
+    async fn finish(
+        self,
+        state: &Runtime,
+        handle: &ModelHandle,
+        worker: Option<crate::worker::WorkerId>,
+    ) -> Result<Option<SessionLeaseGuard>, Error> {
+        match self {
+            Self::Standalone => Ok(None),
+            Self::Bound(lease) => {
+                ensure_slot_matches(worker, lease.placement().worker)?;
+                Ok(Some(lease))
+            }
+            Self::Fresh(id) => open_fresh_session(state, handle, id, worker)
+                .await
+                .map(Some),
+        }
+    }
 }
 
 /// Refuse a session id that names a conversation inside a *different* model.
@@ -171,57 +230,6 @@ fn ensure_session_belongs_to_model(
         .map_err(|error| Error::Conflict(format!("session {client_id}: {error:#}")))
 }
 
-/// What the session contributes to context accounting and prefill work, without
-/// opening a session.
-///
-/// A session is deliberately *not* created here. A request that then fails
-/// admission would leave an engine session nobody uses, and — once the registry
-/// is full — would evict and close another client's live conversation on its way
-/// in. The session is opened after admission, by the submit path.
-///
-/// Read under this turn's lease rather than through a second registry lookup:
-/// the carry is what the next prompt is built against, so reading it from a
-/// conversation another turn is rewriting would misreport the prompt this turn
-/// is actually charged for.
-pub async fn carried_session_tokens(
-    handle: &ModelHandle,
-    lease: Option<&SessionLeaseGuard>,
-) -> Result<nxrt_engine::SessionPrefillCarry, Error> {
-    let Some(lease) = lease else {
-        return Ok(nxrt_engine::SessionPrefillCarry::default());
-    };
-    handle
-        .engine
-        .session_prefill_carry(lease.placement())
-        .await
-        .map_err(|err| Error::Internal(format!("session prefill carry failed: {err}")))
-}
-
-/// Open the client's session once the request has been admitted, and hold its
-/// lease for the turn.
-///
-/// `held` is the lease already taken for a session that was bound when the
-/// request arrived; it is passed straight through, because a turn takes its
-/// session's lease exactly once.
-pub async fn open_session_after_admission(
-    state: &Runtime,
-    handle: &ModelHandle,
-    client_session_id: Option<&str>,
-    held: Option<SessionLeaseGuard>,
-    worker: Option<crate::worker::WorkerId>,
-) -> Result<Option<SessionLeaseGuard>, Error> {
-    if let Some(lease) = held {
-        ensure_slot_matches(worker, lease.placement().worker)?;
-        return Ok(Some(lease));
-    }
-    match client_session_id {
-        Some(client_id) => get_or_create_session(state, handle, client_id, worker)
-            .await
-            .map(Some),
-        None => Ok(None),
-    }
-}
-
 /// The session id a completion should be accounted and submitted under.
 ///
 /// A fill-in-the-middle completion is not a turn in a conversation: the FIM
@@ -239,10 +247,6 @@ pub fn conversational_session_id<'a>(
     }
 }
 
-/// Bind the client id to a session and take this turn's lease on it.
-///
-/// Returns the guard rather than the placement, so a caller cannot hold a
-/// session id it has not proved it may take a turn on.
 fn ensure_slot_matches(
     selected: Option<crate::worker::WorkerId>,
     owner: crate::worker::WorkerId,
@@ -257,21 +261,13 @@ fn ensure_slot_matches(
     Ok(())
 }
 
-async fn get_or_create_session(
+async fn open_fresh_session(
     state: &Runtime,
     handle: &ModelHandle,
     client_id: &str,
     worker: Option<crate::worker::WorkerId>,
 ) -> Result<SessionLeaseGuard, Error> {
     let sessions = &state.sessions;
-    // Bound in the window since the request last looked: this is another
-    // request's session now, and taking a turn on it is subject to its lease.
-    if let Some(binding) = sessions.get(client_id).map_err(Error::Session)? {
-        ensure_session_belongs_to_model(handle, &binding, client_id)?;
-        ensure_slot_matches(worker, binding.placement().worker)?;
-        return sessions.acquire(binding, client_id).map_err(Error::Package);
-    }
-
     let opened = handle
         .engine
         .open_session(worker, None)
@@ -284,25 +280,21 @@ async fn get_or_create_session(
     let lease = sessions
         .acquire_unpublished(binding.clone(), client_id)
         .map_err(Error::Package)?;
-    // Claim decides; a caller that lost the race, and a caller the registry
-    // refused outright, both close the session they opened rather than leaving
-    // it to accumulate a conversation nobody will read.
-    match sessions.claim(client_id.to_string(), binding) {
-        Ok(crate::session::SessionClaim::Existing(existing)) => {
-            close_leased_session(&state.registry, SessionRetirement(lease)).await?;
-            ensure_session_belongs_to_model(handle, &existing, client_id)?;
-            ensure_slot_matches(worker, existing.placement().worker)?;
-            sessions
-                .acquire(existing, client_id)
-                .map_err(Error::Package)
-        }
-        Ok(crate::session::SessionClaim::Claimed { evicted }) => {
+    // Insert checks the name before eviction under the registry lock.
+    // Even an idle winner can now have history absent from our budget.
+    match sessions.insert(client_id.to_owned(), binding) {
+        Ok(evicted) => {
             close_evicted_session(&state.registry, evicted).await?;
             Ok(lease)
         }
         Err(error) => {
             close_leased_session(&state.registry, SessionRetirement(lease)).await?;
-            Err(Error::Session(error))
+            match error {
+                SessionRegistryError::AlreadyBound => Err(Error::Conflict(format!(
+                    "session {client_id} was created during admission. Check its history before retrying the turn"
+                ))),
+                other => Err(Error::Session(other)),
+            }
         }
     }
 }
@@ -428,14 +420,15 @@ pub async fn submit_chat(
     runtime: &Runtime,
     handle: &ModelHandle,
     request: &ChatCompletionRequest,
-    client_session_id: Option<&str>,
-    prefix_scope: Option<nxrt_engine::PrefixCacheScope>,
+    target: ChatTarget<'_>,
     id: &str,
     delivery: GenerationDelivery,
 ) -> Result<SubmittedChat, ConversationError> {
-    if client_session_id.is_some() && prefix_scope.is_some() {
-        return Err(Error::Invalid("a named session owns its prefix scope. Remove prefix_scope or submit a standalone chat".into()));
-    }
+    let named = !matches!(target, ChatTarget::Standalone(_));
+    let prefix_scope = match target {
+        ChatTarget::Standalone(scope) => scope,
+        _ => None,
+    };
     let config = &runtime.config;
     prompt::validate_request(request, config)?;
     prompt::validate_extensions(request)?;
@@ -447,10 +440,7 @@ pub async fn submit_chat(
         .as_ref()
         .filter(|model| model.has_windowed_audio_worker() && !request.input_audio().is_empty());
     if audio_model.is_some()
-        && (request.stream
-            || delivery != GenerationDelivery::Buffered
-            || client_session_id.is_some()
-            || worker.is_some())
+        && (request.stream || delivery != GenerationDelivery::Buffered || named || worker.is_some())
     {
         return Err(InputError::invalid_request(
             "single-window CPU audio chat is buffered and stateless; set stream=false and omit session and slot selection"
@@ -485,10 +475,7 @@ pub async fn submit_chat(
     }
     let media_model = media_model.map(|(model, _)| model);
     if media_model.is_some()
-        && (request.stream
-            || delivery != GenerationDelivery::Buffered
-            || client_session_id.is_some()
-            || worker.is_some())
+        && (request.stream || delivery != GenerationDelivery::Buffered || named || worker.is_some())
     {
         return Err(InputError::invalid_request(
             "projected image/video chat is buffered and stateless; set stream=false and omit session and slot selection"
@@ -507,7 +494,7 @@ pub async fn submit_chat(
             request,
             handle,
             config,
-            client_session_id.is_some(),
+            named,
             budget,
             prompt::reserved_output_tokens(request, config.max_output_tokens),
         )
@@ -521,8 +508,8 @@ pub async fn submit_chat(
     }
     // The lease covers the carry read and the subsequent submission. Opening a
     // fresh session is delayed until every fallible input check has succeeded.
-    let lease = lease_bound_session(handle, &runtime.sessions, client_session_id)?;
-    let carry = carried_session_tokens(handle, lease.as_ref()).await?;
+    let admission = SessionAdmission::begin(handle, &runtime.sessions, target)?;
+    let carry = admission.carry(handle).await?;
     let count = |history: usize| {
         history.checked_add(prepared.prompt_tokens)
         .ok_or_else(|| Error::Invalid("prompt plus carried session tokens overflowed, shorten the input or start a fresh session".into()))
@@ -555,8 +542,7 @@ pub async fn submit_chat(
     generation_request.options.max_context = handle.model_max_context;
     let policy = crate::tool_protocol::request_policy(request, handle.tool_protocol.as_ref())
         .map_err(|e| Error::Invalid(format!("admit declared tool call policy: {e}")))?;
-    let session =
-        open_session_after_admission(runtime, handle, client_session_id, lease, worker).await?;
+    let session = admission.finish(runtime, handle, worker).await?;
     let placement = session.as_ref().map(SessionLeaseGuard::placement);
     let generation = match prefix_scope {
         Some(scope) => {
@@ -681,8 +667,12 @@ impl CompletionPlan {
                 "FIM completions are stateless; remove the session id".into(),
             ));
         }
-        let lease = lease_bound_session(&model, &runtime.sessions, conversational)?;
-        let carried = carried_session_tokens(&model, lease.as_ref()).await?;
+        let admission = SessionAdmission::begin(
+            &model,
+            &runtime.sessions,
+            ChatTarget::open_or_resume(conversational),
+        )?;
+        let carried = admission.carry(&model).await?;
         let count = |n: usize| {
             n.checked_add(prepared.prompt_tokens)
             .ok_or_else(||Error::Invalid("prompt plus session length overflowed; shorten the prompt or begin a new session".into()))
@@ -703,8 +693,7 @@ impl CompletionPlan {
             prepared.generation.options_mut(),
         )?;
         let worker = prompt::selected_slot(&sampling)?;
-        let session =
-            open_session_after_admission(runtime, &model, conversational, lease, worker).await?;
+        let session = admission.finish(runtime, &model, worker).await?;
         let generation = submit_completion(
             &model,
             prepared.generation,
@@ -768,5 +757,63 @@ async fn submit_completion(
                 .await
                 .map_err(Error::Submission)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_admission_rejects_a_late_binding_even_after_the_winner_finishes()
+    -> anyhow::Result<()> {
+        let runtime = Runtime::builder()
+            .model(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/tiny-llm"),
+            )
+            .config(crate::RuntimeConfig {
+                max_sessions: 1,
+                engine_config: crate::EngineConfig {
+                    native_device: Some(crate::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .parallel(1)
+            .build()
+            .await?;
+        let model = runtime.registry.resolve("")?.unwrap();
+        let name = "first-turn";
+        let begin =
+            || SessionAdmission::begin(&model, &runtime.sessions, ChatTarget::OpenOrResume(name));
+        // Both see an empty name. Pause one turn between accounting and publication.
+        let late = begin()?;
+        assert_eq!(late.carry(&model).await?.attended, 0);
+        let first = begin()?.finish(&runtime, &model, None).await?.unwrap();
+        let binding = first.binding().clone();
+        let base = model.engine.session_version(&first).await?;
+        drop(first);
+        runtime
+            .chat(vec![crate::ChatMessage::user("tok1 tok2")])
+            .session(name)
+            .max_tokens(2)
+            .generate()
+            .await?;
+        let version = || async {
+            let lease = begin()?.finish(&runtime, &model, None).await?.unwrap();
+            model.engine.session_version(&lease).await
+        };
+        let before = version().await?;
+        assert_ne!(before, base);
+        let result = late.finish(&runtime, &model, None).await;
+        assert!(
+            matches!(result, Err(Error::Conflict(ref reason)) if reason.contains(name) && reason.contains("retrying"))
+        );
+        assert_eq!(model.engine.worker_statuses()[0].worker.live_sessions, 1);
+        assert_eq!(runtime.sessions.inspect_placement(name)?, Some(binding));
+        assert_eq!(version().await?, before);
+        delete_session(&runtime, name).await?;
+        runtime.shutdown().await
     }
 }

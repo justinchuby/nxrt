@@ -4710,7 +4710,7 @@ mod native_fork_publication_tests {
         let lease = |id: &str| -> anyhow::Result<_> {
             Ok(sessions.acquire(sessions.get(id)?.context("missing session")?, id)?)
         };
-        let parent = crate::conversation::create_session(&state).await?;
+        let parent = crate::conversation::create_session(&state, "", None).await?;
         let initial = decoder_stamp(driver.session_version(&lease(&parent)?).await?);
         let (base, _) = advance(driver, lease(&parent)?, initial).await?;
         let child =
