@@ -528,6 +528,72 @@ fn over_budget_requests_fail_before_mapping() {
     assert!(err.to_string().contains("60 output pixels"), "{err:#}");
 }
 
+fn check_video_edit(
+    model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
+    request: impl Fn() -> Result<PipelineGenerateRequest>,
+    expected: &[f32],
+    [channels, h, w]: [i64; 3],
+) -> Result<()> {
+    let dir = tempdir()?;
+    let mut engine = package(dir.path(), model)?;
+    let generated = engine.run_named_pipeline_outputs(Some("text2video"), request()?)?;
+    assert_eq!(
+        generated.aggregate("image").unwrap().to_vec_f32()?,
+        expected
+    );
+    let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+    let source = || -> Result<_> {
+        Ok(request()?.with_input(
+            "source_image",
+            Tensor::from_slice_f32(
+                &vec![0.5; (2 * 3 * h * w * 4) as usize],
+                &[2, 3, 2 * h, 2 * w],
+            )?,
+        ))
+    };
+    let rgb = engine.run_pipeline_outputs(source()?)?;
+    assert_eq!(
+        rgb.aggregate("image").unwrap().shape(),
+        [2, 3, 2 * h, 2 * w]
+    );
+    assert_eq!(engine.component_invocations()["encoder"], 1);
+    assert!(
+        engine
+            .run_pipeline_outputs(source()?.with_input("batch", scalar(3)?))
+            .is_err()
+    );
+    let changed = source()?
+        .with_input("steps", scalar(5)?)
+        .with_input("strength", Tensor::from_slice_f32(&[0.8], &[])?);
+    let edited = engine.run_pipeline_outputs(changed)?;
+    assert_ne!(
+        edited.aggregate("image").unwrap().to_vec_f32()?,
+        rgb.aggregate("image").unwrap().to_vec_f32()?
+    );
+    let values: Vec<_> = (0..3 * channels * h * w)
+        .map(|i| (i % 17) as f32 / 17.)
+        .collect();
+    let latent = || -> Result<_> {
+        Ok(request()?.with_input(
+            "source_latent",
+            Tensor::from_slice_f32(&values, &[3, channels, h, w])?,
+        ))
+    };
+    let all = engine.run_named_pipeline_outputs(Some("latent2video"), latent()?)?;
+    let all = all.aggregate("image").unwrap().to_vec_f32()?;
+    let result = engine.run_named_pipeline_outputs(
+        Some("latent2video"),
+        latent()?.with_input("output_frames", scalar(2)?),
+    )?;
+    let selected = result.aggregate("image").unwrap();
+    assert_eq!(selected.shape(), [2, 3, 2 * h, 2 * w]);
+    let pixels = selected.to_vec_f32()?;
+    let frame = all.len() / 3;
+    assert_eq!(pixels[..frame], all[..frame]);
+    assert_eq!(pixels[frame..], all[2 * frame..]);
+    Ok(())
+}
+
 fn package(
     path: &Path,
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,

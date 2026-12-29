@@ -649,22 +649,65 @@ impl Grid {
 
 /// Initial state for pure noise or a noised source latent.
 pub fn initialize(limits: Limits, latent: [usize; 4], edit: bool) -> Result<Graph> {
-    let mut g = GraphBuilder::new(limits);
     let [batch, channels, height, width] = latent;
-    let dims = LatentShape::Spatial {
-        batch,
-        channels,
-        height,
-        width,
+    initialize_graph(
+        limits,
+        LatentShape::Spatial {
+            batch,
+            channels,
+            height,
+            width,
+        },
+        edit,
+    )
+}
+
+/// Mix frame-major VAE latents with the noise of a single NCTHW clip.
+pub fn initialize_clip(
+    limits: Limits,
+    [frames, channels, height, width]: [usize; 4],
+) -> Result<Graph> {
+    initialize_graph(
+        limits,
+        LatentShape::Volume {
+            batch: 1,
+            channels,
+            frames,
+            height,
+            width,
+        },
+        true,
+    )
+}
+
+fn initialize_graph(limits: Limits, shape: LatentShape, edit: bool) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let mut dims = shape.dims(&mut g, false)?;
+    let clip = matches!(shape, LatentShape::Volume { .. });
+    if clip {
+        dims[0] = 1usize.into();
     }
-    .dims(&mut g, false)?;
     let noise = g.input("noise", F, dims.clone())?;
     let gain = g.input("noise_gain", F, vec![])?;
     let mut mixed = g.ops().mul(&noise, &gain)?;
     if edit {
-        let source = g.input("source", F, dims)?;
+        let source = g.input(
+            "source",
+            F,
+            if clip {
+                vec![dims[2], dims[1], dims[3], dims[4]]
+            } else {
+                dims
+            },
+        )?;
         let gain = g.input("source_gain", F, vec![])?;
         let x = g.ops().mul(&source, &gain)?;
+        // Convert once before denoising. Addition broadcasts the singleton clip axis.
+        let x = if clip {
+            g.ops().transpose(&x, &[1, 0, 2, 3])?
+        } else {
+            x
+        };
         mixed = g.ops().add(&x, &mixed)?;
     }
     g.output("mixed", &mixed)?;

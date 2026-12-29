@@ -117,9 +117,8 @@ pub(super) fn assemble(
     }
     let edit = o.noise.edit();
     ensure!(
-        matches!(o.noise, NoiseInput::Supplied)
-            || (!video && text_tokens.is_none() && edit.is_some()),
-        "supply a seed or noise. Editing requires a still image pipeline with prompts or class IDs"
+        matches!(o.noise, NoiseInput::Supplied) || (text_tokens.is_none() && edit.is_some()),
+        "supply a seed or noise. Editing requires prompts or class IDs"
     );
     ensure!(
         text_tokens.is_none() || o.t5_tokens.is_none(),
@@ -428,7 +427,8 @@ pub(super) fn assemble(
             requests,
             &mut stages,
             limits,
-            request_shape,
+            decode,
+            spatial.batch,
             "initial_noise",
             EditEncoder::bind(encoder, &decoder, image)?,
         )?;
@@ -527,7 +527,13 @@ pub(super) fn assemble(
         image_programs(
             wf.build()?,
             requests,
-            if dit { "class2image" } else { "text2image" },
+            if dit {
+                Generation::Class
+            } else if video {
+                Generation::Video
+            } else {
+                Generation::Text
+            },
         )?,
         assets,
     )

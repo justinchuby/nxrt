@@ -390,7 +390,7 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
         options.guidance_scale = guidance;
         import_animatediff(
             path,
-            if split && matches!(noise, NoiseInput::Supplied) {
+            if split && !matches!(noise, NoiseInput::Philox) {
                 &adapter
             } else {
                 &dir
@@ -479,6 +479,12 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
         .unwrap()
         .to_vec_f32()?;
     let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
+    check_video_edit(
+        export(NoiseInput::ImageEdit { strength: 0.5 }, 3, 2, 4, guidance)?,
+        seeded,
+        &initial,
+        [4, 2, 4],
+    )?;
     // Compare both CFG branches against separately exported static clip layouts.
     for (frames, h, w, scale) in [(2, 4, 2, Some(2.)), (5, 2, 4, None)] {
         let request = seeded()?

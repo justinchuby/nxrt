@@ -885,9 +885,15 @@ fn fixed_variance_patch_workflows_match_framewise_reference() -> Result<()> {
         } else {
             let mut o = media_options(NoiseInput::ImageEdit { strength: 0.5 }, 1, 2);
             o.latent_height = None;
-            o.latent_width = None;
-            o.max_output_pixels = frames * 64;
-            assert!(import_diffusers(root, Arc::new(Admission), o).is_err());
+            o.latent_width = Some(6);
+            o.max_output_pixels = frames * 96;
+            o.t5_tokens = std::num::NonZeroUsize::new(7);
+            check_video_edit(
+                import_diffusers(root, Arc::new(Admission), o)?,
+                request,
+                &first,
+                [2, 4, 6],
+            )?;
         }
         assert_eq!(engine.component_invocations()["prepare_positive"], 2);
         let guided = request()?

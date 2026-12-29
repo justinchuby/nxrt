@@ -56,7 +56,7 @@ pub struct ImportArgs {
 #[command(next_help_heading = "Diffusers pipeline")]
 struct DiffusionArgs {
     /// Export RGB editing with default strength in (0, 1] plus latent and source-free generation.
-    #[arg(long, conflicts_with_all=["motion_dir","max_audio_samples"])]
+    #[arg(long, conflicts_with = "max_audio_samples")]
     edit_strength: Option<f64>,
     /// Raise the audio sample limit per channel, including the denoiser alignment.
     #[arg(long, conflicts_with = "motion_dir")]
