@@ -367,6 +367,17 @@ impl NativeDecoderTurnParticipant {
             .as_mut()
             .context("prefix restore requires the admitted decoder, reload the model")?;
         self.output_authority.ensure_native(native)?;
+        // Recurrent prefix selection excludes private kernel and proposer
+        // state. When the append undo already owns the entire live map,
+        // switching to a funded peer needs no additional retained snapshot.
+        if let NativeTurnBaseline::PreservedPrefix {
+            host_past: Some(undo),
+            ..
+        } = &self.baseline
+            && undo.covers_map_replacement(native)
+        {
+            return Ok(true);
+        }
         match NativeTurnBaseline::replacement(engine, self.session_id) {
             Ok(undo) => {
                 self.baseline = undo;

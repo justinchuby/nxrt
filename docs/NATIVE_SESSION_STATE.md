@@ -313,6 +313,30 @@ bazelisk test //:nxrt-engine-test \
   --test_arg=recurrent_joint_prefix_ --test_output=all --nocache_test_results
 ```
 
+#### Reuse a recurrent checkpoint under memory pressure
+
+Use `run_edit` above with a Native decoder that allows prefix reuse and
+keeps recurrent state in Host tensors. The in-memory index belongs to
+the engine. You can skip `enable_blocks` for this example.
+
+1. In session A, pass seven tokens with `stable_tokens = 5`. Let the turn
+   commit. Check `engine.recurrent_prefix_cache_stats().stores` to confirm
+   that the engine kept the checkpoint.
+2. In session B on the same engine and in the same scope, process the
+   first three tokens. Then call `run_edit` with the full seven tokens
+   and the same boundary at five.
+3. If the checkpoint is still resident and eligible, expect
+   `result.prefix_cache_hit_len == 5`. The decoder evaluates the last two
+   prompt tokens. Cancelling before commit leaves B at its prior version.
+
+When the turn already holds the exact original Host tensors for rollback,
+the engine can switch to A's checkpoint without reserving another snapshot.
+You do not need to pin B first. Both sets of tensors stay funded until
+the decision. Normal forward execution still needs working memory.
+Separate writable CPU KV buffers require their own rollback protection.
+An evicted checkpoint or insufficient rollback capacity can reduce reuse.
+[Run the pressure and cancellation checks](validation/state-kv/README.md#check-recurrent-checkpoint-ownership).
+
 #### Reusing blocks across model loads
 
 For a Native decoder with Host snapshots, setting a cache directory and

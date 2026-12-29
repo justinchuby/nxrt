@@ -40,6 +40,27 @@ longest blocks. Both a named turn and a continuous batch slot must read
 three blocks, restore six rows and produce the cold reference tokens.
 The KV case checks lazy lookup, length, signature and the exclusive floor.
 
+## Check recurrent checkpoint ownership
+
+Run [the two-session example](../../NATIVE_SESSION_STATE.md#reuse-a-recurrent-checkpoint-under-memory-pressure)
+from the repository root using the bundled Native CPU fixture.
+
+```sh
+bazelisk test //:nxrt-engine-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=recurrent_live_prefix_ --test_output=all --nocache_test_results
+```
+
+Expect five passes. The pressure case reserves all remaining Host headroom
+after turn admission, selects five saved rows over three live rows with
+and without a pin, then releases the pressure and aborts. The ownership
+case starts with a funded original checkpoint. It checks that both grants
+remain held during the exchange, that cancellation restores the original
+owner and that a committed retry matches the reference tokens. The guard
+case rejects a different map at the same length and a separate mutable
+CPU bank. The last two cases cover streaming, failure and competition with
+a longer live prefix.
+
 ## Check CPU prefix storage
 
 Run the [CPU restore cases](../../NATIVE_SESSION_STATE.md#storage-and-publication)
