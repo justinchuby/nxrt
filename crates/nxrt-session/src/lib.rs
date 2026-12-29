@@ -2672,7 +2672,7 @@ pub struct BlockQuantizedMoeTrafficSnapshot {
 /// # }
 /// ```
 pub struct BlockQuantizedMoeTrafficObserver<'a> {
-    exec: &'a mut executor::Executor,
+    plan: &'a mut session_plan::SessionPlan,
     inputs: &'a [IoMeta],
     phase: BlockQuantizedMoeTrafficPhase,
     request_id: u32,
@@ -2691,19 +2691,29 @@ fn validate_warmup_shapes(inputs: &[IoMeta], shapes: &[WarmupShape]) -> Result<(
 }
 
 impl BlockQuantizedMoeTrafficObserver<'_> {
+    // Only the counters belong to the selected executor. Use the session
+    // plan for every execution, workspace request and graph operation.
+    fn counters(&mut self) -> Result<&mut executor::Executor> {
+        self.plan
+            .require_persistent_mut("BlockQuantizedMoE traffic observation")
+    }
+
     pub fn reset_phase(&mut self, phase: BlockQuantizedMoeTrafficPhase) -> Result<()> {
-        self.exec.finish_device_validation_boundary()?;
-        self.exec.reset_block_quantized_moe_traffic()?;
+        let counters = self.counters()?;
+        counters.finish_device_validation_boundary()?;
+        counters.reset_block_quantized_moe_traffic()?;
         self.phase = phase;
         Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<BlockQuantizedMoeTrafficSnapshot> {
-        self.exec.finish_device_validation_boundary()?;
+        let counters = self.counters()?;
+        counters.finish_device_validation_boundary()?;
+        let traffic = counters.snapshot_block_quantized_moe_traffic()?;
         Ok(BlockQuantizedMoeTrafficSnapshot {
             phase: self.phase,
             request_id: self.request_id,
-            traffic: self.exec.snapshot_block_quantized_moe_traffic()?,
+            traffic,
         })
     }
 
@@ -2712,12 +2722,13 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        Ok(self.exec.prepare_with_device_bindings(inputs, bindings)?)
+        self.plan
+            .prepare_with_device_bindings(inputs, bindings, None)
     }
 
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
         validate_warmup_shapes(self.inputs, shapes)?;
-        Ok(self.exec.warmup()?)
+        self.plan.warmup(None)
     }
 
     pub fn run_with_device_bindings(
@@ -2725,7 +2736,7 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        Ok(self.exec.run_with_device_bindings(inputs, bindings)?)
+        self.plan.run_with_device_bindings(inputs, bindings)
     }
 
     pub fn try_capture_with_device_bindings(
@@ -2733,20 +2744,18 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        Ok(self
-            .exec
-            .try_capture_with_device_bindings(inputs, bindings)?)
+        self.plan.try_capture_with_device_bindings(inputs, bindings)
     }
 
     pub fn replay_device_graph(
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphReplayResult> {
-        Ok(self.exec.replay_device_graph(bindings)?)
+        self.plan.replay_device_graph(bindings)
     }
 
     pub fn reset_device_graph(&mut self) -> Result<bool> {
-        Ok(self.exec.reset_device_graph()?)
+        self.plan.reset_device_graph()
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -2754,8 +2763,9 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        let validation = self.exec.finish_device_validation_boundary();
-        let disarm = self.exec.disarm_block_quantized_moe_traffic();
+        let counters = self.counters()?;
+        let validation = counters.finish_device_validation_boundary();
+        let disarm = counters.disarm_block_quantized_moe_traffic();
         if disarm.is_ok() {
             self.active = false;
         }
@@ -3418,17 +3428,19 @@ impl InferenceSession {
         &mut self,
         config: BlockQuantizedMoeTrafficConfig,
     ) -> Result<BlockQuantizedMoeTrafficObserver<'_>> {
-        let exec = self
+        self.exec.ensure_original_host_arena()?;
+        let armed = self
             .exec
-            .require_persistent_mut("BlockQuantizedMoE traffic observation")?;
-        let armed = exec.arm_block_quantized_moe_traffic(config.request_id)?;
+            .run_identity("BlockQuantizedMoE traffic observation", |exec| {
+                Ok(exec.arm_block_quantized_moe_traffic(config.request_id)?)
+            })?;
         if armed == 0 {
             return Err(SessionError::Internal(
                 "session has no prepared BlockQuantizedMoE kernel to observe".into(),
             ));
         }
         Ok(BlockQuantizedMoeTrafficObserver {
-            exec,
+            plan: &mut self.exec,
             inputs: &self.inputs,
             phase: BlockQuantizedMoeTrafficPhase::Load,
             request_id: config.request_id,

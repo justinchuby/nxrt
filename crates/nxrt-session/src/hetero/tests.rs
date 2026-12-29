@@ -46,6 +46,8 @@ use nxrt_loader::proto::onnx;
 
 use super::*;
 
+type TestKernelWrapper = fn(Box<dyn Kernel>) -> Box<dyn Kernel>;
+
 #[derive(Default)]
 struct RegionAudit {
     initializer_owners: AtomicUsize,
@@ -108,6 +110,7 @@ struct AcceleratorEp {
     graph_claims: Vec<&'static str>,
     claim_only: Vec<&'static str>,
     device_sized: Vec<&'static str>,
+    wrap_kernel: Option<TestKernelWrapper>,
     unavailable_kernel: bool,
     missing_leaf_handler: bool,
     device: DeviceId,
@@ -175,6 +178,7 @@ impl AcceleratorEp {
             graph_claims: Vec::new(),
             claim_only: Vec::new(),
             device_sized: Vec::new(),
+            wrap_kernel: None,
             unavailable_kernel: false,
             missing_leaf_handler: false,
             // Mlx is host-accessible, so the CPU execution path stays valid while
@@ -512,7 +516,11 @@ impl ExecutionProvider for AcceleratorEp {
         if self.device_sized.contains(&op.op_type.as_str()) {
             return Ok(Box::new(DeviceSizedKernel));
         }
-        self.inner.get_kernel(op, shapes, opset)
+        let kernel = self.inner.get_kernel(op, shapes, opset)?;
+        Ok(match self.wrap_kernel {
+            Some(wrap) => wrap(kernel),
+            None => kernel,
+        })
     }
     fn executor_kernel_scope(&self, _: &Node) -> ExecutorKernelScope {
         if self.audit.is_some() {
@@ -8112,6 +8120,15 @@ fn private_host_root_retains_the_exact_prepared_resource_envelope() {
         .funding(DeviceKey::HOST)
         .unwrap();
     session.validate_temporary_host_arena(&funding).unwrap();
+    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    let error = session
+        .observe_block_quantized_moe_traffic(crate::BlockQuantizedMoeTrafficConfig {
+            request_id: 1,
+        })
+        .err()
+        .expect("an observer cannot reset a graph in a private Host arena");
+    assert!(error.to_string().contains("original Host arena"), "{error}");
+    session.finish_temporary_host_arena(ticket).unwrap();
 
     // Native decode names its Host twice and funds verification separately.
     let mut decode = crate::InferenceSession::builder()

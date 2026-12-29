@@ -54,6 +54,11 @@ fn region_schedule_checks_identity_workspace_before_publication() {
             .try_capture_with_device_bindings(&feeds, &mut bindings),
     );
     rejects(session.exec.replay_device_graph(&mut bindings));
+    rejects(
+        session.observe_block_quantized_moe_traffic(crate::BlockQuantizedMoeTrafficConfig {
+            request_id: 17,
+        }),
+    );
     assert_eq!(bindings[0].read_bytes().unwrap(), sentinel);
     std::mem::swap(
         session.exec.single_mut().unwrap(),
@@ -66,6 +71,104 @@ fn region_schedule_checks_identity_workspace_before_publication() {
         .run_with_device_bindings(&feeds, &mut bindings)
         .unwrap();
     assert_eq!(bindings[0].read_bytes().unwrap(), expected[0].as_bytes());
+}
+
+#[test]
+fn traffic_observation_keeps_bound_execution_on_the_session_plan() {
+    use crate::{BlockQuantizedMoeTrafficConfig, BlockQuantizedMoeTrafficPhase};
+    use nxrt_ep_api::BlockQuantizedMoeTraffic;
+
+    // An ordinary CPU kernel implements the optional counters so the observer
+    // lifecycle can be checked independently of CUDA graph support.
+    struct Probe {
+        inner: Box<dyn Kernel>,
+        armed: bool,
+        bytes: AtomicUsize,
+    }
+    impl Kernel for Probe {
+        fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> EpResult<()> {
+            self.inner.execute(inputs, outputs)?;
+            if self.armed {
+                self.bytes
+                    .fetch_add(inputs[0].byte_size(), Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn arm_block_quantized_moe_traffic(&mut self, _: u32) -> EpResult<bool> {
+            assert!(!self.armed);
+            self.armed = true;
+            self.reset_block_quantized_moe_traffic()?;
+            Ok(true)
+        }
+
+        fn reset_block_quantized_moe_traffic(&mut self) -> EpResult<()> {
+            self.bytes.store(0, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn snapshot_block_quantized_moe_traffic(
+            &self,
+        ) -> EpResult<Option<BlockQuantizedMoeTraffic>> {
+            assert!(self.armed);
+            Ok(Some(BlockQuantizedMoeTraffic {
+                logical_route_demand_bytes: self.bytes.load(Ordering::Relaxed) as u64,
+                ..Default::default()
+            }))
+        }
+
+        fn disarm_block_quantized_moe_traffic(&mut self) -> EpResult<()> {
+            self.armed = false;
+            Ok(())
+        }
+    }
+    let mut ep = AcceleratorEp::new(vec!["Relu"]);
+    ep.device = DeviceId::cpu();
+    ep.wrap_kernel = Some(|inner| {
+        Box::new(Probe {
+            inner,
+            armed: false,
+            bytes: AtomicUsize::new(0),
+        })
+    });
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(build_chain(&["Relu"]), weights())
+        .execution_provider(Arc::new(ep))
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let feeds = [("x", &input)];
+    let expected = session.run(&feeds).unwrap();
+    let mut bindings = [session
+        .allocate_device_output_binding("t0", DataType::Float32, vec![4], vec![4])
+        .unwrap()];
+    for request_id in [17, 18] {
+        let mut observer = session
+            .observe_block_quantized_moe_traffic(BlockQuantizedMoeTrafficConfig { request_id })
+            .unwrap();
+        observer.warmup(&[]).unwrap();
+        observer
+            .prepare_with_device_bindings(&feeds, &mut bindings)
+            .unwrap()
+            .require_complete()
+            .unwrap();
+        observer
+            .reset_phase(BlockQuantizedMoeTrafficPhase::Decode)
+            .unwrap();
+        let outputs = observer
+            .run_with_device_bindings(&feeds, &mut bindings)
+            .unwrap();
+        assert!(outputs[0].is_none());
+        let snapshot = observer.snapshot().unwrap();
+        assert_eq!(snapshot.phase, BlockQuantizedMoeTrafficPhase::Decode);
+        assert_eq!(snapshot.request_id, request_id);
+        assert_eq!(snapshot.traffic.logical_route_demand_bytes, 16);
+        assert_eq!(bindings[0].read_bytes().unwrap(), expected[0].as_bytes());
+        assert!(!observer.reset_device_graph().unwrap());
+        if request_id == 18 {
+            observer.finish().unwrap();
+        }
+    }
 }
 
 fn softmax_chain(providers: &[ProviderPlacement]) -> (Graph, Vec<Partition>) {

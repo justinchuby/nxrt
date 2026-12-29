@@ -435,9 +435,10 @@ impl SessionPlan {
 
     pub(crate) fn run_identity<T>(
         &mut self,
+        operation: &str,
         bind: impl FnOnce(&mut Executor) -> Result<T>,
     ) -> Result<T> {
-        self.require_persistent("identity port binding")?;
+        self.require_persistent(operation)?;
         self.native.run_identity(bind)
     }
 

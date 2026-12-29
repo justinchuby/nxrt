@@ -272,7 +272,7 @@ impl crate::session_plan::SessionPlan {
             // SAFETY: same synchronous lifetime and caller alias contract.
             return unsafe { routes.run_external_host(native, inputs, external, lane) };
         }
-        self.run_identity(|exec| {
+        self.run_identity("external tensor binding", |exec| {
             let mut bindings = Vec::with_capacity(external.len());
             for binding in external {
                 // SAFETY: external owners stay borrowed for the whole call.
