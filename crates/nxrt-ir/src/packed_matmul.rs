@@ -277,6 +277,32 @@ pub(crate) fn verified_packed_mul_mat(
     }
 }
 
+/// View a channel-biased Gemm as its product and a required epilogue.
+/// Consumers must preserve C. Keep the two-input recognizers strict so a
+/// provider without an epilogue can never silently discard it.
+pub fn channel_product(graph: &Graph, node: &Node) -> Option<(Node, ValueId)> {
+    let [Some(x), Some(w), Some(c)] = node.inputs() else {
+        return None;
+    };
+    if crate::gemm::linear_trans_b(graph, node) != Some(true) {
+        return None;
+    }
+    let [n, _] = graph.value(*w).tensor_shape()?.as_slice() else {
+        return None;
+    };
+    let dtype = graph.value(*x).tensor_dtype()?;
+    if n.as_static()? == 0
+        || graph.value(*c).tensor_shape()?.as_slice() != [*n]
+        || !matches!(dtype, DataType::Float32 | DataType::Float16)
+        || [*c, *w, node.outputs()[0]?]
+            .iter()
+            .any(|&id| graph.value(id).tensor_dtype() != Some(dtype))
+    {
+        return None;
+    }
+    Some((node.clone().with_inputs(vec![Some(*x), Some(*w)]), *c))
+}
+
 impl PackedMatMul {
     pub fn recognize(
         graph: &Graph,

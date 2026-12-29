@@ -1433,6 +1433,10 @@ impl ExecutionProvider for DriftProvider {
             nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
         ));
         if self.backend.name == "metal" {
+            // Keep sibling projections eligible for one parallel kernel.
+            passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
+                packed_matmul::accepts,
+            )));
             passes.push(Box::new(
                 nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
                     packed_matmul::parallel::accepts,

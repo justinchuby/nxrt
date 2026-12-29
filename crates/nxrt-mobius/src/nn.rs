@@ -335,10 +335,8 @@ pub(crate) fn project(
     matrix: &Value,
     bias: Option<&Value>,
     orientation: WeightOrientation,
-    source: &Parameter,
 ) -> Result<Value> {
-    // Packed projection matchers require a two-input Gemm.
-    if let Some(bias) = bias.filter(|_| source.binding().packed_format.is_none()) {
+    if let Some(bias) = bias {
         let trans_b = orientation == WeightOrientation::OutputInput;
         functional::validate_linear(op, input, matrix, Some(bias), trans_b)?;
         op.onnx(
@@ -367,14 +365,7 @@ impl Module for Linear {
             .map(|bias| read_parameter(op, bias, self.dtype))
             .transpose()?;
         let output = match &self.output_scale {
-            None => project(
-                op,
-                &input,
-                &weight,
-                bias.as_ref(),
-                self.orientation,
-                &self.weight,
-            )?,
+            None => project(op, &input, &weight, bias.as_ref(), self.orientation)?,
             Some(scale) => {
                 let projection = functional::linear(op, &input, &weight, None, self.orientation)?;
                 let scale = read_parameter(op, scale, self.dtype)?;

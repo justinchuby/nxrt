@@ -640,7 +640,7 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
             .iter()
             .filter_map(|(id, node)| {
                 ((node.is_default_domain() && node.op_type == "MatMul")
-                    || nxrt_ir::packed_matmul::is_transposed_gemm(graph, node)
+                    || nxrt_ir::gemm::linear_trans_b(graph, node) == Some(true)
                     || (node.domain() == nxrt_ir::gguf_functions::DOMAIN
                         && node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT))
                     .then_some(id)
@@ -655,6 +655,8 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
         let mut any_lowered = false;
         for id in candidates {
             let node = graph.node(id);
+            let affine = nxrt_ir::packed_matmul::channel_product(graph, node);
+            let node = affine.as_ref().map_or(node, |(product, _)| product);
             let packed = if node.domain() == nxrt_ir::gguf_functions::DOMAIN
                 && node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT
             {
@@ -663,6 +665,11 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                 PackedMatMul::recognize(graph, node, &captured, uniform_block_layout)
                     .or_else(|err| recognize_fp16_packed_matmul(graph, node, &captured).ok_or(err))
             };
+            let bias = affine.map(|(_, c)| c);
+            if bias.is_some() && graph.opset_import("").unwrap_or(0) < nxrt_ir::gemm::ND_GEMM_OPSET
+            {
+                continue;
+            }
             let Ok(packed) = packed else {
                 continue;
             };
@@ -791,6 +798,9 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                     vec![Some(act), Some(rhs)],
                     vec![output],
                 );
+                if let Some(c) = bias {
+                    node.push_input(Some(c));
+                }
                 if gemm && !self.transpose_weights_to_kn {
                     node.attributes.insert("transB".into(), Attribute::Int(1));
                 }
@@ -984,7 +994,9 @@ mod tests {
             let x = g.inputs()[0];
             let transpose = g.value(g.node(id).inputs()[1].unwrap()).producer().unwrap();
             let rhs = g.node(transpose).inputs()[0];
-            let mut gemm = Node::new(id, "Gemm", vec![Some(x), rhs], vec![y]);
+            let bias = g.create_value(dtype, static_shape([4]));
+            g.add_input(bias);
+            let mut gemm = Node::new(id, "Gemm", vec![Some(x), rhs, Some(bias)], vec![y]);
             gemm.attributes.insert("transB".into(), Attribute::Int(1));
             g.replace_node(id, gemm);
             g.remove_node(transpose);
@@ -995,8 +1007,9 @@ mod tests {
             .run(&mut g, &PassContext::new())
             .unwrap();
             assert_eq!(g.num_nodes(), 2);
-            assert!(nxrt_ir::packed_matmul::is_transposed_gemm(&g, g.node(id)));
-            let info = AffineMatMul::recognize(&g, g.node(id), &HashSet::new()).unwrap();
+            let (product, c) = nxrt_ir::packed_matmul::channel_product(&g, g.node(id)).unwrap();
+            assert_eq!(c, bias);
+            let info = AffineMatMul::recognize(&g, &product, &HashSet::new()).unwrap();
             assert_eq!(
                 (info.k, info.n, info.transposed, info.compute_dtype),
                 (64, 4, true, dtype)

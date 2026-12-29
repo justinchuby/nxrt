@@ -137,8 +137,9 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
         passes.push(Box::new(projection_fusion));
     }
     // Preserve immutable quantized RHS topology before generic MatMul+Add
-    // becomes FusedMatMulBias. Packed bases keep two inputs and the original
-    // Add, including its broadcasting and overlay/base-output identity.
+    // becomes FusedMatMulBias. A channel bias authored as Gemm C goes directly
+    // to the packed kernel. Preserve separately authored Add rounding and
+    // overlay/base-output identity.
     // q8_k lowers Q2_K/Q4_K/Q5_K/Q6_K to ggml Q8_K integer activation dots and
     // q8_0 lowers Q4_0/Q5_0/Q8_0 to per-32 f16-scale Q8_0 activation dots,
     // as the model's packed activation arithmetic metadata selects.

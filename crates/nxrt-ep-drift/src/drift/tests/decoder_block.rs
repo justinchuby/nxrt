@@ -4964,10 +4964,15 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
             Attribute::Ints(vec![columns as i64, depth as i64]),
         );
         graph.insert_node(decode);
-        for gemm in [false, true] {
+        for (gemm, biased) in [(false, false), (true, false), (true, true)] {
             let mut graph = graph.clone();
             if gemm {
                 let mut projection = Node::new(NodeId(1), "Gemm", vec![Some(x), Some(w)], vec![y]);
+                if biased {
+                    let c = graph.create_value(DataType::Float32, static_shape([columns]));
+                    graph.add_input(c);
+                    projection.push_input(Some(c));
+                }
                 projection
                     .attributes
                     .insert("transB".into(), Attribute::Int(1));
@@ -4985,11 +4990,13 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
             let mut plan = graph.clone();
             PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
                 .run(&mut plan, &PassContext::new())?;
-            assert_eq!(plan.num_nodes(), 1, "gemm={gemm}, rows={rows}");
-            assert!(
+            assert_eq!(plan.num_nodes(), 1 + usize::from(biased));
+            assert_eq!(
                 plan.nodes()
                     .values()
-                    .all(crate::packed_matmul::accepts_graph)
+                    .filter(|n| crate::packed_matmul::accepts_graph(n))
+                    .count(),
+                1
             );
             let executable = crate::drift::graph::compile(&device, &graph)?;
             let input: Vec<_> = (0..rows * depth)
@@ -4999,21 +5006,29 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
             let mut weights = device.allocate(packed.len(), true)?;
             weights.host_bytes()?.copy_from_slice(&packed);
             let mut result = device.allocate(rows * columns * 4, true)?;
+            let c: Vec<_> = (0..columns).map(|j| j as f32 * 0.25 - 0.5).collect();
+            let bias = shared(&device, &c)?;
+            let mut inputs = vec![
+                activation.span(0..input.len() * 4)?,
+                weights.span(0..packed.len())?,
+            ];
+            if biased {
+                inputs.push(bias.span(0..columns * 4)?);
+            }
             device.execute(&[Dispatch {
                 executable: &executable,
-                inputs: &[
-                    activation.span(0..input.len() * 4)?,
-                    weights.span(0..packed.len())?,
-                ],
+                inputs: &inputs,
                 outputs: &[result.span(0..rows * columns * 4)?],
             }])?;
             let expected: Vec<_> = input
                 .chunks_exact(depth)
                 .flat_map(|row| q8_reference(&packed, row))
+                .enumerate()
+                .map(|(i, x)| if biased { x + c[i % columns] } else { x })
                 .collect();
             assert!(
                 max_abs_difference(result.host_bytes()?, &expected) < 1e-5,
-                "gemm={gemm}, rows={rows}, depth={depth}"
+                "gemm={gemm}, biased={biased}, rows={rows}, depth={depth}"
             );
         }
     }

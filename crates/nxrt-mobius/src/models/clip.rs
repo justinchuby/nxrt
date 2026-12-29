@@ -2439,7 +2439,6 @@ impl ProjectorModule {
                             &w,
                             b.as_ref(),
                             crate::functional::WeightOrientation::InputOutput,
-                            weight,
                         )
                     }
                 }

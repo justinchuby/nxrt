@@ -1639,3 +1639,69 @@ fn unit_spatial_fold_preserves_batch_and_patch_order_without_reordering() {
 
 #[path = "support/quality.rs"]
 mod quality;
+
+#[test]
+fn packed_linear_keeps_bias_through_native_cpu_streaming() {
+    let weight = Parameter::new(TensorBinding {
+        name: "proj.weight".into(),
+        storage_dtype: DataType::Uint8,
+        storage_shape: vec![68],
+        logical_shape: vec![2, 32],
+        packed_format: Some("gguf:q8_0".into()),
+    });
+    let bias = Parameter::new(TensorBinding {
+        name: "proj.bias".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![2],
+        logical_shape: vec![2],
+        packed_format: None,
+    });
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let x = builder
+        .input("x", DataType::Float32, static_shape([1, 32]))
+        .unwrap();
+    let y = Linear::new(weight, Some(bias), DataType::Float32)
+        .unwrap()
+        .forward(&mut builder.ops(), x)
+        .unwrap();
+    builder.output("y", &y).unwrap();
+    let mut graph = builder.finish_component().unwrap().into_parts().0;
+    let gemm = graph.node(graph.value(graph.outputs()[0]).producer().unwrap());
+    assert_eq!(gemm.op_type, "Gemm");
+    let c = gemm.inputs()[2].unwrap();
+    let dq = graph.node(graph.value(gemm.inputs()[1].unwrap()).producer().unwrap());
+    let w = dq.inputs()[0].unwrap();
+    let mut bytes = vec![1; 68];
+    for block in bytes.chunks_exact_mut(34) {
+        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+    }
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(nxrt_ir::TensorData::from_raw(DataType::Uint8, vec![68], bytes).into()),
+    );
+    graph.set_initializer(
+        c,
+        WeightRef::Inline(
+            nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [1f32, -2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut session = InferenceSession::from_graph(graph).unwrap();
+    let compiled = session.graph();
+    let fused = compiled.node(compiled.value(compiled.outputs()[0]).producer().unwrap());
+    assert_eq!(fused.op_type, "BlockQuantizedMatMul");
+    assert_eq!(fused.inputs().len(), 3);
+    assert_eq!(compiled.num_nodes(), 1);
+    let input = Tensor::from_f32(&[1, 32], &[1.; 32]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [33., 30.]
+    );
+}

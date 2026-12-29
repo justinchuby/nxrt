@@ -105,8 +105,7 @@ impl Definition {
                 spec.weight
             )));
         }
-        let source = self.parameter(&spec.weight)?;
-        let mut weight = read_parameter(op, &source, DataType::Float32)?;
+        let mut weight = self.compute_parameter(op, &spec.weight)?;
         if scale != 1. {
             weight = op.onnx("Mul", &[(&weight).into(), Input::F32(scale)], &[])?;
         }
@@ -121,7 +120,6 @@ impl Definition {
             &weight,
             bias.as_ref(),
             WeightOrientation::OutputInput,
-            &source,
         )
     }
 
