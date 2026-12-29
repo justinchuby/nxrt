@@ -9106,24 +9106,13 @@ impl RegionRouting {
     // A previous failure may belong to a later region or a sibling lane.
     // Reject it before reserving scratch or letting an earlier writer run.
     // This snapshot never substitutes for admission at actual submission.
-    fn settle_submissions(&mut self) -> Result<()> {
+    pub(crate) fn settle_submissions(&mut self) -> Result<()> {
         self.transfers.settle()?;
         for &index in &self.program.device_runtimes {
             self.program.steps[index]
                 .device_call()
                 .invocation
                 .ensure_not_quarantined()?;
-        }
-        Ok(())
-    }
-
-    // Routed recordings belong to an exclusive execution lane. A session
-    // boundary cannot retire those recordings or assume a dropped lane
-    // proved completion. Also drain deferred Native region validation here.
-    pub(crate) fn finish_graph_boundary(&mut self, native: &mut [Executor]) -> Result<()> {
-        self.settle_submissions()?;
-        for region in native {
-            region.finish_pending_device_validation()?;
         }
         Ok(())
     }

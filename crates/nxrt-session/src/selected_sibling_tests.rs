@@ -375,18 +375,20 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
         [3.5, 2.5, 1.5],
     ];
 
+    let allocate_state = |plan: &crate::session_plan::SessionPlan| {
+        let input = "past_state";
+        let output = "present_state";
+        let dtype = DataType::Float32;
+        plan.binding_executor(Some(input), Some(output), dtype, &[W], &[W])
+            .unwrap()
+            .allocate_device_binding(input.into(), Some(output.into()), dtype, vec![W], vec![W])
+            .unwrap()
+    };
+
     // Reference: every step on the main (Scan) exec, in-place device state.
     let reference_states = {
         let mut main = build_main_exec(recurrent_state_graph());
-        let mut binding = main
-            .allocate_device_binding(
-                "past_state".into(),
-                Some("present_state".into()),
-                DataType::Float32,
-                vec![W],
-                vec![W],
-            )
-            .unwrap();
+        let mut binding = allocate_state(&main);
         binding.write_bytes(0, &[0u8; W * 4]).unwrap();
         let x0 = Tensor::from_f32(&[prefill.len() / W, W], &prefill).unwrap();
         main.run_with_device_bindings(&[("x", &x0)], std::slice::from_mut(&mut binding))
@@ -406,15 +408,7 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
     let mut sib = session_build::build_decode_inline_sibling(&mut main, Default::default(), None)
         .unwrap()
         .unwrap();
-    let mut binding = main
-        .allocate_device_binding(
-            "past_state".into(),
-            Some("present_state".into()),
-            DataType::Float32,
-            vec![W],
-            vec![W],
-        )
-        .unwrap();
+    let mut binding = allocate_state(&main);
     binding.write_bytes(0, &[0u8; W * 4]).unwrap();
     let ptr_before = binding.device_ptr();
     let x0 = Tensor::from_f32(&[prefill.len() / W, W], &prefill).unwrap();
