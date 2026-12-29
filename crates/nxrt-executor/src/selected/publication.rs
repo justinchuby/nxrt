@@ -47,17 +47,33 @@ impl OutputPositions {
 
     pub(super) fn fully_bound(
         &self,
+        graph: &Graph,
         outputs: &RegionOutputs<'_>,
         external: &ExternalBindings<'_>,
-    ) -> bool {
-        // An owned result may have external storage for an interior value
-        // (e.g. a control-flow branch). Only bound destinations resolve each
-        // port against graph outputs. Repeated positions share one writer.
-        if !matches!(outputs.0, Destination::Bound(_) | Destination::AllBound) {
-            return false;
+    ) -> Result<bool> {
+        match &outputs.0 {
+            Destination::Tensors(..) | Destination::Values(_) => return Ok(false),
+            Destination::Bound(_) | Destination::AllBound => {}
+            Destination::Routed(plan, _) => {
+                let strings = plan.strings;
+                if graph.outputs().len() != plan.count {
+                    return Err(RuntimeError::Internal(format!(
+                        "routed region output count changed from {} to {}. Rebuild its port assignments",
+                        plan.count,
+                        graph.outputs().len()
+                    )));
+                }
+                // Byte-only regions keep the constant-time coverage check.
+                // With strings, prove every missing binding is an expected
+                // managed output before opening a device submission.
+                if !strings.is_empty() {
+                    plan.check_mixed_outputs(graph, external)?;
+                    return Ok(false);
+                }
+            }
         }
         debug_assert!(external.outputs.keys().all(|id| self.contains(id)));
-        external.outputs.len() == self.first.len()
+        Ok(external.outputs.len() == self.first.len())
     }
 
     pub(super) fn contains(&self, value: &ValueId) -> bool {
@@ -84,6 +100,36 @@ enum Destination<'a> {
     Values(&'a mut Vec<SessionOutput>),
     Bound(&'a mut crate::DeviceBindingOutputs),
     AllBound,
+    Routed(&'a RoutedPublication<'a>, &'a mut SmallVec<Tensor, 1>),
+}
+
+// Keep the ordinary output descriptor small. Only a routed invocation
+// needs the ordered string positions and temporary ownership.
+struct RoutedPublication<'a> {
+    count: usize,
+    strings: &'a [usize],
+}
+
+impl RoutedPublication<'_> {
+    fn check_mixed_outputs(&self, graph: &Graph, external: &ExternalBindings<'_>) -> Result<()> {
+        let mut planned = self.strings.iter().copied().peekable();
+        for (slot, id) in graph.outputs().iter().enumerate() {
+            let managed = graph.value(*id).dtype() == DataType::String;
+            if managed != planned.next_if_eq(&slot).is_some()
+                || managed == external.outputs.contains_key(id)
+            {
+                return Err(RuntimeError::Internal(format!(
+                    "routed region has a mismatched or unbound output at slot {slot}. Bind each numeric output and reserve only strings for managed publication"
+                )));
+            }
+        }
+        if let Some(slot) = planned.next() {
+            return Err(RuntimeError::Internal(format!(
+                "unexpected managed output slot {slot}. Rebuild the region's ordered output ports"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl RegionOutputs<'_> {
@@ -115,6 +161,28 @@ impl RegionOutputs<'_> {
         Ok(outputs)
     }
 
+    /// Only managed strings need an owned result at an interior boundary.
+    /// Keep them private until validation and workspace cleanup have succeeded.
+    pub fn routed(
+        count: usize,
+        strings: &[usize],
+        execute: impl FnOnce(RegionOutputs<'_>) -> Result<()>,
+    ) -> Result<SmallVec<Tensor, 1>> {
+        let mut values = SmallVec::with_capacity(strings.len());
+        execute(RegionOutputs(Destination::Routed(
+            &RoutedPublication { count, strings },
+            &mut values,
+        )))?;
+        if values.len() != strings.len() {
+            return Err(RuntimeError::Internal(format!(
+                "region published {} managed strings for {} planned outputs. Rebuild its port assignments",
+                values.len(),
+                strings.len()
+            )));
+        }
+        Ok(values)
+    }
+
     /// Tensor-only consumers need an actionable error before any kernel runs.
     fn tensor_operation(&self) -> Option<&'static str> {
         match &self.0 {
@@ -122,11 +190,16 @@ impl RegionOutputs<'_> {
             Destination::Tensors(_, operation) => Some(operation),
             Destination::Bound(_) => Some("run_with_device_bindings"),
             Destination::AllBound => Some("execution with all outputs bound"),
+            Destination::Routed(..) => Some("routed tensor execution"),
         }
     }
 
     pub(super) fn requires_bound_outputs(&self) -> bool {
-        matches!(self.0, Destination::AllBound)
+        match &self.0 {
+            Destination::AllBound => true,
+            Destination::Routed(plan, _) => plan.strings.is_empty(),
+            _ => false,
+        }
     }
 
     pub(super) fn all_bound() -> Self {
@@ -138,7 +211,8 @@ impl RegionOutputs<'_> {
             Destination::Tensors(values, _) => values.push(tensor),
             Destination::Values(values) => values.push(SessionOutput::Tensor(tensor)),
             Destination::Bound(values) => values.push(Some(tensor)),
-            Destination::AllBound => return Err(RuntimeError::Internal(
+            Destination::Routed(_, values) if tensor.dtype == DataType::String => values.push(tensor),
+            Destination::AllBound | Destination::Routed(..) => return Err(RuntimeError::Internal(
                 "scoped region returned an owned tensor while all output ports were bound. Check the compiled output bindings".into(),
             )),
         }
@@ -148,7 +222,7 @@ impl RegionOutputs<'_> {
     pub fn push_bound(&mut self) -> Result<()> {
         match &mut self.0 {
             Destination::Bound(values) => values.push(None),
-            Destination::AllBound => {}
+            Destination::AllBound | Destination::Routed(..) => {}
             _ => return Err(RuntimeError::Internal(
                 "an unbound invocation suppressed a graph output. Check the output binding plan"
                     .into(),
@@ -206,6 +280,12 @@ impl RegionOutputs<'_> {
                 return Ok(());
             }
             Destination::Values(values) => values.get(first).ok_or_else(missing)?,
+            Destination::Routed(plan, values) => {
+                if let Ok(index) = plan.strings.binary_search(&first) {
+                    values.push(duplicate(values.get(index).ok_or_else(missing)?)?);
+                }
+                return Ok(());
+            }
             Destination::AllBound => return Ok(()),
         };
         let copy = match value {

@@ -1427,9 +1427,9 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
             let lanes = RegionWorkspaces::plan(regions);
             let region = lanes.activate(regions, 0).unwrap();
             // SAFETY: the live binding owns the only write loan until completion.
-            unsafe {
-                region.run_bound(&[("x", RegionFeed::Tensor(&x_val))], &[], ports, &mut [], &mut [], 1)
-            }
+            RegionOutputs::routed(1, &[], |outputs| unsafe {
+                region.run(&[("x", RegionFeed::Tensor(&x_val))], &[], ports, &mut [], &mut [], outputs)
+            })
             .unwrap();
         }
         drop(binding);

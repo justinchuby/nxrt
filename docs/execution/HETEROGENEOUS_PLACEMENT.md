@@ -1597,6 +1597,11 @@ cross to CUDA. Text-only graphs still use single-provider CPU fallback; mixed
 graphs with runtime-sized outputs (such as the token output of `StringSplit`)
 are outside this slice and fail at session creation.
 
+A routed Native region checks its output count and binding coverage before
+submission. Numeric outputs go to prebound storage. Only managed strings
+need owned results, in the order of their planned slots. The region publishes
+them after successful validation and completion, including repeated outputs.
+
 An explicit mixed plan rejects the following at placement or at the
 first kernel specialization that exposes the incompatibility:
 

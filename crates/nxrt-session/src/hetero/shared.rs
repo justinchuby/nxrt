@@ -482,6 +482,7 @@ mod tests {
                     name: String::new(),
                 })
                 .collect(),
+            string_slots: Box::default(),
             output_values: writes.to_vec(),
             output_slots: writes.iter().map(|v| RegionSlot(v.0 as usize)).collect(),
             runner: RegionTarget::Native(NativeRegionId(0)),

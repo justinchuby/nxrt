@@ -457,6 +457,7 @@ impl RegionPlanBuilder<'_> {
                     ep: partition.ep,
                     input_feeds,
                     output_slots: slots.outputs(&partition.outputs, partition.ep),
+                    string_slots: Box::default(),
                     output_values: partition.outputs.clone(),
                     release_after: Vec::new(),
                     runner: RegionTarget::Device(DeviceCall {
@@ -493,6 +494,13 @@ impl RegionPlanBuilder<'_> {
                     })
                     .collect::<Result<_>>()?,
                 output_slots: slots.outputs(&output_values, partition.ep),
+                string_slots: output_values
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &value)| {
+                        (graph.value(value).dtype() == DataType::String).then_some(i)
+                    })
+                    .collect(),
                 output_values,
                 runner: {
                     let index = NativeRegionId(native.len());

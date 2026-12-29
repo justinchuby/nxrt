@@ -1180,8 +1180,88 @@ fn deferred_validation_bound_fixture() -> (Executor, Arc<DeferredValidationEp>, 
     (executor, ep, bindings)
 }
 
+// Exercise the same activated workspace and scoped bindings as session routing.
+fn listed_region_outputs(
+    executor: &mut Executor,
+    feeds: &[(&str, RegionFeed<'_>)],
+    loans: &[(&str, crate::HostTensorRef<'_>)],
+    bindings: &mut [DeviceIoBinding],
+    regional: &mut [RegionBinding<'_>],
+    buffers: &mut [RegionBuffer<'_>],
+) -> Result<crate::DeviceBindingOutputs> {
+    let count = executor.graph.outputs().len();
+    let regions = std::slice::from_mut(executor);
+    let lanes = RegionWorkspaces::plan(regions);
+    let region = lanes.activate(regions, 0)?;
+    // SAFETY: test fixtures own all buffers through synchronous completion.
+    RegionOutputs::bound(count, |outputs| unsafe {
+        region.run(feeds, loans, bindings, regional, buffers, outputs)
+    })
+}
+
+#[test]
+fn routed_strings_leave_numeric_outputs_bound_and_reject_incomplete_plans() {
+    const COUNT: usize = 32;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 24);
+    let text = graph.create_named_value("text", DataType::String, static_shape([1]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    graph.set_inputs(vec![text, x]);
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    let mut output_ids = vec![y; COUNT];
+    output_ids[1] = text;
+    output_ids[COUNT - 1] = text;
+    graph.set_outputs(output_ids);
+    let mut regions = [build_main_exec(graph)];
+    let lanes = RegionWorkspaces::plan(&regions);
+    let mut ports = [regions[0]
+        .allocate_device_output_binding("y".into(), DataType::Float32, vec![1], vec![1])
+        .unwrap()];
+    let sentinel = Tensor::from_f32(&[1], &[17.]).unwrap();
+    ports[0].write_bytes(0, sentinel.as_bytes()).unwrap();
+    let mut run = |word: &str, slots: &[usize], ports: &mut [DeviceIoBinding]| {
+        let input = Tensor::from_f32(&[1], &[4.]).unwrap();
+        let text = Tensor::from_strings(vec![1], vec![word.to_owned()]).unwrap();
+        let feeds = [
+            ("x", RegionFeed::Tensor(&input)),
+            ("text", RegionFeed::Tensor(&text)),
+        ];
+        let region = lanes.activate(&mut regions, 0).unwrap();
+        // SAFETY: no interior buffers are borrowed.
+        RegionOutputs::routed(COUNT, slots, |outputs| unsafe {
+            region.run(&feeds, &[], ports, &mut [], &mut [], outputs)
+        })
+    };
+    let slots = [1, COUNT - 1];
+    for invalid in [&[0, COUNT - 1][..], &[1], &[1, COUNT - 1, COUNT]] {
+        let err = run("bad", invalid, &mut ports).unwrap_err();
+        assert!(err.to_string().contains("output"), "{err}");
+        assert_eq!(ports[0].read_bytes().unwrap(), sentinel.as_bytes());
+    }
+    let err = run("missing", &slots, &mut []).unwrap_err();
+    assert!(err.to_string().contains("unbound output"), "{err}");
+    for word in ["first", "second"] {
+        let outputs = run(word, &slots, &mut ports).unwrap();
+        assert_eq!(outputs.len(), slots.len());
+        for output in outputs {
+            assert_eq!(output.as_strings().unwrap(), [word]);
+        }
+        assert_eq!(
+            ports[0].read_bytes().unwrap(),
+            Tensor::from_f32(&[1], &[-4.]).unwrap().as_bytes()
+        );
+    }
+}
+
 #[test]
 fn routed_bound_publication_needs_no_output_list() {
+    for with_text in [false, true] {
+        check_routed_allocations(with_text);
+    }
+}
+
+fn check_routed_allocations(with_text: bool) {
     const COUNT: usize = 32;
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
@@ -1189,7 +1269,17 @@ fn routed_bound_publication_needs_no_output_list() {
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
     graph.add_input(x);
     graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
-    graph.set_outputs(vec![y; COUNT]);
+    let mut ids = vec![y; COUNT];
+    let strings = if with_text {
+        let text = graph.create_named_value("text", DataType::String, static_shape([1]));
+        graph.add_input(text);
+        ids[7] = text;
+        &[7_usize][..]
+    } else {
+        &[]
+    };
+    graph.set_outputs(ids);
+    let word = Tensor::from_strings(vec![1], vec!["a".into()]).unwrap();
     let mut regions = [build_main_exec(graph)];
     let lanes = RegionWorkspaces::plan(&regions);
     let mut ports = [regions[0]
@@ -1197,22 +1287,27 @@ fn routed_bound_publication_needs_no_output_list() {
         .unwrap()];
     for value in [1., 2., 3.] {
         let input = Tensor::from_f32(&[2], &[value, -value]).unwrap();
-        let feeds = [("x", RegionFeed::Tensor(&input))];
+        let feeds = [
+            ("x", RegionFeed::Tensor(&input)),
+            ("text", RegionFeed::Tensor(&word)),
+        ];
+        let feeds = &feeds[..1 + strings.len()];
         let mut run = |publish| {
             let region = lanes.activate(&mut regions, 0).unwrap();
             // SAFETY: no interior buffer is borrowed.
-            unsafe {
-                if publish {
-                    let outputs = region
-                        .run(&feeds, &[], &mut ports, &mut [], &mut [])
-                        .unwrap();
-                    assert_eq!(outputs.len(), COUNT);
-                    assert!(outputs.iter().all(Option::is_none));
-                } else {
-                    region
-                        .run_bound(&feeds, &[], &mut ports, &mut [], &mut [], COUNT)
-                        .unwrap();
+            let submit = |outputs: RegionOutputs<'_>| unsafe {
+                region.run(feeds, &[], &mut ports, &mut [], &mut [], outputs)
+            };
+            if publish {
+                let outputs = RegionOutputs::bound(COUNT, submit).unwrap();
+                assert_eq!(outputs.len(), COUNT);
+                for (index, output) in outputs.iter().enumerate() {
+                    assert_eq!(output.is_some(), strings.contains(&index));
                 }
+            } else {
+                let outputs = RegionOutputs::routed(COUNT, strings, submit).unwrap();
+                assert_eq!(outputs.len(), strings.len());
+                assert!(!outputs.spilled());
             }
         };
         run(false);
@@ -1274,7 +1369,7 @@ fn invalid_feeds_leave_bound_recipients_and_device_queue_untouched() {
             if projected {
                 let mut region = [RegionBinding::new(output, None, Some("output".into())).unwrap()];
                 let feed = input.map(|x| ("input", RegionFeed::Tensor(x)));
-                exec.run_region(feed.as_slice(), &[], &mut [], &mut region, &mut [])
+                listed_region_outputs(exec, feed.as_slice(), &[], &mut [], &mut region, &mut [])
             } else {
                 let feed = input.map(|x| ("input", x));
                 exec.run_with_device_bindings(feed.as_slice(), std::slice::from_mut(output))
@@ -1311,7 +1406,9 @@ fn bound_region_checks_destinations_before_launch_and_waits_for_validation() {
     let mut run = |count, supplied| {
         let region = lanes.activate(&mut regions, 0).unwrap();
         // SAFETY: no interior buffer is borrowed.
-        unsafe { region.run_bound(&[], &[], &mut ports[..supplied], &mut [], &mut [], count) }
+        RegionOutputs::routed(count, &[], |outputs| unsafe {
+            region.run(&[], &[], &mut ports[..supplied], &mut [], &mut [], outputs)
+        })
     };
     assert!(run(2, 2).unwrap_err().to_string().contains("output count"));
     assert!(
@@ -1339,8 +1436,7 @@ fn independent_region_inside_kernel_owns_validation() {
     provider.fail_next.store(false, Ordering::Relaxed);
     provider.independent_region = Some(|| {
         let (mut inner, ep, mut bindings) = deferred_validation_bound_fixture();
-        let error = inner
-            .run_region(&[], &[], &mut bindings, &mut [], &mut [])
+        let error = listed_region_outputs(&mut inner, &[], &[], &mut bindings, &mut [], &mut [])
             .expect_err("an independent executor must consume its own device error");
         assert!(
             error
@@ -1374,9 +1470,15 @@ fn invalid_region_buffers_reject_before_launch_and_do_not_pin_the_port() {
             shape: &shape,
             buffer: &mut storage,
         };
-        let failure = executor
-            .run_region(&[], &[], &mut bindings[..1], &mut [], &mut [output])
-            .unwrap_err();
+        let failure = listed_region_outputs(
+            &mut executor,
+            &[],
+            &[],
+            &mut bindings[..1],
+            &mut [],
+            &mut [output],
+        )
+        .unwrap_err();
         assert!(failure.to_string().contains(error), "{failure}");
         assert!(ep.validation_state.lock().unwrap().active.is_none());
     }
@@ -1386,9 +1488,15 @@ fn invalid_region_buffers_reject_before_launch_and_do_not_pin_the_port() {
         shape: &[2],
         buffer: &mut storage,
     };
-    let duplicate = executor
-        .run_region(&[], &[], &mut bindings, &mut [], &mut [output])
-        .unwrap_err();
+    let duplicate = listed_region_outputs(
+        &mut executor,
+        &[],
+        &[],
+        &mut bindings,
+        &mut [],
+        &mut [output],
+    )
+    .unwrap_err();
     assert!(
         duplicate
             .to_string()
@@ -1396,9 +1504,8 @@ fn invalid_region_buffers_reject_before_launch_and_do_not_pin_the_port() {
         "{duplicate}"
     );
     assert_eq!(ep.executions.load(Ordering::Relaxed), 0);
-    let result = executor
-        .run_region(&[], &[], &mut bindings, &mut [], &mut [])
-        .unwrap();
+    let result =
+        listed_region_outputs(&mut executor, &[], &[], &mut bindings, &mut [], &mut []).unwrap();
     assert!(matches!(result.as_slice(), [None]));
     assert_eq!(ep.executions.load(Ordering::Relaxed), 1);
     ep.deallocate(storage).unwrap();
@@ -1415,7 +1522,14 @@ fn region_buffer_validation_is_consumed_without_a_public_output_recipient() {
             shape: &[2],
             buffer: &mut storage,
         };
-        executor.run_region(&[], &[], &mut bindings[..1], &mut [], &mut [output])
+        listed_region_outputs(
+            &mut executor,
+            &[],
+            &[],
+            &mut bindings[..1],
+            &mut [],
+            &mut [output],
+        )
     };
     let error = run().unwrap_err();
     assert!(
@@ -1452,9 +1566,16 @@ fn scoped_region_validates_before_temporary_bindings_disappear() {
         let loans = [("input", input.borrow_host().unwrap())];
         let mut run = || {
             if host_loan {
-                executor.run_region(&[], &loans, &mut bindings[1..], &mut [], &mut [])
+                listed_region_outputs(
+                    &mut executor,
+                    &[],
+                    &loans,
+                    &mut bindings[1..],
+                    &mut [],
+                    &mut [],
+                )
             } else {
-                executor.run_region(&[], &[], &mut bindings, &mut [], &mut [])
+                listed_region_outputs(&mut executor, &[], &[], &mut bindings, &mut [], &mut [])
             }
         };
         // No later binding read exists to discover the injected failure.

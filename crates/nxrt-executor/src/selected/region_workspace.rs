@@ -309,38 +309,15 @@ impl RegionExecution<'_> {
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
         buffers: &mut [RegionBuffer<'_>],
-    ) -> Result<crate::DeviceBindingOutputs> {
-        self.executor
-            .run_region(inputs, loans, bindings, regional, buffers)
-    }
-
-    /// Execute a region whose outputs already have destinations. The graph
-    /// still publishes every output, including producerless values, and must
-    /// complete validation before the caller can consume its buffers.
-    ///
-    /// # Safety
-    /// The buffer and lifetime requirements of [`Self::run`] apply.
-    pub unsafe fn run_bound(
-        self,
-        inputs: &[(&str, RegionFeed<'_>)],
-        loans: &[(&str, crate::HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-        regional: &mut [RegionBinding<'_>],
-        buffers: &mut [RegionBuffer<'_>],
-        output_count: usize,
+        outputs: RegionOutputs<'_>,
     ) -> Result<()> {
-        if self.executor.graph.outputs().len() != output_count {
-            return Err(RuntimeError::Internal(
-                "routed region output count changed. Rebuild its port assignments".into(),
-            ));
-        }
         self.executor.execute_scoped_region(
             scoped_bindings::ScopedFeeds::Region(inputs),
             loans,
             bindings,
             regional,
             buffers,
-            RegionOutputs::all_bound(),
+            outputs,
         )
     }
 }
