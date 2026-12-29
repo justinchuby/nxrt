@@ -182,6 +182,20 @@ matching FP32, FP16 or BF16 ports. Each scan keeps its running maximum
 and sum in FP32. FP16 and BF16 projections can feed GeGLU or SwiGLU
 directly in the same graph, with no intermediate host conversion.
 
+FP32 Gemm uses the same matrix and bias layout plan for standalone and
+whole-graph execution. Gemm-29 folds the leading axes of A into a single
+batch and shares the rank-two B. When a projection shader does not match,
+the graph can still use transpose, matrix product, scaling and addition.
+Before opset 29 the matrix rank rules of the source operator still apply.
+
+For high-rank broadcasts, adjacent axes can share a device axis when the
+same operands vary on both. Shared symbols preserve that relationship.
+Independent symbols may specialize to different singleton axes, so reserve
+a separate axis for each uncertain stride pattern. Specialization checks
+the actual shapes before dispatch. Broadcasts needing more than four
+independent stride groups and banks beyond signed GPU indexing still
+need another implementation.
+
 Whole-graph Metal projections accept matching FP16 or BF16 activations,
 weights and outputs. MatMul uses a rank-two right operand. Unscaled
 Gemm-29 also accepts stored [N, K] weights via `transB=1` and an optional

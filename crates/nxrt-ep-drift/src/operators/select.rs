@@ -109,7 +109,7 @@ impl SelectOp {
     pub(super) fn supports(self, shapes: &[Shape], types: &[DataType]) -> bool {
         self.supports_types(types)
             && shapes.len() == types.len()
-            && (shapes.iter().all(|shape| shape.len() <= 4) || static_broadcast_supported(shapes))
+            && (shapes.iter().all(|shape| shape.len() <= 4) || broadcast_fits_wire(shapes))
             && shapes.iter().enumerate().all(|(index, left)| {
                 shapes[index + 1..].iter().all(|right| {
                     left.iter().rev().zip(right.iter().rev()).all(|(a, b)| {

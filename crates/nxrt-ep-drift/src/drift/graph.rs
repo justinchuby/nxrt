@@ -1158,8 +1158,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || nxrt_ir::standard_math::gated(effective, version).is_some()
             || half_layout::indexed_rotary(graph, effective)
             || half_projection::Projection::parse(graph, effective).is_some()
-            || direct_gemm(graph, effective)
-            || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
+            || (effective.op_type == "Gemm" && admits_float_operator(graph, effective, version))
             || is_graph_conv_or_transpose(graph, effective)
             || packed_convolution(graph, effective)
             || (effective.is_default_domain()
@@ -11023,6 +11022,62 @@ fn head_view(graph: &Graph, input: ValueId, layout: HeadView) -> Option<(ValueId
     ))
 }
 
+fn emit_gemm(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+    version: u64,
+) -> Result<Value> {
+    let [a, b, bias @ ..] = inputs else {
+        return Err(unsupported(node, "missing Gemm inputs"));
+    };
+    let shapes = node
+        .input_values()
+        .map(|id| logical_shape(graph, id))
+        .collect::<Result<Vec<_>>>()?;
+    let plan = crate::region::Gemm::new(node, version, &shapes)
+        .ok_or_else(|| unsupported(node, "invalid Gemm dimensions or bias layout"))?;
+    if plan.output != logical_shape(graph, output)? {
+        return Err(unsupported(
+            node,
+            "Gemm output shape differs from declaration",
+        ));
+    }
+    let target = tensor(graph, output)?.shape();
+    let options = plan.options;
+    let a = builder.reshape(a, plan.inputs[0])?;
+    let a = if plan.matrix.axes.trans_a {
+        builder.transpose(&a, [0, 1, 3, 2])?
+    } else {
+        a
+    };
+    let b = if options.trans_b {
+        builder.transpose(b, [0, 1, 3, 2])?
+    } else {
+        b.clone()
+    };
+    let mut result = builder.matmul(&a, &b)?;
+    let scale = |builder: &mut Builder, x: &Value, f: f32| -> Result<Value> {
+        if f == 1.0 {
+            return Ok(x.clone());
+        }
+        let c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &f.to_le_bytes())?;
+        builder.binary(Binary::Mul, x, &c)
+    };
+    result = scale(builder, &result, options.alpha)?;
+    if let [c] = bias
+        && options.beta != 0.0
+    {
+        let c = builder.reshape(c, plan.inputs[2])?;
+        let c = scale(builder, &c, options.beta)?;
+        let product = builder.reshape(&result, plan.result)?;
+        result = broadcast_binary(builder, node, Binary::Add, &product, &c)?;
+    }
+    builder.reshape(&result, target)
+}
+
 fn emit_transposed_activation_gemm(
     graph: &Graph,
     builder: &mut Builder,
@@ -11887,35 +11942,15 @@ fn emit(
         let scaled = builder.binary(Binary::Mul, &norm, &scale)?;
         return builder.binary(Binary::Add, &scaled, &bias);
     }
-    if let Some((true, trans_b)) = nxrt_ir::gemm::unscaled_transposes(graph, node) {
-        return emit_transposed_activation_gemm(graph, builder, node, inputs, output, trans_b);
-    }
-    if graph_linear(node, version)
-        && let [a, b, bias] = inputs
-    {
-        let shapes = node
-            .input_values()
-            .map(|id| logical_shape(graph, id))
-            .collect::<Result<Vec<_>>>()?;
-        if !(2..=3).contains(&shapes[0].len())
-            || shapes[1].len() != 2
-            || crate::region::Gemm::new(node, version, &shapes).is_none()
+    if node.op_type == "Gemm" && dtype == DataType::Float32 {
+        // The direct shader is a layout optimization. All other projections
+        // can use ordinary graph operations without leaving the device.
+        if (2..=4).contains(&first.len())
+            && let Some((true, trans_b)) = nxrt_ir::gemm::unscaled_transposes(graph, node)
         {
-            return Err(unsupported(
-                node,
-                "expected Gemm with rank-two weights and broadcast bias",
-            ));
+            return emit_transposed_activation_gemm(graph, builder, node, inputs, output, trans_b);
         }
-        let rhs = if node.attr("transB").and_then(|v| v.as_int()) == Some(1) {
-            builder.transpose(b, [0, 1, 3, 2])?
-        } else {
-            b.clone()
-        };
-        let product = builder.matmul(a, &rhs)?;
-        if product.shape() != tensor(graph, output)?.shape() {
-            return Err(unsupported(node, "invalid Gemm output geometry"));
-        }
-        return broadcast_binary(builder, node, Binary::Add, &product, bias);
+        return emit_gemm(graph, builder, node, inputs, output, version);
     }
     if is_window_pool(node, version) {
         let ([input], [Some(data)]) = (inputs, node.inputs()) else {
@@ -12137,13 +12172,13 @@ MAIN_FUNCTION($0) {{
                 ));
             }
             if shape.len() > 4 {
-                let align = |input| {
-                    aligned_wire(input, &shape)
-                        .ok_or_else(|| unsupported(node, "broadcast exceeds BHWC limits"))
-                };
-                let left = builder.reshape(a, align(&first)?)?;
-                let right = builder.reshape(b, align(&rhs)?)?;
-                broadcast_binary(builder, node, op, &left, &right)
+                let (_, ports, _) = crate::folded_broadcast(&[&first, &rhs]).ok_or_else(|| {
+                    unsupported(node, "broadcast stride groups exceed device layout")
+                })?;
+                let left = builder.reshape(a, ports[0])?;
+                let right = builder.reshape(b, ports[1])?;
+                let result = broadcast_binary(builder, node, op, &left, &right)?;
+                builder.reshape(&result, tensor(graph, output)?.shape())
             } else {
                 broadcast_binary(builder, node, op, a, b)
             }
@@ -12573,22 +12608,7 @@ pub(crate) fn prepare_partition(
 
 fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
     let eligible = match node.op_type.as_str() {
-        "Gemm"
-            if matches!(
-                nxrt_ir::gemm::unscaled_transposes(graph, node),
-                Some((true, _))
-            ) =>
-        {
-            let [Some(a), Some(b), ..] = node.inputs() else {
-                return false;
-            };
-            graph
-                .value(*a)
-                .tensor_shape()
-                .is_some_and(|s| (2..=4).contains(&s.len()))
-                && graph.value(*b).tensor_shape().is_some_and(|s| s.len() == 2)
-        }
-        "Gemm" => graph_linear(node, version) && admits_affine_shape(graph, node),
+        "Gemm" => admits_gemm(graph, node, version),
         "BatchNormalization" => {
             version >= 7
                 && node.inputs().len() == 5
@@ -12632,69 +12652,18 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
             .all(|id| graph.value(id).dtype() == DataType::Float32)
 }
 
-fn admits_affine_shape(graph: &Graph, node: &Node) -> bool {
-    let [Some(a), Some(b), Some(c)] = node.inputs() else {
+fn admits_gemm(graph: &Graph, node: &Node, version: u64) -> bool {
+    let Some(options) = crate::region::GemmOptions::parse(node, version) else {
         return false;
     };
-    let (Some(lhs), Some(rhs)) = (
-        graph.value(*a).tensor_shape(),
-        graph.value(*b).tensor_shape(),
-    ) else {
+    let Some(shapes) = node
+        .input_values()
+        .map(|id| graph.value(id).tensor_shape())
+        .collect::<Option<Vec<_>>>()
+    else {
         return false;
     };
-    if rhs.len() != 2 {
-        return false;
-    }
-    if lhs.len() == 2 {
-        return true;
-    }
-    // [B,M,K] maps directly to Drift's [1,B,M,K] primitive. The shared
-    // weight has no batch axes. Recheck all extents during specialization.
-    let ([batch, rows, k], Some(trans_b), Some(bias)) = (
-        lhs.as_slice(),
-        nxrt_ir::gemm::linear_trans_b(graph, node),
-        graph.value(*c).tensor_shape(),
-    ) else {
-        return false;
-    };
-    let (inner, n) = if trans_b {
-        (rhs[1], rhs[0])
-    } else {
-        (rhs[0], rhs[1])
-    };
-    let y = [*batch, *rows, n];
-    k.as_static()
-        .zip(inner.as_static())
-        .is_none_or(|(x, w)| x == w)
-        && nxrt_ir::gemm::bias_broadcasts(bias, &y, |dim| dim.as_static())
-        && [lhs.as_slice(), rhs.as_slice(), &y].iter().all(|dims| {
-            // Even a symbolic batch cannot make an oversized row bank fit.
-            crate::checked_dims(
-                &dims
-                    .iter()
-                    .map(|d| d.as_static().unwrap_or(1))
-                    .collect::<Vec<_>>(),
-            )
-            .is_some()
-        })
-}
-
-// Unscaled Gemm with an explicit broadcast bias.
-fn graph_linear(node: &Node, version: u64) -> bool {
-    node.is_default_domain()
-        && node.op_type == "Gemm"
-        && version >= 7
-        && matches!(node.inputs(), [Some(_), Some(_), Some(_)])
-        && matches!(node.outputs(), [Some(_)])
-        && node
-            .attributes
-            .iter()
-            .all(|(name, attr)| match name.as_str() {
-                "transA" => attr.as_int() == Some(0),
-                "transB" => matches!(attr.as_int(), Some(0 | 1)),
-                "alpha" | "beta" => attr.as_float() == Some(1.0),
-                _ => false,
-            })
+    options.supports_shapes(&shapes, version)
 }
 
 fn graph_dft(graph: &Graph, node: &Node) -> Option<crate::dft::Dft> {
@@ -19961,6 +19930,78 @@ fn batched_affine_requires_nd_gemm_and_compatible_bias() {
         g.value_mut(y).set_shape(vec![batch, rows, dim(5)]);
         assert!(!admits_source(&g));
     }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_general_gemm_uses_device_primitives() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    // Include vector promotion, nontrivial batch axes, a per-row bias
+    // and a broadcast crossing folded axes. No CPU provider is attached.
+    for (input, output, bias, trans_a) in [
+        (vec![4], vec![5], vec![5], false),
+        (vec![2, 3, 2, 4], vec![2, 3, 2, 5], vec![1, 3, 2, 1], false),
+        (
+            vec![2, 3, 2, 4, 2],
+            vec![2, 3, 2, 2, 5],
+            vec![2, 3, 1, 1, 5],
+            true,
+        ),
+    ] {
+        for trans_b in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let x = g.create_value(DataType::Float32, static_shape(input.clone()));
+            let w = g.create_value(
+                DataType::Float32,
+                static_shape(if trans_b { [5, 4] } else { [4, 5] }),
+            );
+            let c = g.create_value(DataType::Float32, static_shape(bias.clone()));
+            let y = g.create_value(DataType::Float32, static_shape(output.clone()));
+            g.set_inputs(vec![x, w, c]);
+            g.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "Gemm", vec![Some(x), Some(w), Some(c)], vec![y]);
+            for (name, attr) in [
+                ("alpha", Attribute::Float(0.5)),
+                ("beta", Attribute::Float(-2.)),
+                ("transA", Attribute::Int(trans_a.into())),
+                ("transB", Attribute::Int(trans_b.into())),
+            ] {
+                node.attributes.insert(name.into(), attr);
+            }
+            g.insert_node(node);
+            let values = |len: usize| (0..len).map(|i| i as f32 - 5.).collect::<Vec<_>>();
+            let x = values(input.iter().product());
+            let w = values(20);
+            let c = values(bias.iter().product());
+            let result = run_static_metal(&g, &[&x, &w, &c])?;
+            assert_eq!(result.len(), output.iter().product::<usize>());
+            for (i, &v) in result.iter().enumerate() {
+                let row = i / 5;
+                let dot = (0..4)
+                    .map(|k| {
+                        let a = if trans_a {
+                            row / 2 * 8 + k * 2 + row % 2
+                        } else {
+                            row * 4 + k
+                        };
+                        x[a] * w[if trans_b {
+                            i % 5 * 4 + k
+                        } else {
+                            k * 5 + i % 5
+                        }]
+                    })
+                    .sum::<f32>();
+                let offset = match input.len() {
+                    1 => i,
+                    4 => row % 6,
+                    _ => row / 4 * 5 + i % 5,
+                };
+                assert_eq!(v, dot * 0.5 - 2. * c[offset], "input={input:?} lane={i}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

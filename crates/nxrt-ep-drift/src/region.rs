@@ -1335,33 +1335,76 @@ impl RegionProgram {
 }
 
 pub(super) struct Gemm {
-    inputs: Vec<[i32; 4]>,
-    output: Vec<usize>,
-    matrix: nxrt_ir::gemm::GemmGeometry,
-    transpose_b: bool,
-    alpha: f32,
-    beta: f32,
+    pub(super) inputs: Vec<[i32; 4]>,
+    pub(super) output: Vec<usize>,
+    pub(super) matrix: nxrt_ir::gemm::GemmGeometry,
+    pub(super) options: GemmOptions,
+    product: [i32; 4],
+    pub(super) result: [i32; 4],
 }
 
-impl Gemm {
-    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
-        use nxrt_ir::gemm::{GemmGeometry, ND_GEMM_OPSET, validate_bias};
+pub(super) struct GemmOptions {
+    pub trans_a: bool,
+    pub trans_b: bool,
+    pub alpha: f32,
+    pub beta: f32,
+}
 
+impl GemmOptions {
+    pub(super) fn supports_shapes(&self, shapes: &[&nxrt_ir::Shape], version: u64) -> bool {
+        let [a, b, bias @ ..] = shapes else {
+            return false;
+        };
+        let Ok(axes) = nxrt_ir::gemm::GemmAxes::new(
+            a.len(),
+            b.len(),
+            self.trans_a,
+            self.trans_b,
+            version >= nxrt_ir::gemm::ND_GEMM_OPSET,
+        ) else {
+            return false;
+        };
+        let y = axes.output_dims(a, b).copied().collect::<Vec<_>>();
+        // Only reject contradictions visible before specialization. Recheck
+        // exact shapes and broadcast strides before creating device commands.
+        if a[axes.a_k]
+            .as_static()
+            .zip(b[axes.b_k].as_static())
+            .is_some_and(|(x, w)| x != w)
+        {
+            return false;
+        }
+        if let [c] = bias {
+            if !nxrt_ir::gemm::bias_broadcasts(c, &y, |d| d.as_static()) {
+                return false;
+            }
+            if y.len() > 4 && self.beta != 0.0 && !crate::broadcast_fits_wire(&[&y, c]) {
+                return false;
+            }
+        }
+        shapes.iter().copied().chain([&y]).all(|dims| {
+            crate::checked_dims(
+                &dims
+                    .iter()
+                    .map(|d| d.as_static().unwrap_or(1))
+                    .collect::<Vec<_>>(),
+            )
+            .is_some()
+        })
+    }
+
+    pub(super) fn parse(node: &Node, opset: u64) -> Option<Self> {
         if node.op_type != "Gemm"
             || !node.is_default_domain()
             || opset < 7
-            || node.outputs().len() != 1
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || !matches!(node.outputs(), [Some(_)])
             || !matches!(
                 node.inputs(),
                 [Some(_), Some(_)] | [Some(_), Some(_), Some(_)]
             )
         {
-            return None;
-        }
-        let [a, b, bias @ ..] = shapes else {
-            return None;
-        };
-        if bias.len() > 1 || shapes.len() != node.inputs().len() {
             return None;
         }
         let mut trans_a = false;
@@ -1382,22 +1425,64 @@ impl Gemm {
                 _ => return None,
             }
         }
-        let matrix = GemmGeometry::new(a, b, trans_a, trans_b, opset >= ND_GEMM_OPSET).ok()?;
-        let output: Vec<_> = matrix.axes.output_dims(a, b).copied().collect();
-        bhwc(&output)?;
-        if let [bias] = bias {
-            validate_bias(bias, &output).ok()?;
-        }
         Some(Self {
-            inputs: shapes
-                .iter()
-                .map(|shape| bhwc(shape))
-                .collect::<Option<_>>()?,
-            output,
-            matrix,
-            transpose_b: trans_b,
+            trans_a,
+            trans_b,
             alpha,
             beta,
+        })
+    }
+}
+
+impl Gemm {
+    pub(super) fn new(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        use nxrt_ir::gemm::{GemmGeometry, ND_GEMM_OPSET, validate_bias};
+
+        let options = GemmOptions::parse(node, opset)?;
+        let [a, b, bias @ ..] = shapes else {
+            return None;
+        };
+        if bias.len() > 1 || shapes.len() != node.inputs().len() {
+            return None;
+        }
+        let matrix = GemmGeometry::new(
+            a,
+            b,
+            options.trans_a,
+            options.trans_b,
+            opset >= ND_GEMM_OPSET,
+        )
+        .ok()?;
+        let output: Vec<_> = matrix.axes.output_dims(a, b).copied().collect();
+        // All batch axes share B. Bind them as one contiguous batch for
+        // the product, then restore the broadcast strides needed by C.
+        let product = bhwc(&[matrix.batch, matrix.m, matrix.n])?;
+        let mut lhs = bhwc(&[matrix.batch, matrix.m, matrix.k])?;
+        if matrix.axes.trans_a {
+            lhs.swap(2, 3);
+        }
+        let mut inputs = vec![lhs, bhwc(b)?];
+        let mut result = product;
+        if let [c] = bias {
+            validate_bias(c, &output).ok()?;
+            if options.beta == 0.0 {
+                inputs.push(bhwc(&[nxrt_ir::checked_numel(c)?])?);
+            } else if output.len() <= 4 {
+                result = bhwc(&output)?;
+                inputs.push(bhwc(c)?);
+            } else {
+                let (_, ports, view) = crate::folded_broadcast(&[&output, c])?;
+                result = view;
+                inputs.push(ports[1]);
+            }
+        }
+        Some(Self {
+            inputs,
+            output,
+            matrix,
+            options,
+            product,
+            result,
         })
     }
 
@@ -1407,9 +1492,9 @@ impl Gemm {
         shapes: &[Vec<usize>],
     ) -> Result<Box<dyn Kernel>> {
         let mut program = RegionProgram::new(self.inputs);
-        let alpha = (self.alpha != 1.0).then(|| program.constant(self.alpha));
-        let beta = (shapes.len() == 3 && self.beta != 0.0 && self.beta != 1.0)
-            .then(|| program.constant(self.beta));
+        let alpha = (self.options.alpha != 1.0).then(|| program.constant(self.options.alpha));
+        let beta = (shapes.len() == 3 && self.options.beta != 0.0 && self.options.beta != 1.0)
+            .then(|| program.constant(self.options.beta));
         let mut transpose = |index: u32| {
             let mut shape = program.inputs[index as usize];
             shape.swap(2, 3);
@@ -1420,10 +1505,12 @@ impl Gemm {
         } else {
             0
         };
-        let b = if self.transpose_b { transpose(1) } else { 1 };
-        let out = bhwc(&self.output).ok_or_else(|| {
-            EpError::KernelFailed("ML Drift Gemm output dimensions exceed backend capacity".into())
-        })?;
+        let b = if self.options.trans_b {
+            transpose(1)
+        } else {
+            1
+        };
+        let out = self.product;
         let mut result = program.emit(
             MATMUL,
             a,
@@ -1443,13 +1530,16 @@ impl Gemm {
         if let Some(alpha) = alpha {
             result = program.pointwise(1, result, alpha, out);
         }
-        if shapes.len() == 3 && self.beta != 0.0 {
+        if shapes.len() == 3 && self.options.beta != 0.0 {
             let bias = if let Some(beta) = beta {
                 program.pointwise(1, 2, beta, program.inputs[2])
             } else {
                 2
             };
-            result = program.pointwise(0, result, bias, out);
+            if self.result != out {
+                result = program.pointwise(RESHAPE, result, 0, self.result);
+            }
+            result = program.pointwise(0, result, bias, self.result);
         }
         program.compile(backend, shapes, self.output, result, "compile Gemm")
     }
