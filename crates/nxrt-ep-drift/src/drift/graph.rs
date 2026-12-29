@@ -3768,7 +3768,13 @@ fn compile_graph(
                 .or_else(|| flat_cache_layouts.get(&id))
                 .copied()
                 .or_else(|| conv_matrix_port(graph, id))
-            {
+                .or_else(|| {
+                    if subgroup {
+                        dense_filter_port(graph, id)
+                    } else {
+                        None
+                    }
+                }) {
                 Some(descriptor) => descriptor,
                 None => tensor(graph, id)?,
             };
@@ -8330,6 +8336,33 @@ fn aligned_wire(shape: &[usize], output: &[usize]) -> Option<[i32; 4]> {
         .map(|axis| axis.checked_sub(leading).map_or(1, |axis| shape[axis]))
         .collect();
     crate::bhwc(&kept)
+}
+
+// Import dense OIHW taps through a flat word port. A normal
+// BHWC port pads every three-column row and prevents a mapped binding.
+fn dense_filter_port(graph: &Graph, id: ValueId) -> Option<Tensor> {
+    let [(consumer, 1)] = graph.uses(id)[..] else {
+        return None;
+    };
+    let node = graph.node(consumer);
+    if node.op_type != "Conv"
+        || !is_graph_conv_or_transpose(graph, node)
+        || graph.outputs().contains(&id)
+        || node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
+    {
+        return None;
+    }
+    let shape = logical_shape(graph, id).ok()?;
+    let [oc, ic, _, 3] = shape[..] else {
+        return None;
+    };
+    if oc < 8 || ic < 8 || !ic.is_multiple_of(4) {
+        return None;
+    }
+    let n = i32::try_from(nxrt_ir::checked_numel(&shape)?).ok()?;
+    // The shader reads individual FP32 words. A raw word port permits
+    // four-byte-aligned Metal offsets without a float4 alignment copy.
+    Tensor::new([1, 1, 1, n], Scalar::I32).ok()
 }
 
 // A matrix product consumes one contiguous filter row per leading channel.
@@ -13267,6 +13300,45 @@ MAIN_FUNCTION($0) {{
     }
 }
 
+// Expand a filter immediately before use, so all spatial workgroups
+// reuse aligned vector loads without retaining a padded copy per layer.
+fn expand_filter_rows(builder: &mut Builder, w: &Value, layout: [i32; 4]) -> Result<Value> {
+    let [oc, ic, rows, 3] = layout else {
+        return Err(invalid("expected three filter taps"));
+    };
+    let count = oc
+        .checked_mul(ic)
+        .and_then(|x| x.checked_mul(rows))
+        .ok_or_else(|| invalid("filter size overflow"))?;
+    if count.checked_mul(3) != Some(w.shape()[3]) {
+        return Err(invalid("filter row count mismatch"));
+    }
+    let source = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGlobalId<0>();
+  int y = ucl::GetGlobalId<1>();
+  int b = ucl::GetGlobalId<2>();
+  if (x >= args.output.Width() || y >= args.output.Height() || b >= args.output.Batch()) return;
+  int i = (b * args.output.Height() + y) * args.output.Width() + x;
+  device const float* w = reinterpret_cast<device const float*>(args.weights.GetHandle()) + i*3;
+  float4 taps = float4(w[0], w[1], w[2], 0.0f);
+  args.output.Write(taps, x, y, 0, b);
+}
+"#;
+    // SAFETY: each thread reads one validated three-word row and writes
+    // the corresponding padded vector at a unique OIHW coordinate.
+    let out = unsafe {
+        builder.shader(
+            source,
+            &[(c"weights", w)],
+            &[(c"output", Tensor::new(layout, Scalar::F32)?)],
+            Some([rows as u32, ic as u32, oc as u32]),
+            None,
+        )?
+    };
+    Ok(out[0].clone())
+}
+
 fn emit_graph_conv2d_or_3d(
     graph: &Graph,
     builder: &mut Builder,
@@ -13450,7 +13522,11 @@ fn emit_graph_conv2d_or_3d(
         } else {
             [oc_i32, w_ic_i32, kd_kh, k_dhw[2]]
         };
-        let w_4d = builder.reshape(w, layout)?;
+        let w_4d = if dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape()) {
+            expand_filter_rows(builder, w, layout)?
+        } else {
+            builder.reshape(w, layout)?
+        };
         let b_4d = bias
             .map(|b_val| builder.reshape(b_val, [1, oc_i32, 1, 1]))
             .transpose()?;
@@ -18807,6 +18883,78 @@ fn metal_channel_statistics_reduce_only_the_spatial_suffix() -> anyhow::Result<(
             (actual - expected).abs() < 1e-5,
             "got {actual}, expected {expected}"
         );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn three_tap_filter_graph(channels: usize, outputs: usize) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [
+        [2, channels, 5, 9],
+        [outputs, channels, 3, 3],
+        [2, outputs, 3, 7],
+    ]
+    .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g
+}
+
+#[test]
+fn flat_filter_requires_private_complete_word_vectors() {
+    let mut g = three_tap_filter_graph(12, 9);
+    let w = g.inputs()[1];
+    let port = dense_filter_port(&g, w).unwrap();
+    assert_eq!(port.shape(), [1, 1, 1, 9 * 12 * 3 * 3]);
+    assert!(direct_weight_layout(port.shape()));
+    assert!(dense_filter_port(&g, g.inputs()[0]).is_none());
+    g.add_output(w);
+    assert!(dense_filter_port(&g, w).is_none());
+    let g = three_tap_filter_graph(11, 9);
+    assert!(dense_filter_port(&g, g.inputs()[1]).is_none());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_dense_filter_keeps_rows_and_channel_order() -> anyhow::Result<()> {
+    // Include a filter with more than 65,535 rows as well as tail channels.
+    for (channels, outputs) in [(12, 9), (128, 256)] {
+        let g = three_tap_filter_graph(channels, outputs);
+        let values = |n| {
+            (0..n)
+                .map(|i| (i * 17 % 41) as f32 - 20.)
+                .collect::<Vec<_>>()
+        };
+        let x = values(2 * channels * 5 * 9);
+        let w = values(outputs * channels * 3 * 3);
+        let out = run_static_metal(&g, &[&x, &w])?;
+        for (i, actual) in out.into_iter().enumerate() {
+            let (b, c, y, col) = (
+                i / (outputs * 3 * 7),
+                i / (3 * 7) % outputs,
+                i / 7 % 3,
+                i % 7,
+            );
+            let mut expected = 0.;
+            for k in 0..channels {
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        expected += x[((b * channels + k) * 5 + y + dy) * 9 + col + dx]
+                            * w[((c * channels + k) * 3 + dy) * 3 + dx];
+                    }
+                }
+            }
+            assert_eq!(actual, expected, "output {i}");
+        }
     }
     Ok(())
 }

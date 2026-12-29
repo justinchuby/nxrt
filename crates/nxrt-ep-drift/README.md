@@ -40,6 +40,13 @@ The FP32 path reads spatial and channel extents from the bound tensors.
 Resolutions and batches that select the same tile and filter format can
 reuse a Metal pipeline while dispatching different grid sizes.
 
+For a private FP32 OIHW filter with three taps per row, Metal can
+import the original four-byte-aligned words and expand each row to a
+four-lane vector in transient GPU storage immediately before convolution.
+This avoids retaining a padded upload for every layer. This path requires
+one group, at least eight input and output channels, and an input channel
+count divisible by four. The convolution retains its accumulation order.
+
 For packed FP16 and BF16 pointwise convolutions on Metal, the SIMD
 kernel treats the dense spatial plane as one dimension. It needs at
 least eight pixels, input channels divisible by eight and output channels
