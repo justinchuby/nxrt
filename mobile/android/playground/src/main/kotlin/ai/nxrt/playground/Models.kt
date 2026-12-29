@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.ModelDeclaration
 import ai.nxrt.ModelPort
 import ai.nxrt.ModelSignature
 import ai.nxrt.Session
@@ -187,6 +188,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var installed by remember { mutableStateOf(slot.exists) }
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var ports by remember { mutableStateOf<ModelSignature?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
@@ -224,14 +226,20 @@ internal fun Models(lifecycle: Lifecycle) {
     }
 
     fun inspect(run: Boolean, measure: Boolean = false) = start {
+        if (!run) {
+            val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
+            declaration = source
+            ports = source.signature
+            return@start
+        }
+        val source = checkNotNull(declaration) { "Inspect the model before running it." }
         val inputs = edits.toMap()
         val (signature, text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
             ensureActive()
             Session.open(path, diagnostics = measure, maxLoadBytes = limit).use { session ->
                 ensureActive()
-                val signature = session.signature()
-                if (!run) return@use Triple(signature, null, null)
+                val signature = source.usingDefaults(session.signature())
                 val tensors = feeds(signature, inputs)
                 val names = signature.outputs.map { it.name }
                 val samples = mutableListOf<Long>()
@@ -279,21 +287,29 @@ internal fun Models(lifecycle: Lifecycle) {
             TextButton({
                 start {
                     withContext(Dispatchers.IO) { slot.delete() }
+                    declaration = null
                     ports = null
                     edits.clear()
                 }
             }, enabled = idle) { Text("Delete from Models") }
+            val external = declaration?.externalInitializerTensors ?: 0L
+            declaration?.let {
+                Text("Source IR ${it.irVersion} · opset ${it.defaultOpset.takeIf { v -> v > 0 } ?: "unknown"}")
+                if (external > 0) Text("Missing external weights ($external tensors). Choose a self-contained ONNX file.")
+                else if (result == null) Text("Declarations only. Operator support and runtime memory remain unknown.")
+            }
             ports?.let { signature ->
                 Text("Inputs · leave blank for zeros", style = MaterialTheme.typography.titleMedium)
                 signature.inputs.forEach { port ->
-                    Text(label(port))
+                    Text(label(port) + if (port.hasInitializer == true) " · initializer" else "")
+                    if (port.hasInitializer == true) return@forEach
                     OutlinedTextField(edits[port.name].orEmpty(), { edits[port.name] = it; result = null; report = null },
                         label = { Text("Comma-separated floats") }, enabled = idle)
                 }
                 Text("Outputs", style = MaterialTheme.typography.titleMedium)
                 signature.outputs.forEach { Text(label(it)) }
-                Button({ inspect(true) }, enabled = idle) { Text("Run locally") }
-                OutlinedButton({ inspect(true, measure = true) }, enabled = idle) { Text("Measure 5 runs") }
+                Button({ inspect(true) }, enabled = idle && external == 0L) { Text("Run locally") }
+                OutlinedButton({ inspect(true, measure = true) }, enabled = idle && external == 0L) { Text("Measure 5 runs") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)

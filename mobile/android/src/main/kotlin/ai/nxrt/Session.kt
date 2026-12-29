@@ -33,16 +33,32 @@ private fun String.utf8(field: String): ByteArray {
     return encodeToByteArray(throwOnInvalidSequence = true)
 }
 
-/** Prepared graph facts. dtype is the ONNX tensor type or 0 if unknown.
+/** Source or prepared graph facts. dtype is the ONNX tensor type or 0 if unknown.
  * A null shape denotes unknown rank or a non-tensor. An empty list denotes a scalar.
  * Equal negative extents denote one symbol within this session. Bind concrete values before run.
  */
-class ModelPort internal constructor(utf8: ByteArray, val dtype: Int, dimensions: LongArray?) {
+class ModelPort internal constructor(utf8: ByteArray, val dtype: Int, dimensions: LongArray?, initializer: Int = -1) {
+    /** Only reported by inspect. Session ports describe the prepared graph. */
+    val hasInitializer: Boolean? = if (initializer < 0) null else initializer != 0
     val name = utf8.decodeToString()
     val shape = dimensions?.toList()
 }
 
 data class ModelSignature(val inputs: List<ModelPort>, val outputs: List<ModelPort>)
+
+/** Source declarations only. No kernels, weights or memory fit have been verified. */
+class ModelDeclaration internal constructor(
+    val irVersion: Long, val defaultOpset: Long, val externalInitializerTensors: Long,
+    inputs: Array<ModelPort>, outputs: Array<ModelPort>
+) {
+    val signature = ModelSignature(inputs.toList(), outputs.toList())
+
+    /** Keep initializers at their defaults for automatic feeds on this same immutable model. */
+    fun usingDefaults(prepared: ModelSignature): ModelSignature {
+        val initialized = signature.inputs.filter { it.hasInitializer == true }.map { it.name }.toSet()
+        return prepared.copy(inputs = prepared.inputs.filterNot { it.name in initialized })
+    }
+}
 
 /** Bounded session aggregates. No graph names, paths or input data. */
 class SessionDiagnostics internal constructor(
@@ -64,6 +80,15 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
 
     companion object {
         val runtimeVersion: String get() = Native.version().decodeToString()
+
+        /** Read an immutable local ONNX source on a worker without opening a session.
+         * Zero IR or default opset indicates missing or ambiguous version information.
+         * Only root dense and sparse initializer tensors count towards externalInitializerTensors.
+         */
+        fun inspect(path: String, maxLoadBytes: Long? = null): ModelDeclaration {
+            require(maxLoadBytes == null || maxLoadBytes > 0) { "Use a positive byte limit or omit maxLoadBytes" }
+            return Native.inspect(path.utf8("Model path"), maxLoadBytes ?: 0)
+        }
 
         /** Limits source, expanded graph and inline tensors independently.
          * External mappings and execution memory are separate.
@@ -124,6 +149,7 @@ private object Native {
     init { System.loadLibrary("nxrt_jni") }
 
     external fun version(): ByteArray
+    external fun inspect(path: ByteArray, limit: Long): ModelDeclaration
     external fun open(path: ByteArray, diagnostics: Boolean, limit: Long): Long
     external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>

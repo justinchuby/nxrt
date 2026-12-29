@@ -24,6 +24,8 @@ func check(_ status: OpaquePointer?, _ operation: String) throws {
 /// An empty shape denotes a scalar. Equal negative dimensions identify one
 /// symbol within this session. Substitute concrete extents before inference.
 public struct ModelPort: Sendable, Equatable {
+  /// Source declarations only. Nil for a prepared session port.
+  public let hasInitializer: Bool?
   public let name: String
   public let dataType: Int32  // ONNX tensor type, 0 if unavailable.
   public let shape: [Int64]?
@@ -50,7 +52,7 @@ private func ports(_ session: OpaquePointer, output: Int32) throws -> [ModelPort
       }
       shape = dims
     }
-    return ModelPort(name: name, dataType: port.data_type, shape: shape)
+    return ModelPort(hasInitializer: nil, name: name, dataType: port.data_type, shape: shape)
   }
 }
 
