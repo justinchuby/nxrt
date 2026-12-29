@@ -72,13 +72,22 @@ tensor editor still handles ordinary tensor graphs only.
    and its tokenizer together (16 MB). Review the linked model card first.
    Tap **Generate story** to continue an English prompt offline. Use **Cancel**
    to stop between steps. See the [generation recipe](catalog/README.md#story-completion).
-8. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
+8. In **Models**, choose **Add text generation example** and tap **Generate up
+   to 128 tokens**. The [synthetic decoder](native/generation.nxrtpackage)
+   replies `reply` to `user hello assistant` and ends with EOS. For other
+   installed `.nxrtpackage` files, choose **Try text generation** and enter
+   the model’s formatted prompt. This requires a default text generation
+   workflow with a tokenizer. The app streams each response locally, closes
+   the decoder after each request and keeps no conversation history. Use
+   **Cancel** or background the app to stop. The graph placement controls
+   apply only to the tensor runner.
+9. **State Lab** runs two bundled graphs offline. In **Accumulator**, tap
    **Add 2** to reach 5. **Save branch**, add 2 again to reach 7, then
    **Restore branch** and **Subtract 1**. The graph now returns 4. In
    **KV attention**, append [2, 4] and then [0, 0]. The second query has
    equal scores for both rows, so the output is [1, 2]. Restore a shorter
    prefix or reset when the eight-row history fills.
-9. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
+10. **Tensor Lab** runs a [bundled ReLU graph](native/relu.onnx.textproto)
    without a download. Verify X = [-1, 0, 2, 3] produces Y = [0, 0, 2, 3].
    Change a slider and run again.
 

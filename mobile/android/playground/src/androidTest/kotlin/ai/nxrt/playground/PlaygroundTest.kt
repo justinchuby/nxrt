@@ -179,6 +179,24 @@ class PlaygroundTest {
         ui.onNodeWithText("Inspect model").assertDoesNotExist()
     }
 
+    @Test fun packagedGeneration() {
+        ui.onNodeWithText("Models").performClick()
+        val add = "Add text generation example"
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText(add).fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText(add).performScrollTo().performClick()
+        repeat(2) {
+            waitForText("Generate up to 128 tokens")
+            ui.onNodeWithText("Generate up to 128 tokens").performScrollTo().performClick()
+            waitForText("Finished · EOS")
+            ui.onNodeWithTag("generation-output").assertTextEquals("reply")
+        }
+        removeExample(add)
+    }
+
     @Test fun packagedGraph() {
         ui.onNodeWithText("Models").performClick()
         ui.waitUntil(10000) {
