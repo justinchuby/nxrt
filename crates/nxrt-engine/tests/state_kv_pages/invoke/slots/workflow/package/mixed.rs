@@ -1348,6 +1348,75 @@ fn resume_contiguous(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
 }
 
 #[test]
+fn checkpoint_fork_shares_local_owners_and_retries_a_full_destination() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    let archive = dest.path().join("fork.nxrtpackage");
+    pack_resumable(root.path(), &archive)?;
+    let start = |p: &ManagedWorkflow| p.start(&[("carry", p.initial_fields("carry", initial()?)?)]);
+    let pages = pool(8)?;
+    let owner = KvOwner::with_store(16.try_into()?, Arc::new(pages.clone()));
+    let carry = BundleOwner::new();
+    let scope = ProcessorAllocationScope::standalone(4 * 1024 * 1024);
+    let shared = || -> anyhow::Result<_> {
+        let mut opts = options(Arc::default())?;
+        opts.scope = scope.clone();
+        opts.owners.insert("history".into(), owner.clone().into());
+        opts.owners.insert("carry".into(), carry.clone().into());
+        ManagedWorkflow::open_package(&archive, None, opts)
+    };
+    let saved = {
+        let mut first = shared()?;
+        let mut state = start(&first)?;
+        first.run_tensors(&mut state, feeds([1., 2.])?)?;
+        first.checkpoint(&state)?
+    };
+    let mut peer = shared()?;
+    let fork = peer.plan_checkpoint_fork(&saved, 0)?;
+    assert_eq!(fork.host_footprint()?.retained_bytes, 0);
+    assert_eq!(
+        fork.slot_group_transfers().next().unwrap()?.1.shared_slots,
+        2
+    );
+    let mut sibling = fork.fork()?;
+    assert_eq!(pages.live_page_counts()?, (1, 0));
+
+    let full = limited_pool(1, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
+    let mut opts = options(Arc::default())?;
+    opts.owners.insert(
+        "history".into(),
+        KvOwner::with_store(opts.capacity, Arc::new(full.clone())).into(),
+    );
+    let mut target = ManagedWorkflow::open_package(&archive, None, opts)?;
+    let mut blocker = start(&target)?;
+    target.run_tensors(&mut blocker, feeds([5., 6.])?)?;
+    let plan = target.plan_checkpoint_fork(&saved, 40)?;
+    assert_eq!(plan.host_copy_bytes(), 40);
+    assert_eq!(plan.kv_staging_bytes(), 0);
+    let (_, group) = plan.slot_group_estimates().next().unwrap()?;
+    assert_eq!((group.bundle_copies, group.kv_row_loans), (1, 1));
+    let error = plan.fork().err().unwrap();
+    assert!(format!("{error:#}").contains("history"), "{error:#}");
+    assert_eq!(full.live_page_counts()?, (1, 0));
+    drop(blocker);
+    let mut recovered = target.plan_checkpoint_fork(&saved, 40)?.fork()?;
+    drop(saved);
+    compare_mixed_cut(&recovered, &sibling, 1)?;
+    let next = [3., 4.];
+    let want = peer.run_tensors(&mut sibling, feeds(next)?)?;
+    let got = target.run_tensors(&mut recovered, feeds(next)?)?;
+    close(
+        &got["result"].to_vec_f32()?,
+        want["result"].to_vec_f32()?.try_into().unwrap(),
+    );
+    compare_mixed_cut(&recovered, &sibling, 2)?;
+    drop((recovered, sibling));
+    assert_eq!(full.live_page_counts()?, (0, 0));
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn live_resume_shares_a_cut_and_retries_owner_migration() -> anyhow::Result<()> {
     live_resume(cpu()?)
 }

@@ -1596,8 +1596,32 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
     fs::write(dir.join("initial.f32"), [0; 8])?;
     let mut file = Vec::new();
     original.write_checkpoint(&cut, scope, &mut file, Default::default())?;
-    drop((cut, state, original));
+    drop((state, original));
     let mut relocated = open(&archive)?;
+    // The source writer and its program are both gone. Fork the earlier
+    // saved turn directly into this independent load, preserving cursors.
+    let short = relocated.plan_checkpoint_fork(&cut, 87).err().unwrap();
+    assert!(
+        short.to_string().contains("88 Host payload bytes"),
+        "{short:#}"
+    );
+    let plan = relocated.plan_checkpoint_fork(&cut, 88)?;
+    assert_eq!(plan.host_copy_bytes(), 88);
+    let mut independent = plan.fork()?;
+    let mut saved = Vec::new();
+    relocated.write_checkpoint(
+        &relocated.checkpoint(&independent)?,
+        scope,
+        &mut saved,
+        Default::default(),
+    )?;
+    assert_eq!(saved, file);
+    let forked = relocated.run_tensors(&mut independent, inputs(2.)?)?;
+    assert_eq!(
+        forked["average"].to_vec_f32()?,
+        expected["average"].to_vec_f32()?
+    );
+    assert_eq!(cut.turn(), 1);
     let plan = relocated.plan_resume(&mut empty, 0)?;
     assert_eq!(
         plan.migrated_slots().collect::<Vec<_>>(),
@@ -1659,6 +1683,8 @@ fn checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage() -> anyho
     );
     let mut reject = |path: &Path| -> anyhow::Result<()> {
         let program = open(path)?;
+        let err = program.plan_checkpoint_fork(&cut, u64::MAX).err().unwrap();
+        assert!(err.to_string().contains("package identity"), "{err:#}");
         let err = program.plan_resume(&mut moving, u64::MAX).err().unwrap();
         assert!(err.to_string().contains("package identity"), "{err:#}");
         assert_eq!(moving.turn(), 2);

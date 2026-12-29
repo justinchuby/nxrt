@@ -342,6 +342,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages //:nxrt-serving-test \
 | Keep selected KV slots across an in-process reload | [Migratable slots](#reuse-kv-across-a-worker-reload) |
 | Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
 | Check how much state forks still share | [Live storage](#measure-live-storage-across-branches) |
+| Start independent branches after closing the original tensor session | [Fork a saved turn](#fork-a-saved-turn-without-the-source-worker) |
 | Compare storage choices before the next tensor turn | [Workflow placement](#compare-storage-before-moving-a-tensor-workflow) |
 | Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
 | Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
@@ -1026,6 +1027,74 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=live_slot_storage_counts --test_arg=immutable_segments_cross \
   --test_arg=live_resume_shares --test_arg=live_storage_deduplicates \
+  --test_output=all --nocache_test_results
+```
+
+### Fork a saved turn without the source worker
+
+Use this for a tensor workflow when several requests start from the same
+completed turn. Capture it once with `let saved = source.checkpoint(&state)?;`.
+If you are finished with that writer, `let saved = state.into_checkpoint()?;`
+moves it into the checkpoint and avoids allocating a worker for capture.
+
+```text
+one saved turn ──┬── same workflow ──────► independent branch A
+                 └── same package reload ► independent branch B
+                         │
+                   failure leaves the saved turn available
+```
+
+Pass the checkpoint by reference. The destination can be the original
+`ManagedWorkflow` or another authorized load of the same checkpoint-enabled
+package. The latter can start after the original workflow has been dropped.
+
+```rust
+use nxrt_engine::managed::{ManagedWorkflow, ManagedWorkflowState, WorkflowCheckpoint};
+
+pub fn branch_from(
+    target: &ManagedWorkflow,
+    saved: &WorkflowCheckpoint,
+    max_copy_bytes: u64,
+) -> anyhow::Result<ManagedWorkflowState> {
+    let plan = target.plan_checkpoint_fork(saved, max_copy_bytes)?;
+    println!("Host payload to copy = {} bytes", plan.host_copy_bytes());
+    let branch = plan.fork()?;
+    assert_eq!(branch.turn(), saved.turn());
+    Ok(branch)
+}
+```
+
+Use `let mut branch = branch_from(&target, &saved, max_copy_bytes)?;`
+and continue with `target.run_tensors(&mut branch, inputs)?`. Each fork keeps
+the saved turn count, output cursors, tensor carries and opaque slots.
+It can advance independently. The saved turn stays available after a
+successful fork or a failed allocation. Release it with `drop(saved)`.
+
+- Set `max_copy_bytes` to zero to require shared payloads. The new worker
+  still needs space for its tables. Inspect `plan.host_footprint()?` and
+  `plan.slot_group_estimates()` before calling `fork` for destination costs.
+- Across loads, authorize the transfer within the same isolation domain.
+  Package identity and portable checkpoint permissions are required.
+  A separately bound program with the same slot names cannot resume the
+  checkpoint this way. Use [a checkpoint file](../architecture/STATE_OPERATORS.md#managed-checkpoint-files)
+  with a trusted deployment digest for programmatic restart.
+- For a candidate that may replace the current parent, keep the original
+  run and use `source.fork_for_replay(&state, &saved)?`. Independent forks
+  have no right to replace the parent. Use `plan_resume` and `install`
+  when moving a live writer instead.
+
+Run the [package tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+and [ownership checks](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+on CPU without a model download.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=checkpoint_fork \
+  --test_arg=checkpoint_matches_loaded_inputs_graphs_and_weights_across_storage \
+  --test_arg=live_resume_shares_a_cut \
+  --test_arg=checkpoint_promotion_rejects \
+  --test_arg=resumed_attempt_publishes_only_the_selected_owner \
   --test_output=all --nocache_test_results
 ```
 

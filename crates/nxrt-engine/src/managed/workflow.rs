@@ -23,7 +23,7 @@ pub use package::{
 };
 pub use placement::WorkflowPlacement;
 use sha2::{Digest, Sha256};
-use std::{cell::OnceCell, collections::BTreeSet};
+use std::{cell::OnceCell, collections::BTreeSet, ops::Deref};
 
 // Each private worker owns exactly one session. This key never crosses
 // workers and the caller cannot substitute a different session ID.
@@ -136,17 +136,18 @@ enum Transfer {
     Resume(u64),
 }
 
-/// An exclusive, checked handoff of one committed workflow boundary.
-/// Drop the plan to keep the source unchanged. Neither planning nor
-/// installation runs a graph or grants a second writer.
-#[must_use = "install the handoff or drop it to keep the original workflow"]
-pub struct WorkflowHandoff<'a> {
+/// A checked transfer of one committed workflow boundary. A live writer
+/// lends exclusive access for `install`. A checkpoint lends read-only
+/// access for `fork`. Planning never creates another worker.
+#[must_use = "install the move, fork a checkpoint or drop the plan"]
+pub struct WorkflowHandoff<'a, Source = &'a mut ManagedWorkflowState> {
     target: &'a ManagedWorkflow,
-    state: &'a mut ManagedWorkflowState,
+    state: Source,
     transfer: Transfer,
     slot_plan: SlotTransfer<'a>,
 }
 
+#[derive(Default)]
 struct SlotTransfer<'a> {
     host_copy_bytes: u64,
     migrations: BTreeMap<&'a str, StateMigration<'a>>,
@@ -388,7 +389,7 @@ impl SlotTransfer<'_> {
     }
 }
 
-impl<'a> WorkflowHandoff<'a> {
+impl<Source: Deref<Target = ManagedWorkflowState>> WorkflowHandoff<'_, Source> {
     /// Logical Host payload for cross-scope carries, resumed outputs and migrated slots.
     /// Excludes staging, descriptors, allocator overhead and store packing.
     pub fn host_copy_bytes(&self) -> u64 {
@@ -444,17 +445,9 @@ impl<'a> WorkflowHandoff<'a> {
             .group_estimates(&self.state.runtime, &self.state.slots)
     }
 
-    /// Stage all tensor carries and owner changes before transferring authority.
-    /// A failed allocation or copy leaves the original state usable.
-    pub fn install(self) -> Result<()> {
-        let (source, next) = self.stage()?;
-        *source = next;
-        Ok(())
-    }
-
-    // Consume all migration plans exactly once. A staged worker never leaves
-    // this module before installation or publication of a successful turn.
-    fn stage(self) -> Result<(&'a mut ManagedWorkflowState, ManagedWorkflowState)> {
+    // Only the exclusive plan may install into the borrowed writer. The
+    // checkpoint plan can return a worker with fresh authority only.
+    fn stage(self) -> Result<(Source, ManagedWorkflowState)> {
         let plan = &self.target.plan;
         let runtime = match self.transfer {
             Transfer::Resume(_) => plan.fork(&self.state.runtime, SESSION)?,
@@ -472,6 +465,24 @@ impl<'a> WorkflowHandoff<'a> {
             lineage: OnceCell::new(),
         };
         Ok((self.state, next))
+    }
+}
+
+impl WorkflowHandoff<'_> {
+    /// Stage all tensor carries and owner changes before transferring authority.
+    /// A failed allocation or copy leaves the original state usable.
+    pub fn install(self) -> Result<()> {
+        let (source, next) = self.stage()?;
+        *source = next;
+        Ok(())
+    }
+}
+
+impl WorkflowHandoff<'_, &ManagedWorkflowState> {
+    /// Start an independent worker. The saved turn remains reusable and
+    /// no parent promotion or replay rights pass to this worker.
+    pub fn fork(self) -> Result<ManagedWorkflowState> {
+        Ok(self.stage()?.1)
     }
 }
 
@@ -912,11 +923,28 @@ impl ManagedWorkflow {
         self.plan_transfer(state, Transfer::Resume(max_host_bytes))
     }
 
-    fn plan_transfer<'a>(
+    /// Start an independent branch from a saved turn, even after the
+    /// original writer has closed. Inspect costs before calling `fork`.
+    /// A local branch shares payloads. Another load must satisfy the
+    /// package identity, authorization and copy budget of [Self::plan_resume].
+    /// To compete for the original parent, use [Self::fork_for_replay].
+    pub fn plan_checkpoint_fork<'a>(
         &'a self,
-        state: &'a mut ManagedWorkflowState,
+        checkpoint: &'a WorkflowCheckpoint,
+        max_host_bytes: u64,
+    ) -> Result<WorkflowHandoff<'a, &'a ManagedWorkflowState>> {
+        let source = &checkpoint.saved;
+        if Arc::ptr_eq(&self.graphs.policy, &source.policy) {
+            return self.plan_local_fork(source);
+        }
+        self.plan_transfer(source, Transfer::Resume(max_host_bytes))
+    }
+
+    fn plan_transfer<'a, Source: Deref<Target = ManagedWorkflowState>>(
+        &'a self,
+        state: Source,
         transfer: Transfer,
-    ) -> Result<WorkflowHandoff<'a>> {
+    ) -> Result<WorkflowHandoff<'a, Source>> {
         let target = &self.graphs;
         ensure!(
             !Arc::ptr_eq(&target.policy, &state.policy),
@@ -1037,14 +1065,21 @@ impl ManagedWorkflow {
     /// semantic cells and output cursors under their existing allocation scope.
     pub fn fork(&self, source: &ManagedWorkflowState) -> Result<ManagedWorkflowState> {
         self.check(source)?;
+        self.plan_local_fork(source)?.fork()
+    }
+
+    // Identical binding proves the same allocation scope and every slot
+    // owner. No portable identity, per-slot scan or payload copy is needed.
+    fn plan_local_fork<'a>(
+        &'a self,
+        source: &'a ManagedWorkflowState,
+    ) -> Result<WorkflowHandoff<'a, &'a ManagedWorkflowState>> {
         source.policy.require_branch()?;
-        Ok(ManagedWorkflowState {
-            allocator: source.allocator.clone(),
-            policy: source.policy.clone(),
-            slots: source.slots.clone(),
-            runtime: self.plan.fork(&source.runtime, SESSION)?,
-            parent: None,
-            lineage: OnceCell::new(),
+        Ok(WorkflowHandoff {
+            target: self,
+            state: source,
+            transfer: Transfer::Resume(0),
+            slot_plan: SlotTransfer::default(),
         })
     }
 

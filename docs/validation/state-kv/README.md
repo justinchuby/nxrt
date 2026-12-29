@@ -627,6 +627,13 @@ output count. Both paged runs use four live pages. Verify every accepted
 output and the next turn, reject a missing cut, replay a replacement
 suffix and preserve the destination after a private move.
 
+[Independent checkpoint forks](../../genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker)
+must work after the source closes or exhausts its Host budget. Verify
+that only the saved candidate can replace its parent. Compare canonical
+checkpoint bytes and subsequent outputs on a relocated package. Refuse
+changed inputs, weights or graphs. Share compatible payloads at zero copy
+budget and retry a failed mixed-slot import after releasing a page.
+
 The loader test creates eight stores under one package mapping scope
 before requesting a digest. Eight concurrent requests must scan the same
 typed extent once. After seven stores close, the last store reuses that

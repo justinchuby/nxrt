@@ -2220,7 +2220,12 @@ retains an in-process worker with the same costs as a fork. It shares
 immutable slots and captures tensor carries and output cursors together.
 Replay creates another worker. Drop saved cuts to release their grants.
 They survive ordinary commits and candidate selection on the same run.
-Another run, a sibling or a round trip through handoff cannot use them.
+Another run, a sibling or a round trip through handoff cannot use them
+to compete for the parent. To [start an independent branch](../genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker)
+use `target.plan_checkpoint_fork(&saved, max_copy_bytes)?.fork()?`.
+This borrows the saved worker directly and needs no live parent. Only the
+original candidate checkpoint retains its right to compete. The new branch
+has its own lineage even at the same turn.
 The accepted turn count follows the selected history and may decrease.
 The interpreter identity changes on promotion even at equal turn counts.
 
@@ -2664,6 +2669,7 @@ can already read. Choose the operation by the boundary being crossed.
 | `plan_handoff` | Another workflow | Start fresh | Required inputs with shared owners |
 | `plan_migration` | Another workflow | Start fresh | Required inputs, exact owner changes allowed |
 | `plan_resume` | Same package program, independently loaded | Keep the committed cut | Keep all slots, including automatically initialized ones |
+| `plan_checkpoint_fork` | Original workflow or another load of the same checkpoint-enabled package | Start an independent writer at the saved turn | Share locally or migrate exactly within budget |
 | `write_checkpoint` and `read_checkpoint` | Independent restart | Keep the committed cut | Rebuild under the receiving owners |
 
 ```rust,ignore

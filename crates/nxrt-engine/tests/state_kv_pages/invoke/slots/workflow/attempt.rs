@@ -618,6 +618,47 @@ fn promote_earlier_mixed_checkpoint_and_move_winner_under_pressure() -> anyhow::
 }
 
 #[test]
+fn checkpoint_forks_outlive_the_writer_without_inheriting_promotion() -> anyhow::Result<()> {
+    let pages = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(pages.clone()));
+    let mut p = program(&owner)?;
+    let mut parent = p.start(&[])?;
+    p.run_tensors(&mut parent, step_inputs(Some(1.), 1)?)?;
+    let mut trial = p.fork_for_promotion(&parent)?;
+    p.run_tensors(&mut trial, step_inputs(Some(2.), 1)?)?;
+    let saved = trial.into_checkpoint()?;
+    let live = pages.live_page_counts()?;
+    // Identical bindings constructed independently do not prove package identity.
+    let other = program(&owner)?;
+    let error = other.plan_checkpoint_fork(&saved, u64::MAX).err().unwrap();
+    assert!(
+        error.to_string().contains("checkpoint-enabled"),
+        "{error:#}"
+    );
+    let plan = p.plan_checkpoint_fork(&saved, 0)?;
+    assert_eq!(plan.host_copy_bytes(), 0);
+    assert_eq!(plan.migrated_slots().count(), 0);
+    let mut left = plan.fork()?;
+    let mut right = p.plan_checkpoint_fork(&saved, 0)?.fork()?;
+    assert_eq!(pages.live_page_counts()?, live);
+    assert!(p.fork_for_replay(&left, &saved).is_err());
+    assert!(p.promote(&mut parent, &left).is_err());
+    let out = p.run_tensors(&mut left, step_inputs(Some(4.), 1)?)?;
+    check_output(&out, &[1., 2., 4.], 3)?;
+    history(&right, &[1., 3.])?;
+    // Only the original checkpoint retains the right to compete.
+    p.promote_checkpoint(&mut parent, saved)?;
+    history(&parent, &[1., 3.])?;
+    let out = p.run_tensors(&mut right, step_inputs(Some(9.), 2)?)?;
+    check_output(&out, &[1., 2., 9.], 4)?;
+    history(&left, &[1., 3., 7.])?;
+    history(&right, &[1., 3., 12.])?;
+    drop((left, right, parent));
+    assert_eq!(pages.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn checkpoint_promotion_rejects_foreign_and_independent_zero_turns() -> anyhow::Result<()> {
     let owner = KvOwner::dense(12.try_into()?);
     let p = program(&owner)?;
@@ -1043,14 +1084,14 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
         root.path().join("inference_metadata.json"),
         serde_json::to_vec(&json!({"schema_version":"v2", "pipeline":{"workflow":w}}))?,
     )?;
-    let open = |pages: &PagedKvStore| -> anyhow::Result<_> {
+    let open = |pages: &PagedKvStore, scope: ProcessorAllocationScope| -> anyhow::Result<_> {
         let owner = KvOwner::with_store(12.try_into()?, Arc::new(pages.clone()));
         ManagedWorkflow::open_package(
             root.path(),
             None,
             nxrt_engine::managed::ManagedLoadOptions {
                 resources: cpu()?.into(),
-                scope: ProcessorAllocationScope::standalone(8 * 1024 * 1024),
+                scope,
                 allocator: HostTensorAllocator::standalone(),
                 owners: ["left", "right"]
                     .map(|id| (id.into(), owner.clone().into()))
@@ -1062,7 +1103,10 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
         )
     };
     let (pa, pb) = (pool(32)?, pool(32)?);
-    let (mut a, mut b) = (open(&pa)?, open(&pb)?);
+    let capacity = 8_u64 * 1024 * 1024;
+    let source_scope = ProcessorAllocationScope::standalone(capacity);
+    let mut a = open(&pa, source_scope.clone())?;
+    let mut b = open(&pb, ProcessorAllocationScope::standalone(capacity))?;
     let mut parent = a.start(&[])?;
     a.run_tensors(&mut parent, step_inputs(Some(1.), 1)?)?;
     let mut state = a.fork_for_promotion(&parent)?;
@@ -1081,6 +1125,16 @@ fn resumed_attempt_publishes_only_the_selected_owner_and_rng_cut() -> anyhow::Re
         plan.host_copy_bytes()
     };
     assert!(budget > 0);
+    // A direct destination fork must never need a temporary source worker.
+    let pressure = hold_headroom(&source_scope, capacity);
+    let err = a.plan_checkpoint_fork(&old, 0)?.fork().err().unwrap();
+    assert!(format!("{err:#}").contains("Host headroom"), "{err:#}");
+    let mut detached = b.plan_checkpoint_fork(&old, budget)?.fork()?;
+    let output = b.run_tensors(&mut detached, step_inputs(Some(2.), 1)?)?;
+    check_output(&output, &[1., 2.], 2)?;
+    history(&detached, &[1., 3.])?;
+    drop((detached, pressure));
+    assert_eq!(pb.live_page_counts()?, (0, 0));
     assert!(
         a.attempt(&mut state, one, GenerationControl::new())?
             .advance_resumed(&mut b, step_inputs(Some(2.), 1)?, budget - 1)
