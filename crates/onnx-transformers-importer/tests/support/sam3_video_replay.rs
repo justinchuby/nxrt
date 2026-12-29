@@ -374,7 +374,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let owner = BundleOwner::new();
     let native = |graph, weights| {
         InvocationSession::new(
-            graph,
+            quality::checked(graph),
             weights,
             ExecutionProviderOrder::new(crate::cpu_for_test("none")),
             &[("prior_frames", owner.clone())],
@@ -490,6 +490,14 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
     let mut external = session(external.graph, external.weights, "none");
+    assert!(
+        composed_external
+            .graph
+            .topological_order()
+            .unwrap()
+            .into_iter()
+            .all(|id| composed_external.graph.node(id).op_type != "ConvTranspose")
+    );
     let mut composed_external = session(composed_external.graph, composed_external.weights, "none");
     let mut external_masks = session(external_masks.graph, external_masks.weights, "none");
     let mut gate = session(gate.graph, gate.weights, "none");

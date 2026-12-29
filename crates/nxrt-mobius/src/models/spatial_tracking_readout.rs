@@ -49,7 +49,7 @@ pub fn build(
     let mask = gather_candidate(&mut op, &masks, &best)?;
     let score = squeeze_prompt(&mut op, &score)?;
     let pointer = project_candidate(&mut op, projection, &tokens, &best, &score)?;
-    let present = op.onnx("Greater", &[(&score).into(), Input::F32(0.)], &[])?;
+    let (present, _) = super::spatial_memory_pointers::presence_gate(&mut op, &score)?;
     let present = unsqueeze(&mut op, &present, &[2, 3])?;
     let mask = op.onnx(
         "Where",

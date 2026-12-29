@@ -1,4 +1,9 @@
 use super::*;
+
+fn session(graph: Graph, weights: Arc<WeightStore>, optimization: &str) -> InferenceSession {
+    super::session(quality::checked(graph), weights, optimization)
+}
+
 use onnx_transformers_importer::import_sam3_tracker_video_mask_override_checkpoint;
 #[path = "sam3_video_replay.rs"]
 mod video_replay;
@@ -2461,7 +2466,7 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
     .unwrap_or_else(|e| panic!("{e:#}"));
     let owner = BundleOwner::new();
     let mut native = InvocationSession::new(
-        m.graph,
+        quality::checked(m.graph),
         m.weights,
         ExecutionProviderOrder::new(crate::cpu_for_test("none")),
         &[("prior_frames", owner.clone())],
@@ -2552,7 +2557,7 @@ fn sam3_tracker_video_frame_bank_reads_parent_before_replacing_a_slot() {
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     let mut reader = InvocationSession::new(
-        reader.graph,
+        quality::checked(reader.graph),
         reader.weights,
         ExecutionProviderOrder::new(crate::cpu_for_test("none")),
         &[("prior_frames", owner)],

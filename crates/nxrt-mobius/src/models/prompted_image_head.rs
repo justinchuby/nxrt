@@ -139,7 +139,7 @@ impl PromptedImageHead {
             None
         };
         let mut op = graph.ops();
-        let mask = op.cast(&mask, DataType::Bool)?;
+        let mask = super::absolute_seq2seq::boolean_mask(&mut op, &mask)?;
         // The source parent discards its final pyramid level before detection.
         let (_, mut features) = op.with_scope("vision", |op| {
             spatial_feature_pyramid::forward(op, tower, &levels[..levels.len() - 1], width, &pixels)
@@ -200,7 +200,7 @@ impl PromptedImageHead {
                 "prompted image head width exceeds ONNX Int64; reduce hidden_size".into(),
             )
         })?;
-        let image = op.transpose(image, &[0, 2, 3, 1])?;
+        let image = spatial_feature_pyramid::channels_last(op, image)?;
         let positions = op.transpose(positions, &[0, 2, 3, 1])?;
         let shape = op.shape(&image)?;
         let rows = op.reshape_to(&image, &[0, -1, c])?;
@@ -210,19 +210,25 @@ impl PromptedImageHead {
         })?;
         let memory = op.onnx("Reshape", &[(&rows).into(), (&shape).into()], &[])?;
         let query = op.with_scope("decoder", |op| {
-            self.decoder.forward(op, &memory, &positions, prompt, mask)
+            self.decoder
+                .forward(op, (&memory, Some(&rows)), &positions, prompt, mask, false)
         })?;
-        let queries = take(op, &query.hidden, 0, -1)?;
+        let queries = query.hidden;
         let scores = op.with_scope("scoring", |op| {
-            self.scoring.forward(op, query.hidden, prompt, mask)
+            self.scoring.forward(op, queries.clone(), prompt, mask)
         })?;
-        let scores = take(op, &scores, 0, -1)?;
         let scores = op.onnx("Squeeze", &[(&scores).into(), Input::Ints(&[2])], &[])?;
-        let presence = take(op, &query.presence, 0, -1)?;
+        let presence = query.presence;
         let boxes = corners(op, &query.boxes)?;
         let [instances, semantic] = op.with_scope("masks", |op| {
-            self.masks
-                .forward(op, &memory, queries, prompt, mask, skips)
+            self.masks.forward(
+                op,
+                (&memory, Some((&shape, &rows))),
+                queries,
+                prompt,
+                mask,
+                skips,
+            )
         })?;
         Ok([instances, boxes, scores, presence, semantic])
     }

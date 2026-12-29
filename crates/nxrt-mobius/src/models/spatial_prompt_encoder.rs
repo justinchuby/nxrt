@@ -1,6 +1,6 @@
 //! Refine right-padded box embeddings against a spatial feature map.
 
-use super::absolute_seq2seq::{additive_mask, dimension, key_visibility, unsqueeze};
+use super::absolute_seq2seq::{dimension, key_visibility, prompt_bias, unsqueeze};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -163,8 +163,7 @@ impl PromptConditionedVisionEncoder {
         mask: &Value,
     ) -> Result<Value> {
         let heads = self.heads.get();
-        let keep = key_visibility(op, mask)?;
-        let bias = additive_mask(op, &keep)?;
+        let bias = prompt_bias(op, mask)?;
         let attention = AttentionInputs {
             self_position: Some(positions),
             self_mask: None,

@@ -133,19 +133,15 @@ pub fn build_external_mask(
     }
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("external_mask_pointer_pipeline");
-    let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
+    let [image, _, _] = prepared_image(&mut graph, prompts, decoder)?;
     let input = spatial_mask_override::mask_input(&mut graph)?;
     let mut op = graph.ops();
     let [low, high, iou, score, mask] =
         spatial_mask_override::forward(&mut op, &input, image_side, logits_side, downsample)?;
     let [dense, positions] = masks.forward(&mut op, mask, true)?;
     let sparse = prompts.absent_points(&mut op, &image)?;
-    let [_, candidate_scores, tokens, candidate_presence] = decoder.forward(
-        &mut graph,
-        MaskSelection::Multimask,
-        [image, dense, positions, sparse, fine, middle],
-        Default::default(),
-    )?;
+    let [candidate_scores, tokens, candidate_presence] =
+        decoder.pointer_candidates(&mut graph, [&image, &dense, &positions, &sparse])?;
     let mut op = graph.ops();
     let best = best_candidate(&mut op, &candidate_scores)?;
     let candidate_presence = squeeze_prompt(&mut op, &candidate_presence)?;

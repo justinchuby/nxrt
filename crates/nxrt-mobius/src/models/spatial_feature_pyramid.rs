@@ -8,6 +8,12 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
+pub(super) fn channels_last(op: &mut OpBuilder<'_>, image: &Value) -> Result<Value> {
+    op.memo_value(image, b"spatial/channels_last".to_vec(), |op| {
+        op.transpose(image, &[0, 2, 3, 1])
+    })
+}
+
 pub struct PyramidConvolution {
     pub weight: Parameter,
     pub bias: Parameter,
@@ -240,14 +246,22 @@ pub(super) fn sine_positions(
     let y = unsqueeze(op, &y_axis, &[2])?;
     let x = unsqueeze(op, &x_axis, &[1])?;
     let dims = [dim(half)?, dim(height)?, dim(width)?];
-    let y = op.onnx("Expand", &[(&y).into(), Input::Ints(&dims)], &[])?;
-    let x = op.onnx("Expand", &[(&x).into(), Input::Ints(&dims)], &[])?;
+    let y = if width == 1 {
+        y
+    } else {
+        op.onnx("Expand", &[(&y).into(), Input::Ints(&dims)], &[])?
+    };
+    let x = if height == 1 {
+        x
+    } else {
+        op.onnx("Expand", &[(&x).into(), Input::Ints(&dims)], &[])?
+    };
     let pos = op.onnx(
         "Concat",
         &[(&y).into(), (&x).into()],
         &[("axis", Attribute::Int(0))],
     )?;
-    let shape = op.unary("Shape", feature)?;
+    let shape = op.shape(feature)?;
     op.onnx("Expand", &[(&pos).into(), (&shape).into()], &[])
 }
 

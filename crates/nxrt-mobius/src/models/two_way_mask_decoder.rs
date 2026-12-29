@@ -1,7 +1,7 @@
 //! Decode all mask candidates from sparse prompts and a spatial feature pyramid.
 
 use super::{
-    absolute_seq2seq::{dimension, unsqueeze},
+    absolute_seq2seq::unsqueeze,
     two_way_spatial_attention::{SpatialFeedForward, TwoWayGuidance, TwoWaySpatialAttention},
 };
 use crate::{
@@ -29,6 +29,17 @@ pub struct TwoWayMaskDecoder {
     pub hypernetworks: Vec<SpatialFeedForward>,
     pub iou: SpatialFeedForward,
     pub object_score: SpatialFeedForward,
+}
+
+struct Candidates {
+    c: i64,
+    count: i64,
+    leading: Value,
+    image_rows: Value,
+    feature: Value,
+    mask_tokens: Value,
+    iou: Value,
+    obj: Value,
 }
 
 impl TwoWayMaskDecoder {
@@ -145,6 +156,97 @@ impl TwoWayMaskDecoder {
         [image, dense, pos, sparse, fine, middle]: [Value; 6],
         guidance: TwoWayGuidance,
     ) -> Result<[Value; 4]> {
+        let Candidates {
+            c,
+            count,
+            leading,
+            image_rows: image,
+            feature,
+            mask_tokens,
+            iou,
+            obj,
+        } = self.candidates(graph, [&image, &dense, &pos, &sparse], guidance)?;
+        let mut op = graph.ops();
+        let spatial = op.shape_span(&feature, 2..4)?;
+        let image = op.transpose(&image, &[0, 2, 1])?;
+        let image_shape = op.concatenate_dims(&[Input::Ints(&[-1, c]), (&spatial).into()])?;
+        let image = op.onnx("Reshape", &[(&image).into(), (&image_shape).into()], &[])?;
+        let middle = convolution(&mut op, &middle, &self.skips[1], false)?;
+        let middle = repeat_map(&mut op, &middle, &leading, c / 4)?;
+        let fine = convolution(&mut op, &fine, &self.skips[0], false)?;
+        let fine = repeat_map(&mut op, &fine, &leading, c / 8)?;
+        let up = convolution(&mut op, &image, &self.upscale[0], true)?;
+        let up = op.add(&up, &middle)?;
+        let up = op.transpose(&up, &[0, 2, 3, 1])?;
+        let up = self.upscale_norm.forward(&mut op, up)?;
+        let up = Activation::GeluErf.forward(&mut op, up)?;
+        let up = op.transpose(&up, &[0, 3, 1, 2])?;
+        let up = convolution(&mut op, &up, &self.upscale[1], true)?;
+        let up = op.add(&up, &fine)?;
+        let up = Activation::GeluErf.forward(&mut op, up)?;
+
+        let hyper = self
+            .hypernetworks
+            .iter()
+            .enumerate()
+            .map(|(i, head)| {
+                let row = gather(&mut op, &mask_tokens, i as i64)?;
+                let row = head.forward(&mut op, row)?;
+                unsqueeze(&mut op, &row, &[1])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let hyper = concat(
+            &mut op,
+            &hyper.iter().map(Input::from).collect::<Vec<_>>(),
+            1,
+        )?;
+        let up_spatial = op.shape_span(&up, 2..4)?;
+        let up = op.reshape_to(&up, &[0, c / 8, -1])?;
+        let masks = op.matmul(&hyper, &up)?;
+        let mask_shape = op.concatenate_dims(&[
+            (&leading).into(),
+            Input::Ints(&[count]),
+            (&up_spatial).into(),
+        ])?;
+        let masks = op.onnx("Reshape", &[(&masks).into(), (&mask_shape).into()], &[])?;
+        let mask_tokens = restore(&mut op, &leading, &mask_tokens, &[count, c])?;
+        let [masks, iou, mask_tokens] =
+            select(&mut op, selection, [masks, iou, mask_tokens], count)?;
+        Ok([masks, iou, mask_tokens, obj])
+    }
+
+    // External masks already supply pixels. Only the alternative tokens and
+    // their scores participate in pointer selection.
+    pub(super) fn pointer_candidates(
+        &self,
+        graph: &mut GraphBuilder,
+        inputs: [&Value; 4],
+    ) -> Result<[Value; 3]> {
+        let Candidates {
+            c,
+            count,
+            leading,
+            mask_tokens,
+            iou,
+            obj,
+            ..
+        } = self.candidates(graph, inputs, TwoWayGuidance::default())?;
+        require_alternatives(count)?;
+        let mut op = graph.ops();
+        let tokens = restore(&mut op, &leading, &mask_tokens, &[count, c])?;
+        Ok([
+            slice(&mut op, &iou, 2, 1, count)?,
+            slice(&mut op, &tokens, 2, 1, count)?,
+            obj,
+        ])
+    }
+
+    fn candidates(
+        &self,
+        graph: &mut GraphBuilder,
+        [image, dense, pos, sparse]: [&Value; 4],
+        guidance: TwoWayGuidance,
+    ) -> Result<Candidates> {
         let c = i64::try_from(self.transformer.width.get())
             .ok()
             .filter(|c| c % 8 == 0)
@@ -163,96 +265,47 @@ impl TwoWayMaskDecoder {
             })?;
         let guidance = guidance.inputs(graph, None, self.transformer.width.get().into())?;
         let mut op = graph.ops();
-        let sparse_shape = op.shape(&sparse)?;
-        let leading = slice(&mut op, &sparse_shape, 0, 0, 2)?;
-        let image = op.add(&image, &dense)?;
-        let image_shape = op.shape(&image)?;
-        let spatial = slice(&mut op, &image_shape, 0, 2, 4)?;
+        let leading = op.shape_span(sparse, 0..2)?;
+        let feature = op.add(image, dense)?;
 
         let [obj, iou, masks] = &self.output_tokens;
         let obj = read_parameter(&mut op, obj, FLOAT)?;
         let iou = read_parameter(&mut op, iou, FLOAT)?;
         let masks = read_parameter(&mut op, masks, FLOAT)?;
         let output_tokens = concat(&mut op, &[(&obj).into(), (&iou).into(), (&masks).into()], 0)?;
-        let token_shape = concat(
-            &mut op,
-            &[(&leading).into(), Input::Ints(&[count + 2, c])],
-            0,
-        )?;
+        let token_shape =
+            op.concatenate_dims(&[(&leading).into(), Input::Ints(&[count + 2, c])])?;
         let output_tokens = op.onnx(
             "Expand",
             &[(&output_tokens).into(), (&token_shape).into()],
             &[],
         )?;
-        let tokens = concat(&mut op, &[(&output_tokens).into(), (&sparse).into()], 2)?;
-        let token_len = dimension(&mut op, &sparse, 2)?;
-        let token_len = op.onnx("Add", &[(&token_len).into(), Input::I64(count + 2)], &[])?;
-        let token_len = unsqueeze(&mut op, &token_len, &[0])?;
-        let token_shape = concat(
-            &mut op,
-            &[Input::Ints(&[-1]), (&token_len).into(), Input::Ints(&[c])],
-            0,
-        )?;
+        let tokens = concat(&mut op, &[(&output_tokens).into(), sparse.into()], 2)?;
+        let token_len = op.shape_span(&tokens, 2..3)?;
+        let token_shape =
+            op.concatenate_dims(&[Input::Ints(&[-1]), (&token_len).into(), Input::Ints(&[c])])?;
         let tokens = op.onnx("Reshape", &[(&tokens).into(), (&token_shape).into()], &[])?;
-        let image = repeat_map(&mut op, &image, &leading, c)?;
-        let pos = repeat_map(&mut op, &pos, &leading, c)?;
-        let rows = |op: &mut OpBuilder<'_>, x| {
-            let x = op.reshape_to(x, &[0, c, -1])?;
+        let single = op
+            .type_info(sparse)?
+            .and_then(|ty| ty.shape.get(1)?.as_const())
+            == Some(1);
+        let rows = |op: &mut OpBuilder<'_>, x: &Value| {
+            // One prompt per image leaves the batch axis unchanged.
+            let x = if single {
+                expand_map(op, x, &leading, c)?.0
+            } else {
+                repeat_map(op, x, &leading, c)?
+            };
+            let x = op.reshape_to(&x, &[0, c, -1])?;
             op.transpose(&x, &[0, 2, 1])
         };
-        let image = rows(&mut op, &image)?;
-        let pos = rows(&mut op, &pos)?;
+        let image = rows(&mut op, &feature)?;
+        let pos = rows(&mut op, pos)?;
         let [tokens, image] = op.with_scope("transformer", |op| {
             self.transformer
                 .forward(op, &tokens, &image, &pos, &guidance)
         })?;
-        let image = op.transpose(&image, &[0, 2, 1])?;
-        let image_shape = concat(&mut op, &[Input::Ints(&[-1, c]), (&spatial).into()], 0)?;
-        let image = op.onnx("Reshape", &[(&image).into(), (&image_shape).into()], &[])?;
-        let middle = convolution(&mut op, &middle, &self.skips[1], false)?;
-        let middle = repeat_map(&mut op, &middle, &leading, c / 4)?;
-        let fine = convolution(&mut op, &fine, &self.skips[0], false)?;
-        let fine = repeat_map(&mut op, &fine, &leading, c / 8)?;
-        let up = convolution(&mut op, &image, &self.upscale[0], true)?;
-        let up = op.add(&up, &middle)?;
-        let up = op.transpose(&up, &[0, 2, 3, 1])?;
-        let up = self.upscale_norm.forward(&mut op, up)?;
-        let up = Activation::GeluErf.forward(&mut op, up)?;
-        let up = op.transpose(&up, &[0, 3, 1, 2])?;
-        let up = convolution(&mut op, &up, &self.upscale[1], true)?;
-        let up = op.add(&up, &fine)?;
-        let up = Activation::GeluErf.forward(&mut op, up)?;
-
         let mask_tokens = slice(&mut op, &tokens, 1, 2, count + 2)?;
-        let hyper = self
-            .hypernetworks
-            .iter()
-            .enumerate()
-            .map(|(i, head)| {
-                let row = gather(&mut op, &mask_tokens, i as i64)?;
-                let row = head.forward(&mut op, row)?;
-                unsqueeze(&mut op, &row, &[1])
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let hyper = concat(
-            &mut op,
-            &hyper.iter().map(Input::from).collect::<Vec<_>>(),
-            1,
-        )?;
-        let up_shape = op.shape(&up)?;
-        let up_spatial = slice(&mut op, &up_shape, 0, 2, 4)?;
-        let up = op.reshape_to(&up, &[0, c / 8, -1])?;
-        let masks = op.matmul(&hyper, &up)?;
-        let mask_shape = concat(
-            &mut op,
-            &[
-                (&leading).into(),
-                Input::Ints(&[count]),
-                (&up_spatial).into(),
-            ],
-            0,
-        )?;
-        let masks = op.onnx("Reshape", &[(&masks).into(), (&mask_shape).into()], &[])?;
         let iou = gather(&mut op, &tokens, 1)?;
         let iou = self.iou.forward(&mut op, iou)?;
         let iou = op.unary("Sigmoid", &iou)?;
@@ -260,11 +313,27 @@ impl TwoWayMaskDecoder {
         let obj = self.object_score.forward(&mut op, obj)?;
         let iou = restore(&mut op, &leading, &iou, &[count])?;
         let obj = restore(&mut op, &leading, &obj, &[1])?;
-        let mask_tokens = restore(&mut op, &leading, &mask_tokens, &[count, c])?;
-        let [masks, iou, mask_tokens] =
-            select(&mut op, selection, [masks, iou, mask_tokens], count)?;
-        Ok([masks, iou, mask_tokens, obj])
+        Ok(Candidates {
+            c,
+            count,
+            leading,
+            image_rows: image,
+            feature,
+            mask_tokens,
+            iou,
+            obj,
+        })
     }
+}
+
+fn require_alternatives(count: i64) -> Result<()> {
+    if count < 2 {
+        return Err(MobiusError::InvalidArgument(
+            "mask selection needs a primary candidate and at least one multimask alternative"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn select(
@@ -279,12 +348,8 @@ fn select(
     if matches!(
         selection,
         MaskSelection::Multimask | MaskSelection::StableSingle { .. }
-    ) && count < 2
-    {
-        return Err(MobiusError::InvalidArgument(
-            "mask selection needs a primary candidate and at least one multimask alternative"
-                .into(),
-        ));
+    ) {
+        require_alternatives(count)?;
     }
     if matches!(selection, MaskSelection::Multimask) {
         return Ok([
@@ -366,22 +431,26 @@ fn select(
     Ok([masks, iou, token])
 }
 
-fn repeat_map(op: &mut OpBuilder<'_>, x: &Value, leading: &Value, c: i64) -> Result<Value> {
-    let shape = op.shape(x)?;
-    let spatial = slice(op, &shape, 0, 2, 4)?;
-    let expanded = concat(
-        op,
-        &[leading.into(), Input::Ints(&[c]), (&spatial).into()],
-        0,
-    )?;
+fn expand_map(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    leading: &Value,
+    c: i64,
+) -> Result<(Value, Value)> {
+    let spatial = op.shape_span(x, 2..4)?;
+    let expanded = op.concatenate_dims(&[leading.into(), Input::Ints(&[c]), (&spatial).into()])?;
     let x = unsqueeze(op, x, &[1])?;
     let x = op.onnx("Expand", &[(&x).into(), (&expanded).into()], &[])?;
-    let folded = concat(op, &[Input::Ints(&[-1, c]), (&spatial).into()], 0)?;
+    Ok((x, spatial))
+}
+fn repeat_map(op: &mut OpBuilder<'_>, x: &Value, leading: &Value, c: i64) -> Result<Value> {
+    let (x, spatial) = expand_map(op, x, leading, c)?;
+    let folded = op.concatenate_dims(&[Input::Ints(&[-1, c]), (&spatial).into()])?;
     op.onnx("Reshape", &[(&x).into(), (&folded).into()], &[])
 }
 
 fn restore(op: &mut OpBuilder<'_>, leading: &Value, x: &Value, tail: &[i64]) -> Result<Value> {
-    let shape = concat(op, &[leading.into(), Input::Ints(tail)], 0)?;
+    let shape = op.concatenate_dims(&[leading.into(), Input::Ints(tail)])?;
     op.onnx("Reshape", &[x.into(), (&shape).into()], &[])
 }
 

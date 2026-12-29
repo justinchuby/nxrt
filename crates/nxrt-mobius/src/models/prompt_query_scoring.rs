@@ -67,7 +67,8 @@ impl PromptQueryScoring {
         let count = op.onnx("Max", &[(&count).into(), Input::F32(1.)], &[])?;
         let pooled = op.onnx("Div", &[(&sum).into(), (&count).into()], &[])?;
         let text = self.prompt_projection.forward(op, pooled)?;
-        let text = unsqueeze(op, &text, &[0, 3])?;
+        // [B,C,1] broadcasts across the optional layer axis.
+        let text = unsqueeze(op, &text, &[2])?;
         let queries = self.query_projection.forward(op, queries)?;
         let scores = op.matmul(&queries, &text)?;
         let scores = op.onnx(
