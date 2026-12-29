@@ -531,3 +531,23 @@ mod verify_capture_helper_tests {
         let _ = assert_inactive;
     }
 }
+
+#[test]
+fn bound_workspace_growth_follows_each_program_and_retries_failure() -> anyhow::Result<()> {
+    use ProgramTarget::*;
+    let mut buckets = WorkspaceGrowth::default();
+    buckets.prepare(Main, 0, || panic!("no growth"))?;
+    buckets.prepare(DecodeInline, 1, || Ok(()))?;
+    assert!(
+        buckets
+            .prepare(Main, 1, || anyhow::bail!("over budget"))
+            .is_err()
+    );
+    assert_eq!(buckets.main, 0);
+    buckets.prepare(Main, 1, || Ok(()))?;
+    buckets.prepare(DecodeInline, 1, || panic!("already prepared"))?;
+    buckets.prepare(Main, 1, || panic!("already prepared"))?;
+    buckets.prepare(Verify, 2, || Ok(()))?;
+    assert_eq!((buckets.main, buckets.inline, buckets.verify), (1, 1, 2));
+    Ok(())
+}

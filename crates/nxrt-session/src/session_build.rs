@@ -3,12 +3,11 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use nxrt_ep_api::{DeviceGraphSlot, DeviceType, EpId, ExecutionProvider};
+use nxrt_ep_api::{DeviceType, EpId, ExecutionProvider};
 use nxrt_ir::Graph;
 #[cfg(test)]
 use nxrt_ir::{Node, NodeId};
 use nxrt_loader::WeightStore;
-use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 
 #[cfg(test)]
 use crate::executor::NodeStateScope;
@@ -330,17 +329,6 @@ fn needs_host_string_split(graph: &Graph, ep: &dyn ExecutionProvider) -> bool {
             || host_strings::producerless_string_outputs(graph)
                 .next()
                 .is_some())
-}
-
-/// Count default-domain `Scan` nodes in a graph — the population
-/// [`build_decode_inline_sibling`] compares before/after inlining to
-/// decide whether a decode-inline plan is warranted.
-fn default_domain_scan_count(graph: &Graph) -> usize {
-    graph
-        .nodes()
-        .iter()
-        .filter(|(_, node)| node.is_default_domain() && node.op_type == "Scan")
-        .count()
 }
 
 /// Compile a graph + weights into a runnable executor on the CPU EP.
@@ -1311,105 +1299,4 @@ fn selected_options(
         log_growing_symbols,
         default_host_provider: Some(new_cpu_provider),
     }
-}
-
-/// Specialize a private graph only when a recurrent Scan was actually
-/// lowered. A routed plan with no Scan needs no direct executor to decline.
-pub(crate) fn build_decode_inline_sibling(
-    plan: &mut SessionPlan,
-    runtime_policy: crate::SessionRuntimePolicy,
-    storage: Option<&crate::SiblingStoragePolicy>,
-) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
-    let scans_before = default_domain_scan_count(plan.graph());
-    if scans_before == 0 {
-        return Ok(None);
-    }
-    let graph = nxrt_ir::inline_single_trip_scan_bodies(plan.graph());
-    // The transform is a structural no-op unless it actually lowered an
-    // eligible Scan; if nothing changed there is no decode-inline plan to
-    // build (the model is not on the hybrid single-trip Scan path).
-    if default_domain_scan_count(&graph) >= scans_before {
-        return Ok(None);
-    }
-
-    plan.prepare_stateless_context()?;
-    build_funded_sibling(plan, Some(graph), runtime_policy, storage).map(Some)
-}
-
-/// Prepare a separate context for verify. Only a direct executor owns
-/// a session recording. Routed plans bind their original program to
-/// fresh Native executors and keep Device replay scoped to a lane.
-pub(crate) fn build_verify_sibling(
-    plan: &mut SessionPlan,
-    runtime_policy: crate::SessionRuntimePolicy,
-    storage: Option<&crate::SiblingStoragePolicy>,
-) -> Result<crate::sibling_storage::OwnedSibling> {
-    // Verification can reject the whole step. Never fork an implicit
-    // cursor, even when the original plan consists of one Native region.
-    plan.prepare_stateless_context()?;
-    if plan.single().is_some() {
-        let mut sibling = build_funded_sibling(plan, None, runtime_policy, storage)?;
-        let exec = sibling.require_persistent_mut("verify sibling")?;
-        exec.set_pin_workspace_lane(true);
-        return Ok(sibling);
-    }
-    let policy = crate::SiblingStoragePolicy::resolve(storage, plan.memory_owner(), None)?;
-    let native = plan.native_regions();
-    let header = policy.reserve(Some(native.as_slice()))?;
-    plan.routing()
-        .expect("routed plan")
-        .verify_context(native.as_slice(), header)
-}
-
-fn build_funded_sibling(
-    parent: &SessionPlan,
-    inline_graph: Option<Graph>,
-    runtime_policy: crate::SessionRuntimePolicy,
-    storage: Option<&crate::SiblingStoragePolicy>,
-) -> Result<crate::sibling_storage::OwnedSibling> {
-    let selected = parent.require_persistent(if inline_graph.is_some() {
-        "decode-inline sibling"
-    } else {
-        "verify sibling"
-    })?;
-    let owner = parent.allocation_provider();
-    let private_leaf = !Arc::ptr_eq(owner, selected.provider());
-    let policy = crate::SiblingStoragePolicy::resolve(
-        storage,
-        owner.as_ref(),
-        if private_leaf {
-            Some(selected.provider().as_ref())
-        } else {
-            selected.fallback_provider().map(Arc::as_ref)
-        },
-    )?;
-    let header = policy.reserve(None)?;
-    let mut sibling = if inline_graph.is_none()
-        && let Some(verify) = selected.try_build_verify_context()?
-    {
-        SessionPlan::direct(verify)
-    } else {
-        // Inlining changes the program. Uncertified providers also need
-        // private preparation, including remapped interior value shapes.
-        let role = if inline_graph.is_some() {
-            DeviceGraphSlot::Primary
-        } else {
-            DeviceGraphSlot::Verify
-        };
-        let mut graph = inline_graph.unwrap_or_else(|| selected.graph().clone());
-        let registry = InferenceRegistry::native_runtime_registry();
-        let opset_imports = graph.opset_imports().clone();
-        registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
-        SessionPlan::direct(selected.rebuild_sibling(
-            role,
-            graph,
-            crate::PreparationOptions::Fixed.pass_context(selected.weights()),
-            runtime_policy.log_growing_symbols,
-            &|| child_compiler(runtime_policy),
-        )?)
-    };
-    if private_leaf {
-        sibling.bind_host_owner(owner.clone())?;
-    }
-    crate::sibling_storage::OwnedSibling::try_new(sibling, header)
 }

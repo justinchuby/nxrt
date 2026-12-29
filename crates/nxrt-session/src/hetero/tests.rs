@@ -2822,9 +2822,7 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
             .all(|node| !node.has_runtime_artifact())
     );
     assert_eq!(body.opset_import(""), Some(nxrt_ir::TARGET_ONNX_OPSET));
-    let mut verify =
-        crate::session_build::build_verify_sibling(&mut executor, Default::default(), None)
-            .unwrap();
+    let mut verify = executor.verify_sibling(Default::default(), None).unwrap();
     assert!(std::ptr::eq(
         executor.native_regions().next().unwrap().graph(),
         verify.native_regions().next().unwrap().graph()
@@ -8758,8 +8756,10 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     assert!(selected.enable_verify_sibling().unwrap());
     let input = Tensor::from_f32(&[2, 2], &[-1., 2., -3., 4.]).unwrap();
     let outputs = selected
-        .run_verify_sibling_with_device_bindings(
-            &[("x", &input)],
+        .bound_program(crate::ProgramTarget::Verify)
+        .unwrap()
+        .run(
+            crate::RegionInputs::Tensors(&[("x", &input)]),
             std::slice::from_mut(&mut padded),
         )
         .unwrap();
@@ -10053,7 +10053,9 @@ fn host_control_flow_shares_the_program_and_owns_private_children() {
             let expected = reference(&graph, &inputs);
             assert_byte_identical(&session.run(&inputs).unwrap(), &expected);
             let other = session
-                .run_verify_sibling_with_device_bindings(&inputs, &mut [])
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .run(crate::RegionInputs::Tensors(&inputs), &mut [])
                 .unwrap();
             assert_eq!(
                 other[0].as_ref().unwrap().as_bytes(),
@@ -11182,8 +11184,7 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
             .graph()
             .is_constant_initializer(extent)
     );
-    let mut verify =
-        crate::session_build::build_verify_sibling(&mut wrapped, Default::default(), None).unwrap();
+    let mut verify = wrapped.verify_sibling(Default::default(), None).unwrap();
     for data in [[15_i64, -20], [-1, 21]] {
         let input = Tensor::from_i64(&[2], &data).unwrap();
         let feeds = [("x", &input)];
@@ -15445,9 +15446,7 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
             .values()
             .all(|node| !node.has_runtime_artifact())
     );
-    let mut verify =
-        crate::session_build::build_verify_sibling(&mut executor, Default::default(), None)
-            .unwrap();
+    let mut verify = executor.verify_sibling(Default::default(), None).unwrap();
     assert!(std::ptr::eq(
         executor.native_regions().next().unwrap().graph(),
         verify.native_regions().next().unwrap().graph(),
@@ -17267,6 +17266,47 @@ fn persistent_state_sessions() -> [crate::InferenceSession; 2] {
     let mixed = crate::InferenceSession::from_region_plan(regions);
     assert!(mixed.heterogeneous_plan().is_some());
     [whole, mixed]
+}
+
+#[test]
+fn verify_and_state_access_reject_the_same_invalid_region_order_before_publication() {
+    let mut session =
+        two_region_session(&build_chain(&["Relu", "Neg"]), [cpu_slot(0), cpu_slot(1)]);
+    let swap_steps = |session: &mut crate::InferenceSession| {
+        let (routes, _) = session.exec.routed_mut().unwrap();
+        Arc::get_mut(&mut routes.program).unwrap().steps.swap(0, 1);
+    };
+    swap_steps(&mut session);
+    let initial = session
+        .visit_initial_node_execution_states(|_, _| unreachable!())
+        .unwrap_err();
+    let live = session
+        .visit_node_execution_states(|_, _| unreachable!())
+        .unwrap_err();
+    let verify = session.enable_verify_sibling().unwrap_err();
+    for error in [initial, live, verify] {
+        assert!(
+            error
+                .to_string()
+                .contains("no matching source for Native executor 0"),
+            "{error}"
+        );
+    }
+    assert!(!session.verify_sibling_ready());
+    swap_steps(&mut session);
+    assert!(session.enable_verify_sibling().unwrap());
+    let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    let feeds = [("x", &input)];
+    let reference = session.run(&feeds).unwrap();
+    let outputs = session
+        .bound_program(crate::ProgramTarget::Verify)
+        .unwrap()
+        .run(crate::RegionInputs::Tensors(&feeds), &mut [])
+        .unwrap();
+    assert_eq!(reference.len(), outputs.len());
+    for (expected, output) in reference.iter().zip(outputs) {
+        assert_eq!(expected.as_bytes(), output.unwrap().as_bytes());
+    }
 }
 
 #[test]
@@ -29090,20 +29130,32 @@ fn routed_verify_shares_device_program_and_isolates_execution_resources() {
         let ports = std::slice::from_mut(&mut out);
         if value < 0. {
             assert!(matches!(
-                session.try_capture_verify_sibling_with_device_bindings(&feeds, ports),
+                session
+                    .bound_program(crate::ProgramTarget::Verify)
+                    .unwrap()
+                    .try_capture(&feeds, ports),
                 Ok(crate::DeviceGraphCaptureResult::NotCapturable(_))
             ));
             assert_eq!(stats(), before);
             let err = session
-                .run_verify_sibling_with_device_bindings(&feeds, ports)
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .run(crate::RegionInputs::Tensors(&feeds), ports)
                 .unwrap_err();
             assert!(err.to_string().contains("failed after enqueue"), "{err}");
             assert_eq!(out.read_bytes().unwrap(), sentinel);
-            assert!(!session.reset_verify_sibling_device_graph().unwrap());
+            assert!(
+                !session
+                    .reset_program_graph(crate::ProgramTarget::Verify)
+                    .unwrap()
+            );
             continue;
         }
         let outputs = if verify {
-            session.run_verify_sibling_with_device_bindings(&feeds, ports)
+            session
+                .bound_program(crate::ProgramTarget::Verify)
+                .unwrap()
+                .run(crate::RegionInputs::Tensors(&feeds), ports)
         } else {
             session.run_with_device_bindings(&feeds, ports)
         }
@@ -29160,7 +29212,9 @@ fn ordinary_governed_session_records_one_complete_device_region() {
     assert!(session.enable_verify_sibling().unwrap());
     assert_eq!(stats(), before);
     let verify = session
-        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .bound_program(crate::ProgramTarget::Verify)
+        .unwrap()
+        .run(crate::RegionInputs::Tensors(&[("x", &x)]), &mut [])
         .unwrap();
     assert_eq!(verify[0].as_ref().unwrap().to_vec_f32(), [4.]);
     assert_eq!(stats()[3], before[3]);
@@ -29828,8 +29882,7 @@ fn mlx_fixed_cut_keeps_data_dependent_host_intermediate_private() {
         &limits,
     )
     .unwrap();
-    let mut verify =
-        crate::session_build::build_verify_sibling(&mut primary, Default::default(), None).unwrap();
+    let mut verify = primary.verify_sibling(Default::default(), None).unwrap();
     let host = primary.native_regions().nth(1).unwrap().graph();
     assert!(host.nodes().values().any(|node| node.op_type == "NonZero"));
     assert!(std::ptr::eq(

@@ -34,7 +34,7 @@ impl SiblingStoragePolicy {
     pub fn from_host_provider(provider: &dyn nxrt_ep_api::ExecutionProvider) -> Result<Self> {
         Self::resolve(None, provider, None)
     }
-    pub(crate) fn resolve(
+    fn resolve(
         explicit: Option<&Self>,
         primary: &dyn nxrt_ep_api::ExecutionProvider,
         fallback: Option<&dyn nxrt_ep_api::ExecutionProvider>,
@@ -114,59 +114,79 @@ impl SiblingStoragePolicy {
             (None, None) => Ok(Self::SystemHost),
         }
     }
-    pub(crate) fn reserve(
-        &self,
-        routed: Option<&[crate::executor::Executor]>,
-    ) -> Result<SiblingHeaderCredit> {
-        // The first Native header is inline unless SmallVec spills. On
-        // spill all Native headers move into the separately reserved array.
-        // The immutable program already belongs to the primary context.
-        let mut bytes = std::mem::size_of::<SessionPlan>();
-        if let Some(regions) = routed {
-            bytes += std::mem::size_of::<crate::hetero::RegionRouting>();
-            if regions.len() > 1 {
-                bytes += std::mem::size_of_val(regions);
-            }
+
+    fn reserve(&self, primary: &SessionPlan) -> Result<Option<ResourceGrant>> {
+        let Self::HostFunding(funding) = self else {
+            return Ok(None);
+        };
+        // One executor fits in the plan. On spill the entire vector moves
+        // to separate storage. The primary retains the shared program.
+        let native = primary.native_regions();
+        let mut bytes = size_of::<SessionPlan>();
+        if let Some(routes) = primary.routing() {
+            bytes += size_of_val(routes);
         }
-        Ok(SiblingHeaderCredit {
-            _grant: match self {
-                Self::SystemHost => None,
-                Self::HostFunding(funding) => Some(
-                    funding
-                        .0
-                        .reserve(ResourceClass::SessionWorkspace, bytes as u64)
-                        .map_err(|source| nxrt_ep_api::EpError::Backend {
-                            operation: "admit Host sibling executor header backing",
-                            source: Box::new(source),
-                        })?,
-                ),
-            },
+        if native.len() > 1 {
+            bytes += size_of_val(native.as_slice());
+        }
+        Ok(Some(
+            funding
+                .0
+                .reserve(ResourceClass::SessionWorkspace, bytes as u64)
+                .map_err(|source| nxrt_ep_api::EpError::Backend {
+                    operation: "admit Host sibling executor header backing",
+                    source: Box::new(source),
+                })?,
+        ))
+    }
+}
+
+/// Drop the plan and its box before returning the Host grant.
+pub(crate) struct OwnedSibling {
+    backing: Box<SessionPlan>,
+    _header: Option<ResourceGrant>,
+}
+
+impl OwnedSibling {
+    /// All sibling programs keep the primary layout, including a Device-only
+    /// program with no Native headers. The builder cannot publish the result
+    /// or retain the grant if a compiler introduces implicit state.
+    pub(crate) fn build(
+        primary: &mut SessionPlan,
+        storage: Option<&SiblingStoragePolicy>,
+        instantiate: impl FnOnce(&SessionPlan) -> Result<SessionPlan>,
+    ) -> Result<Self> {
+        primary.prepare_stateless_context()?;
+        let owner = primary.allocation_provider();
+        let fallback = primary.single().and_then(|selected| {
+            if std::sync::Arc::ptr_eq(owner, selected.provider()) {
+                selected.fallback_provider()
+            } else {
+                Some(selected.provider())
+            }
+        });
+        let policy =
+            SiblingStoragePolicy::resolve(storage, owner.as_ref(), fallback.map(AsRef::as_ref))?;
+        let header = policy.reserve(primary)?;
+        let mut plan = instantiate(primary)?;
+        if plan.routing().is_some() != primary.routing().is_some()
+            || plan.native_regions().len() != primary.native_regions().len()
+        {
+            return Err(crate::SessionError::Internal(
+                "sibling changed the admitted region layout. Rebuild the session with stable region boundaries".into(),
+            ));
+        }
+        if !std::sync::Arc::ptr_eq(plan.allocation_provider(), owner) {
+            plan.bind_host_owner(owner.clone())?;
+        }
+        plan.require_stateless_regions()?;
+        Ok(Self {
+            backing: Box::new(plan),
+            _header: header,
         })
     }
 }
 
-pub(crate) struct SiblingHeaderCredit {
-    _grant: Option<ResourceGrant>,
-}
-
-/// Grant is outside the Box: its capacity remains owned through plan teardown
-/// AND deallocation of the Box itself. This is never a shared mutable executor.
-pub(crate) struct OwnedSibling {
-    backing: Box<SessionPlan>,
-    _header_credit: SiblingHeaderCredit,
-}
-impl OwnedSibling {
-    /// A new compiler product can have a different inventory from its
-    /// source. Only explicit ports can carry state between execution plans.
-    pub(crate) fn try_new(executor: SessionPlan, credit: SiblingHeaderCredit) -> Result<Self> {
-        let sibling = Self {
-            backing: Box::new(executor),
-            _header_credit: credit,
-        };
-        sibling.require_stateless_regions()?;
-        Ok(sibling)
-    }
-}
 impl std::ops::Deref for OwnedSibling {
     type Target = SessionPlan;
     fn deref(&self) -> &SessionPlan {
@@ -483,7 +503,9 @@ mod managed_entry_tests {
         ));
         let input = crate::Tensor::from_f32(&[1], &[3.]).unwrap();
         let result = session
-            .run_verify_sibling_with_device_bindings(&[("x", &input)], &mut [])
+            .bound_program(crate::ProgramTarget::Verify)
+            .unwrap()
+            .run(crate::RegionInputs::Tensors(&[("x", &input)]), &mut [])
             .unwrap();
         assert_eq!(result[0].as_ref().unwrap().to_vec_f32(), [-3.]);
         drop(result);

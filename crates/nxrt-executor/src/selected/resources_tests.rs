@@ -316,8 +316,10 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
         let x = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
         let outputs = sibling
-            .run_verify_sibling_with_device_bindings(
-                &[("x", &x), ("condition", &condition)],
+            .bound_program(nxrt_session::ProgramTarget::Verify)
+            .unwrap()
+            .run(
+                nxrt_session::RegionInputs::Tensors(&[("x", &x), ("condition", &condition)]),
                 &mut [],
             )
             .unwrap();

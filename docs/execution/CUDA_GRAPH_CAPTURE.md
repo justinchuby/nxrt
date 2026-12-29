@@ -361,7 +361,7 @@ not cold capture costs, model throughput, or admission thresholds.
 A multi-component pipeline decoder (e.g. gemma-3n / gemma4-e2b, and the
 GQA layers of the 35B-A3B class) consumes per-step `inputs_embeds` and/or routed
 ports supplied by upstream components (the embedding model) each decode step.
-The captured single-token fast path (`run_one_token`) writes those one-token
+The captured single-token fast path (`run_bound_step`) writes those one-token
 tensors into **persistent** device bindings instead of rebuilding owned uploads,
 so the routed decode step reuses the captured graph exactly like a plain
 token-id decode — recovering the graph-capture perf that the eager owned-input

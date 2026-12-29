@@ -147,7 +147,9 @@ fn routed_output_copies_charge_the_session_even_when_the_compiler_is_separate() 
     assert_eq!(books.used(Tier::Host), baseline);
     session.enable_verify_sibling().unwrap();
     let verify = session
-        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .bound_program(crate::ProgramTarget::Verify)
+        .unwrap()
+        .run(crate::RegionInputs::Tensors(&[("x", &x)]), &mut [])
         .unwrap();
     assert_eq!(verify[1].as_ref().unwrap().as_bytes(), x.as_bytes());
     for index in [1, 2] {
@@ -201,7 +203,9 @@ fn routed_verify_reserves_private_headers_before_build_and_retries_under_pressur
     }
     assert_eq!(books.used(Tier::Host), expected);
     let outputs = session
-        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .bound_program(crate::ProgramTarget::Verify)
+        .unwrap()
+        .run(crate::RegionInputs::Tensors(&[("x", &x)]), &mut [])
         .unwrap();
     assert_eq!(
         outputs[0].as_ref().unwrap().as_bytes(),

@@ -132,6 +132,14 @@ preparation boundary. Before reserving storage they check the original Host
 arena, settle outstanding transfers and validation, and reject quarantined
 Device calls. Only then do they check the primary plan for implicit node
 state, including nested graphs.
+One sibling builder reserves the Host headers once for the admitted layout.
+The first Native executor fits inline. A spilled vector needs space for all
+its Native executors. A Device-only cover still needs routing storage.
+Verification and state inspection traverse the same ordered mapping of
+Native executors to source regions. Each executor can reuse a certified
+source or must recompile from its own selection. A compiler error cannot
+trigger new placement. A changed region count or ordered port list rejects
+the context before installation and releases its funding.
 The session checks rebuilt executors again before recording a graph or
 warming boundaries. Direct and routed plans both require a complete, empty
 inventory because a rejected step cannot roll back an implicit cursor.
@@ -139,8 +147,14 @@ The same inventory checks apply to single-trip Scan specialization so a
 switch from prefill to decode cannot restart a hidden random stream.
 The primary writer's in-place authorization stays private. Bind a separate
 verification output.
-`run_verify_sibling_with_device_bindings` also supports one-shot execution
-without retaining a lane.
+Use `session.bound_program(ProgramTarget::Verify)?` for one-shot execution
+without retaining a lane. The same borrow supports workspace preparation,
+eager submission, capture and replay on `Main`, `DecodeInline` and `Verify`. An unprepared target
+fails before accessing the caller's bindings. Resetting an absent target
+returns false and leaves the other recordings intact. When CUDA grows KV,
+each program reserves its workspace on first use after growth. Verify does
+this with its padded ports installed. A failed reservation remains pending
+for retry even if the next call fits the new KV capacity.
 
 ### Host fallback
 

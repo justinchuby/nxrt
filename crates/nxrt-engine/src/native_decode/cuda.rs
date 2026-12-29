@@ -1,5 +1,6 @@
-use super::bound_graph::{GraphPhase, Submission, Target};
+use super::bound_graph::{GraphPhase, Submission};
 use super::*;
+use nxrt_session::ProgramTarget;
 
 pub(crate) use super::cuda_policy::{
     CudaDeviceMemorySnapshot, CudaKvCapacity, GraphCaptureDecision, GraphCaptureStructuralSafety,
@@ -500,7 +501,7 @@ pub(crate) struct DecodeCudaState {
     captured_step_inputs: Vec<CapturedStepInputBinding>,
     /// When `true`, single-token decode with `inputs_embeds`/routed ports writes
     /// those ports into their persistent bindings and drives the captured
-    /// `run_one_token` state machine (Inc3c) instead of the eager owned path.
+    /// `run_bound_step` state machine (Inc3c) instead of the eager owned path.
     /// Gated by `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` (default off) and
     /// only enabled when graph capture is structurally available.
     capture_step_inputs: bool,
@@ -542,6 +543,7 @@ pub(crate) struct DecodeCudaState {
     graph_invalidations: u64,
     cuda_decode_submissions: u64,
     kv_growth_events: u64,
+    workspace_growth: WorkspaceGrowth,
     kv_growth_d2d_copy_bytes: u64,
     /// Count of KV-growth events that kept the captured graph (seq-major
     /// fixed-stride commit-on-demand path). Mutually exclusive with the
@@ -735,7 +737,7 @@ struct CapturedStepInputBinding {
 /// Whether the Inc3c captured per-step-input path is enabled. It is now
 /// **default-on** (the CUDA-graph capture perf win for multi-component/routed
 /// decoders): a capture-eligible `inputs_embeds`/routed decode step reuses the
-/// persistent bindings + `run_one_token` graph instead of paying the eager
+/// persistent bindings + `run_bound_step` graph instead of paying the eager
 /// per-step kernel-launch cost. The env var
 /// `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is an **opt-out** escape
 /// hatch: a falsy value (`0`/`false`/`no`/`off`) forces the eager owned path.
@@ -1198,6 +1200,7 @@ impl NativeDecodeSession {
         } else if !state.retain_decode_graph_across_spec {
             state.invalidate_graph(&mut self.session)?;
         }
+        state.prepare_decode_workspace(&mut self.session, ProgramTarget::Main)?;
         // Auxiliary graph outputs (e.g. the MTP hidden-state seed
         // `hidden_states.63`) get a persistent device binding whose symbolic
         // query-seq axis is collapsed to `1` for the captured decode step
@@ -1372,7 +1375,7 @@ impl NativeDecodeSession {
         if self.has_eager_step_inputs() || routed_positions {
             // Inc3c: for a single-token decode step, drive the per-step ports
             // through their persistent device bindings + the captured
-            // `run_one_token` state machine (recovering the graph-capture fast
+            // `run_bound_step` state machine (recovering the graph-capture fast
             // path lost to the eager owned uploads). This is default-on for
             // capture-eligible decoders (`state.capture_step_inputs`); multi-token
             // prefill, an ineligible decoder, or the `…CAPTURE_STEP_INPUTS=0`
@@ -1409,7 +1412,7 @@ impl NativeDecodeSession {
             .map(str::to_owned);
         // Inc-1b PR-2: decide decode-inline routing before borrowing `cuda`
         // mutably below (the decision reads `self.session`/`self.decode_inline`).
-        let route_inline = self.route_decode_inline(token_ids);
+        let target = self.decode_program(token_ids);
         let state = self
             .cuda
             .as_mut()
@@ -1435,75 +1438,13 @@ impl NativeDecodeSession {
 
         if token_ids.len() == 1 {
             state.write_decode_inputs(token_ids[0], past_len)?;
-            state.prepare_decode_workspace_after_capacity_growth(&mut self.session, grew)?;
-            if route_inline {
-                // Inc-1b PR-3: route this single-token decode step to the
-                // decode-specialized inlined-body sibling exec and drive its
-                // CUDA-graph capture state machine so the inlined body folds into
-                // a replayed device graph (capture engages only because
-                // `route_inline` is true — i.e. the model has an inlineable
-                // single-trip recurrent `Scan` and a sibling was built). It binds the identical persistent device
-                // KV/state bindings, so recurrent-state continuity across the
-                // prefill→decode boundary is preserved. The main
-                // exec's capture machine stays dormant on decode, so the shared
-                // EP's single graph slot + capture-error latch are owned solely by
-                // the sibling.
-                let step_profile = CudaStepProfile::begin(past_len, total_len);
-                let mut step_wall = CudaStepWallBreakdown::default();
-                let run_start = std::time::Instant::now();
-                if let Err(error) =
-                    state.run_bound_step(&mut self.session, &self.trace, Target::DecodeInline, 1)
-                {
-                    let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
-                    return Err(error.context(format!(
-                        "native CUDA decode-inline forward pass failed{diagnosis}"
-                    )));
-                }
-                step_wall.run_ms = run_start.elapsed().as_secs_f64() * 1_000.0;
-                let logits_start = std::time::Instant::now();
-                let logits = state.read_logits()?;
-                step_wall.logits_read_ms = logits_start.elapsed().as_secs_f64() * 1_000.0;
-                // Detection-before-consumption (Harry #588 PR-3 rec #1): the
-                // logits read above is the single per-step device→host sync.
-                // Piggyback on it to poll the shared capture-error word — a
-                // captured sibling replay that violated a device-side bound
-                // latches the flag; fail hard before consuming the produced token.
-                // The latch lives on the shared EP, so this reads the sibling's
-                // replay result even though the poll is the main-exec-facing call.
-                let capture_check_start = std::time::Instant::now();
-                let capture_error = self.session.check_device_capture_error()?;
-                step_wall.capture_check_ms = capture_check_start.elapsed().as_secs_f64() * 1_000.0;
-                if capture_error != 0 {
-                    let _ = state.invalidate_graph(&mut self.session);
-                    bail!(
-                        "native CUDA decode-inline aborted: device capture validation violation (flags=0x{capture_error:x}) detected during captured graph replay; the produced token was rejected before consumption and the decode-inline graph was invalidated"
-                    );
-                }
-                let finite_check_start = std::time::Instant::now();
-                if logits.iter().flatten().any(|value| !value.is_finite()) {
-                    bail!("native decoder produced non-finite logits");
-                }
-                step_wall.finite_check_ms = finite_check_start.elapsed().as_secs_f64() * 1_000.0;
-                if let Some(profile) = step_profile {
-                    profile.finish("decode_inline", step_wall);
-                }
-                if let Some(hidden_output) = self.hidden_output.as_deref() {
-                    self.last_conditioning = Some(NativeConditioningOutputs::from_host_single(
-                        self.conditioning_outputs.clone(),
-                        read_aux_hidden_last_row(state, hidden_output)?,
-                    )?);
-                }
-                state.set_logical_len(total_len)?;
-                self.current_len = total_len;
-                return Ok(logits);
-            }
             let step_profile = CudaStepProfile::begin(past_len, total_len);
             let mut step_wall = CudaStepWallBreakdown::default();
             let run_start = std::time::Instant::now();
-            if let Err(error) = state.run_one_token(&mut self.session, &self.trace) {
+            if let Err(error) = state.run_bound_step(&mut self.session, &self.trace, target, 1) {
                 let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
                 return Err(error.context(format!(
-                    "native CUDA decoder forward pass failed{diagnosis}"
+                    "native CUDA decoder forward pass failed for {target:?}{diagnosis}"
                 )));
             }
             step_wall.run_ms = run_start.elapsed().as_secs_f64() * 1_000.0;
@@ -1516,12 +1457,15 @@ impl NativeDecodeSession {
             // violates a device-side bound, kernels latch the flag and avoid the
             // unsafe access, so fail hard before consuming the produced token.
             let capture_check_start = std::time::Instant::now();
-            let capture_error = self.session.check_device_capture_error()?;
+            let capture_error = self
+                .session
+                .bound_program(target)?
+                .check_device_capture_error()?;
             step_wall.capture_check_ms = capture_check_start.elapsed().as_secs_f64() * 1_000.0;
             if capture_error != 0 {
                 let _ = state.invalidate_graph(&mut self.session);
                 bail!(
-                    "native CUDA decoder aborted: device capture validation violation (flags=0x{capture_error:x}) detected during captured graph replay; the produced token was rejected before consumption and the decode graph was invalidated"
+                    "native CUDA decoder aborted for {target:?}: device capture validation violation (flags=0x{capture_error:x}) detected during captured graph replay; the produced token was rejected before consumption and the decode graph was invalidated"
                 );
             }
             let finite_check_start = std::time::Instant::now();
@@ -1530,7 +1474,14 @@ impl NativeDecodeSession {
             }
             step_wall.finite_check_ms = finite_check_start.elapsed().as_secs_f64() * 1_000.0;
             if let Some(profile) = step_profile {
-                profile.finish("decode", step_wall);
+                profile.finish(
+                    if target == ProgramTarget::DecodeInline {
+                        "decode_inline"
+                    } else {
+                        "decode"
+                    },
+                    step_wall,
+                );
             }
             if let Some(hidden_output) = self.hidden_output.as_deref() {
                 self.last_conditioning = Some(NativeConditioningOutputs::from_host_single(
@@ -1557,7 +1508,7 @@ impl NativeDecodeSession {
     /// True when the decoder declares any `inputs_embeds` or generic `Routed`
     /// step input — the ports that must be uploaded per step and therefore force
     /// the eager (uncaptured) CUDA device path in [`Self::decode_cuda`], and are
-    /// excluded from the decode-inline fast path by `route_decode_inline`.
+    /// excluded from the decode-inline fast path by `decode_program`.
     pub(super) fn has_eager_step_inputs(&self) -> bool {
         self.step_input_name(NativeStepInputSource::InputsEmbeds)
             .is_some()
@@ -1571,7 +1522,7 @@ impl NativeDecodeSession {
     /// path), it writes the one-token embedding + routed bytes into their
     /// **persistent** device bindings — mirroring how the token path writes the
     /// token id via [`DecodeCudaState::write_decode_inputs`] — then drives the
-    /// CUDA-graph warmup/capture/replay state machine (`run_one_token`). The mask
+    /// CUDA-graph warmup/capture/replay state machine (`run_bound_step`). The mask
     /// is frozen to the physical bucket (capture-eligible) and the KV cache stays
     /// device-resident and is advanced inside the captured graph, exactly like
     /// the token-id captured path. This is the Inc3c perf lever: it recovers the
@@ -1606,12 +1557,13 @@ impl NativeDecodeSession {
         let mask_expose = state.decode_mask_expose_len(total_len);
         state.extend_mask(if grew { 0 } else { past_len }, total_len, mask_expose)?;
         state.write_captured_step_inputs(supplied, position)?;
-        state.prepare_decode_workspace_after_capacity_growth(&mut self.session, grew)?;
 
         let step_profile = CudaStepProfile::begin(past_len, total_len);
         let mut step_wall = CudaStepWallBreakdown::default();
         let run_start = std::time::Instant::now();
-        if let Err(error) = state.run_one_token(&mut self.session, &self.trace) {
+        if let Err(error) =
+            state.run_bound_step(&mut self.session, &self.trace, ProgramTarget::Main, 1)
+        {
             let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
             return Err(error.context(format!(
                 "native CUDA decoder forward pass failed{diagnosis}"
@@ -1701,9 +1653,10 @@ impl NativeDecodeSession {
         let mask_expose = state.decode_mask_expose_len(total_len);
         state.extend_mask(if grew { 0 } else { past_len }, total_len, mask_expose)?;
         state.write_captured_step_inputs(supplied, position)?;
-        state.prepare_decode_workspace_after_capacity_growth(&mut self.session, grew)?;
 
-        if let Err(error) = state.run_one_token(&mut self.session, &self.trace) {
+        if let Err(error) =
+            state.run_bound_step(&mut self.session, &self.trace, ProgramTarget::Main, 1)
+        {
             let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
             return Err(error.context(format!(
                 "native CUDA decoder forward pass failed{diagnosis}"
@@ -1765,14 +1718,6 @@ impl NativeDecodeSession {
         // CUDA-graph captured; expose the growing logical mask width (matching the
         // eager token forward) rather than freezing to physical capacity.
         state.extend_mask(if grew { 0 } else { past_len }, total_len, total_len)?;
-        // Re-prepare the governed workspace when the KV bucket grew so the
-        // persistent `::Attention` fp32 score scratch is sized for the new,
-        // larger bucket (Bug 1). #1189 added this to the captured/greedy decode
-        // paths but not to this routed-step eager path, which can rebucket just
-        // the same; without it the first execute past a power-of-two boundary
-        // needs exactly 2× the reserved workspace and trips the prepared-
-        // workspace invariant. Cheap: only fires on the rare `grew` transition.
-        state.prepare_decode_workspace_after_capacity_growth(&mut self.session, grew)?;
 
         self.run_cuda_eager_rows_owned(owned, total_len, total_len - past_len, "decoder")
     }
@@ -1929,13 +1874,6 @@ impl NativeDecodeSession {
         }
         let grew = state.ensure_capacity(&mut self.session, total_len)?;
         state.extend_mask(if grew { 0 } else { past_len }, total_len, total_len)?;
-        // Re-prepare the governed workspace when the KV bucket grew so the
-        // persistent `::Attention` fp32 score scratch is sized for the new,
-        // larger bucket (Bug 1). #1189 added this guard to the captured/greedy
-        // decode paths but not to this spec-decode verify path, which rebuckets
-        // when `past + K` crosses a power-of-two boundary; without it the verify
-        // forward trips the prepared-workspace invariant. Only fires on `grew`.
-        state.prepare_decode_workspace_after_capacity_growth(&mut self.session, grew)?;
         // Option-c: when verify capture is configured and this verify hits the
         // fixed width M, run it through the captured Verify graph slot (replayable
         // across steps) instead of the eager per-op-launch path. A tail verify at
@@ -1961,7 +1899,7 @@ impl NativeDecodeSession {
         past_len: usize,
     ) -> anyhow::Result<TokenId> {
         crate::execution_metrics::uncovered_operation();
-        let route_inline = self.route_decode_inline(std::slice::from_ref(&token_id));
+        let target = self.decode_program(std::slice::from_ref(&token_id));
         let total_len = past_len
             .checked_add(1)
             .context("native decode context length overflow")?;
@@ -1979,51 +1917,17 @@ impl NativeDecodeSession {
             state.decode_mask_expose_len(total_len),
         )?;
         state.write_decode_inputs(token_id, past_len)?;
-        state.prepare_decode_workspace_after_capacity_growth(&mut self.session, grew)?;
-        if route_inline {
-            // Inc-1b PR-3: run this single-token decode step through the
-            // decode-specialized inlined-body sibling exec, driving its CUDA-graph
-            // capture state machine so the inlined body folds into a replayed
-            // device graph (flag-gated via `route_inline`). It binds the identical
-            // persistent device KV/state bindings, so recurrent-state continuity
-            // across the prefill→decode boundary is preserved. The
-            // greedy token is read with the same device-argmax kernel the captured
-            // path uses, so tie-breaking is byte-identical and the full logits
-            // never round-trip to the host.
-            if let Err(error) =
-                state.run_bound_step(&mut self.session, &self.trace, Target::DecodeInline, 1)
-            {
-                let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
-                return Err(error.context(format!(
-                    "native CUDA decode-inline forward pass failed{diagnosis}"
-                )));
-            }
-            // Detection-before-consumption (Harry #588 PR-3 rec #1): the greedy
-            // device-argmax read already returns the shared capture-error word;
-            // reject the token before consumption if a captured sibling replay
-            // latched a device-side violation.
-            let (token_id, capture_error) = state.read_greedy_result(&mut self.session)?;
-            if capture_error != 0 {
-                let _ = state.invalidate_graph(&mut self.session);
-                bail!(
-                    "native CUDA decode-inline aborted: device capture validation violation (flags=0x{capture_error:x}) detected during captured graph replay; the produced token was rejected before consumption and the decode-inline graph was invalidated"
-                );
-            }
-            state.set_logical_len(total_len)?;
-            self.current_len = total_len;
-            return Ok(token_id);
-        }
-        if let Err(error) = state.run_one_token(&mut self.session, &self.trace) {
+        if let Err(error) = state.run_bound_step(&mut self.session, &self.trace, target, 1) {
             let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
             return Err(error.context(format!(
-                "native CUDA decoder forward pass failed{diagnosis}"
+                "native CUDA decoder forward pass failed for {target:?}{diagnosis}"
             )));
         }
         let (token_id, capture_error) = state.read_greedy_result(&mut self.session)?;
         if capture_error != 0 {
             let _ = state.invalidate_graph(&mut self.session);
             bail!(
-                "native CUDA decoder aborted: device capture validation violation (flags=0x{capture_error:x}) detected during captured graph replay; the produced token was rejected before consumption and the decode graph was invalidated"
+                "native CUDA decoder aborted for {target:?}: device capture validation violation (flags=0x{capture_error:x}) detected during captured graph replay; the produced token was rejected before consumption and the decode graph was invalidated"
             );
         }
         state.set_logical_len(total_len)?;
@@ -2068,7 +1972,7 @@ impl NativeDecodeSession {
         // Keep inline-routing state coherent with the per-token entry point,
         // then decide whether the device loop applies to this step.
         self.maybe_enable_decode_inline(std::slice::from_ref(&seed_token));
-        let route_inline = self.route_decode_inline(std::slice::from_ref(&seed_token));
+        let target = self.decode_program(std::slice::from_ref(&seed_token));
         let applies = {
             let state = self
                 .cuda
@@ -2079,7 +1983,7 @@ impl NativeDecodeSession {
                 && k_request >= 2
                 && state.graph_phase == GraphPhase::Ready
         };
-        if route_inline || !applies {
+        if target == ProgramTarget::DecodeInline || !applies {
             return Ok(vec![self.decode_cuda_greedy(seed_token, past_len)?]);
         }
 
@@ -2127,7 +2031,9 @@ impl NativeDecodeSession {
         let mut produced = 0_usize;
         for step in 0..k {
             let state = self.cuda.as_mut().unwrap();
-            if let Err(error) = state.run_one_token(&mut self.session, &self.trace) {
+            if let Err(error) =
+                state.run_bound_step(&mut self.session, &self.trace, ProgramTarget::Main, 1)
+            {
                 let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
                 return Err(error.context(format!(
                     "native CUDA device-token-loop forward pass failed{diagnosis}"
@@ -2179,7 +2085,7 @@ impl NativeDecodeSession {
     /// sequences together, one token each, and return the `batch` selected token
     /// ids (row `i` = the greedy token of sequence `i`). Every sequence shares
     /// the uniform decode length `past_len → past_len + 1`, so a single mask
-    /// window and one `run_one_token` forward drive all rows; the batched device
+    /// window and one `run_bound_step` forward drive all rows; the batched device
     /// argmax reads N rows back.
     ///
     /// This is the reachable batch-N entry point: `tokens.len()` must equal the
@@ -2395,7 +2301,9 @@ impl NativeDecodeSession {
         state.ensure_capacity(&mut self.session, max_total)?;
         state.extend_mask_ragged(&valid_lens, state.decode_mask_expose_len(max_total))?;
         state.write_decode_inputs_batch(tokens, past_lens)?;
-        if let Err(error) = state.run_one_token(&mut self.session, &self.trace) {
+        if let Err(error) =
+            state.run_bound_step(&mut self.session, &self.trace, ProgramTarget::Main, 1)
+        {
             let diagnosis = diagnose_native_failure(&self.session, &error.to_string());
             return Err(error.context(format!(
                 "native CUDA batch decoder forward pass failed{diagnosis}"
@@ -2424,6 +2332,36 @@ impl NativeDecodeSession {
         let new_max = state.row_lens.iter().copied().max().unwrap_or(0);
         state.set_logical_len(new_max)?;
         self.current_len = new_max;
+        Ok(())
+    }
+}
+
+/// Another program can grow KV while this one stays idle. Each
+/// must re-admit its scratch on first use of the new bucket. Failed
+/// reservations leave the previous generation in place for retry.
+#[derive(Default)]
+struct WorkspaceGrowth {
+    main: u64,
+    inline: u64,
+    verify: u64,
+}
+
+impl WorkspaceGrowth {
+    fn prepare(
+        &mut self,
+        target: ProgramTarget,
+        growth: u64,
+        reserve: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let prepared = match target {
+            ProgramTarget::Main => &mut self.main,
+            ProgramTarget::DecodeInline => &mut self.inline,
+            ProgramTarget::Verify => &mut self.verify,
+        };
+        if *prepared != growth {
+            reserve()?;
+            *prepared = growth;
+        }
         Ok(())
     }
 }
@@ -3597,7 +3535,7 @@ impl DecodeCudaState {
         // has per-step supplied ports (embeds/routed), and (c) the opt-out env
         // `NXRT_NATIVE_DECODER_CAPTURE_STEP_INPUTS` is not falsy. This is
         // now **default-on**: a capture-eligible multi-component decoder reuses
-        // the `run_one_token` graph instead of the eager owned uploads. The
+        // the `run_bound_step` graph instead of the eager owned uploads. The
         // structural gates (a)/(b) still auto-decline ineligible decoders (a
         // growing-logical binding or a mask exposed to a non-capacity-aware
         // consumer clears `graph_enabled`), so default-on never captures a wrong
@@ -3735,6 +3673,7 @@ impl DecodeCudaState {
             graph_invalidations: 0,
             cuda_decode_submissions: 0,
             kv_growth_events: 0,
+            workspace_growth: WorkspaceGrowth::default(),
             kv_growth_d2d_copy_bytes: 0,
             graph_growth_keeps: 0,
             // Seq-major fixed stride starts with only the initial dense token
@@ -3811,18 +3750,19 @@ impl DecodeCudaState {
         }
     }
 
-    fn prepare_decode_workspace_after_capacity_growth(
+    fn prepare_decode_workspace(
         &mut self,
         session: &mut InferenceSession,
-        grew: bool,
+        target: ProgramTarget,
     ) -> anyhow::Result<()> {
-        if grew {
-            session
-                .prepare_with_device_bindings(&[], &mut self.bindings)
-                .map(super::accept_eager_workspace_preparation)
-                .context("prepare native CUDA decode workspace after KV capacity growth")?;
-        }
-        Ok(())
+        self.workspace_growth
+            .prepare(target, self.kv_growth_events, || {
+                session
+                    .bound_program(target)?
+                    .prepare(&[], &mut self.bindings)
+                    .map(super::accept_eager_workspace_preparation)
+                    .context("prepare native CUDA decode workspace after KV capacity growth")
+            })
     }
 
     fn extend_mask(&mut self, start: usize, end: usize, expose_len: usize) -> anyhow::Result<()> {
@@ -4616,7 +4556,7 @@ impl DecodeCudaState {
                 .context("invalidate CUDA graph before resetting decoder generation")?;
             if self.verify_width.is_some() {
                 session
-                    .reset_verify_sibling_device_graph()
+                    .reset_program_graph(nxrt_session::ProgramTarget::Verify)
                     .context("reset verify CUDA graph before resetting decoder generation")?;
             }
             self.reset_verify_graph_phase();
@@ -5151,28 +5091,22 @@ impl DecodeCudaState {
         self.write_position_binding(position)
     }
 
-    fn run_one_token(
-        &mut self,
-        session: &mut InferenceSession,
-        trace: &TraceContext,
-    ) -> anyhow::Result<()> {
-        self.run_bound_step(session, trace, Target::Main, 1)
-    }
-
     // Inline decode shares the persistent KV bindings with the main plan.
     // Each target advances only its own recording and warmup history.
     fn run_bound_step(
         &mut self,
         session: &mut InferenceSession,
         trace: &TraceContext,
-        target: Target,
+        target: ProgramTarget,
         rows: usize,
     ) -> anyhow::Result<()> {
-        let verify = target == Target::Verify;
+        // Verify's padded ports are installed before this call.
+        self.prepare_decode_workspace(session, target)?;
+        let verify = target == ProgramTarget::Verify;
         let phase = match target {
-            Target::Main => &mut self.graph_phase,
-            Target::DecodeInline => &mut self.inline_graph_phase,
-            Target::Verify => &mut self.verify_graph_phase,
+            ProgramTarget::Main => &mut self.graph_phase,
+            ProgramTarget::DecodeInline => &mut self.inline_graph_phase,
+            ProgramTarget::Verify => &mut self.verify_graph_phase,
         };
         let (captures, replays, fallbacks) = if verify {
             (
@@ -5217,11 +5151,10 @@ impl DecodeCudaState {
                     rows,
                     capacity = self.max_len,
                     captures = *captures,
-                    segments = if target == Target::DecodeInline {
-                        Some(session.decode_inline_captured_graph_segment_count())
-                    } else {
-                        None
-                    },
+                    segments = session
+                        .bound_program(target)
+                        .map(|program| program.captured_segment_count())
+                        .ok(),
                     "native CUDA graph captured"
                 );
             }
@@ -5454,11 +5387,9 @@ impl DecodeCudaState {
         session: &mut InferenceSession,
     ) -> anyhow::Result<()> {
         session.reset_device_graph()?;
-        // The sibling shares the main executor's EP, so the reset above already
-        // cleared the shared EP graph + capture-error latch; additionally clear
-        // the sibling executor's host-side capture schedule so a routed decode
-        // step re-warms rather than replaying a graph the EP has dropped.
-        session.reset_decode_inline_device_graph()?;
+        // Both recordings can refer to the changing decode bindings.
+        // Their recording owners and validation receipts are independent.
+        session.reset_program_graph(nxrt_session::ProgramTarget::DecodeInline)?;
         // NOTE: the verify-dedicated sibling is deliberately NOT reset here. Its
         // captured M=K graph binds only the (fixed-capacity, non-moving) external
         // KV/state buffers plus its own private interior arena, so the per-step
@@ -5478,7 +5409,7 @@ impl DecodeCudaState {
     /// graph captured in the previous generation is re-warmed + recaptured next
     /// generation rather than replayed against reset recurrent/conv state. The
     /// caller separately resets the sibling executor's device graph via
-    /// [`InferenceSession::reset_verify_sibling_device_graph`].
+    /// [`InferenceSession::reset_program_graph`].
     pub(crate) fn reset_verify_graph_phase(&mut self) {
         self.verify_graph_phase = GraphPhase::NeedsWarmup;
     }

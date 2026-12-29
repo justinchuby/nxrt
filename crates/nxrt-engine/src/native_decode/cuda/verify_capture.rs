@@ -171,7 +171,7 @@ impl NativeDecodeSession {
         // identical persistent external KV/recurrent-state buffers supplied
         // through `state.bindings`; only interior scratch is private. It always
         // runs at the constant M=k+1 shape, and its StepScoped workspace is pinned
-        // (in `build_verify_sibling`) so its captured graph's scratch pointer is
+        // (in `SessionPlan::verify_sibling`) so its captured graph's scratch pointer is
         // stable across replays; the main executor's M=1 decode keeps its natural
         // (unpinned) workspace on the `Primary` slot.
         self.session.enable_verify_sibling()?;
@@ -306,7 +306,7 @@ impl NativeDecodeSession {
             .cuda
             .as_mut()
             .context("CUDA decode state is not initialized")?;
-        state.run_bound_step(&mut self.session, &self.trace, Target::Verify, m)?;
+        state.run_bound_step(&mut self.session, &self.trace, ProgramTarget::Verify, m)?;
 
         // Read the padded [1, M, vocab] logits (swapped into the logits slot).
         let vocab = *state
@@ -562,7 +562,7 @@ impl NativeDecodeSession {
             vec![1, m, vocab],
             vec![1, m, vocab],
         )?;
-        // ---- padded [1, m] token binding (device-resident, like run_one_token,
+        // ---- padded [1, m] token binding (device-resident, like run_bound_step,
         // so the capture takes no owned host inputs) ----
         let mut padded_ids = self.session.allocate_device_binding(
             token_input,

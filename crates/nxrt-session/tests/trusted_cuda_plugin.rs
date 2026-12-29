@@ -1868,7 +1868,9 @@ fn built_in_cuda_selects_a_complete_mixed_region_cover() -> Result<(), Box<dyn s
         assert_eq!(output[0].shape, [1, 2]);
         assert_eq!(output[0].to_vec_f32(), expected);
         assert_eq!(output[1].to_vec_f32(), root);
-        let verify = session.run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])?;
+        let verify = session
+            .bound_program(nxrt_session::ProgramTarget::Verify)?
+            .run(nxrt_session::RegionInputs::Tensors(&[("x", &x)]), &mut [])?;
         assert_eq!(verify[0].as_ref().unwrap().to_vec_f32(), expected);
         assert_eq!(verify[1].as_ref().unwrap().to_vec_f32(), root);
     }

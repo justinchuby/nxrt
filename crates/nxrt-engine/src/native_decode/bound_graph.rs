@@ -6,7 +6,7 @@ use super::{
     CaptureDeclineReport, DeviceGraphCaptureResult, DeviceIoBinding, InferenceSession, Tensor,
 };
 use anyhow::{Result, bail, ensure};
-use nxrt_session::{DeviceBindingOutputs, DeviceGraphReplayResult};
+use nxrt_session::{DeviceBindingOutputs, DeviceGraphReplayResult, ProgramTarget, RegionInputs};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GraphPhase {
@@ -14,13 +14,6 @@ pub(super) enum GraphPhase {
     Armed,
     Ready,
     Unsupported,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Target {
-    Main,
-    DecodeInline,
-    Verify,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,55 +30,36 @@ impl GraphPhase {
     /// A capture decline sticks even if the subsequent eager attempt fails.
     pub(super) fn run(
         &mut self,
-        target: Target,
+        target: ProgramTarget,
         session: &mut InferenceSession,
         ports: &mut [DeviceIoBinding],
         expected_outputs: Option<usize>,
         declined: impl FnOnce(CaptureDeclineReport),
     ) -> Result<Submission> {
-        let eager = |session: &mut InferenceSession, ports: &mut [DeviceIoBinding]| {
-            Ok(match target {
-                Target::Main => session.run_with_device_bindings(&[], ports)?,
-                Target::DecodeInline => {
-                    session.run_decode_inline_with_device_bindings(&[], ports)?
-                }
-                Target::Verify => session.run_verify_sibling_with_device_bindings(&[], ports)?,
-            })
-        };
+        let mut program = session.bound_program(target)?;
         match self {
             Self::Ready => {
-                let replay = match target {
-                    Target::Main => session.replay_device_graph(ports),
-                    Target::DecodeInline => session.replay_decode_inline_device_graph(ports),
-                    Target::Verify => session.replay_verify_sibling_device_graph(ports),
-                };
-                return self.finish_replay(replay, || eager(session, ports), expected_outputs);
+                let replay = program.replay(ports);
+                return self.finish_replay(
+                    replay,
+                    || Ok(program.run(RegionInputs::Tensors(&[]), ports)?),
+                    expected_outputs,
+                );
             }
-            Self::Armed => {
-                let capture = match target {
-                    Target::Main => session.try_capture_with_device_bindings(&[], ports),
-                    Target::DecodeInline => {
-                        session.try_capture_decode_inline_with_device_bindings(&[], ports)
-                    }
-                    Target::Verify => {
-                        session.try_capture_verify_sibling_with_device_bindings(&[], ports)
-                    }
-                }?;
-                match capture {
-                    DeviceGraphCaptureResult::Captured(outputs) => {
-                        require_bound(&outputs, expected_outputs)?;
-                        *self = Self::Ready;
-                        return Ok(Submission::Captured);
-                    }
-                    DeviceGraphCaptureResult::NotCapturable(report) => {
-                        *self = Self::Unsupported;
-                        declined(report);
-                    }
+            Self::Armed => match program.try_capture(&[], ports)? {
+                DeviceGraphCaptureResult::Captured(outputs) => {
+                    require_bound(&outputs, expected_outputs)?;
+                    *self = Self::Ready;
+                    return Ok(Submission::Captured);
                 }
-            }
+                DeviceGraphCaptureResult::NotCapturable(report) => {
+                    *self = Self::Unsupported;
+                    declined(report);
+                }
+            },
             Self::NeedsWarmup | Self::Unsupported => {}
         }
-        let outputs = eager(session, ports)?;
+        let outputs = program.run(RegionInputs::Tensors(&[]), ports)?;
         // Paged readers require a complete bound set even for eager runs.
         // Other eager forwards may also expose optional Host outputs.
         if expected_outputs.is_some() {
@@ -223,22 +197,45 @@ mod tests {
             (-3., GraphPhase::Unsupported),
         ] {
             ports[0].write_bytes(0, &input.to_ne_bytes())?;
-            let event = phase.run(Target::Main, &mut session, &mut ports, Some(1), |_| {
-                declines += 1
-            })?;
+            let event = phase.run(
+                ProgramTarget::Main,
+                &mut session,
+                &mut ports,
+                Some(1),
+                |_| declines += 1,
+            )?;
             assert_eq!(event, Submission::Eager);
             assert_eq!(phase, next);
             assert_eq!(ports[1].read_bytes()?, (-input).to_ne_bytes());
         }
         assert_eq!(declines, 1);
-        for target in [Target::DecodeInline, Target::Verify] {
+        for target in [ProgramTarget::DecodeInline, ProgramTarget::Verify] {
             ports[0].write_bytes(0, &9f32.to_ne_bytes())?;
+            assert!(!session.reset_program_graph(target)?);
             assert!(
                 phase
                     .run(target, &mut session, &mut ports, None, |_| panic!())
                     .is_err()
             );
             assert_eq!(ports[1].read_bytes()?, 3f32.to_ne_bytes());
+        }
+        session.enable_verify_sibling()?;
+        let _reservation = session
+            .bound_program(ProgramTarget::Verify)?
+            .prepare(&[], &mut ports)?;
+        let mut verify = GraphPhase::NeedsWarmup;
+        for (input, expected) in [(9f32, GraphPhase::Armed), (4f32, GraphPhase::Unsupported)] {
+            ports[0].write_bytes(0, &input.to_ne_bytes())?;
+            let result = verify.run(
+                ProgramTarget::Verify,
+                &mut session,
+                &mut ports,
+                Some(1),
+                |_| {},
+            )?;
+            assert_eq!(result, Submission::Eager);
+            assert_eq!(verify, expected);
+            assert_eq!(ports[1].read_bytes()?, (-input).to_ne_bytes());
         }
         Ok(())
     }

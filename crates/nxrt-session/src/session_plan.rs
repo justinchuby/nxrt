@@ -607,6 +607,14 @@ impl SessionPlan {
         }
     }
 
+    pub(crate) fn check_device_capture_error(&self) -> Result<u32> {
+        // Poll only the recording owner. Unrelated regions would each sync.
+        match self.single() {
+            Some(exec) => Ok(exec.check_device_capture_error()?),
+            None => Ok(0),
+        }
+    }
+
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
         self.recording_owner()?.reset(None)
     }

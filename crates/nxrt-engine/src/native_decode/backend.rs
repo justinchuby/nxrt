@@ -379,7 +379,8 @@ impl NativeDecodeSession {
                 // generation it survives the per-step Primary teardowns because it
                 // binds only fixed-capacity, non-moving external buffers plus its
                 // own private interior arena (see `invalidate_graph`).
-                self.session.reset_verify_sibling_device_graph()?;
+                self.session
+                    .reset_program_graph(nxrt_session::ProgramTarget::Verify)?;
                 state.reset_verify_graph_phase();
             }
             self.current_len = target_len;
