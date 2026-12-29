@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Build minified standalone apps using local Maven artifacts only for ai.nxrt.
 set -euo pipefail
+replay=$(python3 "$(dirname "$0")/../replay.py")
 cd "$(dirname "$0")"
 repo="$PWD/build/maven"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 python3 ../sdk_inventory.py android "$repo" "$version"
+if [[ -n "${NXRT_REPLAY_REPORT:-}" && -z "${ANDROID_SERIAL:-}" ]]; then
+    echo "Select a target for Lab replay." >&2
+    exit 2
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
@@ -54,6 +59,11 @@ for variant in core hub text hubText genai; do
         echo "$result"
         grep -q 'nxrt=passed' <<<"$result"
         python3 ../check-startup.py "android/$variant" <<<"$result"
+        if [[ "$variant" == core ]]; then
+            result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e replay "$replay" ai.nxrt.consumer/.Check)
+            echo "$result"
+            grep -q 'nxrtReplay=passed' <<<"$result"
+        fi
         if [[ "$variant" == hub ]]; then
             for phase in install reopen; do
                 adb -s "$ANDROID_SERIAL" shell am force-stop ai.nxrt.consumer

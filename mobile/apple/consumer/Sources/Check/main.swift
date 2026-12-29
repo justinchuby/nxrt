@@ -9,6 +9,33 @@ import NXRTText
 #endif
 
 let arguments = CommandLine.arguments
+if arguments.count == 4 && arguments[1] == "--replay" {
+  let config = arguments[2].split(separator: "-")
+  precondition(config.count == 3 && ["auto", "cpu"].contains(String(config[0])))
+  let limit = Int(config[1])!
+  let admission = try HostAdmission(limit: UInt32(config[2])!)
+  let file = URL(fileURLWithPath: arguments[3])
+  let inputs = ["X": Tensor([0], shape: [1])]
+  let cpu = PlacementPolicy.require(.cpu)
+  for (role, policy) in [("candidate", config[0] == "auto" ? .automatic : cpu), ("reference", cpu)] {
+    let session = try await Session.load(file, diagnostics: true, maxLoadBytes: limit,
+                                         placement: policy, admission: admission)
+    let evidence = try await session.preparationReport()
+    var samples: [Int64] = []
+    for _ in 0..<5 {
+      let y = try await session.run(inputs, outputs: ["Y"])["Y"]
+      let values = try y?.floats()
+      precondition(y?.shape == [1] && values == [2])
+      let stats = try await session.diagnostics()
+      samples.append(stats.lastRunNanoseconds!)
+    }
+    await session.close()
+    let warm = samples.dropFirst().sorted()
+    print("NXRT replay \(role) \(evidence.routeSummary) ns \(samples) warm median \(Double(warm[1] + warm[2]) / 2)")
+  }
+  print("NXRT replay passed")
+  exit(0)
+}
 #if CHECK_HUB
 // The second process receives only the installation directory.
 if arguments.count >= 3 && arguments[1] == "--package" {

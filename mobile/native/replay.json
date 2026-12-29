@@ -1,0 +1,6 @@
+{
+  "schema": "nxrt.mobile.run.v6",
+  "requestedPlacement": "Automatic",
+  "before": {"callLimit": 2},
+  "replay": {"recipe": "external-zero-v1", "maxLoadBytes": 268435456}
+}

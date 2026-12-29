@@ -1,3 +1,4 @@
+import CryptoKit
 import NXRTGenAI
 import Foundation
 import NXRT
@@ -253,10 +254,27 @@ private struct HostConditions: Encodable {
   var summary: String { "\(thermal) · low power \(lowPower ? "on" : "off") · call limit \(callLimit)" }
 }
 
+// Only identify the public fixture. Never export a digest of user content.
+private struct Replay: Encodable {
+  let recipe = "external-zero-v1"
+  let maxLoadBytes: Int
+
+  init?(_ file: URL, limit: Int) {
+    guard file.lastPathComponent == Library.package,
+          let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: 1144), data.count == 1143,
+          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined()
+            == "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf" else { return nil }
+    maxLoadBytes = limit
+  }
+}
+
 private struct Measurement: Encodable {
   let schema = "nxrt.mobile.run.v6"
   let requestedPlacement: String
   let cpuReference: CPUReference?
+  let replay: Replay?
   let platform = "iOS"
   #if targetEnvironment(simulator)
   let environment = "simulator"
@@ -291,7 +309,7 @@ private struct Measurement: Encodable {
     \(memory.summary)
     Before · \(before.summary)
     After · \(after.summary)
-    """ + (cpuReference.map { "\n" + $0.summary } ?? "")
+    """ + (replay.map { "\nReplay · " + $0.recipe } ?? "") + (cpuReference.map { "\n" + $0.summary } ?? "")
   }
 }
 
@@ -968,6 +986,8 @@ struct Models: View {
       declaration = graph
       return
     }
+    let choice = self.choice
+    let graphLimit = self.graphLimit
     let before = measure ? try HostConditions(admission) : nil
     let sampleLoad = measure || mode == .placement || mode == .activations
     let baseline = sampleLoad ? ProcessMemory.read() : nil
@@ -990,6 +1010,7 @@ struct Models: View {
       let planning = mode == .activations ? try await session.enableActivationMemoryPlan() : false
       let ports = declaration.usingDefaults(evidence.signature)
       let inputs = try feeds(declaration.signature, ports, edits, dimensions, media: media)
+      let defaults = edits.isEmpty && dimensions.isEmpty && media == nil
       let names = ports.outputs.map(\.name)
       var outputs: [String: Tensor] = [:]
       var samples: [Int64] = []
@@ -1026,6 +1047,9 @@ struct Models: View {
         try Task.checkCancellation()
         report = Measurement(
           requestedPlacement: choice.rawValue, cpuReference: reference,
+          replay: reference != nil && defaults && (choice == .automatic || choice == .cpu)
+            && inputs["X"]?.bytes == Data(count: 4) && names == ["Y"]
+            ? Replay(path, limit: graphLimit) : nil,
           osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
           samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,
           before: before, after: after,
