@@ -45,6 +45,7 @@ mod half_projection;
 mod half_rms;
 mod math29;
 pub(crate) mod prefix;
+mod row_layer;
 mod snake;
 mod transfer;
 
@@ -12324,6 +12325,12 @@ MAIN_FUNCTION($0) {{
                 if logical >= norm_axis {
                     mask |= 1u32 << (4 - kept.len() + slot);
                 }
+            }
+            if subgroup
+                && mask == 8
+                && let Some(y) = row_layer::emit(builder, x, scale, inputs.get(2), eps)?
+            {
+                return Ok(y);
             }
             let normed = normalize_centered(builder, x, mask, eps, CenteredNorm::Layer)?;
             let scale_shape = logical_shape(graph, node.inputs()[1].unwrap())?;

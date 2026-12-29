@@ -7,6 +7,13 @@ Graph kernels use the same typed lookup during partitioning and compilation.
 The [native bridge](native) exposes ML Drift primitives through
 [`mldrift.h`](../nxrt-mldrift-sys/include/mldrift.h).
 
+On devices with 32-lane subgroups, FP32 LayerNormalization can reduce
+each row and apply scale and optional bias in one dispatch. The kernel
+supports rows of 128 to 4096 elements divisible by four, with each affine
+parameter shared across rows as a scalar or a full vector. It corrects
+the residual mean before scaling, so rounding can differ from the
+multi-dispatch path. Requests for separate statistics keep that path.
+
 On supported Metal devices, dense FP16 and BF16 3×3 convolutions with
 unit stride and dilation, one-pixel padding and channel counts divisible by 32
 read the original OIHW filter in blocks of 16 input channels. The kernel
