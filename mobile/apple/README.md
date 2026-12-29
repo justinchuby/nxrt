@@ -125,11 +125,11 @@ the destination. Use `open` to check integrity.
 
 Maintainers with the toolchain above and Python 3.11+ can run
 `./stage-swift.sh` followed by `./check-swift.sh` here. Staging builds optimized
-arm64 slices in place and writes two versioned archives and SHA256SUMS under
+arm64 slices in place and writes two versioned archives, an [SDK inventory](../README.md#offline-sdk-inventory) and SHA256SUMS under
 `Artifacts/release`. The check extracts the SDK and runs an independent
 [SwiftPM client](consumer) in release mode on an Apple Silicon Mac.
 
-For app development, obtain the archives and trusted checksums from your build,
+For app development, obtain the archives, inventory and trusted checksums from your build,
 run `shasum -a 256 -c SHA256SUMS` in their directory, then unpack the
 `nxrt-swift-<version>.zip` archive. Add `sdk/apple` as a local package in Xcode
 and link NXRT. Add NXRTHub for Hub access. No Rust toolchain is required.

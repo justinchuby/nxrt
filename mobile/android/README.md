@@ -172,7 +172,8 @@ the measurements for your build.
 
 ### Configure the app
 
-Give app developers the complete Maven directory. In the app's
+Give app developers the complete Maven directory, including the license and
+[SDK inventory](../README.md#offline-sdk-inventory). In the app's
 `settings.gradle.kts`, add this inside `dependencyResolutionManagement.repositories`
 
 ```kotlin

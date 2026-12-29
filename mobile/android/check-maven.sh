@@ -4,13 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 repo="$PWD/build/maven"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-for variant in core hub text hubText genai; do
-    artifact=${variant/hubText/hub-text}
-    test -s "$repo/ai/nxrt/nxrt-$artifact/$version/nxrt-$artifact-$version.aar" || {
-        echo "Missing nxrt-$artifact $version. Run mobile/android/stage-maven.sh first." >&2
-        exit 1
-    }
-done
+python3 ../sdk_inventory.py android "$repo" "$version"
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"

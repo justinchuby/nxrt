@@ -10,6 +10,7 @@ case "${1:-}" in
     *) echo "Usage: $0 [--genai]" >&2; exit 2 ;;
 esac
 ./build-xcframework.sh --release "$@"
+inventory="$PWD/../sdk_inventory.py"
 out="$PWD/Artifacts/release$suffix"
 mkdir -p "$out"
 work=$(mktemp -d "$out/build.XXXXXXXX")
@@ -33,7 +34,9 @@ cp -R Artifacts/CNXRT.xcframework "$work/sdk/apple/Artifacts/"
     for archive in *.zip; do
         printf '%s  %s\n' "$(swift package compute-checksum "$archive")" "$archive"
     done > SHA256SUMS
+    python3 "$inventory" "apple$suffix" . "$version" --write
+    shasum -a 256 nxrt-apple*.json >> SHA256SUMS
     shasum -a 256 -c SHA256SUMS
-    mv ./*.zip SHA256SUMS "$out/"
+    mv ./*.zip ./*.json SHA256SUMS "$out/"
 )
 echo "Local SwiftPM distribution: $out"
