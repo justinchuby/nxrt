@@ -31,7 +31,7 @@ mod worker_loop;
 use pins::LocalPins;
 pub use pins::LocalSessionPin;
 #[cfg(feature = "test-support")]
-pub use pins::PinAction;
+pub use pins::{LeasedPath, PinAction};
 
 #[cfg(not(feature = "test-support"))]
 pub(crate) use types::DriverCommand;
@@ -1210,18 +1210,32 @@ impl EngineDriver {
         child: SessionLeaseGuard,
         selected: nxrt_engine::SessionVersion,
     ) -> anyhow::Result<nxrt_engine::SessionVersion> {
-        for (lease, version) in [(&parent, &expected_parent), (&child, &selected)] {
-            self.validate_leased_version(lease, version)?;
-        }
-        anyhow::ensure!(
-            parent.placement().worker == child.placement().worker,
-            "Session promotion requires both sessions on the same worker. Select a direct fork of the parent"
-        );
+        self.promote_session_path_at_version(parent, expected_parent, Vec::new(), child, selected)
+            .await
+    }
+
+    /// Select one live descendant without replacing any intermediate.
+    /// Pair every intermediate lease with its observed version in fork
+    /// order, excluding the endpoints. Acquire them from one registry on
+    /// the same worker. The worker holds all leases through publication.
+    /// After a lost reply, reconcile the destination before retrying.
+    pub async fn promote_session_path_at_version(
+        &self,
+        parent: SessionLeaseGuard,
+        expected_parent: nxrt_engine::SessionVersion,
+        intermediates: Vec<(SessionLeaseGuard, nxrt_engine::SessionVersion)>,
+        child: SessionLeaseGuard,
+        selected: nxrt_engine::SessionVersion,
+    ) -> anyhow::Result<nxrt_engine::SessionVersion> {
+        self.validate_leased_version(&parent, &expected_parent)?;
+        self.validate_path_member(&parent, &child, &selected)?;
+        let path = self.lease_path(&parent, intermediates)?;
         let (response, rx) = oneshot::channel();
         self.session_commands(parent.placement())?
             .send(DriverCommand::PromoteSession {
                 parent,
                 expected_parent,
+                path,
                 child,
                 selected,
                 response,

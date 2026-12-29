@@ -785,6 +785,260 @@ async fn pinned_fork_serving_checks_registry_reused_names_and_cancelled_publicat
 }
 
 #[tokio::test]
+async fn leased_session_path_keeps_every_intermediate_until_the_decision() -> anyhow::Result<()> {
+    for driver in [portable_decoder(1)?, portable_driver(1)?] {
+        for pinned in [false, true] {
+            let sessions = SessionRegistry::new(4);
+            let root = driver
+                .register_session(&sessions, "root".into(), None, None)
+                .await?
+                .binding;
+            let lease = |name: &str| {
+                sessions
+                    .acquire(sessions.get(name).unwrap().unwrap(), name)
+                    .unwrap()
+            };
+            let mut prompt = vec![1, 2, 3];
+            prompt.extend(session_turn(&driver, &sessions, "root", prompt.clone()).await?);
+            let base = driver.session_version(&lease("root")).await?;
+            driver
+                .fork_session(
+                    sessions.clone(),
+                    lease("root"),
+                    base.clone(),
+                    "draft".into(),
+                )
+                .await?;
+            let draft = driver.session_version(&lease("draft")).await?;
+            driver
+                .fork_session(
+                    sessions.clone(),
+                    lease("draft"),
+                    draft.clone(),
+                    "revision".into(),
+                )
+                .await?;
+            let revision = driver.session_version(&lease("revision")).await?;
+            driver
+                .fork_session(
+                    sessions.clone(),
+                    lease("revision"),
+                    revision.clone(),
+                    "leaf".into(),
+                )
+                .await?;
+            prompt.push(1);
+            prompt.extend(session_turn(&driver, &sessions, "leaf", prompt.clone()).await?);
+            let tip = driver.session_version(&lease("leaf")).await?;
+            let accepted = driver
+                .session_token_count(lease("leaf").placement())
+                .await?;
+            let pin = if pinned {
+                let cut = driver
+                    .pin_session_at_version(lease("leaf"), tip.clone())
+                    .await?;
+                driver
+                    .close_session(sessions.take_for_close("leaf")?)
+                    .await?;
+                Some(cut)
+            } else {
+                None
+            };
+            let choose = || async {
+                let path = vec![
+                    (lease("draft"), draft.clone()),
+                    (lease("revision"), revision.clone()),
+                ];
+                if let Some(saved) = &pin {
+                    saved
+                        .promote_path_at_version(&driver, lease("root"), base.clone(), path)
+                        .await
+                } else {
+                    driver
+                        .promote_session_path_at_version(
+                            lease("root"),
+                            base.clone(),
+                            path,
+                            lease("leaf"),
+                            tip.clone(),
+                        )
+                        .await
+                }
+            };
+            // Drop the receiver before dispatch and, separately, after the
+            // worker commits but before the caller reads the result.
+            for cancel in [true, false] {
+                let release = block_worker(&driver).await;
+                let mut pending = Box::pin(choose());
+                tokio::select! {
+                    biased;
+                    done = &mut pending => panic!("blocked owner replied {done:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                let mut reply = Some(pending);
+                if cancel {
+                    drop(reply.take());
+                }
+                assert_eq!(sessions.leases().held(), if pinned { 3 } else { 4 });
+                for name in ["root", "draft", "revision"] {
+                    assert!(sessions.take_for_close(name).is_err());
+                }
+                release.send(()).unwrap();
+                wait_for_prior_commands(&driver).await;
+                drop(reply);
+                assert_eq!(sessions.leases().held(), 0);
+                let current = driver.session_version(&lease("root")).await?;
+                assert_eq!(current == base, cancel);
+                assert_eq!(driver.session_version(&lease("draft")).await?, draft);
+                assert_eq!(driver.session_version(&lease("revision")).await?, revision);
+                if !pinned {
+                    assert_eq!(driver.session_version(&lease("leaf")).await?, tip);
+                }
+            }
+            assert_eq!(
+                driver.session_token_count(root.placement()).await?,
+                accepted
+            );
+            assert!(
+                choose()
+                    .await
+                    .unwrap_err()
+                    .is::<nxrt_engine::SessionVersionConflict>()
+            );
+            assert_eq!(sessions.leases().held(), 0);
+            if let Some(saved) = &pin {
+                saved.fork(&driver, sessions.clone(), "leaf".into()).await?;
+            }
+            prompt.push(2);
+            let expected = session_turn(&driver, &sessions, "leaf", prompt.clone()).await?;
+            assert_eq!(
+                session_turn(&driver, &sessions, "root", prompt).await?,
+                expected
+            );
+            for name in ["leaf", "revision", "draft", "root"] {
+                driver.close_session(sessions.take_for_close(name)?).await?;
+            }
+            assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn leased_session_path_rejects_unrelated_guards_and_stale_turns() -> anyhow::Result<()> {
+    for driver in [portable_decoder(2)?, portable_driver(2)?] {
+        let sessions = SessionRegistry::new(4);
+        let foreign = SessionRegistry::new(1);
+        let lease = |name: &str| {
+            sessions
+                .acquire(sessions.get(name).unwrap().unwrap(), name)
+                .unwrap()
+        };
+        for (name, worker) in [("root", WorkerId::PRIMARY), ("remote", WorkerId::new(1))] {
+            let registration = driver
+                .register_session(&sessions, name.into(), Some(worker), None)
+                .await?;
+            assert!(registration.evicted.is_none());
+        }
+        session_turn(&driver, &sessions, "root", vec![1, 2, 3]).await?;
+        let base = driver.session_version(&lease("root")).await?;
+        driver
+            .fork_session(
+                sessions.clone(),
+                lease("root"),
+                base.clone(),
+                "child".into(),
+            )
+            .await?;
+        let child = driver.session_version(&lease("child")).await?;
+        driver
+            .fork_session(
+                sessions.clone(),
+                lease("child"),
+                child.clone(),
+                "leaf".into(),
+            )
+            .await?;
+        let tip = driver.session_version(&lease("leaf")).await?;
+        let saved = driver
+            .pin_session_at_version(lease("leaf"), tip.clone())
+            .await?;
+        let choose = |guard, stamp| {
+            driver.promote_session_path_at_version(
+                lease("root"),
+                base.clone(),
+                vec![(guard, stamp)],
+                lease("leaf"),
+                tip.clone(),
+            )
+        };
+        let remote = driver.session_version(&lease("remote")).await?;
+        assert_eq!(base.session_id(), remote.session_id());
+        let err = choose(lease("remote"), remote).await.unwrap_err();
+        assert!(err.to_string().contains("same worker"), "{err:#}");
+        let binding = sessions.get("child")?.unwrap();
+        let other = || {
+            foreign
+                .acquire_unpublished(binding.clone(), "wrong")
+                .unwrap()
+        };
+        let err = choose(other(), child.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("another registry"), "{err:#}");
+        let err = saved
+            .promote_path_at_version(
+                &driver,
+                lease("root"),
+                base.clone(),
+                vec![(other(), child.clone())],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("another registry"), "{err:#}");
+        assert_eq!(foreign.leases().held(), 0);
+        let err = choose(lease("child"), tip.clone()).await.unwrap_err();
+        assert!(err.is::<nxrt_engine::SessionVersionConflict>());
+        // Selecting identical contents changes only the child's revision.
+        let changed = saved
+            .promote_at_version(&driver, lease("child"), child.clone())
+            .await?;
+        let err = choose(lease("child"), child).await.unwrap_err();
+        assert!(err.is::<nxrt_engine::SessionVersionConflict>());
+        assert!(choose(lease("child"), changed.clone()).await.is_err());
+        assert_eq!(sessions.leases().held(), 0);
+        assert_eq!(driver.session_version(&lease("root")).await?, base);
+        assert_eq!(driver.session_version(&lease("child")).await?, changed);
+        assert_eq!(driver.session_version(&lease("leaf")).await?, tip);
+        // A fresh descendant of the current revision can still win.
+        driver
+            .close_session(sessions.take_for_close("leaf")?)
+            .await?;
+        driver
+            .fork_session(
+                sessions.clone(),
+                lease("child"),
+                changed.clone(),
+                "leaf".into(),
+            )
+            .await?;
+        let fresh = driver.session_version(&lease("leaf")).await?;
+        let committed = driver
+            .promote_session_path_at_version(
+                lease("root"),
+                base.clone(),
+                vec![(lease("child"), changed.clone())],
+                lease("leaf"),
+                fresh,
+            )
+            .await?;
+        assert_ne!(committed, base);
+        assert_eq!(driver.session_version(&lease("root")).await?, committed);
+        assert_eq!(driver.session_version(&lease("child")).await?, changed);
+        assert_eq!(sessions.leases().held(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_pin_selects_closed_candidates_and_rejects_stale_or_foreign_targets()
 -> anyhow::Result<()> {
     for driver in [portable_decoder(2)?, portable_driver(2)?] {

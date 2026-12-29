@@ -237,6 +237,7 @@ When several candidates share an intermediate result, you can
 in one step and keep the intermediate available for other trials.
 For named sessions on one `Engine`, see
 [selecting a live or saved descendant](NATIVE_SESSION_STATE.md#choose-a-nested-result-on-one-engine).
+For a serving worker, [lease the full selection path](NATIVE_SESSION_STATE.md#select-a-nested-result-under-serving-leases).
 If the parent advanced while you were scoring a candidate,
 [recover the candidate](genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
 and continue independently.

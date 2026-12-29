@@ -57,7 +57,23 @@ impl LocalSessionPin {
         parent: SessionLeaseGuard,
         expected: SessionVersion,
     ) -> anyhow::Result<SessionVersion> {
-        self.apply(driver, parent, expected, PinAction::Promote)
+        self.promote_path_at_version(driver, parent, expected, Vec::new())
+            .await
+    }
+
+    /// Select this saved descendant into one destination. List each
+    /// intermediate lease and observed version in fork order. Only the
+    /// pinned leaf may have advanced or closed. Keep this pin for retry
+    /// after staging refusal. Reconcile the destination after a lost reply.
+    pub async fn promote_path_at_version(
+        &self,
+        driver: &EngineDriver,
+        parent: SessionLeaseGuard,
+        expected: SessionVersion,
+        intermediates: Vec<(SessionLeaseGuard, SessionVersion)>,
+    ) -> anyhow::Result<SessionVersion> {
+        let path = driver.lease_path(&parent, intermediates)?;
+        self.apply(driver, parent, expected, PinAction::Promote(path))
             .await
     }
 
@@ -105,7 +121,20 @@ impl LocalSessionPin {
 
 pub enum PinAction {
     Restore,
-    Promote,
+    Promote(LeasedPath),
+}
+
+/// Only validated pairs become a path. Keep their guards with the exact
+/// slice used by Engine until the worker publishes its completion.
+pub struct LeasedPath {
+    _leases: Vec<SessionLeaseGuard>,
+    versions: Vec<SessionVersion>,
+}
+
+impl LeasedPath {
+    pub(super) fn versions(&self) -> &[SessionVersion] {
+        &self.versions
+    }
 }
 
 /// Only a weak request enters the queue. Dropping a waiting future releases
@@ -148,6 +177,40 @@ impl RetentionQuery {
 }
 
 impl EngineDriver {
+    pub(super) fn validate_path_member(
+        &self,
+        destination: &SessionLeaseGuard,
+        lease: &SessionLeaseGuard,
+        version: &SessionVersion,
+    ) -> anyhow::Result<()> {
+        self.validate_leased_version(lease, version)?;
+        anyhow::ensure!(
+            destination.shares_registry(lease),
+            "session {} belongs to another registry, acquire the entire path from the destination registry",
+            version.session_id()
+        );
+        anyhow::ensure!(
+            destination.placement().worker == lease.placement().worker,
+            "session promotion requires all sessions on the same worker, select a local fork path"
+        );
+        Ok(())
+    }
+
+    pub(super) fn lease_path(
+        &self,
+        destination: &SessionLeaseGuard,
+        intermediates: Vec<(SessionLeaseGuard, SessionVersion)>,
+    ) -> anyhow::Result<LeasedPath> {
+        for (lease, version) in &intermediates {
+            self.validate_path_member(destination, lease, version)?;
+        }
+        let (leases, versions) = intermediates.into_iter().unzip();
+        Ok(LeasedPath {
+            _leases: leases,
+            versions,
+        })
+    }
+
     /// Compare live managed slots with the union including local pins on one
     /// worker. Supply each client ID and each capture once. Either list may
     /// be empty. Pins remain measurable after the original name closes.

@@ -306,6 +306,7 @@ pub enum DriverCommand {
     PromoteSession {
         parent: SessionLeaseGuard,
         expected_parent: nxrt_engine::SessionVersion,
+        path: super::pins::LeasedPath,
         child: SessionLeaseGuard,
         selected: nxrt_engine::SessionVersion,
         response: oneshot::Sender<anyhow::Result<nxrt_engine::SessionVersion>>,
