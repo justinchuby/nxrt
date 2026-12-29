@@ -486,9 +486,9 @@ fn checked_indices(bytes: &[u8], rows: usize) -> Result<&[[u8; 8]]> {
         .map(|&lane| i64::from_ne_bytes(lane))
         .find(|v| !(-bound..bound).contains(v))
     {
-        return Err(error(format!(
-            "Gather index {bad} outside [-{rows}, {rows})"
-        )));
+        return Err(EpError::InvalidTensorData {
+            reason: format!("ANE: Gather index {bad} outside [-{rows}, {rows})"),
+        });
     }
     Ok(lanes)
 }

@@ -1257,6 +1257,45 @@ struct GraphIndexStatus {
     tensor_scatter_inputs: Vec<(usize, TensorScatterBounds)>,
 }
 
+impl GraphIndexStatus {
+    // Called after synchronous completion, before publishing checked outputs.
+    fn validate(&self, status: &[u8], inputs: &[TensorView]) -> Result<()> {
+        if status == 0_f32.to_ne_bytes() {
+            return Ok(());
+        }
+        if status != 1_f32.to_ne_bytes() {
+            return Err(invalid("unexpected whole graph index validation status"));
+        }
+        // Replay direct host operands only on rejection to recover diagnostics.
+        for &(slot, bounds) in &self.tensor_scatter_inputs {
+            bounds.validate(&inputs[slot])?;
+        }
+        Err(nxrt_ep_api::EpError::InvalidTensorData {
+            reason: "ML Drift v5: whole graph index is outside the selected axis, rotary cache, packed row table, or packed expert bank, or Range limits disagree with its output shape".into(),
+        })
+    }
+}
+
+#[test]
+fn only_completed_index_rejections_keep_the_workspace_reusable() {
+    use nxrt_ep_api::EpError;
+    let check = GraphIndexStatus {
+        checked: true,
+        tensor_scatter_inputs: vec![],
+    };
+    assert!(check.validate(&0_f32.to_ne_bytes(), &[]).is_ok());
+    assert!(matches!(
+        check.validate(&1_f32.to_ne_bytes(), &[]),
+        Err(EpError::InvalidTensorData { .. })
+    ));
+    for malformed in [f32::NAN, -1., 2.] {
+        assert!(matches!(
+            check.validate(&malformed.to_ne_bytes(), &[]),
+            Err(EpError::KernelFailed(_))
+        ));
+    }
+}
+
 /// Only immutable, valid indices can narrow the binding. Runtime indices keep
 /// the full-bank path, including its device-side validation behavior.
 pub(super) fn static_packed_gather_window(
@@ -16924,16 +16963,7 @@ impl Kernel for GraphKernel {
                 .as_mut()
                 .expect("status staging was allocated")
                 .host_bytes()?;
-            if status != 0_f32.to_ne_bytes() {
-                // The GPU status owns rejection and output publication. Only
-                // replay direct host operands on failure to recover diagnostics.
-                for &(slot, bounds) in &self.index_status.tensor_scatter_inputs {
-                    bounds.validate(&inputs[slot])?;
-                }
-                return Err(invalid(
-                    "whole graph index is outside the selected axis, rotary cache, packed row table, or packed expert bank, or Range limits disagree with its output shape",
-                ));
-            }
+            self.index_status.validate(status, inputs)?;
         }
         let output_started = graph_timer();
         let mut copied_output_bytes = 0;
@@ -20397,7 +20427,11 @@ fn metal_flat_gather_checks_logical_index_bounds() -> anyhow::Result<()> {
                 )],
             );
             if indices.iter().any(|i| !(-19..19).contains(i)) {
-                assert!(r.is_err());
+                assert!(
+                    matches!(r, Err(nxrt_ep_api::EpError::InvalidTensorData { .. })),
+                    "{r:?}"
+                );
+                assert!(result.iter().all(|v| v.is_nan()));
                 continue;
             }
             r?;

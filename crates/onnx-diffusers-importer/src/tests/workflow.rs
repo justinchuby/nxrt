@@ -694,8 +694,10 @@ fn open_engine(path: &Path) -> Result<Engine> {
         .components
         .retain(|name, _| components.contains_key(name));
     ensure!(
-        routes.components.contains_key("transformer") || routes.components.contains_key("unet"),
-        "route the fixture denoiser to a plugin, available components: {:?}",
+        routes.components.contains_key("transformer")
+            || routes.components.contains_key("unet")
+            || (components.len() == 1 && routes.components.contains_key("vae")),
+        "route the fixture denoiser or standalone decoder to a plugin, available components: {:?}",
         components.keys()
     );
     let selected = routes.components.keys().cloned().collect::<Vec<_>>();
