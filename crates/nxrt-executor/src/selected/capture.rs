@@ -838,36 +838,28 @@ impl Executor {
         external: &ExternalBindings<'_>,
     ) {
         self.cap_mut().capture_warm_seeded.clear();
-        // Trust the warm just-in-time shapes only for the exact signature they
-        // were derived under; otherwise leave values unresolved (eager seams).
-        if self.cap().capture_warm_signature.as_ref() != Some(&external.capture_signature()) {
+        if !self
+            .cap()
+            .capture_warm_signature
+            .as_ref()
+            .is_some_and(|sig| external.matches_capture_signature(sig))
+        {
             return;
         }
-        let external_values: HashSet<ValueId> = external
-            .inputs
-            .keys()
-            .chain(external.outputs.keys())
-            .copied()
-            .collect();
-        let warm: Vec<(ValueId, Vec<usize>)> = self
-            .cap()
-            .capture_warm_shapes
-            .iter()
-            .map(|(&vid, shape)| (vid, shape.clone()))
-            .collect();
-        for (vid, shape) in warm {
+        let mut seeded = std::mem::take(&mut self.cap_mut().capture_warm_seeded);
+        for (&vid, shape) in &self.cap().capture_warm_shapes {
             if resolved.contains_key(&vid)
-                || external_values.contains(&vid)
+                || external.inputs.contains_key(&vid)
+                || external.outputs.contains_key(&vid)
                 || self.graph.initializers().contains_key(&vid)
                 || self.is_container_value(vid)
             {
                 continue;
             }
-            self.cap_mut()
-                .capture_warm_seeded
-                .insert(vid, shape.clone());
-            resolved.insert(vid, shape);
+            seeded.push(vid);
+            resolved.insert(vid, shape.clone());
         }
+        self.cap_mut().capture_warm_seeded = seeded;
     }
 
     /// Whether the control-flow seam node at plan index `pi` produced a different

@@ -77,6 +77,12 @@ keeps the request exclusive until the counters are disarmed.
 
 ### Persistent engine bindings
 
+At executor construction a provider can request eager shape snapshots
+for device graph capture. This keeps the final resolved shapes and binding
+signature instead of memoizing the eager decode plan. Capture still checks
+the exact bindings and kernel eligibility. Scoped bindings never seed a
+later call. Without this request a memo miss leaves no capture snapshot.
+
 Decode, the single-trip inline sibling, verification and paged readers
 use the same bound forward policy. Each keeps its own warmup and recording
 phase. A capture decline disables further recording for that owner and

@@ -2986,6 +2986,14 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Request the final eager shapes and binding signature for subsequent
+    /// device graph capture. The executor reads this once at construction.
+    /// This opts out of eager decode memoization. It does not authorize
+    /// capture or relax the per-kernel and binding checks.
+    fn needs_capture_warm_shapes(&self) -> bool {
+        false
+    }
+
     /// Begin capture in an executor-owned namespace and return the exact
     /// installation token. `continuation` is supplied for later segments of the
     /// same capture and must identify the already-installed generation. Caller

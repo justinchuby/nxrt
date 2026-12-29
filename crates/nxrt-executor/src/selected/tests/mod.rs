@@ -3705,6 +3705,66 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
 }
 
 #[test]
+fn warm_capture_signature_checks_each_role_and_kernel_extent_across_refills() {
+    let port = ExternalValue {
+        backing_source: None,
+        dtype: DataType::Float32,
+        shape: vec![1],
+        accepts_subshape: false,
+        strides: None,
+        fixed_stride_shape: Some(vec![4]),
+        ptr: 0x1000,
+        len: 16,
+        alignment: 4,
+        device: nxrt_ir::DeviceId::cpu(),
+    };
+    let mut external = ExternalBindings::default();
+    let mut signature = CaptureSignature::default();
+    let id = ValueId(1);
+    external.inputs.insert(id, port.clone());
+    external.outputs.insert(
+        id,
+        ExternalValue {
+            ptr: 0x2000,
+            ..port.clone()
+        },
+    );
+    external.refill_capture_signature(&mut signature);
+    external.inputs.get_mut(&id).unwrap().shape = vec![2];
+    assert!(external.matches_capture_signature(&signature));
+    std::mem::swap(&mut external.inputs, &mut external.outputs);
+    assert!(!external.matches_capture_signature(&signature));
+    std::mem::swap(&mut external.inputs, &mut external.outputs);
+    for changed in [
+        ExternalValue {
+            len: 32,
+            ..port.clone()
+        },
+        ExternalValue {
+            dtype: DataType::Int32,
+            ..port.clone()
+        },
+        ExternalValue {
+            fixed_stride_shape: None,
+            ..port.clone()
+        },
+    ] {
+        external.inputs.insert(id, changed);
+        assert!(!external.matches_capture_signature(&signature));
+    }
+    external.inputs.clear();
+    assert!(!external.matches_capture_signature(&signature));
+    external.refill_capture_signature(&mut signature);
+    assert!(external.matches_capture_signature(&signature));
+    let output = external.outputs.remove(&id).unwrap();
+    external.outputs.insert(ValueId(2), output);
+    assert!(!external.matches_capture_signature(&signature));
+    external.inputs.insert(id, port);
+    external.refill_capture_signature(&mut signature);
+    assert!(external.matches_capture_signature(&signature));
+}
+
+#[test]
 fn capture_shapes_seed_unresolved_external_values_without_overwriting_resolved_shapes() {
     let external_value = |shape| ExternalValue {
         backing_source: None,

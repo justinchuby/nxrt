@@ -779,7 +779,7 @@ impl Executor {
         self.decode_memo_enabled
             && mode == RunMode::Eager
             && !nested
-            && self.ep.device_type() != DeviceType::Cuda
+            && !self.needs_capture_warm_shapes
     }
 
     fn prepare_resolved_shapes(
@@ -790,16 +790,11 @@ impl Executor {
         nested: bool,
         decode_memo_eligible: bool,
     ) -> FastMap<ValueId, Vec<usize>> {
-        // F5 Stage 1 replays the invariant shape partition only for top-level
-        // eager CPU decode. Capture and replay retain their shape-seeding path.
+        // Capture and replay retain their binding-specific shape seeding.
         let _s = phase_span!("run_scoped.resolve_soft");
         if decode_memo_eligible {
             self.resolve_soft_decode_memo(bindings, external)
         } else {
-            // Observability: if the master switch is on but this step is
-            // structurally ineligible (CUDA, nested, non-eager), count it so
-            // an over-restrictive gate silently excluding the real decode path
-            // is never shipped again (the F5 regression Ripley caught).
             if self.decode_memo_enabled && !nested {
                 self.decode_memo_ineligible_count += 1;
             }
@@ -1311,16 +1306,11 @@ impl Executor {
                         _ => {}
                     }
                 }
-                // Snapshot the exact just-in-time shapes this warm run resolved,
-                // together with the persistent-binding signature they were
-                // derived under. Capture-mode seeding replays these shapes only
-                // when a later step presents this exact signature (pointer- and
-                // capacity-stable), so a changed binding forces recapture, never
-                // a stale-shape replay. Skipped on the memo-eligible CPU decode
-                // path: that path never captures (CPU EP), so cloning the whole
-                // ~600-entry resolved map every token would be pure waste and
-                // would defeat the memo's allocation amortization.
-                if !decode_memo_eligible && external.lifetime != RunBindingLifetime::Scoped {
+                // Only a recording consumer needs the final shape map. A memo
+                // miss (e.g. transient storage) does not imply capture. Scoped
+                // bindings cannot supply a cross-call signature.
+                if self.needs_capture_warm_shapes && external.lifetime != RunBindingLifetime::Scoped
+                {
                     let cap = self.cap_mut();
                     cap.capture_warm_shapes
                         .retain(|vid, _| resolved.contains_key(vid));
@@ -1329,7 +1319,7 @@ impl Executor {
                         stored.clear();
                         stored.extend_from_slice(shape);
                     }
-                    let signature = cap.capture_warm_signature.get_or_insert_with(Vec::new);
+                    let signature = cap.capture_warm_signature.get_or_insert_default();
                     external.refill_capture_signature(signature);
                 }
             }
@@ -1423,13 +1413,13 @@ impl Executor {
                 // and decline: the caller re-warms and either re-captures (if
                 // the shape restabilizes) or keeps this op eager. This upholds
                 // "recapture when any shape changes; never replay a stale graph."
-                if let Some((vid, seeded)) = self
-                    .cap()
+                let warm = self.cap();
+                if let Some(&vid) = warm
                     .capture_warm_seeded
                     .iter()
-                    .find(|(vid, seeded)| resolved.get(vid) != Some(*seeded))
-                    .map(|(vid, seeded)| (*vid, seeded.clone()))
+                    .find(|&vid| resolved.get(vid) != warm.capture_warm_shapes.get(vid))
                 {
+                    let seeded = &warm.capture_warm_shapes[&vid];
                     let current = resolved.get(&vid).cloned();
                     let reason = format!(
                         "warm decode shape seed for value#{} ({seeded:?}) diverged from the \
@@ -1707,7 +1697,7 @@ impl Executor {
         // data-dependent JIT tail) back to the persistent working buffer so the
         // next replay step can take it in place — retaining every invariant
         // `Vec`'s allocation — rather than allocating a fresh map/`Vec`s per
-        // token. Only on the memo-eligible CPU decode path; otherwise the buffer
+        // token. Only on the memo-eligible eager path; otherwise the buffer
         // stays untouched (and empty).
         if decode_memo_eligible {
             self.decode_memo_resolved = std::mem::take(resolved);
