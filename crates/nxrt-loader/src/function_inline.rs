@@ -56,6 +56,7 @@
 //! Matching is exact on the full `(domain, name, overload)` triple, so an
 //! overload set is disambiguated by the node's `overload` field.
 
+use crate::limits::TensorVisitor;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
