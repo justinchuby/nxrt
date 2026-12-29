@@ -251,16 +251,33 @@ fn tensor_fallback_keeps_all_full_pages_across_32k() -> anyhow::Result<()> {
         let x = (i + 1) as f32;
         let out = step(&mut s, &state, x)?;
         let next = out.state("next")?;
-        assert_eq!(meter.snapshot().allocations - allocated, 1);
+        assert_eq!(
+            meter.snapshot().allocations - allocated,
+            u64::from(prefix.is_multiple_of(PAGE))
+        );
+        assert_eq!(meter.page_traffic().cow_pages, 0);
         assert_eq!(
             store.live_page_counts()?,
-            (prefix.div_ceil(PAGE) + 1, prefix / PAGE)
+            ((prefix + 1).div_ceil(PAGE), prefix.div_ceil(PAGE))
         );
         assert_eq!(state.history()?.length, prefix);
         assert_eq!(next.history()?.length, prefix + 1);
         let [k, v] = next.export()?;
         assert_eq!(&k.to_vec_f32()[prefix * 2..], &[x, 1.]);
         assert_eq!(&v.to_vec_f32()[prefix * 2..], &[x, 2. * x]);
+        if !prefix.is_multiple_of(PAGE) {
+            // The same row is now occupied. Keep the complete pages and
+            // rebuild the conflicting tail from the projected tensors.
+            let sibling = step(&mut s, &state, -x)?;
+            let [sk, sv] = sibling.state("next")?.export()?;
+            assert_eq!(&sk.to_vec_f32()[prefix * 2..], &[-x, 1.]);
+            assert_eq!(&sv.to_vec_f32()[prefix * 2..], &[-x, -2. * x]);
+            assert_eq!(meter.snapshot().allocations - allocated, 1);
+            assert_eq!(meter.page_traffic().cow_pages, 0);
+            for (actual, pinned) in next.export()?.iter().zip([k, v]) {
+                assert_eq!(actual.as_bytes(), pinned.as_bytes());
+            }
+        }
         state = next.clone();
     }
     drop(state);

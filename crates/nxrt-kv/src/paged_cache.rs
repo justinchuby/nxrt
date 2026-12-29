@@ -375,6 +375,33 @@ impl PagedKvCache {
         self.reserve_token(seq, false)
     }
 
+    /// Rows a fork at the current length can append to the existing tail
+    /// using [Self::begin_row_append]. Advisory only. Recheck under the
+    /// write loan because another branch may have advanced or retired.
+    pub fn row_tail_capacity(&self, seq: SequenceId) -> Result<usize, KvError> {
+        let prefix = self.prefix_pages(seq, self.len(seq)?)?;
+        let size = self.page_table.page_size;
+        let offset = prefix.len % size;
+        if offset == 0 {
+            return Ok(0);
+        }
+        let id = prefix.pages[prefix.len / size];
+        let page = self
+            .page_table
+            .pages
+            .get(&id)
+            .ok_or(KvError::PageNotFound(id))?;
+        Ok(if Self::can_write_in_place(page, Some(offset)) {
+            size - offset
+        } else {
+            0
+        })
+    }
+
+    fn can_write_in_place(page: &crate::page_table::Page, append_offset: Option<usize>) -> bool {
+        page.ref_count == 1 || append_offset == Some(page.filled)
+    }
+
     /// Append for an owner whose readers observe only logical sequence rows.
     /// The first writer may fill unused space beyond every shared prefix.
     /// Every reader must respect its own length, including after a dropped
@@ -800,7 +827,7 @@ impl PagedKvCache {
                 .pages
                 .get(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
-            if page.ref_count == 1 || append_offset == Some(page.filled) {
+            if Self::can_write_in_place(page, append_offset) {
                 self.page_table.promote_to_hot(page_id)?;
                 return Ok(page_id);
             }
@@ -1659,6 +1686,7 @@ mod tests {
         let seed = cache.materialize_sequence(parent)?;
         let child = cache.fork(parent, 1)?;
         let sibling = cache.fork(parent, 1)?;
+        assert_eq!(cache.row_tail_capacity(parent)?, 3);
         let mut partial = cache.begin_row_append(child)?;
         partial.append_layer(borrowed_layers(&other).remove(0))?;
         assert!(partial.finish().is_err());
@@ -1675,6 +1703,8 @@ mod tests {
         assert_eq!(cache.page_table.live_page_counts(), (1, 1));
         assert_eq!(meter.page_traffic().cow_bytes, 0);
         assert!(cache.head_token_row(parent, 0, KvKind::Key, 0, 1).is_err());
+        assert_eq!(cache.row_tail_capacity(parent)?, 0);
+        assert_eq!(cache.row_tail_capacity(child)?, 1);
         let advanced = cache.materialize_sequence(child)?;
         append(&mut cache, sibling, &other)?;
         let branch = cache.fork(sibling, 2)?;

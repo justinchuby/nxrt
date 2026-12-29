@@ -481,22 +481,44 @@ impl<'a> ProjectedKv<'a> {
     /// of every batch, head and component match the source exactly.
     /// Zero permits reuse of empty capacity only. Write the whole result.
     pub fn verified_prefix(self, rows: usize) -> Result<Option<(KvHistory, &'a [Tensor; 2])>> {
-        if rows == 0 {
-            return Ok(Some((self.history, self.pair)));
+        Ok(self
+            .verified_prefix_or(rows, rows)?
+            .map(|(_, h, pair)| (h, pair)))
+    }
+
+    /// Verify two possible cuts in one pass over each K/V lane. Prefer the
+    /// longer cut, retaining the shorter one if only the extra rows differ.
+    /// A mismatch within the required rows declines prefix sharing entirely.
+    pub fn verified_prefix_or(
+        self,
+        preferred: usize,
+        required: usize,
+    ) -> Result<Option<(usize, KvHistory, &'a [Tensor; 2])>> {
+        if required > preferred || preferred > self.prior[0].shape[2] {
+            return Ok(None);
         }
+        let mut matched = preferred;
         for (old, new) in self.prior.iter().zip(self.pair) {
-            if rows > old.shape[2] || old.shape.contains(&0) {
+            if matched == 0 {
+                break;
+            }
+            if matched > old.shape[2] || old.shape.contains(&0) {
                 return Ok(None);
             }
             let stride = old.shape[3] * size_of::<f32>();
             let before = old.try_as_host_bytes()?.chunks_exact(old.shape[2] * stride);
             let after = new.try_as_host_bytes()?.chunks_exact(new.shape[2] * stride);
-            let bytes = rows * stride;
-            if !before.zip(after).all(|(a, b)| a[..bytes] == b[..bytes]) {
-                return Ok(None);
+            let end = required * stride;
+            for (a, b) in before.zip(after) {
+                if a[..end] != b[..end] {
+                    return Ok(None);
+                }
+                if matched > required && a[end..matched * stride] != b[end..matched * stride] {
+                    matched = required;
+                }
             }
         }
-        Ok(Some((self.history, self.pair)))
+        Ok(Some((matched, self.history, self.pair)))
     }
 }
 
@@ -1275,6 +1297,23 @@ mod tests {
             assert!(request().verified_prefix(1)?.is_some());
             assert_eq!(request().verified_prefix(2)?.is_some(), changed.is_none());
             assert!(request().verified_prefix(3)?.is_none());
+            let expected = if changed.is_some() { 1 } else { 2 };
+            assert_eq!(request().verified_prefix_or(2, 1)?.unwrap().0, expected);
+            assert_eq!(
+                request().verified_prefix_or(2, 0)?.unwrap().0,
+                if changed.is_some() { 0 } else { 2 }
+            );
+            assert!(request().verified_prefix_or(1, 2)?.is_none());
+            assert!(request().verified_prefix_or(3, 1)?.is_none());
+            // A mismatch in the optional K tail must not skip the V prefix.
+            let mut changed_v = pair;
+            changed_v[1] = Tensor::zeros(DataType::Float32, vec![2, 2, 3, 2])?;
+            let changed = ProjectedKv {
+                prior: &prior,
+                history,
+                pair: &changed_v,
+            };
+            assert!(changed.verified_prefix_or(2, 1)?.is_none());
         }
         Ok(())
     }

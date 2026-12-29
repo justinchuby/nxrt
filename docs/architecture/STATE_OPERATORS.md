@@ -1283,10 +1283,11 @@ caller export still returns an independent writable copy.
 
 Before any history export, `StoredKv::check_projected_growth` can reject a
 retained tensor successor that must grow. The default allows the attempt.
-For example, both a verified extension and a full import need at least one
-private page. If no hot page is free and the pool's own grant plus one
-growth page exceeds its tier ceiling, the paged store rejects the call
-before dispatch. The check leaves other holders and reclaim callbacks alone.
+For a paged store, growth that fits in the unoccupied tail can proceed
+even when there are no free pages. Growth past that boundary or into a
+pinned row needs a private page. If no hot page is free and the pool's
+own grant plus one growth page exceeds its tier ceiling, the store
+rejects that call before dispatch. The check leaves other holders and reclaim callbacks alone.
 A free page, an unknown ceiling or pressure from another holder leaves the
 decision to actual allocation. This check grants no capacity. The import
 still validates the result, reserves storage and can fail atomically.
@@ -1298,9 +1299,19 @@ source snapshot. Its `verified_prefix` compares the original Host feed
 and the returned K and V bit for bit across all heads and lanes, using
 each tensor's own stride. Only stores with exact export qualify.
 
-The paged store forks at the last complete page and writes the rest
-from the result, including any previous partial page. The contiguous
-store verifies the entire old length and takes an exclusive write loan.
+The paged store calls `verified_prefix_or(old_length, complete_rows)`.
+Each lane must match through the last complete page. The remaining
+rows can also be reused if every lane matches through the old length.
+A changed K tail still requires checking the complete V prefix. A
+difference in any required row sends the whole result to ordinary import.
+
+Under the exclusive write loan the store rechecks `row_tail_capacity`.
+Another writer can take the space between export and publication.
+If the tail changed or is occupied, fork at the last complete page and
+write the remaining rows from the result. Otherwise fork at the old
+length and write only the new rows. A zero cut uses ordinary import.
+
+The contiguous store verifies the entire old length and takes an exclusive write loan.
 If no pin extends past that length, copy just the suffix of each head
 and pin the new length before unlocking. An empty parent needs no comparison
 and receives the whole result. A longer pinned sibling, a busy bank or a
@@ -1441,8 +1452,8 @@ the source and new fork are the only references to that page.
 
 Keep `begin_token` for pools with whole-page snapshots, device replicas
 or consumers that inspect padding. They need stable physical contents.
-Indexed rewrites still detach shared pages. Tensor fallback verifies
-complete pages and rebuilds a partial tail from the projected result.
+Indexed rewrites still detach shared pages. Tensor fallback can also
+extend a shared tail after verifying all its visible rows bit for bit.
 See [branch budgeting](../genai/WORKFLOW_CHECKPOINTS.md#budget-for-concurrent-branches).
 
 The [handoff and pressure tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)

@@ -829,10 +829,10 @@ fn projected_contiguous_append_protects_every_pinned_tail() -> anyhow::Result<()
 }
 
 #[test]
-fn projected_chunks_keep_full_pages_and_rebuild_only_the_tail() -> anyhow::Result<()> {
+fn projected_chunks_reuse_verified_rows_and_retry_after_pressure() -> anyhow::Result<()> {
     for rows in [2, 3] {
         // Two rows per page. With the original pinned, only one more page
-        // fits. A full reimport would need two, even on the successful retry.
+        // fits. A full reimport would need at least two even on retry.
         let store = limited_pool(rows, nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3))?;
         let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
         let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
@@ -845,14 +845,17 @@ fn projected_chunks_keep_full_pages_and_rebuild_only_the_tail() -> anyhow::Resul
             .clone();
         let before = prefix.export()?;
         let dense = reference.initial("kv_tensor_0", before.clone())?;
-        let error = chunk(&mut projected, &prefix, 5 - rows, 20.)
+        let base = rows.div_ceil(2);
+        // Cross the last available boundary, including after a private
+        // candidate has filled the parent's spare row.
+        let error = chunk(&mut projected, &prefix, (base + 1) * 2 + 1 - rows, 20.)
             .err()
             .expect("private tail ran out of pages");
         assert!(format!("{error:#}").contains("page"), "{error:#}");
-        assert_eq!(store.live_page_counts()?, (rows - 1, 0));
-        let next = chunk(&mut projected, &prefix, 4 - rows, 10.)?;
-        let expected = chunk(&mut reference, &dense, 4 - rows, 10.)?;
-        assert_eq!(store.live_page_counts()?, (rows, 1));
+        assert_eq!(store.live_page_counts()?, (base, 0));
+        let next = chunk(&mut projected, &prefix, 2, 10.)?;
+        let expected = chunk(&mut reference, &dense, 2, 10.)?;
+        assert_eq!(store.live_page_counts()?, (base + 1, base));
         assert_eq!(
             next.tensor("y")?.to_vec_f32(),
             expected.tensor("y")?.to_vec_f32()
@@ -868,9 +871,13 @@ fn projected_chunks_keep_full_pages_and_rebuild_only_the_tail() -> anyhow::Resul
         for (a, b) in prefix.export()?.iter().zip(before) {
             assert_eq!(a.as_bytes(), b.as_bytes());
         }
-        drop(prefix);
-        assert_eq!(store.live_page_counts()?, (2, 0));
+        // The live successor exhausted the pool and filled any spare row.
+        // Retire it and retry the exact same input.
+        assert!(chunk(&mut projected, &prefix, 1, 30.).is_err());
         drop(next);
+        let retry = chunk(&mut projected, &prefix, 1, 30.)?;
+        assert_eq!(store.live_page_counts()?, ((rows + 1).div_ceil(2), base));
+        drop((prefix, retry));
         assert_eq!(store.live_page_counts()?, (0, 0));
     }
     Ok(())
@@ -1008,9 +1015,48 @@ fn bounded_pages(
 }
 
 #[test]
+fn projected_tail_rechecks_occupied_rows_before_export() -> anyhow::Result<()> {
+    let store = one_page()?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut projected = session(native::reload()?.0, tensor, &owner)?;
+    let mut direct = session(native::reload()?.0, cpu()?, &owner)?;
+    let empty = direct.empty("kv_tensor_0")?;
+    let first = step(&mut direct, &empty, 2.)?;
+    let parent = first.state("next")?;
+    let child = step(&mut projected, parent, 9.)?;
+    assert!(projected.has_tensor_projection());
+    assert_eq!(store.live_page_counts()?, (1, 1));
+    // A staging allocator too small for even one field would fail export.
+    // The pool should refuse first because the longer child pins row two.
+    let (tiny, _, _memory) = staging_allocator(1)?;
+    let (normal, _, _normal_memory) = staging_allocator(1024)?;
+    projected.set_state_allocator(tiny);
+    let err = step(&mut projected, parent, 1.)
+        .err()
+        .expect("occupied row");
+    assert!(format!("{err:#}").contains("release a page"), "{err:#}");
+    assert_eq!(
+        child.state("next")?.export()?[1].to_vec_f32(),
+        [2., 4., 9., 18.]
+    );
+    assert_eq!(parent.export()?[1].to_vec_f32(), [2., 4.]);
+    drop(child);
+    projected.set_state_allocator(normal);
+    let retry = step(&mut projected, parent, 1.)?;
+    assert_eq!(
+        retry.state("next")?.export()?[1].to_vec_f32(),
+        [2., 4., 1., 2.]
+    );
+    drop((first, retry));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
 fn impossible_projection_never_exports_the_history() -> anyhow::Result<()> {
     let counts = Arc::new(StoreCounts::default());
-    let owner = KvOwner::with_store(8.try_into()?, counts.observe(one_page()?));
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(one_row_pool()?));
     let providers = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
     let mut s = session(native::reload()?.0, providers, &owner)?;
     let empty = s.empty("kv_tensor_0")?;
