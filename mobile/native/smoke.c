@@ -46,6 +46,20 @@ int main(int argc, char **argv) {
     nxrt_release_status(status);
 
     TRY(nxrt_create_session(argv[1], &session));
+    NxrtPort port;
+    size_t count;
+    for (int side = 0; side <= 1; side++) {
+        TRY(nxrt_session_port_count(session, side, &count));
+        if (count != 1) goto cleanup;
+        TRY(nxrt_session_port(session, side, 0, &port, NULL, 0));
+        if (port.name_len != 1 || port.name[0] != (side ? 'Y' : 'X') ||
+            port.data_type != onnx_float || port.rank != 2) goto cleanup;
+        status = nxrt_session_port(session, side, 0, &port, dims, 1);
+        if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;
+        nxrt_release_status(status);
+        TRY(nxrt_session_port(session, side, 0, &port, dims, 2));
+        if (memcmp(shape, dims, sizeof(shape)) != 0) goto cleanup;
+    }
     TRY(nxrt_create_tensor(x, sizeof(x), shape, 2, onnx_float, &input));
     const NxrtValue *values[] = {input};
     memset(x, 0, sizeof(x)); /* Inputs must outlive the source buffer. */

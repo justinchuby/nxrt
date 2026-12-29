@@ -33,6 +33,17 @@ private fun String.utf8(field: String): ByteArray {
     return encodeToByteArray(throwOnInvalidSequence = true)
 }
 
+/** Prepared graph facts. dtype is the ONNX tensor type or 0 if unknown.
+ * A null shape denotes unknown rank or a non-tensor. An empty list denotes a scalar.
+ * Equal negative extents denote one symbol within this session. Bind concrete values before run.
+ */
+class ModelPort internal constructor(utf8: ByteArray, val dtype: Int, dimensions: LongArray?) {
+    val name = utf8.decodeToString()
+    val shape = dimensions?.toList()
+}
+
+data class ModelSignature(val inputs: List<ModelPort>, val outputs: List<ModelPort>)
+
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
 class Session private constructor(path: String) : Closeable {
     private val owner = Thread.currentThread()
@@ -46,6 +57,13 @@ class Session private constructor(path: String) : Closeable {
         check(Thread.currentThread() === owner) {
             "Run and close this session on its original worker thread ${owner.name}"
         }
+    }
+
+    /** Copies names and shapes. No inference is performed. */
+    fun signature(): ModelSignature {
+        checkOwner()
+        check(handle != 0L) { "Session is closed. Open a new session before inspecting ports." }
+        return ModelSignature(Native.ports(handle, false).toList(), Native.ports(handle, true).toList())
     }
 
     /** Synchronous. Do not mutate input arrays during the call. Output tensors own their bytes. */
@@ -76,6 +94,7 @@ private object Native {
     init { System.loadLibrary("nxrt_jni") }
 
     external fun open(path: ByteArray): Long
+    external fun ports(session: Long, output: Boolean): Array<ModelPort>
     external fun run(
         session: Long,
         names: Array<ByteArray>,

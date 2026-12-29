@@ -36,6 +36,7 @@ use std::ptr;
 
 #[cfg(feature = "hub")]
 pub mod hub;
+pub mod ports;
 
 use nxrt_session::{InferenceSession, SessionBuilder, SessionError, Tensor};
 

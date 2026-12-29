@@ -16,6 +16,7 @@ fun smoke(path: String) {
     failure<IllegalArgumentException>("NUL") { Session.open("$path\u0000") }
     failure<NxrtException>("missing") { Session.open("$path.missing") }
     val session = Session.open(path)
+    val signature = session.signature()
     val input = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
     val feeds = mapOf("X" to input)
     val fetches = listOf("Y")
@@ -35,6 +36,9 @@ fun smoke(path: String) {
     }
     session.close()
     failure<IllegalStateException>("closed") { session.run(feeds, fetches) }
+    failure<IllegalStateException>("closed") { session.signature() }
+    check(signature.inputs.single().name == "X" && signature.inputs.single().shape == listOf(1L, 4L))
+    check(signature.outputs.single().name == "Y" && signature.outputs.single().dtype == 1)
     check(result.shape.contentEquals(input.shape))
     check(result.toFloatArray().contentEquals(floatArrayOf(0f, 0f, 2f, 3f)))
 }
