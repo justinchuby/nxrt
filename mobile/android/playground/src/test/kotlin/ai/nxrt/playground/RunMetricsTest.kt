@@ -4,7 +4,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class RunMemoryTest {
+class RunMetricsTest {
+    @Test fun warmSeriesExcludesFirstAndUsesNearestRank() {
+        val short = WarmLatency(listOf(Long.MAX_VALUE, 4, 2, 3, 1))
+        assertEquals(4, short.count)
+        assertEquals(2.5, short.medianNanoseconds, 0.0)
+        assertEquals(kotlin.math.sqrt(1.25), short.populationStdDevNanoseconds, 1e-12)
+        assertTrue(!short.json().has("p95Nanoseconds"))
+        val long = WarmLatency(listOf(Long.MAX_VALUE) + (50L downTo 1L))
+        assertEquals(25.5, long.medianNanoseconds, 0.0)
+        assertEquals(48L, long.json().getLong("p95Nanoseconds"))
+    }
+
     @Test fun parsesOnlyValidKiBCounters() {
         assertEquals(ProcessMemory(1024, 8192), ProcessMemory.parse(sequenceOf(
             "Name: private", "VmHWM:\t 8 kB", "VmRSS: 1 kB"

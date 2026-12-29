@@ -371,6 +371,12 @@ class PlaygroundTest {
         ui.onNodeWithText("Process lifetime peak RSS", substring = true).assertExists()
         ui.onNodeWithText("Largest post-run RSS", substring = true).assertExists()
         ui.onNodeWithText("Largest post-run RSS · unavailable", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("Warm 4 (ms)", substring = true).assertExists()
+        click("Measure 51 runs")
+        ui.waitUntil(20_000) {
+            ui.onAllNodesWithText("Warm 50 (ms)", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("p95", substring = true).assertExists()
         click("Library (2)")
         ui.onNodeWithText("relu.onnx.textproto ·", substring = true).performClick()
         ui.onNodeWithText("Share diagnostics").assertDoesNotExist()

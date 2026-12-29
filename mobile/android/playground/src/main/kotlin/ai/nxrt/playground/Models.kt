@@ -40,7 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-private enum class Inspection { Source, Placement, Run, Measure }
+private enum class Inspection { Source, Placement, Run, Measure, Extended }
 
 private val devicePolicies = listOf(
     "Automatic" to PlacementPolicy.Automatic,
@@ -256,8 +256,10 @@ private class HostConditions(context: Context, host: ai.nxrt.HostAdmission) {
 
 private class Measurement(val session: SessionDiagnostics, val samples: List<Long>,
                           val before: HostConditions, val after: HostConditions, val memory: RunMemory) {
+    private val warm = WarmLatency(samples)
+
     fun json() = JSONObject().apply {
-        put("schema", "nxrt.mobile.run.v3")
+        put("schema", "nxrt.mobile.run.v4")
         put("platform", "Android")
         put("memory", memory.json())
         put("before", before.json())
@@ -265,6 +267,7 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
         put("osVersion", Build.VERSION.RELEASE)
         put("runtime", Session.runtimeVersion)
         put("samplesNanoseconds", JSONArray(samples))
+        put("warm", warm.json())
         put("session", JSONObject().apply {
             put("device", session.device)
             put("mixedPlacement", session.mixedPlacement)
@@ -281,7 +284,8 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
     }.toString()
 
     fun summary(): String {
-        fun ms(ns: Long) = "%.3f".format(ns / 1e6)
+        fun ms(ns: Number) = "%.3f".format(ns.toDouble() / 1e6)
+        val tail = warm.p95Nanoseconds?.let { " · p95 ${ms(it)}" }.orEmpty()
         val device = if (session.mixedPlacement) "mixed" else session.device
         val route = device + if (session.fallback) " · fallback" else ""
         val activation = session.plannedActivationBytes?.let { "$it bytes" } ?: "unavailable"
@@ -289,7 +293,7 @@ private class Measurement(val session: SessionDiagnostics, val samples: List<Lon
             $route · ${session.successfulRuns} runs
             Load ${ms(session.loadNanoseconds)} ms
             First ${ms(samples.first())} ms
-            Next four (ms) ${samples.drop(1).joinToString { ms(it) }}
+            Warm ${warm.count} (ms) · median ${ms(warm.medianNanoseconds)} · SD ${ms(warm.populationStdDevNanoseconds)}$tail
             Kernel hits ${session.cacheHits} · misses ${session.cacheMisses} · prebound ${session.prebindHits}
             Activation plan $activation
             Before · ${before.summary()}
@@ -395,7 +399,12 @@ internal fun Models(lifecycle: Lifecycle) {
     }
 
     fun inspect(mode: Inspection) = start {
-        val measure = mode == Inspection.Measure
+        val count = when (mode) {
+            Inspection.Measure -> 5
+            Inspection.Extended -> 51
+            else -> 1
+        }
+        val measure = count > 1
         val slot = checkNotNull(selectedEntry)
         if (mode == Inspection.Source) {
             val source = withContext(Dispatchers.IO) { Session.inspect(slot.open().absolutePath, limit) }
@@ -414,7 +423,7 @@ internal fun Models(lifecycle: Lifecycle) {
             Session.open(path, diagnostics = measure, maxLoadBytes = limit, placement = placement, admission = host).use { session ->
                 ensureActive()
                 val loaded = if (measure) ProcessMemory.read() else null
-                val memorySamples = if (measure) ArrayList<ProcessMemory>(5) else null
+                val memorySamples = if (measure) ArrayList<ProcessMemory>(count) else null
                 val evidence = session.preparationReport()
                 if (mode == Inspection.Placement) {
                     return@use Pair(evidence.summary, null)
@@ -425,7 +434,6 @@ internal fun Models(lifecycle: Lifecycle) {
                 val samples = mutableListOf<Long>()
                 var last: SessionDiagnostics? = null
                 var text: String? = null
-                val count = if (measure) 5 else 1
                 repeat(count) { index ->
                     ensureActive()
                     val outputs = session.run(tensors, names)
@@ -584,6 +592,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 OutlinedButton({ inspect(Inspection.Placement) }, enabled = ready) { Text("Check placement") }
                 Button({ inspect(Inspection.Run) }, enabled = ready) { Text("Run locally") }
                 OutlinedButton({ inspect(Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
+                OutlinedButton({ inspect(Inspection.Extended) }, enabled = ready) { Text("Measure 51 runs") }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)

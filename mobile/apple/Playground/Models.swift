@@ -237,11 +237,12 @@ private struct HostConditions: Encodable {
 }
 
 private struct Measurement: Encodable {
-  let schema = "nxrt.mobile.run.v3"
+  let schema = "nxrt.mobile.run.v4"
   let platform = "iOS"
   let osVersion: String
   let runtime: String
   let samplesNanoseconds: [Int64]
+  let warm: WarmLatency
   let session: SessionDiagnostics
   let before, after: HostConditions
   let memory: RunMemory
@@ -250,13 +251,14 @@ private struct Measurement: Encodable {
     func ms(_ ns: Int64) -> String { String(format: "%.3f", Double(ns) / 1e6) }
     let placement = session.mixedPlacement ? "mixed" : session.device
     let route = placement + (session.fallback ? " · fallback" : "")
-    let warm = samplesNanoseconds.dropFirst().map(ms).joined(separator: ", ")
+    func decimal(_ ns: Double) -> String { String(format: "%.3f", ns / 1e6) }
+    let tail = warm.p95Nanoseconds.map { " · p95 \(ms($0))" } ?? ""
     let activation = session.plannedActivationBytes.map { "\($0) bytes" } ?? "unavailable"
     return """
     \(route) · \(session.successfulRuns) runs
     Load \(ms(session.loadNanoseconds)) ms
     First \(ms(samplesNanoseconds[0])) ms
-    Next four (ms) \(warm)
+    Warm \(warm.count) (ms) · median \(decimal(warm.medianNanoseconds)) · SD \(decimal(warm.populationStdDevNanoseconds))\(tail)
     Kernel hits \(session.cacheHits) · misses \(session.cacheMisses) · prebound \(session.prebindHits)
     Activation plan \(activation)
     \(memory.summary)
@@ -715,6 +717,8 @@ struct Models: View {
           .disabled(missing)
         Button("Measure 5 runs") { start { try await inspect(.measure) } }
           .disabled(missing)
+        Button("Measure 51 runs") { start { try await inspect(.extended) } }
+          .disabled(missing)
         if let result { Text(result).textSelection(.enabled).accessibilityIdentifier("modelResult") }
       }
       if let report {
@@ -730,10 +734,11 @@ struct Models: View {
     }
   }
 
-  private enum Inspection { case source, placement, run, measure }
+  private enum Inspection { case source, placement, run, measure, extended }
 
   private func inspect(_ mode: Inspection) async throws {
-    let measure = mode == .measure
+    let count = mode == .extended ? 51 : (mode == .measure ? 5 : 1)
+    let measure = count > 1
     guard let selected else { throw LabError("Select a saved model.") }
     let path = try await selected.open()
     if mode == .source {
@@ -761,7 +766,8 @@ struct Models: View {
       var outputs: [String: Tensor] = [:]
       var samples: [Int64] = []
       var last: SessionDiagnostics?
-      for _ in 0..<(measure ? 5 : 1) {
+      for _ in 0..<count {
+        try Task.checkCancellation()
         outputs.removeAll()
         outputs = try await session.run(inputs, outputs: names)
         if measure {
@@ -783,7 +789,7 @@ struct Models: View {
       }.joined(separator: "\n")
       if let last, let before, let baseline, let loaded {
         report = try Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
-                                 samplesNanoseconds: samples, session: last,
+                                 samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,
                                  before: before, after: HostConditions(admission),
                                  memory: RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: memorySamples))
       }
