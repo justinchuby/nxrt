@@ -189,17 +189,38 @@ fn implicit_batch(g: &Graph, id: ValueId, shape: &[usize]) -> bool {
             })
 }
 
-// Keep all five axes for permutation checks and ABI metadata. A dense
-// view may merge adjacent axes on its surface only at the output boundary
-// or just before a terminal permutation that reads the logical extents.
+// Combine leading batch axes and stack frames along height. These are
+// contiguous views only. The runtime still checks the full logical shape.
+fn dense_video_shape(shape: &[usize]) -> Option<[usize; 4]> {
+    let [batch @ .., channels, d, h, w] = shape else {
+        return None;
+    };
+    let extent = |axes: &[usize]| nxrt_ir::checked_numel(axes).filter(|&v| v <= i32::MAX as usize);
+    Some([extent(batch)?, *channels, extent(&[*d, *h])?, *w])
+}
+
+// Keep logical axes for permutation checks and ABI metadata. Only merge
+// axes across dense views or consumers that understand the packed layout.
 fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
     if logical.len() == 3 && producer(g, id, "Cast").is_ok() {
         return lower::constant_shape(g, id, logical);
     }
+    if logical.len() >= 5
+        && producer(g, id, "Reshape").is_ok()
+        && ((logical.len() > 5 && terminal(g, id))
+            || (logical.len() == 5
+                && !g.value(id).is_graph_output()
+                && g.uses(id)
+                    .iter()
+                    .all(|&(user, slot)| slot == 0 && g.node(user).op_type == "Conv")))
+        && let Some(shape) = dense_video_shape(&logical)
+    {
+        return shape.to_vec();
+    }
     if implicit_batch(g, id, &logical) {
         return logical[1..].to_vec();
     }
-    if let [b, c, d, h, w] = logical[..]
+    if logical.len() == 5
         && let Some(producer) = g.value(id).producer()
         && matches!(g.node(producer).op_type.as_str(), "Transpose" | "Reshape")
         && (terminal(g, id)
@@ -209,9 +230,9 @@ fn surface_shape(g: &Graph, id: ValueId, logical: Vec<usize>) -> Vec<usize> {
                     && n.op_type == "Transpose"
                     && n.output_values().all(|out| terminal(g, out))
             }))
-        && let Some(rows) = d.checked_mul(h).filter(|&n| n <= i32::MAX as usize)
+        && let Some(shape) = dense_video_shape(&logical)
     {
-        return vec![b, c, rows, w];
+        return shape.to_vec();
     }
     logical
 }
@@ -1573,24 +1594,29 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
             [a, b] => c.b.placeholder([a, b], Float32)?,
             [a, b, d] => c.b.placeholder([a, b, d], Float32)?,
             [a, b, d, e] => c.b.placeholder([a, b, d, e], Float32)?,
-            // Merge depth and height in the physical surface only when
-            // every consumer first restores a dense view or performs a
-            // validated block permutation. Keep logical feed checks intact.
-            [n, channels, d, h, w]
-                if !g.value(id).is_graph_output()
+            // Higher ranks require dense views. Only rank-five feeds also
+            // support the validated video patch and block permutations.
+            ref shape
+                if shape.len() >= 5
+                    && !g.value(id).is_graph_output()
                     && g.uses(id).into_iter().all(|(consumer, slot)| {
                         let op = g.node(consumer);
                         slot == 0
                             && (op.op_type == "Reshape"
-                                || (matches!(op.op_type.as_str(), "Transpose" | "Conv" | "Pad")
+                                || (shape.len() == 5
+                                    && matches!(op.op_type.as_str(), "Transpose" | "Conv" | "Pad")
                                     && op.output_values().all(|v| !live.contains(&v))))
                     }) =>
             {
-                c.b.placeholder([n, channels, d * h, w], Float32)?
+                c.b.placeholder(
+                    dense_video_shape(shape).ok_or("dense input view exceeds MIL extent")?,
+                    Float32,
+                )?
             }
             _ => {
                 return Err(
-                    "expected scalar or rank 1..4 FP32 input or a rank-five layout view".into(),
+                    "expected scalar or rank 1..4 FP32 input or a supported dense layout view"
+                        .into(),
                 );
             }
         };

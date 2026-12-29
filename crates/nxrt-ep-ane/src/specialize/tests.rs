@@ -5501,6 +5501,52 @@ fn video_patch_graph(kt: usize, frames_first: bool) -> Graph {
     g
 }
 
+fn reference_patches() -> Graph {
+    let mut g = video_patch_graph(2, false);
+    let x = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4, 4, 6]));
+    let conv = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Conv")
+        .unwrap()
+        .id();
+    g.set_inputs(vec![x]);
+    let shape = weight(&mut g, DataType::Int64, &[5], &[2i64, 3, 4, 4, 6]);
+    let packed = op(&mut g, "Reshape", &[x, shape], &[2, 3, 4, 4, 6], &[]);
+    g.replace_input(conv, 0, Some(packed));
+    let patches = g.outputs()[0];
+    let shape = weight(&mut g, DataType::Int64, &[6], &[1i64, 2, 3, 2, 2, 3]);
+    let y = op(
+        &mut g,
+        "Reshape",
+        &[patches, shape],
+        &[1, 2, 3, 2, 2, 3],
+        &[],
+    );
+    g.set_outputs(vec![y]);
+    g
+}
+
+#[test]
+fn dense_patch_views_keep_the_logical_output_shape() {
+    let g = reference_patches();
+    let p = plan(&g).unwrap();
+    assert_eq!(p.output_shapes, [vec![1, 2, 3, 2, 2, 3]]);
+    assert_eq!(p.outputs[0].shape(), [2, 3, 4, 3]);
+    assert_eq!(p.inputs.keys().next().unwrap().shape(), [2, 3, 16, 6]);
+    assert!(dense_video_shape(&[1, 2, 3, i32::MAX as usize, 2, 1]).is_none());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_video_patch_reference_views_preserve_flat_order() {
+    let data: Vec<_> = (0..2 * 3 * 4 * 4 * 6).map(|i| i as f32).collect();
+    assert_eq!(
+        run_native(reference_patches(), &[&data]),
+        run_native(video_patch_graph(2, false), &[&data])
+    );
+}
+
 fn padded_patch(mode: &str, pads: &[i64]) -> Graph {
     let mut g = video_patch_graph(2, false);
     let padded = g.inputs()[0];
