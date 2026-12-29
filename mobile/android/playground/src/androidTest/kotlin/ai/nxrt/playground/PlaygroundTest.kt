@@ -223,6 +223,53 @@ class PlaygroundTest {
         waitForText("Download TinyStories")
     }
 
+    @Test fun streamSpeech() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Download NeMo").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText("Download NeMo").performScrollTo().performClick()
+        waitForText("Stream sample", 90000)
+        if (InstrumentationRegistry.getArguments().getString("microphoneDenied") == "true") {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            check(context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_DENIED)
+            ui.onNodeWithText("Start microphone").performScrollTo().performClick()
+            ui.waitUntil(10000) {
+                ui.onAllNodesWithText("Microphone access denied.", substring = true)
+                    .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            ui.onNodeWithText("Choose WAV").assertIsEnabled()
+        }
+        fun play() {
+            val button = hasText("Stream sample") and isEnabled()
+            ui.waitUntil(10000) { ui.onAllNodes(button).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNode(button).performScrollTo().performClick()
+            ui.waitUntil(20000) {
+                ui.onAllNodesWithText("Draft · 1 s", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithText("Draft · 1 s · ", substring = true).assertExists()
+            ui.onNodeWithText("Delete from Models").assertIsNotEnabled()
+        }
+        play()
+        ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.STARTED)
+        ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        waitForText("Stream sample")
+        ui.onNodeWithText("Draft · ", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("Final · ", substring = true).assertDoesNotExist()
+        play()
+        ui.onNodeWithText("Finish utterance").performScrollTo().performClick()
+        ui.waitUntil(10000) { ui.onAllNodesWithText("Final · ", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        play()
+        waitForText("Final · 2040 ms", 30000)
+        ui.onNodeWithText("where is my brother now").assertExists()
+        ui.onNodeWithText("Draft · ", substring = true).assertDoesNotExist()
+        transcribeAndRemove()
+    }
+
     @Test fun speech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()
