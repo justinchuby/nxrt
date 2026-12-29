@@ -2138,6 +2138,15 @@ invocation counter only increases. A replacement receives a new ID even
 when it occupies the same logical position. No rewind publishes a version
 or releases the writer.
 
+The [original committed bundle](../STATEFUL_INFERENCE.md#replace-all-private-calls)
+is always pinned by the ticket. It has no invocation ID or output. To
+reject every call, release all outcomes, displaced pins and the private
+tip. Restore the ticket's complete slot map, including slots changed only
+by the first call. This needs no prefix fork or replay. A correction
+consumes the next invocation ID. Alternatively, `publish_base_with`
+commits just the caller checkpoint at a fresh epoch. Both operations
+remain subject to cancellation of the same reservation.
+
 `limit_snapshots(n)` bounds the additional displaced versions.
 `retained_snapshots()` counts these pins. With only a rolling tip,
 a recurrent writer can run with zero extra pins. With an earlier choice,

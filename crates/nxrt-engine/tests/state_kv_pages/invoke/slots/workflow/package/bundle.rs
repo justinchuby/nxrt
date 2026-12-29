@@ -1536,3 +1536,63 @@ fn rewind_and_continue_keeps_paged_kv_recurrence_and_rng_on_one_writer() -> anyh
     assert_eq!(head.version()?.epoch(), base.version().epoch() + 1);
     Ok(())
 }
+
+#[test]
+fn restart_releases_full_pool_and_restores_recurrence_and_draws() -> anyhow::Result<()> {
+    let session = open(&source("example.step.v1")?, &BundleOwner::new())?;
+    let start = session.initial_fields("prior", seed()?)?;
+    let mut fixed = session.bind_slots(&[binding("carry", "prior", Some("next"))])?;
+    // Two slots, only one page per slot. Dispatching before releasing
+    // the private tip would require another two pages.
+    let store = pool(2)?;
+    let owner = KvOwner::with_store(4.try_into()?, Arc::new(store.clone()));
+    let mut kv = pair(&owner)?.bind_slots(&PAIR)?;
+    let head = StateSlots::start(&[
+        ("carry", start),
+        ("first", kv.session().empty("a")?),
+        ("second", kv.session().empty("b")?),
+    ])?;
+    let base = head.pin()?;
+    let bad = Tensor::from_f32(&[1], &[97.])?;
+    let good = Tensor::from_f32(&[1], &[3.])?;
+    let old = Tensor::from_f32(&[1, 1, 1, 2], &[11., 12.])?;
+    let new = Tensor::from_f32(&[1, 1, 1, 2], &[4., 5.])?;
+    let trial = fixed
+        .stage(head.reserve(base.version())?, &[("x", &bad)])?
+        .retain(5.try_into()?)
+        .limit_snapshots(1)?
+        .advance(&mut kv, &[("x", &old)])?
+        .advance(&mut fixed, &[("x", &bad)])?;
+    let first_draw = trial.inspect(1.try_into()?)?["random"]
+        .as_tensor()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    assert_eq!(trial.retained_snapshots(), 1);
+    let trial = trial.advance_from_base(&mut kv, &[("x", &new)])?;
+    assert_eq!(trial.retained_snapshots(), 0);
+    assert!(trial.retained_steps().map(|s| s.get()).eq([4]));
+    assert!(trial.inspect(1.try_into()?).is_err());
+    assert!(head.reserve(base.version()).is_err());
+    let trial = trial.advance(&mut fixed, &[("x", &good)])?;
+    assert_eq!(trial.retained_snapshots(), 0);
+    assert_eq!(head.version()?, *base.version());
+    let result = trial.publish(5.try_into()?)?;
+    assert_eq!(
+        result.outputs["random"].as_tensor().unwrap().as_bytes(),
+        first_draw
+    );
+    assert_eq!(result.state.version().epoch(), base.version().epoch() + 1);
+    verify(result.state.get().get("carry")?.export_fields()?, 5., 3., 1);
+    for name in ["first", "second"] {
+        assert_eq!(result.state.get().get(name)?.history()?.length, 1);
+        assert_eq!(base.get().get(name)?.history()?.length, 0);
+    }
+    assert_eq!(
+        result.state.get().get("first")?.export()?[0].as_bytes(),
+        new.as_bytes()
+    );
+    drop((result, head));
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}

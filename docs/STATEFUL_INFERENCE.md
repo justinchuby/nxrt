@@ -19,6 +19,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A rejected suffix that needs replacement before commit | [Rewind a private trajectory](#rewind-a-private-trajectory) under the same writer |
+| Even the first private call was wrong | [Replace all calls](#replace-all-private-calls) or commit only a caller checkpoint |
 | Only some rows of one call are valid | [Select a row prefix](#select-a-row-prefix) and optionally run a correction |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
@@ -527,6 +528,7 @@ that the sum becomes 5 and the cursor becomes 2.
 | --- | --- |
 | One forward or a chain ending in `then` | `pending.publish_with(next_cursor)?` |
 | A retained whole call | `trajectory.publish_with(step_id, cursor_at_step)?` |
+| No accepted calls, but a new cursor | `trajectory.publish_base_with(next_cursor)?` |
 | Part of a [row chunk](#select-a-row-prefix) | `chunk.select_prefix(count)?.publish_with(cursor_at_cut)?` |
 | Only the sampler advanced after rejecting every row | `chunk.select_prefix(0)?.publish_with(next_sampler)?` |
 | A prefix followed by a correction | `chunk.select_prefix(count)?.then(&mut correct, &[], &inputs)?.publish_with(after_correction)?` |
@@ -725,7 +727,7 @@ remaining choices and `latest_retained_at_or_before` to preview a cut.
   its previous choices remain intact. Retry while the writer is active.
   Cancellation revokes the writer. Drop the attempt to abandon all work.
 - Advance consumes the attempt. A failed advance aborts it. Only
-  `publish` exposes the selected output and state to other callers.
+  a successful publication exposes the selected state to other callers.
 - A rewind restores only state in the bound slots. Keep any external
   sampler or application data keyed to the same invocation IDs. Deliver
   effects only after publication.
@@ -739,6 +741,65 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=invoke::slots::recovery::rewind_ \
   --test_arg=invoke::slots::workflow::package::bundle::rewind_ \
+  --test_output=all --nocache_test_results
+```
+
+### Replace all private calls
+
+Suppose an audio stream delivers a correction for the first of two
+uncommitted chunks. Both chunks changed the model's running state.
+Use `advance_from_base` to process the replacement under the same
+writer. Save one execution in the limit for this case.
+
+```text
+committed state ─┬─ 1. noisy audio ── 2. later audio    discard both
+                 └─ 3. clean audio ── publish            one new version
+```
+
+```rust
+use nxrt_session::state::{BoundInvocation, PendingInvocation, SlotResults, StateInputs};
+
+pub fn replace_all(
+    first: PendingInvocation,
+    session: &mut BoundInvocation,
+    second: StateInputs<'_>,
+    clean: StateInputs<'_>,
+) -> anyhow::Result<SlotResults> {
+    let trial = first.retain(3.try_into()?).advance(session, second)?;
+    let corrected = trial.advance_from_base(session, clean)?;
+    let step = corrected.tip_step();
+    assert_eq!(step.get(), 3);
+    Ok(corrected.publish(step)?)
+}
+```
+
+Only the clean audio has been committed. Process the later audio again
+if you still need it. With managed components, use
+`let corrected = components.advance_from_base("filter", trial, clean)?;`
+and publish its `tip_step()`. Substitute the component name in your package.
+
+| Desired result | Operation on the trajectory |
+| --- | --- |
+| Keep the first call and redo the second | `rewind(1.try_into()?)?` then `advance` |
+| Keep the latest state but release its output as you continue | `advance_replacing_tip` |
+| Start again from the original state | `advance_from_base` |
+| Keep the original model state and record a new input cursor | `trial.publish_base_with(next_cursor)?` on [slots with a carry](#commit-application-data-with-slots) |
+| Leave the model, cursor and version untouched | `drop(trial)` |
+
+Restart releases rejected outputs and snapshots before the next forward.
+It preserves the original cancellation handle and limits. Old step IDs
+stay invalid. If the correction fails, the attempt ends and the original
+version stays visible. Publishing only a cursor advances the version
+once and returns no rejected outputs.
+
+Run the CPU tests for a two-page KV pool, recurrent state, RNG,
+cross-session recovery and cancellation.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=invoke::slots::recovery::restart_ \
+  --test_arg=invoke::slots::workflow::package::bundle::restart_ \
   --test_output=all --nocache_test_results
 ```
 
