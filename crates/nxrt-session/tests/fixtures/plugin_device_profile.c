@@ -501,6 +501,17 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
                     ((float *)y)[i] = deferred_relu ? (v > 0 ? v : 0) : v + (float)(port + 1);
                 }
             }
+            // On the second call the upstream Neg produces a positive value.
+            // Ignore a refused request after writing both outputs.
+            if (dynamic_scratch && *(const float *)x > 0) {
+                const OrtMemoryInfo *memory;
+                void *scratch = y;
+                CHECK(api->GetTensorMemoryInfo(output, &memory));
+                OrtStatus *status = api->KernelContext_GetScratchBuffer(context, memory, bytes, &scratch);
+                if (!status) return api->CreateStatus(ORT_FAIL, "unexpected synchronous scratch");
+                api->ReleaseStatus(status);
+                if (scratch) return api->CreateStatus(ORT_FAIL, "stale scratch pointer");
+            }
             return NULL;
         }
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));

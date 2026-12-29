@@ -2896,7 +2896,7 @@ fn host_scratch_callbacks_validate_memory_info_and_keep_zero_requests_free() {
     context
         .prepare_scratch(provider.as_ref(), peak.as_ref(), None)
         .unwrap();
-    assert!(context.device_scratch().is_none());
+    assert!(context.try_device_scratch().is_none());
     assert!(
         context
             .prepare_scratch(provider.as_ref(), peak.as_ref(), None)

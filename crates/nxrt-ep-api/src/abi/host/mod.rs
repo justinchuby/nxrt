@@ -1,5 +1,4 @@
 use super::memory_info::host_cpu_memory_info;
-use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 use std::ptr;
 use std::sync::{
@@ -809,7 +808,7 @@ enum InvocationWorkspace<'a> {
     #[default]
     Unconfigured,
     Host(Mutex<HostScratch<'a>>),
-    Device(RefCell<super::device::DeviceScratch>),
+    Device(super::device::DeviceWorkspace),
 }
 
 // A synchronous Host callback borrows its caller. A prepared Device
@@ -934,7 +933,7 @@ impl<'a> HostKernelContext<'a> {
     pub(super) fn device(
         inputs: Vec<Option<HostOrtValue>>,
         outputs: Vec<HostOrtValue>,
-        scratch: Option<super::device::DeviceScratch>,
+        scratch: super::device::DeviceScratch,
     ) -> HostKernelContext<'static> {
         HostKernelContext {
             input_views: InputViews::Borrowed(&[]),
@@ -943,9 +942,7 @@ impl<'a> HostKernelContext<'a> {
             outputs,
             requested_outputs: None,
             caller_sized_tail_slots: None,
-            workspace: scratch.map_or(InvocationWorkspace::Unconfigured, |owner| {
-                InvocationWorkspace::Device(RefCell::new(owner))
-            }),
+            workspace: InvocationWorkspace::Device(super::device::DeviceWorkspace::new(scratch)),
             output_provider: None,
             device_submission_active: false,
             device_replay: None,
@@ -955,7 +952,12 @@ impl<'a> HostKernelContext<'a> {
         }
     }
 
-    pub(super) fn device_scratch(&self) -> Option<&RefCell<super::device::DeviceScratch>> {
+    pub(super) fn device_scratch(&self) -> &super::device::DeviceWorkspace {
+        self.try_device_scratch()
+            .expect("Device invocation owns its workspace")
+    }
+
+    pub(super) fn try_device_scratch(&self) -> Option<&super::device::DeviceWorkspace> {
         match &self.workspace {
             InvocationWorkspace::Device(owner) => Some(owner),
             _ => None,
@@ -966,7 +968,7 @@ impl<'a> HostKernelContext<'a> {
         let InvocationWorkspace::Device(owner) = std::mem::take(&mut self.workspace) else {
             unreachable!("completed bound call owns Device scratch")
         };
-        owner.into_inner()
+        owner.loans.into_inner()
     }
 
     pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {

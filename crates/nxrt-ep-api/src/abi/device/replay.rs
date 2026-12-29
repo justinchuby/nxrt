@@ -140,28 +140,10 @@ impl TypedScratch {
 pub(super) struct ScratchLoans {
     slots: Vec<(Rc<DeviceBuffer>, TensorSpec)>,
     next: usize,
-    rejected: bool,
 }
 
 impl ScratchLoans {
     pub(super) fn take(
-        &mut self,
-        slot: usize,
-        dtype: i32,
-        bytes: usize,
-        live: &mut HashSet<*mut c_void>,
-    ) -> Result<*mut c_void> {
-        if self.rejected {
-            return Err(kernel_error(
-                "a retained scratch request already failed in this generation; discard the recording",
-            ));
-        }
-        let result = self.try_take(slot, dtype, bytes, live);
-        self.rejected = result.is_err();
-        result
-    }
-
-    fn try_take(
         &mut self,
         slot: usize,
         dtype: i32,
@@ -190,7 +172,7 @@ impl ScratchLoans {
     }
 
     pub(super) fn require_complete(&self) -> Result<()> {
-        if self.rejected || self.next != self.slots.len() {
+        if self.next != self.slots.len() {
             return Err(kernel_error(format!(
                 "retained recording acquired only {} of {} compiled scratch slots; withhold the successor and recompile the exact Device route",
                 self.next,
@@ -2053,23 +2035,17 @@ impl PreparedDeviceReplay {
             bank.recorded_source = Some(source);
         }
         let state = bank.state.as_ref().expect("retained state");
-        let scratch = DeviceScratch {
-            info: boundary.info,
-            live,
-            backing: ScratchBacking::Replay(ScratchLoans {
-                slots: scratch,
-                next: 0,
-                rejected: false,
-            }),
-        };
-        let mut context = state.context(bound, outputs, Some(scratch));
+        let backing = ScratchBacking::Replay(ScratchLoans {
+            slots: scratch,
+            next: 0,
+        });
+        let mut context = state.context(bound, outputs, live, backing, Some(owner.stream.clone()));
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
             plan: shared.info.addr(),
             slot: bank.slot,
             generation,
         });
-        context.stream = Some(owner.stream.clone());
         owner.generation = generation;
         let upload = (|| -> Result<()> {
             // Merge transient and reusable sources in compiled input order.

@@ -196,29 +196,21 @@ unsafe extern "C" fn allocate_scratch(
     out: *mut *mut c_void,
 ) -> ort::OrtStatusPtr {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if out.is_null() {
-            return Err("retained scratch needs a writable allocation result".to_owned());
+        if !out.is_null() {
+            unsafe { out.write(ptr::null_mut()) };
         }
-        unsafe { out.write(ptr::null_mut()) };
-        if context.is_null() || info.is_null() {
-            return Err(
-                "retained scratch needs a live Compute context and Device memory descriptor".into(),
-            );
+        if context.is_null() {
+            return Err("retained scratch needs a live Compute context".to_owned());
         }
         // SAFETY: Only the Native host services this call for its context.
         let host = unsafe { &*context.cast::<HostKernelContext<'_>>() };
         let scratch = host
-            .device_scratch()
+            .try_device_scratch()
             .filter(|_| host.device_submission_active && host.device_replay.is_some())
             .ok_or("retained scratch requires the active Native Device replay call")?;
-        let mut scratch = scratch
-            .try_borrow_mut()
-            .map_err(|_| "retained scratch callback cannot be reentered")?;
-        let address = scratch
-            .allocate_replay(info, slot, dtype, bytes)
-            .map_err(|error| error.to_string())?;
-        unsafe { out.write(address) };
-        Ok(())
+        // SAFETY: the caller supplies a writable result slot, cleared above.
+        unsafe { scratch.request(info, bytes, Some((slot, dtype)), out) }
+            .map_err(|error| error.to_string())
     }));
     match result {
         Ok(Ok(())) => ptr::null_mut(),
@@ -470,7 +462,7 @@ unsafe extern "C" fn active_stream(
     let stream = context
         .stream
         .as_ref()
-        .filter(|_| context.device_submission_active && context.device_scratch().is_some())
+        .filter(|_| context.device_submission_active && context.try_device_scratch().is_some())
         .and_then(|stream| {
             // SAFETY: The invocation retains the validated adapter stream.
             unsafe { (*stream.raw).GetHandle.map(|get| get(stream.raw).addr()) }

@@ -569,74 +569,8 @@ enum ScratchBacking {
     Borrowed(bound::DispatchScratch),
 }
 
-impl DeviceScratch {
-    // Compute may have ignored a rejected callback. Check before forwarding a
-    // bound output or publishing an ordinary or replayed result.
-    fn require_complete(&self) -> Result<()> {
-        match &self.backing {
-            ScratchBacking::Replay(replay) => replay.require_complete(),
-            ScratchBacking::Borrowed(loans) if loans.refused => Err(kernel_error(
-                "Device Compute ignored a refused scratch request; withhold the outputs and correct the scratch bindings",
-            )),
-            ScratchBacking::Dynamic(dynamic) => match &dynamic.refusal {
-                Some(reason) => Err(kernel_error(format!(
-                    "Device Compute ignored a failed scratch request: {reason}"
-                ))),
-                None => Ok(()),
-            },
-            ScratchBacking::Borrowed(_) => Ok(()),
-        }
-    }
-
-    pub(super) fn allocate(
-        &mut self,
-        info: *const ort::OrtMemoryInfo,
-        bytes: usize,
-    ) -> Result<*mut c_void> {
-        if memory_info::identity(info)
-            .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
-        {
-            let error = kernel_error(
-                "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
-            );
-            match &mut self.backing {
-                ScratchBacking::Borrowed(loans) => loans.refused = true,
-                ScratchBacking::Dynamic(dynamic) => dynamic.note_refusal(&error),
-                _ => {}
-            }
-            return Err(error);
-        }
-        match &mut self.backing {
-            ScratchBacking::Replay(_) => Err(kernel_error(
-                "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
-            )),
-            ScratchBacking::Borrowed(loans) => loans.allocate(bytes),
-            ScratchBacking::Dynamic(scratch) => scratch.allocate(self.info, bytes, &mut self.live),
-        }
-    }
-
-    pub(super) fn allocate_replay(
-        &mut self,
-        info: *const ort::OrtMemoryInfo,
-        slot: usize,
-        onnx_dtype: i32,
-        bytes: usize,
-    ) -> Result<*mut c_void> {
-        if memory_info::identity(info)
-            .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
-        {
-            return Err(kernel_error(
-                "retained scratch descriptor is not from the exact Device; use the compiled invocation's device",
-            ));
-        }
-        let ScratchBacking::Replay(replay) = &mut self.backing else {
-            return Err(kernel_error(
-                "no retained scratch authorizes this Compute call; use a prepared replay slot",
-            ));
-        };
-        replay.take(slot, onnx_dtype, bytes, &mut self.live)
-    }
-}
+mod scratch;
+pub(super) use scratch::DeviceWorkspace;
 
 impl DeviceBuffer {
     fn validate_binding(&self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<()> {
@@ -1436,9 +1370,27 @@ impl State {
         &self,
         inputs: Vec<Option<HostOrtValue>>,
         outputs: Vec<HostOrtValue>,
-        scratch: Option<DeviceScratch>,
+        live: HashSet<*mut c_void>,
+        backing: ScratchBacking,
+        stream: Option<Rc<InvocationStream>>,
     ) -> HostKernelContext<'static> {
-        let mut context = HostKernelContext::device(inputs, outputs, scratch);
+        let info = self
+            .shared
+            .runtime
+            .device
+            .as_ref()
+            .expect("Device boundary")
+            .info;
+        let mut context = HostKernelContext::device(
+            inputs,
+            outputs,
+            DeviceScratch {
+                info,
+                live,
+                backing,
+            },
+        );
+        context.stream = stream;
         context.bind_device_caller(&self.shared);
         context
     }
@@ -1668,13 +1620,10 @@ fn finish_compute(
     } else {
         submitted?;
     }
-    if let Some(scratch) = context.device_scratch() {
-        scratch
-            .borrow()
-            .require_complete()
-            .map_err(SubmissionFailure::Retire)?;
-    }
-    Ok(())
+    context
+        .device_scratch()
+        .require_complete()
+        .map_err(SubmissionFailure::Retire)
 }
 
 fn invoke_device_compute(
@@ -2062,19 +2011,14 @@ fn submit<'a>(
                 .bind(runtime, spec)
         })
         .collect::<Result<_>>()?;
-    let scratch = Some(DeviceScratch {
-        info: boundary.info,
-        live,
-        // Ordinary invocations are constrained by their governed allocator.
-        backing: ScratchBacking::Dynamic(bound::DynamicScratch::new(
-            allocator,
-            Vec::new(),
-            usize::MAX,
-        )),
-    });
+    // Ordinary invocations are constrained by their governed allocator.
+    let backing = ScratchBacking::Dynamic(bound::DynamicScratch::new(
+        allocator,
+        Vec::new(),
+        usize::MAX,
+    ));
     let state = State::create(shared)?;
-    let mut context = state.context(device_inputs, outputs, scratch);
-    context.stream = Some(stream.clone());
+    let mut context = state.context(device_inputs, outputs, live, backing, Some(stream.clone()));
     if !producers.is_empty() {
         let get_handle = unsafe { (*stream.raw).GetHandle }.expect("validated stream");
         let handle = unsafe { get_handle(stream.raw) } as usize;
@@ -2105,13 +2049,7 @@ fn submit<'a>(
                 let spec = &contract.inputs[index];
                 stream.validate_external_device_range(runtime, address, spec.len)?;
                 let ptr = ptr::without_provenance_mut(address);
-                if !context
-                    .device_scratch()
-                    .expect("stream scratch")
-                    .borrow_mut()
-                    .live
-                    .insert(ptr)
-                {
+                if !context.device_scratch().loans.borrow_mut().live.insert(ptr) {
                     return Err(kernel_error(
                         "external producer address aliases another invocation binding",
                     ));
@@ -3764,6 +3702,32 @@ mod tests {
                 }
                 ptr::copy_nonoverlapping(prior_data.cast::<u8>(), successor_data.cast::<u8>(), len);
                 *successor_data.cast::<u8>().add(len) = token as u8;
+                if token == 96 {
+                    // Typed requests past the compiled list cannot be ignored either.
+                    if scratch
+                        .allocate(descriptor, 2, DataType::Uint8.to_onnx(), 1)
+                        .is_ok()
+                    {
+                        return status_error("extra typed scratch unexpectedly succeeded");
+                    }
+                    return ptr::null_mut();
+                }
+                if token == 95 {
+                    // All compiled scratch slots and outputs are present.
+                    // A broken EP ignores a further, untyped refusal.
+                    let mut rejected = ptr::dangling_mut::<c_void>();
+                    let status = api.KernelContext_GetScratchBuffer.unwrap()(
+                        ctx,
+                        descriptor,
+                        4,
+                        &mut rejected,
+                    );
+                    if status.is_null() || !rejected.is_null() {
+                        return status_error("untyped scratch unexpectedly succeeded on replay");
+                    }
+                    api.ReleaseStatus.unwrap()(status);
+                    return ptr::null_mut();
+                }
             }
             REPLAY_CALLS.with_borrow_mut(|calls| {
                 calls.push((
@@ -5776,6 +5740,18 @@ mod tests {
         assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
         REPLAY_CALLS.with_borrow(|calls| assert!(calls.is_empty()));
         for p in 0..3 {
+            if p == 1 {
+                for (mode, reason) in [
+                    (95, "compiled slot and dtype"),
+                    (96, "next compiled slot is 2"),
+                ] {
+                    let failure = replay
+                        .run(&[Some(&input(mode)), None, mask], &bindings(p, p + 1))
+                        .expect_err("a refused scratch request must withhold the successor");
+                    assert!(failure.to_string().contains(reason), "{mode}: {failure}");
+                    assert_eq!(compiled.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+                }
+            }
             let before = STAGING_ALLOCS.with(Cell::get);
             let bytes = input(p as u32 + 1);
             let hits = probe_callbacks(&compiled);
@@ -6932,7 +6908,8 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
-        let mut no_stream = HostKernelContext::device(vec![], vec![], None);
+        let mut no_stream =
+            HostKernelContext::device(vec![], vec![], DeviceScratch::empty_for_test());
         let submitted = invoke_device_compute(&mut no_stream, &runtime, 0, |_| unsafe {
             host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
         });
@@ -6969,7 +6946,8 @@ mod tests {
                     HostStaging::new(&staging_provider(), &spec).unwrap(),
                 ))
                 .unwrap();
-            let mut context = HostKernelContext::device(vec![], vec![output], None);
+            let mut context =
+                HostKernelContext::device(vec![], vec![output], DeviceScratch::empty_for_test());
             context.stream = Some(Rc::new(InvocationStream {
                 raw: raw.cast(),
                 release,

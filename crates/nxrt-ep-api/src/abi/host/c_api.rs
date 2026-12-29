@@ -842,20 +842,22 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_scratch_buffer(
                 *out = ptr::null_mut();
             }
         }
-        if context.is_null() || out.is_null() || info.is_null() {
-            return status_error(
-                "KernelContext_GetScratchBuffer: supply live context, memory descriptor, and output pointers",
-            );
+        if context.is_null() {
+            return status_error("KernelContext_GetScratchBuffer: supply a live Compute context");
         }
         let context = unsafe { &*context.cast::<HostKernelContext>() };
         let allocation = match &context.workspace {
             InvocationWorkspace::Device(owner) => {
-                let Ok(mut scratch) = owner.try_borrow_mut() else {
-                    return status_error(
-                        "KernelContext_GetScratchBuffer: device scratch allocation is already active; do not reenter this callback",
-                    );
+                // SAFETY: the caller supplies a writable result slot, cleared above.
+                return match unsafe { owner.request(info, bytes, None, out) } {
+                    Ok(()) => ptr::null_mut(),
+                    Err(error) => status_error(&format!("KernelContext_GetScratchBuffer: {error}")),
                 };
-                scratch.allocate(info, bytes)
+            }
+            _ if out.is_null() || info.is_null() => {
+                return status_error(
+                    "KernelContext_GetScratchBuffer: supply live memory descriptor and output pointers",
+                );
             }
             _ if info != host_cpu_memory_info() => {
                 return status_error(

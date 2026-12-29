@@ -2133,6 +2133,11 @@ the copy path. Caller inputs and initializers retain their original owners.
   Reusing a table never releases a Device allocation before its fence.
   A dynamic scratch list belongs to its region and contains only the loans
   actually requested on its last completed invocation.
+  All Device calls share one scratch refusal policy. Synchronous calls with
+  no stream bind an empty loan list and check it before any readback.
+  Even if Compute reports success, a rejected request prevents publication
+  or forwarding. A failed fence still quarantines all outstanding loans.
+  A fresh invocation starts with a clean record and the last committed state.
 - Managed strings stay in Host tensors and never use raw byte transfers.
 - Adjacent Device regions on one EP share a fence while each compiled
   call certifies the exact stream. Eager and fixed submissions stage external
