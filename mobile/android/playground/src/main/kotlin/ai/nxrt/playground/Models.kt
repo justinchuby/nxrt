@@ -52,7 +52,7 @@ private val devicePolicies = listOf(
     listOf("Require Drift GLES" to PlacementPolicy.RequireDriftGles)
 } else emptyList()
 
-private const val limit = 64L * 1024 * 1024
+internal const val limit = 64L * 1024 * 1024
 
 private const val groupRecord = "group.json"
 private const val example = "relu.onnx.textproto"
@@ -80,6 +80,7 @@ private data class Entry(val root: File, val label: String = "", val source: Str
 /** Only committed directories appear in the library. ModelLab is the original single install. */
 private class Library(private val context: Context) {
     private val directory = context.noBackupFilesDir
+    val downloads = Downloads(directory)
 
     fun entries(): List<Entry> = checkNotNull(directory.listFiles()) { "Cannot read the model library." }
         .filter { root ->
@@ -164,26 +165,17 @@ private class Library(private val context: Context) {
             check(entries().none { it.source == plan.url.toString() }) {
                 "This revision is already installed. Select it from the library."
             }
+            try {
+                return@withContext downloads.install(plan, companions) { done, total -> transfer.value = done to total }
+            } finally {
+                transfer.value = null
+            }
         }
         val root = File(directory, "ModelLab-${UUID.randomUUID()}")
         val stage = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "selection").toFile()
         try {
             val task = currentCoroutineContext()
-            if (plan != null) {
-                val files = listOf(plan) + companions
-                val total = files.sumOf { it.bytes }
-                var completed = 0L
-                for (artifact in files) {
-                    task.ensureActive()
-                    val report = inspect(artifact)
-                    check((report.shortfallBytes ?: 0L) == 0L) { report.explanation }
-                    artifact.download(stage, File(context.cacheDir, "HubTransfers"), progress = { received, _ ->
-                        transfer.value = (completed + received) to total
-                    }) { task.ensureActive() }
-                    completed += artifact.bytes
-                }
-                File(stage, "hub.json").writeText(plan.descriptor)
-            } else if (bundled != null) {
+            if (bundled != null) {
                 context.assets.open(bundled).use { input ->
                     File(stage, bundled).outputStream().use { output -> input.copyTo(output) }
                 }
@@ -363,6 +355,7 @@ internal fun Models(lifecycle: Lifecycle) {
     var policy by remember { mutableStateOf(devicePolicies.first()) }
     var storage by remember { mutableStateOf("") }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
+    var pending by remember { mutableStateOf<List<Downloads.Item>>(emptyList()) }
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
     var selectedEntry by remember { mutableStateOf<Entry?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -397,6 +390,7 @@ internal fun Models(lifecycle: Lifecycle) {
 
     suspend fun refresh(preferred: File? = null) {
         val items = withContext(Dispatchers.IO) { library.entries() }
+        pending = withContext(Dispatchers.IO) { library.downloads.list() }
         entries = items
         select(items.find { it.root == preferred } ?: items.firstOrNull())
     }
@@ -420,7 +414,14 @@ internal fun Models(lifecycle: Lifecycle) {
             } catch (error: Exception) {
                 message = error.message ?: error.javaClass.simpleName
             } finally {
-                job = null
+                withContext(NonCancellable) {
+                    try {
+                        pending = withContext(Dispatchers.IO) { library.downloads.list() }
+                    } catch (error: Exception) {
+                        message = error.message
+                    }
+                    job = null
+                }
             }
         }
         job?.start()
@@ -502,6 +503,22 @@ internal fun Models(lifecycle: Lifecycle) {
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
+        if (pending.isNotEmpty()) Text("Unfinished downloads", style = MaterialTheme.typography.titleMedium)
+        for (item in pending) {
+            val pin = item.files.firstOrNull()
+            if (pin != null) {
+                Text(pin.url.toString(), style = MaterialTheme.typography.bodySmall)
+                Text("${item.files.size} files · ${item.files.sumOf { it.bytes }} bytes total")
+                Button({
+                    start { refresh(library.install(pin, null, companions = item.files.drop(1))) }
+                }, enabled = idle) { Text("Resume download") }
+            } else {
+                Text("Unreadable download plan")
+            }
+            TextButton({
+                start { withContext(Dispatchers.IO) { library.downloads.discard(item) } }
+            }, enabled = idle) { Text("Discard download") }
+        }
         val slot = selectedEntry
         if (items.isNotEmpty()) {
             var expanded by remember { mutableStateOf(false) }

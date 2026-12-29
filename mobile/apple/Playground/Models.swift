@@ -32,7 +32,7 @@ private struct Entry: Identifiable, Sendable {
 
 private enum Library {
   static let directory = URL.applicationSupportDirectory
-  static let limit: UInt64 = 64 * 1024 * 1024
+  static let limit = Downloads.limit
   static let prefix = "ModelLab-"
   static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
@@ -150,6 +150,7 @@ private enum Library {
     if let hub, try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
     }
+    if let hub { return try await Downloads.shared.install(hub, companions: companions, progress: progress) }
     let root = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
     let fm = FileManager.default
     let stage = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
@@ -159,21 +160,7 @@ private enum Library {
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
-    if let hub {
-      var completed: Int64 = 0
-      for artifact in [hub] + companions {
-        try Task.checkCancellation()
-        let report = try await inspect(artifact)
-        guard (report.shortfallBytes ?? 0) == 0 else { throw LabError(report.explanation) }
-        let base = completed
-        let cache = URL.cachesDirectory.appendingPathComponent("HubTransfers")
-        try await artifact.download(to: stage, cache: cache) { received, _ in
-          progress?.completedUnitCount = base + Int64(received)
-        }
-        completed += Int64(artifact.bytes)
-      }
-      try hub.descriptor.write(to: stage.appendingPathComponent(pin))
-    } else if let bundled {
+    if let bundled {
       guard let file = Bundle.main.url(forResource: bundled, withExtension: nil) else {
         throw LabError("Bundled model missing. Reinstall Playground.")
       }
@@ -363,6 +350,7 @@ struct Models: View {
   @State private var selected: Entry?
   @State private var showingLibrary = false
   @State private var picker = false
+  @State private var pending: [Downloads.Item] = []
   @State private var transfer: Progress?
   @State private var job: Task<Void, Never>?
   @State private var message: String?
@@ -383,6 +371,24 @@ struct Models: View {
           if job != nil && transfer == nil { Button("Cancel") { job?.cancel() } }
         }
         Group {
+          if !pending.isEmpty {
+            Section("Unfinished downloads") {
+              ForEach(pending) { item in
+                if let pin = item.files.first {
+                  Text(pin.url.absoluteString).font(.caption).textSelection(.enabled)
+                  Text("\(item.files.count) files · \(item.files.reduce(UInt64(0)) { $0 + $1.bytes }) bytes total")
+                  Button("Resume download") {
+                    start { try await download(pin, companions: Array(item.files.dropFirst())) }
+                  }
+                } else {
+                  Text("Unreadable download plan")
+                }
+                Button("Discard download", role: .destructive) {
+                  start { try await Downloads.shared.discard(item) }
+                }
+              }
+            }
+          }
           if entries != nil {
             if selected != nil {
               Section { Button("Add model") { select(nil) } }
@@ -629,6 +635,7 @@ struct Models: View {
 
   private func refresh(preferred: URL? = nil) async throws {
     let items = try await Library.entries()
+    pending = try await Downloads.shared.list()
     entries = items
     select(items.first { $0.id == preferred } ?? items.first)
   }
@@ -830,8 +837,9 @@ struct Models: View {
     job = Task {
       defer { job = nil }
       do { try await operation() }
-      catch is CancellationError { return }
+      catch is CancellationError {}
       catch { message = error.localizedDescription }
+      if let items = try? await Downloads.shared.list() { pending = items }
     }
   }
 }
