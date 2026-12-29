@@ -3069,15 +3069,57 @@ The verifier always uses its own visibility. A narrower reader can
 retain unaddressed pages only within current pinned histories. Padding
 slots that a Gather may load still need safe contents.
 
-Run the [two CPU cases](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
+Run the [CPU cases](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
 for disjoint ranges, a partial tail, empty visibility, changing masks,
-causal rejection, verification parity and switching to another request.
+verification parity and switching to another request.
 
 ```sh
 bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=compact_padding_skips_ --test_arg=sparse_and_full_siblings \
   --test_output=all --nocache_test_results
+```
+
+#### Preserve causal and sliding windows
+
+Keep the original graph attributes and pass masks in logical key order.
+For example, let a full reader and a causal reader share the same
+Boolean input over 49 keys. Use two trailing queries per head and
+16-key pages. Compile a two-column table for sparse requests and keep
+a four-column reader for requests that need the original positions.
+
+```rust
+let mut keep = [0; 49];
+keep[0] = 1;
+keep[48] = 1;
+let masks = [("keep", KvRowMask::padding(&keep))];
+let rows = [("q", &[0.; 8][..])];
+let batch = [(pin.get(), KvRowInputs { rows: &rows, masks: &masks })];
+let (out, writes) = narrow.read(&batch)?;
+assert_eq!(out, full.read(&batch)?.0);
+```
+
+The first causal query sees key 0. The second sees keys 0 and 48.
+Removing the middle pages preserves that distinction. The cold CPU
+fixture copies 17 live rows, or 272 KV bytes.
+
+Now try keeping **only key 15**. Both causal queries should see it.
+Packing just the first page would place the queries at columns 14
+and 15, hiding key 15 from the first query. The narrow call reports
+the affected lane, reader and query. Retry the same inputs on `full`.
+The failed attempt leaves the previous binding intact.
+
+For a batch with enough columns per lane but too few physical pages,
+the reader can keep four pages for this request and two for the other.
+The two-lane test sets `queries: 4` for two queries per lane. The
+[ONNX case](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
+also checks a leading sliding window and a causal tail sharing FP32 bias
+as the live length changes.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=compact_windows_ --test_output=all --nocache_test_results
 ```
 
 #### Mix sparse and full reads in one batch
@@ -3176,8 +3218,9 @@ let (out, writes) = reader.read(&[(pin.get(), KvRowInputs { rows: &rows, masks: 
 - Use this encoding for explicit masks in `KvRowInputs`. Raw ONNX
   feeds still take tensors. The CPU row kernel clips ranges to the live
   window. A replica still stages the compiled mask width. It can skip
-  whole hidden pages only on a read-only path without position-dependent
-  rules when ordinary placement would exceed the table or pool.
+  whole hidden pages on read-only paths with explicit masks when ordinary
+  placement would exceed the table or pool and the projection
+  [preserves each window](#preserve-causal-and-sliding-windows).
 
 The [32K CPU fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/groups.rs)
 uses one KV head, key and value widths of two, and FP32 storage.
