@@ -1103,7 +1103,7 @@ pub(crate) fn plan_automatic_host_cover(
     // the whole graph. Use the same binding and compilation as a split
     // cover, without re-entering ordinary preparation on that source.
     if regions.len() == 1
-        && !(providers[0].provider.requires_closed_source_regions()
+        && !(providers[0].provider.independent_regions().is_none()
             && is_unprepared_region_source(graph))
     {
         return Ok(AutomaticHostCover::Ordinary(regions.into_iter().next()));
@@ -5700,7 +5700,7 @@ fn select_priority_regions<'a>(
                 host_provider(providers, region.ep)
                     .is_some_and(|owner| owner.requires_exclusive_graph_claim())
             })
-            && !slot.provider.requires_closed_source_regions()
+            && slot.provider.independent_regions().is_some()
             && !slot.provider.requires_exclusive_graph_claim()
             && crate::placement::allows_implicit_host_compiler(slot.provider.as_ref())
             && crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_none()
@@ -5903,7 +5903,7 @@ fn select_priority_regions<'a>(
         recovery_batches = None;
         // This provider already participates in standalone discovery.
         standalone_completion = None;
-        let closed_regions_only = slot.provider.requires_closed_source_regions();
+        let closed_regions_only = slot.provider.independent_regions().is_none();
         if closed_regions_only
             && *skip_closed_leaf_discovery.get_or_init(|| is_unprepared_region_source(graph))
         {

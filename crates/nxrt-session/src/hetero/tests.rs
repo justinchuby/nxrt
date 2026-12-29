@@ -226,12 +226,14 @@ impl ExecutionProvider for AcceleratorEp {
         Ok(())
     }
 
-    fn requires_closed_source_regions(&self) -> bool {
-        self.compiled_regions_only
-            || self
-                .resident_plugin
-                .as_ref()
-                .is_some_and(ExecutionProvider::requires_closed_source_regions)
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        if self.compiled_regions_only {
+            return None;
+        }
+        if let Some(plugin) = &self.resident_plugin {
+            plugin.independent_regions()?;
+        }
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
     }
 
     fn claim_graph(&self, graph: &Graph) -> EpResult<Vec<NodeId>> {
@@ -745,6 +747,10 @@ impl AsyncAcceleratorEp {
 }
 
 impl ExecutionProvider for AsyncAcceleratorEp {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn name(&self) -> &str {
         "async_accel_ep"
     }

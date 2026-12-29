@@ -323,13 +323,14 @@ entire graph without a legacy whole-graph or standalone kernel. When no
 higher-priority region has been selected, a valid whole offer takes
 precedence over that provider's overlapping partial offers. With mixed
 placement enabled, the cover can also span configured EPs and the CPU
-fallback. A provider that declares `requires_closed_source_regions` must
-offer ordinary source work as a region; a positive leaf capability cannot
-admit it during scoring or prevent portable function expansion when placement
-falls back to leaves. Only providers allowed by the active exclusion and
-exclusive controls can retain calls on that leaf path. Runtime artifacts
-keep their separate admission path. Explicit strict opset conversion also
-checks region offers rather than leaf support for these providers. For Host
+fallback. By default a provider must offer ordinary source work as a
+closed region. Only providers that explicitly return an independent kernel
+registry from `independent_regions` can also offer standalone source nodes.
+A wrapper can delegate that registry to its configured fallback. Private
+kernel support cannot admit source work during scoring, strict opset
+conversion or portable function retention. Exclusions and exclusive
+controls still constrain these offers. Prepared runtime artifacts and
+EPContext markers are checked against the owning provider itself. For Host
 extraction those offers must include all required source inputs and escaping
 results. Providers that report privately lowered runtime ports keep their
 existing binding contract.

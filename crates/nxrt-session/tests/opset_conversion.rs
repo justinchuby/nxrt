@@ -56,6 +56,10 @@ struct ReluVersionProvider {
 }
 
 impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut Graph,
@@ -3243,6 +3247,10 @@ impl OptimizingProvider {
 }
 
 impl nxrt_ep_api::ExecutionProvider for OptimizingProvider {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn optimize_graph(
         &self,
         _: &mut Graph,

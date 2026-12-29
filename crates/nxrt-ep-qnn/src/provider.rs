@@ -610,10 +610,10 @@ impl ExecutionProvider for QnnExecutionProvider {
         self.host_fallback.is_none()
     }
 
-    fn requires_closed_source_regions(&self) -> bool {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
         self.host_fallback
             .as_deref()
-            .is_none_or(ExecutionProvider::requires_closed_source_regions)
+            .and_then(ExecutionProvider::independent_regions)
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {

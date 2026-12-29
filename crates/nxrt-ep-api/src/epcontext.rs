@@ -531,6 +531,7 @@ mod tests {
     #[test]
     fn plain_ep_defaults_are_empty_and_unsupported() {
         let plain = PlainEp;
+        assert!(plain.independent_regions().is_none());
         assert!(plain.context_source_keys().is_empty());
         assert!(matches!(
             plain.save_context(),

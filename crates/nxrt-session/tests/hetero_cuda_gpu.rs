@@ -48,6 +48,10 @@ struct CudaDecliningAbs {
 }
 
 impl ExecutionProvider for CudaDecliningAbs {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
+    }
+
     fn allows_implicit_cpu_retry(&self) -> bool {
         self.inner.allows_implicit_cpu_retry()
     }

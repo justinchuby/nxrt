@@ -37,6 +37,10 @@ struct Mock {
 }
 
 impl ExecutionProvider for Mock {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        self.inner.independent_regions()
+    }
+
     fn fixed_bundle_compiler(&self) -> Option<&dyn nxrt_ep_api::state_region::FixedBundleCompiler> {
         match &self.fault {
             Fault::Fixed(compiler) => Some(compiler),

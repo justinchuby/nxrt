@@ -890,7 +890,7 @@ impl SessionRegionPlanning<'_> {
         }
         let mut slots = providers.clone();
         if let (Some(slot), None) = (slots.next(), slots.next())
-            && slot.provider.requires_closed_source_regions()
+            && slot.provider.independent_regions().is_none()
             && let Some(device) = resident_device_plugin(slot.provider.as_ref())
         {
             if !device.requests_governed_device_cover() {
@@ -1199,7 +1199,7 @@ pub(super) fn allows_implicit_host_compiler(provider: &dyn ExecutionProvider) ->
 
 pub(crate) fn compile_only_host_compiler(provider: &dyn ExecutionProvider) -> bool {
     implicit_host_compiler(provider)
-        && provider.requires_closed_source_regions()
+        && provider.independent_regions().is_none()
         && resident_device_plugin(provider).is_none()
 }
 
@@ -1234,7 +1234,7 @@ fn closed_device_cohort_host<'a>(
     let host = governed_device_cohort_host(providers.clone())?;
     providers
         .all(|slot| {
-            slot.provider.requires_closed_source_regions()
+            slot.provider.independent_regions().is_none()
                 || (slot.ep == host.ep && slot.provider.host_region_compiler().is_none())
         })
         .then_some(host)
@@ -1242,7 +1242,7 @@ fn closed_device_cohort_host<'a>(
 
 fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
     providers.iter().all(|slot| {
-        slot.provider.requires_closed_source_regions()
+        slot.provider.independent_regions().is_none()
             && implicit_host_compiler(slot.provider.as_ref())
     }) || closed_device_cohort_host(providers.iter()).is_some()
 }
@@ -2361,7 +2361,7 @@ impl PlacementPlanner {
             .map(|candidate| (candidate.ep, candidate))
             .collect();
         let has_standalone_baseline =
-            |ep| !unprepared_source || !candidates[&ep].provider.requires_closed_source_regions();
+            |ep| !unprepared_source || candidates[&ep].provider.independent_regions().is_some();
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
@@ -2379,7 +2379,7 @@ impl PlacementPlanner {
                 .all(|candidate| {
                     let provider = candidate.provider.as_ref();
                     if unprepared_source {
-                        provider.requires_closed_source_regions()
+                        provider.independent_regions().is_none()
                     } else {
                         compile_only_host_compiler(provider)
                     }
@@ -3031,7 +3031,7 @@ impl PlacementPlanner {
                     .filter(|slot| hard.allows_provider(slot.ep))
                     .all(|slot| {
                         let provider = slot.provider.as_ref();
-                        provider.requires_closed_source_regions()
+                        provider.independent_regions().is_none()
                             && (implicit_host_compiler(provider)
                                 || resident_device_plugin(provider).is_some())
                     }))
@@ -3096,7 +3096,7 @@ impl PlacementPlanner {
                             !partial
                                 || (!crate::session_build::hetero_placement_env_enabled(true)
                                     && resident_device_plugin(slot.provider.as_ref()).is_some()
-                                    && slot.provider.requires_closed_source_regions()
+                                    && slot.provider.independent_regions().is_none()
                                     && crate::hetero::is_unprepared_region_source(graph)
                                     && effective_budgets.iter().all(|(ep, budget)| {
                                         *ep == slot.ep || excluded.contains(ep) || budget.is_none()
@@ -3126,7 +3126,7 @@ impl PlacementPlanner {
             && plugin.host_context().device_id().is_host_accessible()
             && (unbudgeted_device(slot.ep)
                 || (effective_budgets[&slot.ep].is_some()
-                    && slot.provider.requires_closed_source_regions()
+                    && slot.provider.independent_regions().is_none()
                     && *budgetable_fixed_source
                     && region_planning.as_ref().is_some_and(|context| host_resources_match(plugin.host_context().as_ref(), context.resources))
                     && !provider_slots.iter().any(|owner| {
@@ -3188,7 +3188,7 @@ impl PlacementPlanner {
                 }
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
                     if crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-                        && slot.provider.requires_closed_source_regions()
+                        && slot.provider.independent_regions().is_none()
                         && !self.has_executor_placement_fallback(graph) =>
                 {
                     // This fixed owner has no standalone tensor path. Keep
@@ -3272,7 +3272,7 @@ impl PlacementPlanner {
                     }
                     let region_only_admission =
                         crate::hetero::can_skip_closed_provider_leaf_discovery(&source)
-                            && slot.provider.requires_closed_source_regions()
+                            && slot.provider.independent_regions().is_none()
                             && !self.has_executor_placement_fallback(&source);
                     let whole_only = !source.subgraphs().is_empty();
                     let cover_failure = |detail: &str| {
@@ -3890,8 +3890,11 @@ mod tests {
     }
 
     impl ExecutionProvider for MockEp {
-        fn requires_closed_source_regions(&self) -> bool {
-            self.compiled_regions_only
+        fn independent_regions(
+            &self,
+        ) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+            (!self.compiled_regions_only)
+                .then(|| nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
         }
 
         fn name(&self) -> &str {

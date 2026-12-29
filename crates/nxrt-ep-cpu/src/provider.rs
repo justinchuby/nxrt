@@ -778,8 +778,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         self.compile_host_regions.then_some(self)
     }
 
-    fn requires_closed_source_regions(&self) -> bool {
-        self.compile_host_regions
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        (!self.compile_host_regions)
+            .then(|| nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
     }
 
     fn fork_with_host_region_compiler(

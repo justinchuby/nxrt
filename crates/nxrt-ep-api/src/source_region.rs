@@ -416,6 +416,19 @@ impl NativeLeafDecline {
     }
 }
 
+/// Opt-in source offers backed by a provider's standalone kernel registry.
+/// Borrowing the registry lets a wrapper delegate only the work its fallback
+/// can perform, without exposing the wrapper's private runtime kernels.
+pub struct IndependentRegions<'ep> {
+    registry: &'ep dyn ExecutionProvider,
+}
+
+impl<'ep> IndependentRegions<'ep> {
+    pub fn from_kernel_registry(registry: &'ep dyn ExecutionProvider) -> Self {
+        Self { registry }
+    }
+}
+
 /// An independent source region. Its ports borrow the exact source until
 /// extraction. A compiler's indivisible multi-node claim cannot produce one.
 pub struct IndependentRegion<'graph> {
@@ -448,10 +461,15 @@ impl<'g> IndependentRegion<'g> {
             NativeLeafNodePolicy::ProbeProvider => graph.effective_opset(node).unwrap_or(u64::MAX),
             NativeLeafNodePolicy::AtOpset(opset) => opset,
         };
-        if provider.requires_closed_source_regions() && !uses_runtime_leaf_compatibility(node) {
-            return Err(NativeLeafDecline::ClosedSourceRequired);
-        }
-        match crate::capability::node_capability_at_opset(graph, node, opset, provider) {
+        let registry = if uses_runtime_leaf_compatibility(node) {
+            provider
+        } else {
+            provider
+                .independent_regions()
+                .ok_or(NativeLeafDecline::ClosedSourceRequired)?
+                .registry
+        };
+        match crate::capability::node_capability_at_opset(graph, node, opset, registry) {
             KernelMatch::Supported { .. } => Ok(Self {
                 graph,
                 node: node.id(),

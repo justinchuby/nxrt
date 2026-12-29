@@ -1488,7 +1488,7 @@ fn automatic_host_fallback(
     // A closed primary or completion cannot form an ordinary split.
     // Preserve its whole-provider preparation priority. A standalone CPU
     // primary can still move the graph directly into its executor.
-    let closed_primary = ep.requires_closed_source_regions();
+    let closed_primary = ep.independent_regions().is_none();
     if !closed_primary && (has_live_functions || ep.device_type() == DeviceType::Cpu) {
         return None;
     }
@@ -1503,7 +1503,7 @@ fn automatic_host_fallback(
     // pair. A discovery decline must preserve the original standalone split.
     (crate::placement::allows_implicit_host_compiler(cpu.as_ref())
         && !cpu.requires_exclusive_graph_claim()
-        && !cpu.requires_closed_source_regions()
+        && cpu.independent_regions().is_some()
         && resident_device_plugin(cpu.as_ref()).is_none())
     .then(|| {
         AutomaticHostFallback::Regions(HostPair {

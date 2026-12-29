@@ -42,6 +42,10 @@ impl Kernel for ProbeKernel {
     }
 }
 impl ExecutionProvider for Probe {
+    fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
+        self.inner.independent_regions()
+    }
+
     fn name(&self) -> &str {
         "early mapped source witness"
     }
