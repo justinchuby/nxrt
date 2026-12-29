@@ -101,6 +101,7 @@ internal class StreamTiming {
     var firstText: Double? = null
         private set
     var prefillRate: Double? = null
+    var cacheSummary: String? = null
 
     fun record(seconds: Double, hasText: Boolean) {
         arrivals.add(seconds)
@@ -123,6 +124,7 @@ internal class StreamTiming {
             "After first ${speed(rate)}"
         )
         prefillRate?.let { lines.add("Prefill run ${speed(it)}") }
+        cacheSummary?.let { lines.add(it) }
         val gaps = arrivals.zipWithNext { a, b -> b - a }.sorted()
         val n = gaps.size
         if (n > 0) {

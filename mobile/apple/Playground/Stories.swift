@@ -5,6 +5,9 @@ import NXRTText
 import SwiftUI
 
 struct Stories: Sendable {
+  static let promptLimit = 64
+  static let generationLimit = 32
+  static let maxRows = promptLimit + generationLimit - 1
   let model: HubArtifact
   let tokenizer: HubArtifact
 
@@ -17,6 +20,23 @@ struct Stories: Sendable {
     }
     return try? Stories(model: pin("tiny"), tokenizer: pin("tiny_tokenizer"))
   }()
+
+  // Only this pinned demo knows which tensor inputs carry KV and their axes.
+  static func cacheEstimate(_ signature: ModelSignature, from: Int, to: Int) -> String {
+    let unknown = "KV payload estimate unavailable"
+    let cache = signature.inputs.filter { $0.name.hasPrefix("past_key_values.") }
+    var begin: [Int64: Int64] = [:], end: [Int64: Int64] = [:]
+    for port in cache {
+      guard let shape = port.shape, shape.count == 4, shape[2] < 0, shape[2] != shape[0],
+            shape[0] == 1 || shape[0] < 0 else { return unknown }
+      if shape[0] < 0 { begin[shape[0]] = 1; end[shape[0]] = 1 }
+      begin[shape[2]] = Int64(from)
+      end[shape[2]] = Int64(to)
+    }
+    guard let change = try? signature.inputPayloadChange(names: Set(cache.map(\.name)), from: begin, to: end),
+          let bytes = change.after.inputBytes, let growth = change.deltaBytes else { return unknown }
+    return "KV estimate · \(to) rows · \(bytes) B (+\(growth) B since \(from) rows) · excludes workspace"
+  }
 
   private func ids(_ values: [Int64]) throws -> Tensor {
     try Tensor(int64: values, shape: [1, Int64(values.count)])
@@ -31,17 +51,18 @@ struct Stories: Sendable {
     let path = try model.open(in: root)
     let codec = try Tokenizer(json: Data(contentsOf: tokenizer.open(in: root)))
     var next = try codec.encode(prompt)
-    guard (1...64).contains(next.count) else { throw LabError("Enter 1–64 prompt tokens.") }
+    guard (1...Self.promptLimit).contains(next.count) else { throw LabError("Enter 1–64 prompt tokens.") }
     var sequence = next
     try Task.checkCancellation()
     let session = try await Session.load(path, maxLoadBytes: 16_000_000, admission: admission)
     do {
       let ports = try await session.signature()
+      let promptRows = next.count
       let names = ports.outputs.map(\.name)
       var past: [String: Tensor] = [:]
       var offset = 0
       var previous = try codec.decode(sequence, skipSpecialTokens: true)
-      for step in 0..<32 {
+      for step in 0..<Self.generationLimit {
         try Task.checkCancellation()
         var inputs: [String: Tensor] = try [
           "input_ids": ids(next),
@@ -63,6 +84,7 @@ struct Stories: Sendable {
           if seconds > 0 { timing.prefillRate = Double(next.count) / seconds }
         }
         try Task.checkCancellation()
+        let rows = offset + next.count
         let vocab = 50257
         guard let logits = try past["logits"]?.floats(), logits.count == next.count * vocab else {
           throw LabError("Unexpected TinyStories output.")
@@ -72,6 +94,11 @@ struct Stories: Sendable {
           throw LabError("Invalid TinyStories prediction.")
         }
         let id = Int64(best - last.startIndex)
+        if id == 50256 || step == Self.generationLimit - 1 {
+          let bytes = past.filter { $0.key.hasPrefix("present.") }.values.reduce(0) { $0 + $1.bytes.count }
+          timing.cacheSummary = Self.cacheEstimate(ports, from: promptRows, to: rows)
+            + "\nReturned KV · \(bytes) B"
+        }
         if id == 50256 {
           timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: false)
           break

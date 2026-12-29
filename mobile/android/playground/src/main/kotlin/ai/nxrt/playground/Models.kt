@@ -668,6 +668,7 @@ internal fun Models(lifecycle: Lifecycle) {
         if (slot != null) {
             if (slot.source == stories.model.url.toString()) {
                 key(slot.root) {
+                    declaration?.let { Text(stories.cacheEstimate(it.signature, 0, Stories.maxRows)) }
                     StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
                 }
             }

@@ -37,7 +37,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Packaging #6382](https://github.com/justinchuby/nxrt/issues/6382) | SwiftPM XCFramework and Maven AAR. Check [module inventories](#offline-sdk-inventory) and [independent consumers](#standalone-sdk-startup). | [#6574](https://github.com/justinchuby/nxrt/pull/6574) · [#6576](https://github.com/justinchuby/nxrt/pull/6576) · [#6652](https://github.com/justinchuby/nxrt/pull/6652) | Verify published artifacts from clean apps and measure release builds on physical devices. |
 | [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Run [cross-format KV handoff](#cross-format-kv-handoff) and [generation cancellation](#playground-resource-policy) with independent consumers. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend declared workflows beyond packaged text and default graphs. Verify long-running cancellation and close under device pressure. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Check [Hub pins and sidecars](#search-and-browse), [interrupted transfers](#test-interruption-during-a-live-download), offline reopen and failed updates. | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6666](https://github.com/justinchuby/nxrt/pull/6666) · [#6669](https://github.com/justinchuby/nxrt/pull/6669) | Qualify gated access and revocation separately from public downloads. On phones test process loss and space reclamation after the last lease. |
-| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Account for context-dependent KV growth, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
+| [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Extend [dense KV growth](#compare-context-lengths) to provider-reported opaque state, shared backing and transfer overlap. Invalidate cached evidence when execution conditions change. Calibrate peak estimates on devices. |
 | [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) for generic inputs, TinyStories, live camera and [streaming speech](#streaming-speech-checks). | [#6634](https://github.com/justinchuby/nxrt/pull/6634) · [#6671](https://github.com/justinchuby/nxrt/pull/6671) · [#6675](https://github.com/justinchuby/nxrt/pull/6675) · [#6676](https://github.com/justinchuby/nxrt/pull/6676) · [#6679](https://github.com/justinchuby/nxrt/pull/6679) | Exercise accessibility, including assistive navigation and large text. Qualify real camera and microphone capture and permission flows on hardware. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
 | [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Inject [pressure and cancellation](#playground-resource-policy), [compare diagnostics](#diagnostics-overhead) and [replay a public Lab report](#standalone-lab-replay). | [#6682](https://github.com/justinchuby/nxrt/pull/6682) · [#6683](https://github.com/justinchuby/nxrt/pull/6683) · [#6686](https://github.com/justinchuby/nxrt/pull/6686) · [#6687](https://github.com/justinchuby/nxrt/pull/6687) · [#6690](https://github.com/justinchuby/nxrt/pull/6690) | Extend replay beyond the bundled graph. Measure sustained throughput, throttling and memory on hardware. Check accelerator fences and diagnostics overhead on devices. |
@@ -1138,6 +1138,50 @@ running. Placement inspection remains available for oversized requests.
 Weights, intermediate activations, state growth, allocator alignment, copies,
 and shared backing are outside the estimate. A small payload establishes
 neither operator compatibility nor peak memory fit.
+
+### Compare context lengths
+
+For a graph with explicit KV feeds, select the inputs named by its contract.
+In [the attention fixture](native/tests/attention.onnx.textproto), `pk` and
+`pv` share one dynamic past-length dimension at axis 2. Inspect first, then
+compare lengths without allocating a cache or loading an execution provider.
+
+```swift
+let signature = try await Session.inspect(url).signature
+if let shape = signature.inputs.first(where: { $0.name == "pk" })?.shape,
+   shape.count == 4, shape[2] < 0 {
+  let change = try signature.inputPayloadChange(
+    names: ["pk", "pv"], from: [shape[2]: 0], to: [shape[2]: 131072])
+  print(change.deltaBytes as Any) // 2097152
+}
+```
+
+```kotlin
+import ai.nxrt.inputPayloadChange
+
+val signature = Session.inspect(file.absolutePath).signature
+val shape = checkNotNull(signature.inputs.single { it.name == "pk" }.shape)
+require(shape.size == 4 && shape[2] < 0)
+val change = signature.inputPayloadChange(
+    setOf("pk", "pv"), mapOf(shape[2] to 0L), mapOf(shape[2] to 131072L))
+println(change.deltaBytes) // 2097152
+```
+
+Supply only symbols of the selected inputs. Explicitly selected initializer
+inputs count too. Inspect `before.inputs` and `after.inputs` for unknowns.
+A decrease gives a negative delta. If either total is unknown, the delta
+is unavailable. The SDK makes no assumptions about axis order, layer count,
+weight precision or the physical layout of opaque state.
+
+In Playground, **Inspect model** on [TinyStories](catalog/tiny.json) shows
+the largest logical KV payload for the demo. The first forward consumes up
+to 64 prompt tokens and predicts one token. Up to 31 more forwards yield
+95 cached rows. The pinned graph uses 16 Float32 feeds with 16 heads and
+four values per head, or 4,096 bytes per row at batch one. Its quantized
+weights do not determine cache precision. After generation compare the
+estimated payload at the final processed length with the bytes of the
+returned KV tensors. Neither includes logits, workspace or overlapping
+old and new buffers. The report cannot certify that a device has enough RAM.
 
 ## Choose execution placement
 

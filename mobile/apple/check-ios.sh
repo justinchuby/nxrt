@@ -134,7 +134,7 @@ if [[ "${2:-}" == --playground ]]; then
         testInFlightPressure testSpeechWindows testSpeechResampling testSpeechSlowConsumerKeepsFinalWindow
         testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
-        testPackageDirectoryHints testMixedFeeds testImageInput
+        testPackageDirectoryHints testMixedFeeds testImageInput testContextGrowth
         testMemoryWarning testStateLab testMediaInputs testPackagedGraph
     )
     for name in "${required[@]}"; do

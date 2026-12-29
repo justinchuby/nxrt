@@ -1,6 +1,8 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.ModelSignature
+import ai.nxrt.inputPayloadChange
 import ai.nxrt.Session
 import ai.nxrt.Tensor
 import ai.nxrt.Tokenizer
@@ -16,11 +18,40 @@ import java.io.File
 import kotlinx.coroutines.*
 
 internal class Stories(context: Context) {
+    companion object {
+        private const val promptLimit = 64
+        private const val generationLimit = 32
+        const val maxRows = promptLimit + generationLimit - 1
+    }
+
     private fun Context.pin(name: String) =
         HubArtifact(assets.open(name).bufferedReader().use { it.readText() }, 16_000_000)
 
     val model = context.pin("tiny.json")
     val tokenizer = context.pin("tiny_tokenizer.json")
+
+    // Only this pinned demo knows which tensor inputs carry KV and their axes.
+    fun cacheEstimate(signature: ModelSignature, from: Int, to: Int): String {
+        val unknown = "KV payload estimate unavailable"
+        val cache = signature.inputs.filter { it.name.startsWith("past_key_values.") }
+        if (cache.isEmpty()) return unknown
+        val begin = mutableMapOf<Long, Long>()
+        val end = mutableMapOf<Long, Long>()
+        for (port in cache) {
+            val shape = port.shape ?: return unknown
+            if (shape.size != 4 || shape[2] >= 0 || shape[2] == shape[0] || (shape[0] != 1L && shape[0] >= 0)) return unknown
+            if (shape[0] < 0) {
+                begin[shape[0]] = 1
+                end[shape[0]] = 1
+            }
+            begin[shape[2]] = from.toLong()
+            end[shape[2]] = to.toLong()
+        }
+        val change = signature.inputPayloadChange(cache.map { it.name }.toSet(), begin, end)
+        val bytes = change.after.inputBytes ?: return unknown
+        val growth = change.deltaBytes ?: return unknown
+        return "KV estimate · $to rows · $bytes B (+$growth B since $from rows) · excludes workspace"
+    }
 
     private fun ids(values: LongArray) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
 
@@ -34,7 +65,8 @@ internal class Stories(context: Context) {
             val path = model.open(root)
             Tokenizer(tokenizer.open(root).readBytes()).use { codec ->
                 var next = codec.encode(prompt)
-                require(next.size in 1..64) { "Enter 1–64 prompt tokens." }
+                require(next.size in 1..promptLimit) { "Enter 1–64 prompt tokens." }
+                val promptRows = next.size
                 val sequence = next.toMutableList()
                 ensureActive()
                 Session.open(path.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { session ->
@@ -43,7 +75,7 @@ internal class Stories(context: Context) {
                     var past = emptyMap<String, Tensor>()
                     var offset = 0
                     var previous = codec.decode(sequence.toLongArray(), skipSpecialTokens = true)
-                    for (step in 0 until 32) {
+                    for (step in 0 until generationLimit) {
                         ensureActive()
                         val inputs = ports.inputs.associate { port ->
                             port.name to when (port.name) {
@@ -69,6 +101,11 @@ internal class Stories(context: Context) {
                         val vocab = 50257
                         check(logits.size == vocab * next.size)
                         val id = (0 until vocab).maxBy { logits[logits.size - vocab + it].also { check(it.isFinite()) } }
+                        if (id == 50256 || step == generationLimit - 1) {
+                            val bytes = past.filterKeys { it.startsWith("present.") }.values.sumOf { it.data.size.toLong() }
+                            timing.cacheSummary = cacheEstimate(ports, promptRows, offset + next.size) +
+                                "\nReturned KV · $bytes B"
+                        }
                         if (id == 50256) {
                             timing.record((elapsedRealtimeNanos() - start) / 1e9, false)
                             break

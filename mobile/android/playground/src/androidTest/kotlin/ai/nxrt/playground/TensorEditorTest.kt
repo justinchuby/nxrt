@@ -1,12 +1,38 @@
 package ai.nxrt.playground
 
 import ai.nxrt.Session
+import ai.nxrt.inputPayloadChange
 import ai.nxrt.tensorPayload
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import org.junit.Test
 
 class TensorEditorTest {
+    @Test fun contextGrowth() {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val file = File.createTempFile("attention", ".onnx.textproto", runner.targetContext.cacheDir)
+        try {
+            runner.context.assets.open("attention.onnx.textproto").use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            val signature = Session.inspect(file.absolutePath).signature
+            val past = checkNotNull(signature.inputs.single { it.name == "pk" }.shape)[2]
+            val names = setOf("pk", "pv")
+            val growth = signature.inputPayloadChange(names, mapOf(past to 0L), mapOf(past to 131072L))
+            check(growth.before.inputBytes == 0L && growth.after.inputBytes == 2097152L)
+            check(growth.deltaBytes == 2097152L)
+            check(signature.inputPayloadChange(names, mapOf(past to 16L), mapOf(past to 8L)).deltaBytes == -128L)
+            val unknown = signature.inputPayloadChange(names, emptyMap(), mapOf(past to Long.MAX_VALUE))
+            check(unknown.before.inputs.first().unknown == ai.nxrt.TensorPayload.Unknown.Dimension)
+            check(unknown.after.inputs.first().unknown == ai.nxrt.TensorPayload.Unknown.Overflow)
+            check(unknown.deltaBytes == null)
+            check(runCatching { signature.inputPayloadChange(emptySet(), emptyMap(), emptyMap()) }.isFailure)
+            check(runCatching { signature.inputPayloadChange(setOf("pk", "absent"), emptyMap(), emptyMap()) }.isFailure)
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun imageInput() = kotlinx.coroutines.runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val bitmap = context.photo(null)
