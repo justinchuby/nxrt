@@ -22,6 +22,7 @@ use crate::{Result, SessionError};
 
 #[path = "mixed_build.rs"]
 mod mixed;
+mod ordered;
 pub(crate) use mixed::{compiled_host_fallback, optional_host_compiler};
 
 /// Ordered candidates may decline. An assigned slot must succeed or fail in place.
@@ -44,6 +45,14 @@ struct BuildPlacement {
 }
 
 impl BuildPlacement {
+    fn whole(self, selection: Selection) -> Self {
+        Self {
+            selection,
+            hetero_enabled: false,
+            ..self
+        }
+    }
+
     fn compile(
         self,
         graph: Graph,
@@ -81,6 +90,7 @@ impl BuildPlacement {
     }
 }
 
+#[derive(Clone)]
 struct SessionBuildEnvironment {
     placement_mode: BuildPlacement,
     selected: BuildEnvironment,
@@ -268,35 +278,6 @@ pub(super) fn explicit_mixed_cpu_owner(
         .find(|slot| slot.provider.device_type() == DeviceType::Cpu)
 }
 
-fn ordered_closed_region_candidates<'a>(
-    graph: &Graph,
-    slots: &'a [ProviderPlacement],
-    allow_live_functions: bool,
-) -> Option<(&'a [ProviderPlacement], &'a ProviderPlacement, bool)> {
-    let (completion, requested) = slots.split_last()?;
-    // A non-Host binding could trigger a separate Host retry.
-    if requested.is_empty()
-        || graph.nodes().is_empty()
-        || slots
-            .iter()
-            .any(|slot| !slot.provider.device_id().is_host_accessible())
-        || !requested
-            .iter()
-            .all(|slot| slot.provider.independent_regions().is_none())
-    {
-        return None;
-    }
-    let plain_source = crate::hetero::is_plain_region_source(graph);
-    // Private artifacts still use compatibility. Only an audited retry
-    // without a terminal fallback can split a live function source.
-    (plain_source
-        || crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-        || (allow_live_functions
-            && crate::hetero::is_unprepared_region_source(graph)
-            && crate::hetero::is_flat_host_region_source(graph)))
-    .then_some((requested, completion, plain_source))
-}
-
 #[cfg(test)]
 fn heterogeneous_api_error_for_test() -> SessionError {
     SessionError::Internal(
@@ -444,8 +425,6 @@ fn build_ordered_with_policy(
     explicit_plan: Option<&crate::hetero::HeterogeneousPlan>,
     try_host_root: bool,
 ) -> Result<SessionPlan> {
-    use crate::hetero::PlacementDecision;
-
     let preparation = if preserve_single_opset {
         crate::PreparationOptions::Export
     } else {
@@ -453,11 +432,6 @@ fn build_ordered_with_policy(
     };
     let require_cuda = runtime_policy.require_cuda;
     let log_growing_symbols = runtime_policy.log_growing_symbols;
-    let crate::ExecutionProviderOrder {
-        primary,
-        additional,
-    } = providers;
-
     let placement_mode = BuildPlacement {
         preparation,
         require_cuda,
@@ -467,11 +441,6 @@ fn build_ordered_with_policy(
         selection: Selection::Automatic,
         preserve_single_opset,
     };
-    let whole = |selection| BuildPlacement {
-        selection,
-        hetero_enabled: false,
-        ..placement_mode
-    };
     let selected = BuildEnvironment {
         load_limits: *limits,
         fallback_ep,
@@ -480,19 +449,70 @@ fn build_ordered_with_policy(
         model_path,
         shared_weights,
     };
-    let probe_host_root = |graph: &Graph,
-                           weights: &Arc<WeightStore>,
-                           provider: &Arc<dyn ExecutionProvider>,
-                           selected: &BuildEnvironment| {
-        if !try_host_root || require_cuda || preserve_single_opset {
-            return Ok(None);
-        }
-        try_compile_host_root(graph, weights, provider, preparation, selected)
+
+    let mut environment = SessionBuildEnvironment {
+        placement_mode,
+        selected,
     };
-    // A flat, complete root needs no separate fallback if the caller
-    // configured the exact same Host, directly or inside the composite.
-    // Children may still require independent fallback dispatch.
-    let probe_requested_host_root = |graph: &Graph, provider: &Arc<dyn ExecutionProvider>| {
+    // Explicit assignments never enter provider discovery or implicit retry.
+    if let Some(plan) = explicit_plan {
+        return environment.build_assigned(graph, weights, providers, plan, try_host_root);
+    }
+    let crate::ExecutionProviderOrder {
+        primary,
+        additional,
+    } = providers;
+    if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
+        return Err(SessionError::ExecutionProviderUnavailable(format!(
+            "SessionRuntimePolicy::require_cuda requires a CUDA primary in the ordered provider list; '{}' is bound to {:?}. Configure CUDA first or disable require_cuda",
+            primary.name(),
+            primary.device_id(),
+        )));
+    }
+    if primary.requires_exclusive_graph_claim() && !additional.is_empty() {
+        return Err(SessionError::ExecutionProviderUnavailable(format!(
+            "provider '{}' requires exclusive graph ownership; select it as the only execution provider",
+            primary.name()
+        )));
+    }
+
+    if additional.is_empty() || require_cuda {
+        if let Some(exec) = environment.probe_root(try_host_root, &graph, &weights, &primary)? {
+            return Ok(exec);
+        }
+        return mixed::build_with_placement(graph, weights, primary, environment);
+    }
+    // EPContext artifacts belong to the primary registration.
+    if nxrt_loader::ep_context_nodes(&graph).next().is_some() {
+        environment.placement_mode.hetero_enabled = false;
+        return mixed::build_with_placement(graph, weights, primary, environment);
+    }
+    if let Some(fallback) = &environment.selected.fallback_ep {
+        validate_cpu_fallback(fallback.as_ref())?;
+    }
+    prepare_execution(&mut graph)?;
+    ordered::build(
+        Arc::new(graph),
+        weights,
+        primary,
+        additional,
+        environment,
+        try_host_root,
+    )
+}
+
+impl SessionBuildEnvironment {
+    fn probe_root(
+        &self,
+        enabled: bool,
+        graph: &Graph,
+        weights: &Arc<WeightStore>,
+        provider: &crate::Provider,
+    ) -> Result<Option<SessionPlan>> {
+        let selected = &self.selected;
+        // A flat, complete root needs no separate fallback if the caller
+        // configured the exact same Host, directly or inside the composite.
+        // Children may still require independent fallback dispatch.
         if let Some(configured) = &selected.fallback_ep {
             if !graph.subgraphs().is_empty()
                 || !Arc::ptr_eq(
@@ -504,14 +524,35 @@ fn build_ordered_with_policy(
             }
             validate_cpu_fallback(configured.as_ref())?;
         }
-        probe_host_root(graph, &weights, provider, &selected)
-    };
-    // Honor an explicit PlacementPlanner assignment directly so hard
-    // caller controls (require_exclusive, exclude_ep, pin_region, budget
-    // spills) govern actual execution rather than being ignored.
-    if let Some(plan) = explicit_plan {
-        let slots: Vec<ProviderPlacement> = std::iter::once(Arc::clone(&primary))
-            .chain(additional.iter().cloned())
+        let mode = self.placement_mode;
+        if !enabled || mode.require_cuda || mode.preserve_single_opset {
+            return Ok(None);
+        }
+        try_compile_host_root(graph, weights, provider, mode.preparation, selected)
+    }
+
+    fn build_assigned(
+        self,
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        providers: crate::ExecutionProviderOrder,
+        plan: &crate::hetero::HeterogeneousPlan,
+        try_host_root: bool,
+    ) -> Result<SessionPlan> {
+        let crate::ExecutionProviderOrder {
+            primary,
+            additional,
+        } = providers;
+        let BuildPlacement {
+            require_cuda,
+            preserve_single_opset,
+            preparation,
+            log_growing_symbols,
+            ..
+        } = self.placement_mode;
+        let limits = &self.selected.load_limits;
+        let slots: Vec<ProviderPlacement> = std::iter::once(primary)
+            .chain(additional)
             .enumerate()
             .map(|(idx, provider)| ProviderPlacement {
                 ep: EpId(idx as u32),
@@ -529,12 +570,12 @@ fn build_ordered_with_policy(
                 &weights,
                 &slots,
                 &DeviceBuild {
-                    shared_weights: selected.shared_weights.clone(),
+                    shared_weights: self.selected.shared_weights.clone(),
                     limits,
-                    model_path: selected.model_path.as_deref(),
+                    model_path: self.selected.model_path.as_deref(),
                     preparation,
                     log_growing_symbols,
-                    resources: selected.execution_resources,
+                    resources: self.selected.execution_resources,
                 },
             );
         }
@@ -563,16 +604,17 @@ fn build_ordered_with_policy(
                     None,
                     log_growing_symbols,
                     preparation,
-                    &selected,
+                    &self.selected,
                 )?
                 .ok_or_else(|| SessionError::Internal(
                     "an accepted compiled Host assignment unexpectedly declined; rebuild its source offers before compiling".into(),
                 ));
             }
             let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
-            mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
+            mixed::prepare_for_placement(&mut effective_graph, self.selected.fallback_ep.as_ref())?;
             if assigned.is_some()
-                && let Some(exec) = probe_requested_host_root(&effective_graph, &chosen)?
+                && let Some(exec) =
+                    self.probe_root(try_host_root, &effective_graph, &weights, &chosen)?
             {
                 return Ok(exec);
             }
@@ -581,8 +623,8 @@ fn build_ordered_with_policy(
                 weights,
                 chosen,
                 SessionBuildEnvironment {
-                    placement_mode: whole(Selection::Assigned(target_ep)),
-                    selected,
+                    placement_mode: self.placement_mode.whole(Selection::Assigned(target_ep)),
+                    selected: self.selected,
                 },
                 None,
             );
@@ -593,470 +635,19 @@ fn build_ordered_with_policy(
         }
         let cpu = match explicit_mixed_cpu_owner(&slots) {
             Some(slot) => Arc::clone(&slot.provider),
-            None => resolve_cpu_fallback(selected.fallback_ep.as_ref())?,
+            None => resolve_cpu_fallback(self.selected.fallback_ep.as_ref())?,
         };
-        return RegionPlanBuilder {
+        RegionPlanBuilder {
             weights: &weights,
             providers: &slots,
             memory_owner: &cpu,
-            execution_resources: selected.execution_resources,
+            execution_resources: self.selected.execution_resources,
             log_growing_symbols,
             preparation,
             limits,
-            shared_weights: selected.shared_weights,
+            shared_weights: self.selected.shared_weights,
         }
-        .build(plan.clone(), &Arc::new(graph));
-    }
-    if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
-        return Err(SessionError::ExecutionProviderUnavailable(format!(
-            "SessionRuntimePolicy::require_cuda requires a CUDA primary in the ordered provider list; '{}' is bound to {:?}. Configure CUDA first or disable require_cuda",
-            primary.name(),
-            primary.device_id(),
-        )));
-    }
-    if primary.requires_exclusive_graph_claim() && !additional.is_empty() {
-        return Err(SessionError::ExecutionProviderUnavailable(format!(
-            "provider '{}' requires exclusive graph ownership; select it as the only execution provider",
-            primary.name()
-        )));
-    }
-    if additional.is_empty() || require_cuda {
-        if let Some(exec) = probe_requested_host_root(&graph, &primary)? {
-            return Ok(exec);
-        }
-        return mixed::build_with_placement(
-            graph,
-            weights,
-            primary,
-            SessionBuildEnvironment {
-                placement_mode,
-                selected,
-            },
-        );
-    }
-    // Compiled EPContext artifacts are restored specifically on the primary
-    // and cannot enter the ordered or heterogeneous placement paths.
-    if nxrt_loader::ep_context_nodes(&graph).next().is_some() {
-        return mixed::build_with_placement(
-            graph,
-            weights,
-            primary,
-            SessionBuildEnvironment {
-                placement_mode: whole(Selection::Automatic),
-                selected,
-            },
-        );
-    }
-    if let Some(fallback) = &selected.fallback_ep {
-        validate_cpu_fallback(fallback.as_ref())?;
-    }
-    prepare_execution(&mut graph)?;
-    // Ordered Device probes, any subsequent mixed search and the selected
-    // regions share this source. Only a private mutable build needs a copy.
-    let graph = Arc::new(graph);
-    let mut primary_decline = None;
-    let terminal_slot = EpId((1 + additional.len()) as u32);
-    let mut whole_declines: Vec<_> = std::iter::repeat_with(mixed::WholeProbe::default)
-        .take(1 + additional.len())
-        .collect();
-    let mut source =
-        OrderedHostSource::new(&graph, &weights, limits, selected.model_path.as_deref());
-    if hetero_enabled && graph.subgraphs().is_empty() && !preserve_single_opset {
-        source = source.with_requested_slots(whole_declines.len());
-    }
-    for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
-        if let Some(exec) = probe_requested_host_root(&graph, ep)? {
-            return Ok(exec);
-        }
-        let slot = ProviderPlacement {
-            ep: EpId(index as u32),
-            provider: ep.clone(),
-        };
-        let mode = whole(Selection::Ordered(slot.ep));
-        // Give each registration its full turn on the immutable source.
-        // Once a complete region cover wins, no candidate gets a private
-        // mutable graph or a second chance to override the selection.
-        if let Some(exec) = mixed::try_build_homogeneous_host_cover(
-            &source,
-            slot,
-            mode,
-            &selected,
-            mixed::HomogeneousHostSearch::PreferWhole,
-        )? {
-            return Ok(exec);
-        }
-        match mixed::build_whole_candidate(
-            Arc::clone(&graph),
-            Arc::clone(&weights),
-            Arc::clone(ep),
-            SessionBuildEnvironment {
-                placement_mode: mode,
-                selected: selected.clone(),
-            },
-            Some(&mut whole_declines[index]),
-        ) {
-            Ok(exec) => return Ok(exec),
-            Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
-                if index == 0 {
-                    primary_decline = Some(error);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let primary_decline = primary_decline.ok_or_else(|| {
-        SessionError::Internal("ordered placement did not record the primary decline".into())
-    })?;
-
-    // Whole-graph coverage and partition eligibility are independent.
-    // Keep managed strings on the existing primary/host placement path.
-    let split_eligible = match crate::hetero::validate_top_level_tensor_graph(&graph) {
-        Ok(()) => true,
-        Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => false,
-        Err(error) => return Err(error),
-    };
-    if split_eligible && needs_host_string_split(&graph, primary.as_ref()) {
-        return mixed::build_with_placement(
-            Arc::unwrap_or_clone(graph),
-            weights,
-            primary,
-            SessionBuildEnvironment {
-                placement_mode,
-                selected,
-            },
-        );
-    }
-    // The terminal fallback owns the full graph without reopening mixed placement.
-    let build_terminal_fallback =
-        |graph: Arc<Graph>, weights, mut selected: BuildEnvironment, primary_decline| {
-            let cpu = selected.fallback_ep.take().ok_or(primary_decline)?;
-            if let Some(exec) = probe_host_root(&graph, &weights, &cpu, &selected)? {
-                return Ok(exec);
-            }
-            mixed::build_terminal_candidate(
-                graph,
-                weights,
-                ProviderPlacement {
-                    ep: terminal_slot,
-                    provider: cpu,
-                },
-                SessionBuildEnvironment {
-                    placement_mode: whole(Selection::Automatic),
-                    selected,
-                },
-            )
-        };
-    // Only a coverage decline grants implicit whole fallback. A provider
-    // type alone cannot authorize retrying a failed preparation.
-    let primary_coverage = whole_declines[0].coverage.take();
-    let no_terminal_whole_fallback = primary_coverage.is_none() && selected.fallback_ep.is_none();
-    let mut use_configured_whole_fallback = false;
-    if split_eligible && hetero_enabled {
-        let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
-        let slots = std::iter::once(Arc::clone(&primary))
-            .chain(additional)
-            .chain(std::iter::once(Arc::clone(&cpu)))
-            .zip(0_u32..)
-            .map(|(provider, id)| ProviderPlacement {
-                ep: EpId(id),
-                provider,
-            })
-            .collect::<Vec<_>>();
-        let compiled_host_eligible = !preserve_single_opset;
-        let try_host_cover = |slots, full_order| {
-            mixed::try_build_ordered_host_cover(
-                &source,
-                slots,
-                &cpu,
-                preparation,
-                log_growing_symbols,
-                &selected,
-                full_order,
-            )
-        };
-        let retained = if compiled_host_eligible {
-            match try_host_cover(&slots, true)? {
-                ControlFlow::Break(exec) => return Ok(exec),
-                ControlFlow::Continue(plan) => plan,
-            }
-        } else {
-            None
-        };
-        let mut prepared_source = None;
-        let try_device_cover = |audit_function_cuts| {
-            #[cfg(test)]
-            crate::hetero::note_ordered_device_cover_attempt();
-            mixed::try_build_ordered_device_host_cover(
-                &source,
-                &slots,
-                placement_mode,
-                &selected,
-                audit_function_cuts,
-                &whole_declines,
-            )
-        };
-        let mut custom_device_declined = false;
-        if primary_coverage.is_none()
-            && selected.fallback_ep.is_some()
-            && source.portable.get() == Some(&true)
-            && let [requested @ .., _] = slots.as_slice()
-            && requested
-                .iter()
-                .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
-            && matches!(crate::hetero::standalone_shape_refusal(&graph), Ok(None))
-        {
-            let (source, changed) = nxrt_executor::placement_source(
-                &graph,
-                &slots,
-                limits,
-                crate::executor::executor_owns_node,
-            )?;
-            if crate::hetero::is_unprepared_region_source(&source) {
-                // The requested compilers cannot contribute standalone work,
-                // so both coverage and a miss lead to whole fallback preparation.
-                source.topological_order()?;
-                drop(source);
-                tracing::trace!(
-                    "ordered Host cover declined; preparing the configured whole fallback without standalone discovery"
-                );
-                return build_terminal_fallback(graph, weights, selected, primary_decline);
-            }
-            prepared_source = Some((source, changed));
-        }
-        if primary_coverage.is_none()
-            && let Some((requested, completion, plain_source)) =
-                ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
-        {
-            let has_resident_device = std::cell::LazyCell::new(|| {
-                requested.iter().any(|slot| {
-                    crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_some()
-                })
-            });
-            let known_rank_tensors = || {
-                graph
-                    .values()
-                    .values()
-                    .all(|value| value.tensor_shape().is_some())
-            };
-            if no_terminal_whole_fallback && plain_source {
-                if !graph.model_functions.is_empty() {
-                    // This shortcut no longer enters legalization for dormant catalogs.
-                    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
-                        .graph(&graph, 0)?;
-                }
-                // The implicit CPU cannot run the graph alone.
-                return try_device_cover(false)?.ok_or(primary_decline);
-            }
-            if no_terminal_whole_fallback
-                && compiled_host_eligible
-                && (*has_resident_device
-                    || crate::hetero::can_skip_closed_provider_leaf_discovery(&graph)
-                    || source.portable.get() == Some(&true))
-            {
-                match crate::hetero::standalone_shape_refusal(&graph) {
-                    Ok(shape_refusal) if shape_refusal.is_none() || known_rank_tensors() => {
-                        // Only static standalone geometry needs
-                        // legalization. Device admission still checks the
-                        // source budget before discovery for all geometry.
-                        if shape_refusal.is_none() && source.portable.get() != Some(&true) {
-                            nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
-                                .graph(&graph, 0)?;
-                        }
-                        let live = nxrt_executor::contains_model_function_calls(&graph);
-                        if *has_resident_device && let Some(exec) = try_device_cover(live)? {
-                            return Ok(exec);
-                        }
-                        // Symbolic interiors cannot form an extracted split. The
-                        // implicit CPU cannot replace the requested providers.
-                        if shape_refusal.is_some() || (!*has_resident_device && !live) {
-                            return Err(primary_decline);
-                        }
-                        // A budget audit alone does not check inferred shapes.
-                        // Legalization may also expose compatibility artifacts
-                        // which genuinely need the standalone placement path.
-                        let (source, changed) = if live {
-                            nxrt_executor::placement_source(
-                                &graph,
-                                &slots,
-                                limits,
-                                crate::executor::executor_owns_node,
-                            )?
-                        } else {
-                            (std::borrow::Cow::Borrowed(graph.as_ref()), false)
-                        };
-                        if crate::hetero::is_unprepared_region_source(&source) {
-                            if *has_resident_device {
-                                source.topological_order()?;
-                                crate::hetero::check_whole_completion(
-                                    &source, requested, completion,
-                                )?;
-                                return Err(primary_decline);
-                            }
-                            if !nxrt_executor::contains_model_function_calls(&source) {
-                                return Err(primary_decline);
-                            }
-                        }
-                        prepared_source = Some((source, changed));
-                        custom_device_declined = *has_resident_device;
-                    }
-                    // A non-tensor or unknown-rank value isn't a symbolic
-                    // tensor interior. Keep its existing diagnostic path.
-                    Ok(_) | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if compiled_host_eligible && !no_terminal_whole_fallback {
-                let fallback_is_compile_only = selected
-                    .fallback_ep
-                    .as_deref()
-                    .is_some_and(|ep| ep.independent_regions().is_none());
-                if fallback_is_compile_only {
-                    // This cohort has no standalone assignment. Preserve the
-                    // eligibility of the optional Device retry, not the probe.
-                    match crate::hetero::standalone_shape_refusal(&graph) {
-                        Ok(None) => {
-                            nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
-                                .graph(&graph, 0)?;
-                            if let Some(exec) = try_device_cover(false)? {
-                                return Ok(exec);
-                            }
-                        }
-                        Ok(Some(_))
-                            if *has_resident_device
-                                && known_rank_tensors()
-                                && crate::placement::compile_only_host_compiler(cpu.as_ref()) =>
-                        {
-                            // A symbolic interior precludes an extracted split. Try
-                            // the requested Device cuts before the terminal Host.
-                            if let Some(exec) = try_device_cover(false)? {
-                                return Ok(exec);
-                            }
-                        }
-                        Ok(Some(placement_summary)) => {
-                            tracing::trace!(%placement_summary, "keeping the configured whole fallback without an eligible ordered Device retry");
-                        }
-                        Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                            tracing::trace!(%error, "keeping the configured whole fallback without an eligible ordered Device retry");
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    return build_terminal_fallback(graph, weights, selected, primary_decline);
-                }
-                if requested.iter().all(|slot| {
-                    let provider = slot.provider.as_ref();
-                    provider.host_region_compiler().is_some()
-                        && crate::plugin_provider::resident_device_plugin(provider).is_none()
-                }) {
-                    // No requested standalone region can join the fallback.
-                    return build_terminal_fallback(graph, weights, selected, primary_decline);
-                }
-            }
-        }
-        let discovery = (|| {
-            if let Some(plan) = retained {
-                return plan.admit_ordered_split(std::borrow::Cow::Borrowed(&graph), false, &slots);
-            }
-            #[cfg(test)]
-            crate::hetero::note_ordered_region_search();
-            let source = match prepared_source {
-                Some(source) => source,
-                None => {
-                    if let Some(reason) = crate::hetero::standalone_shape_refusal(&graph)? {
-                        return Ok(ControlFlow::Break(reason));
-                    }
-                    nxrt_executor::placement_source(
-                        &graph,
-                        &slots,
-                        limits,
-                        crate::executor::executor_owns_node,
-                    )?
-                }
-            };
-            crate::hetero::place_regions(source, &slots)
-        })();
-        let mut unclaimed = None;
-        let retry_device = match discovery {
-            Ok(ControlFlow::Continue(PlacementDecision::SingleProvider(ep))) => {
-                let only_implicit_cpu = no_terminal_whole_fallback
-                    && slots.last().is_some_and(|completion| completion.ep == ep);
-                if only_implicit_cpu
-                    && compiled_host_eligible
-                    && selected.execution_resources.is_none()
-                    && slots
-                        .iter()
-                        .any(|slot| !slot.provider.device_id().is_host_accessible())
-                    && !nxrt_executor::contains_model_function_calls(&graph)
-                {
-                    // Completion alone cannot win. Live function offers must
-                    // still see the original, unfiltered provider cohort.
-                    let hosts: Vec<_> = slots
-                        .iter()
-                        .filter(|slot| slot.provider.device_id().is_host_accessible())
-                        .cloned()
-                        .collect();
-                    if let ControlFlow::Break(exec) = try_host_cover(&hosts, false)? {
-                        return Ok(exec);
-                    }
-                }
-                only_implicit_cpu
-            }
-            Ok(ControlFlow::Continue(PlacementDecision::Heterogeneous(plan))) => {
-                match (RegionPlanBuilder {
-                    weights: &weights,
-                    providers: &slots,
-                    memory_owner: &cpu,
-                    execution_resources: selected.execution_resources.clone(),
-                    log_growing_symbols,
-                    preparation,
-                    limits,
-                    shared_weights: selected.shared_weights.clone(),
-                })
-                .try_candidate(*plan, &graph, None)?
-                {
-                    Some(session) => return Ok(session),
-                    None => false,
-                }
-            }
-            // Closed regions can prove their own cuts for symbolic interiors,
-            // indivisible graph claims and unsupported peer transfers.
-            Ok(ControlFlow::Break(_)) => no_terminal_whole_fallback,
-            Err(error @ SessionError::UnsupportedOp { .. }) => {
-                unclaimed = Some(error);
-                true
-            }
-            Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => false,
-            Err(error) => return Err(error),
-        };
-        if retry_device
-            && !custom_device_declined
-            && let Some(exec) = try_device_cover(false)?
-        {
-            return Ok(exec);
-        }
-        if let Some(error) = unclaimed {
-            if selected.fallback_ep.is_none() {
-                return Err(error);
-            }
-            tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
-            use_configured_whole_fallback = true;
-        }
-    }
-
-    if let Some(report) = primary_coverage.filter(|_| !use_configured_whole_fallback) {
-        // The primary transaction has already drained. Preserve its report
-        // and compile only the fallback against the original ordered source.
-        build_replacement(
-            Arc::unwrap_or_clone(graph),
-            weights,
-            primary,
-            whole(Selection::Automatic),
-            selected,
-            report,
-        )
-        .map(SessionPlan::direct)
-        .map_err(|failure| failure.into_error().into())
-    } else {
-        build_terminal_fallback(graph, weights, selected, primary_decline)
+        .build(plan.clone(), &Arc::new(graph))
     }
 }
 
@@ -1153,102 +744,94 @@ pub(crate) fn build_with_mode(
     )
 }
 
-fn build_selected_for_session(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    ep: Arc<dyn ExecutionProvider>,
-    placement: BuildPlacement,
-    environment: BuildEnvironment,
-) -> Result<Executor> {
-    build_selected_for_session_with_failure_phase(graph, weights, ep, placement, environment)
-        .map_err(|failure| failure.into_error().into())
-}
+impl SessionBuildEnvironment {
+    /// All whole Native candidates use the same admission and failure boundary.
+    /// Ordered placement retains its own source. Assigned slots never retry.
+    fn build_native(
+        self,
+        graph: Arc<Graph>,
+        weights: Arc<WeightStore>,
+        ep: crate::Provider,
+        probe: Option<&mut mixed::WholeProbe>,
+    ) -> Result<SessionPlan> {
+        let mode = self.placement_mode;
+        let admission = match mode.selection {
+            Selection::Assigned(_) => RegionAdmission::Direct,
+            Selection::Automatic | Selection::Ordered(_) => RegionAdmission::candidate(
+                ep.as_ref(),
+                if mode.require_cuda {
+                    FactoryProbe::Required
+                } else {
+                    FactoryProbe::Candidate
+                },
+            ),
+        };
+        // Retain an immutable source only when this search can replace the owner.
+        let retry = (matches!(mode.selection, Selection::Automatic)
+            && matches!(
+                admission,
+                RegionAdmission::ProbeFactories(FactoryProbe::Candidate)
+            )
+            && !ep.requires_exclusive_graph_claim()
+            && (self.selected.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))
+        .then(|| (self.clone(), graph.clone(), weights.clone(), ep.clone()));
 
-fn build_selected_for_session_with_failure_phase(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    ep: Arc<dyn ExecutionProvider>,
-    placement: BuildPlacement,
-    environment: BuildEnvironment,
-) -> std::result::Result<Executor, SelectedBuildFailure> {
-    let admission = match placement.selection {
-        Selection::Assigned(_) => RegionAdmission::Direct,
-        Selection::Automatic | Selection::Ordered(_) => RegionAdmission::candidate(
-            ep.as_ref(),
-            if placement.require_cuda {
-                FactoryProbe::Required
-            } else {
-                FactoryProbe::Candidate
-            },
-        ),
-    };
-    // An ordered search owns its source. An exclusive claim, even one
-    // requesting speculative factories, cannot implicitly switch to CPU.
-    let retry = (matches!(placement.selection, Selection::Automatic)
-        && matches!(
-            admission,
-            RegionAdmission::ProbeFactories(FactoryProbe::Candidate)
-        )
-        && !ep.requires_exclusive_graph_claim()
-        && (environment.fallback_ep.is_some() || ep.allows_implicit_cpu_retry()))
-    .then(|| {
-        (
-            graph.clone(),
-            weights.clone(),
-            ep.clone(),
-            environment.clone(),
-        )
-    });
-    let result = placement.compile(graph, weights, ep, environment, admission);
-    // Never retry a failed rollback or an error from an accepted build.
-    let Err(SelectedBuildFailure::ProviderPreparation(
-        nxrt_executor::RuntimeError::CoverageDeclined(report),
-    )) = result
-    else {
-        return result;
-    };
-    if placement.require_cuda {
-        return Err(SelectedBuildFailure::ProviderPreparation(policy_error(
-            SessionError::HeterogeneousPlacementRequired {
-                unsupported_nodes: report.to_string(),
-            },
-        )));
-    }
-    let Some((source, weights, original, environment)) = retry else {
-        return Err(SelectedBuildFailure::ProviderPreparation(
-            nxrt_executor::RuntimeError::CoverageDeclined(report),
-        ));
-    };
-    build_replacement(source, weights, original, placement, environment, report)
-}
-
-fn build_replacement(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    requested: Arc<dyn ExecutionProvider>,
-    placement: BuildPlacement,
-    environment: BuildEnvironment,
-    report: Box<nxrt_executor::selected::CoverageDecline>,
-) -> std::result::Result<Executor, SelectedBuildFailure> {
-    let cpu = mixed::authorize_whole_fallback(&graph, requested, &environment, placement)
-        .map_err(|error| SelectedBuildFailure::Build(policy_error(error)))?;
-    // Once selected, the replacement is final. Its own preparation or
-    // compilation failure cannot reopen discovery.
-    let exec = placement
-        .compile(
-            graph,
+        let report = match mode.compile(
+            Arc::unwrap_or_clone(graph),
             weights,
-            cpu,
-            environment,
-            RegionAdmission::Replacement(report),
-        )
-        .map_err(|failure| SelectedBuildFailure::Build(failure.into_error()))?;
-    if let Some(report) = exec.execution_provider_fallback_report() {
-        eprintln!(
-            "[nxrt-warning] {report}. Pin the requested provider to reject whole-graph fallback"
-        );
+            ep,
+            self.selected,
+            admission,
+        ) {
+            Ok(exec) => return Ok(SessionPlan::direct(exec)),
+            Err(SelectedBuildFailure::ProviderPreparation(
+                nxrt_executor::RuntimeError::CoverageDeclined(report),
+            )) => report,
+            // Failed rollback and accepted builds are final.
+            Err(failure) => return Err(failure.into_error().into()),
+        };
+        if mode.require_cuda {
+            return Err(SessionError::HeterogeneousPlacementRequired {
+                unsupported_nodes: report.to_string(),
+            });
+        }
+        if let Some((environment, source, weights, primary)) = retry {
+            return environment.replace_declined(source, weights, primary, report);
+        }
+        let reason = report.to_string();
+        if let Some(probe) = probe {
+            probe.coverage = Some(report);
+        }
+        Err(SessionError::OrderedProviderDeclined { reason })
     }
-    Ok(exec)
+
+    /// Both automatic and ordered searches arrive here only after rollback.
+    /// The replacement cannot restart candidate discovery.
+    fn replace_declined(
+        self,
+        graph: Arc<Graph>,
+        weights: Arc<WeightStore>,
+        requested: crate::Provider,
+        report: Box<nxrt_executor::selected::CoverageDecline>,
+    ) -> Result<SessionPlan> {
+        let mode = self.placement_mode;
+        let cpu = mixed::authorize_whole_fallback(&graph, requested, &self.selected, mode)?;
+        let exec = mode
+            .compile(
+                Arc::unwrap_or_clone(graph),
+                weights,
+                cpu,
+                self.selected,
+                RegionAdmission::Replacement(report),
+            )
+            .map_err(SelectedBuildFailure::into_error)?;
+        if let Some(report) = exec.execution_provider_fallback_report() {
+            eprintln!(
+                "[nxrt-warning] {report}. Pin the requested provider to reject whole-graph fallback"
+            );
+        }
+        Ok(SessionPlan::direct(exec))
+    }
 }
 
 /// A finalized placement owns its provider. Do not enter placement again or

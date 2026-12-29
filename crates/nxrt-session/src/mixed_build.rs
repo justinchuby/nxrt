@@ -690,14 +690,11 @@ fn build_explicit_host_pair(
     )? {
         return Ok(plan);
     }
-    build_selected_for_session(
-        Arc::unwrap_or_clone(graph),
-        weights,
-        provider,
-        mode,
+    SessionBuildEnvironment {
+        placement_mode: mode,
         selected,
-    )
-    .map(SessionPlan::direct)
+    }
+    .build_native(graph, weights, provider, None)
 }
 
 pub(super) fn build_terminal_candidate(
@@ -810,38 +807,27 @@ pub(super) fn build_with_placement(
         }
         return Ok(exec);
     }
-    let SessionBuildEnvironment {
-        placement_mode,
-        selected,
-    } = environment;
     if single_host
         && may_plan_host_cover
         && let Some(plan) = try_build_homogeneous_host_cover(
             &OrderedHostSource::new(
                 &graph,
                 &weights,
-                &selected.load_limits,
-                selected.model_path.as_deref(),
+                &environment.selected.load_limits,
+                environment.selected.model_path.as_deref(),
             ),
             ProviderPlacement {
                 ep: EpId(0),
                 provider: ep.clone(),
             },
-            placement_mode,
-            &selected,
+            environment.placement_mode,
+            &environment.selected,
             HomogeneousHostSearch::PreferWhole,
         )?
     {
         return Ok(plan);
     }
-    build_selected_for_session(
-        Arc::unwrap_or_clone(graph),
-        weights,
-        ep,
-        placement_mode,
-        selected,
-    )
-    .map(SessionPlan::direct)
+    environment.build_native(graph, weights, ep, None)
 }
 
 struct CertifiedDevice<'a> {
@@ -980,25 +966,7 @@ pub(super) fn build_whole_candidate(
         false,
     )?
     else {
-        return match build_selected_for_session_with_failure_phase(
-            Arc::unwrap_or_clone(graph),
-            weights,
-            ep,
-            environment.placement_mode,
-            environment.selected,
-        ) {
-            Ok(exec) => Ok(SessionPlan::direct(exec)),
-            Err(SelectedBuildFailure::ProviderPreparation(
-                nxrt_executor::RuntimeError::CoverageDeclined(report),
-            )) => {
-                let reason = report.to_string();
-                if let Some(probe) = whole_decline {
-                    probe.coverage = Some(report);
-                }
-                Err(SessionError::OrderedProviderDeclined { reason })
-            }
-            Err(failure) => Err(failure.into_error().into()),
-        };
+        return environment.build_native(graph, weights, ep, whole_decline);
     };
     let search = whole_decline.map_or(DeviceSearch::Probe, |probe| {
         DeviceSearch::Record(&mut probe.device)
