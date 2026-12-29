@@ -261,6 +261,15 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
             if (diagnosticsEnabled) diagnostics().loadNanoseconds else null)
     }
 
+    /** Collect activation estimates for subsequent eligible runs on this session.
+     * Requires diagnostics at open. Use a separate session for timing.
+     */
+    fun enableActivationMemoryPlan() {
+        checkOwner()
+        check(handle != 0L) { "Enable activation planning before closing the session." }
+        sessionNative.enableActivationMemoryPlan(handle)
+    }
+
     /** Requires opt-in at open. The snapshot survives close. */
     fun diagnostics(): SessionDiagnostics {
         checkOwner()
@@ -308,6 +317,7 @@ private object Native {
     external fun open(path: ByteArray, diagnostics: Boolean, limit: Long, device: ByteArray?, fallback: Boolean, host: Long): Long
     external fun region(session: Long, index: Long): ExecutionRegion
     external fun placement(session: Long): SessionPlacement
+    external fun enableActivationMemoryPlan(session: Long)
     external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>
     external fun run(

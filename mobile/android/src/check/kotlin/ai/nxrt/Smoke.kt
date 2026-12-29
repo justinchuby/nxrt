@@ -76,7 +76,17 @@ fun smoke(path: String) {
     }
     Session.open(path).use { plain ->
         failure<NxrtException>("disabled") { plain.diagnostics() }
+        failure<NxrtException>("diagnostics") { plain.enableActivationMemoryPlan() }
     }
+    val measured = Session.open(path, diagnostics = true)
+    measured.use {
+        it.enableActivationMemoryPlan()
+        check(it.diagnostics().plannedActivationBytes == null)
+        val values = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
+        it.run(mapOf("X" to values), listOf("Y"))
+        check(it.diagnostics().plannedActivationBytes != null)
+    }
+    failure<IllegalStateException>("before closing") { measured.enableActivationMemoryPlan() }
     failure<IllegalArgumentException>("positive") { Session.open(path, maxLoadBytes = 0) }
     failure<NxrtException>("text_bytes") { Session.open(path, maxLoadBytes = 1) }
     val session = Session.open(path, diagnostics = true, maxLoadBytes = 65536)

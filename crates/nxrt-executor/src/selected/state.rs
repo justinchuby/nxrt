@@ -327,6 +327,8 @@ pub struct Executor {
     /// result. Observational only: the executor still owns one buffer per value
     /// until issue #514's allocator surgery lands.
     pub(super) activation_memory_plan: Option<ActivationMemoryPlanStats>,
+    /// Explicit local opt-in, independent of timing and other executors.
+    pub(super) measure_activation_plan: bool,
     /// Allocation owners promoted into ref-counted storage when a tensor enters
     /// an ONNX Sequence. `buffers` retains a non-owning dispatch alias, while
     /// sequence elements clone the owner Arc. At the next run boundary, after

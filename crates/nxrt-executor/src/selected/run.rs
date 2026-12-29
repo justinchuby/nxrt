@@ -373,7 +373,7 @@ impl Executor {
         let measure_activation_plan = !nested
             && mode == RunMode::Eager
             && stage2.plan.is_none()
-            && activation_memory_planning_enabled();
+            && (self.measure_activation_plan || activation_memory_planning_enabled());
         if streaming_transient {
             // Retire recorded addresses before recycling transient buffers.
             if self.capture.device_graph.is_some() {
@@ -671,6 +671,12 @@ impl Executor {
 
         self.finish_activation_memory_plan_measurement(measure_activation_plan, resolved);
         self.collect_run_outputs(external, resolved, nested, decode_memo_eligible, outputs)
+    }
+
+    /// Collect activation estimates on eligible eager runs of this executor.
+    /// This adds planner cost to measured execution. Use a dedicated session.
+    pub fn enable_activation_memory_plan(&mut self) {
+        self.measure_activation_plan = true;
     }
 
     pub fn activation_memory_plan_stats(&self) -> Option<ActivationMemoryPlanStats> {

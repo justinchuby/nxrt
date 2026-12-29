@@ -165,6 +165,14 @@ public final class Session: Sendable {
     }
   }
 
+  /// Opt into activation estimates for subsequent eligible runs of this session.
+  /// Requires diagnostics at load. Use a separate session for timing.
+  public func enableActivationMemoryPlan() async throws {
+    try await worker.perform { session in
+      try check(nxrt_enable_activation_memory_plan(session), "Enabling activation planning")
+    }
+  }
+
   /// Requires diagnostics at load. Read before closing. The copy survives close.
   public func diagnostics() async throws -> SessionDiagnostics {
     try await worker.perform { session in

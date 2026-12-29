@@ -536,6 +536,28 @@ Session.open(path, diagnostics = true, maxLoadBytes = 64L * 1024 * 1024).use { s
 }
 ```
 
+### Estimate activation storage for a concrete input
+
+Use a fresh diagnostic session with representative feeds. Before the first
+`run` in the examples above, call `try await session.enableActivationMemoryPlan()`
+in Swift or `session.enableActivationMemoryPlan()` in Kotlin. After execution
+read `stats.plannedActivationBytes`. In C use
+`nxrt_enable_activation_memory_plan(session)` and read
+`planned_activation_bytes` from `NxrtSessionDiagnostics`.
+
+This opt-in lasts until close. It adds work to eligible top-level eager runs
+of that session. Keep latency tests on a separate session. The planner uses
+concrete shapes and observed view aliases to estimate activation storage
+under buffer reuse. Actual allocations may differ. Weights, persistent
+state, device workspace and process overhead need separate accounting.
+
+A missing value (negative in C) means no complete estimate. Partitioned
+execution rejects this opt-in because regions have independent lifetimes.
+Replay can retain an earlier estimate. To compare shapes, use a fresh
+session for each. Playground timing comparisons leave planning off.
+
+### Load limits and timing comparisons
+
 A positive `maxLoadBytes` tightens the existing source, expanded protobuf and
 inline payload limits independently. The Models tensor runner uses the current
 model limit up to the native 2 GiB graph ceiling. The 64 MiB text parser cap

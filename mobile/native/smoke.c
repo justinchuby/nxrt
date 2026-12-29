@@ -78,6 +78,9 @@ int main(int argc, char **argv) {
     status = nxrt_session_diagnostics(session, &stats);
     if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;
     nxrt_release_status(status);
+    status = nxrt_enable_activation_memory_plan(session);
+    if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;
+    nxrt_release_status(status);
     nxrt_release_session(session);
     session = NULL;
     nxrt_release_session_options(options);
@@ -87,7 +90,8 @@ int main(int argc, char **argv) {
     TRY(nxrt_limit_model_load_bytes(options, 65536));
     TRY(nxrt_create_session_with_options(argv[1], options, &session));
     TRY(nxrt_session_diagnostics(session, &stats));
-    if (stats.runs != 0 || stats.last_run_ns != -1 || stats.load_ns < 0 ||
+    TRY(nxrt_enable_activation_memory_plan(session));
+    if (stats.planned_activation_bytes != -1 || stats.runs != 0 || stats.last_run_ns != -1 || stats.load_ns < 0 ||
         stats.device_len != 3 || memcmp(stats.device, "cpu", 3)) goto cleanup;
     NxrtPort port;
     size_t count;
@@ -117,7 +121,7 @@ int main(int argc, char **argv) {
     nxrt_release_status(status);
     TRY(nxrt_run(session, inputs, values, 1, outputs, 1, &output));
     TRY(nxrt_session_diagnostics(session, &stats));
-    if (stats.runs != 1 || stats.last_run_ns < 0 || stats.total_run_ns != stats.last_run_ns)
+    if (stats.planned_activation_bytes < 0 || stats.runs != 1 || stats.last_run_ns < 0 || stats.total_run_ns != stats.last_run_ns)
         goto cleanup;
     nxrt_release_session(session);
     session = NULL;

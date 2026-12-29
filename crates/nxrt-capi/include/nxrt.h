@@ -543,6 +543,17 @@ struct NxrtStatus *nxrt_limit_model_load_bytes(struct NxrtSessionOptions *option
                                                size_t max_bytes);
 
 /*
+ Enable activation planning on this diagnostic session only. Use a separate
+ session for timing because planning adds work to eligible eager runs.
+ Read planned_activation_bytes after running. A negative value means unknown.
+ Replay can retain an earlier estimate. Mixed plans have no joint estimate.
+
+ # Safety
+ Supply a live, exclusively borrowed owner-thread session.
+ */
+struct NxrtStatus *nxrt_enable_activation_memory_plan(struct NxrtSession *session);
+
+/*
  Read session-local statistics without resetting them. Requires opt-in
  before session creation. No paths, model data or graph names are returned.
 

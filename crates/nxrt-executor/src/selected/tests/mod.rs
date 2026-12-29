@@ -3365,6 +3365,34 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
 }
 
 #[test]
+fn activation_memory_measurement_is_executor_local() {
+    let _guard = phase_profile::globals_lock();
+    phase_profile::force_activation_plan_enabled(false);
+    let build = || {
+        crate::session_build::build(
+            decode_shaped_residual_graph(),
+            Arc::new(WeightStore::new()),
+            auto_detect_cpu_ep().unwrap(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let mut measured = build();
+    let mut ordinary = build();
+    measured.enable_activation_memory_plan();
+    assert!(measured.activation_memory_plan_stats().is_none());
+    let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
+    measured.run(&[("x", &values)]).unwrap();
+    ordinary.run(&[("x", &values)]).unwrap();
+    let plan = measured.activation_memory_plan_stats().unwrap();
+    assert!(plan.complete && plan.peak_bytes > 0);
+    assert!(ordinary.activation_memory_plan_stats().is_none());
+    assert!(!phase_profile::activation_plan_enabled());
+}
+
+#[test]
 fn activation_memory_planner_reports_static_decode_graph_savings() {
     // The planner is off by default, in tests as in production, so a test that
     // needs its stats asks for them explicitly. The guard takes the globals

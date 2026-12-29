@@ -3372,6 +3372,18 @@ impl InferenceSession {
             .fold((0, 0), |(a, b), (x, y)| (a + x, b + y))
     }
 
+    /// Opt this session into activation planning for subsequent top-level eager
+    /// runs. Use a separate session for latency measurements. Returns false for
+    /// partitioned execution where no whole-plan estimate is available.
+    #[must_use]
+    pub fn enable_activation_memory_plan(&mut self) -> bool {
+        let Some(exec) = self.exec.single_mut() else {
+            return false;
+        };
+        exec.enable_activation_memory_plan();
+        true
+    }
+
     /// Most recent activation-memory planner measurement. Mixed plans have
     /// independent region lifetimes and no whole-plan measurement.
     ///
