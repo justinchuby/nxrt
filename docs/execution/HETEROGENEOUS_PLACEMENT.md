@@ -1646,6 +1646,8 @@ fresh `ONNXRUNTIME_EP_MLX_TRACE` file to inspect `managed_copied_bytes`
 and `full_copyout_bytes` separately from the binding transfer counters.
 Stable addresses alone do not prove zero-copy GPU access.
 
+Reservation and execution enter the same region binding scope. A single
+region activates its assigned workspace through the identity schedule.
 The routing context checks each exclusive source input and terminal output
 against one set of bound value IDs. Reservation validates the same provider,
 shape, alias and storage constraints as execution without creating region
