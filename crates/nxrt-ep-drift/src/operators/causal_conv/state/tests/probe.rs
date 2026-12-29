@@ -120,7 +120,10 @@ fn measure(gpu: bool, typed: bool) -> anyhow::Result<()> {
         };
         let mut session = builder.build()?;
         if gpu {
-            let nodes = session.graph().nodes();
+            let nodes = session
+                .whole_native_graph()
+                .expect("expected a single compiled Drift host region")
+                .nodes();
             assert!(!nodes.is_empty() && nodes.values().all(is_plugin_fused_node));
         }
         let mut h = [
