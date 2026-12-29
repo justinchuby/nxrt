@@ -86,13 +86,31 @@ fn checked_inputs(
     mask: &Value,
     max_length: i64,
 ) -> Result<(Value, Value)> {
+    // The binary mask and its length depend only on the original mask.
+    // Validate each layer's own query length against that shared length.
+    let (mask_length, keep) = op.memo_pair(mask, b"local_window/binary_mask".to_vec(), |op| {
+        let mask_shape = op.shape(mask)?;
+        let mask_length = gather(op, &mask_shape, Input::I64(1), 0)?;
+        let keep = op.with_scope("require_binary_local_attention_mask", |op| {
+            let zero = op.onnx("Equal", &[mask.into(), Input::I64(0)], &[])?;
+            let one = op.onnx("Equal", &[mask.into(), Input::I64(1)], &[])?;
+            let binary = op.onnx("Or", &[(&zero).into(), (&one).into()], &[])?;
+            // In particular, do not interpret a merged global selection (2) as local.
+            let indices = op.onnx(
+                "Where",
+                &[(&binary).into(), mask.into(), Input::I64(2)],
+                &[],
+            )?;
+            let mapped = op.onnx("Gather", &[Input::Ints(&[0, 1]), (&indices).into()], &[])?;
+            op.onnx("Equal", &[(&mapped).into(), Input::I64(1)], &[])
+        })?;
+        Ok((mask_length, keep))
+    })?;
     let length = op.with_scope(
         format!("require_mask_shape_and_sequence_length_1_to_{max_length}"),
         |op| {
             let q_shape = op.shape(query)?;
             let q_length = gather(op, &q_shape, Input::I64(2), 0)?;
-            let mask_shape = op.shape(mask)?;
-            let mask_length = gather(op, &mask_shape, Input::I64(1), 0)?;
             let same = op.onnx("Equal", &[(&q_length).into(), (&mask_length).into()], &[])?;
             let positive = op.onnx("Greater", &[(&q_length).into(), Input::I64(0)], &[])?;
             let bounded = op.onnx(
@@ -112,19 +130,6 @@ fn checked_inputs(
             gather(op, &length, (&index).into(), 0)
         },
     )?;
-    let keep = op.with_scope("require_binary_local_attention_mask", |op| {
-        let zero = op.onnx("Equal", &[mask.into(), Input::I64(0)], &[])?;
-        let one = op.onnx("Equal", &[mask.into(), Input::I64(1)], &[])?;
-        let binary = op.onnx("Or", &[(&zero).into(), (&one).into()], &[])?;
-        // In particular, do not interpret a merged global selection (2) as local.
-        let indices = op.onnx(
-            "Where",
-            &[(&binary).into(), mask.into(), Input::I64(2)],
-            &[],
-        )?;
-        let mapped = op.onnx("Gather", &[Input::Ints(&[0, 1]), (&indices).into()], &[])?;
-        op.onnx("Equal", &[(&mapped).into(), Input::I64(1)], &[])
-    })?;
     Ok((length, keep))
 }
 

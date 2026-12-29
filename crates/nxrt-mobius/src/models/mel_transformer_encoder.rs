@@ -209,13 +209,7 @@ impl MelTransformerEncoder {
         let clip = self
             .block_clip
             .map(|limit| -> Result<_> {
-                let bound = |op: &mut OpBuilder<'_>, value| {
-                    op.onnx(
-                        "Cast",
-                        &[Input::F32(value)],
-                        &[("to", Attribute::Int(i64::from(dtype.to_onnx())))],
-                    )
-                };
+                let bound = |op: &mut OpBuilder<'_>, value| op.float_scalar(value, dtype);
                 Ok((bound(&mut op, -limit)?, bound(&mut op, limit)?))
             })
             .transpose()?;

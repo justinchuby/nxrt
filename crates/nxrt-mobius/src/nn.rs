@@ -487,18 +487,8 @@ impl Module for RmsNorm {
         let scale = read_parameter(op, &self.scale, self.dtype)?;
         let scale = if self.scale_offset == 0. {
             scale
-        } else if self.dtype == DataType::Float32 {
-            op.onnx(
-                "Add",
-                &[Input::Value(&scale), Input::F32(self.scale_offset)],
-                &[],
-            )?
         } else {
-            let offset = op.onnx(
-                "Cast",
-                &[Input::F32(self.scale_offset)],
-                &[("to", Attribute::Int(i64::from(self.dtype.to_onnx())))],
-            )?;
+            let offset = op.float_scalar(self.scale_offset, self.dtype)?;
             op.add(&scale, &offset)?
         };
         functional::rms_norm(op, &input, &scale, -1, self.epsilon)
@@ -615,14 +605,7 @@ fn unit_layer_normalize(
             info.shape
         )));
     }
-    if dtype == DataType::Float32 {
-        return functional::layer_norm_last_axis(op, &input, Input::F32(1.), None, epsilon);
-    }
-    let unit = op.onnx(
-        "Cast",
-        &[Input::F32(1.)],
-        &[("to", Attribute::Int(dtype.to_onnx() as i64))],
-    )?;
+    let unit = op.float_scalar(1., dtype)?;
     functional::layer_norm_last_axis(op, &input, (&unit).into(), None, epsilon)
 }
 impl Module for LayerNorm {
@@ -636,16 +619,8 @@ impl Module for LayerNorm {
         let scale = if let Some(offset) = self.storage_scale_offset {
             let storage = scale.binding().storage_dtype;
             let stored = read_parameter(op, scale, storage)?;
-            let effective = if storage == DataType::Float32 {
-                op.onnx("Add", &[(&stored).into(), Input::F32(offset)], &[])?
-            } else {
-                let offset = op.onnx(
-                    "Cast",
-                    &[Input::F32(offset)],
-                    &[("to", Attribute::Int(i64::from(storage.to_onnx())))],
-                )?;
-                op.add(&stored, &offset)?
-            };
+            let offset = op.float_scalar(offset, storage)?;
+            let effective = op.add(&stored, &offset)?;
             op.cast(&effective, self.dtype)?
         } else {
             read_parameter(op, scale, self.dtype)?

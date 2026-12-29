@@ -49,11 +49,7 @@ impl AxialPatchStem {
         let positional = op.add(&embeddings[0], &embeddings[1])?;
         let padding = op.onnx("And", &[(&pads[0]).into(), (&pads[1]).into()], &[])?;
         let padding = op.onnx("Unsqueeze", &[(&padding).into(), Input::Ints(&[-1])], &[])?;
-        let zero = op.onnx(
-            "Cast",
-            &[Input::F32(0.)],
-            &[("to", Attribute::Int(self.dtype as i64))],
-        )?;
+        let zero = op.float_scalar(0., self.dtype)?;
         let positional = op.onnx(
             "Where",
             &[(&padding).into(), (&zero).into(), (&positional).into()],

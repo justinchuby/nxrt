@@ -9,6 +9,7 @@ keywords = ["inference", "onnx", "genai"]
 categories = ["science"]
 
 [dependencies]
+half = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-shape-inference = { workspace = true }
 nxrt-metadata = { workspace = true }
@@ -22,7 +23,6 @@ nxrt-ep-cpu = { workspace = true }
 nxrt-memory-api = { workspace = true }
 nxrt-memory-governor = { workspace = true }
 nxrt-session = { workspace = true }
-half = { workspace = true }
 tempfile = "3"
 
 [lints]

@@ -8,10 +8,10 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
     nn::Linear,
 };
-use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{DataType, Graph};
 
 pub struct ConformerLayer {
     pub first_ffn: (Parameter, ClippedSwiGlu),
@@ -99,11 +99,7 @@ pub fn build_conformer_encoder(
     let (mel, mel_mask) = stem.inputs(&mut graph)?;
     let op = &mut graph.ops();
     let (mut x, mask) = stem.forward(op, mel.clone(), mel_mask.clone())?;
-    let scale = op.onnx(
-        "Cast",
-        &[Input::F32(ffn_scale)],
-        &[("to", Attribute::Int(dtype.to_onnx().into()))],
-    )?;
+    let scale = op.float_scalar(ffn_scale, dtype)?;
     let ffn = |op: &mut OpBuilder<'_>, x: Value, (p, f): &(Parameter, ClippedSwiGlu)| {
         let y = narrow_rms(op, &x, p, dtype, epsilon)?;
         let y = f.forward(op, y)?;

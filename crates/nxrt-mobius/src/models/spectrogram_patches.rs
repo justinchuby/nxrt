@@ -138,11 +138,7 @@ impl SpectrogramPatches {
         let first = token(0)?;
         let second = token(1)?;
         let sum = op.add(&first, &second)?;
-        let half = op.onnx(
-            "Cast",
-            &[Input::F32(0.5)],
-            &[("to", Attribute::Int(i64::from(dtype.to_onnx())))],
-        )?;
+        let half = op.float_scalar(0.5, dtype)?;
         let pooled = op.mul(&sum, &half)?;
         if let Some(head) = classifier {
             let logits = head.norm.forward(&mut op, pooled)?;

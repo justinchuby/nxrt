@@ -62,11 +62,7 @@ impl SpeakerFusion {
             &[(&blocks).into(), Input::Ints(&[2])],
             &[("keepdims", Attribute::Int(0))],
         )?;
-        let threshold = op.onnx(
-            "Cast",
-            &[Input::F32(self.threshold)],
-            &[("to", Attribute::Int(self.dtype as i64))],
-        )?;
+        let threshold = op.float_scalar(self.threshold, self.dtype)?;
         let active = op.onnx("Greater", &[(&means).into(), (&threshold).into()], &[])?;
         let activity = op.cast(&active, self.dtype)?;
         let activity = self.speaker_norm.forward(op, activity)?;
