@@ -400,9 +400,9 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
         let mut execution = graph.clone();
         nxrt_loader::prepare_graph_for_execution(&mut execution).unwrap();
         assert_eq!(execution.inputs().len(), usize::from(version >= 4));
-        assert_eq!(execution.ir_version, Some(4));
+        assert_eq!(execution.ir_version, Some(nxrt_loader::DEFAULT_IR_VERSION));
         let lowered = encode_model_proto(&Model::new(&execution)).unwrap();
-        assert_eq!(lowered.ir_version, 4);
+        assert_eq!(lowered.ir_version, nxrt_loader::DEFAULT_IR_VERSION);
         assert_eq!(
             lowered.graph.unwrap().input.len(),
             usize::from(version >= 4)
@@ -417,7 +417,7 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
                 nxrt_loader::load_model_bytes(&source.encode_to_vec(), &Default::default())
                     .unwrap();
             let encoded = encode_model_proto(&Model::new(&runtime)).unwrap();
-            assert_eq!(encoded.ir_version, 4);
+            assert_eq!(encoded.ir_version, nxrt_loader::DEFAULT_IR_VERSION);
             assert!(encoded.graph.unwrap().input.is_empty());
         }
     }

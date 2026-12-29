@@ -427,8 +427,13 @@ fn invalid_ir_version_is_rejected_and_new_ir_versions_load_without_a_ceiling() {
     // backward-compatible; we never gate on the version number).
     let mut future = model(onnx::GraphProto::default());
     future.ir_version = 999;
-    nxrt_loader::load_model_bytes(&future.encode_to_vec(), &Default::default())
+    let bytes = future.encode_to_vec();
+    let runtime = nxrt_loader::load_model_bytes(&bytes, &Default::default())
         .expect("future IR versions are not rejected by a ceiling");
+    assert_eq!(runtime.ir_version, Some(nxrt_loader::DEFAULT_IR_VERSION));
+    let source = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    assert_eq!(source.ir_version, Some(future.ir_version));
+    assert_eq!(runtime.opset_imports(), source.opset_imports());
 
     nxrt_loader::load_model_bytes(
         &model(onnx::GraphProto::default()).encode_to_vec(),

@@ -527,9 +527,24 @@ fn expand_model_function_nodes_inlines_declined_call_and_refreshes_shapes() {
 }
 
 #[test]
-fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
+fn all_partitions_share_runtime_ir_but_choose_their_own_opsets() {
     let mut graph = build_chain(&["Relu", "Abs", "Neg"]);
     graph.ir_version = Some(9);
+    let source = graph.clone();
+    let whole = crate::InferenceSession::from_graph_with_provider(
+        source.clone(),
+        weights(),
+        Path::new("."),
+        Arc::new(AcceleratorEp::new(vec!["Relu", "Abs", "Neg"])),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        whole.graph().ir_version,
+        Some(nxrt_loader::DEFAULT_IR_VERSION)
+    );
+    assert_eq!(whole.graph().opset_import(""), Some(17));
+    nxrt_executor::selected::prepare_execution(&mut graph).unwrap();
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
@@ -552,8 +567,11 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         }
         .build(plan, &graph)
         .unwrap();
-        assert_eq!(graph.ir_version, Some(9));
-        assert_eq!(exec.graph().ir_version, Some(9));
+        assert_eq!(source.ir_version, Some(9));
+        assert_eq!(
+            exec.graph().ir_version,
+            Some(nxrt_loader::DEFAULT_IR_VERSION)
+        );
         assert_eq!(exec.graph().opset_import(""), Some(17));
         assert_eq!(exec.routing().unwrap().program.steps.len(), 3);
         for partition in &exec.routing().unwrap().program.steps {
@@ -561,15 +579,13 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
                 panic!("expected an ordinary partition executor");
             };
             let candidate = exec.native_regions().as_slice()[index.0].graph();
-            // Only the CPU opts into current-domain normalization. The
-            // accelerator and the routing graph retain source declarations.
-            let (opset, ir) = if partition.ep == EpId(1) {
-                (29, nxrt_loader::DEFAULT_IR_VERSION)
+            let opset = if partition.ep == EpId(1) {
+                nxrt_ir::TARGET_ONNX_OPSET
             } else {
-                (17, 9)
+                17
             };
             assert_eq!(candidate.opset_import(""), Some(opset));
-            assert_eq!(candidate.ir_version, Some(ir));
+            assert_eq!(candidate.ir_version, Some(nxrt_loader::DEFAULT_IR_VERSION));
         }
         assert_byte_identical(&exec.run(&feeds).unwrap(), &expected);
         assert_eq!(exec.routing().unwrap().last_transfer_count, 2);

@@ -108,17 +108,35 @@ A source claim is a set of source nodes and SSA input/output IDs. Providers
 must still validate executable support and order ports according to the
 source ABI. Inline subgraphs must be indexed before partition projection.
 
-New runtime graphs do not need an ONNX IR version; they still declare the opsets
-that define their operators. Exporting a new ONNX model defaults to IR 14. ONNX
-ingress retains the source version for legacy interpretation and round trips.
-Providers using `current_domain` (including `current_opset`) normalize IR 3
-through 14 to the latest supported IR on the private executable copy, even
-when the opset already matches. Unversioned graphs keep their absent version.
-Explicit opset conversion preserves IR. Custom pipelines can opt in with
-`upgrade_ir`.
-Crossing IR 4 removes immutable initializer declarations from formal inputs;
-modern overridable defaults remain inputs. This API does not rewrite model
-files or training graphs.
+### IR belongs to ingress. Opsets belong to providers.
+
+```text
+ONNX source ──┬── source IR / inspection / round trip (authored versions)
+              └── loader ──┐
+programmatic NXRT graph ───┴── execution IR (DEFAULT_IR_VERSION)
+                               │   original operator imports and overrides
+                               ├── EP A keeps its supported opsets
+                               └── EP B converts its private candidate
+```
+
+Execution preparation normalizes the graph before provider probes and
+partitioning, even for custom domains and graphs without operators. The same
+conversion handles in-memory graphs, embedded graph attributes, indexed
+subgraphs and retained function bodies. It checks all version declarations
+before editing inputs. Crossing IR 4 removes immutable initializer inputs.
+Overridable defaults from IR 4 onward remain inputs. An unversioned native
+graph already has modern semantics and uses the current IR for cache identity.
+A future declaration alone does not reject an otherwise supported model.
+Source-preserving reads and model metadata retain the original declaration.
+
+Use `nxrt_loader::DEFAULT_IR_VERSION` for the execution IR and
+`OpsetDomain::latest()` for a provider that chooses the latest operator
+revision. Loading does not perform an opset upgrade. A provider may run
+`current_domain` or `current_opset` on a private candidate. These preserve
+IR and publish only successful conversions. For explicit tooling,
+`GraphPipeline::upgrade_ir` shares the loader's transactional IR conversion
+and composes with `GraphPipeline::convert` without modifying the source.
+This does not rewrite model files or training graphs.
 
 ## Native provider integration
 
@@ -435,10 +453,11 @@ separately. Hardware-specific kernels require their respective device suites.
 
 ### Verification scope for #4056
 
-- Native session tests passed 580 cases with 30 ignored. A three-partition
-  test retained opset 17 on both simulated accelerator partitions while the
-  CPU partition selected 29. Disabling conversion kept all three at 17.
-  Both runs preserved IR 9, two transfers and byte-identical output.
+- Native session tests passed 580 cases with 30 ignored. The current
+  three-partition regression keeps the source at IR 9. The routing graph
+  and all partitions use the current IR. Both simulated accelerator partitions
+  keep opset 17 while CPU selects its current opset. The test checks two
+  transfers and byte-identical output.
 - CPU library tests passed 2,903 cases with 31 ignored in a serial run.
   The native Bitwise dispatch assertion failed once under concurrent tests
   and passed on its own and in the serial suite. No kernel change was made.

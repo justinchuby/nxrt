@@ -474,6 +474,8 @@ fn build_ordered_with_policy(
         )));
     }
 
+    // A whole-graph probe must observe the same runtime IR as partitioning.
+    prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
     let single = additional.is_empty() || require_cuda;
     if single
         && let Some(exec) = environment.probe_root(try_host_root, &graph, &weights, &primary)?
@@ -482,7 +484,6 @@ fn build_ordered_with_policy(
     }
     // EPContext artifacts belong to the primary registration.
     let primary_only = !single && nxrt_loader::ep_context_nodes(&graph).next().is_some();
-    prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
     let graph = Arc::new(graph);
     if primary_only {
         environment.placement_mode.hetero_enabled = false;

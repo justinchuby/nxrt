@@ -891,7 +891,14 @@ fn hash_graph_body<'g>(
     graph: &'g Graph,
 ) -> Result<()> {
     // 1. IR version, model metadata properties, & opset imports (sorted).
-    h.update(graph.ir_version.unwrap_or(0).to_le_bytes());
+    // Native graphs have current semantics even before execution preparation.
+    // Keep explicit source versions distinct until their signatures are lowered.
+    h.update(
+        graph
+            .ir_version
+            .unwrap_or(nxrt_loader::DEFAULT_IR_VERSION)
+            .to_le_bytes(),
+    );
     h.update((graph.model_metadata_props.len() as u64).to_le_bytes());
     for prop in graph.model_metadata_props.iter() {
         hash_str(h, &prop.key);
@@ -1222,6 +1229,19 @@ mod tests {
     }
 
     #[test]
+    fn native_graph_and_prepared_graph_have_one_stage_identity() {
+        let mut graph = make_graph(1, 1.0);
+        graph.ir_version = None;
+        let store = WeightStore::new();
+        let key = |g: &Graph| compute_stage_fingerprint(g, &store).unwrap();
+        let native = key(&graph);
+        nxrt_loader::prepare_graph_for_execution(&mut graph).unwrap();
+        assert_eq!(key(&graph), native);
+        graph.ir_version = Some(3);
+        assert_ne!(key(&graph), native);
+    }
+
+    #[test]
     fn stage_distinguishes_bindings_from_shapes_and_rejects_live_handles() {
         let store = WeightStore::new();
         let fingerprint = |g: &Graph| compute_stage_fingerprint(g, &store).unwrap();
@@ -1291,10 +1311,11 @@ mod tests {
             compute_stage_fingerprint(&graph, &WeightStore::new())
         };
         let first = stage(1., 2., false).unwrap();
-        // Freeze the v1 identities from the original eager traversal.
+        // Pin the v1 traversal with the effective runtime IR on both native
+        // scopes. A default IR bump changes the graph key, never the weights.
         assert_eq!(
             first.graph,
-            "nxrt-graph-v1:ac608fed8d416858f48457e88f6ca2ea21adb0285539c075de91fc847ea95773"
+            "nxrt-graph-v1:4f7f4e463ca4330d43b5620ecc8778952213e8027ff62d9e2dfbc23645b22cfa"
         );
         assert_eq!(
             first.weights,

@@ -106,27 +106,17 @@ fn reject_cycle_and_failed_conversion_without_mutating_source() {
 }
 
 #[test]
-fn provider_upgrades_ir_even_at_current_opset_without_touching_source() {
+fn provider_only_converts_opsets() {
     let (mut g, _) = chain(&["Neg"]);
-    g.set_opset_import("", u64::from(OpsetDomain::Standard.latest()));
-    let k = g.inputs()[0];
-    let data = TensorData::from_raw(DataType::Float32, vec![2, 3, 4], vec![0; 96]);
-    g.set_initializer(k, WeightRef::Inline(data.into()));
-    assert!(current_opset(&g).unwrap().is_none());
-    for version in [3, 4] {
-        g.ir_version = Some(version);
-        let candidate = current_opset(&g).unwrap().unwrap();
-        assert_eq!(
-            candidate.graph.ir_version,
-            Some(nxrt_loader::DEFAULT_IR_VERSION)
-        );
-        assert_eq!(candidate.graph.is_constant_initializer(k), version == 3);
-        assert_eq!(candidate.graph.inputs().contains(&k), version >= 4);
-        assert_eq!(g.ir_version, Some(version));
-        assert_eq!(g.inputs(), &[k]);
-        assert!(candidate.origins.is_empty());
-        assert!(current_opset(&candidate.graph).unwrap().is_none());
-    }
+    g.ir_version = Some(9);
+    let converted = current_opset(&g).unwrap().unwrap();
+    assert_eq!(converted.graph.ir_version, g.ir_version);
+    assert_eq!(
+        converted.graph.opset_import(""),
+        Some(u64::from(OpsetDomain::Standard.latest()))
+    );
+    assert!(current_opset(&converted.graph).unwrap().is_none());
+    assert_eq!(g.opset_import(""), Some(11));
 }
 
 #[test]
@@ -136,7 +126,15 @@ fn conflicting_nested_ir_does_not_publish_an_opset_upgrade() {
     let (mut child, _) = chain(&["Relu"]);
     child.ir_version = Some(7);
     g.set_subgraph(ids[0], "body", child);
-    let error = require_current_opset(&mut g).unwrap_err();
+    let result = GraphPipeline::new(&g)
+        .convert(
+            &VersionConverter::for_runtime(),
+            OpsetDomain::Standard,
+            OpsetDomain::Standard.latest(),
+        )
+        .unwrap()
+        .upgrade_ir(nxrt_loader::DEFAULT_IR_VERSION);
+    let error = result.err().expect("conflicting nested declaration");
     assert!(error.to_string().contains("nested IR"), "{error}");
     assert_eq!(g.ir_version, Some(8));
     assert_eq!(g.opset_import(""), Some(11));
@@ -148,27 +146,38 @@ fn old_constant_inputs_do_not_become_overridable() {
     let k = g.inputs()[0];
     let data = TensorData::from_raw(DataType::Float32, vec![2, 3, 4], vec![0; 96]);
     g.set_initializer(k, WeightRef::Inline(data.into()));
-    assert!(GraphPipeline::new(&g).upgrade_ir(14).is_err());
+    assert!(
+        GraphPipeline::new(&g)
+            .upgrade_ir(nxrt_loader::DEFAULT_IR_VERSION)
+            .is_err()
+    );
     g.ir_version = Some(3);
     let ready = GraphPipeline::new(&g)
-        .upgrade_ir(14)
+        .upgrade_ir(nxrt_loader::DEFAULT_IR_VERSION)
         .unwrap()
         .finish()
         .unwrap();
-    assert_eq!(ready.graph().ir_version, Some(14));
+    assert_eq!(
+        ready.graph().ir_version,
+        Some(nxrt_loader::DEFAULT_IR_VERSION)
+    );
     assert!(ready.graph().inputs().is_empty());
     assert!(ready.graph().is_constant_initializer(k));
     assert_eq!(g.inputs(), &[k]);
     g.ir_version = Some(4);
     let modern = GraphPipeline::new(&g)
-        .upgrade_ir(14)
+        .upgrade_ir(nxrt_loader::DEFAULT_IR_VERSION)
         .unwrap()
         .finish()
         .unwrap();
     assert!(!modern.graph().is_constant_initializer(k));
     assert_eq!(modern.graph().inputs(), &[k]);
     assert!(GraphPipeline::new(&g).upgrade_ir(3).is_err());
-    assert!(GraphPipeline::new(&g).upgrade_ir(15).is_err());
+    assert!(
+        GraphPipeline::new(&g)
+            .upgrade_ir(nxrt_loader::DEFAULT_IR_VERSION + 1)
+            .is_err()
+    );
 }
 
 struct Opaque;
