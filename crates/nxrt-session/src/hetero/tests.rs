@@ -40197,6 +40197,47 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn failed_recording_fence_pins_bindings_without_installing_or_replaying() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "failed-recording-fence",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture and keeps the image through all queries.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let (mut session, ledger, stats) = deferred_region_session(path, "fail-record-fence", true);
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    let x = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let feeds = [("x", &x), ("a", &a), ("idx", &idx)];
+    let error = lane.run(&feeds).unwrap_err().to_string();
+    assert!(
+        error.contains("fixture replay fence failed") && error.contains("quarantined"),
+        "{error}"
+    );
+    assert_eq!(lane.captured_device_sequence_count(), 0);
+    assert_eq!(fixture_recording_stats(&image), [0, 0]);
+    let stopped = stats();
+    let pinned = ledger.used(Tier::Device);
+    assert!(pinned > 0);
+    assert!(
+        lane.run(&feeds)
+            .unwrap_err()
+            .to_string()
+            .to_lowercase()
+            .contains("quarantin")
+    );
+    assert_eq!(stats(), stopped);
+    assert_eq!(fixture_recording_stats(&image), [0, 0]);
+    drop(lane);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), pinned);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn first_replay_drains_on_independent_cpu_error_and_retries_with_current_inputs() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

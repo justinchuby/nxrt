@@ -338,10 +338,8 @@ impl FixedRecording {
 /// Readback returns an owned Host snapshot after a successful fence.
 pub struct FixedDeviceSequence {
     queues: Option<Box<FixedQueues>>,
-    executable: Option<FixedGraphExecutable>,
+    fixed: Option<FixedCalls>,
     stream: PluginDeviceStream,
-    calls: Option<Vec<BoundCall>>,
-    completed: bool,
 }
 
 // Only the sequence may lend this address for writing. The mutable borrow
@@ -368,14 +366,16 @@ impl StagedDeviceRefill<'_> {
     }
 }
 
-// The executable must outlive all submitted work, even on a failed fence.
-// Release it before the addresses captured in its calls.
-struct CapturedCalls {
-    executable: FixedGraphExecutable,
+// Move the entire binding set into the pending submission. A missing fence
+// retains the executable and every recorded address together. Drop the
+// executable before the calls on retirement.
+struct FixedCalls {
+    executable: Option<FixedGraphExecutable>,
     calls: Vec<BoundCall>,
+    completed: bool,
 }
 
-impl AsRef<[BoundCall]> for CapturedCalls {
+impl AsRef<[BoundCall]> for FixedCalls {
     fn as_ref(&self) -> &[BoundCall] {
         &self.calls
     }
@@ -387,9 +387,9 @@ struct FixedGraphExecutable {
     runtime: Arc<PluginRuntime>,
 }
 
-// The V1 handle is exclusive. Only its owner can revoke it, by dropping
-// it. Keep launch on the receipt, which also owns every recorded address.
-impl DeviceGraphExecutable for CapturedCalls {
+// V1 has no external revocation. Only FixedCalls can lend this private
+// handle for launch while the pending receipt owns its recorded addresses.
+impl DeviceGraphExecutable for FixedGraphExecutable {
     fn is_live(&self) -> bool {
         true
     }
@@ -404,12 +404,11 @@ impl DeviceGraphExecutable for CapturedCalls {
                 "fixed Device graph has no segment {index}. Replay its single segment at index 0"
             )));
         }
-        let graph = &self.executable;
-        let replay = graph.api.replay.expect("validated bound Device graph API");
+        let replay = self.api.replay.expect("validated bound Device graph API");
         // SAFETY: the receipt keeps the executable and its fixed bindings
         // on the recording thread until the original stream is fenced.
-        let status = unsafe { replay(graph.raw.as_ptr()) };
-        check_compute_status(&graph.runtime.path, index, status)
+        let status = unsafe { replay(self.raw.as_ptr()) };
+        check_compute_status(&self.runtime.path, index, status)
     }
 }
 
@@ -813,14 +812,16 @@ impl PluginDeviceStream {
     fn fixed_sequence(&self, calls: Vec<BoundCall>, edges: Vec<QueueEdge>) -> FixedDeviceSequence {
         FixedDeviceSequence {
             queues: FixedQueues::retain(edges),
-            executable: None,
+            fixed: Some(FixedCalls {
+                executable: None,
+                calls,
+                completed: false,
+            }),
             stream: Self {
                 stream: self.stream.clone(),
                 allocator: self.allocator.clone(),
                 transfers: self.transfers.clone(),
             },
-            calls: Some(calls),
-            completed: false,
         }
     }
 
@@ -834,7 +835,7 @@ impl PluginDeviceStream {
         admitted
             .submit()
             .during(independent)
-            .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
+            .finish(|calls, _| calls.into_iter().map(BoundCall::publish).collect())
     }
 
     fn admit_dispatches(
@@ -1340,7 +1341,13 @@ impl FixedDeviceSequence {
     /// Whether the next run will replay a backend executable. Fixed bindings
     /// alone allow ordinary dispatch without requiring graph capture.
     pub fn is_captured(&self) -> bool {
-        self.executable.is_some()
+        self.fixed
+            .as_ref()
+            .is_some_and(|fixed| fixed.executable.is_some())
+    }
+
+    fn calls(&self) -> Option<&[BoundCall]> {
+        self.fixed.as_ref().map(AsRef::as_ref)
     }
 
     /// Execute an uncaptured sequence and attempt to record it. On success
@@ -1383,11 +1390,15 @@ impl FixedDeviceSequence {
     /// means the plugin did not admit capture and the ordinary plan is intact.
     /// On success, subsequent `run` calls replay this exact executable.
     pub fn capture(&mut self) -> Result<bool> {
-        if self.executable.is_some() || !self.completed {
+        let Some(fixed) = self
+            .fixed
+            .as_mut()
+            .filter(|fixed| fixed.executable.is_none() && fixed.completed)
+        else {
             return Err(kernel_error(
                 "capture requires a successfully warmed, uncaptured fixed Device sequence; run it before recording",
             ));
-        }
+        };
         // V1 records one native stream. The callback cannot record the
         // other streams or recreate one-shot notifications on graph replay.
         let runtime = &self.stream.stream.runtime;
@@ -1428,7 +1439,7 @@ impl FixedDeviceSequence {
         if native_stream.is_null() {
             return Ok(false);
         }
-        let calls = self.calls.as_mut().expect("warmed fixed Device sequence");
+        let calls = &mut fixed.calls;
         let infos: Vec<_> = calls
             .iter()
             .map(|call| call.state.shared.info.cast_const())
@@ -1461,15 +1472,19 @@ impl FixedDeviceSequence {
         match (result, capture.invoked, capture.error, executable) {
             (Ok(()), false, None, None) => Ok(false),
             (Ok(()), true, None, Some(executable)) => {
-                self.completed = false;
-                if let Err(error) = self.stream.stream.flush(0) {
-                    return Err(reservation.quarantine((executable, self.calls.take()), error));
-                }
-                self.executable = Some(executable);
+                fixed.completed = false;
+                fixed.executable = Some(executable);
+                // The plugin has finished recording. Settle the same stream
+                // as an ordinary launch before making this handle available.
+                let pending = PendingCalls::adopt(
+                    self.fixed.take().expect("warmed fixed Device sequence"),
+                    reservation,
+                    Vec::new(),
+                );
+                self.fixed = Some(pending.finish(|fixed, _| fixed)?);
                 Ok(true)
             }
             (result, _, callback_error, executable) => {
-                self.completed = false;
                 let error = match (result, callback_error) {
                     (Err(backend), Some(callback)) => kernel_error(format!(
                         "Device recording failed: {callback}; backend: {backend}"
@@ -1479,7 +1494,7 @@ impl FixedDeviceSequence {
                         "plugin returned inconsistent Device capture results; recreate the runtime",
                     ),
                 };
-                Err(reservation.quarantine((executable, self.calls.take()), error))
+                Err(reservation.quarantine((executable, self.fixed.take()), error))
             }
         }
     }
@@ -1506,9 +1521,10 @@ impl FixedDeviceSequence {
         let _reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
         for sequence in sequences {
-            if sequence.is_captured() {
-                sequence.completed = false;
-                drop(sequence.executable.take());
+            if let Some(fixed) = &mut sequence.fixed
+                && fixed.executable.take().is_some()
+            {
+                fixed.completed = false;
             }
         }
         Ok(count)
@@ -1531,7 +1547,7 @@ impl FixedDeviceSequence {
         len: usize,
         idle_companions: &[BoundCall],
     ) -> Result<RefillTarget<'_>> {
-        let calls = self.calls.as_ref().ok_or_else(|| {
+        let calls = self.calls().ok_or_else(|| {
             kernel_error("fixed Device sequence no longer owns its prepared calls; prepare a new sequence before refilling")
         })?;
         let bound = calls.get(call).ok_or_else(|| {
@@ -1656,7 +1672,11 @@ impl RefillTarget<'_> {
             ..
         } = self;
         let transfers = &sequence.stream.transfers;
-        sequence.completed = false;
+        sequence
+            .fixed
+            .as_mut()
+            .expect("reserved refill target")
+            .completed = false;
         let local = matches!(source.storage, HostOrtValueStorage::Resident(_));
         let result = if local {
             transfer.copy_local(index, Self::ACTION, &source, &mut destination)
@@ -1665,13 +1685,7 @@ impl RefillTarget<'_> {
         };
         if let Err(error) = result {
             return Err(reservation.quarantine(
-                (
-                    sequence.executable.take(),
-                    sequence.calls.take(),
-                    source,
-                    destination,
-                    transfer,
-                ),
+                (sequence.fixed.take(), source, destination, transfer),
                 error,
             ));
         }
@@ -1694,11 +1708,9 @@ impl FixedDeviceSequence {
     /// Run independent work after dispatch or graph launch, before waiting
     /// on all touched streams. The callback cannot borrow this sequence.
     pub fn run_during(&mut self, independent: impl FnOnce()) -> Result<()> {
-        if self.calls.is_none() {
-            return Err(kernel_error(
-                "fixed Device sequence no longer owns its prepared calls; prepare a new sequence before running again",
-            ));
-        }
+        let fixed = self.fixed.as_ref().ok_or_else(|| kernel_error(
+            "fixed Device sequence no longer owns its prepared calls; prepare a new sequence before running again",
+        ))?;
         let boundary = self
             .stream
             .stream
@@ -1711,36 +1723,31 @@ impl FixedDeviceSequence {
         // Finish notification preflight before invalidating a fenced run or
         // consuming its bindings. Failed renewal is safe to retry.
         let edges = match &mut self.queues {
-            Some(queues) => queues.prepare(self.calls.as_deref().expect("checked fixed calls"))?,
+            Some(queues) => queues.prepare(&fixed.calls)?,
             None => Vec::new(),
         };
-        self.completed = false;
-        let mut calls = self.calls.take().expect("validated fixed Device sequence");
-        if let Some(executable) = self.executable.take() {
-            let retained = CapturedCalls { executable, calls };
-            let completed = PendingCalls::launch(retained, reservation, Vec::new(), |graph, _| {
-                graph.replay_segment(0)
-            })
-            .during(independent)
-            .finish(std::convert::identity)?;
-            self.executable = Some(completed.executable);
-            self.calls = Some(completed.calls);
-        } else {
-            for call in &mut calls {
+        let fixed = self.fixed.take().expect("validated fixed Device sequence");
+        let pending = PendingCalls::launch(fixed, reservation, edges, |fixed, edges| {
+            if let Some(graph) = &fixed.executable {
+                return graph.replay_segment(0);
+            }
+            for call in &mut fixed.calls {
                 call.context.reset_bound_device_outputs();
             }
-            self.calls = Some(
-                PendingCalls::submit(calls, reservation, edges)
-                    .during(independent)
-                    .finish(|calls| {
-                        for call in &calls {
-                            call.record_completion();
-                        }
-                        calls
-                    })?,
-            );
-        }
-        self.completed = true;
+            submit_calls(&mut fixed.calls, edges)
+        });
+        self.fixed = Some(pending.during(independent).finish(|mut fixed, edges| {
+            if let Some(queues) = &mut self.queues {
+                queues.recycle(edges);
+            }
+            if fixed.executable.is_none() {
+                for call in &fixed.calls {
+                    call.record_completion();
+                }
+            }
+            fixed.completed = true;
+            fixed
+        })?);
         Ok(())
     }
 
@@ -1776,15 +1783,10 @@ impl FixedDeviceSequence {
     }
 
     fn completed_output(&self, call: usize, output: usize) -> Result<&HostOrtValue> {
-        if !self.completed {
-            return Err(kernel_error(
+        let fixed = self.fixed.as_ref().filter(|fixed| fixed.completed).ok_or_else(|| kernel_error(
                 "fixed Device sequence has no successfully fenced outputs; complete a run before reading it",
-            ));
-        }
-        let value = self
-            .calls
-            .as_ref()
-            .and_then(|calls| calls.get(call))
+        ))?;
+        let value = fixed.calls.get(call)
             .and_then(|call| call.context.bound_device_output(output))
             .ok_or_else(|| {
                 kernel_error(format!(
@@ -2130,8 +2132,27 @@ impl PendingDeviceDispatch {
     fn finish_during(self, independent: impl FnOnce()) -> Result<CompletedDeviceDispatch> {
         self.pending
             .during(independent)
-            .finish(|[call]| call.publish())
+            .finish(|[call], _| call.publish())
     }
+}
+
+fn submit_calls(calls: &mut [BoundCall], edges: &mut [QueueEdge]) -> Result<()> {
+    let mut edges = edges.iter_mut().peekable();
+    let sequence = calls.len() > 1;
+    calls.iter_mut().enumerate().try_for_each(|(index, call)| {
+        if let Some(edge) = edges.next_if(|edge| edge.before == index) {
+            edge.enqueue()?;
+        }
+        call.compute().map_err(|error| {
+            if sequence {
+                kernel_error(format!(
+                    "Device dispatch sequence call {index} failed: {error}"
+                ))
+            } else {
+                error
+            }
+        })
+    })
 }
 
 impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
@@ -2140,27 +2161,16 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
         C: AsMut<[BoundCall]>,
     {
         Self::launch(calls, reservation, edges, |calls, edges| {
-            let mut edges = edges.iter_mut().peekable();
-            let sequence = calls.as_ref().len() > 1;
-            calls
-                .as_mut()
-                .iter_mut()
-                .enumerate()
-                .try_for_each(|(index, call)| {
-                    if let Some(edge) = edges.next_if(|edge| edge.before == index) {
-                        edge.enqueue()?;
-                    }
-                    call.compute().map_err(|error| {
-                        if sequence {
-                            kernel_error(format!(
-                                "Device dispatch sequence call {index} failed: {error}"
-                            ))
-                        } else {
-                            error
-                        }
-                    })
-                })
+            submit_calls(calls.as_mut(), edges)
         })
+    }
+
+    fn adopt(calls: C, reservation: DispatchReservation<'_>, edges: Vec<QueueEdge>) -> Self {
+        reservation.leave_pending();
+        Self {
+            submitted: Some((calls, Ok(()))),
+            edges,
+        }
     }
 
     fn launch(
@@ -2169,11 +2179,7 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
         edges: Vec<QueueEdge>,
         launch: impl FnOnce(&mut C, &mut [QueueEdge]) -> Result<()>,
     ) -> Self {
-        let mut pending = Self {
-            submitted: Some((calls, Ok(()))),
-            edges,
-        };
-        reservation.leave_pending();
+        let mut pending = Self::adopt(calls, reservation, edges);
         let (calls, result) = pending.submitted.as_mut().expect("pending Device calls");
         *result = launch(calls, &mut pending.edges);
         pending
@@ -2185,7 +2191,7 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
             // Finish without publication, retaining owners on an unknown fence.
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(independent))
             {
-                if let Err(error) = self.finish(drop) {
+                if let Err(error) = self.finish(|_, _| ()) {
                     eprintln!("Device fence failed while unwinding independent Host work: {error}");
                 }
                 std::panic::resume_unwind(panic);
@@ -2194,7 +2200,7 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
         self
     }
 
-    fn finish<T>(mut self, publish: impl FnOnce(C) -> T) -> Result<T> {
+    fn finish<T>(mut self, publish: impl FnOnce(C, Vec<QueueEdge>) -> T) -> Result<T> {
         let (calls, _) = self.submitted.as_ref().expect("pending Device calls");
         let first = &calls.as_ref()[0];
         let shared = first.state.shared.clone();
@@ -2222,12 +2228,13 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
         }
         let (calls, submitted) = self.submitted.take().expect("fenced Device calls");
         let reservation = DispatchReservation(Some(boundary));
-        let edges = std::mem::take(&mut self.edges);
+        let mut edges = std::mem::take(&mut self.edges);
         if let Err(failure) = after_fence(submitted, fence) {
             return Err(failure.resolve(reservation, (edges, calls)));
         }
-        drop(edges);
-        Ok(publish(calls))
+        // Notifications are one-shot. Only empty storage can be reused.
+        edges.clear();
+        Ok(publish(calls, edges))
     }
 }
 

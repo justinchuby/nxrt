@@ -5337,6 +5337,7 @@ mod tests {
                 }
                 if fault == QueueFault::None {
                     let mut fixed = a.prepare_fixed_sequence(&mut prepare_sequence()).unwrap();
+                    let storage = fixed.notification_storage();
                     let allocations = DEVICE_ALLOCS.load(Relaxed);
                     let flushes = FLUSHES.load(Relaxed);
                     WAITS.set(0);
@@ -5350,6 +5351,7 @@ mod tests {
                     assert_eq!(NOTIFICATIONS.get(), 0);
                     assert_eq!(WAITS.get(), 2);
                     assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+                    assert_eq!(fixed.notification_storage(), storage);
                     // Fail the return edge while renewing notifications.
                     // No work may be issued and the bindings remain reusable.
                     let computes = COMPUTES.load(Relaxed);
@@ -5359,6 +5361,7 @@ mod tests {
                     assert!(error.contains("WaitOnDevice"), "{error}");
                     assert_eq!(COMPUTES.load(Relaxed), computes);
                     assert_eq!(NOTIFICATIONS.get(), 0);
+                    assert_eq!(fixed.notification_storage(), storage);
                     assert_eq!(fixed.readback(2, 0).unwrap(), 10u32.to_ne_bytes());
 
                     fixed
@@ -5372,6 +5375,7 @@ mod tests {
                     assert_eq!(FLUSHES.load(Relaxed), flushes + 4);
                     assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
                     assert_eq!(NOTIFICATIONS.get(), 0);
+                    assert_eq!(fixed.notification_storage(), storage);
                     QUEUE_FAULT.set(QueueFault::Wait);
                     let error = fixed.run().unwrap_err().to_string();
                     QUEUE_FAULT.set(QueueFault::None);
