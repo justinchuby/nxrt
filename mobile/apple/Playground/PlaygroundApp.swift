@@ -7,6 +7,7 @@ struct PlaygroundApp: App {
     WindowGroup {
       TabView {
         Handwriting().tabItem { Label("Digits", systemImage: "pencil.tip") }
+        Models().tabItem { Label("Models", systemImage: "shippingbox") }
         TensorLab().tabItem { Label("Tensor Lab", systemImage: "waveform.path.ecg") }
       }
     }
