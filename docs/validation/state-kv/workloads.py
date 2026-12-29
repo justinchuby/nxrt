@@ -312,6 +312,9 @@ CASES = {
         "invoke::slots::workflow::package::generation::managed_session_file_rebinds_history_without_publishing_failed_imports",
         "invoke::slots::workflow::package::generation::managed_handoff_prices_real_rows_and_preserves_forks",
         "invoke::slots::workflow::package::generation::managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated",
+        "invoke::slots::workflow::package::generation::managed_checkpoint_restores_empty_and_committed_frames_with_their_counts",
+        "invoke::slots::workflow::package::generation::aborted_turn_preserves_history_and_retry",
+        "invoke::slots::workflow::package::generation::managed_package_session_honors_denied_slot_forks",
         "invoke::slots::workflow::package::generation::shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut",
         "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",
@@ -346,6 +349,9 @@ CASES = {
         "replica::dispatch::import::sessions::sibling_sessions_reuse_the_pool_across_batch_changes",
         "replica::dispatch::import::sessions::narrow_retry_displaces_cancelled_wide_rows",
         "replica::dispatch::import::sessions::replacement_decoder_inherits_the_live_table",
+    ],
+    "nxrt-engine-test-workflow_policy_e2e": [
+        "workflow_world_model_checkpoints_and_replays_semantic_state",
     ],
     "nxrt-engine-test-ace_music_v1_flash_e2e": [
         "authored_audio_workflow_preserves_overlap_and_emits_each_sample_once",
@@ -407,6 +413,7 @@ CASES = {
     "nxrt-engine-test-workflow_session_continuation": [
         "workflow_file_migration_refusal_preserves_source_and_success_resumes_at_destination",
         "workflow_file_uses_the_restored_conversation_position",
+        "local_checkpoint_retries_after_failed_admission_without_mixing_turns",
         "workflow_selection_checks_both_live_turns_and_nested_ancestry",
         "workflow_selection_refunds_failed_kernel_capture_and_resumes_the_chosen_stream",
         "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",

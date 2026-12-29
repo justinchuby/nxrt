@@ -1017,6 +1017,7 @@ pub(crate) struct ManagedBackend {
 
 /// Pin only the committed frame, including the absence of a first turn.
 /// The policy identity prevents installing a frame under different owners.
+#[derive(Clone)]
 pub(crate) struct ManagedFork {
     policy: Arc<BundlePolicy>,
     head: Option<Arc<StateSlots>>,
@@ -1080,28 +1081,36 @@ impl ManagedBackend {
         })
     }
 
-    /// Selecting an unstarted child of an unstarted parent has no slot
-    /// entry to publish. A committed frame can never disappear on selection.
-    pub(crate) fn prepare_promotion<'a>(
+    /// An empty checkpoint is an exact cut before the first turn. Selecting
+    /// a live child must never discard committed slots in its parent.
+    pub(crate) fn prepare_snapshot_replacement<'a>(
         &'a mut self,
         target: &str,
         fork: ManagedFork,
+        selecting_child: bool,
     ) -> Result<impl FnOnce() + 'a> {
         ensure!(
             Arc::ptr_eq(&self.program.graphs.policy, &fork.policy),
-            "foreign slot policy for {target:?}, select a child of the same managed program"
+            "foreign slot policy for {target:?}, restore within the original managed program"
         );
         ensure!(
-            fork.head.is_some() || !self.histories.contains_key(target),
+            !selecting_child || fork.head.is_some() || !self.histories.contains_key(target),
             "missing committed slots for {target:?}, select a complete child"
         );
-        let publish = fork
-            .head
-            .map(|head| self.prepare_restore(target, head))
-            .transpose()?;
-        Ok(move || {
-            if let Some(publish) = publish {
-                publish();
+        if fork.head.is_some() {
+            self.histories
+                .try_reserve(1)
+                .context("reserve restored slot history, release unused sessions and retry")?;
+        }
+        let entry = self.histories.entry(target.to_owned());
+        Ok(move || match fork.head {
+            Some(slots) => {
+                entry.insert_entry(slots);
+            }
+            None => {
+                if let std::collections::hash_map::Entry::Occupied(occupied) = entry {
+                    occupied.remove();
+                }
             }
         })
     }

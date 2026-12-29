@@ -2994,7 +2994,14 @@ mod mtp_execution_tests {
             portable_files: false,
         })?;
         {
-            let physical = head.locked_components()?;
+            let mut physical = head.locked_components()?;
+            physical.components.semantic_owners.enabled = false;
+            assert!(
+                physical
+                    .components
+                    .capture_fork_snapshot("stateless")?
+                    .is_none()
+            );
             assert!(
                 physical.semantic_payload_scope.is_none(),
                 "this direct graph never bound a snapshot service"

@@ -775,6 +775,14 @@ fn native_restore_reuses_both_pinned_owners_only_after_commit() -> anyhow::Resul
         let a = host.create_session()?;
         let b = host.create_session()?;
         host.generate_in_session(a, request([0], 2))?;
+        let error = host
+            .checkpoint_workflow_session(&a.to_string())
+            .err()
+            .context("workflow-only capture must refuse a Native core")?;
+        assert!(
+            error.to_string().contains("checkpoint_native_session"),
+            "{error:#}"
+        );
         let saved = host.checkpoint_native_session(a)?;
         extend(&mut host, a, 2)?;
         host.generate_in_session(b, request([1], 2))?;

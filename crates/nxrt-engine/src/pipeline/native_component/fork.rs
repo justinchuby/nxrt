@@ -50,10 +50,23 @@ fn copy_state(
 }
 
 impl NativeComponentSet {
+    pub(crate) fn copy_fork_snapshot(
+        &self,
+        saved: &NativeComponentSnapshot,
+    ) -> anyhow::Result<NativeComponentSnapshot> {
+        copy_state(&saved.0, &self.components, self.semantic_payload_scope()?)
+            .map(NativeComponentSnapshot)
+    }
+
     pub(crate) fn capture_fork_snapshot(
         &mut self,
         owner: &str,
     ) -> anyhow::Result<Option<NativeComponentSnapshot>> {
+        // A stateless graph has no kernel participant to retain. An EP
+        // without Host snapshots can still checkpoint its workflow maps.
+        if !self.semantic_owners.enabled && !self.has_semantic_execution_state()? {
+            return Ok(None);
+        }
         let snapshot = self.capture_complete_snapshot(owner)?;
         Ok(snapshot.0.has_semantic_state().then_some(snapshot))
     }

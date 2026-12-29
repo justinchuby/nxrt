@@ -47,6 +47,101 @@ impl SessionTurnVersion {
 }
 
 impl WorkflowRuntime {
+    /// Pin a complete committed turn. This operation does not export a
+    /// portable checkpoint or grant permission to create another owner.
+    pub fn checkpoint_session(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<super::WorkflowSessionCheckpoint> {
+        self.reject_candidate_tree_raw_execution("WorkflowRuntime::checkpoint_session")?;
+        self.reject_dflash_raw_execution("WorkflowRuntime::checkpoint_session")?;
+        self.require_session_idle(session_id)?;
+        if self.plan.decode_backend == crate::EngineDecodeBackend::Native
+            && self.has_session_encoder_source()
+        {
+            anyhow::ensure!(
+                self.worker
+                    .session_turn_versions
+                    .borrow()
+                    .contains_key(session_id),
+                "cannot checkpoint hosted encoder session '{session_id}' before admitting a named turn"
+            );
+        }
+        let snapshot =
+            self.capture_session_state(session_id, &self.worker.session_allocation_scope)?;
+        let origin = self.bind_session_turn_version(session_id)?.incarnation;
+        Ok(super::WorkflowSessionCheckpoint {
+            snapshot,
+            worker: self.worker.publication_origin.clone(),
+            origin,
+            counted_tokens: 0,
+        })
+    }
+
+    /// Restore every participant from one cut. A distinct owner also needs
+    /// permission to branch, even if its logical position happens to match.
+    pub fn restore_session_checkpoint(
+        &mut self,
+        session_id: &str,
+        checkpoint: &super::WorkflowSessionCheckpoint,
+    ) -> anyhow::Result<()> {
+        self.require_session_idle(session_id)?;
+        anyhow::ensure!(
+            std::rc::Rc::ptr_eq(&self.worker.publication_origin, &checkpoint.worker),
+            "workflow checkpoint belongs to a different plan or worker, restore on the original engine or use a portable state file"
+        );
+        let same_owner = self
+            .worker
+            .session_turn_versions
+            .borrow()
+            .get(session_id)
+            .is_some_and(|stamp| Arc::ptr_eq(&checkpoint.origin, &stamp.incarnation));
+        let snapshot = &checkpoint.snapshot;
+        if self.plan.decode_backend == crate::EngineDecodeBackend::Native
+            && self.has_session_encoder_source()
+        {
+            self.validate_encoder_checkpoint(session_id, &snapshot.maps.semantic_state)?;
+            anyhow::ensure!(
+                same_owner,
+                "hosted encoder checkpoint belongs to a different session or reset epoch, capture a checkpoint in the current epoch"
+            );
+        }
+        if !same_owner {
+            self.require_checkpoint_branch_access()?;
+        }
+        let mut version = self.prepare_session_replacement_version(session_id)?;
+        if same_owner {
+            // Advance the revision while preserving same-owner restore rights.
+            // A replacement never inherits a child's right to select into a parent.
+            version.pending_turn().incarnation = checkpoint.origin.clone();
+        }
+        let maps = snapshot
+            .maps
+            .try_clone(&self.worker.session_allocation_scope)?;
+        let native_components = snapshot
+            .native_components
+            .as_ref()
+            .map(|saved| {
+                self.backend
+                    .native_components
+                    .as_ref()
+                    .context(
+                        "missing Native checkpoint components, restore on the original worker",
+                    )?
+                    .try_borrow()
+                    .context("wait for the Native component turn before restoring")?
+                    .copy_fork_snapshot(saved)
+            })
+            .transpose()?;
+        let copy = WorkflowSessionSnapshot {
+            maps,
+            native_components,
+            managed: snapshot.managed.clone(),
+        };
+        self.replace_session_snapshot(session_id, version, copy, false)?;
+        Ok(())
+    }
+
     /// Both live versions and the direct edge were checked under exclusive
     /// Engine access. Stage all participants before replacing the first map.
     pub(crate) fn promote_session_snapshot(
@@ -59,6 +154,16 @@ impl WorkflowRuntime {
         // A nested choice advances this owner, preserving only its own
         // outgoing right. Never copy the selected child's edge back to it.
         version.pending_turn().parent = base.parent.clone();
+        self.replace_session_snapshot(target, version, selected, true)
+    }
+
+    fn replace_session_snapshot(
+        &self,
+        target: &str,
+        mut version: PreparedSessionVersionReplacement<'_>,
+        selected: WorkflowSessionSnapshot,
+        selecting_child: bool,
+    ) -> anyhow::Result<SessionTurnVersion> {
         let next = version.pending_turn().clone();
         let mut backend;
         let slots = match (&self.backend.managed, selected.managed) {
@@ -66,24 +171,36 @@ impl WorkflowRuntime {
             (Some(owner), Some(frame)) => {
                 backend = owner
                     .try_borrow_mut()
-                    .context("wait for the managed turn before promoting a child")?;
-                Some(backend.prepare_promotion(target, frame)?)
+                    .context("wait for the managed turn before replacing state")?;
+                Some(backend.prepare_snapshot_replacement(target, frame, selecting_child)?)
             }
-            _ => anyhow::bail!("opaque slot ownership differs for {target:?}, select a local fork"),
+            _ => anyhow::bail!(
+                "opaque slot ownership differs for {target:?}, restore on the original worker"
+            ),
         };
         let components = if let Some(snapshot) = selected.native_components {
             let set = self.backend.native_components.as_ref().context(
-                "missing Native components for promotion, select a branch on the original worker",
+                "missing Native components for replacement, restore on the original worker",
             )?;
             let prepared = set
                 .try_borrow_mut()
-                .context("wait for the Native component turn before promotion")?
+                .context("wait for the Native component turn before replacing state")?
                 .prepare_portable_replacement(target, snapshot)?;
             Some((set, prepared))
         } else {
             None
         };
-        selected.maps.install(&self.worker, target, version)?;
+        selected
+            .maps
+            .install_preserving(&self.worker, target, version, |name| {
+                // Advisory values belong to this live session and are excluded
+                // from rollback. Selecting a child still replaces the full owner.
+                !selecting_child
+                    && self
+                        .resolved_state_plan()
+                        .cell(name)
+                        .is_some_and(|cell| !cell.transaction.required)
+            })?;
         if let Some((set, prepared)) = components {
             set.borrow_mut().publish_portable_replacement(prepared);
         }

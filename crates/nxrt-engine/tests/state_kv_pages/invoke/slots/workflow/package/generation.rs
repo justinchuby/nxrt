@@ -279,6 +279,15 @@ fn managed_workers_share_admitted_sources_and_isolate_equal_session_names() -> a
         let accounting = first.governor().memory_accounting();
         let first_reply = first.generate_with_pipeline_request(input("same"))?;
         assert_eq!(first_reply.token_ids.as_slice(), tokens);
+        {
+            let cut = first.checkpoint_workflow_session("same")?;
+            let mut peer = factory.build_worker()?;
+            let error = peer
+                .restore_workflow_session_checkpoint("same", &cut)
+                .unwrap_err();
+            assert!(error.to_string().contains("worker"), "{error:#}");
+            assert!(peer.export_workflow_kv("same", "left").is_err());
+        }
         let before = factory.weight_stats();
         assert!(before.active_sessions >= 3);
         std::thread::scope(|scope| {
@@ -918,6 +927,64 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
 }
 
 #[test]
+fn managed_checkpoint_restores_empty_and_committed_frames_with_their_counts() -> anyhow::Result<()>
+{
+    use nxrt_engine::managed::ManagedKvStorage;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    fixture(&root)?;
+    let archive = temp.path().join("generation.nxrtpackage");
+    pack(&root, &archive)?;
+    for managed_kv in [ManagedKvStorage::Paged, ManagedKvStorage::Contiguous] {
+        let config = EngineConfig {
+            managed_kv,
+            page_size: 2,
+            ..Default::default()
+        };
+        let mut engine =
+            Engine::from_workflow_package(&archive, None, &config, 32.try_into()?, None)?;
+        let owner = engine.create_session()?;
+        let sibling = engine.create_session()?;
+        let name = owner.to_string();
+        let other = sibling.to_string();
+        let empty = engine.checkpoint_workflow_session(&name)?;
+        let step = |e: &mut Engine, id| e.generate_in_session(id, input("unused").request);
+        let rows = |e: &Engine, id: &str| -> anyhow::Result<_> {
+            Ok(e.export_workflow_kv(id, "left")?.map(|t| t.to_vec_f32()))
+        };
+        let first = step(&mut engine, owner)?.token_ids;
+        let cut = engine.checkpoint_workflow_session(&name)?;
+        let expected = rows(&engine, &name)?;
+        let second = step(&mut engine, owner)?.token_ids;
+        let advanced = rows(&engine, &name)?;
+        assert_ne!(expected, advanced);
+        let old = engine.session_version(owner)?;
+        engine.restore_workflow_session_checkpoint(&other, &cut)?;
+        assert_eq!(engine.session_token_count(sibling)?, first.len());
+        assert_eq!(rows(&engine, &other)?, expected);
+        assert_eq!(engine.session_version(owner)?, old);
+        let pinned = engine.session_version(sibling)?;
+        for _ in 0..2 {
+            let revision = engine.observe_session_revision(owner)?;
+            engine.restore_workflow_session_checkpoint(&name, &cut)?;
+            assert!(!revision.is_current());
+            assert_eq!(engine.session_token_count(owner)?, first.len());
+            assert_eq!(rows(&engine, &name)?, expected);
+            assert_eq!(step(&mut engine, owner)?.token_ids, second);
+            assert_eq!(rows(&engine, &name)?, advanced);
+        }
+        engine.restore_workflow_session_checkpoint(&name, &empty)?;
+        assert!(rows(&engine, &name).is_err());
+        assert_eq!(engine.session_token_count(owner)?, 0);
+        assert_eq!(step(&mut engine, owner)?.token_ids, first);
+        assert_eq!(rows(&engine, &name)?, expected);
+        assert_eq!(engine.session_version(sibling)?, pinned);
+        assert_eq!(rows(&engine, &other)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_session_selection_replaces_private_slots_and_keeps_siblings_isolated()
 -> anyhow::Result<()> {
     use nxrt_engine::managed::ManagedKvStorage;
@@ -1537,9 +1604,17 @@ fn aborted_turn_preserves_history_and_retry() -> anyhow::Result<()> {
             -4., 0., 8., 0., 0., 0., -8., 0., 0., 0., -4., 0., -4., 0., 0., 0., 0., 0.
         ]
     );
-    assert!(engine.checkpoint_workflow_session("a").is_err());
+    let saved = engine.export_workflow_kv("a", "left")?[0].to_vec_f32();
+    let cut = engine.checkpoint_workflow_session("a")?;
     engine.forget_workflow_session("a")?;
     assert!(engine.export_workflow_kv("a", "left").is_err());
+    engine.restore_workflow_session_checkpoint("a", &cut)?;
+    assert_eq!(
+        engine.export_workflow_kv("a", "left")?[0].to_vec_f32(),
+        saved
+    );
+    engine.forget_workflow_session("a")?;
+    drop(cut);
     let error = engine
         .generate_with_pipeline_callbacks(
             input("a"),
