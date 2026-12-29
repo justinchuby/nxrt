@@ -25,7 +25,7 @@ mod tests;
 mod transfer;
 pub use transfer::ResidentTransferStep;
 mod input;
-pub use input::{ResidentInput, ResidentInputs, StagedResidentInput};
+pub use input::{ResidentFeed, ResidentInput, ResidentInputs, StagedResidentInput};
 mod transition;
 pub use transition::{
     HostTransition, ResidentTransition, ResidentTransitionPrefetch, StagedResidentTransition,

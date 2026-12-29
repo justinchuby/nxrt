@@ -216,6 +216,16 @@ impl HostOutputBytes {
 
 impl HostOutputBytes {
     pub fn retain(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        Self::retain_slice(owner, ..).expect("the full slice is always in bounds")
+    }
+
+    /// Pin a byte range of a completed, immutable Host allocation without
+    /// copying. The original owner (including its release protocol) stays
+    /// alive through the last reader. A rejected range drops it immediately.
+    pub fn retain_slice(
+        owner: impl AsRef<[u8]> + Send + Sync + 'static,
+        range: impl std::slice::SliceIndex<[u8], Output = [u8]> + fmt::Debug + Clone,
+    ) -> crate::Result<Self> {
         let mut snapshot = Arc::new(RetainedBytes {
             owner,
             pointer: std::ptr::null(),
@@ -226,9 +236,13 @@ impl HostOutputBytes {
         // payload validation and publication must see the identical snapshot.
         let snapshot_mut = Arc::get_mut(&mut snapshot).expect("new output owner is unique");
         let bytes = snapshot_mut.owner.as_ref();
+        let len = bytes.len();
+        let bytes = bytes.get(range.clone()).ok_or_else(|| crate::EpError::InvalidTensorView {
+            reason: format!("retained Host byte range {range:?} is outside its {len}-byte owner. Select an ordered range within the initialized payload"),
+        })?;
         snapshot_mut.pointer = bytes.as_ptr();
         snapshot_mut.len = bytes.len();
-        Self(Storage::Retained(snapshot))
+        Ok(Self(Storage::Retained(snapshot)))
     }
 
     /// Recover a vector without copying. A retained owner is returned intact.

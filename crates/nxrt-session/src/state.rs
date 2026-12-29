@@ -62,7 +62,7 @@ pub use feedback::growth::{FeedbackResize, HostPrefixCopy, PrefixResize, ResizeC
 pub use feedback::resident::{
     HostTransition, PendingHostCheckpoint, PendingResidentCheckpoint, PendingResidentStandby,
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
-    ResidentCycleRun, ResidentFeedbackCycle, ResidentFeedbackSession, ResidentHandle,
+    ResidentCycleRun, ResidentFeed, ResidentFeedbackCycle, ResidentFeedbackSession, ResidentHandle,
     ResidentHandoff, ResidentInput, ResidentInputs, ResidentPin, ResidentPrefetch, ResidentReplica,
     ResidentStandby, ResidentState, ResidentTicket, ResidentTransferStep, ResidentTransition,
     ResidentTransitionPrefetch, StagedResidentCheckpoint, StagedResidentInput,

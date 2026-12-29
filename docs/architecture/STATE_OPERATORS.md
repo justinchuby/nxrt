@@ -3234,7 +3234,7 @@ B state ────────────────────────
 ```
 
 ```rust
-let edge = decoder.plan_input(1, encoder.stream(), &published.outputs[0])?;
+let edge = decoder.plan_input(1, ResidentFeed::Device(encoder.stream(), &published.outputs[0]))?;
 let cost = edge.transfer();
 let staged = edge.stage(limits)?;
 drop(published);
@@ -3254,7 +3254,7 @@ explicitly remove a singleton batch axis before planning the edge.
 ```rust
 // The encoder emits [1, width]. The decoder expects [width].
 let feature = encoder.stream().reshape_resident(&published.outputs[0], &[width])?;
-let edge = decoder.plan_input(1, encoder.stream(), &feature)?;
+let edge = decoder.plan_input(1, ResidentFeed::Device(encoder.stream(), &feature))?;
 let staged = edge.stage(limits)?;
 drop(feature);
 drop(published);
@@ -3288,6 +3288,43 @@ If the consumer already has a captured input address, use a
 [fixed feed refill](#feed-a-running-cycle-from-another-device-plan)
 to update that address between replays.
 
+### Hand a completed Host frame to a resident model
+
+A producer can transfer a read-only lease on part of an audio block or
+camera frame. Wait for the producer to finish writing before exposing a
+Rust slice. Its owner implements `AsRef<[u8]>`, `Send` and `Sync` and
+returns the original buffer to the pool on drop. Keep any memory grant
+inside that owner. External Device handles still need a compatible
+runtime or an explicit transfer.
+
+```rust
+use nxrt_ep_api::HostOutputBytes;
+use nxrt_session::state::ResidentFeed;
+
+// Four header bytes followed by two dense stereo samples.
+let bytes = HostOutputBytes::retain_slice(ready_frame, 4..20)?;
+let plan = consumer.plan_inputs([
+    ResidentFeed::Host { dtype: DataType::Float32, shape: &[2, 2], bytes },
+    ResidentFeed::Device(consumer.stream(), &delta),
+])?;
+let cost = plan.cost();
+assert_eq!((cost.upload_bytes, cost.shared_bytes), (16, 4));
+assert_eq!(cost.peak_staging_bytes, 0);
+let feeds = plan.stage(limits)?;
+```
+
+Supply dense native-endian elements. Planning rejects the wrong type,
+shape, length or alignment. The retained Host range supplies the upload
+directly. This avoids a second Host buffer but still copies to Device.
+For a single input, `plan_input` followed by `stage` can pause before
+upload. Drop the staged value to cancel or call `finish` to transfer.
+
+A completed upload owns its Device data. Its source becomes recyclable
+after the last Host reader releases it. If completion is uncertain, the
+runtime quarantines the outstanding source and destination together.
+An external callback that recycles bytes independently of the lease must
+copy them into stable storage first.
+
 ### Admit all ordinary feeds before copying
 
 One invocation can need results from several producers. Per-edge
@@ -3296,9 +3333,9 @@ For a graph with inputs `[frame, history, delta]` where `history` belongs
 to feedback, supply just the two ordinary inputs in graph order.
 
 ```rust
-let plan = consumer.plan_inputs(&[
-    (encoder.stream(), &frame),
-    (controller.stream(), &delta),
+let plan = consumer.plan_inputs([
+    ResidentFeed::Device(encoder.stream(), &frame),
+    ResidentFeed::Device(controller.stream(), &delta),
 ])?;
 let cost = plan.cost();
 let feeds = plan.stage(limits)?;

@@ -86,7 +86,7 @@ pub enum ResidentTransfer {
         bytes_per_direction: usize,
         peak_staging_bytes: usize,
     },
-    /// A shared or bridged state cut plus ordinary Host input uploads.
+    /// Ordinary Host uploads, optionally combined with shared or bridged state.
     Mixed(ResidentTransitionCost),
     /// Upload directly from a retained Host checkpoint. No source Device
     /// access or additional Host staging is required.

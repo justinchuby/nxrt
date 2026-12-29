@@ -5,12 +5,23 @@ use super::{
 };
 use nxrt_ep_api::abi::{DeviceInputSeed, DeviceInputWorkspace, StagedDeviceInput};
 
+/// One completed ordinary input. A Host owner must expose initialized,
+/// dense, native-endian bytes and prevent recycling until its last drop.
+/// Use [nxrt_ep_api::HostOutputBytes::retain_slice] for a subrange of a larger frame.
+pub enum ResidentFeed<'a> {
+    Device(&'a PluginDeviceStream, &'a PluginDeviceTensor),
+    Host {
+        dtype: nxrt_ir::DataType,
+        shape: &'a [usize],
+        bytes: nxrt_ep_api::HostOutputBytes,
+    },
+}
+
 /// Exact port and source checked without transferring or reserving a stream.
 pub struct ResidentInput<'target, 'source> {
     target: &'target ResidentFeedbackSession,
     input: usize,
-    source: &'source PluginDeviceStream,
-    value: &'source PluginDeviceTensor,
+    source: ResidentFeed<'source>,
 }
 
 /// All ordinary feeds for one invocation in compiled graph order.
@@ -27,12 +38,13 @@ fn failure(input: usize, source: nxrt_ep_api::EpError) -> crate::SessionError {
 
 impl ResidentFeedbackSession {
     /// Validate a complete set of ordinary inputs without reading any source.
-    /// Supply (issuing stream, completed tensor) pairs in the same order
-    /// as warmup and enqueue, omitting feedback ports.
+    /// Supply completed feeds in the same order as warmup and enqueue,
+    /// omitting feedback ports. The returned plan takes ownership of Host feeds.
     pub fn plan_inputs<'target, 'source>(
         &'target self,
-        feeds: &[(&'source PluginDeviceStream, &'source PluginDeviceTensor)],
+        feeds: impl IntoIterator<Item = ResidentFeed<'source>, IntoIter: ExactSizeIterator>,
     ) -> Result<ResidentInputs<'target, 'source>> {
+        let feeds = feeds.into_iter();
         self.check_feed_count(feeds.len())?;
         let mut edges = Vec::with_capacity(feeds.len());
         let mut cost = ResidentTransitionCost::default();
@@ -42,8 +54,8 @@ impl ResidentFeedbackSession {
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.is_none());
-        for ((input, _), &(source, value)) in ports.zip(feeds) {
-            let edge = self.plan_input(input, source, value)?;
+        for ((input, _), source) in ports.zip(feeds) {
+            let edge = self.plan_input(input, source)?;
             cost.include(edge.cost())?;
             edges.push(edge);
         }
@@ -59,19 +71,23 @@ impl ResidentFeedbackSession {
     pub fn plan_input<'target, 'source>(
         &'target self,
         input: usize,
-        source: &'source PluginDeviceStream,
-        value: &'source PluginDeviceTensor,
+        source: ResidentFeed<'source>,
     ) -> Result<ResidentInput<'target, 'source>> {
         self.check_ordinary_input(input)?;
-        self.plan
-            .resolve_resident(None)?
-            .check_input_source(input, source, value)
-            .map_err(|e| failure(input, e))?;
+        let plan = self.plan.resolve_resident(None)?;
+        match &source {
+            ResidentFeed::Device(stream, value) => plan.check_input_source(input, stream, value),
+            ResidentFeed::Host {
+                dtype,
+                shape,
+                bytes,
+            } => plan.check_retained_input(input, *dtype, shape, bytes),
+        }
+        .map_err(|e| failure(input, e))?;
         Ok(ResidentInput {
             target: self,
             input,
             source,
-            value,
         })
     }
 }
@@ -90,21 +106,28 @@ impl ResidentInputs<'_, '_> {
             self.cost.upload_bytes,
         )?;
         if self.cost.upload_bytes == 0 {
-            // Includes a feedback-only invocation. No workspace, loans
-            // or destination stream reservation is needed for an empty set.
+            // All ports are nonempty. Only Device aliases can cost zero.
             return self
                 .edges
                 .into_iter()
                 .map(|edge| {
-                    let input = edge.input;
-                    edge.share().map_err(|e| failure(input, e))
+                    let ResidentFeed::Device(stream, value) = edge.source else {
+                        return Err(super::rejected(format!(
+                            "Host input {} has no upload budget. Replan with its complete payload",
+                            edge.input
+                        )));
+                    };
+                    self.target
+                        .stream()
+                        .import_resident(stream, value, 0)
+                        .map_err(|e| failure(edge.input, e))
                 })
                 .collect();
         }
         for edge in &self.edges {
-            edge.source
-                .ensure_idle()
-                .map_err(|e| failure(edge.input, e))?;
+            if let ResidentFeed::Device(stream, _) = &edge.source {
+                stream.ensure_idle().map_err(|e| failure(edge.input, e))?;
+            }
         }
         self.target.stream().ensure_idle()?;
         let mut reserved = self.target.reserve_transfers(
@@ -128,22 +151,27 @@ impl ResidentInputs<'_, '_> {
 
 impl<'target> ResidentInput<'target, '_> {
     pub fn transfer(&self) -> ResidentTransfer {
-        let bytes = self.value.byte_len();
-        ResidentTransfer::device(self.shared(), bytes, bytes)
-    }
-
-    fn shared(&self) -> bool {
-        self.target.stream().shares_runtime_with(self.source)
-    }
-
-    fn share(&self) -> nxrt_ep_api::Result<PluginDeviceTensor> {
-        self.target
-            .stream()
-            .import_resident(self.source, self.value, 0)
+        match &self.source {
+            ResidentFeed::Device(source, value) => ResidentTransfer::device(
+                self.target.stream().shares_runtime_with(source),
+                value.byte_len(),
+                value.byte_len(),
+            ),
+            ResidentFeed::Host { .. } => ResidentTransfer::Mixed(self.cost()),
+        }
     }
 
     fn cost(&self) -> ResidentTransitionCost {
-        ResidentTransitionCost::device(self.shared(), self.value.byte_len())
+        match &self.source {
+            ResidentFeed::Device(source, value) => ResidentTransitionCost::device(
+                self.target.stream().shares_runtime_with(source),
+                value.byte_len(),
+            ),
+            ResidentFeed::Host { bytes, .. } => ResidentTransitionCost {
+                upload_bytes: bytes.len(),
+                ..Default::default()
+            },
+        }
     }
 
     /// Admit the complete route before sharing or synchronously reading.
@@ -158,16 +186,20 @@ impl<'target> ResidentInput<'target, '_> {
         workspace: &mut Option<DeviceInputWorkspace>,
     ) -> nxrt_ep_api::Result<StagedResidentInput<'target>> {
         let stream = self.target.stream();
-        let payload = if self.shared() {
-            Payload::Shared(self.share()?)
-        } else {
-            stream.ensure_idle()?;
-            Payload::Upload(self.target.plan.stage_input(
-                self.input,
-                None,
-                DeviceInputSeed::Readback(self.source, self.value, self.value.byte_len()),
-                workspace.take(),
-            )?)
+        let payload = match self.source {
+            ResidentFeed::Host { bytes, .. } => Payload::Host(self.target, self.input, bytes),
+            ResidentFeed::Device(source, value) if stream.shares_runtime_with(source) => {
+                Payload::Shared(stream.import_resident(source, value, 0)?)
+            }
+            ResidentFeed::Device(source, value) => {
+                stream.ensure_idle()?;
+                Payload::Upload(self.target.plan.stage_input(
+                    self.input,
+                    None,
+                    DeviceInputSeed::Readback(source, value, value.byte_len()),
+                    workspace.take(),
+                )?)
+            }
         };
         Ok(StagedResidentInput { stream, payload })
     }
@@ -176,6 +208,11 @@ impl<'target> ResidentInput<'target, '_> {
 enum Payload<'a> {
     Shared(PluginDeviceTensor),
     Upload(StagedDeviceInput<'a>),
+    Host(
+        &'a ResidentFeedbackSession,
+        usize,
+        nxrt_ep_api::HostOutputBytes,
+    ),
 }
 
 /// A retained reader or one private Host copy. Drop to cancel before upload.
@@ -186,7 +223,7 @@ pub struct StagedResidentInput<'a> {
 }
 
 impl StagedResidentInput<'_> {
-    /// Recheck the destination after any pause. Upload only across runtimes.
+    /// Recheck the destination after any pause. Retain the upload source through completion.
     pub fn finish(self) -> Result<PluginDeviceTensor> {
         Ok(self.finish_in(&mut ReservedInputs::default(), &mut None)?)
     }
@@ -202,6 +239,10 @@ impl StagedResidentInput<'_> {
                 Ok(value)
             }
             Payload::Upload(staged) => reserved.upload(staged, self.stream, loan),
+            Payload::Host(target, input, bytes) => target
+                .plan
+                .resolve_resident(None)?
+                .upload_retained_input(self.stream, input, bytes, loan),
         }
     }
 }

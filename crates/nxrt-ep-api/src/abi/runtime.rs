@@ -655,6 +655,19 @@ impl ResolvedDeviceInvocation<'_> {
         source.check_input_source(tensor, &self.partition, slot)
     }
 
+    /// Check the retained Host source against the resolved dense port
+    /// before reserving destinations or issuing any copies.
+    pub fn check_retained_input(
+        &self,
+        slot: usize,
+        dtype: nxrt_ir::DataType,
+        shape: &[usize],
+        bytes: &crate::HostOutputBytes,
+    ) -> Result<()> {
+        super::device::check_retained_input(&self.partition, slot, bytes)?
+            .check_geometry(slot, dtype, shape)
+    }
+
     /// Exact output loan sizes in compiled port order.
     pub fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
         self.partition.output_bytes()
