@@ -497,6 +497,37 @@ mod tests {
         (combined, projection, gate)
     }
 
+    fn bias_first(g: &mut Graph, shape: &[usize]) {
+        let add = g.nodes().values().find(|n| n.op_type == "Add").unwrap();
+        let id = add.id();
+        let bias = add.inputs()[1].unwrap();
+        let x = g.replace_input(id, 0, Some(bias));
+        g.replace_input(id, 1, x);
+        g.value_mut(bias)
+            .set_shape(static_shape(shape.iter().copied()));
+    }
+
+    #[test]
+    fn projected_gate_folds_commuted_channel_bias_only() {
+        for name in ["SwiGLU", "GeGLU"] {
+            for (shape, fused) in [
+                (&[128][..], true),
+                (&[1, 128], true),
+                (&[1, 1, 128], true),
+                (&[1, 128, 1], false),
+                (&[1, 128, 128], false),
+            ] {
+                let (mut g, _, _) =
+                    projected_gate(name, DataType::Float16, [128, 128, 64], true, false);
+                bias_first(&mut g, shape);
+                g.validate().unwrap();
+                let mut skipped = Default::default();
+                assert_eq!(split::find(&g, &mut skipped, true).len(), 1);
+                assert_eq!(skipped.len(), if fused { 4 } else { 2 }, "{name} {shape:?}");
+            }
+        }
+    }
+
     #[test]
     fn projected_gate_only_absorbs_private_complete_tiles() {
         for (name, biased) in [("GeGLU", true), ("SwiGLU", false)] {
@@ -547,7 +578,10 @@ mod tests {
                 let x = data(rows * k, 43);
                 let w = data(2 * width * k, 71);
                 let b = data(2 * width, 37);
-                let (g, projection, gate) = projected_gate(name, dt, dims, biased, reverse);
+                let (mut g, projection, gate) = projected_gate(name, dt, dims, biased, reverse);
+                if biased && !reverse {
+                    bias_first(&mut g, &[1, 1, 2 * width]);
+                }
                 let projected = run_typed_metal(&projection, &[&x, &w], dt, 0)?;
                 let mut args = vec![x.as_slice(), w.as_slice()];
                 let mut stages = vec![projected.as_slice()];
@@ -586,6 +620,9 @@ mod tests {
                         .next()
                         .unwrap();
                     if bias {
+                        bias_first(&mut g, &[1, 1, 10]);
+                        #[cfg(target_os = "macos")]
+                        crate::drift::tests::assert_single_shader(&g).unwrap();
                         g.set_outputs(vec![base.outputs()[0], src]);
                         skip.clear();
                         assert_eq!(split::find(&g, &mut skip, false).len(), 1);
