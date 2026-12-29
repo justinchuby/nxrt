@@ -349,7 +349,7 @@ Java_ai_nxrt_HubNative_resolve(JNIEnv *env, jobject, jbyteArray repo, jbyteArray
                                jbyteArray listing, jlong limit, jint count) {
     return hubResult(env, [&](char **out) {
         auto body = utf8(env, listing);
-        return nxrt_hub_resolve(utf8(env, repo).c_str(), utf8(env, rev).c_str(), utf8(env, file).c_str(),
+        return nxrt_hub_review(utf8(env, repo).c_str(), utf8(env, rev).c_str(), utf8(env, file).c_str(),
                                 reinterpret_cast<const uint8_t *>(body.data()), body.size(), limit, count, out);
     });
 }

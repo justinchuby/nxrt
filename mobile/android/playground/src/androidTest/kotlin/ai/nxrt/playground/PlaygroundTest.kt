@@ -202,6 +202,8 @@ class PlaygroundTest {
         choose(hasTestTag("repo-onnxmodelzoo/mnist-12"))
         choose(hasTestTag("file-mnist-12.onnx"))
         waitForText("Install model")
+        ui.onNodeWithText("Declared license · ", substring = true).assertExists()
+        ui.onNodeWithText("View model card").assertExists()
         ui.onNodeWithText("Inspect model").assertDoesNotExist()
     }
 
@@ -416,6 +418,8 @@ class PlaygroundTest {
         }
         assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
         click("Check Hub file")
+        waitForText("Install model")
+        ui.onNodeWithText("Declared license · ", substring = true).assertExists()
         click("Install model")
         waitForText("Inspect model", 45000)
         click("Add model")

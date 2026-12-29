@@ -156,13 +156,15 @@ pub unsafe extern "C" fn nxrt_hub_metadata_url(
     })
 }
 
-/// Resolve a bounded repository listing into an immutable descriptor.
+/// Resolve an exact path to JSON with a descriptor string and publisher notice.
+/// Use only the descriptor string with artifact functions. The notice includes
+/// cardUrl, licenses and a nullable restricted flag. No payload is transferred.
 ///
 /// # Safety
 /// Inputs must be live C strings and a readable byte buffer of length `length`.
 /// The output must be a separate writable pointer slot.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nxrt_hub_resolve(
+pub unsafe extern "C" fn nxrt_hub_review(
     repository: *const c_char,
     revision: *const c_char,
     filename: *const c_char,
@@ -175,7 +177,7 @@ pub unsafe extern "C" fn nxrt_hub_resolve(
     // SAFETY: strings, buffer length and disjoint output are guaranteed by the caller.
     guard(|| unsafe {
         output(out.as_mut(), || {
-            Artifact::resolve(
+            Artifact::review(
                 string(repository, "repository")?,
                 string(revision, "revision")?,
                 string(filename, "filename")?,
@@ -185,7 +187,6 @@ pub unsafe extern "C" fn nxrt_hub_resolve(
                     files: max_files,
                 },
             )
-            .and_then(|a| a.to_json())
             .map_err(invalid)
         })
     })
@@ -566,12 +567,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_and_release() {
+    fn review_and_release() {
         let listing = br#"{"id":"org/test","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","siblings":[{"rfilename":"test.onnx","size":3,"lfs":{"size":3,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}"#;
         let mut descriptor = ptr::null_mut();
         // SAFETY: each pointer refers to a live input or a separate output slot.
         unsafe {
-            let status = nxrt_hub_resolve(
+            let status = nxrt_hub_review(
                 c"org/test".as_ptr(),
                 c"main".as_ptr(),
                 c"test.onnx".as_ptr(),
@@ -583,10 +584,10 @@ mod tests {
             );
             assert!(status.is_null());
             assert!(!descriptor.is_null());
-            let mut name = ptr::null_mut();
-            assert!(nxrt_hub_basename(descriptor, 3, &mut name).is_null());
-            assert!(CStr::from_ptr(name).to_bytes().ends_with(b".onnx"));
-            nxrt_hub_release_string(name);
+            let review = CStr::from_ptr(descriptor).to_str().unwrap();
+            assert!(review.contains(r#""descriptor":"{"#));
+            assert!(review.contains("https://huggingface.co/org/test/blob/"));
+            assert!(review.contains(r#""restricted":null"#));
             nxrt_hub_release_string(descriptor);
             let status = nxrt_hub_file_url(ptr::null(), 3, &mut descriptor);
             assert!(!status.is_null());

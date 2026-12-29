@@ -66,6 +66,57 @@ pub fn search_results(data: &[u8]) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&models)?)
 }
 
+/// Publisher-supplied hints for the confirmation screen. Keep these out of
+/// artifact identity, local paths and integrity decisions.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Notice {
+    card_url: String,
+    licenses: Vec<String>,
+    restricted: Option<bool>,
+}
+
+impl Notice {
+    pub(super) fn new(
+        repository: &str,
+        sha: &str,
+        card: &serde_json::Value,
+        gated: &serde_json::Value,
+        private: Option<bool>,
+    ) -> Self {
+        use serde_json::Value;
+        // A malformed list must not look like a complete, shorter declaration.
+        let values = match card.get("license") {
+            Some(value @ Value::String(_)) => std::slice::from_ref(value),
+            Some(Value::Array(items)) if items.len() <= 8 => items.as_slice(),
+            _ => &[],
+        };
+        let licenses = values
+            .iter()
+            .map(|value| {
+                let id = value.as_str()?.trim();
+                (!id.is_empty()
+                    && id.len() <= 64
+                    && id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+                    }))
+                .then(|| id.to_owned())
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        let restricted = match (private, gated) {
+            (Some(true), _) | (_, Value::Bool(true)) | (_, Value::String(_)) => Some(true),
+            (Some(false), Value::Bool(false)) => Some(false),
+            _ => None,
+        };
+        Self {
+            card_url: format!("https://huggingface.co/{repository}/blob/{sha}/README.md"),
+            licenses,
+            restricted,
+        }
+    }
+}
+
 /// Browse all sized files, including large weights and files without LFS evidence.
 /// The selected file alone is subject to the user's installation byte limit.
 pub fn browse(
@@ -78,9 +129,10 @@ pub fn browse(
     struct Snapshot {
         revision: String,
         files: Vec<crate::DownloadFile>,
+        notice: Notice,
     }
     metadata_url(repository, revision)?;
-    let info = RepositoryInfo::parse(listing, repository, commit_pin(revision))?;
+    let (info, notice) = RepositoryInfo::parse_listing(listing, repository, commit_pin(revision))?;
     let selection = admit_files(
         repository,
         info,
@@ -92,6 +144,7 @@ pub fn browse(
     Ok(serde_json::to_vec(&Snapshot {
         revision: selection.commit,
         files: selection.files,
+        notice,
     })?)
 }
 
@@ -126,6 +179,70 @@ mod tests {
         );
         assert!(search_results(&serde_json::to_vec(&vec![hit; RESULTS + 1])?).is_err());
         assert!(search_results(&vec![0; SEARCH_BYTES + 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn review_keeps_display_claims_out_of_the_pin() -> Result<()> {
+        let sha = "a".repeat(40);
+        let mut listing = json!({
+            "id":"org/a", "sha":sha, "private":false, "gated":false,
+            "cardData":{"license":["apache-2.0","mit"],"url":"https://invalid.example"},
+            "siblings":[{"rfilename":"x.onnx","size":3,"lfs":{"size":3,"sha256":"b".repeat(64)}}]
+        });
+        let limits = HubLimits { bytes: 3, files: 2 };
+        let review = |listing: &Value| -> Result<Value> {
+            let data = serde_json::to_vec(listing)?;
+            let report = crate::Artifact::review("org/a", "main", "x.onnx", &data, limits)?;
+            let value: Value = serde_json::from_slice(&report)?;
+            let pin = value["descriptor"].as_str().context("missing descriptor")?;
+            let original = crate::Artifact::resolve("org/a", "main", "x.onnx", &data, limits)?;
+            assert_eq!(pin.as_bytes(), original.to_json()?);
+            assert_eq!(
+                crate::Artifact::from_json(pin.as_bytes(), 3)?.url(),
+                original.url()
+            );
+            Ok(value)
+        };
+        let first = review(&listing)?;
+        let snapshot: Value =
+            serde_json::from_slice(&browse("org/a", &sha, &serde_json::to_vec(&listing)?, 1)?)?;
+        assert_eq!(first["notice"], snapshot["notice"]);
+        assert_eq!(
+            first["notice"],
+            json!({
+                "licenses":["apache-2.0","mit"],"restricted":false,
+                "cardUrl":format!("https://huggingface.co/org/a/blob/{sha}/README.md")
+            })
+        );
+        listing["gated"] = json!("manual");
+        listing["cardData"]["license"] = json!("other");
+        listing["siblings"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"rfilename":"unrelated"}));
+        let second = review(&listing)?;
+        assert_eq!(second["descriptor"], first["descriptor"]);
+        assert_eq!(second["notice"]["restricted"], true);
+        assert_eq!(second["notice"]["licenses"], json!(["other"]));
+        listing["private"] = json!(true);
+        listing["gated"] = json!(false);
+        assert_eq!(review(&listing)?["notice"]["restricted"], true);
+        listing["private"] = Value::Null;
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!(""),
+            json!(["mit", "x\nspoof"]),
+            json!(["mit", false]),
+            json!("a".repeat(65)),
+            json!(vec!["mit"; 9]),
+        ] {
+            listing["cardData"]["license"] = invalid;
+            let result = review(&listing)?;
+            assert_eq!(result["notice"]["licenses"], json!([]));
+            assert!(result["notice"]["restricted"].is_null());
+        }
         Ok(())
     }
 

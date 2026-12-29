@@ -145,8 +145,21 @@ pub fn validate_repository(repository: &str) -> anyhow::Result<()> {
 impl RepositoryInfo {
     /// Shared admission before using the returned commit to fetch any additional assets.
     pub fn parse(data: &[u8], repository: &str, pin: Option<&str>) -> anyhow::Result<Self> {
+        Ok(Self::parse_listing(data, repository, pin)?.0)
+    }
+
+    fn parse_listing(
+        data: &[u8],
+        repository: &str,
+        pin: Option<&str>,
+    ) -> anyhow::Result<(Self, discovery::Notice)> {
         #[derive(Deserialize)]
         struct Response {
+            #[serde(default, rename = "cardData")]
+            card: serde_json::Value,
+            #[serde(default)]
+            gated: serde_json::Value,
+            private: Option<bool>,
             id: Option<String>,
             #[serde(flatten)]
             info: RepositoryInfo,
@@ -156,7 +169,13 @@ impl RepositoryInfo {
             data.len() <= INFO_BYTES,
             "Hub repository metadata exceeds {INFO_BYTES} bytes; select a smaller repository"
         );
-        let Response { id, info } = serde_json::from_slice(data)
+        let Response {
+            id,
+            info,
+            card,
+            gated,
+            private,
+        } = serde_json::from_slice(data)
             .context("parse Hub repository metadata; expected sha and sized file siblings")?;
         if let Some(id) = id {
             ensure!(
@@ -172,7 +191,8 @@ impl RepositoryInfo {
                 info.sha
             );
         }
-        Ok(info)
+        let notice = discovery::Notice::new(repository, &info.sha, &card, &gated, private);
+        Ok((info, notice))
     }
 }
 

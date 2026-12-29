@@ -53,11 +53,19 @@ public struct HubFile: Sendable, Decodable {
   public let sha256: String?
 }
 
+/// Repository declarations from a fresh listing. Separate from download identity.
+public struct HubNotice: Sendable, Decodable, Equatable {
+  public let cardUrl: URL
+  public let licenses: [String]
+  public let restricted: Bool?
+}
+
 /// A bounded, immutable listing. Search and browse transfer metadata only.
 public struct HubSnapshot: Sendable {
   public let repository: String
   public let revision: String
   public let files: [HubFile]
+  public let notice: HubNotice
   private let listing: Data
   private let maxFiles: Int
 
@@ -84,10 +92,10 @@ public struct HubSnapshot: Sendable {
                         raw.count, maxFiles, $0)
       }
     }
-    struct View: Decodable { let revision: String; let files: [HubFile] }
+    struct View: Decodable { let revision: String; let files: [HubFile]; let notice: HubNotice }
     let view = try JSONDecoder().decode(View.self, from: Data(text.utf8))
     return Self(repository: repository, revision: view.revision, files: view.files,
-                listing: listing, maxFiles: maxFiles)
+                notice: view.notice, listing: listing, maxFiles: maxFiles)
   }
 
   /// Offline. Revalidate the exact path against the original listing and commit.
@@ -111,12 +119,18 @@ public struct HubArtifact: Sendable {
   public let descriptor: Data
   public let bytes: UInt64
   public let url: URL
+  public let notice: HubNotice?
   private let basename: String
   private let json: String
   private let limit: UInt64
 
   /// Restore an identity supplied by the application or saved from resolve().
   public init(descriptor: Data, maxBytes: UInt64) throws {
+    try self.init(descriptor: descriptor, maxBytes: maxBytes, notice: nil)
+  }
+
+  private init(descriptor: Data, maxBytes: UInt64, notice: HubNotice?) throws {
+    self.notice = notice
     guard descriptor.count <= 32 * 1024,
           let text = String(data: descriptor, encoding: .utf8), !text.utf8.contains(0)
     else { throw HubError("Expected a UTF-8 Hub descriptor up to 32 KiB without NUL bytes.") }
@@ -144,11 +158,13 @@ public struct HubArtifact: Sendable {
                                   _ maxBytes: UInt64, _ maxFiles: Int, _ listing: Data) throws -> HubArtifact {
     let text = try listing.withUnsafeBytes { raw in
       try result {
-        nxrt_hub_resolve(repository, revision, filename, raw.bindMemory(to: UInt8.self).baseAddress,
+        nxrt_hub_review(repository, revision, filename, raw.bindMemory(to: UInt8.self).baseAddress,
                          raw.count, maxBytes, maxFiles, $0)
       }
     }
-    return try HubArtifact(descriptor: Data(text.utf8), maxBytes: maxBytes)
+    struct Review: Decodable { let descriptor: String; let notice: HubNotice }
+    let review = try JSONDecoder().decode(Review.self, from: Data(text.utf8))
+    return try HubArtifact(descriptor: Data(review.descriptor.utf8), maxBytes: maxBytes, notice: review.notice)
   }
 
   /// No I/O. Assumes a fresh download and verified copy on the same volume.

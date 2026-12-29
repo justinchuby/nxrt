@@ -35,6 +35,7 @@ func classifyStroke() async throws {
     let resolved = try await HubArtifact.resolve(repository: model.repository, revision: model.revision,
                                                  filename: model.filename, maxBytes: UInt64(model.bytes))
     #expect(resolved.url == model.source)
+    #expect(resolved.notice != nil)
     #expect(resolved.file(in: dir) == model.file(in: dir))
     let cache = dir.appendingPathComponent("resume")
     let preview = try await resolved.previewTail(maxBytes: 256)
@@ -94,9 +95,14 @@ func browsePinnedModel() async throws {
   #expect(!hit.restricted)
   let snapshot = try await HubSnapshot.browse(repository: hit.repository, revision: hit.revision)
   #expect(snapshot.revision == hit.revision)
+  #expect(snapshot.notice.cardUrl.absoluteString == "https://huggingface.co/\(hit.repository)/blob/\(hit.revision)/README.md")
   let entry = try #require(snapshot.files.first { $0.name == model.filename })
   #expect(entry.sha256 != nil)
   let artifact = try snapshot.select(filename: entry.name, maxBytes: entry.bytes)
   #expect(artifact.url.absoluteString.contains(hit.revision))
+  #expect(artifact.notice == snapshot.notice)
+  let restored = try HubArtifact(descriptor: artifact.descriptor, maxBytes: entry.bytes)
+  #expect(restored.notice == nil)
+  #expect(restored.url == artifact.url)
   #expect(throws: HubError.self) { try snapshot.select(filename: entry.name, maxBytes: 1) }
 }

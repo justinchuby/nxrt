@@ -67,20 +67,22 @@ struct NxrtStatus *nxrt_hub_browse(const char *repository,
 struct NxrtStatus *nxrt_hub_metadata_url(const char *repository, const char *revision, char **out);
 
 /*
- Resolve a bounded repository listing into an immutable descriptor.
+ Resolve an exact path to JSON with a descriptor string and publisher notice.
+ Use only the descriptor string with artifact functions. The notice includes
+ cardUrl, licenses and a nullable restricted flag. No payload is transferred.
 
  # Safety
  Inputs must be live C strings and a readable byte buffer of length `length`.
  The output must be a separate writable pointer slot.
  */
-struct NxrtStatus *nxrt_hub_resolve(const char *repository,
-                                    const char *revision,
-                                    const char *filename,
-                                    const uint8_t *listing,
-                                    size_t length,
-                                    uint64_t max_bytes,
-                                    size_t max_files,
-                                    char **out);
+struct NxrtStatus *nxrt_hub_review(const char *repository,
+                                   const char *revision,
+                                   const char *filename,
+                                   const uint8_t *listing,
+                                   size_t length,
+                                   uint64_t max_bytes,
+                                   size_t max_files,
+                                   char **out);
 
 /*
  Plan all ONNX external tensor files relative to an already installed graph.
