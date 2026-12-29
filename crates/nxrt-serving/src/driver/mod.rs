@@ -77,6 +77,25 @@ enum LiveMigration {
     Checkpoint(SessionRecoveryPoint),
 }
 
+/// Select the current state at a logical position or require a specific
+/// observed turn. A version can detect edits at an unchanged position.
+pub enum SessionForkBoundary {
+    Position(nxrt_engine::SessionPosition),
+    Version(nxrt_engine::SessionVersion),
+}
+
+impl From<nxrt_engine::SessionPosition> for SessionForkBoundary {
+    fn from(value: nxrt_engine::SessionPosition) -> Self {
+        Self::Position(value)
+    }
+}
+
+impl From<nxrt_engine::SessionVersion> for SessionForkBoundary {
+    fn from(value: nxrt_engine::SessionVersion) -> Self {
+        Self::Version(value)
+    }
+}
+
 /// An opt-in, in-process backup of exactly one registered session revision.
 /// Clones share one payload and follow moves made through this point.
 /// The last handle releases its capacity. No worker or session lease is retained.
@@ -1081,11 +1100,13 @@ impl EngineDriver {
     /// polling an intermediate offer. After publication a lost response
     /// cannot revoke the child.
     /// The source lease and child must use the same session registry.
+    /// Pass the observed `SessionVersion` after an external wait. A
+    /// `SessionPosition` selects the current turn at that length.
     pub async fn fork_session(
         &self,
         registry: crate::session::SessionRegistry,
         source: SessionLeaseGuard,
-        position: nxrt_engine::SessionPosition,
+        boundary: impl Into<SessionForkBoundary>,
         child_id: String,
     ) -> anyhow::Result<()> {
         self.validate_session_binding(source.binding())?;
@@ -1098,7 +1119,7 @@ impl EngineDriver {
             .sender_for(worker)?
             .send(DriverCommand::ForkSession {
                 source,
-                position,
+                boundary: boundary.into(),
                 reservation,
                 child,
                 response,
@@ -1255,11 +1276,13 @@ impl EngineDriver {
         registry: crate::session::SessionRegistry,
         client_id: String,
         source: SessionLeaseGuard,
+        expected: Option<nxrt_engine::SessionVersion>,
         limits: SessionTransferLimits,
     ) -> anyhow::Result<(SessionLeaseGuard, SessionRecoveryPoint)> {
         let (response, exported) = oneshot::channel();
         self.session_commands(source.placement())?
             .send(DriverCommand::ExportSession {
+                expected,
                 registry,
                 client_id,
                 source,
@@ -1285,7 +1308,25 @@ impl EngineDriver {
     ) -> anyhow::Result<SessionRecoveryPoint> {
         let source = self.lease_session(&registry, &client_id)?;
         let (_, point) = self
-            .export_session(registry, client_id, source, limits)
+            .export_session(registry, client_id, source, None, limits)
+            .await?;
+        Ok(point)
+    }
+
+    /// Save exactly the turn observed by the caller. The owner checks
+    /// under the export lease before acquiring any Host or Disk grant.
+    /// A stale version cannot recover a prior history. Fork before releasing
+    /// the owner if the branch must survive independent edits to the parent.
+    pub async fn checkpoint_session_at_version(
+        &self,
+        registry: crate::session::SessionRegistry,
+        client_id: String,
+        expected: nxrt_engine::SessionVersion,
+        limits: SessionTransferLimits,
+    ) -> anyhow::Result<SessionRecoveryPoint> {
+        let source = self.lease_session(&registry, &client_id)?;
+        let (_, point) = self
+            .export_session(registry, client_id, source, Some(expected), limits)
             .await?;
         Ok(point)
     }
@@ -1553,7 +1594,7 @@ impl EngineDriver {
                     client_id,
                     limits,
                 } => driver
-                    .export_session(registry, client_id, source, limits)
+                    .export_session(registry, client_id, source, None, limits)
                     .await
                     .map_err(SessionMigrationError::Refused)?,
                 LiveMigration::Checkpoint(point) => (source, point),

@@ -395,6 +395,14 @@ the tensor extent. Export after restoring an earlier conversation and verify
 the destination's history and position. A refused checkpoint import must
 release the worker's payload reference before replying to the caller.
 
+[Versioned forks and checkpoints](../../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+use Native decoder and workflow owners with colliding local IDs. Reject
+foreign versions and equal-length edits, then compare both a local fork
+and a restored peer to the parent. A migrated source cannot authorize a
+new snapshot. A private opaque package admits local forks independently
+of portable export. A [tensor-only workflow](../../../crates/nxrt-engine/tests/workflow_session_continuation.rs)
+checks both sides of preparation when the position stays at zero.
+
 The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
 use two Native CPU workers with colliding local session IDs. Compare a
 buffered turn followed by a streamed delta against fresh full input. Reject

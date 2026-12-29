@@ -517,6 +517,40 @@ driver.close_session(registry.take_for_close("parent")?).await?;
 driver.close_session(registry.take_for_close("child")?).await?;
 ```
 
+### Branching after another caller may have run
+
+A position answers how many tokens the current owner holds. An edit can
+replace a prompt at the same length. A streaming feature extractor can
+update a tensor while its token count stays zero. Use a version when a
+decision depends on the particular turn you observed.
+
+```rust,ignore
+// Keep the receipt from the successful turn that motivated this branch.
+let observed = receipt.committed_version().context("reconcile the session")?;
+let lease = registry.acquire(binding, "parent")?;
+driver.fork_session(
+    registry.clone(), lease, observed.clone(), "local-child".into()
+).await?;
+
+// This call acquires its own lease and rechecks the parent independently.
+let point = driver.checkpoint_session_at_version(
+    registry.clone(), "parent".into(), observed, limits,
+).await?;
+driver.fork_checkpoint(&point, peer, "peer-child".into()).await?;
+```
+
+The local fork needs branch permission. A portable checkpoint also needs
+an admitted export path. A saved point can branch on another worker only
+while the source remains current and permits branching. These operations
+publish independently. A failed export leaves an earlier local child intact.
+
+Direct Engine callers can use `prepare_session_fork_at_version(id, &observed)`
+and then `fork_session(plan)`. The first check rejects a stale or foreign
+version before snapshot work. Publication checks the plan again. On
+`SessionVersionConflict`, reconcile the pending input with the current
+state. To preserve an independent history across edits, fork before those
+edits. Keeping a version alone retains no history.
+
 Use `SessionLeaseGuard` for turns and forks. A fork publishes only in the
 source registry. Explicit removal and eviction return a single-use
 `SessionRetirement`. Pass each retirement, including `SessionRegistration.evicted`,

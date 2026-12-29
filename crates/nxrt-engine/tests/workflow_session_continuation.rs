@@ -1631,7 +1631,8 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
         SessionPosition::new(0),
         "a tensor emission is not a committed logical token position"
     );
-    let stale = engine.prepare_session_fork(owner, position)?;
+    let observed = engine.session_version(owner)?;
+    let stale = engine.prepare_session_fork_at_version(owner, &observed)?;
     let second = engine.run_pipeline_outputs(request())?;
     assert_eq!(values(&second)?, vec![0]);
     assert_eq!(engine.session_position(owner)?, position);
@@ -1644,7 +1645,13 @@ fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_po
     );
     // A current fork at zero remains valid; a turn counter cannot stand in for
     // the logical token cursor of this non-token package.
-    let current = engine.prepare_session_fork(owner, position)?;
+    let error = engine
+        .prepare_session_fork_at_version(owner, &observed)
+        .unwrap_err();
+    assert!(error.is::<nxrt_engine::SessionVersionConflict>());
+    let next = engine.session_version(owner)?;
+    let current = engine.prepare_session_fork_at_version(owner, &next)?;
+    assert_eq!(current.position(), position);
     let child = engine.fork_session(current)?;
     let child_output = engine.run_pipeline_outputs(
         PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(child.to_string()),

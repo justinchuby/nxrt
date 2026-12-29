@@ -194,6 +194,7 @@ CASES = {
         "driver::tests::admission_tests::decoder_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::workflow_close_survives_disconnect_before_queue_admission",
         "driver::tests::admission_tests::backpressured_close_reports_owner_failure_and_releases_lease",
+        "driver::tests::admission_tests::version::versioned_fork_and_checkpoint_reject_rewrites_and_foreign_owners",
         "driver::tests::admission_tests::version::package_turn_receipts_track_opaque_slots_without_persistence",
         "driver::tests::admission_tests::version::workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input",
         "driver::tests::admission_tests::version::workflow_versions_reject_colliding_owners_and_delayed_turns",

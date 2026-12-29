@@ -94,7 +94,7 @@ async fn workflow_versions_reject_colliding_owners_and_delayed_turns() -> anyhow
 async fn workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input()
 -> anyhow::Result<()> {
     let driver = portable_driver(2)?;
-    let registry = SessionRegistry::new(1);
+    let registry = SessionRegistry::new(2);
     let before = driver
         .register_session(&registry, "moving".into(), Some(WorkerId::PRIMARY), None)
         .await?
@@ -114,6 +114,23 @@ async fn workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input()
     let acquire = || registry.acquire(driver.binding(moved), "moving").unwrap();
     let current = driver.session_version(&acquire()).await?;
     assert_ne!(old, current);
+    let refused = driver
+        .fork_session(registry.clone(), acquire(), old.clone(), "stale".into())
+        .await
+        .unwrap_err();
+    assert!(refused.is::<nxrt_engine::SessionVersionConflict>());
+    assert!(registry.inspect_placement("stale")?.is_none());
+    let conflict = driver
+        .checkpoint_session_at_version(
+            registry.clone(),
+            "moving".into(),
+            old.clone(),
+            Default::default(),
+        )
+        .await
+        .err()
+        .context("a migrated stamp authorized a new export")?;
+    assert!(conflict.is::<nxrt_engine::SessionVersionConflict>());
     reject(&driver, acquire(), old).await?;
     assert!(point.0.owner()?.is_current());
     let (turn, receipt) = driver
@@ -168,7 +185,45 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
     assert_eq!(finish(first).await?.token_ids.as_slice(), [4, 5]);
     let next = receipt.committed_version().unwrap();
     assert_ne!(next, start);
-    reject(driver, lease(), start).await?;
+    reject(driver, lease(), start.clone()).await?;
+    // A live opaque fork requires branch permission only. The same owner
+    // deliberately has no checkpoint codec for its private KV slots.
+    let export = |stamp| {
+        driver.checkpoint_session_at_version(
+            sessions.clone(),
+            "package".into(),
+            stamp,
+            Default::default(),
+        )
+    };
+    assert!(
+        export(start.clone())
+            .await
+            .err()
+            .context("stale export")?
+            .is::<nxrt_engine::SessionVersionConflict>()
+    );
+    let disabled = export(next.clone())
+        .await
+        .err()
+        .context("private slots exported")?;
+    assert!(
+        format!("{disabled:#}").contains("slot_groups.history is private"),
+        "{disabled:#}"
+    );
+    let fork = |version| driver.fork_session(sessions.clone(), lease(), version, "local".into());
+    assert!(
+        fork(start)
+            .await
+            .unwrap_err()
+            .is::<nxrt_engine::SessionVersionConflict>()
+    );
+    assert!(sessions.inspect_placement("local")?.is_none());
+    fork(next.clone()).await?;
+    let branch = session_turn(driver, sessions, "local", vec![1, 2, 3]).await?;
+    driver
+        .close_session(sessions.take_for_close("local")?)
+        .await?;
     let (second, second_receipt) = driver
         .generate_at_version(
             lease(),
@@ -179,7 +234,8 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
             GenerationDelivery::Streaming,
         )
         .await?;
-    assert_eq!(finish(second).await?.token_ids.as_slice(), [0, 0]);
+    assert_eq!(branch, [0, 0]);
+    assert_eq!(finish(second).await?.token_ids.as_slice(), branch);
     assert_eq!(receipt.committed_version(), Some(next.clone()));
     assert_ne!(second_receipt.committed_version(), Some(next));
     assert_eq!(
@@ -189,5 +245,98 @@ async fn package_turn_receipts_track_opaque_slots_without_persistence() -> anyho
     driver
         .close_session(sessions.take_for_close("package")?)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn versioned_fork_and_checkpoint_reject_rewrites_and_foreign_owners() -> anyhow::Result<()> {
+    use nxrt_engine::SessionVersionConflict;
+    for driver in [portable_decoder(2)?, portable_driver(2)?] {
+        let registry = SessionRegistry::new(3);
+        let open = |id: &str, worker| {
+            driver.register_session(&registry, id.to_owned(), Some(worker), None)
+        };
+        let parent = open("parent", WorkerId::PRIMARY).await?.binding;
+        let other = open("other", WorkerId::new(1)).await?.binding;
+        assert_eq!(
+            parent.placement().engine_session_id,
+            other.placement().engine_session_id
+        );
+        let lease = || registry.acquire(parent.clone(), "parent").unwrap();
+        let fork = |stamp| driver.fork_session(registry.clone(), lease(), stamp, "local".into());
+        let save = |stamp| {
+            driver.checkpoint_session_at_version(
+                registry.clone(),
+                "parent".into(),
+                stamp,
+                Default::default(),
+            )
+        };
+        let first = vec![1, 2, 3];
+        session_turn(&driver, &registry, "parent", first.clone()).await?;
+        session_turn(&driver, &registry, "other", first).await?;
+        let foreign = driver
+            .session_version(&registry.acquire(other, "other")?)
+            .await?;
+        let base = driver.session_version(&lease()).await?;
+        let at = driver.session_token_count(parent.placement()).await?;
+        let mut prompt = vec![1, 3, 2];
+        prompt.extend(session_turn(&driver, &registry, "parent", prompt.clone()).await?);
+        if matches!(base, SessionVersion::Native(_)) {
+            assert_eq!(driver.session_token_count(parent.placement()).await?, at);
+        }
+        let current = driver.session_version(&lease()).await?;
+        assert_ne!(current, base);
+        for rejected in [base, foreign] {
+            assert!(
+                fork(rejected.clone())
+                    .await
+                    .unwrap_err()
+                    .is::<SessionVersionConflict>()
+            );
+            let error = save(rejected)
+                .await
+                .err()
+                .context("stale checkpoint published")?;
+            assert!(error.is::<SessionVersionConflict>(), "{error:#}");
+            assert_eq!(registry.leases().held(), 0);
+            assert!(registry.inspect_placement("local")?.is_none());
+            assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
+            assert_eq!(driver.session_version(&lease()).await?, current);
+        }
+
+        // The refused attempts leave the last slot and the name reusable.
+        fork(current.clone()).await?;
+        let local = registry.inspect_placement("local")?.unwrap();
+        let sibling = driver
+            .session_version(&registry.acquire(local, "local")?)
+            .await?;
+        assert!(
+            save(sibling)
+                .await
+                .err()
+                .context("wrong owner captured")?
+                .is::<SessionVersionConflict>()
+        );
+        let point = save(current).await?;
+        driver
+            .close_session(registry.take_for_close("other")?)
+            .await?;
+        driver
+            .fork_checkpoint(&point, WorkerId::new(1), "peer".into())
+            .await?;
+        prompt.push(1);
+        let a = session_turn(&driver, &registry, "local", prompt.clone()).await?;
+        let b = session_turn(&driver, &registry, "peer", prompt.clone()).await?;
+        assert!(point.0.owner()?.is_current());
+        let control = session_turn(&driver, &registry, "parent", prompt).await?;
+        assert_eq!(a, control);
+        assert_eq!(b, control);
+        assert!(!point.0.owner()?.is_current());
+        for id in ["local", "peer", "parent"] {
+            driver.close_session(registry.take_for_close(id)?).await?;
+        }
+        driver.shutdown();
+    }
     Ok(())
 }
