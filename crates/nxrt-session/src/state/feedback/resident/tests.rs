@@ -122,6 +122,18 @@ fn submit(
 }
 
 #[test]
+fn ordinary_uploads_share_the_feedback_stream_staging_buffer() {
+    let (_dir, plan, _head) = fixture("state");
+    assert_eq!(plan.stream().trim_host_staging().unwrap(), 0);
+    let inputs = [7_i64, 8].map(|value| plan.upload_input(0, &value.to_ne_bytes()).unwrap());
+    assert!(plan.stream().trim_host_staging().unwrap() >= 8);
+    assert_eq!(plan.stream().trim_host_staging().unwrap(), 0);
+    for (input, value) in inputs.iter().zip([7_i64, 8]) {
+        assert_eq!(plan.stream().readback(input).unwrap(), value.to_ne_bytes());
+    }
+}
+
+#[test]
 fn resident_ticket_fences_before_commit_and_recycles_only_unpinned_history() {
     let (_dir, plan, head) = fixture("state");
     let old = head.pin().unwrap();
@@ -560,12 +572,13 @@ fn captured_dispatch_pins_outputs_through_independent_work() {
     let feed = session.upload_input(1, &2f32.to_ne_bytes()).unwrap();
     let dispatch = session
         .plan
-        .prepare_bound_dispatch(
+        .resolve_resident(None)
+        .unwrap()
+        .prepare_dispatch(
             stream,
-            &[pin.get().get("x").unwrap(), &feed],
+            [pin.get().get("x").unwrap(), &feed].map(Ok),
             &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
             &mut vec![],
-            None,
         )
         .unwrap();
     let mut sequence = stream.prepare_fixed_sequence(&mut [dispatch]).unwrap();
@@ -1331,12 +1344,13 @@ fn cycle_history(plugin: StrictDevicePluginSpec, capture: bool, expected: usize)
     // the fork drops and no version pin is left.
     let reader = plan
         .plan
-        .prepare_bound_dispatch(
+        .resolve_resident(None)
+        .unwrap()
+        .prepare_dispatch(
             plan.stream(),
-            &[seed.get().get("x").unwrap(), seed.get().get("v").unwrap()],
+            [seed.get().get("x").unwrap(), seed.get().get("v").unwrap()].map(Ok),
             &mut loans(&plan),
             &mut Vec::new(),
-            None,
         )
         .unwrap();
     drop(seed);
@@ -1463,12 +1477,13 @@ fn cycle_rejects_uncertified_calls_incomplete_mappings_and_unrelated_banks() {
     ] {
         let dispatch = plan
             .plan
-            .prepare_bound_dispatch(
+            .resolve_resident(None)
+            .unwrap()
+            .prepare_dispatch(
                 plan.stream(),
-                &[seed.get().get("x").unwrap(), seed.get().get("v").unwrap()],
+                [seed.get().get("x").unwrap(), seed.get().get("v").unwrap()].map(Ok),
                 &mut loans(&plan),
                 &mut Vec::new(),
-                None,
             )
             .unwrap();
         assert!(

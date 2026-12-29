@@ -2091,20 +2091,19 @@ fn check_governed_rocm_pointwise(
             .prepare(&[PluginOutputDisposition::Resident])?;
         let stream = resident.open_device_stream()?;
         assert!(resident.supports_ordered_dispatch_on(&stream));
+        let resolved = resident.resolve_resident(None)?;
         let mut calls = [
-            resident.prepare_bound_dispatch(
+            resolved.prepare_dispatch(
                 &stream,
-                &[&input],
+                [Ok(&input)],
                 &mut vec![stream.allocate(bytes.len())?],
                 &mut vec![],
-                None,
             )?,
-            resident.prepare_sequence_dispatch(
+            resolved.prepare_dispatch(
                 &stream,
-                &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                [DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }].map(Ok),
                 &mut vec![stream.allocate(bytes.len())?],
                 &mut vec![],
-                None,
             )?,
         ];
         let done = stream.run_certified_dispatches(&mut calls)?;

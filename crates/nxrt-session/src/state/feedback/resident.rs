@@ -457,7 +457,12 @@ impl ResidentFeedbackSession {
     /// Upload one ordinary input by compiled graph index.
     pub fn upload_input(&self, input: usize, bytes: &[u8]) -> Result<PluginDeviceTensor> {
         self.check_ordinary_input(input)?;
-        Ok(self.plan.upload_input(input, bytes, None)?)
+        Ok(self.plan.resolve_resident(None)?.upload_input(
+            self.stream(),
+            input,
+            bytes,
+            &mut None,
+        )?)
     }
 
     /// Start a fresh lineage from an owned Host bundle. Each upload retains
@@ -526,22 +531,17 @@ impl ResidentFeedbackSession {
     }
 
     fn inputs<'a>(
-        &self,
+        &'a self,
         base: &'a ResidentState,
-        feeds: &[&'a PluginDeviceTensor],
-    ) -> Result<smallvec::SmallVec<&'a PluginDeviceTensor, 8>> {
+        feeds: &'a [&'a PluginDeviceTensor],
+    ) -> Result<impl Iterator<Item = &'a PluginDeviceTensor> + 'a> {
         self.check(base)?;
         self.check_feed_count(feeds.len())?;
         let mut ordinary = feeds.iter().copied();
-        Ok(self
-            .layout
-            .inputs
-            .iter()
-            .map(|slot| match slot {
-                Some(i) => &base.values[*i],
-                None => ordinary.next().expect("checked feed count"),
-            })
-            .collect())
+        Ok(self.layout.inputs.iter().map(move |slot| match slot {
+            Some(i) => &base.values[*i],
+            None => ordinary.next().expect("checked feed count"),
+        }))
     }
 
     /// Bind two alternating banks for a static, ordered call with no scratch.
@@ -559,12 +559,11 @@ impl ResidentFeedbackSession {
         if !self.plan.supports_ordered_dispatch_on(&self.layout.stream) {
             return Err(rejected("fixed feedback requires a certified ordered static Device call without scratch. Use enqueue with separate output loans".into()));
         }
-        let dispatch = self.plan.prepare_bound_dispatch(
+        let dispatch = self.plan.resolve_resident(None)?.prepare_dispatch(
             &self.layout.stream,
-            &inputs,
+            inputs.map(Ok),
             outputs,
             &mut Vec::new(),
-            None,
         )?;
         let pairs: Vec<_> = self
             .layout
@@ -610,14 +609,16 @@ impl ResidentFeedbackSession {
         scratch_byte_limit: usize,
     ) -> Result<CompletedDeviceDispatch> {
         ticket.ensure_active()?;
-        let mut bound = self.plan.prepare_budgeted_dispatch(
-            &self.layout.stream,
-            &self.inputs(base, feeds)?,
-            outputs,
-            &mut Vec::new(),
-            scratch_byte_limit,
-            None,
-        )?;
+        let mut bound = self
+            .plan
+            .resolve_resident(None)?
+            .prepare_budgeted_dispatch(
+                &self.layout.stream,
+                self.inputs(base, feeds)?.map(Ok),
+                outputs,
+                &mut Vec::new(),
+                scratch_byte_limit,
+            )?;
         ticket.ensure_active()?;
         Ok(bound.run()?)
     }
@@ -649,12 +650,11 @@ impl ResidentFeedbackSession {
         scratch: &mut Vec<PluginDeviceAllocation>,
     ) -> Result<PendingDeviceDispatch> {
         ticket.ensure_active()?;
-        let mut bound = self.plan.prepare_bound_dispatch(
+        let mut bound = self.plan.resolve_resident(None)?.prepare_dispatch(
             &self.layout.stream,
-            &self.inputs(base, feeds)?,
+            self.inputs(base, feeds)?.map(Ok),
             outputs,
             scratch,
-            None,
         )?;
         ticket.ensure_active()?;
         Ok(bound.enqueue()?)

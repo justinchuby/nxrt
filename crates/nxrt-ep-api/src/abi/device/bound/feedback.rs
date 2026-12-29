@@ -107,11 +107,13 @@ impl PluginDeviceStream {
         let live = forward.context.device_scratch().loans.borrow().live.clone();
         let reverse = bind_call(
             State::create(shared)?,
-            inputs,
+            BoundInputs {
+                slots: inputs,
+                live,
+                forwarded: Vec::new(),
+            },
             outputs,
-            live,
             Some((self, DispatchWorkspace::Loans(&mut Vec::new()))),
-            vec![],
         );
         Ok(FixedDeviceFeedback {
             directions: [

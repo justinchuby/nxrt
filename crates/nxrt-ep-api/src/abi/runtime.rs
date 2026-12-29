@@ -715,18 +715,22 @@ impl ResolvedDeviceInvocation<'_> {
         )
     }
 
-    /// Bind an ordered call using the same geometry as its uploads and
-    /// output loans. The sequence checks earlier-output links at admission.
-    pub fn prepare_sequence_dispatch(
+    /// Bind resident tensors or earlier outputs in compiled port order.
+    /// Resolve each input directly into the call. A missing or invalid input
+    /// leaves both loan lists with the caller. The complete sequence checks
+    /// earlier-output links before submission. Fence before reading outputs.
+    pub fn prepare_dispatch<'i>(
         &self,
         stream: &super::PluginDeviceStream,
-        inputs: &[super::DeviceDispatchInput<'_>],
+        inputs: impl IntoIterator<Item = Result<impl Into<super::DeviceDispatchInput<'i>>>>,
         outputs: &mut Vec<super::PluginDeviceAllocation>,
         scratch: &mut Vec<super::PluginDeviceAllocation>,
     ) -> Result<super::PreparedDeviceDispatch> {
-        self.prepare(
+        super::device::prepare_dispatch(
+            self.shared,
+            &self.partition,
             stream,
-            inputs.iter().copied(),
+            inputs.into_iter().map(|input| input.map(Into::into)),
             outputs,
             super::device::DispatchWorkspace::Loans(scratch),
         )
@@ -737,19 +741,21 @@ impl ResolvedDeviceInvocation<'_> {
     /// Every request is rechecked against the current byte limit. Only the
     /// matching prefix is reused. A changed suffix is allocated on demand.
     /// Preparation takes the output and scratch loans only after admission.
-    pub fn prepare_budgeted_dispatch(
+    pub fn prepare_budgeted_dispatch<'i>(
         &self,
         stream: &super::PluginDeviceStream,
-        inputs: &[&super::PluginDeviceTensor],
+        inputs: impl IntoIterator<Item = Result<&'i super::PluginDeviceTensor>>,
         outputs: &mut Vec<super::PluginDeviceAllocation>,
         scratch: &mut Vec<super::PluginDeviceAllocation>,
         scratch_byte_limit: usize,
     ) -> Result<super::PreparedBudgetedDispatch> {
-        self.prepare(
+        super::device::prepare_dispatch(
+            self.shared,
+            &self.partition,
             stream,
             inputs
-                .iter()
-                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+                .into_iter()
+                .map(|input| input.map(super::DeviceDispatchInput::Resident)),
             outputs,
             super::device::DispatchWorkspace::Budgeted {
                 loans: scratch,
@@ -757,23 +763,6 @@ impl ResolvedDeviceInvocation<'_> {
             },
         )
         .map(super::PreparedBudgetedDispatch::new)
-    }
-
-    fn prepare<'a>(
-        &self,
-        stream: &super::PluginDeviceStream,
-        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
-        outputs: &mut Vec<super::PluginDeviceAllocation>,
-        workspace: super::device::DispatchWorkspace<'_>,
-    ) -> Result<super::PreparedDeviceDispatch> {
-        super::device::prepare_dispatch(
-            self.shared,
-            &self.partition,
-            stream,
-            inputs,
-            outputs,
-            workspace,
-        )
     }
 }
 
@@ -829,66 +818,6 @@ impl PreparedDeviceInvocation {
     /// the supplied stream without an intervening host fence or host scratch.
     pub fn supports_ordered_dispatch_on(&self, stream: &super::PluginDeviceStream) -> bool {
         self.host_slots.is_empty() && stream.certifies_ordered_call(&self.kernel.shared)
-    }
-
-    /// Bind one invocation with completed resident inputs and the caller's
-    /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
-    /// outside graph capture. Validation or busy rejection leaves the loans
-    /// with the caller. The dispatch requires an explicit completion fence.
-    pub fn prepare_bound_dispatch(
-        &self,
-        stream: &super::PluginDeviceStream,
-        inputs: &[&super::PluginDeviceTensor],
-        outputs: &mut Vec<super::PluginDeviceAllocation>,
-        scratch: &mut Vec<super::PluginDeviceAllocation>,
-        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-    ) -> Result<super::PreparedDeviceDispatch> {
-        self.resolve_resident(extents)?.prepare(
-            stream,
-            inputs
-                .iter()
-                .map(|&input| super::DeviceDispatchInput::Resident(input)),
-            outputs,
-            super::device::DispatchWorkspace::Loans(scratch),
-        )
-    }
-
-    /// Prepare a call that may read a prior output in `run_dispatches`.
-    /// Earlier outputs are resolved and checked only when the complete
-    /// ordered sequence is admitted, not published as resident tensors.
-    pub fn prepare_sequence_dispatch(
-        &self,
-        stream: &super::PluginDeviceStream,
-        inputs: &[super::DeviceDispatchInput<'_>],
-        outputs: &mut Vec<super::PluginDeviceAllocation>,
-        scratch: &mut Vec<super::PluginDeviceAllocation>,
-        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-    ) -> Result<super::PreparedDeviceDispatch> {
-        self.resolve_resident(extents)?
-            .prepare_sequence_dispatch(stream, inputs, outputs, scratch)
-    }
-
-    /// Prepare one fenced invocation with dynamic scratch outside capture.
-    /// Supply exclusive loans from an earlier completed run, or an empty Vec.
-    /// Every request is rechecked against the current byte limit. Only the
-    /// matching prefix is reused. A changed suffix is allocated on demand.
-    /// Preparation takes the output and scratch loans only after admission.
-    pub fn prepare_budgeted_dispatch(
-        &self,
-        stream: &super::PluginDeviceStream,
-        inputs: &[&super::PluginDeviceTensor],
-        outputs: &mut Vec<super::PluginDeviceAllocation>,
-        scratch: &mut Vec<super::PluginDeviceAllocation>,
-        scratch_byte_limit: usize,
-        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-    ) -> Result<super::PreparedBudgetedDispatch> {
-        self.resolve_resident(extents)?.prepare_budgeted_dispatch(
-            stream,
-            inputs,
-            outputs,
-            scratch,
-            scratch_byte_limit,
-        )
     }
 
     /// Whether each invocation requires a complete explicit boundary binding.

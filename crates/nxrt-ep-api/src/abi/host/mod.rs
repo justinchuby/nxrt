@@ -1032,8 +1032,8 @@ impl<'a> HostKernelContext<'a> {
         Ok(&self.outputs)
     }
 
-    pub(super) fn take_device_outputs(self) -> Vec<HostOrtValue> {
-        self.outputs
+    pub(super) fn into_device_ports(self) -> (Vec<Option<HostOrtValue>>, Vec<HostOrtValue>) {
+        (self.inputs, self.outputs)
     }
 
     #[cfg(test)]

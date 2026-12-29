@@ -3715,15 +3715,15 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     assert!(!first.supports_ordered_dispatch_on(&stream));
     assert!(!second.supports_ordered_dispatch_on(&stream));
     let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
+        let resolved = invocation.resolve_resident(None)?;
         let mut output = vec![stream.allocate(8)?];
-        let mut warmed = invocation
+        let mut warmed = resolved
             .prepare_budgeted_dispatch(
                 &stream,
-                inputs,
+                inputs.iter().copied().map(Ok),
                 &mut output,
                 &mut Vec::new(),
                 64 << 10,
-                None,
             )?
             .run()?;
         assert!(
@@ -3740,24 +3740,22 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
                 .try_into_allocation()
                 .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
             warmed = if dynamic {
-                invocation
+                resolved
                     .prepare_budgeted_dispatch(
                         &stream,
-                        inputs,
+                        inputs.iter().copied().map(Ok),
                         &mut vec![output],
                         &mut warmed.scratch,
                         64 << 10,
-                        None,
                     )?
                     .run()?
             } else {
-                invocation
-                    .prepare_bound_dispatch(
+                resolved
+                    .prepare_dispatch(
                         &stream,
-                        inputs,
+                        inputs.iter().copied().map(Ok),
                         &mut vec![output],
                         &mut warmed.scratch,
-                        None,
                     )?
                     .enqueue()?
                     .finish_with_scratch()?
@@ -3813,22 +3811,21 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         .try_into_allocation()
         .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
     let mut calls = [
-        first.prepare_bound_dispatch(
+        first.resolve_resident(None)?.prepare_dispatch(
             &stream,
-            &[&alternate],
+            [Ok(&alternate)],
             &mut vec![stream.allocate(8)?],
             &mut warm_a.scratch,
-            None,
         )?,
-        second.prepare_sequence_dispatch(
+        second.resolve_resident(None)?.prepare_dispatch(
             &stream,
-            &[
+            [
                 DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
                 DeviceDispatchInput::Resident(&device_root),
-            ],
+            ]
+            .map(Ok),
             &mut vec![recycled],
             &mut warm_y.scratch,
-            None,
         )?,
     ];
     // SAFETY: both first-party kernels enqueue on this CUDA stream with
@@ -3882,20 +3879,19 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
     let values = [-1_f32, 1.];
     let prepare = |values: [f32; 2]| -> nxrt_ep_api::Result<_> {
         let input = invocation.upload_input(0, &values.map(f32::to_ne_bytes).concat(), None)?;
+        let resolved = invocation.resolve_resident(None)?;
         let mut calls = [
-            invocation.prepare_bound_dispatch(
+            resolved.prepare_dispatch(
                 &stream,
-                &[&input],
+                [Ok(&input)],
                 &mut vec![stream.allocate(8)?],
                 &mut vec![],
-                None,
             )?,
-            invocation.prepare_sequence_dispatch(
+            resolved.prepare_dispatch(
                 &stream,
-                &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                [DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }].map(Ok),
                 &mut vec![stream.allocate(8)?],
                 &mut vec![],
-                None,
             )?,
         ];
         Ok((stream.prepare_fixed_sequence(&mut calls)?, input))
@@ -5275,13 +5271,13 @@ fn check_governed_cuda_legacy_region(
                 .flat_map(f32::to_ne_bytes)
                 .collect::<Vec<_>>()
         );
+        let resolved = bound.resolve_resident(extents.as_ref())?;
         if with_weights {
-            let mut undersized = bound.prepare_bound_dispatch(
+            let mut undersized = resolved.prepare_dispatch(
                 &stream,
-                &[&resident],
+                [Ok(&resident)],
                 &mut vec![stream.allocate(bytes.len())?],
                 &mut vec![stream.allocate(1)?],
-                extents.as_ref(),
             )?;
             let Err(error) = undersized.enqueue()?.finish() else {
                 panic!("an undersized caller scratch loan must not fall back to allocation");
@@ -5295,14 +5291,8 @@ fn check_governed_cuda_legacy_region(
         let mut scratch = (0..4)
             .map(|_| stream.allocate(256))
             .collect::<Result<Vec<_>, _>>()?;
-        let pending = bound
-            .prepare_bound_dispatch(
-                &stream,
-                &[&resident],
-                &mut vec![output],
-                &mut scratch,
-                extents.as_ref(),
-            )?
+        let pending = resolved
+            .prepare_dispatch(&stream, [Ok(&resident)], &mut vec![output], &mut scratch)?
             .enqueue()?;
         let outputs = pending.finish()?;
         assert_eq!(&stream.readback(&outputs[0])?, bytes);

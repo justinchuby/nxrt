@@ -25,25 +25,24 @@ fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() 
             .unwrap();
         let producer = invocation.open_device_stream().unwrap();
         let consumer = invocation.open_device_stream().unwrap();
+        let resolved = invocation.resolve_resident(None).unwrap();
         let prepare = |x: f32| {
             let seed = invocation.upload_input(0, &x.to_ne_bytes(), None).unwrap();
             let calls = [
-                invocation
-                    .prepare_bound_dispatch(
+                resolved
+                    .prepare_dispatch(
                         &producer,
-                        &[&seed],
+                        [Ok(&seed)],
                         &mut vec![producer.allocate(4).unwrap()],
                         &mut vec![],
-                        None,
                     )
                     .unwrap(),
-                invocation
-                    .prepare_sequence_dispatch(
+                resolved
+                    .prepare_dispatch(
                         &consumer,
-                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        [DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }].map(Ok),
                         &mut vec![consumer.allocate(4).unwrap()],
                         &mut vec![],
-                        None,
                     )
                     .unwrap(),
             ];

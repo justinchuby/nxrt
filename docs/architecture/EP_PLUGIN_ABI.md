@@ -264,14 +264,17 @@ ordinary governed `Abs` dispatch includes a stream drain, which the launch-only
 report cannot express.
 
 Compiling a selected offer validates that same complete region
-again and never substitutes another offer or provider. The resulting kernel
-supports the existing resident invocation path. Its prebound dispatch path
-also accepts an explicit stream, completed resident inputs, and exclusive
-output and scratch allocations from the same registered Device runtime.
+again and never substitutes another offer or provider. Resolve the resident
+ports once with `resolve_resident` for the current extents. Use that geometry
+for uploads, output sizing and dispatch on the same runtime. A single
+`prepare_dispatch` binds completed tensors and earlier outputs in port order.
+It checks the input count and propagates lookup errors before taking exclusive
+output and scratch loans. Forwarded outputs require ordered submission.
 Scratch loans are whole allocations supplied in callback request order,
 preserving their device allocator's alignment without suballocating them.
-Outside capture, `prepare_budgeted_dispatch` accepts either an empty list or
-exclusive scratch loans from a completed invocation. Every request consumes
+Outside capture, `prepare_budgeted_dispatch` requires completed inputs.
+Supply an empty list or exclusive scratch loans from a completed invocation.
+Every request consumes
 its current byte budget, including a reused allocation. Matching requests
 reuse the same whole allocation. On a size change, the unissued suffix is
 released before allocating replacement backing. A shorter request list

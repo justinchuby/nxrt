@@ -217,6 +217,12 @@ pub enum DeviceDispatchInput<'a> {
     },
 }
 
+impl<'a> From<&'a PluginDeviceTensor> for DeviceDispatchInput<'a> {
+    fn from(tensor: &'a PluginDeviceTensor) -> Self {
+        Self::Resident(tensor)
+    }
+}
+
 struct ForwardedInput {
     input: usize,
     call: usize,
@@ -271,11 +277,8 @@ impl BoundCall {
             }
             ScratchBacking::Replay(_) => unreachable!("bound dispatch cannot own replay slots"),
         };
-        let outputs = context
-            .take_device_outputs()
-            .into_iter()
-            .map(resident_output)
-            .collect();
+        let (_, outputs) = context.into_device_ports();
+        let outputs = outputs.into_iter().map(resident_output).collect();
         CompletedDeviceDispatch { outputs, scratch }
     }
 }
@@ -1784,6 +1787,24 @@ impl FixedDeviceSequence {
     }
 }
 
+// Final Compute slots and the addresses protected from writable loans.
+// Only ordered calls can leave a slot open for an earlier output.
+struct BoundInputs {
+    slots: Vec<Option<HostOrtValue>>,
+    live: HashSet<*mut c_void>,
+    forwarded: Vec<ForwardedInput>,
+}
+
+impl BoundInputs {
+    fn new(partition: &Partition) -> Self {
+        Self {
+            slots: Vec::with_capacity(partition.inputs.len()),
+            live: HashSet::new(),
+            forwarded: Vec::new(),
+        }
+    }
+}
+
 // Synchronous factories have no queue fence. Bind the same exclusive
 // ports as streamed dispatch, but keep every Device view private until
 // Compute and the complete set of Host downloads have returned.
@@ -1841,13 +1862,20 @@ pub(super) fn run_inline(
         .collect::<Result<Vec<_>>>()?;
     let action = "device-to-Host readback";
     let transfer = resources.transfers.take_readback(runtime, action)?;
-    let mut resident = Vec::with_capacity(inputs.len());
+    let mut bound = BoundInputs::new(contract);
     for (index, (input, port)) in inputs.into_iter().zip(loans).enumerate() {
         let PluginDeviceInput::Host(bytes) = input else {
             unreachable!()
         };
         let spec = &contract.inputs[index];
-        resident.push(upload_reserved(
+        // upload_reserved binds this exact loan against the compiled spec.
+        // Move the descriptor and its sole owner straight into Compute.
+        if !bound.live.insert(port.0.token) {
+            return Err(kernel_error(format!(
+                "synchronous input {index} aliases another input; supply distinct Device allocations"
+            )));
+        }
+        let input = upload_reserved(
             &mut reservation,
             shared,
             spec,
@@ -1858,15 +1886,10 @@ pub(super) fn run_inline(
                 allocator: Some(&resources.allocator),
             },
             UploadSource::Borrowed(bytes),
-        )?);
+        )?;
+        bound.slots.push(Some(input.0));
     }
-    let mut call = prepare_call(
-        shared,
-        contract,
-        resident.iter().map(DeviceDispatchInput::Resident),
-        &mut outputs,
-        None,
-    )?;
+    let mut call = prepare_call(shared, contract, bound, &mut outputs, None)?;
     let written = match call.compute_outputs() {
         Ok(written) => written,
         Err(error) => return Err(reservation.quarantine(call, error)),
@@ -1877,11 +1900,12 @@ pub(super) fn run_inline(
     resources.transfers.readback.set(Some(transfer));
     call.record_completion();
     drop(call.state);
-    for output in call.context.take_device_outputs() {
+    let (inputs, outputs) = call.context.into_device_ports();
+    for output in outputs {
         ports.reclaim(resident_output(output));
     }
-    for input in resident {
-        ports.reclaim(input);
+    for input in inputs.into_iter().flatten() {
+        ports.reclaim(PluginDeviceTensor(input));
     }
     drop(reservation);
     Ok(readbacks)
@@ -1891,7 +1915,7 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
     shared: &Arc<PluginKernelShared>,
     partition: &Partition,
     stream: &PluginDeviceStream,
-    inputs: impl ExactSizeIterator<Item = DeviceDispatchInput<'a>>,
+    mut inputs: impl Iterator<Item = Result<DeviceDispatchInput<'a>>>,
     outputs: &mut Vec<PluginDeviceAllocation>,
     workspace: DispatchWorkspace<'_>,
 ) -> Result<PreparedDeviceDispatch> {
@@ -1907,63 +1931,68 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
         .expect("prepared Device runtime");
     let _reservation =
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
-    let call = prepare_call(
-        shared,
-        partition,
-        inputs,
-        outputs,
-        Some((stream, workspace)),
-    )?;
-    Ok(PreparedDeviceDispatch { call: Some(call) })
-}
-
-// The reservation covers all binding and state creation. Inline execution
-// has neither a native stream nor the stream-backed scratch extension.
-fn prepare_call<'a>(
-    shared: &Arc<PluginKernelShared>,
-    partition: &Partition,
-    inputs: impl ExactSizeIterator<Item = DeviceDispatchInput<'a>>,
-    outputs: &mut Vec<PluginDeviceAllocation>,
-    queued: Option<(&PluginDeviceStream, DispatchWorkspace<'_>)>,
-) -> Result<BoundCall> {
-    let runtime = &shared.runtime;
-    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
-    if inputs.len() != partition.inputs.len() || outputs.len() != partition.outputs.len() {
-        return Err(kernel_error(format!(
-            "Device dispatch expects {} inputs and {} outputs, got {} and {}; bind all compiled ports in order",
-            partition.inputs.len(),
-            partition.outputs.len(),
-            inputs.len(),
-            outputs.len(),
-        )));
-    }
-    let mut live = HashSet::new();
-    let mut forwarded = Vec::new();
-    let inputs = partition
-        .inputs
-        .iter()
-        .zip(inputs)
-        .enumerate()
-        .map(|(slot, (spec, input))| match input {
-            DeviceDispatchInput::Resident(input) => {
-                bind_resident_input(runtime, boundary.info, spec, input, &mut live).map(Some)
-            }
+    let mut bound = BoundInputs::new(partition);
+    for (slot, spec) in partition.inputs.iter().enumerate() {
+        let input = inputs.next().ok_or_else(|| {
+            kernel_error(format!(
+                "Device dispatch is missing input {slot} of {}; bind all compiled ports in order",
+                partition.inputs.len()
+            ))
+        })??;
+        bound.slots.push(match input {
+            DeviceDispatchInput::Resident(input) => Some(bind_resident_input(
+                &shared.runtime,
+                boundary.info,
+                spec,
+                input,
+                &mut bound.live,
+            )?),
             DeviceDispatchInput::EarlierOutput { call, output } => {
-                forwarded.push(ForwardedInput {
+                bound.forwarded.push(ForwardedInput {
                     input: slot,
                     call,
                     output,
                     spec: spec.clone(),
                 });
-                Ok(None)
+                None
             }
-        })
-        .collect::<Result<Vec<_>>>()?;
+        });
+    }
+    if inputs.next().transpose()?.is_some() {
+        return Err(kernel_error(format!(
+            "Device dispatch expects exactly {} inputs; remove extra bindings",
+            partition.inputs.len()
+        )));
+    }
+    // Retire caller-owned iteration state before taking any exclusive loans.
+    drop(inputs);
+    let call = prepare_call(shared, partition, bound, outputs, Some((stream, workspace)))?;
+    Ok(PreparedDeviceDispatch { call: Some(call) })
+}
+
+// The reservation covers all binding and state creation. Inline execution
+// has neither a native stream nor the stream-backed scratch extension.
+fn prepare_call(
+    shared: &Arc<PluginKernelShared>,
+    partition: &Partition,
+    mut inputs: BoundInputs,
+    outputs: &mut Vec<PluginDeviceAllocation>,
+    queued: Option<(&PluginDeviceStream, DispatchWorkspace<'_>)>,
+) -> Result<BoundCall> {
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    if outputs.len() != partition.outputs.len() {
+        return Err(kernel_error(format!(
+            "Device dispatch expects {} outputs, got {}; supply one exclusive loan per output",
+            partition.outputs.len(),
+            outputs.len(),
+        )));
+    }
     let mut check_allocation = |allocation: &PluginDeviceAllocation| {
         let buffer = &allocation.0;
         if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
             || buffer.info != boundary.info
-            || !live.insert(buffer.token)
+            || !inputs.live.insert(buffer.token)
         {
             return Err(kernel_error(
                 "caller output and scratch must be distinct allocations from this exact Device runtime; bind separate writable storage",
@@ -2004,16 +2033,14 @@ fn prepare_call<'a>(
         .zip(outputs.drain(..))
         .map(|(spec, output)| spec.value(HostOrtValueStorage::BoundDeviceOutput(Rc::new(output.0))))
         .collect::<Result<_>>()?;
-    Ok(bind_call(state, inputs, outputs, live, queued, forwarded))
+    Ok(bind_call(state, inputs, outputs, queued))
 }
 
 fn bind_call(
     state: State,
-    inputs: Vec<Option<HostOrtValue>>,
+    inputs: BoundInputs,
     outputs: Vec<HostOrtValue>,
-    live: HashSet<*mut c_void>,
     queued: Option<(&PluginDeviceStream, DispatchWorkspace<'_>)>,
-    forwarded: Vec<ForwardedInput>,
 ) -> BoundCall {
     let stream = queued.as_ref().map(|(s, _)| s.stream.clone());
     let backing = match queued {
@@ -2030,11 +2057,11 @@ fn bind_call(
             ))
         }
     };
-    let context = state.context(inputs, outputs, live, backing, stream);
+    let context = state.context(inputs.slots, outputs, inputs.live, backing, stream);
     BoundCall {
         state,
         context,
-        forwarded,
+        forwarded: inputs.forwarded,
     }
 }
 
