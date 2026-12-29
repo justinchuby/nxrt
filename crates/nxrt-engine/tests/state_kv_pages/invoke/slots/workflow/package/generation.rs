@@ -411,6 +411,117 @@ fn pipeline_generation_counts_only_the_owners_committed_tokens() -> anyhow::Resu
 }
 
 #[test]
+fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        NativeStateFilePolicy, SessionVersionConflict,
+        managed::{
+            ManagedKvStorage::{Contiguous, Paged},
+            PreparedWorkflowPackage,
+        },
+    };
+    use nxrt_session::state::KvOwner;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("package");
+    let mut doc = fixture(&root)?;
+    doc["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(&root, &doc)?;
+    let archive = temp.path().join("generation.nxrtpackage");
+    pack(&root, &archive)?;
+    let load = |storage, rows: usize, owner: Option<KvOwner>| {
+        let config = EngineConfig {
+            native_state_files: NativeStateFilePolicy::Required,
+            managed_kv: storage,
+            page_size: 2,
+            ..Default::default()
+        };
+        PreparedWorkflowPackage::discover(&archive, None, &config)?
+            .unwrap()
+            .into_engine_with(rows.try_into()?, None, |bindings| {
+                if let Some(owner) = owner {
+                    bindings.kv_owners.insert("left", owner);
+                }
+                Ok(())
+            })
+    };
+    let shared = KvOwner::dense(32.try_into()?);
+    let bad = load(Paged, 4, Some(shared.clone())).err().unwrap();
+    assert!(format!("{bad:#}").contains("effective capacity"), "{bad:#}");
+    let history = |e: &Engine, id: String| -> anyhow::Result<_> {
+        Ok(e.export_workflow_kv(&id, "left")?.map(|t| t.to_vec_f32()))
+    };
+    // Five rows of two f32 values for each of K and V, but only two tokens.
+    for (start, end, owner, kv_bytes, staging) in [
+        (Paged, Contiguous, None, 80, 0),
+        (Contiguous, Paged, None, 80, 0),
+        (Paged, Paged, None, 80, 32),
+        (Paged, Paged, Some(shared), 0, 0),
+    ] {
+        // The retained tensor payload also crosses allocation scopes.
+        let bytes = kv_bytes + 8;
+        let mut source = load(start, 32, owner.clone())?;
+        let mut peer = load(end, 32, owner)?;
+        let from = source.create_session()?;
+        let to = peer.create_session()?;
+        let stale_source = source.session_version(from)?;
+        let stale_target = peer.session_version(to)?;
+        source.generate_in_session(from, input("x").request)?;
+        let mut biased = input("y").request;
+        biased
+            .options
+            .logit_bias
+            .insert(5, nxrt_engine::logits::LogitBias::Add(20.));
+        peer.generate_in_session(to, biased)?;
+        let expected = history(&source, from.to_string())?;
+        let old = history(&peer, to.to_string())?;
+        assert_ne!(old, expected);
+        let plan = source.prepare_session_fork(from, source.session_position(from)?)?;
+        let branch = source.fork_session(plan)?;
+        let a = source.session_version(from)?;
+        let b = peer.session_version(to)?;
+        let original = source.observe_session_revision(from)?;
+        let replaced = peer.observe_session_revision(to)?;
+        let stale = peer.prepare_session_fork_at_version(to, &b)?;
+        for (s, t) in [(&stale_source, &b), (&a, &stale_target)] {
+            assert!(
+                source
+                    .handoff_managed_session_at_version(s, &mut peer, t, 0)
+                    .unwrap_err()
+                    .is::<SessionVersionConflict>()
+            );
+        }
+        let err = source
+            .handoff_managed_session_at_version(&a, &mut peer, &b, bytes - 1)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("requires {bytes} Host payload bytes")),
+            "{err:#}"
+        );
+        assert!(original.is_current() && replaced.is_current());
+        assert_eq!(history(&peer, to.to_string())?, old);
+        assert_eq!(history(&source, from.to_string())?, expected);
+        let report = source.handoff_managed_session_at_version(&a, &mut peer, &b, bytes)?;
+        assert_eq!(report.host_copy_bytes, bytes);
+        assert_eq!(report.kv_staging_bytes, staging);
+        assert_eq!(report.shared_slots, usize::from(kv_bytes == 0));
+        assert_eq!(report.migrated_slots, usize::from(kv_bytes > 0));
+        assert!(!original.is_current() && !replaced.is_current());
+        assert!(source.session_position(from).is_err());
+        assert!(peer.fork_session(stale).is_err());
+        assert_eq!(peer.session_token_count(to)?, 2);
+        assert_eq!(history(&peer, to.to_string())?, expected);
+        let resumed = peer.generate_in_session(to, input("y").request)?;
+        assert_eq!(history(&source, branch.to_string())?, expected);
+        let control = source.generate_in_session(branch, input("x").request)?;
+        assert_eq!(resumed.token_ids.as_slice(), control.token_ids.as_slice());
+        let after = history(&source, branch.to_string())?;
+        drop(source);
+        assert_eq!(history(&peer, to.to_string())?, after);
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> anyhow::Result<()> {
     use nxrt_engine::{NativeStateFilePolicy, managed::ManagedKvStorage};
     let temp = tempfile::tempdir()?;
@@ -467,6 +578,20 @@ fn managed_session_file_rebinds_history_without_publishing_failed_imports() -> a
     pack(&root, &archive)?;
     let mut short = required(&archive, ManagedKvStorage::Contiguous, 4)?;
     let small = short.create_session()?;
+    let live = source.session_version(from)?;
+    let empty = short.session_version(small)?;
+    let blocked = disabled.session_version(id)?;
+    for (dest, stamp, why) in [
+        (&mut short, &empty, "KV capacity"),
+        (&mut disabled, &blocked, "native_state_files"),
+    ] {
+        let err = source
+            .handoff_managed_session_at_version(&live, dest, stamp, u64::MAX)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(why), "{err:#}");
+        dest.require_session_version(stamp.session_id(), stamp)?;
+        source.require_session_version(from, &live)?;
+    }
     assert!(
         short
             .restore_workflow_session_state(small, &mut file.as_slice(), Default::default())
@@ -606,6 +731,15 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
     );
     let source_version = source.session_version(from)?;
     let target_version = peer.session_version(target)?;
+    let wrong = foreign.session_version(other)?;
+    let err = source
+        .handoff_managed_session_at_version(&source_version, &mut foreign, &wrong, u64::MAX)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("package identity differs"),
+        "{err:#}"
+    );
+    foreign.require_session_version(other, &wrong)?;
     let (cut, live) = source.capture_session_transfer(from, Default::default())?;
     let old = peer.observe_session_revision(target)?;
     // Both sessions have zero logical tokens even after another opaque write.
@@ -650,10 +784,17 @@ fn managed_session_migration_preserves_carries_and_rejects_foreign_weights() -> 
         peer.fork_session(stale),
         Err(nxrt_engine::SessionForkError::StalePlan { .. })
     ));
-    peer.run_pipeline(turn(target.to_string(), 2.)?)?;
+    // Re-key both slots and the accumulator together into another live worker.
+    let mut resumed = load(&archive)?;
+    let id = resumed.create_session()?;
+    let src = peer.session_version(target)?;
+    let dst = resumed.session_version(id)?;
+    let report = peer.handoff_managed_session_at_version(&src, &mut resumed, &dst, u64::MAX)?;
+    assert_eq!(report.migrated_slots, 2);
+    resumed.run_pipeline(turn(id.to_string(), 2.)?)?;
     for slot in ["left", "right"] {
         assert_eq!(
-            peer.export_workflow_kv(&target.to_string(), slot)?[1].to_vec_f32(),
+            resumed.export_workflow_kv(&id.to_string(), slot)?[1].to_vec_f32(),
             [5., 7., 6.5, 9., 9., 12., 11.5, 15.]
         );
     }
@@ -762,9 +903,7 @@ fn generation_storage_policy_charges_on_use_and_honors_slot_overrides() -> anyho
     }
     drop(engine);
     let mut engine = discover()?.into_engine_with(32.try_into()?, None, |bindings| {
-        bindings
-            .kv_stores
-            .insert("left", Arc::new(bindings.contiguous_kv()));
+        bindings.bind_kv_store("left", Arc::new(bindings.contiguous_kv()));
         Ok(())
     })?;
     let reply = engine.generate_with_pipeline_request(input("a"))?;
@@ -815,7 +954,7 @@ fn generation_binds_governed_kv_and_prepared_components() -> anyhow::Result<()> 
                 banks = Some(pool.clone());
                 Arc::new(pool)
             };
-            bindings.kv_stores.insert("left", store);
+            bindings.bind_kv_store("left", store);
             bindings.prepared.insert(
                 "project",
                 ManagedPreparation {
@@ -925,7 +1064,7 @@ fn generation_pool_pressure_reclaims_private_pages_and_retries_the_same_turn() -
         HolderId::new(1),
     )?)?;
     let mut engine = package.into_engine_with(32.try_into()?, None, |bindings| {
-        bindings.kv_stores.insert("left", Arc::new(pool.clone()));
+        bindings.bind_kv_store("left", Arc::new(pool.clone()));
         Ok(())
     })?;
     let active = engine.create_session()?;
@@ -992,7 +1131,7 @@ fn generation_rejects_invalid_pool_and_unknown_slot_before_execution() -> anyhow
             let err = pool(128).err().expect("64 MiB exceeds Host budget");
             assert!(format!("{err:#}").contains("Host memory budget"), "{err:#}");
             let admitted = pool(2)?;
-            bindings.kv_stores.insert("unknown", Arc::new(admitted));
+            bindings.bind_kv_store("unknown", Arc::new(admitted));
             Ok(())
         })
         .err()

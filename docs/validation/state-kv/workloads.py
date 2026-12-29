@@ -300,6 +300,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::generation_storage_policy_charges_on_use_and_honors_slot_overrides",
         "invoke::slots::workflow::package::generation::pipeline_generation_counts_only_the_owners_committed_tokens",
         "invoke::slots::workflow::package::generation::managed_session_file_rebinds_history_without_publishing_failed_imports",
+        "invoke::slots::workflow::package::generation::managed_handoff_prices_real_rows_and_preserves_forks",
         "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",
         "invoke::slots::workflow::package::generation::generation_storage_policy_follows_live_branches",
