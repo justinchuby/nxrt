@@ -17,6 +17,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A tool result ready after a wait | [Check the session version and append](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work) or [stream committed tokens](NATIVE_SESSION_STATE.md#stream-a-tool-result) |
 | A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
 | Two Native sessions with common instructions | [Request a checkpoint once](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint) and let the next session select a complete prefix |
+| A batch of requests from different users | [Run the scoped batch example](NATIVE_SESSION_STATE.md#reuse-a-prefix-in-a-continuous-batch) to share eligible blocks only within each authorized group |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |
 | A KV reader that already knows which keys are visible | [Pass logical key ranges](validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
 

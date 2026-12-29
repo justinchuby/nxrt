@@ -538,6 +538,8 @@ CASES = {
         "native_decode::shared_state_pool::tests::peer_claim_reclaims_idle_outputs_without_touching_live_state",
         "native_decode::shared_state_pool::tests::pressure_skips_busy_pools_and_drops_only_requested_spares_outside_the_lock",
         "batched::tests::tiered_batch_publishes_committed_prefixes_across_slots_and_sessions",
+        "batched::tests::tiered_batch_scopes_follow_requests_through_priority_and_reload",
+        "batched::tests::tiered_batch_scopes_discard_cancelled_cuts_and_bypass_cold_requests",
         "batched::tests::tiered_batch_drops_provisional_prefix_on_cancel_and_slot_reuse",
         "batched::tests::tiered_batch_failed_suffix_discards_only_its_own_checkpoint",
         "engine::runtime::tests::tiered_batch_compressed_state_respects_group_reuse_authority",
