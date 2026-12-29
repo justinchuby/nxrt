@@ -256,6 +256,8 @@ pub struct PagedReplica {
     // None after a partial failure. The next bind rewrites or clears every slot.
     resident: Option<Vec<Option<Source>>>,
     placement: Placement,
+    // Reused only by narrower sibling tables, bounded by physical slots.
+    spare_slots: HashMap<PageId, usize>,
     payload_bytes: usize,
 }
 
@@ -377,6 +379,7 @@ impl PagedKvStore {
             indices,
             // Both tensor allocators zero the entire pool before the first bind.
             placement: Placement::default(),
+            spare_slots: HashMap::new(),
             resident: Some(vec![None; layout.blocks]),
             payload_bytes: bytes,
         })
@@ -403,6 +406,52 @@ impl PagedReplica {
         })
     }
 
+    // Only retain pages covered by a current pin and accessible to a
+    // full sibling. Never carry over another request's bytes.
+    fn retain_sibling_pages(
+        &mut self,
+        cache: &PagedKvCache,
+        inputs: &[ReplicaInput<'_>],
+        padded: bool,
+    ) {
+        let Some(old) = &self.resident else { return };
+        let slots = &mut self.placement.slots;
+        self.spare_slots.clear();
+        for (i, (slot, prior)) in slots.iter().zip(old).enumerate() {
+            // A masked Gather can still load the padding slot.
+            if slot.is_none()
+                && !(padded && i == PAGED_BLOCK_TABLE_PAD as usize)
+                && let Some(source) = prior
+            {
+                self.spare_slots.insert(source.page, i);
+            }
+        }
+        let size = cache.page_table.page_size();
+        for input in inputs {
+            if self.spare_slots.is_empty() {
+                break;
+            }
+            let length = input.history.rows();
+            let count = length.div_ceil(size);
+            if input.append_base.is_some() || count > self.layout.blocks_per_sequence {
+                continue;
+            }
+            let Some(pages) = cache.page_table.get_sequence(input.history.sequence) else {
+                continue;
+            };
+            for (block, id) in pages.iter().take(count).enumerate() {
+                if let Some(&slot) = self.spare_slots.get(id)
+                    && let Some(source) = old[slot]
+                    && source.rows <= length - block * size
+                    && source.is_live(cache)
+                {
+                    slots[slot] = Some(source);
+                    self.spare_slots.remove(id);
+                }
+            }
+        }
+    }
+
     // A compiled Attention graph consumes only the table and pools.
     // Slot mapping belongs to the public view of a sequence update.
     fn upload(
@@ -413,21 +462,26 @@ impl PagedReplica {
     ) -> Result<ReplicaWrites> {
         let layout = match indices {
             Indices::Full => self.layout,
-            Indices::Table => ReplicaLayout {
-                batch: reader_table
-                    .as_ref()
-                    .map_or(self.layout.batch, |t| t.shape[0]),
-                ..self.layout
-            }
-            .projection(),
+            Indices::Table => reader_table
+                .as_ref()
+                .map_or(self.layout, |table| ReplicaLayout {
+                    batch: table.shape[0],
+                    blocks_per_sequence: table.shape[1],
+                    ..self.layout
+                })
+                .projection(),
         };
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
         let loan = store.read()?;
         let cache = loan.cache();
         let size = cache.page_table.page_size();
         let rows = index_rows(&store, cache, layout, inputs, indices)?;
+        self.placement
+            .build(cache, &rows, layout, self.resident.as_deref(), false)?;
+        if layout.blocks_per_sequence < self.layout.blocks_per_sequence {
+            self.retain_sibling_pages(cache, inputs, rows.iter().any(|row| row.padding > 0));
+        }
         let placement = &mut self.placement;
-        placement.build(cache, &rows, layout, self.resident.as_deref(), false)?;
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
         for (slot, update) in placement.updates(old.as_deref(), size, true) {

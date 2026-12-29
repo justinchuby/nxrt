@@ -121,13 +121,14 @@ fn alternate(
     let bytes = |batch| blocks * PAGE * ROW_BYTES + (batch * blocks + 3 * batch + 1) * 4;
     let budget = bytes(LANES) + if shared { blocks * 4 } else { bytes(1) };
     let scope = ProcessorAllocationScope::standalone(budget as u64);
+    let shape_for = |batch| ReplicaLayout {
+        blocks,
+        blocks_per_sequence: blocks,
+        batch,
+        queries: batch,
+    };
     let allocate = |batch| -> anyhow::Result<_> {
-        let layout = ReplicaLayout {
-            blocks,
-            blocks_per_sequence: blocks,
-            batch,
-            queries: batch,
-        };
+        let layout = shape_for(batch);
         let host = HostTensorAllocator::standalone();
         let replica = match &ep {
             None => store.host_replica(layout, &host)?,
@@ -147,10 +148,10 @@ fn alternate(
     };
     let capacity = edge + PAGE;
     let group = allocate(LANES)?;
-    let mut wide = group.compile_rows(LANES, LANES, region(capacity)?, builder())?;
+    let mut wide = group.compile_rows(shape_for(LANES), region(capacity)?, builder())?;
     assert!(
         group
-            .compile_rows(LANES + 1, LANES + 1, region(capacity)?, builder())
+            .compile_rows(shape_for(LANES + 1), region(capacity)?, builder())
             .is_err()
     );
     let other = if shared {
@@ -159,9 +160,9 @@ fn alternate(
         drop(group);
         allocate(1)?
     };
-    let mut single = other.compile_rows(1, 1, region(capacity)?, builder())?;
+    let mut single = other.compile_rows(shape_for(1), region(capacity)?, builder())?;
     let replacement = replace
-        .then(|| other.compile_rows(1, 1, region(capacity)?, builder()))
+        .then(|| other.compile_rows(shape_for(1), region(capacity)?, builder()))
         .transpose()?;
     drop(other);
     let role = ProcessorAllocationRole::SemanticState;
@@ -328,8 +329,11 @@ fn metal_sibling_table_budget_released_on_drop() -> anyhow::Result<()> {
         .into_reader_group();
     let compile = |n| {
         group.compile_rows(
-            n,
-            n,
+            ReplicaLayout {
+                batch: n,
+                queries: n,
+                ..layout
+            },
             region(2 * PAGE)?,
             InferenceSession::builder().execution_provider(ep.clone()),
         )
@@ -338,8 +342,11 @@ fn metal_sibling_table_budget_released_on_drop() -> anyhow::Result<()> {
     // Its credit must be available to the next compatible reader.
     let invalid = group
         .compile_rows(
-            1,
-            2,
+            ReplicaLayout {
+                batch: 1,
+                queries: 2,
+                ..layout
+            },
             region(2 * PAGE)?,
             InferenceSession::builder().execution_provider(ep.clone()),
         )

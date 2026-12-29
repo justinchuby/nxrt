@@ -415,6 +415,8 @@ CASES = {
         "negotiation::restoring_a_compiled_context_borrows_inline_and_mapped_bytes",
         "negotiation::only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent",
         "replica::dispatch::borrow::next_layer_prefetch_does_not_need_the_previous_context",
+        "replica::dispatch::groups::compact_padding_skips_only_fully_hidden_pages_and_rechecks_every_read",
+        "replica::dispatch::groups::sparse_and_full_siblings_share_residency_but_not_table_width",
         "replica::dispatch::borrow::partial_prefetch_defers_routing_even_when_one_history_fills_the_pool",
         "replica::dispatch::borrow::partial_prefetch_survives_reorder_and_rechecks_recycled_pages",
         "replica::dispatch::borrow::sparse_layer_hint_cannot_narrow_verification_or_mutate_the_bundle",

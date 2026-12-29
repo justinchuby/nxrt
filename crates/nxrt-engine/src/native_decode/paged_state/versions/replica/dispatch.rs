@@ -390,21 +390,22 @@ type SiblingTable = OnceLock<Mutex<Tensor>>;
 
 struct ProjectionGroup {
     replica: PagedReplica,
-    tables: Vec<(usize, Weak<SiblingTable>)>,
+    tables: Vec<([usize; 2], Weak<SiblingTable>)>,
 }
 
 impl ProjectionGroup {
-    fn table(&mut self, batch: usize) -> Result<Option<Arc<SiblingTable>>> {
-        if batch == self.replica.layout.batch {
+    fn table(&mut self, shape: [usize; 2]) -> Result<Option<Arc<SiblingTable>>> {
+        let pool = self.replica.layout;
+        if shape == [pool.batch, pool.blocks_per_sequence] {
             return Ok(None);
         }
-        // The group fixes the allocator, column count and element type.
+        // The group fixes the allocator and element type.
         // No session holds a mutable table outside the projection loan.
         self.tables.retain(|(_, table)| table.strong_count() != 0);
         if let Some(table) = self
             .tables
             .iter()
-            .find(|(rows, _)| *rows == batch)
+            .find(|(dims, _)| *dims == shape)
             .and_then(|(_, weak)| weak.upgrade())
         {
             if table.get().is_none() {
@@ -413,7 +414,7 @@ impl ProjectionGroup {
             return Ok(Some(table));
         }
         let table = Arc::new(OnceLock::new());
-        self.tables.push((batch, Arc::downgrade(&table)));
+        self.tables.push((shape, Arc::downgrade(&table)));
         Ok(Some(table))
     }
 }
@@ -429,35 +430,36 @@ impl ReplicaRowGroup {
         }
     }
 
-    /// Each session fixes its own batch and total query count. The original
-    /// table bounds the batch. Appends require one table row per query.
-    /// Smaller batches share one exact INT32 table per live batch size.
-    /// The widest batch reuses the original table.
+    /// Keep the original physical block count. Each session selects its
+    /// batch and table width within the original bounds and its own query
+    /// count. Appends require one table row per query. Readers share one
+    /// exact INT32 table per live shape, including the original table.
     /// Concurrent use returns PagedStoreBusy. Allocate a separate replica
     /// for overlapping execution. A session keeps the group alive.
     pub fn compile_rows(
         &self,
-        batch: usize,
-        queries: usize,
+        layout: ReplicaLayout,
         region: KvRowRegion,
         builder: SessionBuilder,
     ) -> Result<ReplicaRowSession> {
-        let (store, layout, table, allocator) = {
+        let shape = [layout.batch, layout.blocks_per_sequence];
+        let (store, table, allocator) = {
             let mut group = self.acquire()?;
+            let pool = group.replica.layout;
             ensure!(
-                batch <= group.replica.layout.batch,
-                "paged reader batch {batch} exceeds the shared table capacity {}, allocate a larger replica",
-                group.replica.layout.batch
+                layout.blocks == pool.blocks
+                    && (1..=pool.batch).contains(&layout.batch)
+                    && (1..=pool.blocks_per_sequence).contains(&layout.blocks_per_sequence),
+                "paged reader requests {} blocks and table {shape:?}, keep the shared {} blocks and choose a positive table within [{}, {}]",
+                layout.blocks,
+                pool.blocks,
+                pool.batch,
+                pool.blocks_per_sequence
             );
-            let table = group.table(batch)?;
+            let table = group.table(shape)?;
             let replica = &group.replica;
             (
                 PagedKvStore(replica.store.upgrade().ok_or(StateConflict::Foreign)?),
-                ReplicaLayout {
-                    batch,
-                    queries,
-                    ..replica.layout
-                },
                 table,
                 replica.allocator.clone(),
             )
@@ -467,7 +469,7 @@ impl ReplicaRowGroup {
         let allocate_table = table
             .as_ref()
             .filter(|slot| slot.get().is_none())
-            .map(|_| allocator.admit_table(batch, layout.blocks_per_sequence))
+            .map(|_| allocator.admit_table(layout.batch, layout.blocks_per_sequence))
             .transpose()
             .context("reserve the sibling page table, check the replica budget")?;
         store.compile_reader(layout, region, builder, None, None, |_, _, _| {
@@ -478,7 +480,7 @@ impl ReplicaRowGroup {
                     .context("allocate the sibling page table, check the allocator capacity")?;
                 slot.set(Mutex::new(tensor)).map_err(|_| {
                     anyhow::anyhow!(
-                        "duplicate page table for batch {batch}, rebuild the reader group"
+                        "duplicate page table for shape {shape:?}, rebuild the reader group"
                     )
                 })?;
             }
@@ -1103,14 +1105,75 @@ impl Projection {
         }
         let tail = runs[last];
         let required = tail.offset + (tail.end - tail.start);
+        self.spans.truncate(base + last + 1);
         ensure!(
-            required <= capacity,
+            required <= capacity || self.fit_padding(row, base, end, page, capacity),
             "paged query {index} needs {required} keys from rows {}..{end} in {capacity} replica slots, increase blocks_per_sequence",
             first.min(end)
         );
-        self.spans.truncate(base + last + 1);
         self.lanes.push(base..self.spans.len());
         Ok(())
+    }
+
+    // Only inspect mask bytes when the ordinary projection cannot fit.
+    // Dropping a column changes distances and query alignment. Every
+    // reader must be position independent and exclude the entire page.
+    fn fit_padding(
+        &mut self,
+        row: &BoundKvRows<'_>,
+        base: usize,
+        end: usize,
+        page: usize,
+        capacity: usize,
+    ) -> bool {
+        let region = row.region();
+        if region.appends() || !identical(region.reader_score_sources()) {
+            return false;
+        }
+        let mut masks = row.queries().iter().map(|q| match q.score {
+            KvScore::Mask(KvRowMask::Boolean([1, 1, 1, width], keep))
+                if width == row.read_len() && q.options.visibility == Default::default() =>
+            {
+                Some(keep)
+            }
+            _ => None,
+        });
+        let Some(Some(keep)) = masks.next() else {
+            return false;
+        };
+        if !masks.all(|mask| mask.is_some()) {
+            return false;
+        }
+        self.spans.truncate(base);
+        let mut offset = 0;
+        for (i, visible) in keep[..end].chunks(page).enumerate() {
+            if !visible.contains(&1) {
+                continue;
+            }
+            if offset == capacity {
+                return false;
+            }
+            let start = i * page;
+            if let Some(last) = self.spans[base..].last_mut().filter(|s| s.end == start) {
+                last.end += visible.len();
+            } else {
+                self.spans.push(PageSpan {
+                    start,
+                    end: start + visible.len(),
+                    offset,
+                });
+            }
+            offset += page;
+        }
+        // An empty list means the complete history to index_rows.
+        if offset == 0 {
+            self.spans.push(PageSpan {
+                start: 0,
+                end: 0,
+                offset: 0,
+            });
+        }
+        true
     }
 }
 
@@ -1751,18 +1814,20 @@ fn shared_projection_declines_overlap_without_holding_the_page_store() -> Result
     drop(loan);
     // A pending compiler holds no projection lock. It prevents a second
     // reservation of its shape without blocking unrelated readers.
-    let pending = group.acquire()?.table(1)?.unwrap();
-    let conflict = other.acquire()?.table(1).unwrap_err();
+    let pending = group.acquire()?.table([1, 2])?.unwrap();
+    let conflict = other.acquire()?.table([1, 2]).unwrap_err();
     assert!(conflict.is::<super::super::PagedStoreBusy>());
-    assert!(other.acquire()?.table(2)?.is_none());
+    assert!(other.acquire()?.table([2, 2])?.is_none());
+    let narrow = other.acquire()?.table([1, 1])?.unwrap();
+    assert!(!Arc::ptr_eq(&pending, &narrow));
     drop(pending);
-    let ready = other.acquire()?.table(1)?.unwrap();
+    let ready = other.acquire()?.table([1, 2])?.unwrap();
     let tensor = Tensor::zeros(DataType::Int32, vec![1, 2])?;
     assert!(ready.set(Mutex::new(tensor)).is_ok());
-    let second = group.acquire()?.table(1)?.unwrap();
+    let second = group.acquire()?.table([1, 2])?.unwrap();
     assert!(Arc::ptr_eq(&ready, &second));
     drop((ready, second));
-    assert!(group.acquire()?.table(1)?.unwrap().get().is_none());
+    assert!(group.acquire()?.table([1, 2])?.unwrap().get().is_none());
     drop(group);
     drop(store);
     drop(head);
