@@ -23,24 +23,71 @@ public struct HubStorageCandidate: Sendable {
   /// measured library with no limit means unlimited. Ties retain listing order.
   public static func rank(_ files: [HubFile], modelLimit: UInt64, availableBytes: UInt64?,
                           library: ModelStore.Budget?, formatLimit: (HubFile) -> UInt64 = { _ in .max }) -> [Self] {
-    func shortfall(_ size: UInt64, _ limit: UInt64) -> UInt64 { size - min(size, limit) }
     return files.map { file in
       let size = file.bytes
+      let estimate = HubStorageEstimate(sizes: [size], modelLimit: modelLimit,
+                                        availableBytes: availableBytes, library: library)
       let restriction: Restriction? = size == 0 ? .empty : file.sha256 == nil ? .missingDigest :
         size > formatLimit(file) ? .formatLimit : nil
-      let peak = size <= UInt64.max / 2 ? size * 2 : nil
-      let disk = peak.flatMap { required in availableBytes.map { shortfall(required, $0) } }
-      let quota = library.map { budget in
-        budget.limit.map { shortfall(size, shortfall($0, budget.charged)) } ?? 0
-      }
-      let model = shortfall(size, modelLimit)
-      let status: Status
-      if restriction != nil { status = .unavailable }
-      else if model > 0 || (disk ?? 0) > 0 || (quota ?? 0) > 0 { status = .overBudget }
-      else if disk == nil || quota == nil { status = .unknown }
-      else { status = .estimatedFit }
-      return Self(file: file, status: status, restriction: restriction, peakPayloadBytes: peak,
-                  diskShortfall: disk, quotaShortfall: quota, modelShortfall: model)
+      return Self(file: file, status: restriction == nil ? estimate.status : .unavailable,
+                  restriction: restriction, peakPayloadBytes: estimate.peakPayloadBytes,
+                  diskShortfall: estimate.diskShortfall, quotaShortfall: estimate.quotaShortfall,
+                  modelShortfall: estimate.modelShortfall)
     }.sorted { ($0.status.rawValue, $0.file.bytes) < ($1.status.rawValue, $1.file.bytes) }
+  }
+}
+
+/// Conservative fresh-install payload for the SDK's sequential transfer order.
+/// Size limits cover the full selection even if a previous attempt can resume.
+public struct HubStorageEstimate: Sendable {
+  public let bytes: UInt64
+  public let peakPayloadBytes, diskShortfall, quotaShortfall: UInt64?
+  public let modelShortfall: UInt64
+  public let status: HubStorageCandidate.Status
+
+  public init(_ pin: HubArtifact, modelLimit: UInt64, availableBytes: UInt64?, library: ModelStore.Budget?) {
+    self.init(sizes: [pin.bytes], modelLimit: modelLimit, availableBytes: availableBytes, library: library)
+  }
+
+  public init(_ selection: HubSelection, modelLimit: UInt64, availableBytes: UInt64?, library: ModelStore.Budget?) {
+    self.init(sizes: selection.files.map(\.bytes), modelLimit: modelLimit, availableBytes: availableBytes, library: library)
+  }
+
+  // HubSelection has already checked the sum. One extra transfer can still overflow.
+  fileprivate init(sizes: [UInt64], modelLimit: UInt64, availableBytes: UInt64?, library: ModelStore.Budget?) {
+    func shortfall(_ size: UInt64, _ limit: UInt64) -> UInt64 { size - min(size, limit) }
+    var retained: UInt64 = 0
+    var peak: UInt64? = 0
+    for size in sizes {
+      retained += size
+      if let prior = peak {
+        peak = size <= UInt64.max - retained ? max(prior, retained + size) : nil
+      }
+    }
+    bytes = retained
+    peakPayloadBytes = peak
+    diskShortfall = peak.flatMap { required in availableBytes.map { shortfall(required, $0) } }
+    quotaShortfall = library.map { budget in
+      budget.limit.map { shortfall(retained, shortfall($0, budget.charged)) } ?? 0
+    }
+    modelShortfall = shortfall(retained, modelLimit)
+    if modelShortfall > 0 || (diskShortfall ?? 0) > 0 || (quotaShortfall ?? 0) > 0 { status = .overBudget }
+    else if diskShortfall == nil || quotaShortfall == nil { status = .unknown }
+    else { status = .estimatedFit }
+  }
+
+  public var explanation: String {
+    var parts = ["\(bytes) bytes total"]
+    if let peakPayloadBytes { parts.append("Fresh install peak · \(peakPayloadBytes) B") }
+    else { parts.append("Fresh install peak unknown") }
+    if modelShortfall > 0 { parts.append("Over model limit by \(modelShortfall) B") }
+    if let quotaShortfall {
+      if quotaShortfall > 0 { parts.append("Needs \(quotaShortfall) B more quota") }
+    } else { parts.append("Quota unknown") }
+    if let diskShortfall {
+      if diskShortfall > 0 { parts.append("Free \(diskShortfall) B more for a fresh install") }
+    } else if peakPayloadBytes != nil { parts.append("Free space unknown") }
+    if status == .estimatedFit { parts.append("Estimated storage fit") }
+    return parts.joined(separator: " · ")
   }
 }

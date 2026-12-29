@@ -450,6 +450,23 @@ class PlaygroundTest {
         ui.onNodeWithText("Declared license · ", substring = true).assertExists()
         ui.onNodeWithText("View model card").assertExists()
         ui.onNodeWithText("Inspect model").assertDoesNotExist()
+        waitForText("Fresh install peak · 52286 B", substring = true)
+        val root = InstrumentationRegistry.getInstrumentation().targetContext.noBackupFilesDir
+        val original = ai.nxrt.ModelStore.budget(root)
+        assumeTrue(original.charged == 0L && original.limit == null)
+        val scenario = ui.activityRule.scenario
+        try {
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            ai.nxrt.ModelStore.setLimit(root, 1)
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            waitForText("Needs 26142 B more quota", substring = true)
+        } finally {
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            ai.nxrt.ModelStore.setLimit(root, original.limit)
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        }
+        waitForText("Estimated storage fit", substring = true)
+        ui.onNodeWithText("Needs 26142 B more quota", substring = true).assertDoesNotExist()
     }
 
     @Test fun previewDirectory() {

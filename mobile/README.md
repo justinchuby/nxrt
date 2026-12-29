@@ -1101,7 +1101,33 @@ does not reserve space or account for partial downloads or cache hits.
 For a freshly resolved pin, use Swift `try pin.inspectInstall(availableBytes: budget)`
 or Kotlin `pin.inspectInstall(budget)`. The host supplies a current disk grant
 in bytes. Omitting it leaves the shortfall unknown. This operation makes no
-network or file requests. Both SDKs and Models use the same Rust report.
+network or file requests. Both SDKs expose the same Rust report. The transfer
+rechecks space after locking its partial file.
+
+To include library quota and the per-model limit, pass a `HubArtifact` or
+`HubSelection` to the same estimate used by the Models confirmation screen.
+
+```swift
+let estimate = HubStorageEstimate(selection, modelLimit: cap, availableBytes: free, library: budget)
+print(estimate.explanation)
+```
+
+```kotlin
+val estimate = HubStorageEstimate(selection, cap, free, budget)
+println(estimate.explanation)
+```
+
+For a fresh sequential install, peak payload is the largest sum of all
+files retained through the current file plus its temporary transfer.
+A 9 MiB graph followed by a 3 MiB companion needs 18 MiB at peak. Reversing
+the order needs 21 MiB. Both reserve 12 MiB of quota. Equal content is
+counted per selected path for this conservative estimate. An unrepresentable
+peak or missing budget remains unknown.
+
+Models refreshes the budget on foreground entry and after operations such
+as quota changes. Unfinished downloads show the fresh estimate as a reference.
+Resume checks verified files and partial transfers at execution time, so
+a fresh-install shortfall alone does not disable retry.
 
 For example, MNIST requires 26,143 download bytes and 26,143 retained bytes.
 A fresh installation needs at least 52,286 bytes while the transfer and verified

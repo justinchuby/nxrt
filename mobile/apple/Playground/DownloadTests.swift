@@ -319,7 +319,27 @@ final class DownloadTests: XCTestCase {
     let json = """
       {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"large","bytes":9,"sha256":"\(digest)"}
       """
-    let report = try HubArtifact(descriptor: Data(json.utf8), maxBytes: 9).inspectInstall(availableBytes: 6)
+    let large = try HubArtifact(descriptor: Data(json.utf8), maxBytes: 9)
+    let report = try large.inspectInstall(availableBytes: 6)
+    let small = try HubArtifact(descriptor: Data("""
+      {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"small","bytes":3,
+       "sha256":"\(String(repeating: "c", count: 64))"}
+      """.utf8), maxBytes: 3)
+    let ordered = try HubSelection(large, companions: [small], maxBytes: 12)
+    let reversed = try HubSelection(small, companions: [large], maxBytes: 12)
+    let grouped = HubStorageEstimate(ordered, modelLimit: 10, availableBytes: 17, library: budget)
+    XCTAssertEqual(grouped.bytes, 12)
+    XCTAssertEqual(grouped.peakPayloadBytes, 18)
+    XCTAssertEqual(grouped.diskShortfall, 1)
+    XCTAssertEqual(grouped.quotaShortfall, 9)
+    XCTAssertEqual(grouped.modelShortfall, 2)
+    XCTAssertEqual(grouped.status, .overBudget)
+    XCTAssertTrue(grouped.explanation.contains("Needs 9 B more quota"))
+    let missing = HubStorageEstimate(reversed, modelLimit: 12, availableBytes: nil, library: nil)
+    XCTAssertEqual(missing.peakPayloadBytes, 21)
+    XCTAssertEqual(missing.status, .unknown)
+    XCTAssertNil(missing.diskShortfall)
+    XCTAssertNil(missing.quotaShortfall)
     XCTAssertEqual(ranked[2].diskShortfall, report.shortfallBytes)
     XCTAssertEqual(ranked[2].peakPayloadBytes, report.peakPayloadBytes)
     let unknown = HubStorageCandidate.rank(files, modelLimit: 10, availableBytes: nil, library: nil)
@@ -327,6 +347,10 @@ final class DownloadTests: XCTestCase {
     XCTAssertNil(unknown[0].quotaShortfall)
     try await store.setLimit(nil, in: directory)
     let unlimited = try await store.budget(directory)
+    let refreshed = HubStorageEstimate(ordered, modelLimit: 12, availableBytes: 18, library: unlimited)
+    XCTAssertEqual(refreshed.status, .estimatedFit)
+    XCTAssertEqual(HubStorageEstimate(large, modelLimit: 10, availableBytes: 6, library: unlimited).diskShortfall,
+                   report.shortfallBytes)
     let changed = HubStorageCandidate.rank(files, modelLimit: 10, availableBytes: 18, library: unlimited) { _ in 10 }
     XCTAssertEqual(changed[2].status, .estimatedFit)
     XCTAssertEqual(changed.last?.restriction, .formatLimit)
