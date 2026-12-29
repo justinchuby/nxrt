@@ -2182,3 +2182,24 @@ fn parity_unrelated_root_silu_preserves_if_branch_opset11_softmax_semantics() {
         "opset-11 Softmax(axis=1) on [1,2,3] must sum to 1.0 across all 6 elements, got {total_sum}"
     );
 }
+
+#[test]
+fn parity_channel_bias_on_third_party_projections() {
+    for (kind, shape, result) in [
+        ("Gemm", &[2, 3][..], &[2, 2][..]),
+        ("MatMul", &[1, 2, 3][..], &[1, 2, 2][..]),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 17);
+        let x = g.create_named_value("x", DataType::Float32, static_shape(shape.iter().copied()));
+        g.add_input(x);
+        let w = f32_init(&mut g, "w", &[2, 3], &[1., -2., 3., 4., 5., -6.]);
+        let c = f32_init(&mut g, "c", &[2], &[1., -0.5]);
+        let t = op(&mut g, "Transpose", &[w], DataType::Float32, &[3, 2]);
+        let p = op(&mut g, kind, &[x, t], DataType::Float32, result);
+        let y = op(&mut g, "Add", &[c, p], DataType::Float32, result);
+        g.add_output(y);
+        let feed = Tensor::from_f32(shape, &[1., 2., 3., -1., 0., 4.]).unwrap();
+        assert_fusion_parity(kind, g, &[("x", &feed)], "Add", 0, 0.);
+    }
+}

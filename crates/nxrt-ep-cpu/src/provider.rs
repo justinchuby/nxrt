@@ -857,7 +857,14 @@ impl ExecutionProvider for CpuExecutionProvider {
         if self.skip_optional_passes || self.expert_target.is_some() {
             return Ok(());
         }
-        nxrt_ep_ops::optimize::standard(graph, ctx, self)
+        // MatMul+Add can be part of a larger activation fusion or an
+        // observable packed base. Keep it for the CPU projection passes.
+        nxrt_ep_ops::optimize::standard_with_rules(
+            graph,
+            ctx,
+            self,
+            nxrt_optimizer::StandardOpFusion::defer_matmul_bias,
+        )
     }
 
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {

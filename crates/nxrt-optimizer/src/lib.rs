@@ -82,6 +82,14 @@ pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
 pub fn standard_fusion_passes_with_config(
     config: StandardOpFusionConfig,
 ) -> Vec<Box<dyn OptimizationPass>> {
+    standard_fusion_passes_with_rules(StandardOpFusion::with_config(config))
+}
+
+/// Portable pipeline with a provider-selected standard fusion policy.
+pub fn standard_fusion_passes_with_rules(
+    rules: StandardOpFusion,
+) -> Vec<Box<dyn OptimizationPass>> {
+    let config = rules.config();
     let lowering_config = MicrosoftDomainLoweringConfig {
         allow_opset_bump: config.allow_opset_bump,
         max_opset: config.max_opset,
@@ -91,7 +99,7 @@ pub fn standard_fusion_passes_with_config(
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
         Box::new(MicrosoftDomainLowering::with_config(lowering_config)),
-        Box::new(StandardOpFusion::with_config(config)),
+        Box::new(rules),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
     ]

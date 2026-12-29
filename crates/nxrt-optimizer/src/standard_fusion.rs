@@ -9,6 +9,7 @@
 //!
 //! | Target op (`ai.onnx`) | Opset | Decomposed patterns recognized |
 //! |-----------------------|-------|--------------------------------|
+//! | `Gemm`                | 13, 29 | Matrix or N-D projection with an independent channel bias, including transposed weights |
 //! | `LinearAttention`     | 29    | Recurrent linear / gated / delta / gated-delta state updates (single-step and `Scan`) |
 //! | `Attention`           | 24    | 4-D SDPA (`Softmax(MatMul(Q, Transpose(K)) * scale [+ mask]) @ V`) |
 //! | `RotaryEmbedding`     | 23    | GPT-NeoX rotate-half (`interleaved=0`) and GPT-J interleaved (`interleaved=1`), full & partial |
@@ -23,6 +24,8 @@
 //! guess can alter semantics.
 
 mod linear_attention;
+mod projection;
+pub use projection::ChannelBiasFusion;
 mod rotary;
 
 use std::collections::{HashMap, HashSet};
@@ -103,6 +106,7 @@ impl StandardOpFusionConfig {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StandardOpFusion {
     config: StandardOpFusionConfig,
+    defer_matmul_bias: bool,
 }
 
 impl StandardOpFusion {
@@ -111,7 +115,17 @@ impl StandardOpFusion {
     }
 
     pub fn with_config(config: StandardOpFusionConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    /// Leave MatMul and its Add available to a provider with its own
+    /// activation, sibling projection or packed-base fusion passes.
+    pub fn defer_matmul_bias(mut self) -> Self {
+        self.defer_matmul_bias = true;
+        self
     }
 
     pub fn config(&self) -> StandardOpFusionConfig {
@@ -158,6 +172,17 @@ impl OptimizationPass for StandardOpFusion {
         run_if_allowed(OPSET_SWISH, graph, fuse_swish)?;
         run_if_allowed(28, graph, fuse_gate::<28>)?;
         run_if_allowed(29, graph, fuse_gate::<29>)?;
+
+        // Keep matrix projections on the existing import whenever possible.
+        if self.config.allows_opset(initial_opset, 13) {
+            highest_emitted = highest_emitted.max(projection::fuse(
+                graph,
+                self.defer_matmul_bias,
+                self.config
+                    .allows_opset(initial_opset, nxrt_ir::gemm::ND_GEMM_OPSET),
+                &mut emitted,
+            )?);
+        }
 
         if highest_emitted > 0 {
             apply_default_opset_bump(graph, initial_opset, highest_emitted, &emitted);

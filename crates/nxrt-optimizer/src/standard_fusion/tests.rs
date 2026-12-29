@@ -2089,3 +2089,95 @@ fn rmsnorm_down_after_scale_keeps_casts_for_exact_fp32_scale_rounding() {
     assert_eq!(g.node(g.value(out).producer().unwrap()).op_type, "Cast");
     assert_eq!(g.value(out).dtype(), DataType::Float16);
 }
+
+#[test]
+fn channel_bias_respects_projection_and_opset_boundaries() {
+    for case in [
+        "matrix", "empty_c", "scaled", "occupied", "expand", "exposed", "self", "pinned",
+        "upgrade", "shared", "half", "bf16",
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 17);
+        let dtype = match case {
+            "half" => DataType::Float16,
+            "bf16" => DataType::BFloat16,
+            _ => DataType::Float32,
+        };
+        let nd = matches!(case, "pinned" | "upgrade");
+        let shape = if nd { vec![1, 2, 3] } else { vec![2, 3] };
+        let width = if case == "expand" { 1 } else { 4 };
+        let mut dims = shape.clone();
+        *dims.last_mut().unwrap() = width;
+        let x = g.create_value(dtype, static_shape(shape));
+        let w = g.create_value(dtype, static_shape([width, 3]));
+        let c = g.create_value(dtype, static_shape([4]));
+        for input in [x, w, c] {
+            g.add_input(input);
+        }
+        let t = op(&mut g, "Transpose", &[w], dtype, &[3, width]);
+        if case == "shared" {
+            g.add_output(t);
+        }
+        let p = op(
+            &mut g,
+            if nd { "MatMul" } else { "Gemm" },
+            &[x, t],
+            dtype,
+            &dims,
+        );
+        let id = g.value(p).producer().unwrap();
+        if matches!(case, "empty_c" | "occupied") {
+            let node = g.node(id).clone().with_inputs(vec![
+                Some(x),
+                Some(t),
+                (case == "occupied").then_some(c),
+            ]);
+            g.replace_node(id, node);
+        }
+        if case == "scaled" {
+            g.node_mut(id)
+                .attributes_mut()
+                .insert("beta".into(), Attribute::Float(2.));
+        }
+        if case == "exposed" {
+            g.add_output(p);
+        }
+        *dims.last_mut().unwrap() = 4;
+        let y = op(
+            &mut g,
+            "Add",
+            &[p, if case == "self" { p } else { c }],
+            dtype,
+            &dims,
+        );
+        g.add_output(y);
+        let pass = StandardOpFusion::with_config(StandardOpFusionConfig {
+            allow_opset_bump: case == "upgrade",
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            pass.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            let node = g.node(g.value(y).producer().unwrap());
+            if matches!(case, "matrix" | "empty_c" | "upgrade" | "shared") {
+                assert_eq!(node.op_type, "Gemm", "{case}");
+                let shared = case == "shared";
+                assert_eq!(
+                    node.inputs(),
+                    [Some(x), Some(if shared { t } else { w }), Some(c)]
+                );
+                assert_eq!(
+                    node.attr("transB").and_then(Attribute::as_int),
+                    (!shared).then_some(1)
+                );
+                assert_eq!(count_op(&g, "Transpose"), usize::from(shared));
+            } else {
+                assert_eq!(node.op_type, "Add", "{case}");
+            }
+            assert_eq!(
+                g.opset_imports()[""],
+                if case == "upgrade" { 29 } else { 17 }
+            );
+        }
+    }
+}

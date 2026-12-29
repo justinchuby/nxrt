@@ -21,13 +21,25 @@ pub fn linear_trans_b(graph: &crate::Graph, node: &crate::Node) -> Option<bool> 
 /// Stored orientations of both operands of an unscaled Gemm-29.
 /// Callers must validate shapes and any bias before choosing a kernel.
 pub fn unscaled_transposes(graph: &crate::Graph, node: &crate::Node) -> Option<(bool, bool)> {
+    if graph.effective_opset(node)? < ND_GEMM_OPSET {
+        return None;
+    }
+    unscaled_matrix_transposes(graph, node)
+}
+
+/// Unscaled Gemm flags for opsets with optional C. The caller must enforce
+/// matrix ranks before opset 29 and check any bias independently.
+pub fn unscaled_matrix_transposes(
+    graph: &crate::Graph,
+    node: &crate::Node,
+) -> Option<(bool, bool)> {
     if node.op_type != "Gemm"
         || !node.is_default_domain()
         || !node.overload.is_empty()
         || node.has_runtime_artifact()
         || !matches!(node.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), _])
         || !matches!(node.outputs(), [Some(_)])
-        || graph.effective_opset(node)? < ND_GEMM_OPSET
+        || graph.effective_opset(node)? < 11
     {
         return None;
     }

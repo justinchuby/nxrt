@@ -4964,7 +4964,7 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
             Attribute::Ints(vec![columns as i64, depth as i64]),
         );
         graph.insert_node(decode);
-        for (gemm, biased) in [(false, false), (true, false), (true, true)] {
+        for (gemm, biased) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut graph = graph.clone();
             if gemm {
                 let mut projection = Node::new(NodeId(1), "Gemm", vec![Some(x), Some(w)], vec![y]);
@@ -4986,6 +4986,14 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
                     vec![Some(x), Some(rhs)],
                     vec![y],
                 ));
+            }
+            if !gemm && biased {
+                let out = channel_add(&mut graph, y, true);
+                graph.set_outputs(vec![out]);
+                nxrt_optimizer::standard_fusion::ChannelBiasFusion
+                    .run(&mut graph, &PassContext::new())?;
+                let projection = graph.node(graph.value(out).producer().unwrap());
+                assert!(nxrt_ir::packed_matmul::channel_product(&graph, projection).is_some());
             }
             let mut plan = graph.clone();
             PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
