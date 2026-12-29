@@ -47,6 +47,21 @@ pub(in super::super) fn find(
     result
 }
 
+// A partial 32-wide dual projection can cost more than a standalone
+// product and gate. Keep complete tiles. For a row tail prefer a wide
+// tile only when it spans multiple groups without extra padded rows.
+fn gate_tile(rows: usize, width: usize, tile: usize, scratch: usize) -> Option<usize> {
+    const WIDE: usize = 64;
+    if tile == WIDE || (rows.is_multiple_of(tile) && width.is_multiple_of(tile)) {
+        return Some(tile);
+    }
+    (rows > WIDE
+        && width.is_multiple_of(WIDE)
+        && rows.next_multiple_of(tile) == rows.next_multiple_of(WIDE)
+        && scratch >= 2 * WIDE * WIDE * size_of::<u16>())
+    .then_some(WIDE)
+}
+
 fn recognize(
     g: &Graph,
     node: &Node,
@@ -118,13 +133,10 @@ fn recognize(
     }
     // Only consume a private unscaled product. An intervening Add rounds
     // separately, unlike Gemm with a built-in bias.
-    // Two 16-bit destinations use the same scratch as the standalone
-    // FP32 accumulator tile. Preserve its reduction order on small inputs.
     if scratch > 0
         && let Some(gemm) = private(gate.input, if gate.bias.is_some() { 1 } else { 2 })
         && let Some((geo, tile)) = half_projection::Projection::transposed_product(g, gemm, scratch)
-        && width.is_multiple_of(tile)
-        && geo.rows.is_multiple_of(tile)
+        && let Some(tile) = gate_tile(geo.rows, width, tile, scratch)
     {
         gate.projection = Some(Product {
             x: gemm.inputs()[0]?,
@@ -191,6 +203,7 @@ impl Gate {
         {
             let area = tile * tile;
             let elements = 2 * area;
+
             let x = bind_value(g, builder, values, x)?;
             let weights = bind_value(g, builder, values, weights)?;
             let rows = count / width;
@@ -203,16 +216,32 @@ impl Gate {
             if let Some(b) = &b {
                 ports.push((c"bias", b));
             }
+            let full = rows.is_multiple_of(tile) && width.is_multiple_of(tile);
+            let (bounds, m, n, guard) = if full {
+                (
+                    String::new(),
+                    tile.to_string(),
+                    tile.to_string(),
+                    String::new(),
+                )
+            } else {
+                (
+                    format!("\n  int rows = args.x.Channels() / {};", k / 2),
+                    format!("min({tile}, rows - row0)"),
+                    format!("min({tile}, {width} - col0)"),
+                    format!("\n    if (row >= rows || column >= {width}) continue;"),
+                )
+            };
             let source = format!(
                 r#"
 MAIN_FUNCTION($0) {{
   device {elem}* x = reinterpret_cast<device {elem}*>(args.x.GetHandle());
   device {elem}* w = reinterpret_cast<device {elem}*>(args.weights.GetHandle());
-  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());
+  device {elem}* y = reinterpret_cast<device {elem}*>(args.output.GetHandle());{bounds}
   int row0 = ucl::GetGroupId<1>() * {tile};
   int col0 = ucl::GetGroupId<2>() * {tile};
   auto lhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-      x + row0 * {k}, dextents<int32_t, 2>({k}, {tile}));
+      x + row0 * {k}, dextents<int32_t, 2>({k}, {m}));
   mpp::tensor_ops::matmul2d<
       mpp::tensor_ops::matmul2d_descriptor({tile}, {tile}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
       execution_simdgroups<4>> mm;
@@ -222,7 +251,7 @@ MAIN_FUNCTION($0) {{
   #pragma unroll
   for (int side = 0; side < 2; ++side) {{
     auto rhs = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
-        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, {tile}));
+        w + (col0 + (side == 0 ? {offset} : {other})) * {k}, dextents<int32_t, 2>({k}, {n}));
     auto dst = tensor<threadgroup {elem}, dextents<int32_t, 2>, tensor_inline>(
         tile + side * {area}, dextents<int32_t, 2>({tile}, {tile}));
     mm.run(lhs, rhs, dst);
@@ -230,7 +259,7 @@ MAIN_FUNCTION($0) {{
   ucl::SyncThreads<WorkGroup, Local>();
   for (int i = ucl::GetLocalId<0>() * 4; i < {area}; i += 128 * 4) {{
     int row = row0 + i / {tile};
-    int column = col0 + i % {tile};
+    int column = col0 + i % {tile};{guard}
     {elem}4 packed;
     #pragma unroll
     for (int d = 0; d < 4; ++d) {{
@@ -247,15 +276,15 @@ MAIN_FUNCTION($0) {{
 "#,
                 other = width - offset
             );
-            // SAFETY: complete tiles on both halves, validated Gemm
-            // dimensions and packed lengths. Each complete tile row is
-            // a multiple of four. Packed stores only require word alignment.
+            // SAFETY: clamp each input tensor to its own half and skip
+            // inactive lanes after the barrier. Tiled Gemm requires N=2*width
+            // divisible by eight, so every live four-element store fits.
             let result = unsafe {
                 builder.shader(
                     &source,
                     &ports,
                     &[(c"output", target)],
-                    Some([128, (rows / tile) as u32, (width / tile) as u32]),
+                    Some([128, rows.div_ceil(tile) as u32, width.div_ceil(tile) as u32]),
                     Some([128, 1, 1]),
                 )
             }?;

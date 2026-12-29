@@ -529,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn projected_gate_only_absorbs_private_complete_tiles() {
+    fn projected_gate_requires_private_products_and_packed_strides() {
         for (name, biased) in [("GeGLU", true), ("SwiGLU", false)] {
             let skipped = |g: &Graph, scratch| {
                 let mut skip = std::collections::HashSet::new();
@@ -546,11 +546,30 @@ mod tests {
             let (small, _, _) = projected_gate(name, DataType::Float16, [32, 72, 96], biased, true);
             assert_eq!(skipped(&small, 4096), base + 1);
             assert_eq!(skipped(&small, 4095), base);
+            let (edge, _, _) =
+                projected_gate(name, DataType::Float16, [100, 128, 128], biased, true);
+            assert_eq!(skipped(&edge, 16383), base);
+            assert_eq!(skipped(&edge, 16384), base + 1);
             g.add_output(projection.outputs()[0]);
             assert_eq!(skipped(&g, 16384), base);
-            let (tail, _, _) =
-                projected_gate(name, DataType::Float16, [129, 128, 64], biased, false);
-            assert_eq!(skipped(&tail, 16384), base);
+            for (dims, fused) in [
+                ([129, 128, 64], true),
+                ([100, 128, 128], true),
+                ([129, 136, 68], true),
+                ([17, 72, 28], false),
+                ([49, 128, 128], false),
+                ([81, 128, 128], false),
+                ([3, 128, 64], false),
+                ([128, 127, 64], false),
+                ([128, 128, 66], false),
+            ] {
+                let (tail, _, _) = projected_gate(name, DataType::Float16, dims, biased, false);
+                assert_eq!(
+                    skipped(&tail, 16384),
+                    base + usize::from(fused),
+                    "{name} {dims:?}"
+                );
+            }
         }
     }
 
@@ -578,6 +597,10 @@ mod tests {
                 ("GeGLU", true, false, [192, 136, 192]),
                 ("SwiGLU", true, false, [128, 128, 192]),
                 ("GeGLU", true, false, [32, 72, 96]),
+                ("GeGLU", true, true, [100, 128, 128]),
+                ("SwiGLU", true, false, [129, 136, 68]),
+                ("GeGLU", false, false, [161, 136, 156]),
+                ("SwiGLU", false, true, [128, 128, 124]),
             ] {
                 let [rows, k, width] = dims;
                 let x = data(rows * k, 43);
