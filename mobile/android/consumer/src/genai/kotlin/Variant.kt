@@ -33,7 +33,26 @@ fun checkVariant(context: Context) {
                 for (managed in listOf(false, true)) {
                     val input = if (managed) "user hello assistant" else "a"
                     val file = File(dir, if (managed) "generation.nxrtpackage" else "tiny-llm")
-                    GenerationModel.load(file).use { model ->
+                    val held = CompletableDeferred<GenerationModel>()
+                    val scoped = launch {
+                        GenerationModel.withModel(file) { model ->
+                            model.generate(input, 3).collect {
+                                held.complete(model)
+                                awaitCancellation()
+                            }
+                        }
+                    }
+                    val cancelledModel = held.await()
+                    scoped.cancelAndJoin()
+                    cancelledModel.awaitClosed()
+                    check(runCatching { cancelledModel.generate(input).toList() }.exceptionOrNull() is IllegalStateException)
+                    val failure = runCatching {
+                        GenerationModel.withModel(file) { model ->
+                            model.generate(input, 3).collect { error("scoped failure") }
+                        }
+                    }
+                    check(failure.exceptionOrNull()?.message == "scoped failure")
+                    GenerationModel.withModel(file) { model ->
                         val flow = model.generate(input, 3)
                         val events = flow.toList()
                         if (managed) {
@@ -45,8 +64,8 @@ fun checkVariant(context: Context) {
                             check(events.last() == GenerationEvent.Finished(GenerationEvent.FinishReason.MAX_TOKENS))
                         }
                         check(flow.take(1).single() == events.first())
-                        val failure = runCatching { flow.collect { error("downstream") } }.exceptionOrNull()
-                        check(failure?.message == "downstream")
+                        val downstream = runCatching { flow.collect { error("downstream") } }.exceptionOrNull()
+                        check(downstream?.message == "downstream")
                         check(flow.toList() == events)
                         val received = CompletableDeferred<Unit>()
                         val cancelled = launch {

@@ -79,8 +79,24 @@ public final class GenerationModel: Sendable {
       guard let engine = oge_engine_load(path) else { throw failure("Loading " + path) }
       return engine
     }
-    try Task.checkCancellation()
     return model
+  }
+
+  /// Scope one or more turns to a local model. Always await native teardown
+  /// before returning the result or propagating an error, including cancellation.
+  public static func withModel<Value: Sendable>(
+    _ url: URL, isolation: isolated (any Actor)? = #isolation,
+    _ body: (GenerationModel) async throws -> Value
+  ) async throws -> Value {
+    let model = try await load(url)
+    do {
+      let value = try await body(model)
+      await model.close()
+      return value
+    } catch {
+      await model.close()
+      throw error
+    }
   }
 
   /// Cold sequence. Each iterator starts an independent turn at its first next().
@@ -167,6 +183,7 @@ public struct Generation: AsyncSequence, Sendable {
       do {
         try Task.checkCancellation()
         if !started {
+          if turn.cancelled { throw CancellationError() }
           try sequence.model.start(turn, prompt: sequence.prompt, limit: sequence.limit)
           started = true
         }

@@ -91,3 +91,37 @@ func managedArchiveCancellationAndEOS() async throws {
   #expect(output == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
   await model.close()
 }
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor
+func scopedCancellationAndFailure() async throws {
+  let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("../../../native/generation.nxrtpackage")
+  let prompt = "user hello assistant"
+  var held: GenerationModel?
+  enum ConsumerFailure: Error { case stop }
+  do {
+    try await GenerationModel.withModel(package) { model in
+      held = model
+      let sequence = model.generate(prompt)
+      let first = sequence.makeAsyncIterator()
+      _ = try await first.next()
+      let cancelled = sequence.makeAsyncIterator()
+      cancelled.cancel()
+      do {
+        _ = try await cancelled.next()
+        Issue.record("Cancelled iterator started")
+      } catch is CancellationError {}
+      let token = try await first.next()
+      #expect(token == .token(id: 5, text: ""))
+      throw ConsumerFailure.stop
+    }
+    Issue.record("Consumer error swallowed")
+  } catch ConsumerFailure.stop {}
+  let closed = try #require(held)
+  await #expect(throws: NXRTError.self) { try await collect(closed.generate(prompt)) }
+  let events = try await GenerationModel.withModel(package) { model in
+    try await collect(model.generate(prompt))
+  }
+  #expect(events.last == .finished(.eos))
+}

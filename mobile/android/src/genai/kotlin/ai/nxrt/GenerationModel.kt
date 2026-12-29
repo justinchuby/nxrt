@@ -5,9 +5,12 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
@@ -56,12 +59,28 @@ class GenerationModel private constructor() : Closeable {
             val model = GenerationModel()
             try {
                 withContext(model.dispatcher) { model.engine = generationNative.open(path) }
+                currentCoroutineContext().ensureActive()
                 return model
             } catch (error: Throwable) {
-                model.close()
+                model.closeAndWait()
                 throw error
             }
         }
+
+        /** Complete native teardown before returning a value or propagating cancellation. */
+        suspend fun <T> withModel(file: File, block: suspend (GenerationModel) -> T): T {
+            val model = load(file)
+            try {
+                return block(model)
+            } finally {
+                model.closeAndWait()
+            }
+        }
+    }
+
+    private suspend fun closeAndWait() {
+        close()
+        withContext(NonCancellable) { awaitClosed() }
     }
 
     /** Cold flow. Each collection starts a new turn and only one can run at once. */

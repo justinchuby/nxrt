@@ -104,7 +104,6 @@ public final class InvocationSession: Sendable {
         return raw
       }
     }
-    try Task.checkCancellation()
     return session
   }
 

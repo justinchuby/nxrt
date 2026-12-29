@@ -148,12 +148,13 @@ print("NXRT state handoff passed")
 import NXRTGenAI
 
 let package = file.deletingLastPathComponent().appendingPathComponent("generation.nxrtpackage")
-let decoder = try await GenerationModel.load(package)
-var events: [GenerationEvent] = []
-for try await event in decoder.generate("user hello assistant", maxNewTokens: 3) {
-  events.append(event)
+let events = try await GenerationModel.withModel(package) { decoder in
+  var result: [GenerationEvent] = []
+  for try await event in decoder.generate("user hello assistant", maxNewTokens: 3) {
+    result.append(event)
+  }
+  return result
 }
-await decoder.close()
 precondition(events == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
 print("NXRT packaged generation passed")
 #endif

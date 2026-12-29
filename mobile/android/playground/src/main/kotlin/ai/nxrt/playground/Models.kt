@@ -933,8 +933,7 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                 try {
                     val file = withContext(Dispatchers.IO) { slot.open() }
                     check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
-                    val model = GenerationModel.load(file)
-                    try {
+                    GenerationModel.withModel(file) { model ->
                         currentCoroutineContext().ensureActive()
                         status = "Generating…"
                         model.generate(prompt, maxNewTokens = 128).collect { event ->
@@ -947,9 +946,6 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                                 is GenerationEvent.Finished -> status = "Finished · ${event.reason}"
                             }
                         }
-                    } finally {
-                        model.close()
-                        withContext(NonCancellable) { model.awaitClosed() }
                     }
                     currentCoroutineContext().ensureActive()
                     timing = measured

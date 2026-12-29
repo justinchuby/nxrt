@@ -216,25 +216,27 @@ import Foundation
 import NXRTGenAI
 
 func run(_ url: URL, prompt: String) async throws {
-  let model = try await GenerationModel.load(url)
-  do {
+  try await GenerationModel.withModel(url) { model in
     for try await event in model.generate(prompt, maxNewTokens: 64) {
       switch event {
       case let .token(_, text): print(text, terminator: "")
       case let .finished(reason): print(reason)
       }
     }
-  } catch {
-    await model.close()
-    throw error
   }
-  await model.close()
 }
 ```
 
 Pass a local decoder directory or a managed `.nxrtpackage` with a default
 generation workflow, declared tokenizer and context capacity. Pass a fully
 formatted prompt. For tensor-only packages use `Session`.
+
+Keep the file available for the whole `withModel` call. Run one or more
+turns inside the closure. It runs in the caller's isolation context. The
+scope waits for native teardown on success, failure and cancellation, so
+a surrounding file lease can end when the call returns or throws. Collect
+the sequence inside the scope. A returned sequence would refer to a closed
+model. Use `GenerationModel.load` and `await model.close()` for a longer lifetime.
 
 Each iterator starts a fresh request on its first `next()`. Only one iterator
 can generate at a time per model. The native callback waits on its owner thread
