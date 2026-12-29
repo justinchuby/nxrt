@@ -106,9 +106,14 @@ class Old(Base): pass
             "misses_outside_fp16_reach": 2,
             "misses_within_fp16_reach": 1,
         }
-        log = f"inventory precision: {json.dumps(row)}\n" * 2 + "test result: FAILED.\n"
+        log = "---- tests::workflow::video::joint stdout ----\n"
+        for vector in (1, 3):
+            row.update(case="prediction", vector=vector)
+            log += f"inventory precision: {json.dumps(row)}\n"
+        log += "test result: FAILED.\n"
         self.assertEqual(audit.precision_summary("test result: ok.\n"), "")
         summary = audit.precision_summary(log)
+        self.assertIn("Failing reference vectors: 2", summary)
         self.assertIn("8/12 values failed", summary)
         self.assertIn("2 nonfinite pairs", summary)
         self.assertIn("4 failures outside FP16 tolerance", summary)

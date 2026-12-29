@@ -32,6 +32,7 @@ fn snapshot(t: &mut TensorWriter<'_>, qk: bool) {
 // aligned batch with distinct times and unnormalized queries and keys.
 #[test]
 fn native_z_image_visible_alignment_tokens() -> Result<()> {
+    let mut comparisons = References::default();
     for (batch, text_tokens, qk, dtype, reference) in [
         (
             1usize,
@@ -135,7 +136,7 @@ fn native_z_image_visible_alignment_tokens() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(&y, reference, 4e-5, format_args!("{dtype}"));
+        comparisons.compare(&y, reference, 4e-5, format_args!("{dtype}"));
         for (k, v) in [
             ("axes_lens", json!([33, 8, 8])),
             ("all_f_patch_size", json!([2])),
@@ -150,5 +151,5 @@ fn native_z_image_visible_alignment_tokens() -> Result<()> {
             assert!(build(1, 2).is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

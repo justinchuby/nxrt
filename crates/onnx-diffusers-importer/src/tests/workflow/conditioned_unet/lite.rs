@@ -88,6 +88,7 @@ fn weights(t: &mut TensorWriter<'_>, kv: usize) {
 
 #[test]
 fn compact_grouped_attention() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 32]; 2] = [
         [
             -0.123914, -0.154013, -0.139548, -0.185452, -0.187762, -0.163772, -0.119402, -0.161745,
@@ -213,7 +214,7 @@ fn compact_grouped_attention() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 4]);
-        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         for (key, value) in [
             ("num_kv_heads", json!(3)),
             ("ff_mult", json!(2)),
@@ -227,5 +228,5 @@ fn compact_grouped_attention() -> Result<()> {
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

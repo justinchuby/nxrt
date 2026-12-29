@@ -30,6 +30,7 @@ fn video_weights(t: &mut TensorWriter<'_>, channels: usize) {
 // and column scales. Fixture weights are exactly representable in BF16.
 #[test]
 fn video_with_and_without_visual_conditioning() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [&[f32]; 3] = [
         &[
             1.439754, 0.173445, -0.91318, 0.585064, 1.379838, -0.091874, -0.855671, 0.4838,
@@ -128,7 +129,7 @@ fn video_with_and_without_visual_conditioning() -> Result<()> {
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 2, 4, 2]);
         assert_eq!(expected.len(), 32 * batch);
-        assert_reference(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
         assert!(build([1., 0., 1.]).is_err());
         for (key, v) in [
             ("attention_type", json!("sparse")),
@@ -142,5 +143,5 @@ fn video_with_and_without_visual_conditioning() -> Result<()> {
             assert!(build(scales).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

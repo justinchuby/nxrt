@@ -45,6 +45,7 @@ fn weights(dir: &Path, norm: bool) {
 // visibility even though only the final prediction token is returned.
 #[test]
 fn embedding_prior_visibility_and_normalization() -> Result<()> {
+    let mut comparisons = References::default();
     let cases: [(bool, bool, [[f32; 24]; 2]); 4] = [
         (
             true,
@@ -168,7 +169,7 @@ fn embedding_prior_visibility_and_normalization() -> Result<()> {
         {
             let y = outputs.aggregate(name).unwrap();
             assert_eq!(y.shape(), &[2, 12]);
-            assert_reference(
+            comparisons.compare(
                 &y.to_vec_f32()?,
                 &expected,
                 5e-6,
@@ -183,5 +184,5 @@ fn embedding_prior_visibility_and_normalization() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(2).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

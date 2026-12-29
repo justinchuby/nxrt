@@ -1739,11 +1739,15 @@ does not measure throughput or establish full pipeline coverage. Precision
 options apply only to plugin compilation. They do not relax test tolerances.
 
 On a numerical mismatch, shared workflow comparisons print an
-`inventory precision:` JSON record for the first failing vector. The
+`inventory precision:` JSON record for each failing vector. Each record
+includes a case label (`case`) and a one-based comparison index within
+the workflow (`vector`). These comparisons defer numerical failure until
+the workflow finishes so later variants can run. Execution errors and
+structural assertions still stop the workflow immediately. The
 audit counts finite failures where the nearest finite FP16 value would
 pass the original assertion separately from those where even that value
 would fail. Nonfinite pairs are counted separately. This is a diagnostic
 for an FP16 output boundary. Intermediate operations can accumulate
 error and subsequent FP32 operations can produce values between FP16
-numbers. These counts describe only the sampled vectors. They neither
+numbers. These counts describe only the reported failing vectors. They neither
 identify a faulty operator nor change the pass criteria or exit status.

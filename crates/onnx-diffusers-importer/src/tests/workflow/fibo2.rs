@@ -28,6 +28,7 @@ fn snapshot(t: &mut TensorWriter<'_>) {
 // active queries) and a context plane half as wide as the target.
 #[test]
 fn native_fibo2_resampling_and_editing() -> Result<()> {
+    let mut comparisons = References::default();
     for (batch, dtype, reference) in [
         (
             1usize,
@@ -140,7 +141,7 @@ fn native_fibo2_resampling_and_editing() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(&y, reference, 4e-5, format_args!("{dtype}"));
+        comparisons.compare(&y, reference, 4e-5, format_args!("{dtype}"));
         assert!(build(&[[0, 1]]).is_err());
         for (k, v) in [
             ("axes_lens", json!([4, 8, 8])),
@@ -155,5 +156,5 @@ fn native_fibo2_resampling_and_editing() -> Result<()> {
             assert!(build(contexts).is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

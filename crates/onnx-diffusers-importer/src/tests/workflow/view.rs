@@ -28,6 +28,7 @@ fn shared(t: &mut TensorWriter<'_>, time: usize, coords: usize) {
 }
 #[test]
 fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 eval, identical two-layer state dict, rectangular grid.
     for (v4, masked, reference) in [
         (
@@ -126,7 +127,7 @@ fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Res
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(
+        comparisons.compare(
             &y,
             &reference,
             4e-5,
@@ -151,7 +152,7 @@ fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Res
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 fn request(masked: bool) -> Result<PipelineGenerateRequest> {
@@ -182,6 +183,7 @@ fn request(masked: bool) -> Result<PipelineGenerateRequest> {
 
 #[test]
 fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 CPU, GLM-Image conditional, unconditional and mixed.
     for (masked, cases) in [
         (
@@ -302,7 +304,7 @@ fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            assert_reference(&y, &reference, 4e-5, format_args!("drop={drop:?}"));
+            comparisons.compare(&y, &reference, 4e-5, format_args!("drop={drop:?}"));
         }
         for (key, v) in [
             ("prior_vq_quantizer_codebook_size", json!(0)),
@@ -316,5 +318,5 @@ fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

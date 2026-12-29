@@ -164,12 +164,18 @@ fn video_cases(references: [&[f32]; 2]) -> impl Iterator<Item = (usize, &[f32], 
         })
 }
 
-fn check_video_prediction(actual: &[f32], expected: &[f32], compute: VideoCompute, case: usize) {
+fn check_video_prediction(
+    comparisons: &mut References,
+    actual: &[f32],
+    expected: &[f32],
+    compute: VideoCompute,
+    case: usize,
+) {
     assert_eq!(actual.len(), expected.len());
     let mut error = 0.;
     let mut energy = 0.;
     if matches!(compute, VideoCompute::Float32) {
-        assert_reference(actual, expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(actual, expected, 5e-5, format_args!("{case}"));
     }
     for (a, e) in actual.iter().zip(expected) {
         error += (a - e).powi(2);
@@ -688,6 +694,7 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
 
 #[test]
 fn motion_prediction() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [&[f32]; 2] = [
         &[
             -0.017186, -0.103325, -0.30702, -0.635396, -0.790065, -1.041407, -0.985695, -0.91413,
@@ -765,7 +772,7 @@ fn motion_prediction() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 3, 2, 4]);
-        check_video_prediction(&y.to_vec_f32()?, expected, compute, case);
+        check_video_prediction(&mut comparisons, &y.to_vec_f32()?, expected, compute, case);
         assert!(build(6).is_err());
         for (key, value) in [
             ("motion_num_attention_heads", 3),
@@ -778,11 +785,12 @@ fn motion_prediction() -> Result<()> {
             assert!(build(3).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 #[test]
 fn spatio_temporal_prediction() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [&[f32]; 2] = [
         &[
             -0.151975, -0.224028, -0.212574, -0.31978, -0.788849, -0.980384, -0.85298, -0.577334,
@@ -892,7 +900,7 @@ fn spatio_temporal_prediction() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 3, 2, 2, 4]);
-        check_video_prediction(&y.to_vec_f32()?, expected, compute, case);
+        check_video_prediction(&mut comparisons, &y.to_vec_f32()?, expected, compute, case);
         for (key, value) in [
             ("addition_time_embed_dim", 5),
             ("projection_class_embeddings_input_dim", 16),
@@ -905,11 +913,12 @@ fn spatio_temporal_prediction() -> Result<()> {
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 #[test]
 fn independent_audio_contexts() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [&[f32]; 2] = [
         // The pipeline normally masks only the second stream.
         &[
@@ -1031,7 +1040,7 @@ fn independent_audio_contexts() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 2, 4]);
-        assert_reference(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
         for dims in [
             json!([[null, 6, 8], [null, 7, 8]]),
             json!([[null, 6], [null, 6]]),
@@ -1043,7 +1052,7 @@ fn independent_audio_contexts() -> Result<()> {
             assert!(build().is_err());
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 mod cascade;
 mod kandinsky3;

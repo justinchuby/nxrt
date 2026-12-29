@@ -127,7 +127,7 @@ def workflow_tests(classes: dict) -> list[str]:
 
 
 def precision_summary(log: str) -> str:
-    # Each strict comparison aborts on its first failing vector. These counts
+    # Only failing comparisons emit records. These counts
     # describe that sample only, never all values in the registered models.
     reports = [
         json.loads(row)
@@ -141,7 +141,7 @@ def precision_summary(log: str) -> str:
     unreachable = sum(row["misses_outside_fp16_reach"] for row in reports)
     reachable = sum(row["misses_within_fp16_reach"] for row in reports)
     return (
-        f"First failing vectors: {len(reports)}, {failures}/{total} values failed, "
+        f"Failing reference vectors: {len(reports)}, {failures}/{total} values failed, "
         f"{nonfinite} nonfinite pairs. Across finite pairs: {unreachable} failures "
         f"outside FP16 tolerance, {reachable} failures where nearest FP16 passes."
     )

@@ -77,6 +77,7 @@ fn weights(t: &mut TensorWriter<'_>, case: usize) {
 // selects action domain 1 and pads an odd-width video.
 #[test]
 fn causal_text_and_joint_generation() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [&[f32]; 9] = [
         &[
             -0.221611, -0.041088, -0.204776, -0.041865, -0.333443, -0.22821, -0.361123, -0.204405,
@@ -220,7 +221,7 @@ fn causal_text_and_joint_generation() -> Result<()> {
             let expected = references[[0, 1, 3, 6][case] + j];
             let actual = y.to_vec_f32()?;
             assert_eq!(actual.len(), expected.len());
-            assert_reference(&actual, expected, 5e-5, format_args!("{case} {key}"));
+            comparisons.compare(&actual, expected, 5e-5, format_args!("{case} {key}"));
         }
         assert!(build(false, None).is_ok());
         assert!(build(sound, Some(3)).is_err());
@@ -239,5 +240,5 @@ fn causal_text_and_joint_generation() -> Result<()> {
             );
         }
     }
-    Ok(())
+    comparisons.finish()
 }

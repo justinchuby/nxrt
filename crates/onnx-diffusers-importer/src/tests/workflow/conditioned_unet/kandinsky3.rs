@@ -74,6 +74,7 @@ fn weights(t: &mut TensorWriter<'_>) {
 
 #[test]
 fn pooled_condition_and_paired_sampling() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 128]; 2] = [
         [
             -0.130308, -0.003865, -0.008959, -0.000339, -0.024489, -0.040401, -0.069069, -0.122933,
@@ -176,7 +177,7 @@ fn pooled_condition_and_paired_sampling() -> Result<()> {
         let output = engine.run_pipeline_outputs(req)?;
         let y = output.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 8, 8]);
-        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(7).is_err());
         for (key, value) in [
             ("groups", 3),
@@ -190,5 +191,5 @@ fn pooled_condition_and_paired_sampling() -> Result<()> {
             assert!(build(8).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

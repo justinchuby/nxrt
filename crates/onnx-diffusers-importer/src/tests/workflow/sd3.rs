@@ -97,6 +97,7 @@ pub(super) fn snapshot_dims(
 // crops in both orientations. SD3.5 adds RMS Q/K and a parallel image path.
 #[test]
 fn native_sd3_rectangular_positions_and_dual_attention() -> Result<()> {
+    let mut comparisons = References::default();
     for (dual, h, reference) in [
         (
             false,
@@ -208,7 +209,7 @@ fn native_sd3_rectangular_positions_and_dual_attention() -> Result<()> {
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
-            assert_reference(
+            comparisons.compare(
                 &y,
                 &reference,
                 2e-5,
@@ -230,5 +231,5 @@ fn native_sd3_rectangular_positions_and_dual_attention() -> Result<()> {
             }
         }
     }
-    Ok(())
+    comparisons.finish()
 }

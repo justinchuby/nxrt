@@ -56,6 +56,7 @@ fn profile(case: usize) -> JoyImage {
 }
 #[test]
 fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 FP32 eval, two layers, identical weights for both variants.
     for (case, reference) in [
         [
@@ -189,7 +190,7 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
             let y = y.to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
             let end = if change == 1 { 44 } else { y.len() };
-            assert_reference(
+            comparisons.compare(
                 &y[..end],
                 &reference[..end],
                 4e-5,
@@ -252,5 +253,5 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
             assert!(build(profile(case)).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -55,6 +55,7 @@ fn weights(dir: &Path, v46: bool) {
 // and pads the modality inputs. Compare all rows, including conditioning.
 #[test]
 fn compact_ideogram_generation_and_edit() -> Result<()> {
+    let mut comparisons = References::default();
     let expected: [&[f32]; 3] = [
         &[
             -0.9238715, 1.8638086, 0.4348359, -1.9027863, -0.9791729, 1.7813065, 0.721316,
@@ -154,7 +155,7 @@ fn compact_ideogram_generation_and_edit() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, l, 4]);
-        assert_reference(&y.to_vec_f32()?, reference, 5e-5, format_args!("{index}"));
+        comparisons.compare(&y.to_vec_f32()?, reference, 5e-5, format_args!("{index}"));
         if v46 {
             cfg["ref_in_channels"] = json!(7);
             write(root.path(), "transformer/config.json", cfg.clone());
@@ -165,5 +166,5 @@ fn compact_ideogram_generation_and_edit() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(4).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

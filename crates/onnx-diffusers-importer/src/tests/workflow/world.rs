@@ -38,6 +38,7 @@ fn world_video_single_frame_has_no_future_update() -> Result<()> {
     )
 }
 fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2]) -> Result<()> {
+    let mut comparisons = References::default();
     let root = tempdir()?;
     let dir = root.path().join("transformer");
     let cfg = json!({"_class_name":"SanaWMTransformer3DModel","in_channels":2,"num_layers":2,"hidden_size":16,"num_attention_heads":4,"linear_head_dim":8,"softmax_every_n":2,"caption_channels":10,"mlp_ratio":2.0,"chunk_plucker_channels":4,"chunk_plucker_post_attn_blocks":1,"conv_kernel_size":3,"patch_size":[1,1,1],"ffn_type":"GLUMBConvTemp","t_kernel_size":3,"k_conv_only":true,"pos_embed_type":"wan_rope","qk_norm":true,"cross_norm":true,"y_norm":true,"cam_attn_compress":1,"use_chunk_plucker_post_attn":true,"mlp_acts":["silu","silu",null],"use_pe":true,"learn_sigma":false,"pred_sigma":false});
@@ -194,7 +195,7 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(&y, reference, 5e-5, format_args!("prediction"));
+        comparisons.compare(&y, reference, 5e-5, format_args!("prediction"));
     }
     for (key, v) in [
         ("conv_kernel_size", json!(2)),
@@ -209,5 +210,5 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
         write(&dir, "config.json", changed);
         assert!(build().is_err(), "{key}");
     }
-    Ok(())
+    comparisons.finish()
 }

@@ -63,6 +63,7 @@ fn weights(dir: &Path, kv: usize, mixed: bool) {
 // Alternate softmax routing with a dense first block and sigmoid routing.
 #[test]
 fn expert_choice_across_batches_and_attention_groups() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 36]; 4] = [
         [
             -0.443867, 0.448423, 1.867608, -0.905044, 0.20191, 2.436342, -1.145519, 0.104319,
@@ -144,7 +145,7 @@ fn expert_choice_across_batches_and_attention_groups() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[2, 6, 3]);
-        assert_reference(
+        comparisons.compare(
             &y.to_vec_f32()?,
             &expected,
             5e-5,
@@ -164,5 +165,5 @@ fn expert_choice_across_batches_and_attention_groups() -> Result<()> {
             cfg[key] = old;
         }
     }
-    Ok(())
+    comparisons.finish()
 }

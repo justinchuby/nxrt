@@ -9,7 +9,7 @@ use nxrt_engine::{
 };
 use nxrt_model_io::Value as Tensor;
 use nxrt_model_io::{ModelFormat, WeightExport, WorkflowPackage};
-use precision::{assert_reference, check_reference};
+use precision::References;
 use std::sync::Arc;
 
 fn data(n: usize) -> Vec<f32> {
@@ -172,6 +172,7 @@ fn checkpoint_precision_text_to_pixels() -> Result<()> {
 
 #[test]
 fn native_token_pipeline() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0.35.2 DDIM eta=0 and Transformers 4.56.2 CLIPTextModel,
     // identical synthetic parameters and noise, two DDIM steps or five PNDM steps with six evaluations.
     let references: [[f32; 180]; 4] = [
@@ -406,7 +407,7 @@ fn native_token_pipeline() -> Result<()> {
         assert_eq!(actual.len(), trace.len());
         for (index, (row, target)) in actual.iter().zip(trace).enumerate() {
             assert_eq!(row.len(), target.len());
-            check_reference(
+            comparisons.check(
                 row,
                 target,
                 |v, reference| (v - reference).abs() <= 2e-5 + 2e-5 * reference.abs(),
@@ -416,15 +417,16 @@ fn native_token_pipeline() -> Result<()> {
         let image = outputs.aggregate("image").unwrap();
         assert_eq!(image.shape(), [1, 3, 6, 10]);
         assert_eq!(engine.native_component_run_count(), Some(count));
-        assert!(image.to_vec_f32()?.iter().all(|v| (0.0..=1.).contains(v)));
-        for (j, (a, b)) in image.to_vec_f32()?.into_iter().zip(expected).enumerate() {
-            assert!(
-                (a - b).abs() < 2e-5,
-                "guided={guided} pixel {j}: {a} vs {b}"
-            );
-        }
+        let pixels = image.to_vec_f32()?;
+        assert!(pixels.iter().all(|v| (0.0..=1.).contains(v)));
+        comparisons.compare(
+            &pixels,
+            &expected,
+            2e-5,
+            format_args!("steps={steps}, xl={xl}, guided={guided}, pixels"),
+        );
     }
-    Ok(())
+    comparisons.finish()
 }
 
 #[test]
@@ -819,6 +821,7 @@ fn flow_distilled_guidance_follows_checkpoint_and_program() -> Result<()> {
 
 #[test]
 fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
+    let mut comparisons = References::default();
     let root = flow_snapshot()?;
     let path = root.path();
     let build = || {
@@ -886,7 +889,7 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
                 );
                 continue;
             }
-            assert_reference(
+            comparisons.compare(
                 &image.to_vec_f32()?,
                 &expected,
                 2e-5,
@@ -894,7 +897,7 @@ fn native_flow_pipeline_matches_two_step_diffusers() -> Result<()> {
             );
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 fn expose_noise(bundle: &mut WorkflowPackage<'_>) {
@@ -2337,6 +2340,7 @@ fn pixel_ddim_reuses_rectangular_batches_and_checks_both_noise_paths() -> Result
 
 #[test]
 fn native_pixel_ddim_matches_three_steps() -> Result<()> {
+    let mut comparisons = References::default();
     let root = unet::pixel_checkpoint();
     let build = |max_pixels| {
         let mut o = media_options(NoiseInput::Supplied, 1, 3);
@@ -2369,18 +2373,19 @@ fn native_pixel_ddim_matches_three_steps() -> Result<()> {
         0.4039049, 0.4379884, 0.4487959, 0.489456, 0.5170358, 0.5760858, 0.5997909, 0.6239861,
     ];
     assert_eq!(pixels.len(), expected.len());
-    assert_reference(&pixels, &expected, 2e-5, format_args!("pixel"));
+    comparisons.compare(&pixels, &expected, 2e-5, format_args!("pixel"));
     let mut cfg: Value = read_json(&root.path().join("unet/config.json"), Limits::default())?;
     cfg["attention_head_dim"] = json!(3);
     write(root.path(), "unet/config.json", cfg);
     assert!(format!("{:#}", build(16).err().unwrap()).contains("head"));
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f0, time and position IDs follow each pipeline convention.
 // Every parameter and each input tensor starts its own flow::weights sequence.
 #[test]
 fn native_packed_predictions_match_diffusers() -> Result<()> {
+    let mut comparisons = References::default();
     let expected: [[f32; 64]; 4] = [
         [
             0.5895895, -0.121873, -0.8312371, -0.4355498, -0.5506154, 0.5714911, 0.6968478,
@@ -2483,9 +2488,9 @@ fn native_packed_predictions_match_diffusers() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), reference.len());
-        assert_reference(&actual, &reference, 2e-5, format_args!("prediction"));
+        comparisons.compare(&actual, &reference, 2e-5, format_args!("prediction"));
     }
-    Ok(())
+    comparisons.finish()
 }
 mod audio;
 mod patch;

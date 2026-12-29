@@ -68,6 +68,7 @@ fn checkpoint() -> TempDir {
 // attends globally. Distinct second timestep weights exercise the t-r branch.
 #[test]
 fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
+    let mut comparisons = References::default();
     let root = checkpoint();
     let dir = root.path().join("transformer");
     let build = || {
@@ -143,7 +144,7 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
-        assert_reference(&actual, expected, 2e-5, format_args!("length {n}"));
+        comparisons.compare(&actual, expected, 2e-5, format_args!("length {n}"));
     }
     let cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
     for (key, bad) in [
@@ -157,5 +158,5 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
         write(&dir, "config.json", changed);
         assert!(build().is_err(), "{key}");
     }
-    Ok(())
+    comparisons.finish()
 }

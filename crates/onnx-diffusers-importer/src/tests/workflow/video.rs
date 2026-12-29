@@ -224,6 +224,7 @@ fn checkpoint(model: VideoDenoiser, depth: usize, image: bool, gain: Option<usiz
 // SkyReels uses single-frame patches and causal groups of two frames.
 #[test]
 fn native_video_patch_order_and_frame_visibility() -> Result<()> {
+    let mut comparisons = References::default();
     for (sky, expected) in [
         (
             false,
@@ -312,7 +313,7 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
         let mut x = values(128);
         let y = predict(&x)?;
         assert_eq!(y.len(), expected.len());
-        assert_reference(&y, &expected, 2e-5, format_args!("sky {sky}"));
+        comparisons.compare(&y, &expected, 2e-5, format_args!("sky {sky}"));
         for c in x.chunks_exact_mut(64) {
             for v in &mut c[32..] {
                 *v += 1.;
@@ -327,7 +328,12 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
         if sky {
             assert_eq!(delta, 0.);
         } else {
-            assert!((delta - 0.1229).abs() < 1e-4);
+            comparisons.compare(
+                &[delta],
+                &[0.1229],
+                1e-4,
+                format_args!("frame visibility delta"),
+            );
         }
         assert_ne!(&y[32..], &changed[32..]);
         assert!(build([3, 4, 4]).is_err());
@@ -345,7 +351,7 @@ fn native_video_patch_order_and_frame_visibility() -> Result<()> {
             assert!(build([4, 4, 4]).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 fn request(x: &[f32]) -> Result<PipelineGenerateRequest> {
@@ -365,6 +371,7 @@ fn request(x: &[f32]) -> Result<PipelineGenerateRequest> {
 // zero and two, while control weights and scales are indexed zero and one.
 #[test]
 fn native_sparse_video_control_matches_reference_and_zero_scale_wan() -> Result<()> {
+    let mut comparisons = References::default();
     let extent = [4; 3];
     let import = |root: &TempDir, model: VideoDenoiser| {
         model.import(
@@ -472,7 +479,7 @@ fn native_sparse_video_control_matches_reference_and_zero_scale_wan() -> Result<
         for (scales, expected) in [[0.6, -0.3], [-0.3, 0.6]].iter().zip(reference) {
             let actual = predict(scales)?;
             assert_eq!(actual.len(), expected.len());
-            assert_reference(
+            comparisons.compare(
                 &actual,
                 &expected,
                 2e-5,
@@ -498,13 +505,14 @@ fn native_sparse_video_control_matches_reference_and_zero_scale_wan() -> Result<
             assert!(import(&root, model).is_err(), "{field}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f0 CPU, paired Wan positions, grouped SkyReels and
 // ChronoEdit with two temporal spans plus a consecutive three-frame clip.
 #[test]
 fn native_image_attention_and_edit_positions() -> Result<()> {
+    let mut comparisons = References::default();
     for (model, span, reference, delta) in [
         (
             VideoDenoiser::ChronoEdit { extent: [2, 2, 4] },
@@ -615,18 +623,23 @@ fn native_image_attention_and_edit_positions() -> Result<()> {
         };
         let y = predict(1.)?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(
+        comparisons.compare(
             &y,
             reference,
             2e-5,
-            format_args!("span {span}, frames {frames},"),
+            format_args!("span {span}, frames {frames}"),
         );
         let diff = y
             .iter()
             .zip(predict(-1.)?)
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
-        assert!((diff - delta).abs() < 2e-5, "image delta {diff} vs {delta}");
+        comparisons.compare(
+            &[diff],
+            &[delta],
+            2e-5,
+            format_args!("span {span}, frames {frames}, image delta"),
+        );
         for (k, v) in [
             ("added_kv_proj_dim", json!(12)),
             ("pos_embed_seq_len", json!(5)),
@@ -639,11 +652,12 @@ fn native_image_attention_and_edit_positions() -> Result<()> {
             assert!(build().is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 #[test]
 fn anyflow_dual_timesteps_and_compressed_chunk_visibility() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03 CPU. The final case prefills [1,2] then predicts [1] using its KV cache.
     let references: [&[f32]; 4] = [
         &[
@@ -762,7 +776,7 @@ fn anyflow_dual_timesteps_and_compressed_chunk_visibility() -> Result<()> {
             );
             let y = y.to_vec_f32()?;
             let end = if change == 1 { 8 * width } else { y.len() };
-            assert_reference(
+            comparisons.compare(
                 &y[..end],
                 &expected[..end],
                 4e-5,
@@ -782,13 +796,14 @@ fn anyflow_dual_timesteps_and_compressed_chunk_visibility() -> Result<()> {
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f03 CPU, two blocks. The per-head case uses the same
 // time and full cross-attention for history and current rows.
 #[test]
 fn helios_multiscale_history_and_key_amplification() -> Result<()> {
+    let mut comparisons = References::default();
     for (gain, expected) in [
         (
             None,
@@ -890,7 +905,7 @@ fn helios_multiscale_history_and_key_amplification() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 1, 2, 4, 4]);
-        assert_reference(
+        comparisons.compare(
             &y.to_vec_f32()?,
             &expected,
             5e-5,
@@ -909,5 +924,5 @@ fn helios_multiscale_history_and_key_amplification() -> Result<()> {
             assert!(build(model).is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

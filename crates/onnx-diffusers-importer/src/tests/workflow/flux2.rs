@@ -3,6 +3,7 @@ use super::*;
 // Diffusers 0fe91f0 CPU, T/H/W/L Cartesian coordinates, two blocks of each kind.
 #[test]
 fn native_flux2_shared_modulation_and_packed_gate() -> Result<()> {
+    let mut comparisons = References::default();
     for (guided, dtype, reference) in [
         (
             false,
@@ -138,7 +139,7 @@ fn native_flux2_shared_modulation_and_packed_gate() -> Result<()> {
             .unwrap()
             .to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
-        assert_reference(&y, &reference, 3e-5, format_args!("{dtype}"));
+        comparisons.compare(&y, &reference, 3e-5, format_args!("{dtype}"));
         for (k, v) in [
             ("axes_dims_rope", json!([2, 4, 3, 1])),
             ("mlp_ratio", json!(2)),
@@ -152,5 +153,5 @@ fn native_flux2_shared_modulation_and_packed_gate() -> Result<()> {
             assert!(build().is_err(), "{k}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }

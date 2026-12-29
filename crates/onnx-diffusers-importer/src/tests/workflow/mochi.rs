@@ -41,6 +41,7 @@ fn weights(t: &mut TensorWriter<'_>) {
 // including left padding, interior gaps and a completely empty caption.
 #[test]
 fn learned_per_head_phases_and_masked_caption_packing() -> Result<()> {
+    let mut comparisons = References::default();
     let references: [[f32; 192]; 2] = [
         [
             -0.127522, -0.853645, -0.141469, -0.843537, -0.001506, -0.978532, 0.26034, 0.314362,
@@ -163,7 +164,7 @@ fn learned_per_head_phases_and_masked_caption_packing() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), &[2, 2, 2, 4, 6]);
-        assert_reference(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
+        comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
     }
     for (key, v) in [
         ("max_sequence_length", json!(3)),
@@ -176,5 +177,5 @@ fn learned_per_head_phases_and_masked_caption_packing() -> Result<()> {
         write(&dir, "config.json", bad);
         assert!(build().is_err(), "{key}");
     }
-    Ok(())
+    comparisons.finish()
 }

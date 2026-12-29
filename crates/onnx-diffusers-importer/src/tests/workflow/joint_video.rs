@@ -182,6 +182,7 @@ fn weights(dir: &Path, kind: Fixture) {
 }
 #[test]
 fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
+    let mut comparisons = References::default();
     let references = [
         [
             -0.207058, -0.583094, -0.14605, -1.039039, -0.643467, -0.414307, -0.552617, -0.531213,
@@ -348,7 +349,7 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
             let result = engine.run_pipeline_outputs(req)?;
             let y = result.aggregate("noise_pred").unwrap();
             assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
-            assert_reference(
+            comparisons.compare(
                 &y.to_vec_f32()?,
                 &references[case],
                 5e-5,
@@ -366,13 +367,14 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build([2, 4, 4]).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f03 CPU. Unequal patch axes catch incorrect channel and
 // time interleaving. Guidance follows the reference-time average.
 #[test]
 fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
+    let mut comparisons = References::default();
     let expected: [&[f32]; 2] = [
         &[
             -0.342967, -0.572235, -0.172873, -0.304199, -0.136652, -1.079312, -0.23509, -0.273053,
@@ -458,7 +460,7 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), shape.as_slice());
-        assert_reference(
+        comparisons.compare(
             &y.to_vec_f32()?,
             reference,
             5e-5,
@@ -472,13 +474,14 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(extent, tokens).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }
 
 // Diffusers 0fe91f03 CPU. Test both cross-attention switches independently,
 // including a decoder restart from the original patches.
 #[test]
 fn motif_video_text_attention_and_decoder() -> Result<()> {
+    let mut comparisons = References::default();
     for (vision, dual, single, decoder, reference) in [
         (
             false,
@@ -663,7 +666,7 @@ fn motif_video_text_attention_and_decoder() -> Result<()> {
         let result = engine.run_pipeline_outputs(req)?;
         let y = result.aggregate("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
-        assert_reference(
+        comparisons.compare(
             &y.to_vec_f32()?,
             &reference,
             5e-5,
@@ -673,5 +676,5 @@ fn motif_video_text_attention_and_decoder() -> Result<()> {
         write(root.path(), "transformer/config.json", cfg);
         assert!(build(vision.then_some(2)).is_err());
     }
-    Ok(())
+    comparisons.finish()
 }

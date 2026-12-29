@@ -97,6 +97,7 @@ fn data_for(key: &str, n: usize) -> Vec<f32> {
 }
 #[test]
 fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
+    let mut comparisons = References::default();
     // Diffusers 0fe91f03, two decoder blocks. Perturb only video then only audio.
     let predictions: [&[f32]; 9] = [
         &[
@@ -237,7 +238,7 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
                 let y = result.aggregate(key).unwrap().to_vec_f32()?;
                 let reference = predictions[start + j];
                 assert_eq!(y.len(), reference.len());
-                assert_reference(
+                comparisons.compare(
                     &y,
                     reference,
                     5e-5,
@@ -256,7 +257,7 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
             assert!(build().is_err(), "{key}");
         }
     }
-    Ok(())
+    comparisons.finish()
 }
 
 mod sr;
