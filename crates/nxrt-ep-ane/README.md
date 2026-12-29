@@ -59,6 +59,12 @@ path returns an error without staging MIL files, compiling or purging.
 The caller can choose to prepare again with the default policy. An OS
 update, eviction or changed specialization can invalidate a warmup.
 
+For symbolic inputs, warm each concrete shape you plan to serve.
+The plugin checks the cache on first execution of each specialization,
+when both the dimensions and immutable weights are available. Session
+creation and output shape resolution alone cannot establish a cache hit.
+A miss leaves the specialization retryable after a separate warmup.
+
 The plugin still lowers the source graph to MIL, supplies its constants to
 macOS and binds new IOSurfaces. The system owns the compiled program cache.
 Keep feedback in explicit ports and bind each request's current state.

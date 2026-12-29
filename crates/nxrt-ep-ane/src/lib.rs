@@ -180,11 +180,9 @@ impl ExecutionProvider for AneExecutionProvider {
     fn borrow_partition_initializers(&self, g: &Graph) -> bool {
         self.allow_fp16_compute
             && !g.outputs().is_empty()
-            && g.inputs().iter().all(|&v| {
-                g.value(v)
-                    .tensor_shape()
-                    .is_some_and(|s| !self.require_cached_model || nxrt_ir::is_fully_static(s))
-            })
+            && g.inputs()
+                .iter()
+                .all(|&v| g.value(v).tensor_shape().is_some())
             && (g
                 .outputs()
                 .iter()
@@ -208,11 +206,7 @@ impl ExecutionProvider for AneExecutionProvider {
         let g = &*current_opset(g)?;
         if self.borrow_partition_initializers(g) && dynamic::needed(g) {
             self.partition_plan(g, weights, false)?;
-            return Ok(Some(Box::new(dynamic::Dynamic::new(
-                g,
-                weights,
-                self.normalization,
-            ))));
+            return Ok(Some(Box::new(dynamic::Dynamic::new(g, weights, self))));
         }
         let (plan, dtype) = self.partition_plan(g, weights, true)?;
         Ok(Some(Box::new(compile(

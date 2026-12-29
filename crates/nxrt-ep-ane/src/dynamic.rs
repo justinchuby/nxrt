@@ -171,6 +171,7 @@ struct Entry {
 
 pub(super) struct Dynamic {
     normalization: specialize::Normalization,
+    require_cached_model: bool,
     source: Graph,
     weights: Vec<usize>,
     constants: Vec<bool>,
@@ -181,10 +182,11 @@ impl Dynamic {
     pub(super) fn new(
         graph: &Graph,
         weights: &PartitionWeights<'_>,
-        normalization: specialize::Normalization,
+        provider: &AneExecutionProvider,
     ) -> Self {
         Self {
-            normalization,
+            normalization: provider.normalization,
+            require_cached_model: provider.require_cached_model,
             source: graph.clone(),
             weights: graph
                 .inputs()
@@ -297,7 +299,13 @@ impl Kernel for Dynamic {
                         .collect();
                     let plan = self.normalization.borrowed_plan(&e.graph, &weights)?;
                     validate_targets(&plan)?;
-                    let mut p = compile(&e.graph, &plan, DataType::Float32, false)?;
+                    // Only the bound shape and real weights identify the cached program.
+                    let mut p = compile(
+                        &e.graph,
+                        &plan,
+                        DataType::Float32,
+                        self.require_cached_model,
+                    )?;
                     p.set_constant_inputs(&self.constants);
                     e.partition = Some(p);
                 }
@@ -337,7 +345,14 @@ mod tests {
                 stabilize_short,
                 ..Default::default()
             };
-            let kernel = Dynamic::new(&g, &Default::default(), policy);
+            let kernel = Dynamic::new(
+                &g,
+                &Default::default(),
+                &AneExecutionProvider {
+                    normalization: policy,
+                    ..Default::default()
+                },
+            );
             for n in [16, 64, 16] {
                 let dims = [1, 2, n];
                 let inputs = [
@@ -385,7 +400,7 @@ mod tests {
         assert_eq!(probe.value(x).shape(), nxrt_ir::static_shape([1, 2, 2, 3]));
         assert_eq!(probe.value(y).shape(), nxrt_ir::static_shape([1, 8, 1, 1]));
         assert!(needed(&g));
-        let kernel = Dynamic::new(&g, &Default::default(), Default::default());
+        let kernel = Dynamic::new(&g, &Default::default(), &Default::default());
         let shapes = kernel.resolve_output_shapes(&[
             TensorMetadata::new(DataType::Float32, &[2, 2, 8, 15], true),
             TensorMetadata::new(DataType::Float32, &[8, 2, 2, 3], true),
@@ -490,7 +505,7 @@ mod tests {
         );
         let probe = probe_shape(&g)?;
         assert_eq!(probe.value(y).shape(), nxrt_ir::static_shape([1, 2, 1, 2]));
-        let kernel = Dynamic::new(&g, &Default::default(), Default::default());
+        let kernel = Dynamic::new(&g, &Default::default(), &Default::default());
         let infer = |w| {
             kernel.resolve_output_shapes(&[
                 TensorMetadata::new(DataType::Float32, &[1, 2, 40, w], true),
@@ -546,7 +561,7 @@ mod tests {
             assert_eq!(probe.value(cos).shape(), nxrt_ir::static_shape([1, 2, 4]));
             specialize::borrowed_plan(&probe, &Default::default())?;
             assert_eq!(g.value(cos).shape()[1], cache);
-            let kernel = Dynamic::new(&g, &Default::default(), Default::default());
+            let kernel = Dynamic::new(&g, &Default::default(), &Default::default());
             for length in [8, 7, 8] {
                 let input = |n| {
                     if packed {
@@ -569,6 +584,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn strict_cache_checks_each_concrete_shape_and_retries_misses() -> Result<()> {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::{DeviceId, TensorData, WeightRef};
+        // Isolate the test without purging another session's cached program.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let bias: [f32; 16] = std::array::from_fn(|i| ((nonce >> (4 * i)) & 15) as f32 / 16.);
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let rows = Dim::Symbolic(g.intern_symbol("rows"));
+        let [x, y] = std::array::from_fn(|_| {
+            g.create_value(
+                DataType::Float32,
+                vec![Dim::Static(1), rows, Dim::Static(16)],
+            )
+        });
+        let b = g.create_value(DataType::Float32, nxrt_ir::static_shape([16]));
+        g.set_initializer(
+            b,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![16],
+                    bytemuck::cast_slice(&bias).to_vec(),
+                )
+                .into(),
+            ),
+        );
+        g.add_input(x);
+        g.add_output(y);
+        g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(b)], vec![y]));
+        let build = |require_cached_model| {
+            AneExecutionProvider {
+                allow_fp16_compute: true,
+                require_cached_model,
+                ..Default::default()
+            }
+            .compile_claimed_partition(&g, &Default::default())
+            .map(|k| k.unwrap())
+        };
+        let run = |kernel: &dyn Kernel, n: usize, value: f32| {
+            let shape = [1, n, 16];
+            let strides = [(n * 16) as i64, 16, 1];
+            let input = vec![value; n * 16];
+            let mut out = vec![0f32; n * 16];
+            kernel.execute(
+                &[TensorView::new(
+                    DevicePtr(input.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )],
+            )?;
+            for (i, v) in out.iter().enumerate() {
+                assert_eq!(*v, value + bias[i % 16]);
+            }
+            Ok::<_, EpError>(())
+        };
+        let strict = build(true)?;
+        for rows in [3, 7] {
+            for _ in 0..2 {
+                let err = run(&*strict, rows, 1.).unwrap_err();
+                assert!(err.to_string().contains("no cached ANE model"), "{err}");
+            }
+            run(&*build(false)?, rows, 2.)?;
+            run(&*strict, rows, 3.)?;
+        }
+        run(&*strict, 3, 4.)
+    }
+
+    #[test]
     fn shared_dimensions_and_lru_are_resolved_without_device_or_payloads() -> Result<()> {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
@@ -583,7 +680,14 @@ mod tests {
         g.set_inputs(vec![x, y]);
         g.set_outputs(vec![z]);
         g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(y)], vec![z]));
-        let kernel = Dynamic::new(&g, &Default::default(), Default::default());
+        let provider = AneExecutionProvider {
+            allow_fp16_compute: true,
+            require_cached_model: true,
+            ..Default::default()
+        };
+        assert!(provider.borrow_partition_initializers(&g));
+        let kernel = Dynamic::new(&g, &Default::default(), &provider);
+        assert!(kernel.require_cached_model);
         assert!(crate::has_explicit_state_ports(&kernel));
         let resolve = |a: &[usize], b: &[usize]| {
             kernel.resolve_output_shapes(&[
