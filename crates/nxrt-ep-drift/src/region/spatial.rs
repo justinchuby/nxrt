@@ -375,6 +375,9 @@ fn fp32_staging_reads_complete_padded_tiles_only() {
             [0, 1, pad],
             33,
         );
+        let (grid, group) = program.workgroup.unwrap();
+        assert_eq!(grid, [128, 2, 2 * 5 * ((ow + 31) / 32)]);
+        assert_eq!(group, [128, 1, 1]);
         assert_eq!(program.code.contains("int sl = x_tile * 8"), aligned);
         assert_eq!(program.code.contains("int sl = s_first"), !aligned);
         assert!(program.code.contains("simdgroup_float8x8"));
@@ -674,18 +677,12 @@ fn small_padded_tiles_share_weights_only_across_complete_rows() {
                 64,
             );
             let (grid, _) = program.workgroup.unwrap();
-            assert_eq!(
-                grid,
-                [
-                    128,
-                    6 * if packed {
-                        expected
-                    } else {
-                        height * ((width + 31) / 32)
-                    },
-                    2
-                ]
-            );
+            let expected_grid = if packed {
+                [128, 6 * expected, 2]
+            } else {
+                [128, 2, 6 * height * ((width + 31) / 32)]
+            };
+            assert_eq!(grid, expected_grid);
             assert_eq!(program.output_shape, [2, 64, 3 * height, width]);
             assert_eq!(
                 program.code.contains("int start = sub * 12;"),
@@ -1324,6 +1321,7 @@ MAIN_FUNCTION($0) {{
             workgroup: Some(([128, pixel_groups, oc / channels], [128, 1, 1])),
         };
     }
+    let mut grid = [128 * tiles_per_group, y_groups / tiles_per_group, z_groups];
     let code = if (use_native_half_mma || sw == 2) && !pair_rows {
         let [prev, center, next, halo] =
             ["sl-1", "sl", "sl+1", "sl+2"].map(|sl| read("src_row", "ic_load", sl));
@@ -1628,6 +1626,10 @@ MAIN_FUNCTION($0) {{
 "#
         )
     } else {
+        // Run adjacent output-channel tiles over the same FP32 input
+        // window before advancing through the spatial plane. This improves
+        // cache reuse without changing the reduction order or storage.
+        grid.swap(1, 2);
         // Stage the 32 interior pixels with two vector reads per thread.
         // Only the outside lanes fetch the two neighboring pixels.
         let stage = if kw == 3 && pl == 1 && iw == ow && ow % 32 == 0 {
@@ -1674,7 +1676,7 @@ MAIN_FUNCTION($0) {{
   int tid = ucl::GetLocalId<0>();
   int sg = tid >> 5;
   int lane = tid & 31;
-  int group_y = ucl::GetGroupId<1>();
+  int group_y = ucl::GetGroupId<2>();
   int b = group_y / {y_per_batch};
   int local_y = group_y % {y_per_batch};
   int y = local_y / {x_tiles};
@@ -1682,7 +1684,7 @@ MAIN_FUNCTION($0) {{
   int ox0 = x_tile * 32;
   int ix_start = ox0 - {pl};
   int s_first = (ix_start >= 0) ? (ix_start / 4) : -(((-ix_start) + 3) / 4);
-  int oc0 = ucl::GetGroupId<2>() * 32;
+  int oc0 = ucl::GetGroupId<1>() * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
@@ -1783,10 +1785,7 @@ MAIN_FUNCTION($0) {{
         direct,
         code,
         output_shape,
-        workgroup: Some((
-            [128 * tiles_per_group, y_groups / tiles_per_group, z_groups],
-            [128 * tiles_per_group as u32, 1, 1],
-        )),
+        workgroup: Some((grid, [128 * tiles_per_group as u32, 1, 1])),
     }
 }
 
