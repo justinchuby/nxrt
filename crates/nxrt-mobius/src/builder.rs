@@ -2162,6 +2162,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn dense_parameter_views_are_shared_per_source_and_compute_type() -> Result<()> {
+        use crate::nn::read_parameter;
+        let parameter = Parameter::new(TensorBinding {
+            name: "shared".into(),
+            storage_dtype: DataType::Float16,
+            storage_shape: vec![1, 2, 3],
+            logical_shape: vec![3, 2],
+            packed_format: None,
+        });
+        let mut graph = builder();
+        let mut op = graph.ops();
+        let a = read_parameter(&mut op, &parameter, DataType::Float32)?;
+        let b = read_parameter(&mut op, &parameter, DataType::BFloat16)?;
+        assert_ne!(a, b);
+        assert_eq!(read_parameter(&mut op, &parameter, DataType::Float32)?, a);
+        graph.output("single", &a)?;
+        graph.output("bf16", &b)?;
+        let graph = graph.finish()?;
+        for (kind, count) in [("Reshape", 1), ("Cast", 2)] {
+            assert_eq!(
+                graph
+                    .nodes()
+                    .values()
+                    .filter(|node| node.op_type == kind)
+                    .count(),
+                count
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parameter_key_geometry_conflict_refuses_without_replacing_original() -> Result<()> {
         let module = linear();
         let mut graph = builder();

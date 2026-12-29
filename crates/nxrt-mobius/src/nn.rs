@@ -108,11 +108,15 @@ pub fn read_parameter(
             ],
         )
     } else {
+        // Registration above proves each source has a single logical layout.
+        // Share only dense reads, never packed decodes or selected-row casts.
         let logical = unpacked_parameter_view(op, binding, raw)?;
         if binding.storage_dtype == dtype {
             Ok(logical)
         } else {
-            op.cast(&logical, dtype)
+            let mut key = b"parameter/cast/".to_vec();
+            key.extend_from_slice(&dtype.to_onnx().to_le_bytes());
+            op.memo_value(&logical, key, |op| op.cast(&logical, dtype))
         }
     }
 }
@@ -125,19 +129,21 @@ fn unpacked_parameter_view(
     if binding.storage_shape == binding.logical_shape {
         return Ok(raw);
     }
-    let dimensions = binding
-        .logical_shape
-        .iter()
-        .map(|&n| {
-            i64::try_from(n).map_err(|_| {
-                invalid(format!(
-                    "parameter {:?} logical dimension {n} exceeds INT64",
-                    binding.name
-                ))
+    op.memo_value(&raw, b"parameter/view".to_vec(), |op| {
+        let dimensions = binding
+            .logical_shape
+            .iter()
+            .map(|&n| {
+                i64::try_from(n).map_err(|_| {
+                    invalid(format!(
+                        "parameter {:?} logical dimension {n} exceeds INT64",
+                        binding.name
+                    ))
+                })
             })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    op.reshape_to(&raw, &dimensions)
+            .collect::<Result<Vec<_>>>()?;
+        op.reshape_to(&raw, &dimensions)
+    })
 }
 
 pub(crate) fn read_parameter_rows(

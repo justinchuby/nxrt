@@ -184,7 +184,9 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
             )
         };
         let graph = build(4)?;
-        // Eight spatial passes, but only five distinct condition projections.
+        crate::tests::quality::assert_clean(&graph.graph);
+        // Eight spatial passes, five condition projections. Two cross-attention
+        // repeats reuse K and V, while joint attention refreshes both.
         let count = |op: &str| {
             graph
                 .graph
@@ -196,7 +198,7 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
         assert_eq!(count("Attention"), 8);
         assert_eq!(
             count("Gemm"),
-            8 * 6 + if dec { 5 * 3 + 1 } else { 5 * 4 + 3 }
+            8 * 6 - 4 + if dec { 5 * 3 + 1 } else { 5 * 4 + 3 }
         );
         let mut engine = package(root.path(), graph.into_transformer()?)?;
         let req = PipelineGenerateRequest::new(GenerateRequest {

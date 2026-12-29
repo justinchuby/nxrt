@@ -20461,6 +20461,55 @@ fn metal_bfloat_filter_preserves_float_activations() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn fusion_reuses_half_filter_and_bias_only_for_compatible_consumers() {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let mut cast = |shape: nxrt_ir::Shape| {
+        let raw = graph.create_value(DataType::Float16, shape.clone());
+        let value = graph.create_value(DataType::Float32, shape);
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![value]);
+        node.attributes.insert(
+            "to".into(),
+            Attribute::Int(DataType::Float32.to_onnx().into()),
+        );
+        graph.insert_node(node);
+        (raw, value)
+    };
+    let (weight, w) = cast(static_shape([4, 4, 1, 1]));
+    let (bias, b) = cast(static_shape([4]));
+    let x = graph.create_value(DataType::Float32, static_shape([1, 4, 8, 8]));
+    graph.set_inputs(vec![x, weight, bias]);
+    let mut y = x;
+    for _ in 0..2 {
+        let next = graph.create_value(DataType::Float32, static_shape([1, 4, 8, 8]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(y), Some(w), Some(b)],
+            vec![next],
+        ));
+        y = next;
+    }
+    graph.set_outputs(vec![y]);
+    let sources = half_conv_weight_casts(&graph);
+    assert_eq!(sources.get(&w), Some(&weight));
+    assert_eq!(sources.get(&b), Some(&bias));
+
+    // An unrelated consumer still needs the wide filter. Both convolutions
+    // must then keep their FP32 bias too.
+    let exposed = graph.create_value(DataType::Float32, static_shape([4, 4, 1, 1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(w)],
+        vec![exposed],
+    ));
+    graph.set_outputs(vec![y, exposed]);
+    assert!(half_conv_weight_casts(&graph).is_empty());
+}
+
 #[cfg(test)]
 fn check_bfloat_filter(shape: [usize; 4]) -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};

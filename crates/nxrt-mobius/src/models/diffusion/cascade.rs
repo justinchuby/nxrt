@@ -9,7 +9,8 @@ use crate::{
     builder::{Input, Module, OpBuilder, Parameter, Value},
     functional::layer_norm_last_axis,
     models::{
-        convnext::global_response, spatial_feature_pyramid::PyramidConvolution as Conv,
+        convnext::global_response,
+        spatial_feature_pyramid::{PyramidConvolution as Conv, channels_last},
         spatial_prompt_encoder::PromptAttention,
     },
     nn::{Activation, Linear, ProjectionPair, read_parameter},
@@ -66,7 +67,7 @@ fn norm(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
     layer_norm_last_axis(op, x, Input::F32(1.), None, 1e-6)
 }
 fn spatial_norm(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
-    let y = op.transpose(x, &[0, 2, 3, 1])?;
+    let y = channels_last(op, x)?;
     let y = norm(op, &y)?;
     op.transpose(&y, &[0, 3, 1, 2])
 }
@@ -94,7 +95,8 @@ fn cat(op: &mut OpBuilder<'_>, a: &Value, b: &Value, axis: i64) -> Result<Value>
 enum Condition {
     None,
     Time(Value, Value),
-    Context(Value),
+    Joint(Value),
+    Cross(Value, Value),
 }
 impl Block {
     fn condition(
@@ -105,7 +107,24 @@ impl Block {
     ) -> Result<Condition> {
         Ok(match self {
             Block::Residual { .. } => Condition::None,
-            Block::Attention { map, .. } => Condition::Context(map.forward(op, clip.clone())?),
+            Block::Attention {
+                map,
+                attention,
+                joint,
+                ..
+            } => {
+                let context = map.forward(op, clip.clone())?;
+                // Joint attention includes evolving spatial rows. Only pure
+                // cross-attention can reuse projected K/V across repeats.
+                if *joint {
+                    Condition::Joint(context)
+                } else {
+                    Condition::Cross(
+                        attention.key.forward(op, context.clone())?,
+                        attention.value.forward(op, context)?,
+                    )
+                }
+            }
             Block::Time(projections) => {
                 if projections.len() != times.len() {
                     return Err(invalid("time condition count mismatch"));
@@ -165,7 +184,7 @@ impl Stage {
             .collect::<Result<Vec<_>>>()?;
         // A repeated residual block consumes the same encoder skip each time.
         let skip = match (self.blocks.first(), skip) {
-            (Some(Block::Residual { .. }), Some(skip)) => Some(op.transpose(skip, &[0, 2, 3, 1])?),
+            (Some(Block::Residual { .. }), Some(skip)) => Some(channels_last(op, skip)?),
             _ => None,
         };
         for repeat in 0..=self.repeats.len() {
@@ -215,20 +234,28 @@ impl Stage {
                     }
                     (
                         Block::Attention {
-                            attention,
-                            heads,
-                            joint,
-                            ..
+                            attention, heads, ..
                         },
-                        Condition::Context(mapped),
+                        condition,
                     ) => {
                         let (rows, shape) = raster_rows(op, &x, c)?;
                         let q = norm(op, &rows)?;
-                        let mut kv = mapped.clone();
-                        if *joint {
-                            kv = cat(op, &q, &kv, 1)?;
-                        }
-                        let y = attention.forward(op, [&q, &kv, &kv], *heads, None)?;
+                        let y = match condition {
+                            Condition::Joint(mapped) => {
+                                let kv = cat(op, &q, mapped, 1)?;
+                                attention.forward(op, [&q, &kv, &kv], *heads, None)?
+                            }
+                            Condition::Cross(k, v) => {
+                                let query = attention.query.forward(op, q)?;
+                                attention.attend_projected(
+                                    op,
+                                    [query, k.clone(), v.clone()],
+                                    *heads,
+                                    None,
+                                )?
+                            }
+                            _ => return Err(invalid("inconsistent Cascade conditioning")),
+                        };
                         let y = restore_raster(op, &y, &shape)?;
                         x = op.add(&x, &y)?;
                     }
