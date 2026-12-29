@@ -159,3 +159,32 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   await session.close()
   #expect(try result["Y"]?.floats() == [-7])
 }
+
+@Test func explicitPlacement() async throws {
+  let missing = fixture.appendingPathExtension("missing")
+  do {
+    _ = try await Session.load(missing, placement: .require(.coreML))
+    Issue.record("Unavailable provider was accepted")
+  } catch let error as NXRTError {
+    #expect(error.code == 11)
+    #expect(error.message.contains("CoreMl"))
+  }
+  await #expect(throws: NXRTError.self) { try await Session.load(missing, placement: .prefer(.coreML)) }
+  let cpu = try await Session.load(fixture, placement: .require(.cpu))
+  let plan = try await cpu.placement()
+  await cpu.close()
+  #expect(plan.device == "cpu")
+  #expect(plan.fallbackReason == nil)
+  #expect(!plan.mixed)
+  await #expect(throws: NXRTError.self) { try await cpu.placement() }
+
+  let model = try await Session.load(fixture, diagnostics: true, placement: .prefer(.coreML))
+  let fallback = try await model.placement()
+  let output = try await model.run(["X": input], outputs: ["Y"])
+  let stats = try await model.diagnostics()
+  await model.close()
+  #expect(fallback.device == "cpu")
+  #expect(fallback.fallbackReason?.contains("CoreMl") == true)
+  #expect(stats.fallback)
+  #expect(try output["Y"]?.floats() == [0, 0, 2, 3])
+}

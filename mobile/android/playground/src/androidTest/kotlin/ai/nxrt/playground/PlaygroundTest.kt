@@ -59,14 +59,18 @@ class PlaygroundTest {
         ui.onNodeWithText("Models").performClick()
         click("Inspect model")
         waitForText("Source IR 7 · opset 12")
+        click("Placement · Automatic")
+        waitForText("Prefer QNN")
+        ui.onNodeWithText("Prefer QNN").performClick()
         click("Run locally")
         ui.waitUntil(15000) {
             ui.onAllNodesWithText("Plus214_Output_0 · [1, 10] · 40 bytes", substring = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+        ui.onNodeWithText("CPU fallback ·", substring = true).assertExists()
         click("Measure 5 runs")
         ui.waitUntil(15000) {
-            ui.onAllNodesWithText("cpu · 5 runs", substring = true).fetchSemanticsNodes().isNotEmpty()
+            ui.onAllNodesWithText("cpu · fallback · 5 runs", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         click("Delete from Models")
         waitForText("Check Hub file")

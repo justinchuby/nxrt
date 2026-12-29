@@ -42,6 +42,21 @@ fun smoke(path: String) {
     } finally {
         defaultModel.delete()
     }
+    val strict = PlacementPolicy.Require(ExecutionDevice.QNN)
+    check(failure<NxrtException>("Qnn") { Session.open("$path.missing", placement = strict) }.code == 11)
+    val prefer = PlacementPolicy.Prefer(ExecutionDevice.QNN)
+    failure<NxrtException>("missing") { Session.open("$path.missing", placement = prefer) }
+    Session.open(path, placement = PlacementPolicy.Require(ExecutionDevice.CPU)).use {
+        val plan = it.placement()
+        check(plan.device == "cpu" && !plan.mixed && plan.fallbackReason == null)
+    }
+    Session.open(path, diagnostics = true, placement = prefer).use {
+        val plan = it.placement()
+        check(plan.device == "cpu" && plan.deviceIndex == 0L && !plan.mixed)
+        check(plan.fallbackReason.orEmpty().contains("Qnn") && it.diagnostics().fallback)
+        val x = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
+        check(it.run(mapOf("X" to x), listOf("Y")).getValue("Y").toFloatArray().last() == 3f)
+    }
     Session.open(path).use { plain ->
         failure<NxrtException>("disabled") { plain.diagnostics() }
     }
@@ -80,6 +95,7 @@ fun smoke(path: String) {
     failure<IllegalStateException>("closed") { session.diagnostics() }
     failure<IllegalStateException>("closed") { session.run(feeds, fetches) }
     failure<IllegalStateException>("closed") { session.signature() }
+    failure<IllegalStateException>("closed") { session.placement() }
     check(signature.inputs.single().name == "X" && signature.inputs.single().shape == listOf(1L, 4L))
     check(signature.outputs.single().name == "Y" && signature.outputs.single().dtype == 1)
     check(result.shape.contentEquals(input.shape))

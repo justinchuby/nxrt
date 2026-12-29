@@ -207,3 +207,39 @@ that signature before execution. For automatic inputs, use
 `source.usingDefaults(preparedSignature)` on the same immutable file to omit
 inputs that already have initializers. Inspection alone does not establish operator
 support, memory fit or output correctness.
+
+## Choose execution placement
+
+The current mobile builds include Native CPU. The device names in the SDK
+express requests. They do not imply a linked provider or compatible hardware.
+The **Models** tab lets you compare automatic selection, CPU-only execution
+and preferred or required Core ML (iOS) or QNN (Android). These accelerator
+requests currently demonstrate fallback or refusal.
+
+```swift
+let model = try await Session.load(url, placement: .prefer(.coreML))
+let plan = try await model.placement()
+await model.close()
+print(plan.device, plan.deviceIndex, plan.mixed)
+```
+
+```kotlin
+Session.open(path, placement = PlacementPolicy.Prefer(ExecutionDevice.QNN)).use { model ->
+    val plan = model.placement()
+    println("${plan.device}:${plan.deviceIndex}, mixed=${plan.mixed}")
+}
+```
+
+Automatic uses the default built-in resolver. Prefer allows CPU work, including
+when the requested provider is unavailable. Require rejects graph work assigned
+to another device before returning the session. Host I/O staging is separate.
+Neither policy retries a failed model load, compilation or run. No provider is
+downloaded. Precision stays as authored.
+
+The C API accepts canonical device names at ordinal zero in
+`nxrt_set_session_device`. Use `nxrt_session_placement` even when diagnostics are
+disabled. The device identifies the first region or the standalone executor.
+Check `mixed` before assuming a single device. A missing region or transfer count
+means the session did not publish a partition plan. Transfer counts describe
+planned cross-provider edges, not measured copies. Keep `fallbackReason` local
+as it can include provider paths. Only the fallback flag enters the share sheet.

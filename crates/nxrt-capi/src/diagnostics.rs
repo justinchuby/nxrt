@@ -7,7 +7,6 @@ pub(super) struct Timing {
     runs: i64,
     total_ns: i64,
     last_ns: i64,
-    device: String,
 }
 
 pub(super) fn nanos(start: Instant) -> i64 {
@@ -15,15 +14,13 @@ pub(super) fn nanos(start: Instant) -> i64 {
 }
 
 impl Timing {
-    pub(super) fn loaded(start: Instant, session: &nxrt_session::InferenceSession) -> Box<Self> {
+    pub(super) fn loaded(start: Instant) -> Box<Self> {
         let load_ns = nanos(start);
-        let device = session.device_id().device_type.trace_name().into_owned();
         Box::new(Self {
             load_ns,
             runs: 0,
             total_ns: 0,
             last_ns: -1,
-            device,
         })
     }
 
@@ -56,7 +53,7 @@ pub struct NxrtSessionDiagnostics {
     pub planned_activation_bytes: i64,
     /// Nonzero for heterogeneous placement. Device alone does not prove coverage.
     pub mixed: i32,
-    /// Nonzero when the whole session fell back to a different provider.
+    /// Nonzero when some or all graph work fell back to CPU.
     pub fallback: i32,
 }
 
@@ -146,8 +143,8 @@ pub unsafe extern "C" fn nxrt_session_diagnostics(
             .filter(|p| p.complete)
             .and_then(|p| i64::try_from(p.peak_bytes).ok());
         let snapshot = NxrtSessionDiagnostics {
-            device: timing.device.as_ptr(),
-            device_len: timing.device.len(),
+            device: session.placement.name.as_ptr(),
+            device_len: session.placement.name.len(),
             load_ns: timing.load_ns,
             runs: timing.runs,
             last_run_ns: timing.last_ns,
@@ -156,16 +153,8 @@ pub unsafe extern "C" fn nxrt_session_diagnostics(
             cache_misses: cache.misses.try_into().unwrap_or(i64::MAX),
             prebind_hits: cache.prebind_hits.try_into().unwrap_or(i64::MAX),
             planned_activation_bytes: planned.unwrap_or(-1),
-            mixed: session
-                .inner
-                .heterogeneous_placement_report()
-                .is_some()
-                .into(),
-            fallback: session
-                .inner
-                .execution_provider_fallback_report()
-                .is_some()
-                .into(),
+            mixed: session.placement.route.mixed.into(),
+            fallback: session.placement.route.cpu_fallback_reason.is_some().into(),
         };
         // SAFETY: validated non-null output slot, writable by contract.
         unsafe { out.write(snapshot) };

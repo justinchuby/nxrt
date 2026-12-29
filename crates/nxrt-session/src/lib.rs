@@ -125,6 +125,8 @@ pub use nxrt_tensor::{
     PendingHostTensor, PersistentInputBacking, Tensor, TensorError,
 };
 pub use session_build::cpu_allocator;
+mod device_request;
+pub use device_request::{DevicePlacement, DeviceRequest};
 mod epcontext;
 pub mod epcontext_cache;
 use nxrt_executor::selected as executor;
