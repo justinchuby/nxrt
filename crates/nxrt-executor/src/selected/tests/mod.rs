@@ -32,7 +32,7 @@ fn assert_deferred_collection(executor: &Executor) {
         .as_ref()
         .expect("successful Deferred metadata collection is cached without claiming backing")
         .collected
-        .report();
+        .report(None);
     assert!(
         matches!(report, WorkspacePreparationReport::Deferred { .. }),
         "live execution or an admission failure must not turn Deferred metadata into a complete report: {report:?}"

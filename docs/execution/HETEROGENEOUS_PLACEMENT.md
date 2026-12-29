@@ -1682,6 +1682,12 @@ Only empty vector capacity and the region-to-slot index survive. A previously
 used slot with no current binding does not block independent CPU execution
 during a Device submission. Reservation skips this table entirely.
 
+A sole Native region reserves its workspace directly, including when it
+sits between opaque Device calls. The same reservation checks and publishes
+metadata for both direct and routed ports. Multiple Native regions first
+collect demands for each physical lane and admit every serial peak before
+publishing metadata. Deferred diagnostics identify the routed executor.
+
 Workspace reservation, eager execution and replay share reusable port maps
 keyed by region-local value and role. Each invocation claims its slots again,
 including projected device ports and scoped Host inputs. Persistent ports

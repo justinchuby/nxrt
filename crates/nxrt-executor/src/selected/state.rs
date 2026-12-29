@@ -837,18 +837,17 @@ impl PendingWorkspaceSite {
             reason: WorkspacePendingReason::Node(reason),
         }
     }
-    pub(super) fn describe(&self) -> String {
-        let scope = self
-            .site
-            .scope
-            .iter()
-            .map(|(owner, attribute)| format!("node#{}/{attribute}/", owner.0))
-            .collect::<String>();
+}
+
+impl std::fmt::Display for PendingWorkspaceSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (owner, attribute) in &self.site.scope {
+            write!(f, "node#{}/{attribute}/", owner.0)?;
+        }
         match &self.reason {
-            WorkspacePendingReason::InputShape(reason) if scope.is_empty() => reason.clone(),
-            WorkspacePendingReason::InputShape(reason) => format!("{scope}{reason}"),
+            WorkspacePendingReason::InputShape(reason) => f.write_str(reason),
             WorkspacePendingReason::Node(reason) => {
-                format!("{scope}node #{} {reason}", self.site.node.0)
+                write!(f, "node #{} {reason}", self.site.node.0)
             }
         }
     }
@@ -1132,15 +1131,30 @@ impl CollectedWorkspaceRequirements {
         })
     }
 
-    pub(super) fn report(&self) -> WorkspacePreparationReport {
-        let known = WorkspaceBounds::from_requirements([self.persistent, self.step]);
+    // Append straight into the final report. A deferred site remains
+    // deferred even when the provider supplied no explanatory strings.
+    pub(super) fn append_pending(
+        &self,
+        label: Option<ExecutorInstanceId>,
+        pending: &mut Vec<String>,
+    ) -> bool {
         if self.pending_sites.is_empty() {
-            WorkspacePreparationReport::Complete(known)
+            return false;
+        }
+        pending.extend(self.pending().map(|site| match label {
+            Some(id) => format!("executor {}: {site}", id.get()),
+            None => site.to_string(),
+        }));
+        true
+    }
+
+    pub(super) fn report(&self, label: Option<ExecutorInstanceId>) -> WorkspacePreparationReport {
+        let known = WorkspaceBounds::from_requirements([self.persistent, self.step]);
+        let mut pending = Vec::new();
+        if self.append_pending(label, &mut pending) {
+            WorkspacePreparationReport::Deferred { known, pending }
         } else {
-            WorkspacePreparationReport::Deferred {
-                known,
-                pending: self.pending().map(PendingWorkspaceSite::describe).collect(),
-            }
+            WorkspacePreparationReport::Complete(known)
         }
     }
 }

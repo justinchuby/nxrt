@@ -1788,6 +1788,21 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
 }
 
 #[test]
+fn sole_native_region_reuses_direct_metadata_without_a_peak_table() {
+    let mut regions = [build_main_exec(inplace_chain_graph(false, false))];
+    let direct = regions[0].prepare_with_device_bindings(&[], &mut []).unwrap();
+    let expected = direct.require_complete().unwrap();
+    let memo = regions[0].workspace_collection_memo.as_ref().unwrap().clone();
+    let (result, allocations) = count_host_allocations(|| {
+        let mut plan = RegionWorkspaces::plan(&regions);
+        plan.prepare(&mut regions)
+    });
+    assert_eq!(result.unwrap().require_complete().unwrap(), expected);
+    assert_eq!(allocations, 0, "one Native owner needs no extra planning storage");
+    assert!(Arc::ptr_eq(&memo, regions[0].workspace_collection_memo.as_ref().unwrap()));
+}
+
+#[test]
 fn prepared_region_workspace_reuses_planning_storage() {
     let ep = auto_detect_cpu_ep().unwrap();
     let mut regions = (0..4)
@@ -1803,9 +1818,11 @@ fn prepared_region_workspace_reuses_planning_storage() {
             .unwrap()
         })
         .collect::<Vec<_>>();
-    let (single, allocations) = count_host_allocations(|| RegionWorkspaces::plan(&regions[..1]));
+    let (mut single, allocations) = count_host_allocations(|| RegionWorkspaces::plan(&regions[..1]));
     assert_eq!(allocations, 0);
     assert!(single.activate(&mut regions[1..2], 0).is_err());
+    assert!(single.prepare(&mut regions[1..2]).is_err());
+    assert!(regions[1].workspace_collection_memo.is_none());
     let mut lanes = RegionWorkspaces::plan(&regions);
     let prepare = |lanes: &mut RegionWorkspaces, regions: &mut [Executor]| {
         lanes.prepare(regions).unwrap().require_complete().unwrap()
@@ -1868,10 +1885,12 @@ fn static_region_workspace_survives_alternating_prepare_and_bound_dispatch() {
             .unwrap();
             // These kernels still need live bindings at dispatch. Reuse of
             // metadata must never promote a deferred request to a guarantee.
-            assert!(matches!(
-                report,
-                WorkspacePreparationReport::Deferred { .. }
-            ));
+            let WorkspacePreparationReport::Deferred { pending, .. } = report else {
+                panic!("live bindings are still required at dispatch");
+            };
+            let label = format!("executor {}: ", regions[0].instance_id().get());
+            assert!(!pending.is_empty());
+            assert!(pending.iter().all(|site| site.starts_with(&label) == routed));
             let returned = if routed {
                 let feeds = inputs.map(|(name, t)| (name, RegionFeed::Tensor(t)));
                 let region = lanes.activate(&mut regions, 0).unwrap();
@@ -2879,7 +2898,7 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
         let descriptions = memo
             .collected
             .pending()
-            .map(PendingWorkspaceSite::describe)
+            .map(ToString::to_string)
             .collect::<Vec<_>>();
         assert_eq!(descriptions.len(), 2);
         assert!(
@@ -2965,7 +2984,7 @@ fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
     for site in collected.pending() {
         assert_eq!(site.site.scope.len(), 2);
         assert!(
-            site.describe()
+            site.to_string()
                 .contains("else_branch/node #0 witnesses an unresolved child boundary")
         );
     }
