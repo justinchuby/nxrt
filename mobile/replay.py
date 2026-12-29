@@ -20,20 +20,30 @@ def stage_mnist(source, directory):
     (directory / "mnist-12.onnx").write_bytes(data)
 
 
+class ReplayError(ValueError):
+    """Static, share-safe guidance. Never echo caller-provided report contents."""
+
+
 def arguments(report):
-    if report["schema"] != "nxrt.mobile.run.v6":
-        raise ValueError
+    if report["schema"] != "nxrt.mobile.run.v7":
+        raise ReplayError("Export a v7 Lab comparison with host samples for both sessions.")
     recipe = report["replay"]
     if set(recipe) != {"recipe", "maxLoadBytes"}:
         raise ValueError
     suffix = {"external-zero-v1": "", "mnist-zero-v1": "-mnist"}[recipe["recipe"]]
     policy = {"Automatic": "auto", "CPU only": "cpu"}[report["requestedPlacement"]]
     size = recipe["maxLoadBytes"]
-    calls = report["before"]["callLimit"]
+    # A standalone comparison has one fixed grant. Recheck all four samples,
+    # even if the caller supplied a hand-edited status or recipe.
+    reference = report["cpuReference"]
+    limits = [session[edge]["callLimit"] for session in (report, reference) for edge in ("before", "after")]
+    calls = limits[0]
     if type(size) is not int or size not in (64 << 20, 256 << 20, 1024 << 20, 2048 << 20):
         raise ValueError
-    if type(calls) is not int or calls not in (1, 2):
-        raise ValueError
+    if report.get("conditionCheck") == "grantChanged" or any(
+        type(value) is not int or value not in (1, 2) or value != calls for value in limits
+    ):
+        raise ReplayError("Replay requires one stable call limit (1 or 2). Repeat the comparison.")
     return f"{policy}-{size}-{calls}{suffix}"
 
 
@@ -52,5 +62,7 @@ if __name__ == "__main__":
                 sys.exit("Provide the pinned local MNIST file via NXRT_REPLAY_MNIST and a staging directory")
             stage_mnist(os.environ["NXRT_REPLAY_MNIST"], Path(sys.argv[1]))
         print(config)
+    except ReplayError as error:
+        sys.exit(str(error))
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         sys.exit("Unsupported Lab replay configuration")

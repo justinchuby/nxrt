@@ -603,6 +603,8 @@ class PlaygroundTest {
         }
         val replay = ui.onNodeWithText("Replay · external-zero-v1", substring = true)
         if (BuildConfig.BUNDLED_DRIFT_GLES) replay.assertDoesNotExist() else replay.assertExists()
+        ui.onNodeWithText("CPU before · ", substring = true).assertExists()
+        ui.onNodeWithText("CPU after · ", substring = true).assertExists()
         ui.onNodeWithText("CPU warm median", substring = true).assertExists()
         ui.onNodeWithText("Activation estimate · ", substring = true).assertDoesNotExist()
         ui.onNodeWithText("Use Estimate activations for a separate run.", substring = true).assertExists()

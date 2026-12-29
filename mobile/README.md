@@ -977,7 +977,7 @@ Cancel or background the Models screen to stop submitting further passes.
 Already running native work may finish before teardown. Partial comparisons
 are discarded. Normal **Run locally** performs one run without timing.
 **Share diagnostics** opens the system share sheet with a versioned
-`nxrt.mobile.run.v6` JSON report. It contains platform, OS and runtime version,
+`nxrt.mobile.run.v7` JSON report. It contains platform, OS and runtime version,
 requested placement, all native durations in order (`samplesNanoseconds`)
 and session counters. Comparisons include `cpuReference` with CPU load time,
 ordered durations, warm statistics, selected output byte count and `agrees`.
@@ -986,10 +986,15 @@ session. CPU reference outputs and individual errors are never exported.
 The `warm` summary includes `count`, `medianNanoseconds` and
 `populationStdDevNanoseconds` (SD with denominator N). Only the long series
 reports `p95Nanoseconds` using nearest rank, the 48th fastest of 50.
-The before and after snapshots
-record the native call limit, power saver and the OS thermal category.
-These two samples cannot prove sustained performance or rule out an
-intermediate throttling event. The report omits paths, repository and graph
+Each session records the native call limit, power saver and OS thermal
+category before loading and after the last run. A comparison includes
+`cpuReference.before` and `cpuReference.after` as well as the selected
+session's `before` and `after`. The `conditionCheck` field summarizes
+these checkpoints. A change in call limit (`grantChanged`) takes precedence
+over `powerChanged`, missing thermal data (`incomplete`) and `thermalChanged`.
+Repeat the measurement under stable conditions before comparing timings.
+Even `matched` cannot rule out intermediate throttling. Output agreement
+is evaluated independently. The report omits paths, repository and graph
 names, input values, outputs and credentials. No upload happens automatically.
 
 The summary and export include the process page size (`pageSizeBytes`, when
@@ -1023,7 +1028,9 @@ NXRT_REPLAY_REPORT="$PWD/report.json" ANDROID_SERIAL=emulator-5554 mobile/androi
 
 The checks default to the minimal configuration in `mobile/native/replay.json`.
 `mobile/replay.py` accepts up to 64 KiB and passes only the requested policy,
-`replay.maxLoadBytes` and initial `before.callLimit` to the clean core consumer.
+`replay.maxLoadBytes` and a single call limit to the clean core consumer.
+Both apps omit the recipe if the grant changes. The runner requires all
+four call limits to agree and rejects older reports missing this evidence.
 The recipe pins the package by SHA-256, feeds Float32 X=[0] and fetches Y.
 Each session runs five times with native diagnostics. The first sample is
 excluded from the warm median. The candidate closes before the required CPU

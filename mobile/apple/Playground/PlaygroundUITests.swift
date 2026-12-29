@@ -770,6 +770,8 @@ extension PlaygroundUITests {
     let timings = app.staticTexts["runMeasurements"]
     if !timings.waitForExistence(timeout: 3) { app.swipeUp() }
     XCTAssertTrue(timings.waitForExistence(timeout: 10))
+    XCTAssertTrue(timings.label.contains("CPU before · "), timings.label)
+    XCTAssertTrue(timings.label.contains("CPU after · "), timings.label)
     XCTAssertTrue(timings.label.contains("CPU warm median"), timings.label)
     XCTAssertTrue(timings.label.contains("Final outputs agree · 4 B"), timings.label)
     #if TEST_DRIFT_METAL

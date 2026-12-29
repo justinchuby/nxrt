@@ -136,7 +136,7 @@ if [[ "${2:-}" == --playground ]]; then
     # An existing library makes the UI test skip to protect the caller's data.
     required=(
         testInFlightPressure testSpeechWindows testSpeechResampling testSpeechSlowConsumerKeepsFinalWindow
-        testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
+        testHostConditionsCoverBothSessions testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
         testPackageDirectoryHints testMixedFeeds testImageInput testContextGrowth
         testBundledGraph testLargeTensorControls testMemoryWarning testStateLab testMediaInputs testPackagedGraph

@@ -3,6 +3,20 @@
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
+  func testHostConditionsCoverBothSessions() {
+    let base = HostConditions(callLimit: 2, lowPower: false, thermal: "nominal")
+    let reduced = HostConditions(callLimit: 1, lowPower: true, thermal: "critical")
+    let hot = HostConditions(callLimit: 2, lowPower: false, thermal: "serious")
+    let power = HostConditions(callLimit: 2, lowPower: true, thermal: "nominal")
+    let missing = HostConditions(callLimit: 2, lowPower: false, thermal: "unavailable")
+    XCTAssertEqual(base.assessment(against: [base, base, base]), "matched")
+    XCTAssertEqual(base.assessment(against: [base, reduced, base]), "grantChanged")
+    XCTAssertEqual(base.assessment(against: [base, base, hot]), "thermalChanged")
+    XCTAssertEqual(base.assessment(against: [power]), "powerChanged")
+    XCTAssertEqual(missing.assessment(against: [missing]), "incomplete")
+    XCTAssertEqual(base.assessment(against: [base, base, missing]), "incomplete")
+  }
+
   func testSpeechWindows() async throws {
     let (blocks, source) = SpeechStream.Blocks.makeStream()
     let (windows, output) = SpeechStream.Windows.makeStream()

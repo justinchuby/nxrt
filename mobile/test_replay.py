@@ -16,8 +16,23 @@ class ReplayTests(unittest.TestCase):
         self.report["unknown"] = "/private/model"
         self.assertEqual(arguments(self.report), "auto-268435456-2")
         self.report["requestedPlacement"] = "CPU only"
-        self.report["before"]["callLimit"] = 1
+        for session in (self.report, self.report["cpuReference"]):
+            for edge in ("before", "after"):
+                session[edge]["callLimit"] = 1
         self.assertEqual(arguments(self.report), "cpu-268435456-1")
+
+    def test_reject_changing_grants_across_either_session(self):
+        self.report["conditionCheck"] = "matched"
+        for session in (self.report, self.report["cpuReference"]):
+            for edge in ("before", "after"):
+                for value in (1, 2.0, True, 0, None):
+                    with self.subTest(edge=edge, value=value), self.assertRaises(ValueError):
+                        session[edge]["callLimit"] = value
+                        arguments(self.report)
+                session[edge]["callLimit"] = 2
+        self.report["conditionCheck"] = "grantChanged"
+        with self.assertRaises(ValueError):
+            arguments(self.report)
 
     def test_mnist_is_a_fixed_recipe(self):
         self.report["replay"]["recipe"] = "mnist-zero-v1"
@@ -39,7 +54,9 @@ class ReplayTests(unittest.TestCase):
 
     def test_reject_unsupported_options(self):
         for patch in (
-            {"schema": "unknown"},
+            {"schema": "nxrt.mobile.run.v6"},
+            {"cpuReference": {}},
+            {"cpuReference": None},
             {"requestedPlacement": "Require QNN"},
             {"before": {"callLimit": True}},
             {"replay": None},

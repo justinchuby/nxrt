@@ -115,8 +115,44 @@ struct StreamTiming {
   }
 }
 
+// A fixed-size, explicitly requested comparison. No URL, names, shapes or values.
+struct HostConditions: Encodable, Equatable {
+  let callLimit: UInt32
+  let lowPower: Bool
+  let thermal: String
+
+  init(callLimit: UInt32, lowPower: Bool, thermal: String) {
+    self.callLimit = callLimit
+    self.lowPower = lowPower
+    self.thermal = thermal
+  }
+
+  init(_ host: HostAdmission) throws {
+    callLimit = try host.snapshot().limit
+    lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    switch ProcessInfo.processInfo.thermalState {
+    case .nominal: thermal = "nominal"
+    case .fair: thermal = "fair"
+    case .serious: thermal = "serious"
+    case .critical: thermal = "critical"
+    @unknown default: thermal = "unavailable"
+    }
+  }
+
+  /// Equal endpoints cannot rule out intermediate throttling.
+  func assessment(against others: [Self]) -> String {
+    if others.contains(where: { $0.callLimit != callLimit }) { return "grantChanged" }
+    if others.contains(where: { $0.lowPower != lowPower }) { return "powerChanged" }
+    if thermal == "unavailable" || others.contains(where: { $0.thermal == "unavailable" }) { return "incomplete" }
+    return others.allSatisfy { $0.thermal == thermal } ? "matched" : "thermalChanged"
+  }
+
+  var summary: String { "\(thermal) · low power \(lowPower ? "on" : "off") · call limit \(callLimit)" }
+}
+
 /// Only the final invocation is compared. Neither names nor values enter the report.
 struct CPUReference: Encodable {
+  let before, after: HostConditions
   let samplesNanoseconds: [Int64]
   let warm: WarmLatency
   let loadNanoseconds: Int64
@@ -152,6 +188,7 @@ struct CPUReference: Encodable {
     guard bytes <= 16 * 1024 * 1024 else {
       throw LabError("Comparison retains up to 16 MiB of outputs. Try a smaller input or measure one session.")
     }
+    let before = try HostConditions(host)
     let cpu = try await Session.load(path, diagnostics: true, maxLoadBytes: limit,
                                      placement: .require(.cpu), admission: host)
     do {
@@ -174,9 +211,10 @@ struct CPUReference: Encodable {
           }
         }
       }
+      let after = try HostConditions(host)
       await cpu.close()
       try Task.checkCancellation()
-      return Self(samplesNanoseconds: samples, warm: WarmLatency(samples: samples), loadNanoseconds: load,
+      return Self(before: before, after: after, samplesNanoseconds: samples, warm: WarmLatency(samples: samples), loadNanoseconds: load,
                   comparedBytes: bytes, agrees: agrees)
     } catch {
       await cpu.close()

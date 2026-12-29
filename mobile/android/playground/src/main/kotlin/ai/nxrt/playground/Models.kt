@@ -238,29 +238,19 @@ private fun preview(outputs: Map<String, Tensor>): String = outputs.entries.join
     EditorType.from(tensor.dtype)?.let { info + "\n" + it.preview(tensor.data) } ?: info
 }
 
-// Only this allowlisted payload can reach the system share sheet.
-private class HostConditions(context: Context, host: ai.nxrt.HostAdmission) {
-    private val callLimit = host.snapshot().limit
-    private val lowPower: Boolean
-    private val thermal: String
-
-    init {
-        val power = context.getSystemService(android.os.PowerManager::class.java)
-        lowPower = power.isPowerSaveMode
-        thermal = if (Build.VERSION.SDK_INT < 29) "unavailable" else when (power.currentThermalStatus) {
-            android.os.PowerManager.THERMAL_STATUS_NONE -> "none"
-            android.os.PowerManager.THERMAL_STATUS_LIGHT -> "light"
-            android.os.PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
-            android.os.PowerManager.THERMAL_STATUS_SEVERE -> "severe"
-            android.os.PowerManager.THERMAL_STATUS_CRITICAL -> "critical"
-            android.os.PowerManager.THERMAL_STATUS_EMERGENCY -> "emergency"
-            android.os.PowerManager.THERMAL_STATUS_SHUTDOWN -> "shutdown"
-            else -> "unavailable"
-        }
+private fun conditions(context: Context, host: ai.nxrt.HostAdmission): HostConditions {
+    val power = context.getSystemService(android.os.PowerManager::class.java)
+    val thermal = if (Build.VERSION.SDK_INT < 29) "unavailable" else when (power.currentThermalStatus) {
+        android.os.PowerManager.THERMAL_STATUS_NONE -> "none"
+        android.os.PowerManager.THERMAL_STATUS_LIGHT -> "light"
+        android.os.PowerManager.THERMAL_STATUS_MODERATE -> "moderate"
+        android.os.PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+        android.os.PowerManager.THERMAL_STATUS_CRITICAL -> "critical"
+        android.os.PowerManager.THERMAL_STATUS_EMERGENCY -> "emergency"
+        android.os.PowerManager.THERMAL_STATUS_SHUTDOWN -> "shutdown"
+        else -> "unavailable"
     }
-
-    fun json() = JSONObject().put("callLimit", callLimit).put("lowPower", lowPower).put("thermal", thermal)
-    fun summary() = "$thermal · low power ${if (lowPower) "on" else "off"} · call limit $callLimit"
+    return HostConditions(host.snapshot().limit, power.isPowerSaveMode, thermal)
 }
 
 // A real device cannot be established from Build properties.
@@ -302,14 +292,17 @@ private fun replayFor(file: File, limit: Long, inputs: Map<String, Tensor>, name
 private class Measurement(val requestedPlacement: String, val cpuReference: CpuReference?,
                           val session: SessionDiagnostics, val samples: List<Long>,
                           val before: HostConditions, val after: HostConditions, val memory: RunMemory,
-                          val replay: Replay?) {
+                          recipe: Replay?) {
+    private val conditionCheck = before.assessment(listOfNotNull(after, cpuReference?.before, cpuReference?.after))
+    private val replay = recipe.takeUnless { conditionCheck == "grantChanged" }
     private val warm = WarmLatency(samples)
     private val environment = environmentHint(Build.HARDWARE, Build.PRODUCT)
     private val pageSizeBytes = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
         .takeIf { it > 0 }
 
     fun json() = JSONObject().apply {
-        put("schema", "nxrt.mobile.run.v6")
+        put("schema", "nxrt.mobile.run.v7")
+        put("conditionCheck", conditionCheck)
         put("requestedPlacement", requestedPlacement)
         put("cpuReference", cpuReference?.json())
         replay?.let {
@@ -347,6 +340,13 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
         val route = device + if (session.fallback) " · fallback" else ""
         val activation = session.plannedActivationBytes?.let { "Activation plan · $it bytes" }
             ?: "Use Estimate activations for a separate run."
+        val check = when (conditionCheck) {
+            "matched" -> "Host samples match"
+            "incomplete" -> "Thermal data unavailable. Timing conditions are uncertain."
+            "grantChanged" -> "Call limit changed. Repeat with a stable grant before comparing timings."
+            else -> "Power or thermal state changed. Repeat before comparing timings."
+        }
+        val cpu = cpuReference?.let { "\nCPU before · ${it.before.summary()}\nCPU after · ${it.after.summary()}" }.orEmpty()
         return """
             $route · ${session.successfulRuns} runs
             Environment $environment${pageSizeBytes?.let { " · $it B pages" }.orEmpty()}
@@ -357,7 +357,7 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
             $activation
             Before · ${before.summary()}
             After · ${after.summary()}
-        """.trimIndent() + "\n" + memory.summary() +
+        """.trimIndent() + cpu + "\n" + check + "\n" + memory.summary() +
             replay?.let { "\nReplay · ${it.recipe}" }.orEmpty() + cpuReference?.let { "\n" + it.summary() }.orEmpty()
     }
 }
@@ -531,7 +531,7 @@ internal fun Models(lifecycle: Lifecycle) {
         val (text, stats) = withContext(Dispatchers.Default) {
             val path = slot.open().absolutePath
             ensureActive()
-            val before = if (measure) HostConditions(context, host) else null
+            val before = if (measure) conditions(context, host) else null
             val estimate = mode == Inspection.Activations
             val sampleLoad = measure || mode == Inspection.Placement || estimate
             val baseline = if (sampleLoad) ProcessMemory.read() else null
@@ -572,10 +572,11 @@ internal fun Models(lifecycle: Lifecycle) {
                     }
                 }
                 Pair(text, last?.let {
-                    val after = HostConditions(context, host)
+                    val after = conditions(context, host)
                     val reference = candidate?.let { final ->
                         session.close()
-                        CpuReference.measure(path, graphLimit, host, tensors, names, final, count) { ensureActive() }
+                        CpuReference.measure(path, graphLimit, host, tensors, names, final, count,
+                            { conditions(context, host) }) { ensureActive() }
                     }
                     val replay = if (reference != null && inputs.isEmpty() && sizes.isEmpty() && attachment == null &&
                         requested in listOf("Automatic", "CPU only")) replayFor(File(path), graphLimit, tensors, names)
