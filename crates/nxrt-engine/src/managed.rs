@@ -461,6 +461,18 @@ impl ManagedTrajectory {
         Ok(self.staged.latest_retained_at_or_before(requested)?)
     }
 
+    /// Release earlier choices and their outputs. The current step stays
+    /// available. See [SlotTrajectory::retain_steps] for prefix dependencies.
+    pub fn retain_steps(mut self, keep: impl FnMut(NonZeroUsize) -> bool) -> Result<Self> {
+        self.staged = self.staged.retain_steps(keep)?;
+        Ok(self)
+    }
+
+    /// Measure the backing of displaced pins relative to the base and tip.
+    pub fn slot_retention(&self) -> Result<StateStorageRetention> {
+        Ok(self.staged.slot_retention()?)
+    }
+
     /// Bound the number of additional immutable slot versions for this attempt.
     pub fn limit_snapshots(mut self, limit: usize) -> Result<Self> {
         self.staged = self.staged.limit_snapshots(limit)?;

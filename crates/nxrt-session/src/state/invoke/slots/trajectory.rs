@@ -124,6 +124,74 @@ impl SlotTrajectory {
         Ok(self.outcomes[..end].last().map(|outcome| outcome.step))
     }
 
+    /// Release earlier outcomes where `keep` returns false. Visit only
+    /// retained steps before the tip, in order. The tip, original step
+    /// numbers, invocation limit and publication ticket stay unchanged.
+    /// Dropped outputs cannot be inspected. A displaced version may remain
+    /// pinned if it proves an exact prefix for a surviving outcome.
+    pub fn retain_steps(mut self, mut keep: impl FnMut(NonZeroUsize) -> bool) -> Result<Self> {
+        self.ticket.ensure_active()?;
+        let tip = self.steps();
+        let count = self.outcomes.len();
+        self.outcomes.retain(|o| o.step == tip || keep(o.step));
+        if self.outcomes.len() == count {
+            return Ok(self);
+        }
+
+        // A change covers the steps after the preceding change through
+        // its own boundary. Skip gaps without walking every unchanged slot
+        // at every step. An exact prefix needs the first subsequent full
+        // version, even if the outcome that supplied it was just dropped.
+        self.pins = 0;
+        if self.outcomes.len() == 1 {
+            self.changes.clear();
+            return Ok(self);
+        }
+        self.changes.retain(|_, changes| {
+            let mut remaining = self.outcomes.as_slice();
+            let mut needs_anchor = false;
+            changes.retain(|change| {
+                let end = remaining.partition_point(|o| o.step <= change.through);
+                remaining = &remaining[end..];
+                let visible = end != 0;
+                if matches!(change.before, Before::Prefix(_)) {
+                    needs_anchor |= visible;
+                    return visible;
+                }
+                let required = visible || needs_anchor;
+                needs_anchor = false;
+                if required && matches!(change.before, Before::Pin(_)) {
+                    self.pins += 1;
+                }
+                required
+            });
+            !changes.is_empty()
+        });
+        Ok(self)
+    }
+
+    /// Compare the base and tip with their union including all displaced
+    /// pins. Prefix lengths and ordinary outputs contribute no slot backing.
+    pub fn slot_retention(&self) -> Result<StateStorageRetention> {
+        self.ticket.ensure_active()?;
+        let live = self
+            .ticket
+            .base()
+            .get()
+            .0
+            .values()
+            .chain(self.tip.0.values());
+        let saved = self
+            .changes
+            .values()
+            .flatten()
+            .filter_map(|change| match &change.before {
+                Before::Pin(value) => Some(value),
+                _ => None,
+            });
+        StateStorageUsage::measure_retention(live, saved)
+    }
+
     /// Limit additional immutable slot versions retained after a step.
     /// Excludes the base, latest bundle, outputs and private execution workspace.
     /// Zero forbids pinning displaced versions, including prefix anchors.

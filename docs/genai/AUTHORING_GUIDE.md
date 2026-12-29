@@ -305,6 +305,37 @@ pub fn stage_pairs<'a>(
   publication returns just one selected result. Replacing the tip there
   releases its previous output too.
 
+#### Release workers after scoring
+
+A workflow can also keep every turn while scoring, then release older
+workers before committing. For example, after four calls to `advance`,
+keep a possible rewind to turn 2 and the current worker at turn 4.
+
+```rust
+use nxrt_engine::managed::{SlotScope, WorkflowAttempt};
+
+pub fn keep_second_and_tip(
+    attempt: WorkflowAttempt<'_>,
+) -> anyhow::Result<WorkflowAttempt<'_>> {
+    let before = attempt.slot_retention(SlotScope::All)?.additional_bytes();
+    let attempt = attempt.retain_turns(|turn| turn.get() == 2)?;
+    let after = attempt.slot_retention(SlotScope::All)?.additional_bytes();
+    println!("extra slot bytes {before} -> {after}");
+    Ok(attempt)
+}
+```
+
+The predicate visits only earlier retained workers. A discarded worker
+cannot be selected again. You can still inspect turn 3 and publish all
+four outputs, or rewind to 2 and replace the suffix. Releasing an earlier
+worker on another engine preserves the current worker's ownership and
+does not restore old promotion rights.
+
+The two-slot CPU fixture below reports 192 → 64 extra bytes with dense KV
+and 0 → 0 with shared pages. Both runs recover Host headroom for a new
+grant because the workers also hold recurrent state. The slot counters
+exclude tensor carries and outputs. Use the allocator to admit new work.
+
 Run the [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 on CPU with no model download.
 

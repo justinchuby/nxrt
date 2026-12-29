@@ -186,6 +186,44 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_output=all --nocache_test_results
 ```
 
+### Release earlier choices under memory pressure
+
+If you learn which chunks matter only after seeing their scores, use
+`advance` for each one. Inspect the outputs, then release choices you
+can rule out. This example keeps the newest result and any still
+available result at or after a caller-selected step.
+
+```rust
+use nxrt_session::state::SlotTrajectory;
+use std::num::NonZeroUsize;
+
+pub fn release_older(
+    attempt: SlotTrajectory,
+    earliest: NonZeroUsize,
+) -> anyhow::Result<SlotTrajectory> {
+    let before = attempt.slot_retention()?.additional_bytes();
+    let attempt = attempt.retain_steps(|step| step >= earliest)?;
+    println!("extra slot bytes {before} -> {} ({} snapshots)",
+             attempt.slot_retention()?.additional_bytes(),
+             attempt.retained_snapshots());
+    Ok(attempt)
+}
+```
+
+After four calls, `release_older(attempt, 3.try_into()?)?` leaves steps
+3 and 4 if you started with all four. The predicate sees only earlier
+retained steps, once each in ascending order. The tip always survives.
+Use `retain_steps(|_| false)` to keep only the tip. You can still advance
+within the original limit. Discarded steps lose their outputs and cannot
+be published. Nothing is replayed or committed.
+
+The byte query is optional. It measures intermediate slot backing beyond
+the base and the tip. A store without accounting can still release choices.
+A snapshot can share all its pages, and an earlier prefix may still need
+a later snapshot. Check the [recovery rules](architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
+before reducing `limit_snapshots`. For an ordered stream that must deliver
+every accepted output, use [workflow turns](genai/AUTHORING_GUIDE.md#release-workers-after-scoring).
+
 ## Run a workflow
 
 When the package owns the loop, it supplies slot bindings and groups.

@@ -188,6 +188,19 @@ fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyho
 
 #[test]
 fn sparse_boundaries_preserve_joint_state_across_skips_and_imports() -> anyhow::Result<()> {
+    check_sparse_boundaries(None)
+}
+
+#[test]
+fn pruned_boundaries_preserve_prefix_anchors_and_match_serial() -> anyhow::Result<()> {
+    // Every step before the tip can be skipped, pruned later or kept.
+    for initial_mask in 0..8 {
+        check_sparse_boundaries(Some(initial_mask))?;
+    }
+    Ok(())
+}
+
+fn check_sparse_boundaries(initial_mask: Option<usize>) -> anyhow::Result<()> {
     for mode in [Execution::Dense, Execution::Mixed, Execution::Paged] {
         let store = pool(64)?;
         let owner = if mode == Execution::Dense {
@@ -200,6 +213,11 @@ fn sparse_boundaries_preserve_joint_state_across_skips_and_imports() -> anyhow::
         let live = store.live_page_counts()?;
         // Every subset of the first three calls. The fourth is always selectable.
         for mask in 0..8usize {
+            let staged = initial_mask.unwrap_or(mask);
+            if mask & !staged != 0 {
+                continue;
+            }
+            let available = |step: usize| staged & (1 << (step - 1)) != 0;
             let kept = |step: usize| step == 4 || mask & (1 << (step - 1)) != 0;
             for requested in 1..=4usize {
                 let state = base.fork()?;
@@ -218,7 +236,9 @@ fn sparse_boundaries_preserve_joint_state_across_skips_and_imports() -> anyhow::
                     };
                     attempt = Some(match attempt {
                         None => components.stage(name, &state, &initial, 4.try_into()?, feeds)?,
-                        Some(prev) if kept(step - 1) => components.advance(name, prev, feeds)?,
+                        Some(prev) if available(step - 1) => {
+                            components.advance(name, prev, feeds)?
+                        }
                         Some(prev) => components.advance_replacing_tip(name, prev, feeds)?,
                     });
                     if step <= requested && kept(requested) {
@@ -226,6 +246,31 @@ fn sparse_boundaries_preserve_joint_state_across_skips_and_imports() -> anyhow::
                     }
                 }
                 let attempt = attempt.unwrap();
+                let attempt = if initial_mask.is_some() {
+                    let mut visited = Vec::new();
+                    let full = attempt.slot_retention()?;
+                    let subset = attempt.retain_steps(|step| {
+                        visited.push(step.get());
+                        kept(step.get())
+                    })?;
+                    assert!(visited.into_iter().eq((1..=3).filter(|&s| available(s))));
+                    let usage = subset.slot_retention()?;
+                    assert_eq!(usage.live, full.live);
+                    assert!(usage.additional_bytes() <= full.additional_bytes());
+                    if mask == 0 {
+                        assert_eq!(usage.additional_bytes(), 0);
+                        // The paged tensor importer shares unchanged
+                        // pages even though it cannot prove lineage.
+                        assert_eq!(
+                            full.additional_bytes() > 0,
+                            staged != 0 && mode == Execution::Dense,
+                            "{full:?}"
+                        );
+                    }
+                    subset
+                } else {
+                    attempt
+                };
                 assert_eq!(attempt.steps().get(), 4);
                 assert!(
                     attempt
@@ -349,6 +394,60 @@ fn later_capacity_failure_releases_all_private_versions() -> anyhow::Result<()> 
     assert_eq!(read(&mut components, &state)?, before);
     assert_eq!(store.live_page_counts()?, live);
     components.run("populate", &state, &feeds)?;
+    Ok(())
+}
+
+#[test]
+fn pruning_reuses_the_snapshot_budget_across_imports() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(store.clone()));
+    let (mut components, state) = setup(&owner, Execution::Mixed, 1)?;
+    let initial = state.version()?;
+    let serial = state.fork()?;
+    let x = row(3.)?;
+    let feeds = [("x", &x)];
+    let first = components
+        .stage("populate", &state, &initial, 4.try_into()?, &feeds)?
+        .limit_snapshots(2)?;
+    let second = components.advance("populate", first, &feeds)?;
+    assert_eq!(second.retained_snapshots(), 2);
+    let before = store.live_page_counts()?.0;
+    let usage = second.slot_retention()?;
+    assert_eq!(usage.additional_bytes(), 0);
+    assert!(usage.combined.logical_bytes > usage.live.logical_bytes);
+    let second = second.retain_steps(|_| false)?;
+    assert_eq!(second.retained_snapshots(), 0);
+    assert_eq!(second.slot_retention()?.combined, usage.live);
+    assert_eq!(store.live_page_counts()?.0, before);
+    // Another import needs the same two snapshot credits. Never
+    // resurrect step 1 when dropping the next tip.
+    let third = components.advance("populate", second, &feeds)?;
+    assert_eq!(third.retained_snapshots(), 2);
+    let fourth = components.advance_replacing_tip("populate", third, &feeds)?;
+    assert_eq!(fourth.retained_snapshots(), 2);
+    assert!(fourth.retained_steps().map(|s| s.get()).eq([2, 4]));
+    let fourth = fourth.retain_steps(|_| true)?;
+    assert_eq!(fourth.latest_retained_at_or_before(1.try_into()?)?, None);
+    for _ in 0..2 {
+        components.run("populate", &serial, &feeds)?;
+    }
+    assert_eq!(state.version()?, initial);
+    fourth.publish(2.try_into()?)?;
+    assert_eq!(
+        read(&mut components, &state)?,
+        read(&mut components, &serial)?
+    );
+    let version = state.version()?;
+    let again = components.stage("populate", &state, &version, 2.try_into()?, &feeds)?;
+    let again = components.advance("populate", again, &feeds)?;
+    again.cancellation().cancel();
+    assert!(again.slot_retention().is_err());
+    assert!(
+        again
+            .retain_steps(|_| panic!("cancelled decision"))
+            .is_err()
+    );
+    assert_eq!(state.version()?, version);
     Ok(())
 }
 
