@@ -90,6 +90,16 @@ typedef struct OgeSamplerVTable {
 } OgeSamplerVTable;
 
 /*
+ Unverified directory facts. Member sizes do not predict resident memory.
+ */
+typedef struct OgePackagePreview {
+  size_t entries;
+  uint64_t declared_bytes;
+  uint8_t has_manifest;
+  size_t metadata_documents;
+} OgePackagePreview;
+
+/*
  Borrowed incremental UTF-8, possibly empty or containing NUL. Copy before
  returning. Return zero to stop delivery, nonzero to accept another event.
  Calls are serial and synchronous. Blocking applies backpressure.
@@ -133,6 +143,18 @@ struct OgeSampler *oge_sampler_new(struct OgeSamplerVTable vtable);
  and not yet freed/consumed.
  */
 void oge_sampler_free(struct OgeSampler *sampler);
+
+/*
+ Inspect an exact archive suffix of at most 256 KiB. Returns 1 on success,
+ 0 with oge_last_error on failure. Never use a preview as load authorization.
+
+ # Safety
+ tail must point to len readable bytes and out to separate writable storage.
+ */
+int32_t oge_preview_package(const uint8_t *tail,
+                            size_t len,
+                            uint64_t total,
+                            struct OgePackagePreview *out);
 
 /*
  Validate the default managed text workflow declarations without binding

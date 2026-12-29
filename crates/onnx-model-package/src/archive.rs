@@ -120,20 +120,116 @@ pub struct PackageArchive<R> {
     pub(super) manifest: std::sync::Weak<crate::Manifest>,
 }
 
-impl<R: Read + Seek> PackageArchive<R> {
-    pub fn open(mut reader: R, limits: Limits) -> Result<Self> {
-        let index = index::Index::admit(&mut reader, limits)?;
-        let config = Config {
-            archive_offset: ArchiveOffset::Known(0),
-        };
-        let mut zip =
-            ZipArchive::with_config(config, reader).map_err(|e| context("directory", e))?;
-        if zip.len() as u64 != index.count
-            || zip.has_duplicate_names()
-            || zip.central_directory_start() != index.start
-        {
-            return Err(invalid("duplicate names or inconsistent ZIP directory"));
+fn directory<R: Read + Seek>(
+    mut reader: R,
+    limits: Limits,
+) -> Result<(ZipArchive<R>, index::Index)> {
+    let index = index::Index::admit(&mut reader, limits)?;
+    let config = Config {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let zip = ZipArchive::with_config(config, reader).map_err(|e| context("directory", e))?;
+    if zip.len() as u64 != index.count
+        || zip.has_duplicate_names()
+        || zip.central_directory_start() != index.start
+    {
+        return Err(invalid("duplicate names or inconsistent ZIP directory"));
+    }
+    Ok((zip, index))
+}
+
+// Preserve absolute ZIP offsets without allocating or synthesizing missing bytes.
+struct Tail<'a> {
+    bytes: &'a [u8],
+    total: u64,
+    position: u64,
+}
+
+impl Seek for Tail<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.position = match from {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.total.checked_add_signed(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
         }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
+impl Read for Tail<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.position >= self.total || out.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.total - self.position;
+        if remaining > self.bytes.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "ZIP directory exceeds preview window",
+            ));
+        }
+        let n = (&self.bytes[self.bytes.len() - remaining as usize..]).read(out)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+/// Unauthenticated directory hints only. No member, local header, manifest or CRC
+/// has been verified. Never use these names to open files or authorize execution.
+#[derive(Debug)]
+pub struct DirectoryPreview {
+    pub entries: usize,
+    pub declared_bytes: u64,
+    pub has_manifest: bool,
+    names: BTreeSet<String>,
+}
+
+impl DirectoryPreview {
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    /// Supply the exact final bytes of an object with the stated total length.
+    pub fn from_tail(bytes: &[u8], total: u64, limits: Limits) -> Result<Self> {
+        if bytes.len() as u64 > total {
+            return Err(invalid("tail longer than archive"));
+        }
+        let (zip, _) = directory(
+            Tail {
+                bytes,
+                total,
+                position: 0,
+            },
+            limits,
+        )?;
+        let mut unique = Names::default();
+        let mut names = BTreeSet::new();
+        let mut declared_bytes = 0u64;
+        for i in 0..zip.len() {
+            let entry = zip.by_index_data(i).map_err(|e| context(i, e))?;
+            let name = entry.name().map_err(|e| context(i, e))?.into_owned();
+            unique.insert(&name)?;
+            if name.as_bytes() != entry.name_raw() || !entry.is_file() {
+                return Err(invalid("expected regular ZIP member names"));
+            }
+            names.insert(name);
+            declared_bytes = declared_bytes
+                .checked_add(entry.size())
+                .ok_or_else(|| invalid("member sizes overflow"))?;
+        }
+        Ok(Self {
+            entries: zip.len(),
+            declared_bytes,
+            has_manifest: names.contains(crate::MANIFEST_FILE),
+            names,
+        })
+    }
+}
+
+impl<R: Read + Seek> PackageArchive<R> {
+    pub fn open(reader: R, limits: Limits) -> Result<Self> {
+        let (mut zip, index) = directory(reader, limits)?;
         let mut names = Names::default();
         let mut members = BTreeMap::new();
         let mut spans = Vec::new();

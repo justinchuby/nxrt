@@ -550,6 +550,34 @@ Only the Playground host reads available space. On Apple platforms see the
 [required reason for checking space before a write](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype).
 The host keeps this value local and excludes it from shared measurements.
 
+## Preview a remote package
+
+Select a pinned Hugging Face `.nxrtpackage` and tap **Preview package**.
+This is a separate network request. It works even for packages above the
+Playground installation limit. The app requests the final 256 KiB at most
+(the whole file when smaller). It requires a matching uncompressed HTTP
+206 response and never retries with an unrestricted GET. The transport may
+receive extra bytes before cancelling a noncompliant response.
+
+The Hub SDK fetches the suffix. The optional GenAI SDK reads its directory
+using the same Rust ZIP index checks as local admission.
+
+```swift
+let tail = try await pin.previewTail()
+let hints = try PackagePreview(tail: tail, totalBytes: pin.bytes)
+```
+
+```kotlin
+// Run network I/O on a worker thread.
+val hints = PackagePreview.fromTail(pin.previewTail(), pin.bytes)
+```
+
+Missing ranges or a directory larger than the window leave compatibility
+unknown. File counts, declared uncompressed bytes, a graph manifest and root
+metadata filenames are unverified hints. They cannot establish a valid default
+workflow, memory fit or device support. Preview bytes never enter the install
+cache. Install separately to verify the pinned length and SHA-256.
+
 ## Inspect a local package
 
 **Inspect model** checks two independent entry points. A standalone graph can

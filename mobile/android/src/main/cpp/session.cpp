@@ -747,6 +747,26 @@ const char *finishReason(OgeFinish value) {
 }
 } // namespace
 
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_ai_nxrt_GenerationNative_previewPackage(JNIEnv *env, jobject, jbyteArray tail, jlong total) {
+    return guarded<jlongArray>(env, [&] {
+        const auto count = env->GetArrayLength(tail);
+        if (count <= 0 || count > 262144 || total < count)
+            throw std::invalid_argument("Invalid package preview size");
+        std::vector<uint8_t> buffer(count);
+        env->GetByteArrayRegion(tail, 0, count, reinterpret_cast<jbyte *>(buffer.data()));
+        checked(env);
+        OgePackagePreview preview{};
+        if (!oge_preview_package(buffer.data(), buffer.size(), total, &preview)) generationFailure(env);
+        const jlong fields[] = {static_cast<jlong>(preview.entries), static_cast<jlong>(preview.declared_bytes),
+                                preview.has_manifest, static_cast<jlong>(preview.metadata_documents)};
+        auto result = required(env->NewLongArray(4));
+        env->SetLongArrayRegion(result, 0, 4, fields);
+        checked(env);
+        return result;
+    });
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_ai_nxrt_GenerationNative_checkTextGeneration(JNIEnv *env, jobject, jbyteArray input) {
     guarded<jint>(env, [&] {

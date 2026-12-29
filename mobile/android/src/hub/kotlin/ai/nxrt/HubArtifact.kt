@@ -150,6 +150,26 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
         }
     }
 
+    /** Unverified suffix for inspection only. Never publishes or resumes a transfer. */
+    fun previewTail(maxBytes: Int = 262144, checkCancelled: () -> Unit = {}): ByteArray =
+        previewWithConnection(maxBytes, checkCancelled) { it.openConnection() as HttpsURLConnection }
+
+    internal fun previewWithConnection(maxBytes: Int, checkCancelled: () -> Unit,
+                                       connect: (URL) -> HttpsURLConnection): ByteArray {
+        require(maxBytes in 1..262144 && bytes > 0) { "Choose 1 to 262144 preview bytes." }
+        val size = minOf(bytes, maxBytes.toLong()).toInt()
+        val start = bytes - size
+        val data = java.io.ByteArrayOutputStream(size)
+        read(url, bytes, checkCancelled, start, connect, preview = true, accept = { status, range ->
+            check(status == 206 && range == "bytes $start-${bytes - 1}/$bytes") {
+                "Expected the exact preview range. No full download requested."
+            }
+        }) { buffer, count -> data.write(buffer, 0, count) }
+        checkCancelled()
+        check(data.size() == size) { "Incomplete preview. Retry the pinned revision." }
+        return data.toByteArray()
+    }
+
     /** No I/O. Assumes a fresh download and verified copy on the same volume. */
     fun inspectInstall(availableBytes: Long? = null): InstallReport {
         require(availableBytes == null || availableBytes >= 0) { "Provide a nonnegative disk budget or null" }
@@ -234,7 +254,7 @@ private fun String.encoded(): ByteArray {
 
 private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long = 0,
                  connect: (URL) -> HttpsURLConnection = { it.openConnection() as HttpsURLConnection },
-                 accept: ((Int, String?) -> Unit)? = null, consume: (ByteArray, Int) -> Unit) {
+                 preview: Boolean = false, accept: ((Int, String?) -> Unit)? = null, consume: (ByteArray, Int) -> Unit) {
     var target = url
     for (hop in 0..8) {
         checkCancelled()
@@ -249,7 +269,8 @@ private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long
             request.readTimeout = 20000
             request.useCaches = false
             request.setRequestProperty("Accept-Encoding", "identity")
-            if (offset > 0) request.setRequestProperty("Range", "bytes=$offset-")
+            if (preview) request.setRequestProperty("Range", "bytes=$offset-${limit - 1}")
+            else if (offset > 0) request.setRequestProperty("Range", "bytes=$offset-")
             val status = request.responseCode
             when (status) {
                 301, 302, 303, 307, 308 -> {
@@ -293,7 +314,7 @@ private fun readBody(request: HttpsURLConnection, status: Int, limit: Long, offs
     request.inputStream.use { stream ->
         while (true) {
             checkCancelled()
-            val count = stream.read(buffer)
+            val count = stream.read(buffer, 0, minOf(left, buffer.size.toLong() - 1).toInt() + 1)
             if (count < 0) break
             check(count <= left) { "Response exceeded $limit bytes. Retry the pinned revision." }
             consume(buffer, count)

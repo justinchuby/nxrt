@@ -15,7 +15,9 @@ private class Fixture(url: URL) : HttpsURLConnection(url) {
     private val body = when (name) {
         "partial" -> "a"
         "corrupt" -> "bad"
-        "tail", "stale" -> "bc"
+        "preview", "wrong", "encoded", "tail", "stale" -> "bc"
+        "short" -> "b"
+        "extra", "full" -> "abc"
         "ignored" -> "abc"
         else -> "large private error body"
     }
@@ -25,6 +27,11 @@ private class Fixture(url: URL) : HttpsURLConnection(url) {
         assertEquals("identity", getRequestProperty("Accept-Encoding"))
         if (name == "tail" || name == "ignored") assertEquals("bytes=1-", getRequestProperty("Range"))
         return when (name) {
+            "previewRedirect" -> 302
+            "preview", "short", "extra", "full", "encoded", "wrong" -> {
+                assertEquals("bytes=1-2", getRequestProperty("Range"))
+                if (name == "full") 200 else 206
+            }
             "partial", "corrupt", "ignored" -> 200
             "tail", "stale" -> 206
             "loop", "downgrade", "redirect" -> 302
@@ -35,11 +42,13 @@ private class Fixture(url: URL) : HttpsURLConnection(url) {
 
     override fun getHeaderField(key: String?): String? = when (key) {
         "Content-Range" -> when (name) {
-            "tail" -> "bytes 1-2/3"
+            "wrong" -> "bytes 1-2/4"
+            "preview", "short", "extra", "encoded", "tail" -> "bytes 1-2/3"
             "stale" -> "bytes 0-1/3"
             else -> null
         }
         "Location" -> when (name) {
+            "previewRedirect" -> "https://cdn.invalid/preview.onnx"
             "loop" -> "loop.onnx"
             "downgrade" -> "http://cdn.invalid/tail"
             else -> "https://cdn.invalid/tail"
@@ -47,6 +56,7 @@ private class Fixture(url: URL) : HttpsURLConnection(url) {
         else -> null
     }
 
+    override fun getContentEncoding(): String? = if (name == "encoded") "gzip" else null
     override fun getContentLengthLong() = body.length.toLong()
     override fun getInputStream() = body.byteInputStream()
     override fun disconnect() {}
@@ -63,6 +73,14 @@ class HubHttpTest {
             else "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         return HubArtifact("""{"repository":"org/demo","filename":"$name.onnx",
             "revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":3,"sha256":"$digest"}""", 3)
+    }
+
+    @Test fun boundedPreview() {
+        fun read(name: String) = pin(name).previewWithConnection(2, {}) { Fixture(it) }
+        assertArrayEquals("bc".encodeToByteArray(), read("previewRedirect"))
+        for (name in listOf("full", "short", "extra", "wrong", "encoded", "loop", "downgrade")) {
+            assertThrows(Exception::class.java) { read(name) }
+        }
     }
 
     @Test fun resumeOnlyMatchingResponses() {

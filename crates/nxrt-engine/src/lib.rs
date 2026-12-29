@@ -190,6 +190,7 @@ pub use nxrt_metadata::GenerationDefaults;
 /// "this workflow executes one ONNX graph and that graph is a decoder" — and
 /// the loader's executor choice is layer 2 of the same classification.
 pub use nxrt_metadata::is_single_decoder_workflow;
+pub use nxrt_model_io::PackagePreview;
 pub use nxrt_scheduler::{
     FixedCapacity, GovernorReconfigureOutcome, GovernorSnapshot, HostEnvironment, ResourceLimit,
     ResourceLimits, adaptive_host_ram_budget, adaptive_os_memory_reserve, resolve_host_ram_budget,

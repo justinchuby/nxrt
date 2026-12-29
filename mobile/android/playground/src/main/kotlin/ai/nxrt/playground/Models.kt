@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.PackagePreview
 import ai.nxrt.GenerationModel
 import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
@@ -59,6 +60,9 @@ private const val example = "relu.onnx.textproto"
 
 private const val generationExample = "generation.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
+// Resolve large archives for a bounded directory preview only.
+private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else limit
+
 private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
 private fun localFile(root: File) = listOf(example, packagedExample, generationExample, "local.nxrtpackage")
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
@@ -110,7 +114,8 @@ private class Library(private val context: Context) {
     private fun availableBytes() = try { android.os.StatFs(directory.path).availableBytes }
         catch (_: IllegalArgumentException) { null }
 
-    fun inspect(plan: HubArtifact) = plan.inspectInstall(availableBytes())
+    fun inspect(plan: HubArtifact) = if (plan.bytes > limit) "Package size: ${plan.bytes} bytes"
+        else plan.inspectInstall(availableBytes()).explanation
 
     /** Completed blobs survive interruption. Publish the library marker last,
      * after the private assembly is complete and the selected graph is verified. */
@@ -159,6 +164,7 @@ private class Library(private val context: Context) {
             "This example is already installed. Select it from the library."
         }
         if (plan != null) {
+            require(plan.bytes <= limit) { "Preview only. Choose a file up to 64 MiB to install." }
             check(entries().none { it.source == plan.url.toString() }) {
                 "This revision is already installed. Select it from the library."
             }
@@ -682,7 +688,7 @@ internal fun Models(lifecycle: Lifecycle) {
                 }
                 if (source == Source.Search) {
                     HubSearch(idle, ::start) { pin ->
-                        storage = withContext(Dispatchers.IO) { library.inspect(pin).explanation }
+                        storage = withContext(Dispatchers.IO) { library.inspect(pin) }
                         plan = pin
                     }
                 } else if (source == Source.Link) {
@@ -699,8 +705,8 @@ internal fun Models(lifecycle: Lifecycle) {
                         require(supported(file.filename)) { "Select a .nxrtpackage or binary .onnx file." }
                         val checked = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
-                            val pin = HubArtifact.resolve(file.repository, file.filename, limit, file.revision) { task.ensureActive() }
-                            pin to library.inspect(pin).explanation
+                            val pin = HubArtifact.resolve(file.repository, file.filename, selectionLimit(file.filename), file.revision) { task.ensureActive() }
+                            pin to library.inspect(pin)
                         }
                         storage = checked.second
                         plan = checked.first
@@ -710,7 +716,30 @@ internal fun Models(lifecycle: Lifecycle) {
                 Text(selected.url.toString())
                 Text(storage)
                 Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-                Button({ start { refresh(library.install(selected, null)) } }, enabled = idle) { Text("Install model") }
+                if (selected.url.path.endsWith(".nxrtpackage", ignoreCase = true)) {
+                    var preview by remember(selected.descriptor) { mutableStateOf<PackagePreview?>(null) }
+                    OutlinedButton({
+                        start {
+                            preview = null
+                            preview = withContext(Dispatchers.IO) {
+                                val task = currentCoroutineContext()
+                                val tail = selected.previewTail { task.ensureActive() }
+                                PackagePreview.fromTail(tail, selected.bytes)
+                            }
+                        }
+                    }, enabled = idle) { Text("Preview package · up to ${minOf(selected.bytes, 262144L)} bytes") }
+                    preview?.let { info ->
+                        val manifest = if (info.hasManifest) "listed" else "absent"
+                        Text("Unverified directory · ${info.entries} files · ${info.declaredBytes} bytes unpacked\n" +
+                            "Graph manifest: $manifest · Workflow documents: ${info.metadataDocuments}",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (selected.bytes <= limit) {
+                    Button({ start { refresh(library.install(selected, null)) } }, enabled = idle) { Text("Install model") }
+                } else {
+                    Text("Preview only. Choose a file up to 64 MiB to install.")
+                }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }
             }
             Text("Photo classification", style = MaterialTheme.typography.titleMedium)
@@ -803,17 +832,18 @@ private fun HubSearch(idle: Boolean, start: (suspend () -> Unit) -> Unit, choose
     if (files.size > 20) Text("Showing 20 of ${files.size}. Narrow the filter to see more.")
     files.take(20).forEach { file ->
         val reason = when {
-            file.bytes > limit -> "Over 64 MiB"
+            file.bytes > selectionLimit(file.name) -> "Over 64 MiB"
             file.bytes <= 0 -> "Empty file"
             file.sha256 == null -> "Missing SHA-256"
             else -> null
         }
         TextButton({
-            start { choose(withContext(Dispatchers.Default) { snapshot.select(file.name, limit) }) }
+            start { choose(withContext(Dispatchers.Default) { snapshot.select(file.name, selectionLimit(file.name)) }) }
         }, modifier = Modifier.testTag("file-${file.name}"), enabled = idle && reason == null) {
             Column {
                 Text(file.name)
                 Text(reason ?: "${file.bytes} bytes", style = MaterialTheme.typography.bodySmall)
+                if (reason == null && file.bytes > limit) Text("Preview only")
             }
         }
     }
