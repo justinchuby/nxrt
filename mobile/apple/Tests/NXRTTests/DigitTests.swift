@@ -81,3 +81,18 @@ func classifyStroke() async throws {
   #expect(file.filename == "a b.onnx")
   #expect(throws: HubError.self) { try HubFileLink.parse("https://example.org/file") }
 }
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["NXRT_MNIST_MODEL"] == "download"))
+func browsePinnedModel() async throws {
+  let model = try descriptor()
+  let hits = try await HubSnapshot.search(model.repository)
+  let hit = try #require(hits.first { $0.repository == model.repository })
+  #expect(!hit.restricted)
+  let snapshot = try await HubSnapshot.browse(repository: hit.repository, revision: hit.revision)
+  #expect(snapshot.revision == hit.revision)
+  let entry = try #require(snapshot.files.first { $0.name == model.filename })
+  #expect(entry.sha256 != nil)
+  let artifact = try snapshot.select(filename: entry.name, maxBytes: entry.bytes)
+  #expect(artifact.url.absoluteString.contains(hit.revision))
+  #expect(throws: HubError.self) { try snapshot.select(filename: entry.name, maxBytes: 1) }
+}

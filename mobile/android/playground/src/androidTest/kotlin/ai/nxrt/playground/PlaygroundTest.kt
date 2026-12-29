@@ -158,6 +158,27 @@ class PlaygroundTest {
         check(cats.isNotEmpty())
     }
 
+    @Test fun searchHub() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        ui.onNodeWithText("Models").performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText("Check Hub file").fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        fun choose(target: SemanticsMatcher) {
+            val button = target and isEnabled() and hasClickAction()
+            ui.waitUntil(20000) { ui.onAllNodes(button).fetchSemanticsNodes().size == 1 }
+            ui.onNode(button).performScrollTo().performClick()
+        }
+        choose(hasText("Search"))
+        choose(hasText("Search Hugging Face"))
+        choose(hasTestTag("repo-onnxmodelzoo/mnist-12"))
+        choose(hasTestTag("file-mnist-12.onnx"))
+        waitForText("Install model")
+        ui.onNodeWithText("Inspect model").assertDoesNotExist()
+    }
+
     @Test fun publicModel() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         fun click(text: String) {

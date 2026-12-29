@@ -255,3 +255,26 @@ extension PlaygroundUITests {
     XCTAssertFalse(app.buttons["Restore branch"].isEnabled)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testSearchHub() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let search = app.segmentedControls.buttons["Search"]
+    if !search.waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve installed models.")
+      return XCTFail(app.debugDescription)
+    }
+    search.tap()
+    for title in ["Search Hugging Face", "onnxmodelzoo/mnist-12", "mnist-12.onnx"] {
+      let button = app.buttons[title]
+      guard button.waitForExistence(timeout: 20) else { return XCTFail(app.debugDescription) }
+      if !button.isHittable { app.swipeUp() }
+      button.tap()
+    }
+    XCTAssertTrue(app.buttons["Install model"].waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertFalse(app.buttons["Inspect model"].exists)
+  }
+}

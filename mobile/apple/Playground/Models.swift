@@ -259,7 +259,11 @@ struct Models: View {
   @State private var choice = DeviceChoice.automatic
   @Environment(\.scenePhase) private var phase
   @State private var report: Measurement?
-  @State private var useLink = true
+  @State private var source = Source.link
+  @State private var query = "onnxmodelzoo/mnist-12"
+  @State private var hits: [HubModel]?
+  @State private var browser: HubSnapshot?
+  @State private var filter = ""
   @State private var link = "https://huggingface.co/onnxmodelzoo/mnist-12/blob/main/mnist-12.onnx"
   @State private var repo = "onnxmodelzoo/mnist-12"
   @State private var revision = "main"
@@ -345,6 +349,69 @@ struct Models: View {
     }
   }
 
+  private enum Source { case link, repository, search }
+
+  private func browse(_ id: String, revision: String) {
+    start {
+      let snapshot = try await HubSnapshot.browse(repository: id, revision: revision)
+      try Task.checkCancellation()
+      filter = ""
+      browser = snapshot
+    }
+  }
+
+  @ViewBuilder private var discovery: some View {
+    if let snapshot = browser {
+      Text(snapshot.repository).font(.headline)
+      Text("Revision \(snapshot.revision)").font(.caption).textSelection(.enabled)
+      Button("Back to results") { browser = nil }
+      TextField("Filter ONNX files", text: $filter)
+      let files = snapshot.files.filter {
+        $0.name.lowercased().hasSuffix(".onnx") && (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter))
+      }
+      if files.isEmpty { Text("No matching ONNX files. Try a different filter or repository.") }
+      if files.count > 20 { Text("Showing 20 of \(files.count). Narrow the filter to see more.") }
+      ForEach(Array(files.prefix(20).enumerated()), id: \.offset) { _, file in
+        let reason = file.bytes > Library.limit ? "Over 64 MiB" : file.bytes == 0 ? "Empty file"
+          : file.sha256 == nil ? "Missing SHA-256" : nil
+        Button {
+          start {
+            let pin = try await Task.detached {
+              try snapshot.select(filename: file.name, maxBytes: Library.limit)
+            }.value
+            let report = try await Library.inspect(pin)
+            try Task.checkCancellation()
+            storage = report.explanation
+            plan = pin
+          }
+        } label: {
+          VStack(alignment: .leading) {
+            Text(file.name)
+            Text(reason ?? "\(file.bytes) bytes").font(.caption)
+          }
+        }.accessibilityLabel(file.name).accessibilityValue(reason ?? "\(file.bytes) bytes")
+          .disabled(reason != nil)
+      }
+    } else {
+      TextField("Model name or owner", text: $query).onChange(of: query) { _ in hits = nil }
+      Button("Search Hugging Face") {
+        start {
+          let models = try await HubSnapshot.search(query)
+          try Task.checkCancellation()
+          hits = models
+        }
+      }
+      if let hits {
+        if hits.isEmpty { Text("No repositories with a published revision found.") }
+        ForEach(hits, id: \.repository) { hit in
+          Button(hit.repository + (hit.restricted ? " · Access restricted" : "")) {
+            browse(hit.repository, revision: hit.revision)
+          }.disabled(hit.restricted)
+        }
+      }
+    }
+  }
+
   @ViewBuilder private var sources: some View {
     Section {
       Button("Add bundled ReLU") {
@@ -367,11 +434,14 @@ struct Models: View {
         Button("Change file") { self.plan = nil }
       } else {
         Group {
-          Picker("Source", selection: $useLink) {
-            Text("File link").tag(true)
-            Text("Repository").tag(false)
+          Picker("Source", selection: $source) {
+            Text("File link").tag(Source.link)
+            Text("Repository").tag(Source.repository)
+            Text("Search").tag(Source.search)
           }.pickerStyle(.segmented)
-          if useLink {
+          if source == .search {
+            discovery
+          } else if source == .link {
             TextField("Hugging Face file URL", text: $link)
               .keyboardType(.URL).privacySensitive()
           } else {
@@ -380,15 +450,17 @@ struct Models: View {
             TextField("File path", text: $filename)
           }
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
-        Button("Check Hub file") {
-          start {
-            let file = try useLink ? HubFileLink.parse(link)
-              : HubFileLink(repository: repo, revision: revision, filename: filename)
-            guard file.filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
-            let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
-                                                    filename: file.filename, maxBytes: Library.limit)
-            storage = try await Library.inspect(pin).explanation
-            plan = pin
+        if source != .search {
+          Button("Check Hub file") {
+            start {
+              let file = try source == .link ? HubFileLink.parse(link)
+                : HubFileLink(repository: repo, revision: revision, filename: filename)
+              guard file.filename.lowercased().hasSuffix(".onnx") else { throw LabError("Select a binary .onnx file.") }
+              let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
+                                                      filename: file.filename, maxBytes: Library.limit)
+              storage = try await Library.inspect(pin).explanation
+              plan = pin
+            }
           }
         }
       }
@@ -437,6 +509,8 @@ struct Models: View {
 
   private func select(_ entry: Entry?) {
     selected = entry
+    browser = nil
+    hits = nil
     declaration = nil
     signature = nil
     edits = [:]

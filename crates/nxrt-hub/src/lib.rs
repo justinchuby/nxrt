@@ -22,7 +22,7 @@ pub struct HubLimits {
     pub bytes: u64,
     pub files: usize,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DownloadFile {
     pub name: String,
     pub bytes: u64,
@@ -177,9 +177,11 @@ impl RepositoryInfo {
 }
 
 mod artifact;
+mod discovery;
 mod link;
 mod transfer;
 pub use artifact::{Artifact, InstallReport, metadata_url};
+pub use discovery::{SEARCH_BYTES, browse, search_results, search_url};
 pub use link::FileLink;
 pub use transfer::{Transfer, response_offset};
 

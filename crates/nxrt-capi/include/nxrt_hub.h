@@ -28,6 +28,37 @@ typedef struct NxrtHubTransfer NxrtHubTransfer;
 struct NxrtStatus *nxrt_hub_parse_link(const char *link, char **out);
 
 /*
+ Build the public model search URL. Does not perform I/O.
+
+ # Safety
+ Query must be a live UTF-8 C string. Output must be a disjoint writable pointer slot.
+ */
+struct NxrtStatus *nxrt_hub_search_url(const char *query, char **out);
+
+/*
+ Parse up to 256 KiB of public search results into pinned model summaries as JSON.
+
+ # Safety
+ Data must be readable for length bytes. Output must be a disjoint writable pointer slot.
+ */
+struct NxrtStatus *nxrt_hub_search_results(const uint8_t *data, size_t length, char **out);
+
+/*
+ Validate up to 8 MiB of metadata and list the commit and sized files as JSON.
+ A missing digest means the file cannot be automatically installed.
+
+ # Safety
+ Strings and listing of length bytes must be readable through return.
+ Output must be a disjoint writable pointer slot.
+ */
+struct NxrtStatus *nxrt_hub_browse(const char *repository,
+                                   const char *revision,
+                                   const uint8_t *listing,
+                                   size_t length,
+                                   size_t max_files,
+                                   char **out);
+
+/*
  Construct a metadata URL without credentials.
 
  # Safety
