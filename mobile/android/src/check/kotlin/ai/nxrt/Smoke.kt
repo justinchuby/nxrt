@@ -80,7 +80,7 @@ fun smoke(path: String) {
     }
     val measured = Session.open(path, diagnostics = true)
     measured.use {
-        it.enableActivationMemoryPlan()
+        check(it.enableActivationMemoryPlan())
         check(it.diagnostics().plannedActivationBytes == null)
         val values = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f))
         it.run(mapOf("X" to values), listOf("Y"))

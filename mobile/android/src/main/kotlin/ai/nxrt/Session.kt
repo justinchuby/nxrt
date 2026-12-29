@@ -263,11 +263,12 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
 
     /** Collect activation estimates for subsequent eligible runs on this session.
      * Requires diagnostics at open. Use a separate session for timing.
+     * Returns false for a partitioned session without a whole-graph estimate.
      */
-    fun enableActivationMemoryPlan() {
+    fun enableActivationMemoryPlan(): Boolean {
         checkOwner()
         check(handle != 0L) { "Enable activation planning before closing the session." }
-        sessionNative.enableActivationMemoryPlan(handle)
+        return sessionNative.enableActivationMemoryPlan(handle)
     }
 
     /** Requires opt-in at open. The snapshot survives close. */
@@ -317,7 +318,7 @@ private object Native {
     external fun open(path: ByteArray, diagnostics: Boolean, limit: Long, device: ByteArray?, fallback: Boolean, host: Long): Long
     external fun region(session: Long, index: Long): ExecutionRegion
     external fun placement(session: Long): SessionPlacement
-    external fun enableActivationMemoryPlan(session: Long)
+    external fun enableActivationMemoryPlan(session: Long): Boolean
     external fun diagnostics(session: Long): SessionDiagnostics
     external fun ports(session: Long, output: Boolean): Array<ModelPort>
     external fun run(

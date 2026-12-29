@@ -4,8 +4,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-ios.XXXXXXXX")
 simulator=${1:-}
+if [[ $# -gt 2 || "$simulator" == --playground || ( $# -eq 2 && ( "${2:-}" != --playground || -z "$simulator" ) ) ]]; then
+    echo "Usage: $0 [--simulator|UDID [--playground]]" >&2
+    exit 2
+fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-ios.XXXXXXXX")
 started=""
 cleanup() {
     if [[ -n "$started" ]]; then xcrun simctl shutdown "$started" || true; fi
@@ -98,3 +102,17 @@ for platform in iphoneos iphonesimulator; do
         fi
     done
 done
+
+if [[ "${2:-}" == --playground ]]; then
+    xcodebuild -project mobile/apple/Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
+        -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$work/playground" \
+        -parallel-testing-enabled NO -only-testing:DriftTests/RunMetricsTests \
+        -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
+    # An existing library makes the UI test skip to protect the caller's data.
+    for name in testUnavailablePlanIsDistinctFromZero testPackagedGraph; do
+        grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {
+            echo "$name did not pass. Use an iPhone simulator with an empty Playground library." >&2
+            exit 1
+        }
+    done
+fi

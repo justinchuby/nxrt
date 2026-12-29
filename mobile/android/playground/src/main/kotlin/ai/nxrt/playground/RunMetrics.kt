@@ -51,6 +51,13 @@ internal class RunMemory(val beforeLoad: ProcessMemory, val afterLoad: ProcessMe
 
     private fun size(bytes: Long?) = bytes?.let { "$it B" } ?: "unavailable"
 
+    fun activationSummary(bytes: Long?, planning: Boolean = true): String {
+        val estimate = if (planning) bytes?.let { "$it bytes" } ?: "unavailable for this run"
+            else "unavailable for partitioned execution"
+        return "Activation estimate · $estimate\n" +
+            "Excludes weights, persistent state and workspace. RSS covers the whole process.\n" + summary()
+    }
+
     fun loadSummary() = "Process RSS · before ${size(beforeLoad.residentBytes)} · loaded ${size(afterLoad.residentBytes)}"
 
     fun summary(): String {

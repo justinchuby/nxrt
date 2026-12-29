@@ -21,20 +21,28 @@ class Check : Instrumentation() {
     }
 
     // The first session and its graph file can both go away before the next stage.
-    private fun imagePipeline(graph: File) {
-        fun open(asset: String): Session {
+    private fun imagePipeline(graph: File, result: Bundle) {
+        fun open(asset: String, diagnostics: Boolean = false): Session {
             targetContext.assets.open(asset).use { input ->
                 graph.outputStream().use { input.copyTo(it) }
             }
-            return Session.open(graph.absolutePath)
+            return Session.open(graph.absolutePath, diagnostics = diagnostics)
         }
         val rgb = ByteArray(3 * 224 * 224)
         for (pixel in 0 until 224 * 224) {
             if (pixel % 224 < 112) rgb[3 * pixel] = 255.toByte()
             rgb[3 * pixel + 1] = 128.toByte()
         }
-        val prepared = open("mobilenet_input.onnx.textproto").use {
-            it.run(mapOf("rgb" to Tensor(2, longArrayOf(1, 224, 224, 3), rgb)), listOf("input"))
+        val prepared = open("mobilenet_input.onnx.textproto", diagnostics = true).use {
+            check(it.enableActivationMemoryPlan())
+            val initial = it.diagnostics()
+            check(initial.plannedActivationBytes == null && initial.successfulRuns == 0L)
+            val output = it.run(mapOf("rgb" to Tensor(2, longArrayOf(1, 224, 224, 3), rgb)), listOf("input"))
+            val plan = it.diagnostics()
+            val bytes = checkNotNull(plan.plannedActivationBytes)
+            check(bytes > 0 && plan.successfulRuns == 1L)
+            result.putLong("imageActivationBytes", bytes)
+            output
         }
         val image = prepared.getValue("input")
         check(image.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
@@ -60,7 +68,7 @@ class Check : Instrumentation() {
                 model.outputStream().use { input.copyTo(it) }
             }
             integerTensors(model.absolutePath)
-            imagePipeline(model)
+            imagePipeline(model, result)
             targetContext.assets.open("history.onnx.textproto").use { input ->
                 model.outputStream().use { input.copyTo(it) }
             }

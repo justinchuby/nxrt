@@ -3,6 +3,13 @@
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
+  func testUnavailablePlanIsDistinctFromZero() {
+    let sample = ProcessMemory(residentBytes: nil, lifetimePeakResidentBytes: nil)
+    let memory = RunMemory(beforeLoad: sample, afterLoad: sample, afterRuns: [sample])
+    XCTAssertTrue(memory.activationSummary(nil).contains("Activation estimate · unavailable"))
+    XCTAssertTrue(memory.activationSummary(0).contains("Activation estimate · 0 bytes"))
+  }
+
   func testWarmSeriesExcludesFirstAndUsesNearestRank() throws {
     let short = WarmLatency(samples: [.max, 4, 2, 3, 1])
     XCTAssertEqual(short.count, 4)

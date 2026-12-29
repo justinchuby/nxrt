@@ -336,11 +336,26 @@ class PlaygroundTest {
         }
         val owner = if (BuildConfig.BUNDLED_DRIFT_GLES) "Provider · ml_drift" else "Provider · "
         ui.onNodeWithText(owner, substring = true).assertExists()
+        ui.onNodeWithText("Estimate activations · 1 run").performScrollTo().performClick()
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Activation estimate · ", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        if (BuildConfig.BUNDLED_DRIFT_GLES) {
+            ui.onNodeWithText("unavailable for partitioned execution", substring = true).assertExists()
+        } else {
+            ui.onNodeWithText("Activation estimate · unavailable", substring = true).assertDoesNotExist()
+        }
+        ui.onNodeWithText(owner, substring = true).assertExists()
+        ui.onNodeWithText("Largest post-run RSS", substring = true).assertExists()
+        ui.onNodeWithText("Y · [1] · 4 bytes\n2.0", substring = true).assertExists()
+        ui.onNodeWithText("Local measurements").assertDoesNotExist()
         ui.onNodeWithText("Compare 5 runs with CPU").performScrollTo().performClick()
         ui.waitUntil(15000) {
             ui.onAllNodesWithText("Final outputs agree · 4 B", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("CPU warm median", substring = true).assertExists()
+        ui.onNodeWithText("Activation estimate · ", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("Use Estimate activations for a separate run.", substring = true).assertExists()
         val page = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
         ui.onNodeWithText("Environment ", substring = true).assertExists()
         ui.onNodeWithText("$page B pages", substring = true).assertExists()

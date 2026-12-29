@@ -5,6 +5,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RunMetricsTest {
+    @Test fun unavailablePlanIsDistinctFromZero() {
+        val sample = ProcessMemory(null, null)
+        val memory = RunMemory(sample, sample, listOf(sample))
+        assertTrue(memory.activationSummary(null).contains("Activation estimate · unavailable"))
+        assertTrue(memory.activationSummary(0L).contains("Activation estimate · 0 bytes"))
+    }
+
     @Test fun emptyTokenAndFirstTextHaveDistinctTimestamps() {
         val timing = StreamTiming()
         assertEquals(null, timing.rate)

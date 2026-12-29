@@ -538,9 +538,20 @@ Session.open(path, diagnostics = true, maxLoadBytes = 64L * 1024 * 1024).use { s
 
 ### Estimate activation storage for a concrete input
 
-Use a fresh diagnostic session with representative feeds. Before the first
+In Playground, select **Estimate activations · 1 run** in Models. This
+runs the graph once in a fresh diagnostic session with your edited inputs
+and placement. It shows the output, the estimated activation bytes and
+process memory samples. The samples include other app allocations and can
+miss transient peaks. The estimate and RSS measure different things. Do
+not sum them. An unavailable estimate is distinct from a zero-byte plan.
+This action has no timing export. **Measure** and **Compare** open new
+sessions without requesting activation planning.
+
+For a headless app, use a fresh diagnostic session. Before the first
 `run` in the examples above, call `try await session.enableActivationMemoryPlan()`
-in Swift or `session.enableActivationMemoryPlan()` in Kotlin. After execution
+in Swift or `session.enableActivationMemoryPlan()` in Kotlin. Both return
+`false` for partitioned execution. The session can still run on the chosen
+route and Playground still samples process RSS. After execution
 read `stats.plannedActivationBytes`. In C use
 `nxrt_enable_activation_memory_plan(session)` and read
 `planned_activation_bytes` from `NxrtSessionDiagnostics`.
@@ -551,8 +562,9 @@ concrete shapes and observed view aliases to estimate activation storage
 under buffer reuse. Actual allocations may differ. Weights, persistent
 state, device workspace and process overhead need separate accounting.
 
-A missing value (negative in C) means no complete estimate. Partitioned
-execution rejects this opt-in because regions have independent lifetimes.
+A missing value (negative in C) means no complete estimate. The C API
+returns `NXRT_NOT_IMPLEMENTED` for partitioned execution because regions
+have independent lifetimes.
 Replay can retain an earlier estimate. To compare shapes, use a fresh
 session for each. Playground timing comparisons leave planning off.
 

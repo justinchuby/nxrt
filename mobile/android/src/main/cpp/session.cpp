@@ -476,10 +476,15 @@ Java_ai_nxrt_Native_ports(JNIEnv *env, jobject, jlong ptr, jboolean output) {
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_Native_enableActivationMemoryPlan(JNIEnv *env, jobject, jlong ptr) {
-    guarded<int>(env, [&] {
-        check(env, nxrt_enable_activation_memory_plan(reinterpret_cast<NxrtSession *>(ptr)));
-        return 0;
+extern "C" JNIEXPORT jboolean JNICALL Java_ai_nxrt_Native_enableActivationMemoryPlan(JNIEnv *env, jobject, jlong ptr) {
+    return guarded<jboolean>(env, [&] {
+        auto status = nxrt_enable_activation_memory_plan(reinterpret_cast<NxrtSession *>(ptr));
+        if (status && nxrt_get_error_code(status) == NXRT_NOT_IMPLEMENTED) {
+            nxrt_release_status(status);
+            return JNI_FALSE;
+        }
+        check(env, status);
+        return JNI_TRUE;
     });
 }
 

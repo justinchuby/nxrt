@@ -167,9 +167,16 @@ public final class Session: Sendable {
 
   /// Opt into activation estimates for subsequent eligible runs of this session.
   /// Requires diagnostics at load. Use a separate session for timing.
-  public func enableActivationMemoryPlan() async throws {
+  /// Returns false for a partitioned session without a whole-graph estimate.
+  public func enableActivationMemoryPlan() async throws -> Bool {
     try await worker.perform { session in
-      try check(nxrt_enable_activation_memory_plan(session), "Enabling activation planning")
+      let status = nxrt_enable_activation_memory_plan(session)
+      if let status, nxrt_get_error_code(status) == NXRT_NOT_IMPLEMENTED {
+        nxrt_release_status(status)
+        return false
+      }
+      try check(status, "Enabling activation planning")
+      return true
     }
   }
 

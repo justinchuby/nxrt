@@ -458,6 +458,21 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.label.contains("Provider · "))
     #endif
     XCTAssertTrue(result.label.contains("Y · [1] · 4 bytes\n2.0"))
+    let estimate = app.buttons["Estimate activations · 1 run"]
+    if !estimate.isHittable { app.swipeUp() }
+    estimate.tap()
+    let planned = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label CONTAINS %@", "Activation estimate · "), object: result)
+    XCTAssertEqual(XCTWaiter.wait(for: [planned], timeout: 10), .completed)
+    #if TEST_DRIFT_METAL
+    XCTAssertTrue(result.label.contains("unavailable for partitioned execution"), result.label)
+    XCTAssertTrue(result.label.contains("Provider · ml_drift"), result.label)
+    #else
+    XCTAssertFalse(result.label.contains("Activation estimate · unavailable"), result.label)
+    #endif
+    XCTAssertTrue(result.label.contains("Largest post-run RSS"), result.label)
+    XCTAssertTrue(result.label.contains("Y · [1] · 4 bytes\n2.0"), result.label)
+    XCTAssertFalse(app.staticTexts["runMeasurements"].exists)
     let compare = app.buttons["Compare 5 runs with CPU"]
     if !compare.isHittable { app.swipeUp() }
     compare.tap()
@@ -466,6 +481,7 @@ extension PlaygroundUITests {
     XCTAssertTrue(timings.waitForExistence(timeout: 10))
     XCTAssertTrue(timings.label.contains("CPU warm median"), timings.label)
     XCTAssertTrue(timings.label.contains("Final outputs agree · 4 B"), timings.label)
+    XCTAssertTrue(timings.label.contains("Use Estimate activations for a separate run."), timings.label)
     #if targetEnvironment(simulator)
     XCTAssertTrue(timings.label.contains("Environment simulator"), timings.label)
     #else

@@ -167,7 +167,7 @@ private let input = Tensor([-1, 0, 2, 3], shape: [1, 4])
   await #expect(throws: NXRTError.self) { try await plain.enableActivationMemoryPlan() }
   await plain.close()
   let model = try await Session.load(fixture, diagnostics: true)
-  try await model.enableActivationMemoryPlan()
+  #expect(try await model.enableActivationMemoryPlan())
   #expect(try await model.diagnostics().plannedActivationBytes == nil)
   _ = try await model.run(["X": input], outputs: ["Y"])
   let stats = try await model.diagnostics()

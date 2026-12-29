@@ -45,7 +45,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-private enum class Inspection { Source, Placement, Run, Measure, Extended, Compare }
+private enum class Inspection { Source, Placement, Run, Measure, Extended, Compare, Activations }
 
 private val devicePolicies = listOf(
     "Automatic" to PlacementPolicy.Automatic,
@@ -312,7 +312,8 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
         val tail = warm.p95Nanoseconds?.let { " · p95 ${ms(it)}" }.orEmpty()
         val device = if (session.mixedPlacement) "mixed" else session.device
         val route = device + if (session.fallback) " · fallback" else ""
-        val activation = session.plannedActivationBytes?.let { "$it bytes" } ?: "unavailable"
+        val activation = session.plannedActivationBytes?.let { "Activation plan · $it bytes" }
+            ?: "Use Estimate activations for a separate run."
         return """
             $route · ${session.successfulRuns} runs
             Environment $environment${pageSizeBytes?.let { " · $it B pages" }.orEmpty()}
@@ -320,7 +321,7 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
             First ${ms(samples.first())} ms
             Warm ${warm.count} (ms) · median ${ms(warm.medianNanoseconds)} · SD ${ms(warm.populationStdDevNanoseconds)}$tail
             Kernel hits ${session.cacheHits} · misses ${session.cacheMisses} · prebound ${session.prebindHits}
-            Activation plan $activation
+            $activation
             Before · ${before.summary()}
             After · ${after.summary()}
         """.trimIndent() + "\n" + memory.summary() + cpuReference?.let { "\n" + it.summary() }.orEmpty()
@@ -479,17 +480,19 @@ internal fun Models(lifecycle: Lifecycle) {
             val path = slot.open().absolutePath
             ensureActive()
             val before = if (measure) HostConditions(context, host) else null
-            val sampleLoad = measure || mode == Inspection.Placement
+            val estimate = mode == Inspection.Activations
+            val sampleLoad = measure || mode == Inspection.Placement || estimate
             val baseline = if (sampleLoad) ProcessMemory.read() else null
             Session.open(path, diagnostics = sampleLoad, maxLoadBytes = graphLimit, placement = placement, admission = host).use { session ->
                 ensureActive()
                 val loaded = if (sampleLoad) ProcessMemory.read() else null
-                val memorySamples = if (measure) ArrayList<ProcessMemory>(count) else null
+                val memorySamples = if (measure || estimate) ArrayList<ProcessMemory>(count) else null
                 val evidence = session.preparationReport()
                 if (mode == Inspection.Placement) {
                     val rss = RunMemory(checkNotNull(baseline), checkNotNull(loaded), emptyList())
                     return@use Pair(evidence.summary + "\n" + rss.loadSummary(), null)
                 }
+                val planning = estimate && session.enableActivationMemoryPlan()
                 val signature = source.usingDefaults(evidence.signature)
                 val tensors = feeds(source.signature, signature, inputs, sizes)
                 val names = signature.outputs.map { it.name }
@@ -501,14 +504,18 @@ internal fun Models(lifecycle: Lifecycle) {
                     ensureActive()
                     val outputs = session.run(tensors, names)
                     ensureActive()
+                    memorySamples?.add(ProcessMemory.read())
                     if (measure) {
-                        memorySamples?.add(ProcessMemory.read())
                         val snapshot = session.diagnostics()
                         samples.add(checkNotNull(snapshot.lastRunNanoseconds))
                         last = snapshot
                     }
                     if (index == count - 1) {
-                        text = "${evidence.routeSummary}\n${preview(outputs)}"
+                        val summary = if (estimate) {
+                            val memory = RunMemory(checkNotNull(baseline), checkNotNull(loaded), checkNotNull(memorySamples))
+                            "\n" + memory.activationSummary(session.diagnostics().plannedActivationBytes, planning)
+                        } else ""
+                        text = "${evidence.routeSummary}$summary\n${preview(outputs)}"
                         if (mode == Inspection.Compare) candidate = outputs
                     }
                 }
@@ -713,6 +720,9 @@ internal fun Models(lifecycle: Lifecycle) {
                 OutlinedButton({ inspect(slot, Inspection.Measure) }, enabled = ready) { Text("Measure 5 runs") }
                 OutlinedButton({ inspect(slot, Inspection.Extended) }, enabled = ready) { Text("Measure 51 runs") }
                 OutlinedButton({ inspect(slot, Inspection.Compare) }, enabled = ready) { Text("Compare 5 runs with CPU") }
+                OutlinedButton({ inspect(slot, Inspection.Activations) }, enabled = ready) {
+                    Text("Estimate activations · 1 run")
+                }
                 result?.let { Text(it) }
                 report?.let { stats ->
                     Text("Local measurements", style = MaterialTheme.typography.titleMedium)
