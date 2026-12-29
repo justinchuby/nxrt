@@ -1506,7 +1506,8 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
             || (!matches!(
                 n.op_type.as_str(),
                 "Resize" | "Slice" | "Clip" | "Pad" | "CausalConvWithState" | "LinearAttention"
-            ) && n.inputs().iter().any(Option::is_none))
+            ) && !(n.op_type == "Attention" && n.inputs().len() == 7)
+                && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
                 "{id:?} {} requires a supported FP32 or internal FP16/BF16 projection signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
@@ -1556,6 +1557,13 @@ fn build_source(g: &Source, policy: GroupNorm) -> Result<lower::Plan> {
         }
         if scatters.contains_key(&out) {
             live.insert(input(n, 2)?);
+            continue;
+        }
+        if n.op_type == "Attention" && n.inputs().len() == 7 {
+            let r = mask::full_prefix(g, n)?;
+            captured.insert(input(n, 6)?);
+            live.extend(r.sources());
+            regions.insert(out, r);
             continue;
         }
         if let Some(r) =

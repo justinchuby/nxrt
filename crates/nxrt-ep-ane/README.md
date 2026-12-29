@@ -346,6 +346,11 @@ compare equal. ReduceMin, ReduceMax, ReduceMean, ReduceSum, ReduceL2 and
 ReduceSumSquare accept omitted axes for full reduction. The first four
 also preserve the input when axes are omitted and noop_with_empty_axes is set.
 
+Causal head-major Attention can align a shorter query span with the end
+of the keys when every explicit INT64 valid length is provably the full
+key length. A constant vector or expanded scalar suffices. The compiler
+broadcasts linear-size bounds over heads for up to 2049 keys.
+
 Grouped Attention accepts explicit zero softcap and internal
 FP16 or BF16 projections with matching operand types. Positive softcap and
 runtime position IDs remain unsupported.

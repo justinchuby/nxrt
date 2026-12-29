@@ -657,7 +657,7 @@ pub(super) fn op_with_mask(
                 window.right = Some(0);
             }
             let mask = match mask {
-                Mask::None if window.is_active() => Mask::Window(window),
+                Mask::None if window.is_active() => Mask::Window(window, 0),
                 _ if window.is_active() => return Err(unsupported()),
                 other => other,
             };

@@ -1,6 +1,55 @@
 //! Pack predicates directly into mask surfaces before FP16 narrowing.
 use super::*;
 
+// A causal attention span with an explicit full valid length ends at
+// the final key. An absent seventh input has different alignment semantics.
+pub(super) fn full_prefix(g: &Source, n: &Node) -> Result<Region> {
+    let [Some(q), Some(k), Some(v), None, None, None, Some(lengths)] = *n.inputs() else {
+        return Err("expected Q/K/V and only nonpad_kv_seqlen".into());
+    };
+    let [batch, _, queries, _] = dims(g, q)?[..] else {
+        return Err("expected head-major queries".into());
+    };
+    let [_, _, keys, _] = dims(g, k)?[..] else {
+        return Err("expected head-major keys".into());
+    };
+    if g.effective_opset(n).is_none_or(|v| v < 24)
+        || n.attributes.len() != 1
+        || n.attr("is_causal").and_then(|a| a.as_int()) != Some(1)
+        || ![q, k, v]
+            .iter()
+            .all(|&id| g.value(id).dtype() == DataType::Float32)
+        || queries > keys
+        || g.value(lengths).dtype() != DataType::Int64
+        || dims(g, lengths)? != [batch]
+        || g.value(lengths).is_graph_output()
+        || g.uses(lengths)
+            .iter()
+            .any(|&(user, slot)| slot != 6 || g.node(user).op_type != "Attention")
+    {
+        return Err("expected causal FP32 attention with private INT64 lengths per batch".into());
+    }
+    let full = if let Ok(expand) = producer(g, lengths, "Expand") {
+        let value = input(expand, 0)?;
+        let shape = input(expand, 1)?;
+        expand.inputs().len() == 2
+            && expand.attributes.is_empty()
+            && dims(g, value)?.is_empty()
+            && ints(g, value)? == [keys as i64]
+            && dims(g, shape)? == [1]
+            && ints(g, shape)? == [batch as i64]
+    } else {
+        constant(g, lengths, DataType::Int64)?
+            .data
+            .chunks_exact(8)
+            .all(|v| v == (keys as i64).to_le_bytes())
+    };
+    if !full {
+        return Err("nonpad_kv_seqlen must equal the complete key length in every batch".into());
+    }
+    Ok(Region::PrefixAttention([q, k, v], keys - queries))
+}
+
 fn integer_positions(g: &Source, id: ValueId) -> Option<std::sync::Arc<[i64]>> {
     Some(
         constant(g, id, DataType::Int64)

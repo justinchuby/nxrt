@@ -2650,6 +2650,82 @@ fn rotary_graph(adjacent: bool, packed: bool, first: i64) -> Graph {
     g
 }
 
+fn prefix_attention(lengths: &[i64], expand: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let batch = lengths.len();
+    let [q, k, v] = [2, 4, 4].map(|rows| {
+        let x = g.create_value(DataType::Float32, static_shape([batch, 1, rows, 8]));
+        g.add_input(x);
+        x
+    });
+    let ids = if expand {
+        let scalar = weight(&mut g, DataType::Int64, &[], &lengths[..1]);
+        let shape = weight(&mut g, DataType::Int64, &[1], &[batch as i64]);
+        let y = op(&mut g, "Expand", &[scalar, shape], &[batch], &[]);
+        g.value_mut(y).set_dtype(DataType::Int64);
+        y
+    } else {
+        weight(&mut g, DataType::Int64, &[batch], lengths)
+    };
+    let out = g.create_value(DataType::Float32, static_shape([batch, 1, 2, 8]));
+    let mut n = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, None, None, Some(ids)],
+        vec![out],
+    );
+    n.attributes.insert("is_causal".into(), Attribute::Int(1));
+    g.insert_node(n);
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn right_alignment_requires_complete_static_key_lengths() {
+    for expand in [false, true] {
+        let mut g = prefix_attention(&[4, 4], expand);
+        let p = plan(&g).unwrap();
+        assert_eq!(p.inputs.len(), 3);
+        let attn = g.value(g.outputs()[0]).producer().unwrap();
+        let length = input(g.node(attn), 6).unwrap();
+        if expand {
+            g.add_output(length);
+        } else {
+            g.add_input(length);
+        }
+        assert!(plan(&g).is_err());
+        assert!(plan(&prefix_attention(&[3, 4], expand)).is_err());
+    }
+    assert!(plan(&prefix_attention(&[4, 3], false)).is_err());
+    let mut g = prefix_attention(&[4], false);
+    g.set_opset_import("", 23);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_prefix_attention_places_the_last_query_at_the_last_key() {
+    // Uniform scores expose the first three values to row zero and all
+    // four values to row one. Distinct batches catch mask or value aliasing.
+    let values = [1., 2., 3., 10., 5., 6., 7., 14.]
+        .into_iter()
+        .flat_map(|v| [v; 8])
+        .collect::<Vec<_>>();
+    for expand in [false, true] {
+        let y = run_native(
+            prefix_attention(&[4, 4], expand),
+            &[&[0.; 32], &[0.; 64], &values],
+        );
+        for (row, mean) in y[0].chunks_exact(8).zip([2., 4., 6., 8.]) {
+            assert!(
+                row.iter().all(|v| (v - mean).abs() < 0.01),
+                "{row:?} vs {mean}"
+            );
+        }
+    }
+}
+
 fn window_attention(
     version: u64,
     len: usize,
