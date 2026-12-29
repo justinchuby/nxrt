@@ -139,17 +139,32 @@ fn tile_threads(width: i32, cooperative: bool) -> Option<u32> {
 
 // A SIMD group owns eight queries for one head. Reuse each K/V block
 // across the queries, keeping the online softmax and both sums in FP32.
-fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) -> (String, u32) {
+fn tiled_source(
+    geometry: [i32; 16],
+    scale: f32,
+    elem: &str,
+    cooperative: bool,
+    bytes: u32,
+) -> (String, u32) {
     let [_, heads, kv_heads, queries, keys, _, width, _, flags, ..] = geometry;
     let seq = flags & 4 != 0;
     let q_stride = if seq { heads } else { 1 };
     let kv_stride = if seq { kv_heads } else { 1 };
     let ratio = heads / kv_heads;
     let blocks = width / 8;
-    // Keep the 32-column score stride. A short bank uses only the
-    // fragments it needs. Slide its last 8-key load back into bounds and
-    // mask the repeated prefix before taking the row maximum.
-    let window = (keys.min(32) + 7) / 8 * 8;
+    // Four SIMD groups share both products when the 32x128 FP32 score
+    // slab and 32 row factors fit. The output reuses the same space
+    // after the final PV barrier. Short banks keep the smaller kernel.
+    // The independent kernel must reduce the same key windows so
+    // changing the query batch cannot change half rounding.
+    let long = width >= 40 && keys >= 512 && bytes >= 32 * (128 + 1) * 4;
+    let groups = if cooperative { 4 } else { 1 };
+    let stride = if long { 128 } else { 32 };
+    let lane_keys = stride / 4;
+    let vectors = lane_keys / 4;
+    // Slide a short bank's last 8-key load back into bounds and mask
+    // its repeated prefix before taking the row maximum.
+    let window = (keys.min(stride) + 7) / 8 * 8;
     let (fragment, masked) = if keys < window {
         let first = window - 8;
         let end = first + window - keys;
@@ -163,7 +178,7 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     let start = if keys < 32 {
         "0".to_owned()
     } else {
-        format!("{keys} % 32 == 0 ? offset : min(offset, {keys}-32)")
+        format!("{keys} % {stride} == 0 ? offset : min(offset, {keys}-{stride})")
     };
     let score = format!("score4[i]*{scale:e}f");
     let score = if window < 32 {
@@ -171,9 +186,9 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     } else {
         score
     };
-    let tile = if cooperative { 32 } else { 8 };
-    let reuse = cooperative && reuse_scores(width);
-    let columns = if reuse { width } else { 32 };
+    let tile = groups * 8;
+    let reuse = cooperative && (reuse_scores(width) || long);
+    let columns = if reuse { width.max(stride) } else { stride };
     let tiles = 1 + (queries - 1) / tile;
     let q_base = if seq {
         format!("(b * {queries} + pos) * {heads} + h")
@@ -207,9 +222,9 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
   int column = {column};
   auto bank = tensor<device {elem}, dextents<int32_t,2>, tensor_inline>(
       v - column, dextents<int32_t,2>({kv_stride} * {width}, {keys}));
-  auto probs = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(slab, dextents<int32_t,2>(32,32));
+  auto probs = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(slab, dextents<int32_t,2>({stride},32));
   mpp::tensor_ops::matmul2d<
-      mpp::tensor_ops::matmul2d_descriptor(32,{width},32,false,false,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      mpp::tensor_ops::matmul2d_descriptor(32,{width},{stride},false,false,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> pv;
   auto acc = pv.get_destination_cooperative_tensor<decltype(probs),decltype(bank),float>();
   for (int i=0; i<acc.get_capacity(); ++i) {{
@@ -272,7 +287,7 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
     #pragma unroll
     for(int j=0;j<{window};j+=8) {{
       simdgroup_float8x8 prob;
-      simdgroup_load(prob,scores+j,32);
+      simdgroup_load(prob,scores+j,{stride});
       #pragma unroll
       for(int d=0;d<{blocks};++d) {{
         simdgroup_{elem}8x8 val;
@@ -312,40 +327,61 @@ fn tiled_source(geometry: [i32; 16], scale: f32, elem: &str, cooperative: bool) 
             ),
         )
     };
-    let source = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  int tile_id = ucl::GetGroupId<1>();
-  int bh = tile_id / {tiles};
-  int b = bh / {heads}, h = bh % {heads};
-  int tid = ucl::GetLocalId<0>();
-  int sg = tid / 32;
-  int requested = (tile_id % {tiles}) * {tile} + sg * 8;
-  // Slide the last partial group back into bounds. All groups participate
-  // through the final barrier. Only newly requested rows are written.
-  int pos = {queries} % {tile} == 0 ? requested : min(requested, {queries}-8);
-  int lane = tid % 32;
-  int row = lane >> 2, col = (lane & 3) * 8;
-  int qi = ({q_base}) * {width};
-  int ki = ({kv_base}) * {width};
-  device const {elem}* q = reinterpret_cast<device const {elem}*>(args.query.GetHandle()) + qi;
+    let (operands, qinit, dot) = if long {
+        // A static reduction width must be divisible by 16. Explicit
+        // strides let the dynamic case read exactly one head, including
+        // sequence-first GQA, without staging or padding either operand.
+        let inner = if width % 16 == 0 {
+            width.to_string()
+        } else {
+            "mpp::tensor_ops::dynamic_length_v<int>".to_owned()
+        };
+        let product = if cooperative {
+            String::new()
+        } else {
+            format!(
+                "  auto probs = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(slab, dextents<int32_t,2>({stride},{tile}));"
+            )
+        };
+        (
+            String::new(),
+            format!(
+                r#"
+{product}
+  using Inputs = tensor<device {elem}, dextents<int32_t,2>, tensor_inline>;
+  auto qs = Inputs(reinterpret_cast<device {elem}*>(args.query.GetHandle()) + qi - sg*8*{q_stride}*{width},
+      dextents<int32_t,2>({width},{tile}), array<int,2>{{1,{q_stride}*{width}}});
+  auto keys = Inputs(reinterpret_cast<device {elem}*>(args.key.GetHandle()) + ki,
+      dextents<int32_t,2>({width},{keys}), array<int,2>{{1,{kv_stride}*{width}}});
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor({tile},{stride},{inner},false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<{groups}>> qk;
+"#
+            ),
+            r#"
+    auto ks = keys.slice(0, start);
+    qk.run(qs, ks, probs);
+    ucl::SyncThreads<WorkGroup, Local>();
+"#
+            .to_owned(),
+        )
+    } else {
+        (
+            format!(
+                r#"  device const {elem}* q = reinterpret_cast<device const {elem}*>(args.query.GetHandle()) + qi;
   device const {elem}* k = reinterpret_cast<device const {elem}*>(args.key.GetHandle()) + ki;
-  device {elem}* v = reinterpret_cast<device {elem}*>(args.value.GetHandle()) + ki;
-  device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle()) + qi;
-  alignas(16) threadgroup float slab[{tile}*{columns}];
-  threadgroup float* scores = slab + sg * 8 * 32;
-  simdgroup_{elem}8x8 query_tile[{blocks}];
+"#
+            ),
+            format!(
+                r#"  simdgroup_{elem}8x8 query_tile[{blocks}];
   #pragma unroll
   for (int d=0; d<{blocks}; ++d) {{
     simdgroup_load(query_tile[d], q+d*8, {q_stride}*{width});
   }}
-{init}
-  float peak = -INFINITY, norm = 0.0f;
-  for (int offset=0; offset<{keys}; offset+=32) {{
-    // Slide the final block back into bounds. Ignore the keys already
-    // included in the previous block before computing the maximum.
-    int start = {start};
-    #pragma unroll
+"#
+            ),
+            format!(
+                r#"    #pragma unroll
     for (int j=0; j<{window}; j+=8) {{
       simdgroup_float8x8 dot = simdgroup_float8x8(0.0f);
       #pragma unroll
@@ -354,16 +390,59 @@ MAIN_FUNCTION($0) {{
         simdgroup_load(kt,k+({fragment})*{kv_stride}*{width}+d*8,{kv_stride}*{width},ulong2(0),true);
         simdgroup_multiply_accumulate(dot,query_tile[d],kt,dot);
       }}
-      simdgroup_store(dot,scores+j,32);
+      simdgroup_store(dot,scores+j,{stride});
     }}
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    // Each lane owns eight consecutive scores. Vectorize the transfers
+"#
+            ),
+        )
+    };
+    // Shared QK requires 32 contiguous rows, so slide the last workgroup
+    // as a unit. The store guard suppresses rows owned by its predecessor.
+    let positions = if long && cooperative {
+        format!(
+            "  int requested = (tile_id % {tiles}) * 32;\n  int pos = min(requested, {queries}-32) + sg*8;"
+        )
+    } else {
+        format!(
+            r#"  int requested = (tile_id % {tiles}) * {tile} + sg * 8;
+  // Slide the last partial group back into bounds. All groups participate
+  // through the final barrier. Only newly requested rows are written.
+  int pos = {queries} % {tile} == 0 ? requested : min(requested, {queries}-8);"#
+        )
+    };
+    // Preserve existing short-kernel cache keys.
+    let score_count = if long { "32" } else { "eight" };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int tile_id = ucl::GetGroupId<1>();
+  int bh = tile_id / {tiles};
+  int b = bh / {heads}, h = bh % {heads};
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid / 32;
+{positions}
+  int lane = tid % 32;
+  int row = lane >> 2, col = (lane & 3) * {lane_keys};
+  int qi = ({q_base}) * {width};
+  int ki = ({kv_base}) * {width};
+{operands}  device {elem}* v = reinterpret_cast<device {elem}*>(args.value.GetHandle()) + ki;
+  device {elem}* out = reinterpret_cast<device {elem}*>(args.output.GetHandle()) + qi;
+  alignas(16) threadgroup float slab[{tile}*{columns}];
+  threadgroup float* scores = slab + sg * 8 * {stride};
+{qinit}{init}
+  float peak = -INFINITY, norm = 0.0f;
+  for (int offset=0; offset<{keys}; offset+={stride}) {{
+    // Slide the final block back into bounds. Ignore the keys already
+    // included in the previous block before computing the maximum.
+    int start = {start};
+{dot}    // Each lane owns {score_count} consecutive scores. Vectorize the transfers
     // but keep the scalar maximum and sum in their original order.
-    threadgroup float4* score4 = reinterpret_cast<threadgroup float4*>(scores + row*32 + col);
-    float4 p[2];
+    threadgroup float4* score4 = reinterpret_cast<threadgroup float4*>(scores + row*{stride} + col);
+    float4 p[{vectors}];
     float next = peak;
     #pragma unroll
-    for (int i=0;i<2;++i) {{
+    for (int i=0;i<{vectors};++i) {{
       p[i] = {score};
       #pragma unroll
       for(int j=0;j<4;++j) {{
@@ -376,7 +455,7 @@ MAIN_FUNCTION($0) {{
     float decay=exp(peak-next);
     float mass=0.0f;
     #pragma unroll
-    for(int i=0;i<2;++i) {{
+    for(int i=0;i<{vectors};++i) {{
       float4 w=exp(p[i]-next);
       #pragma unroll
       for(int j=0;j<4;++j) mass+=w[j];
@@ -551,19 +630,20 @@ pub(super) fn emit(
         (format!("({head}) * {keys}"), 1)
     };
     let mut bindings = vec![(c"query", query), (c"key", key), (c"value", value)];
-    if parallel
-        && extra.is_empty()
-        && can_tile(geometry)
-        && builder.supports_tensor_ops()?
-        && let Some(threads) = tile_threads(
-            width,
-            cooperative_pv(geometry, builder.max_workgroup_bytes()?)
-                && builder.supports_x_workgroup(128)?,
-        )
-    {
-        let (source, tiles) = tiled_source(geometry, scale, elem, threads == 128);
-        // SAFETY: in-bounds eight-query windows, complete key fragments and eight-column
-        // aligned heads. Packed geometry bounds all offsets and output rows.
+    let tile =
+        if parallel && extra.is_empty() && can_tile(geometry) && builder.supports_tensor_ops()? {
+            let bytes = builder.max_workgroup_bytes()?;
+            let cooperative =
+                cooperative_pv(geometry, bytes) && builder.supports_x_workgroup(128)?;
+            tile_threads(width, cooperative).map(|threads| (threads, bytes))
+        } else {
+            None
+        };
+    if let Some((threads, bytes)) = tile {
+        let (source, tiles) = tiled_source(geometry, scale, elem, threads == 128, bytes);
+        // SAFETY: query tiles slide back into bounds as a unit for shared QK,
+        // or eight rows at a time otherwise. Packed geometry bounds all head
+        // strides, key fragments and output rows.
         return unsafe {
             builder.shader(
                 &source,
@@ -1017,9 +1097,9 @@ mod tests {
             shape[3] = queries;
             shape[4] = keys;
             assert!(can_tile(shape) && cooperative_pv(shape, 12416));
-            assert_eq!(tiled_source(shape, 0.125, "half", true).1, tiles);
+            assert_eq!(tiled_source(shape, 0.125, "half", true, 12416).1, tiles);
             assert_eq!(
-                tiled_source(shape, 0.125, "half", false).1,
+                tiled_source(shape, 0.125, "half", false, 12416).1,
                 (queries as u32).div_ceil(8)
             );
         }
@@ -1031,18 +1111,49 @@ mod tests {
             shape[7] = width;
             assert!(can_tile(shape) && cooperative_pv(shape, bytes));
             assert!(!cooperative_pv(shape, bytes - 1));
-            let (source, _) = tiled_source(shape, 0.125, "half", true);
+            let (source, _) = tiled_source(shape, 0.125, "half", true, bytes);
             let columns = if shared { width } else { 32 };
             assert!(source.contains(&format!("threadgroup float slab[32*{columns}]")));
             assert_eq!(source.contains("threadgroup float* rows = slab;"), shared);
             assert_eq!(source.contains("threadgroup float rows["), !shared);
         }
         for wide in [false, true] {
-            let (source, _) = tiled_source(geom, 0.125, "half", wide);
+            let (source, _) = tiled_source(geom, 0.125, "half", wide, 12416);
             assert_eq!(source.contains("pv.run("), wide);
             assert_eq!(source.contains("bank.slice(column, start)"), wide);
             assert!(!source.contains("threadgroup float values["));
             assert!(source.contains("simdgroup_multiply_accumulate(dot,"));
+        }
+    }
+
+    #[test]
+    fn shared_dot_respects_memory_and_head_strides() {
+        for (keys, bytes, shared) in [
+            (511, 32768, false),
+            (512, 16511, false),
+            (512, 16512, true),
+            (513, 32768, true),
+        ] {
+            for width in [40, 64, 80, 128, 160, 192] {
+                let shape = [2, 4, 2, 129, keys, 0, width, width, 4, 0, 0, 0, 0, 0, 0, 0];
+                if !cooperative_pv(shape, bytes) {
+                    continue;
+                }
+                let (source, tiles) = tiled_source(shape, 0.125, "half", true, bytes);
+                assert_eq!(tiles, 5);
+                assert_eq!(source.contains("qk.run("), shared);
+                if width <= 128 {
+                    let small = tiled_source(shape, 0.125, "half", false, bytes).0;
+                    assert_eq!(small.contains("offset+=128"), shared);
+                    assert_eq!(small.contains("qk.run("), shared);
+                }
+                if shared {
+                    assert!(source.contains(&format!("slab[32*{}]", 128.max(width))));
+                    assert!(source.contains("threadgroup float* rows = slab;"));
+                    assert_eq!(source.contains("dynamic_length_v"), width % 16 != 0);
+                    assert!(source.contains(&format!("array<int,2>{{1,2*{width}}}")));
+                }
+            }
         }
     }
 
@@ -1135,6 +1246,10 @@ mod tests {
                 // exercise more than one workgroup along the query axis.
                 ([2, 4, 2, 32, 512, 64, 64], false),
                 ([2, 4, 2, 32, 512, 128, 128], false),
+                ([2, 4, 2, 32, 513, 40, 40], false),
+                ([1, 2, 1, 129, 639, 80, 80], false),
+                ([1, 1, 1, 32, 2560, 40, 40], false),
+                ([1, 1, 1, 32, 4096, 64, 64], false),
                 // Wide heads with overlapping tails and the short-query fallback.
                 ([1, 2, 1, 17, 77, 160, 160], false),
                 ([1, 2, 1, 257, 77, 160, 160], false),
@@ -1223,7 +1338,14 @@ mod tests {
                     .enumerate()
                     .map(|(port, (shape, _))| {
                         (0..shape.iter().product::<usize>())
-                            .map(|i| encode((((i * 17 + port * 3) % 43) as f32 - 21.) / 16.))
+                            .map(|i| {
+                                if t >= 2048 && s == 32 {
+                                    // Exercise non-exact FP32 dot sums on long spatial banks.
+                                    encode((((i * 397 + port * 193) % 1009) as f32 - 504.) / 377.)
+                                } else {
+                                    encode((((i * 17 + port * 3) % 43) as f32 - 21.) / 16.)
+                                }
+                            })
                             .collect::<Vec<_>>()
                     })
                     .collect::<Vec<_>>();
