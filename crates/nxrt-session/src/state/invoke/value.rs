@@ -27,10 +27,34 @@ pub(super) enum KvTransfer {
     BorrowRows,
 }
 
+/// Conflict scope of a synchronous row loan or import. This only answers
+/// whether two accesses can overlap. It grants no authority to share state.
+#[derive(Clone, Copy)]
+pub struct KvRowAccess<'a>(Option<&'a dyn Sync>);
+
+impl<'a> KvRowAccess<'a> {
+    /// An isolated bank or a fresh allocation that cannot conflict with a peer.
+    pub const INDEPENDENT: Self = Self(None);
+
+    /// All handles to a pool must pass the same underlying Arc allocation.
+    /// Decline the capability if a single conflict scope cannot be identified.
+    pub fn pool<T: Sync>(pool: &'a Arc<T>) -> Self {
+        Self(Some(pool.as_ref()))
+    }
+
+    fn compatible(self, other: Self) -> bool {
+        match (self.0, other.0) {
+            // Both allocations are borrowed here. Never persist their addresses.
+            (Some(a), Some(b)) => !std::ptr::addr_eq(a, b),
+            _ => true,
+        }
+    }
+}
+
 pub trait KvRowStore: Send + Sync {
-    /// Accept exact single-lane rows directly from an independent pin.
-    fn supports_row_import(&self) -> bool {
-        false
+    /// Accept exact single-lane rows directly from a compatible pin.
+    fn row_import_access(&self) -> Option<KvRowAccess<'_>> {
+        None
     }
 
     /// Import only the visible rows. A failed read discards the whole child.
@@ -343,11 +367,11 @@ pub trait StoredKv: Send + Sync {
         false
     }
 
-    /// Lend exact single-lane rows while an independent destination writes.
-    /// Acquisition must be nonblocking and reads must never acquire a pool
-    /// lock. Shared page pools should offer range export instead.
-    fn supports_row_loan(&self) -> bool {
-        false
+    /// Lend exact single-lane rows while a compatible destination writes.
+    /// Fail on conflicting access and hold no pool lock across import.
+    /// Offer range export as well for transfers within the same pool.
+    fn row_loan_access(&self) -> Option<KvRowAccess<'_>> {
+        None
     }
 
     fn borrow_rows(&self, _history: KvHistory) -> Result<Box<dyn KvRowReader + '_>> {
@@ -545,8 +569,9 @@ impl KvOwner {
         }
         if kv.history.batch == 1
             && kv.history.length != 0
-            && store.supports_row_import()
-            && value.supports_row_loan()
+            && let Some(write) = store.row_import_access()
+            && let Some(read) = value.row_loan_access()
+            && read.compatible(write)
         {
             return Ok((KvTransfer::BorrowRows, 0));
         }

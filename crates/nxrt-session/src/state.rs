@@ -48,10 +48,10 @@ mod invoke;
 pub use invoke::{
     BoundInvocation, BundleOwner, CollectionType, ExactKvPrefixes, InvocationOutputs,
     InvocationPort, InvocationSession, InvocationType, KvBlocks, KvDirect, KvExport, KvImport,
-    KvOwner, KvRowStore, PendingAppendChunk, PendingInvocation, ProjectedKv, RowAppend, RowRead,
-    RowReplacement, SharedStateInput, SlotBinding, SlotFrame, SlotRecovery, SlotResults,
-    SlotTrajectory, StateMigration, StateOwner, StateRequirements, StateSlots, StateValue,
-    StoredKv, TensorKvBinding, TensorLink,
+    KvOwner, KvRowAccess, KvRowStore, PendingAppendChunk, PendingInvocation, ProjectedKv,
+    RowAppend, RowRead, RowReplacement, SharedStateInput, SlotBinding, SlotFrame, SlotRecovery,
+    SlotResults, SlotTrajectory, StateMigration, StateOwner, StateRequirements, StateSlots,
+    StateValue, StoredKv, TensorKvBinding, TensorLink,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};

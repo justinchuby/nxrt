@@ -1382,7 +1382,7 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
         "{short:#}"
     );
     let plan = blocked.plan_resume(&mut state, 56)?;
-    assert_eq!(plan.kv_staging_bytes(), 32);
+    assert_eq!(plan.kv_staging_bytes(), 0);
     assert_eq!(
         plan.slot_group_transfers()
             .collect::<anyhow::Result<Vec<_>>>()?,
@@ -1391,7 +1391,7 @@ fn live_resume(providers: ExecutionProviderOrder) -> anyhow::Result<()> {
             nxrt_engine::managed::SlotGroupTransfer {
                 migrated_slots: 2,
                 host_copy_bytes: 48,
-                kv_staging_bytes: 32,
+                kv_staging_bytes: 0,
                 ..Default::default()
             }
         ),]

@@ -666,7 +666,7 @@ The [group accounting test](../../../crates/nxrt-engine/tests/state_kv_pages/inv
 merges two source groups into one destination group. Check 32 shared bytes,
 32 copied bytes and 8 separate carry bytes before any page export. Also
 check two empty histories changing owners and a mixed group with 48 bytes
-to copy, 32 bytes of staging and an 8-byte retained output.
+to copy, zero KV tensor staging between pools and an 8-byte retained output.
 
 The [two-program package tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/transfer.rs)
 stage a consumer forward before transferring the writer. Cancel after
@@ -843,10 +843,14 @@ and leaves the paged source readable for retry.
 
 Reverse the transfer from an eleven-row bank into three-row pages.
 The same 1 B grant suffices for Host tensor staging. The store reuses a
-24 B private gather row across both heads. A paged source still needs
-72 B of staging for this geometry. Check that 71 B fails, that two owners
-can use one pool, and that a short second head or pool exhaustion retires
-all pages of a partial import.
+24 B private gather row across both heads. Repeat with two-row source
+pages and three-row destination pages under the same 1 B grant. Check
+that transfer reads add no provider invocation bytes. Under two owners of
+the same pool, verify that 71 B fails and a single 72 B block suffices.
+A short second head or pool exhaustion retires all pages of a partial
+import. Withdraw a loan after planning and require a new plan before any
+allocation. Hold a conflicting reader or writer, then retry. Trimming
+the pinned history must fail without changing a previous import.
 
 The [package test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
 switches storage after three committed turns. The logical move still costs

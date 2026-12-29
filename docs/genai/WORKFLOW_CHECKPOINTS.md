@@ -223,10 +223,52 @@ from the graph's history requirements.
 | Goal | Entry point |
 | --- | --- |
 | Save a managed generation session across restarts | `Engine::write_workflow_session_state` and `restore_workflow_session_state` as above |
-| Move directly between two live engines | [Version-checked handoff](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines) |
+| Move directly between two live engines | [Version-checked handoff](#move-a-session-between-live-engines) |
 | Run a tensor-driven workflow without generation | [ManagedWorkflow checkpoint files](../architecture/STATE_OPERATORS.md#managed-checkpoint-files) with a caller-supplied deployment digest |
 | Recover a named session on another serving worker | [Serving worker recovery](../NATIVE_SESSION_STATE.md#serving-worker-recovery) |
 | Save a Native decode-core session | [Native decoder files](../NATIVE_SESSION_STATE.md) |
+
+### Move a session between live engines
+
+If both engines are in the same process and trusted to share the same
+deployment, skip the file. Open the same checkpoint-enabled package on
+both sides as in step 2. After generating a turn on `source`, take the
+current versions of its session `from` and the receiving session `to`.
+Here `peer` is the receiving engine and `bytes` is your logical Host copy
+limit in bytes.
+
+```rust
+let a = source.session_version(from)?;
+let b = peer.session_version(to)?;
+let report = source.handoff_managed_session_at_version(&a, &mut peer, &b, bytes)?;
+```
+
+A successful handoff **replaces the receiving session and closes the source
+session**. Continue with `peer.generate_in_session(to, next_request)?`.
+Fork first if you need to keep the source branch. On a stale version,
+check both sessions again before deciding which state to keep.
+A `SessionRetirementFailure` means the receiver has already committed.
+Continue on the receiver and resolve source cleanup separately.
+See [handoff and retirement errors](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines).
+
+Use `report.host_copy_bytes` to see how much logical data moved and
+`report.kv_staging_bytes` for peak temporary KV tensor space. Independent
+paged pools copy rows directly, even with different page sizes. Zero
+staging still requires destination pages and can require a multi-head
+gather row. Sharing an authorized KV owner also avoids copying that
+history. Two separate owners using the same page pool require a temporary
+block. NXRT selects the route automatically.
+
+Run the [handoff test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+to compare the resumed turn against a fork and verify that a short copy
+budget leaves both sessions intact.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=managed_handoff_prices_real_rows_and_preserves_forks \
+  --test_output=all --nocache_test_results
+```
 
 ### Stream a single KV value from a bare graph
 

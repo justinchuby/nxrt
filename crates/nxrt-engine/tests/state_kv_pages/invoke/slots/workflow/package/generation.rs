@@ -652,11 +652,11 @@ fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> 
         Ok(e.export_workflow_kv(&id, "left")?.map(|t| t.to_vec_f32()))
     };
     // Five rows of two f32 values for each of K and V, but only two tokens.
-    for (start, end, owner, kv_bytes, staging) in [
-        (Paged, Contiguous, None, 80, 0),
-        (Contiguous, Paged, None, 80, 0),
-        (Paged, Paged, None, 80, 32),
-        (Paged, Paged, Some(shared), 0, 0),
+    for (start, end, owner, kv_bytes) in [
+        (Paged, Contiguous, None, 80),
+        (Contiguous, Paged, None, 80),
+        (Paged, Paged, None, 80),
+        (Paged, Paged, Some(shared), 0),
     ] {
         // The retained tensor payload also crosses allocation scopes.
         let bytes = kv_bytes + 8;
@@ -703,7 +703,7 @@ fn managed_handoff_prices_real_rows_and_preserves_forks() -> anyhow::Result<()> 
         assert_eq!(history(&source, from.to_string())?, expected);
         let report = source.handoff_managed_session_at_version(&a, &mut peer, &b, bytes)?;
         assert_eq!(report.host_copy_bytes, bytes);
-        assert_eq!(report.kv_staging_bytes, staging);
+        assert_eq!(report.kv_staging_bytes, 0);
         assert_eq!(report.shared_slots, usize::from(kv_bytes == 0));
         assert_eq!(report.migrated_slots, usize::from(kv_bytes > 0));
         assert!(!original.is_current() && !replaced.is_current());

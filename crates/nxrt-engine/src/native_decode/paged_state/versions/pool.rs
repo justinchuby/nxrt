@@ -97,6 +97,14 @@ impl ReadLoan<'_> {
         self.cache.as_deref().expect("live read loan")
     }
 }
+impl std::ops::Deref for ReadLoan<'_> {
+    type Target = PagedKvCache;
+
+    fn deref(&self) -> &Self::Target {
+        self.cache()
+    }
+}
+
 impl Drop for ReadLoan<'_> {
     fn drop(&mut self) {
         let mut pool = self.store.lock();
