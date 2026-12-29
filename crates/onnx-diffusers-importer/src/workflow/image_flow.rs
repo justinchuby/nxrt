@@ -298,7 +298,7 @@ pub(super) fn assemble(
         )?,
     ));
     if video {
-        wf = select_output_frames(wf, &mut stages, limits, frames)?;
+        wf = select_output_frames(wf, &mut stages, limits, frames, false)?;
         stages.push(Stage::policy(
             "latent_frames",
             nxrt_mobius::models::diffusion::policy::latent_frames(limits, channels)?,

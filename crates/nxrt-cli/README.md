@@ -190,6 +190,10 @@ preview, keep that temporal context and decode fewer frames. For example,
 frames together and plays eight evenly spaced frames in one second.
 The VAE and any declared safety checker process only the eight output frames.
 Omit `--output-frames` to decode the entire sequence.
+Dynamic AnimateDiff packages exposing `decode_batch_size` accept
+`--decode-batch-size` at generation time. Use `--decode-batch-size 1`
+to minimize decoder memory, or `--decode-batch-size 2` to process pairs.
+This sets the maximum frames per decoder call and preserves frame order.
 
 Dance Diffusion produces one buffered PCM16 WAV at the checkpoint sample
 rate. Use `--audio-seconds` (rounded down to whole samples) or

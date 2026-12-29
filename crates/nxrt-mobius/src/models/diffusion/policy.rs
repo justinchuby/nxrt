@@ -781,7 +781,8 @@ fn expand_guidance(g: &mut GraphBuilder, ids: &Value) -> Result<()> {
 
 /// Pick evenly spaced latent rows, including both ends of the clip.
 /// Build the mapping before denoising so invalid counts fail before any denoiser call.
-pub fn frame_selection(limits: Limits, capacity: usize) -> Result<Graph> {
+/// A batched spatial decoder also requests a bounded number of frames per invocation.
+pub fn frame_selection(limits: Limits, capacity: usize, batched: bool) -> Result<Graph> {
     // The rounded numerator is at most (capacity - 1)^2 + capacity / 2.
     if capacity == 0 || capacity > i32::MAX as usize {
         return Err(invalid("invalid video frame capacity"));
@@ -790,6 +791,9 @@ pub fn frame_selection(limits: Limits, capacity: usize) -> Result<Graph> {
     let frames = g.input("frames", DataType::Int64, vec![])?;
     let count = g.input("count", DataType::Int64, vec![])?;
     let present = g.input("present", DataType::Bool, vec![])?;
+    let batch = batched
+        .then(|| g.input("decode_batch_size", DataType::Int64, vec![]))
+        .transpose()?;
     let mut op = g.ops();
     let frames = bounded_extent(&mut op, &frames, 1, capacity)?;
     let count = bounded_extent(&mut op, &count, 1, capacity)?;
@@ -814,9 +818,18 @@ pub fn frame_selection(limits: Limits, capacity: usize) -> Result<Graph> {
     let rounded = op.add(&scaled, &half)?;
     let indices = op.div(&rounded, &intervals)?;
     let subset = op.onnx("Less", &[(&count).into(), (&frames).into()], &[])?;
+    let iterations = if let Some(batch) = batch {
+        let batch = bounded_extent(&mut op, &batch, 1, capacity)?;
+        // Both values are positive and bounded by i32::MAX.
+        let total = op.add(&count, &batch)?;
+        let rounded = op.onnx("Sub", &[(&total).into(), Input::I64(1)], &[])?;
+        op.div(&rounded, &batch)?
+    } else {
+        count
+    };
     g.output("subset", &subset)?;
     g.output("selected", &indices)?;
-    g.output("length", &count)?;
+    g.output("iterations", &iterations)?;
     g.finish()
 }
 
@@ -842,8 +855,8 @@ pub fn latent_frames(limits: Limits, channels: usize) -> Result<Graph> {
     g.finish()
 }
 
-/// Select a single NCHW row for an independent spatial decoder, preserving rank.
-pub fn latent_row(limits: Limits, channels: usize) -> Result<Graph> {
+/// Gather a batch of selected NCHW frames. Never pad the last batch.
+pub fn latent_rows(limits: Limits, channels: usize) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
     let dims = vec![
         g.symbol("rows")?,
@@ -855,9 +868,18 @@ pub fn latent_row(limits: Limits, channels: usize) -> Result<Graph> {
     let index = g.input("index", DataType::Int64, vec![])?;
     let length = g.symbol("length")?;
     let selected = g.input("selected", DataType::Int64, vec![length])?;
+    let batch = g.input("decode_batch_size", DataType::Int64, vec![])?;
     let mut op = g.ops();
-    let index = op.onnx("Gather", &[(&selected).into(), (&index).into()], &[])?;
-    let indices = op.reshape_to(&index, &[1])?;
+    let start = op.mul(&index, &batch)?;
+    let stop = op.add(&start, &batch)?;
+    // Slice clips the final end to the number of selected frames.
+    let start = op.reshape_to(&start, &[1])?;
+    let stop = op.reshape_to(&stop, &[1])?;
+    let indices = op.onnx(
+        "Slice",
+        &[(&selected).into(), (&start).into(), (&stop).into()],
+        &[],
+    )?;
     let row = op.onnx("Gather", &[(&latent).into(), (&indices).into()], &[])?;
     g.output("row", &row)?;
     g.finish()

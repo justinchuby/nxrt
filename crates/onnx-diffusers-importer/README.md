@@ -97,8 +97,8 @@ tokens. The pixel budget covers all images together.
 
 AnimateDiff uses the same batch control for ordered frames. In dynamic
 packages the UNet denoises the entire clip together. A second workflow
-loop runs the spatial VAE and optional checker one frame at a time to
-bound activation memory. It appends RGB frames and any checker decisions
+loop runs the spatial VAE and optional checker in bounded batches of
+selected frames. It appends RGB frames and any checker decisions
 in order along axis zero. The caller receives the complete clip.
 Frame walks and explicit stream profiles retain their exported dimensions.
 
@@ -549,6 +549,13 @@ between 2 and the actual denoised frame count N. Omission selects all rows.
 For K output frames, row i uses the nearest latent to i × (N − 1) / (K − 1),
 rounding ties up. This preserves both endpoints and skips VAE and checker
 calls for unselected frames. Denoising and admission still use the full clip.
+Set the scalar INT64 `decode_batch_size` (CLI `--decode-batch-size`) from 1
+through the motion position capacity. The default of 1 minimizes decoder
+activation memory. Larger values can reduce decoder calls at the
+cost of more live activations. A partial final batch is never padded.
+For instance, selecting five frames with a batch size of two decodes
+two pairs and a single frame. The denoiser still sees the full clip.
+
 The motion position capacity and the whole-clip pixel and token budgets
 apply to each request. Explicit stream profiles use fixed grids.
 Pass raw prompt text or explicit token rows in the same order as the base pipeline.

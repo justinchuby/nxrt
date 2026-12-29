@@ -691,8 +691,8 @@ fn assemble(
     let decode_rows = frame_limit.is_some() && dynamic_rows;
     if decode_rows {
         stages.push(Stage::policy(
-            "latent_row",
-            nxrt_mobius::models::diffusion::policy::latent_row(limits, c)?,
+            "latent_rows",
+            nxrt_mobius::models::diffusion::policy::latent_rows(limits, c)?,
         ));
     }
     stages.extend(checker);
@@ -745,7 +745,7 @@ fn assemble(
     }
     let mut prefix = WorkflowBuilder::new();
     if let Some(capacity) = frame_limit.filter(|_| dynamic_rows) {
-        prefix = select_output_frames(prefix, &mut stages, limits, capacity)?;
+        prefix = select_output_frames(prefix, &mut stages, limits, capacity, true)?;
     }
     let (conditioned, clip, prediction) = conditioning(
         prefix,
@@ -906,10 +906,11 @@ fn assemble(
     let mut decode = Vec::new();
     let input = if decode_rows {
         decode.push(invoke(
-            "latent_row",
+            "latent_rows",
             [
                 ("latent", "latent"),
                 ("index", "row_index"),
+                ("decode_batch_size", "decode_batch_size"),
                 ("selected", "selected_frames"),
             ],
             [("row", "row_latent")],
@@ -1636,11 +1637,28 @@ fn select_output_frames(
     stages: &mut Vec<Stage>,
     limits: GraphLimits,
     capacity: usize,
+    batched: bool,
 ) -> Result<WorkflowBuilder> {
     stages.push(Stage::policy(
         "frame_selection",
-        nxrt_mobius::models::diffusion::policy::frame_selection(limits, capacity)?,
+        nxrt_mobius::models::diffusion::policy::frame_selection(limits, capacity, batched)?,
     ));
+    let mut feeds = vec![
+        ("frames", "actual_batch"),
+        ("count", "requested_frames"),
+        ("present", "output_frames_present"),
+    ];
+    let request = if batched {
+        feeds.push(("decode_batch_size", "decode_batch_size"));
+        request.application_input_with_default(
+            "decode_batch_size",
+            "decode_batch_size",
+            contract("int64", &[])?,
+            LiteralValue::Scalar(ScalarValue::Integer(1)),
+        )
+    } else {
+        request
+    };
     Ok(request
         .optional_application_input(
             "output_frames",
@@ -1656,14 +1674,10 @@ fn select_output_frames(
         ))
         .step(invoke(
             "frame_selection",
-            [
-                ("frames", "actual_batch"),
-                ("count", "requested_frames"),
-                ("present", "output_frames_present"),
-            ],
+            feeds,
             [
                 ("selected", "selected_frames"),
-                ("length", "decode_count"),
+                ("iterations", "decode_count"),
                 ("subset", "decode_subset"),
             ],
         )))

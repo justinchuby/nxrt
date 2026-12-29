@@ -73,6 +73,9 @@ pub(crate) struct MediaArgs {
     /// Uniformly select this many frames for decoding from the generated clip.
     #[arg(long, requires="output", conflicts_with="batch", value_parser=clap::value_parser!(i64).range(2..))]
     output_frames: Option<i64>,
+    /// Maximum selected frames per spatial decoder call on supported video packages.
+    #[arg(long, requires="output", value_parser=clap::value_parser!(i64).range(1..))]
+    decode_batch_size: Option<i64>,
     /// Playback frames per second for MP4 output only. Does not change sampling.
     #[arg(long, requires = "output")]
     fps: Option<f32>,
@@ -277,6 +280,7 @@ impl MediaArgs {
             (Some(Role::Height), "height", self.height, h),
             (Some(Role::Width), "width", self.width, w),
             (None, "output_frames", self.output_frames, None),
+            (None, "decode_batch_size", self.decode_batch_size, None),
             (None, "start_sample", self.start_sample, None),
         ] {
             let Some(value) = value else { continue };
@@ -393,8 +397,11 @@ pub(super) fn render(
         "workflow does not accept --negative-prompt"
     );
     ensure!(
-        video || (options.frames.is_none() && options.output_frames.is_none()),
-        "--frames and --output-frames require video output"
+        video
+            || (options.frames.is_none()
+                && options.output_frames.is_none()
+                && options.decode_batch_size.is_none()),
+        "--frames, --output-frames and --decode-batch-size require video output"
     );
     ensure!(
         options.start_sample.is_none() || port.role == WorkflowOutputRole::Audio,
@@ -794,6 +801,11 @@ mod tests {
                 LiteralValue::Scalar(ScalarValue::Integer(64)),
             )
             .application_input("offset", "start_sample", TensorContract::new("int64", []))
+            .application_input(
+                "chunk",
+                "decode_batch_size",
+                TensorContract::new("int64", []),
+            )
             .application_input("kept", "output_frames", TensorContract::new("int64", []))
             .application_input("key", "seed", TensorContract::new("uint64", []))
             .build_unexpanded();
@@ -830,9 +842,12 @@ mod tests {
         args.batch = None;
         args.frames = Some(5);
         args.output_frames = Some(3);
+        args.decode_batch_size = Some(2);
         let request = args.bind(&workflow, &variable, text())?;
         assert_eq!(request.inputs["count"].to_vec_i64()?, [5]);
         assert_eq!(request.inputs["kept"].to_vec_i64()?, [3]);
+        assert_eq!(request.inputs["chunk"].to_vec_i64()?, [2]);
+        args.decode_batch_size = None;
         args.output_frames = None;
         args.frames = None;
         args.width = Some(128);
