@@ -310,7 +310,7 @@ pub enum DriverCommand {
         source: ForkSource,
         reservation: SessionPlacementReservation,
         child: crate::session::PendingBinding,
-        response: oneshot::Sender<anyhow::Result<()>>,
+        response: oneshot::Sender<anyhow::Result<SessionPublication>>,
     },
     PinSession {
         source: SessionLeaseGuard,
@@ -358,7 +358,7 @@ pub enum DriverCommand {
         source: SessionLeaseGuard,
         point: super::SessionRecoveryPoint,
         reservation: SessionPlacementReservation,
-        response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPlacement)>>,
+        response: oneshot::Sender<anyhow::Result<(SessionLeaseGuard, SessionPublication)>>,
     },
     SessionVersion {
         session_id: SessionId,
@@ -763,6 +763,38 @@ pub(super) fn deliver_speech_event(events: &mpsc::Sender<SpeechEvent>, mut event
     }
 }
 
+/// Exact destination observed by the worker before making the binding
+/// visible. The stamp identifies the published turn even when another
+/// request commits before the caller receives the reply. It holds no lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPublication {
+    placement: SessionPlacement,
+    version: nxrt_engine::SessionVersion,
+}
+
+impl SessionPublication {
+    pub(super) fn new(
+        worker: WorkerId,
+        instance: crate::worker::ModelInstanceId,
+        version: nxrt_engine::SessionVersion,
+    ) -> Self {
+        Self {
+            placement: SessionPlacement::new(worker, version.session_id(), instance),
+            version,
+        }
+    }
+
+    pub fn placement(&self) -> SessionPlacement {
+        self.placement
+    }
+
+    /// Use this stamp to guard the next write. A later lookup by name
+    /// may already describe another turn.
+    pub fn version(&self) -> &nxrt_engine::SessionVersion {
+        &self.version
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SessionMigrationError {
     #[error("session transfer refused before publication, no placement change was made: {0:#}")]
@@ -771,7 +803,7 @@ pub enum SessionMigrationError {
         "destination {destination:?} is committed but source {source_placement:?} retirement failed; use the destination and do not retry migration: {error:#}"
     )]
     RetirementFailed {
-        destination: SessionPlacement,
+        destination: Box<SessionPublication>,
         source_placement: SessionPlacement,
         #[source]
         error: anyhow::Error,

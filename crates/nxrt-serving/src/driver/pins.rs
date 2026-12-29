@@ -43,7 +43,7 @@ impl LocalSessionPin {
         driver: &EngineDriver,
         registry: SessionRegistry,
         child_id: String,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SessionPublication> {
         driver
             .submit_fork(registry, ForkSource::Pinned(self.clone()), child_id)
             .await

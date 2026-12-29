@@ -981,7 +981,7 @@ mod admission_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("checkpoint is stale"));
-        let restored = driver.recover_session(&copy, survivor).await?;
+        let restored = driver.recover_session(&copy, survivor).await?.placement();
         assert_eq!(restored.worker, survivor);
         assert_eq!(
             registry.inspect_placement("moving")?.unwrap().placement(),
@@ -1217,7 +1217,11 @@ mod admission_tests {
         assert!(driver.workers.reserve_session_on(worker).is_err());
         let reloaded = registry.load("a").await?;
         assert!(registry.lookup_loaded("b")?.is_none());
-        let restored = reloaded.engine.resume_checkpoint(&point, worker).await?;
+        let restored = reloaded
+            .engine
+            .resume_checkpoint(&point, worker)
+            .await?
+            .placement();
         assert_ne!(restored.instance(), driver.model_instance());
         assert_eq!(
             reloaded.engine.session_token_count(restored).await?,
@@ -1261,7 +1265,7 @@ mod admission_tests {
                 let loaded = start.elapsed().as_micros();
                 let driver = &model.engine;
                 let placement = if let Some(point) = points[i].take() {
-                    driver.resume_checkpoint(&point, worker).await?
+                    driver.resume_checkpoint(&point, worker).await?.placement()
                 } else if turn == 0 {
                     let created = driver
                         .register_session(sessions, id.into(), Some(worker), None)
@@ -1460,7 +1464,7 @@ mod admission_tests {
         std::fs::write(path, yaml)?;
         let replacement = pool.load("decoder").await?;
         let driver = &replacement.engine;
-        let restored = driver.resume_checkpoint(&point, worker).await?;
+        let restored = driver.resume_checkpoint(&point, worker).await?.placement();
         assert_eq!(
             restored.engine_session_id,
             original.placement().engine_session_id
@@ -1562,7 +1566,7 @@ mod admission_tests {
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 0);
         let disk = driver.resource_snapshot().await?.disk_spill.unwrap().used;
         assert_eq!(disk, point.retained_bytes());
-        let restored = driver.resume_checkpoint(&point, target).await?;
+        let restored = driver.resume_checkpoint(&point, target).await?.placement();
         assert_eq!(
             driver.session_token_count(restored).await?,
             prompt.len() - 1
@@ -1657,7 +1661,7 @@ mod admission_tests {
                 .close_session(registry.take_for_close("peer")?)
                 .await?;
 
-            let restored = driver.resume_checkpoint(&copy, target).await?;
+            let restored = driver.resume_checkpoint(&copy, target).await?.placement();
             assert_ne!(parent.placement(), restored);
             assert!(!copy.is_parked()?);
             assert_eq!(
@@ -1776,7 +1780,7 @@ mod admission_tests {
             tokio::time::timeout(Duration::from_secs(5), parking).await?,
             Err(SessionMigrationError::ParkedRetirementFailed { .. })
         ));
-        let restored = driver.resume_checkpoint(&copy, peer).await?;
+        let restored = driver.resume_checkpoint(&copy, peer).await?.placement();
         assert_eq!(
             registry.inspect_placement("idle")?,
             Some(driver.binding(restored))
@@ -1833,7 +1837,14 @@ mod admission_tests {
             let blocked = block_worker(&driver).await;
             let result = tokio::time::timeout(Duration::from_secs(5), branch("child")).await;
             blocked.send(()).unwrap();
-            let child = result??;
+            let publication = result??;
+            let child = publication.placement();
+            let lease = registry.acquire(driver.binding(child), "child")?;
+            assert_eq!(
+                driver.session_version(&lease).await?,
+                *publication.version()
+            );
+            drop(lease);
             assert_eq!(child.worker, target);
             assert_eq!(registry.inspect_placement("parent")?, Some(parent.clone()));
             assert_eq!(
@@ -1927,7 +1938,7 @@ mod admission_tests {
         driver
             .close_session(registry.take_for_close("child")?)
             .await?;
-        assert_eq!(branch("child").await?.worker, WorkerId::PRIMARY);
+        assert_eq!(branch("child").await?.placement().worker, WorkerId::PRIMARY);
         driver.shutdown();
         Ok(())
     }
@@ -1963,9 +1974,12 @@ mod admission_tests {
         wait_for_prior_commands(&driver).await;
         assert!(registry.inspect_placement("child")?.is_none());
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 0);
-        let child = branch(&point).await?;
+        let child = branch(&point).await?.placement();
         fail_owner(&driver, from.worker).await?;
-        let recovered = driver.recover_session(&point, WorkerId::new(2)).await?;
+        let recovered = driver
+            .recover_session(&point, WorkerId::new(2))
+            .await?
+            .placement();
         assert_eq!(
             registry.inspect_placement("child")?,
             Some(driver.binding(child))
@@ -2033,7 +2047,11 @@ mod admission_tests {
             assert!(err.to_string().contains("branch_access"), "{err:#}");
             assert!(registry.inspect_placement("child")?.is_none());
             assert_eq!(
-                driver.migrate_checkpoint(&point, target).await?.worker,
+                driver
+                    .migrate_checkpoint(&point, target)
+                    .await?
+                    .placement()
+                    .worker,
                 target
             );
         }
@@ -2355,7 +2373,7 @@ mod admission_tests {
                 .contains("recover_session")
         );
         assert!(driver.recover_session(&unrelated, source).await.is_err());
-        let restored = driver.recover_session(&retained, source).await?;
+        let restored = driver.recover_session(&retained, source).await?.placement();
         assert_eq!(restored.worker, source);
         assert_eq!(
             session_turn(&driver, &registry, "moving", prompt.clone()).await?,
@@ -2460,7 +2478,7 @@ mod admission_tests {
         driver
             .close_session(registry.take_for_close("peer")?)
             .await?;
-        let moved = driver.recover_session(&point, target).await?;
+        let moved = driver.recover_session(&point, target).await?.placement();
         assert_eq!(moved.worker, target);
         assert_eq!(
             session_turn(&driver, &registry, "source", prompt).await?,
@@ -2518,7 +2536,8 @@ mod admission_tests {
                 WorkerId::new(1),
                 Default::default(),
             )
-            .await?;
+            .await?
+            .placement();
         assert_eq!(first.engine_session_id, moved.engine_session_id);
         let saved = driver
             .checkpoint_session(registry.clone(), "moving".into(), Default::default())
@@ -2700,7 +2719,7 @@ mod admission_tests {
         assert_eq!(registry.inspect_placement("moving")?, Some(binding.clone()));
         assert_eq!(driver.session_token_count(first).await?, count);
         assert_eq!(driver.worker_statuses()[1].worker.live_sessions, 1);
-        let moved = if fail_retirement {
+        let publication = if fail_retirement {
             let error = driver
                 .migrate_session_with_retirement(
                     LiveMigration::Export {
@@ -2726,10 +2745,10 @@ mod admission_tests {
                 anyhow::bail!("expected a committed destination, got {error:#}");
             };
             assert_eq!(source_placement, first);
-            assert_eq!(destination.worker, second.worker);
+            assert_eq!(destination.placement().worker, second.worker);
             assert_eq!(error.to_string(), "injected source retirement failure");
             assert_eq!(driver.session_token_count(first).await?, count);
-            destination
+            *destination
         } else {
             driver
                 .migrate_session(
@@ -2740,10 +2759,17 @@ mod admission_tests {
                 )
                 .await?
         };
+        let moved = publication.placement();
         assert_eq!(
             registry.inspect_placement("moving")?,
             Some(driver.binding(moved))
         );
+        let lease = registry.acquire(driver.binding(moved), "moving")?;
+        assert_eq!(
+            driver.session_version(&lease).await?,
+            *publication.version()
+        );
+        drop(lease);
         assert!(matches!(
             registry.acquire(binding, "moving"),
             Err(nxrt_engine::PackageExecutionError::SessionPlacementChanged { .. })
@@ -4713,13 +4739,13 @@ mod native_fork_publication_tests {
         let parent = crate::conversation::create_session(&state, "", None).await?;
         let initial = decoder_stamp(driver.session_version(&lease(&parent)?).await?);
         let (base, _) = advance(driver, lease(&parent)?, initial).await?;
-        let child =
+        let (child, first) =
             crate::conversation::fork_session(&state, &parent, SessionPosition::new(2)).await?;
-        let first = decoder_stamp(driver.session_version(&lease(&child)?).await?);
+        let first = decoder_stamp(first);
         let (middle, _) = advance(driver, lease(&child)?, first).await?;
-        let leaf =
+        let (leaf, tip) =
             crate::conversation::fork_session(&state, &child, SessionPosition::new(4)).await?;
-        let tip = decoder_stamp(driver.session_version(&lease(&leaf)?).await?);
+        let tip = decoder_stamp(tip);
         let (tip, _) = advance(driver, lease(&leaf)?, tip).await?;
         assert!(
             driver

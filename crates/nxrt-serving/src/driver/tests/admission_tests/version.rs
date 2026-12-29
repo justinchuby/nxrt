@@ -91,6 +91,66 @@ async fn workflow_versions_reject_colliding_owners_and_delayed_turns() -> anyhow
 }
 
 #[tokio::test]
+async fn transfer_receipt_precedes_an_edit_during_source_retirement() -> anyhow::Result<()> {
+    for driver in [portable_decoder(2)?, portable_driver(2)?] {
+        let sessions = SessionRegistry::new(2);
+        let original = driver
+            .register_session(&sessions, "moving".into(), Some(WorkerId::PRIMARY), None)
+            .await?
+            .binding;
+        session_turn(&driver, &sessions, "moving", vec![1]).await?;
+        let source = driver
+            .session_version(&sessions.acquire(original, "moving")?)
+            .await?;
+        let point = driver
+            .checkpoint_session_at_version(
+                sessions.clone(),
+                "moving".into(),
+                source.clone(),
+                Default::default(),
+            )
+            .await?;
+        let registry = sessions.clone();
+        let (send, observed) = oneshot::channel();
+        let publication = driver
+            .migrate_session_with_retirement(
+                LiveMigration::Checkpoint(point.clone()),
+                WorkerId::new(1),
+                async move |owner, old| {
+                    // Routing already points at the new worker. Finish another
+                    // request before the original caller can receive its reply.
+                    let binding = registry.get("moving")?.unwrap();
+                    let before = owner
+                        .session_version(&registry.acquire(binding, "moving")?)
+                        .await?;
+                    session_turn(&owner, &registry, "moving", vec![1, 2, 3]).await?;
+                    send.send(before).unwrap();
+                    owner.close_session(SessionRetirement(old)).await
+                },
+            )
+            .await?;
+        let lease = || {
+            sessions
+                .acquire(driver.binding(publication.placement()), "moving")
+                .unwrap()
+        };
+        let latest = driver.session_version(&lease()).await?;
+        assert_eq!(publication.version(), &observed.await?);
+        assert_ne!(publication.version(), &source);
+        assert_ne!(publication.version(), &latest);
+        assert!(!point.0.owner()?.is_current());
+        reject(&driver, lease(), source).await?;
+        reject(&driver, lease(), publication.version().clone()).await?;
+        assert_eq!(driver.session_version(&lease()).await?, latest);
+        driver
+            .close_session(sessions.take_for_close("moving")?)
+            .await?;
+        driver.shutdown();
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input()
 -> anyhow::Result<()> {
     let driver = portable_driver(2)?;
@@ -106,13 +166,15 @@ async fn workflow_handoff_rekeys_the_same_local_id_before_accepting_more_input()
     let point = driver
         .checkpoint_session(registry.clone(), "moving".into(), Default::default())
         .await?;
-    let moved = driver.migrate_checkpoint(&point, WorkerId::new(1)).await?;
+    let published = driver.migrate_checkpoint(&point, WorkerId::new(1)).await?;
+    let moved = published.placement();
     assert_eq!(
         moved.engine_session_id,
         before.placement().engine_session_id
     );
     let acquire = || registry.acquire(driver.binding(moved), "moving").unwrap();
-    let current = driver.session_version(&acquire()).await?;
+    let current = published.version().clone();
+    assert_eq!(driver.session_version(&acquire()).await?, current);
     assert_ne!(old, current);
     let refused = driver
         .fork_session(registry.clone(), acquire(), old.clone(), "stale".into())
@@ -476,7 +538,8 @@ async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Resul
     );
     let fresh = driver
         .fork_checkpoint(&initial, peer, "fresh".into())
-        .await?;
+        .await?
+        .placement();
     assert_eq!(driver.session_token_count(fresh).await?, 0);
     let first = session_turn(driver, sessions, "fresh", vec![1, 2, 3]).await?;
     driver
@@ -518,11 +581,14 @@ async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Resul
     );
     assert!(sessions.inspect_placement("failed")?.is_none());
     drop(damaged);
-    let child = driver.fork_checkpoint(&point, peer, "child".into()).await?;
+    let child = driver
+        .fork_checkpoint(&point, peer, "child".into())
+        .await?
+        .placement();
     assert_eq!(driver.session_token_count(child).await?, reply.len());
     let control = session_turn(driver, sessions, "child", vec![1, 2, 3]).await?;
     assert!(point.0.owner()?.is_current());
-    let moved = driver.migrate_checkpoint(&point, peer).await?;
+    let moved = driver.migrate_checkpoint(&point, peer).await?.placement();
     assert_eq!(driver.session_token_count(moved).await?, reply.len());
     assert_eq!(
         sessions.inspect_placement("parent")?,
@@ -532,7 +598,7 @@ async fn exercise_pinned_peers(storage: SessionTransferStorage) -> anyhow::Resul
         .close_session(sessions.take_for_close("child")?)
         .await?;
     fail_owner(driver, peer).await?;
-    let recovered = driver.recover_session(&point, primary).await?;
+    let recovered = driver.recover_session(&point, primary).await?.placement();
     assert_eq!(driver.session_token_count(recovered).await?, reply.len());
     let lease = sessions.acquire(driver.binding(recovered), "parent")?;
     assert_ne!(driver.session_version(&lease).await?, old);
@@ -754,7 +820,7 @@ async fn pinned_fork_serving_checks_registry_reused_names_and_cancelled_publicat
         wait_for_prior_commands(&driver).await;
         assert_eq!(sessions.len(), 1);
         assert_eq!(driver.worker_statuses()[0].worker.live_sessions, 1);
-        fork().await?;
+        let publication = fork().await?;
         assert!(
             saved
                 .fork(&driver, sessions.clone(), "extra".into())
@@ -763,12 +829,18 @@ async fn pinned_fork_serving_checks_registry_reused_names_and_cancelled_publicat
         );
         let child = sessions.get("cut")?.unwrap();
         assert_eq!(child.placement().worker, parent.placement().worker);
+        assert_eq!(child.placement(), publication.placement());
+        let child_lease = || sessions.acquire(child.clone(), "cut").unwrap();
+        assert_eq!(
+            driver.session_version(&child_lease()).await?,
+            *publication.version()
+        );
         assert_eq!(
             session_turn(&driver, &sessions, "cut", prompt).await?,
             oracle
         );
-        let child_lease = || sessions.acquire(child.clone(), "cut").unwrap();
         let tip = driver.session_version(&child_lease()).await?;
+        assert_ne!(tip, *publication.version());
         assert!(
             driver
                 .promote_session_at_version(current(), base.clone(), child_lease(), tip)

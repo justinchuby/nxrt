@@ -47,7 +47,7 @@ pub use types::{
 };
 #[cfg(feature = "test-support")]
 pub use types::{DriverCommand, ForkSource, GenerationTarget, PendingGeneration, SessionImport};
-pub use types::{DriverSpeechStream, SessionMigrationError, SpeechEvent};
+pub use types::{DriverSpeechStream, SessionMigrationError, SessionPublication, SpeechEvent};
 #[allow(unused_imports)]
 #[cfg(feature = "test-support")]
 pub use worker_loop::handle_or_defer_during_batch;
@@ -1157,7 +1157,7 @@ impl EngineDriver {
         source: SessionLeaseGuard,
         boundary: impl Into<SessionForkBoundary>,
         child_id: String,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SessionPublication> {
         self.submit_fork(
             registry,
             ForkSource::Live(source, boundary.into()),
@@ -1171,7 +1171,7 @@ impl EngineDriver {
         registry: SessionRegistry,
         source: ForkSource,
         child_id: String,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<SessionPublication> {
         self.validate_session_binding(source.binding())?;
         if let ForkSource::Live(lease, _) = &source {
             registry.validate_source(lease)?;
@@ -1412,7 +1412,7 @@ impl EngineDriver {
         source: SessionLeaseGuard,
         reservation: crate::worker::SessionPlacementReservation,
         action: SessionImport,
-    ) -> Result<(SessionLeaseGuard, SessionPlacement), SessionMigrationError> {
+    ) -> Result<(SessionLeaseGuard, SessionPublication), SessionMigrationError> {
         let destination = self
             .workers
             .sender_for(reservation.worker())
@@ -1529,7 +1529,7 @@ impl EngineDriver {
         &self,
         point: &SessionRecoveryPoint,
         target: WorkerId,
-    ) -> Result<SessionPlacement, SessionMigrationError> {
+    ) -> Result<SessionPublication, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
             let saved = &point.0;
             let owner = saved.owner()?;
@@ -1546,10 +1546,10 @@ impl EngineDriver {
             Ok((source, self.workers.reserve_session_on(target)?, slot))
         };
         let (source, reservation, slot) = prepare().map_err(SessionMigrationError::Refused)?;
-        let (_, placement) = self
+        let (_, publication) = self
             .import_session(point, source, reservation, SessionImport::Resume(slot))
             .await?;
-        Ok(placement)
+        Ok(publication)
     }
 
     /// Restore a current checkpoint as an independent session on a live peer.
@@ -1564,7 +1564,7 @@ impl EngineDriver {
         point: &SessionRecoveryPoint,
         target: WorkerId,
         child_id: String,
-    ) -> Result<SessionPlacement, SessionMigrationError> {
+    ) -> Result<SessionPublication, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
             let source = self.lease_checkpoint(point)?;
             point.0.live_owner(&source)?.branch.clone()?;
@@ -1578,10 +1578,10 @@ impl EngineDriver {
             Ok((source, self.workers.reserve_session_on(target)?, child))
         };
         let (source, reservation, child) = prepare().map_err(SessionMigrationError::Refused)?;
-        let (_, placement) = self
+        let (_, publication) = self
             .import_session(point, source, reservation, SessionImport::Fork(child))
             .await?;
-        Ok(placement)
+        Ok(publication)
     }
 
     /// Resume on a surviving worker or compatible reloaded model after
@@ -1594,7 +1594,7 @@ impl EngineDriver {
         &self,
         point: &SessionRecoveryPoint,
         target: WorkerId,
-    ) -> Result<SessionPlacement, SessionMigrationError> {
+    ) -> Result<SessionPublication, SessionMigrationError> {
         let prepare = || -> anyhow::Result<_> {
             let source = {
                 let owner = point.0.owner()?;
@@ -1612,10 +1612,10 @@ impl EngineDriver {
             Ok((source, reservation))
         };
         let (source, reservation) = prepare().map_err(SessionMigrationError::Refused)?;
-        let (_, placement) = self
+        let (_, publication) = self
             .import_session(point, source, reservation, SessionImport::Move)
             .await?;
-        Ok(placement)
+        Ok(publication)
     }
 
     /// Move a live session using an existing checkpoint. The same point
@@ -1625,7 +1625,7 @@ impl EngineDriver {
         &self,
         point: &SessionRecoveryPoint,
         target: WorkerId,
-    ) -> Result<SessionPlacement, SessionMigrationError> {
+    ) -> Result<SessionPublication, SessionMigrationError> {
         self.migrate_session_with_retirement(
             LiveMigration::Checkpoint(point.clone()),
             target,
@@ -1643,7 +1643,7 @@ impl EngineDriver {
         client_id: String,
         target: WorkerId,
         limits: SessionTransferLimits,
-    ) -> Result<SessionPlacement, SessionMigrationError> {
+    ) -> Result<SessionPublication, SessionMigrationError> {
         self.migrate_session_with_retirement(
             LiveMigration::Export {
                 registry,
@@ -1661,7 +1661,7 @@ impl EngineDriver {
         migration: LiveMigration,
         target: WorkerId,
         retire: impl FnOnce(Self, SessionLeaseGuard) -> F + Send + 'static,
-    ) -> Result<SessionPlacement, SessionMigrationError>
+    ) -> Result<SessionPublication, SessionMigrationError>
     where
         F: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
@@ -1704,17 +1704,17 @@ impl EngineDriver {
                     .map_err(SessionMigrationError::Refused)?,
                 LiveMigration::Checkpoint(point) => (source, point),
             };
-            let (source, placement) = driver
+            let (source, publication) = driver
                 .import_session(&point, source, reservation, SessionImport::Move)
                 .await?;
-            retire(driver, source).await.map_err(|error| {
-                SessionMigrationError::RetirementFailed {
-                    destination: placement,
+            if let Err(error) = retire(driver, source).await {
+                return Err(SessionMigrationError::RetirementFailed {
+                    destination: Box::new(publication),
                     source_placement: from,
                     error,
-                }
-            })?;
-            Ok(placement)
+                });
+            }
+            Ok(publication)
         })
         .await
         .context("serving session migration task stopped")

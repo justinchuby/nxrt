@@ -127,7 +127,7 @@ async fn resume_turn(
 ) -> anyhow::Result<serde_json::Value> {
     let (id, point, prompt) = client;
     let queue = start.elapsed();
-    let placement = driver.resume_checkpoint(point, target).await?;
+    let placement = driver.resume_checkpoint(point, target).await?.placement();
     let ready = start.elapsed();
     let (tokens, first) = observe_turn(
         driver,

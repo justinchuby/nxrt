@@ -121,16 +121,17 @@ pub async fn session_version(
 /// session. Supply a version after an external wait or a position to branch
 /// from the current owner. Cancellation before the worker's publication decision discards
 /// the child. Losing a reply after that decision does not undo a fork.
+/// The returned version belongs to the new child at publication.
 pub async fn fork_session(
     state: &Runtime,
     source_id: &str,
     boundary: impl Into<crate::driver::SessionForkBoundary>,
-) -> Result<String, Error> {
+) -> Result<(String, nxrt_engine::SessionVersion), Error> {
     let (handle, lease) = lease_owner(state, source_id)?;
     let child_id = state.sessions.next_client_id().map_err(|error| {
         Error::Internal(format!("forked session id generation failed: {error}"))
     })?;
-    handle
+    let publication = handle
         .engine
         .fork_session(state.sessions.clone(), lease, boundary, child_id.clone())
         .await
@@ -144,7 +145,7 @@ pub async fn fork_session(
             }
             Err(error) => Error::Fork(error),
         })?;
-    Ok(child_id)
+    Ok((child_id, publication.version().clone()))
 }
 /// Acquire an exclusive lease before removing the registry entry. Keep
 /// the lease until the owner confirms closure, preventing premature reuse.

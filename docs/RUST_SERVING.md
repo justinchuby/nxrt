@@ -224,6 +224,13 @@ for a registered conversation. The source worker holds its exclusive lease
 while validating the position and copying the committed state. A fork
 requires an available session slot and never evicts an existing binding.
 
+The Rust call returns `(child_id, child_version)`. Pass both to
+`NamedVersion::new(&child_id, &child_version)` for the first edit.
+The parent version belongs to the parent. Looking up the child again
+could pick up someone else's edit. The HTTP fork response still returns
+the child ID. For moves and peer forks see
+[Use the published session version](NATIVE_SESSION_STATE.md#use-the-published-session-version).
+
 After an external wait, pass the saved `SessionVersion` in place of
 `position` to fork only if the source still matches. Two revisions can
 have identical token counts. A stale version returns
@@ -261,7 +268,7 @@ its generated output. The worker handles any pending token.
 use anyhow::Context;
 use nxrt_serving::{
     GeneratePrompt, GenerateRequest, Runtime, SessionVersion,
-    conversation::{Branch, NamedVersion, delete_session, fork_session, session_version},
+    conversation::{Branch, NamedVersion, delete_session, fork_session},
 };
 
 async fn try_branch(
@@ -269,9 +276,8 @@ async fn try_branch(
 ) -> anyhow::Result<SessionVersion> {
     let parent = NamedVersion::new(id, base);
     let undo = parent.pin(runtime).await?;
-    let child = fork_session(runtime, id, base.clone()).await?;
+    let (child, fork) = fork_session(runtime, id, base.clone()).await?;
     let candidate = async {
-        let fork = session_version(runtime, &child).await?;
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(extra));
         request.options.max_new_tokens = 2;
         let (_, receipt) = runtime.generate_at_version(
