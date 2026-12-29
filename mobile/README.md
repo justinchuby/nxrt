@@ -351,6 +351,33 @@ Omit the liveHub property to skip the seven network tests. The app and UI runner
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 
+### Test interruption during a live download
+
+Use an empty disposable emulator or simulator with Playground already installed.
+These opt-in checks contact Hugging Face for the pinned 27 MB NeMo model.
+They interrupt the process after at least 1 MiB of payload has reached storage.
+Run from the repository root.
+
+- **Android** Install both current debug APKs (Playground and its test APK).
+  Set `ANDROID_SERIAL` to the emulator, with Wi-Fi and cellular data initially on
+  and airplane mode off. Run `mobile/android/check-recovery.sh`. The first
+  instrumentation process intentionally dies. The next checks the pinned
+  descriptor and the first reported byte offset against the partial on disk.
+  Look for `fullRestart=false` to confirm range reuse. A full HTTP 200 restarts
+  safely. The script temporarily disables both connections, checks for no
+  default network before and after a cold transcription, deletes the test
+  model and re-enables both connections on exit.
+- **iOS** Boot the simulator, set `IOS_SIMULATOR_ID` to its UUID and run
+  `mobile/apple/check-recovery.py`. The host observes the partial file,
+  terminates Playground via CoreSimulator, and checks that no installation
+  was published. The UI test resumes the transfer, relaunches, transcribes
+  the bundled audio and deletes the model. The simulator keeps its network
+  connection. This checks cold reopening and does not prove offline operation
+  or that the server honored Range.
+
+Both expect the transcript `where is my brother now`. If a run fails, use
+Models to inspect the unfinished download or installed test model before retrying.
+
 ## Read prepared model ports
 
 Call `try await session.signature()` in Swift or `session.signature()` on
