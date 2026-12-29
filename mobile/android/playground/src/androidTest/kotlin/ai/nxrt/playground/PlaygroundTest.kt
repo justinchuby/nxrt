@@ -685,6 +685,8 @@ class PlaygroundTest {
         ui.onAllNodesWithText("mnist-12.onnx ·", substring = true).onLast().performClick()
         click("Inspect model")
         waitForText("Source IR 7 · opset 12")
+        click("Compare 5 runs with CPU")
+        waitForText("Replay · mnist-zero-v1", substring = true)
         click("Placement · Automatic")
         waitForText("Prefer QNN")
         ui.onNodeWithText("Prefer QNN").performClick()

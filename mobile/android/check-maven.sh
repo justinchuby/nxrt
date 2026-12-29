@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Build minified standalone apps using local Maven artifacts only for ai.nxrt.
 set -euo pipefail
-replay=$(python3 "$(dirname "$0")/../replay.py")
 cd "$(dirname "$0")"
 repo="$PWD/build/maven"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
@@ -14,6 +13,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
 mkdir -p "$work/src/sdkChecks/assets" "$work/src/hub/assets" build/consumer
+replay=$(python3 ../replay.py "$work/src/sdkChecks/assets")
 cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"

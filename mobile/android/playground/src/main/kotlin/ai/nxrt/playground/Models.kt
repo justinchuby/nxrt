@@ -268,28 +268,41 @@ internal fun environmentHint(hardware: String, product: String): String =
     if (hardware in setOf("goldfish", "ranchu", "cutf_cvm") ||
         product.startsWith("sdk_gphone") || product.startsWith("aosp_cf_")) "emulator" else "unknown"
 
-// Bound the read even if an unrelated model has the same basename.
-private fun publicFixture(file: File): Boolean {
-    if (file.name != packagedExample || file.length() != 1143L) return false
+// Identify only pinned public models. Never export a digest of user content.
+private data class Replay(val recipe: String, val maxLoadBytes: Long)
+
+private fun replayFor(file: File, limit: Long, inputs: Map<String, Tensor>, names: List<String>): Replay? {
+    val (name, tensor) = inputs.entries.singleOrNull() ?: return null
+    if (tensor.dtype != 1) return null
+    val (recipe, size, digest) = when {
+        name == "X" && names == listOf("Y") && tensor.shape.contentEquals(longArrayOf(1)) &&
+            tensor.data.contentEquals(ByteArray(4)) -> Triple("external-zero-v1", 1143,
+                "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf")
+        name == "Input3" && names == listOf("Plus214_Output_0") &&
+            tensor.shape.contentEquals(longArrayOf(1, 1, 28, 28)) &&
+            tensor.data.contentEquals(ByteArray(784 * 4)) -> Triple("mnist-zero-v1", 26143,
+                "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd")
+        else -> return null
+    }
+    if (file.length() != size.toLong()) return null
     return try {
-        val bytes = ByteArray(1143)
+        val bytes = ByteArray(size)
         java.io.DataInputStream(file.inputStream()).use {
             it.readFully(bytes)
-            if (it.read() != -1) return false
+            if (it.read() != -1) return null
         }
-        java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } ==
-            "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf"
+        val actual = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+        if (actual == digest) Replay(recipe, limit) else null
     } catch (_: java.io.IOException) {
-        false
+        null
     }
 }
-
-private const val replayRecipe = "external-zero-v1"
 
 private class Measurement(val requestedPlacement: String, val cpuReference: CpuReference?,
                           val session: SessionDiagnostics, val samples: List<Long>,
                           val before: HostConditions, val after: HostConditions, val memory: RunMemory,
-                          val replayLimit: Long?) {
+                          val replay: Replay?) {
     private val warm = WarmLatency(samples)
     private val environment = environmentHint(Build.HARDWARE, Build.PRODUCT)
     private val pageSizeBytes = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
@@ -299,8 +312,8 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
         put("schema", "nxrt.mobile.run.v6")
         put("requestedPlacement", requestedPlacement)
         put("cpuReference", cpuReference?.json())
-        replayLimit?.let {
-            put("replay", JSONObject().put("recipe", replayRecipe).put("maxLoadBytes", it))
+        replay?.let {
+            put("replay", JSONObject().put("recipe", it.recipe).put("maxLoadBytes", it.maxLoadBytes))
         }
         put("platform", "Android")
         put("environment", environment)
@@ -345,7 +358,7 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
             Before · ${before.summary()}
             After · ${after.summary()}
         """.trimIndent() + "\n" + memory.summary() +
-            replayLimit?.let { "\nReplay · $replayRecipe" }.orEmpty() + cpuReference?.let { "\n" + it.summary() }.orEmpty()
+            replay?.let { "\nReplay · ${it.recipe}" }.orEmpty() + cpuReference?.let { "\n" + it.summary() }.orEmpty()
     }
 }
 
@@ -564,12 +577,12 @@ internal fun Models(lifecycle: Lifecycle) {
                         session.close()
                         CpuReference.measure(path, graphLimit, host, tensors, names, final, count) { ensureActive() }
                     }
-                    val replay = reference != null && inputs.isEmpty() && sizes.isEmpty() && attachment == null &&
-                        requested in listOf("Automatic", "CPU only") && names == listOf("Y") &&
-                        tensors["X"]?.data?.contentEquals(ByteArray(4)) == true && publicFixture(File(path))
+                    val replay = if (reference != null && inputs.isEmpty() && sizes.isEmpty() && attachment == null &&
+                        requested in listOf("Automatic", "CPU only")) replayFor(File(path), graphLimit, tensors, names)
+                        else null
                     Measurement(requested, reference, it, samples, checkNotNull(before), after,
                         RunMemory(checkNotNull(baseline), checkNotNull(loaded), checkNotNull(memorySamples)),
-                        graphLimit.takeIf { replay })
+                        replay)
                 })
             }
         }

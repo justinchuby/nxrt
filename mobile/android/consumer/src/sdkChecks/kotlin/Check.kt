@@ -66,13 +66,23 @@ class Check : Instrumentation() {
     }
 
     private fun compare(config: String, result: Bundle) {
-        val (policy, limit, calls) = config.split("-")
+        val fields = config.split("-")
+        val (policy, limit, calls) = fields
+        val mnist = fields.size == 4 && fields.last() == "mnist"
+        require(fields.size == 3 || mnist)
         require(policy == "auto" || policy == "cpu")
-        val file = File(targetContext.cacheDir, "external.nxrtpackage")
+        val file = File(targetContext.cacheDir, if (mnist) "mnist-12.onnx" else "external.nxrtpackage")
         targetContext.assets.open(file.name).use { input ->
             file.outputStream().use { input.copyTo(it) }
         }
-        val inputs = mapOf("X" to Tensor.floats(longArrayOf(1), floatArrayOf(0f)))
+        val inputs = if (mnist) mapOf("Input3" to Tensor.floats(longArrayOf(1, 1, 28, 28), FloatArray(784)))
+            else mapOf("X" to Tensor.floats(longArrayOf(1), floatArrayOf(0f)))
+        val output = if (mnist) "Plus214_Output_0" else "Y"
+        // Independent ONNX Runtime CPU reference for the pinned model and zero input.
+        val expected = if (mnist) floatArrayOf(
+            -0.04485603f, 0.00779166f, 0.06810082f, 0.02999374f, -0.12640963f,
+            0.14021875f, -0.05528490f, -0.04938382f, 0.08432205f, -0.05454041f
+        ) else floatArrayOf(2f)
         val cpu = PlacementPolicy.Require(ExecutionDevice.CPU)
         val candidate = if (policy == "auto") PlacementPolicy.Automatic else cpu
         HostAdmission(calls.toInt()).use { host ->
@@ -81,8 +91,13 @@ class Check : Instrumentation() {
                     placement = placement, admission = host).use { session ->
                     val route = session.preparationReport().routeSummary
                     val samples = List(5) {
-                        val y = session.run(inputs, listOf("Y")).getValue("Y")
-                        check(y.shape.contentEquals(longArrayOf(1)) && y.toFloatArray().single() == 2f)
+                        val y = session.run(inputs, listOf(output)).getValue(output)
+                        check(y.shape.contentEquals(if (mnist) longArrayOf(1, 10) else longArrayOf(1)))
+                        val values = y.toFloatArray()
+                        val tolerance = if (mnist) 1e-5f else 0f
+                        check(values.size == expected.size && values.indices.all {
+                            kotlin.math.abs(values[it] - expected[it]) <= tolerance
+                        })
                         checkNotNull(session.diagnostics().lastRunNanoseconds)
                     }
                     val warm = samples.drop(1).sorted()

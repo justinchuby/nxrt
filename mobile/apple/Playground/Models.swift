@@ -256,16 +256,27 @@ private struct HostConditions: Encodable {
 
 // Only identify the public fixture. Never export a digest of user content.
 private struct Replay: Encodable {
-  let recipe = "external-zero-v1"
+  let recipe: String
   let maxLoadBytes: Int
 
-  init?(_ file: URL, limit: Int) {
-    guard file.lastPathComponent == Library.package,
-          let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+  init?(_ file: URL, limit: Int, inputs: [String: Tensor], names: [String]) {
+    guard inputs.count == 1, let (name, tensor) = inputs.first, tensor.dataType == 1 else { return nil }
+    let size: Int
+    let digest: String
+    if name == "X", names == ["Y"], tensor.shape == [1], tensor.bytes == Data(count: 4) {
+      recipe = "external-zero-v1"
+      size = 1143
+      digest = "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf"
+    } else if name == "Input3", names == ["Plus214_Output_0"], tensor.shape == [1, 1, 28, 28],
+              tensor.bytes == Data(count: 784 * 4) {
+      recipe = "mnist-zero-v1"
+      size = 26143
+      digest = "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
+    } else { return nil }
+    guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
     defer { try? handle.close() }
-    guard let data = try? handle.read(upToCount: 1144), data.count == 1143,
-          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined()
-            == "d396fc688622e6b3b43a2c727ca225af81d8b27697c3059eb5bbd0d17b52aaaf" else { return nil }
+    guard let data = try? handle.read(upToCount: size + 1), data.count == size,
+          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest else { return nil }
     maxLoadBytes = limit
   }
 }
@@ -1052,8 +1063,7 @@ struct Models: View {
         report = Measurement(
           requestedPlacement: choice.rawValue, cpuReference: reference,
           replay: reference != nil && defaults && (choice == .automatic || choice == .cpu)
-            && inputs["X"]?.bytes == Data(count: 4) && names == ["Y"]
-            ? Replay(path, limit: graphLimit) : nil,
+            ? Replay(path, limit: graphLimit, inputs: inputs, names: names) : nil,
           osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
           samplesNanoseconds: samples, warm: WarmLatency(samples: samples), session: last,
           before: before, after: after,

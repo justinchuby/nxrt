@@ -11,11 +11,19 @@ import NXRTText
 let arguments = CommandLine.arguments
 if arguments.count == 4 && arguments[1] == "--replay" {
   let config = arguments[2].split(separator: "-")
-  precondition(config.count == 3 && ["auto", "cpu"].contains(String(config[0])))
+  let mnist = config.count == 4 && config.last == "mnist"
+  precondition((config.count == 3 || mnist) && ["auto", "cpu"].contains(String(config[0])))
   let limit = Int(config[1])!
   let admission = try HostAdmission(limit: UInt32(config[2])!)
   let file = URL(fileURLWithPath: arguments[3])
-  let inputs = ["X": Tensor([0], shape: [1])]
+  let inputs = mnist ? ["Input3": Tensor([Float](repeating: 0, count: 784), shape: [1, 1, 28, 28])]
+                     : ["X": Tensor([0], shape: [1])]
+  let output = mnist ? "Plus214_Output_0" : "Y"
+  // Independent ONNX Runtime CPU reference for the pinned model and zero input.
+  let expected: [Float] = mnist ? [
+    -0.04485603, 0.00779166, 0.06810082, 0.02999374, -0.12640963,
+    0.14021875, -0.05528490, -0.04938382, 0.08432205, -0.05454041
+  ] : [2]
   let cpu = PlacementPolicy.require(.cpu)
   for (role, policy) in [("candidate", config[0] == "auto" ? .automatic : cpu), ("reference", cpu)] {
     let session = try await Session.load(file, diagnostics: true, maxLoadBytes: limit,
@@ -23,9 +31,10 @@ if arguments.count == 4 && arguments[1] == "--replay" {
     let evidence = try await session.preparationReport()
     var samples: [Int64] = []
     for _ in 0..<5 {
-      let y = try await session.run(inputs, outputs: ["Y"])["Y"]
-      let values = try y?.floats()
-      precondition(y?.shape == [1] && values == [2])
+      let y = try await session.run(inputs, outputs: [output])[output]!
+      let values = try y.floats()
+      precondition(y.shape == (mnist ? [1, 10] : [1]) && values.count == expected.count)
+      precondition(zip(values, expected).allSatisfy { abs($0 - $1) <= (mnist ? 1e-5 : 0) })
       let stats = try await session.diagnostics()
       samples.append(stats.lastRunNanoseconds!)
     }
