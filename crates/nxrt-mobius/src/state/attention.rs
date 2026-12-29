@@ -102,38 +102,53 @@ impl OpBuilder<'_> {
         lengths: &Value,
         capacity: i64,
     ) -> Result<Value> {
-        let slots = self.onnx(
-            "Range",
-            &[Input::I64(0), Input::I64(capacity), Input::I64(1)],
-            &[],
-        )?;
-        let lane = |op: &mut Self, x: &Value| {
-            op.onnx("Unsqueeze", &[x.into(), Input::Ints(&[1, 2, 3])], &[])
-        };
-        // Safe even for INT64_MAX origins. Only the column indices rotate.
-        let origin = lane(self, oldest)?;
-        let distance = self.sub(&slots, &origin)?;
-        let columns = self.onnx("Mod", &[(&distance).into(), Input::I64(capacity)], &[])?;
-        let lengths = lane(self, lengths)?;
-        let mut visible = self.onnx("Less", &[(&columns).into(), (&lengths).into()], &[])?;
+        // Cache only coordinate arithmetic. Old and new payload versions
+        // can share a physical grid while retaining separate Attention reads.
+        let mut key = b"ring.columns".to_vec();
+        key.extend_from_slice(&capacity.to_le_bytes());
+        let columns = self.memo_value(oldest, key, |op| {
+            let slots = op.onnx(
+                "Range",
+                &[Input::I64(0), Input::I64(capacity), Input::I64(1)],
+                &[],
+            )?;
+            let origin = op.onnx("Unsqueeze", &[oldest.into(), Input::Ints(&[1, 2, 3])], &[])?;
+            // Safe for INT64_MAX origins. Only column indices rotate.
+            let distance = op.sub(&slots, &origin)?;
+            op.onnx("Mod", &[(&distance).into(), Input::I64(capacity)], &[])
+        })?;
+        let lengths = self.memo_value(lengths, b"ring.lengths".to_vec(), |op| {
+            op.onnx("Unsqueeze", &[lengths.into(), Input::Ints(&[1, 2, 3])], &[])
+        })?;
+        let mut key = b"ring.visible".to_vec();
+        key.extend_from_slice(&self.builder.check(&lengths)?.0.to_le_bytes());
+        let mut visible = self.memo_value(&columns, key, |op| {
+            op.onnx("Less", &[(&columns).into(), (&lengths).into()], &[])
+        })?;
         let right = if rule.causal { Some(0) } else { rule.right };
         let left = rule.left.filter(|&n| n < capacity);
         if left.is_some() || right.is_some() {
             // Bottom-right alignment gives query i coordinate L - U + i.
             // Saturate arbitrary window bounds before adding or subtracting.
-            let count = self.axis_extent(query, 2)?;
-            let rows = self.onnx(
-                "Range",
-                &[Input::I64(0), (&count).into(), Input::I64(1)],
-                &[],
-            )?;
-            let rows = self.onnx("Unsqueeze", &[(&rows).into(), Input::Ints(&[1])], &[])?;
-            let start = self.sub(&lengths, &count)?;
-            let cursor = self.add(&start, &rows)?;
+            let mut key = b"ring.cursor".to_vec();
+            key.extend_from_slice(&self.builder.check(&lengths)?.0.to_le_bytes());
+            let cursor = self.memo_value(query, key, |op| {
+                let count = op.axis_extent(query, 2)?;
+                let rows = op.onnx(
+                    "Range",
+                    &[Input::I64(0), (&count).into(), Input::I64(1)],
+                    &[],
+                )?;
+                let rows = op.onnx("Unsqueeze", &[(&rows).into(), Input::Ints(&[1])], &[])?;
+                let start = op.sub(&lengths, &count)?;
+                op.add(&start, &rows)
+            })?;
             // Keep all INT64 arithmetic on row or column vectors. Clipping
             // a negative lower bound to zero cannot exclude a real column.
             if let Some(left) = left {
-                let base = self.onnx("Max", &[(&cursor).into(), Input::I64(0)], &[])?;
+                let base = self.memo_value(&cursor, b"ring.nonnegative".to_vec(), |op| {
+                    op.onnx("Max", &[(&cursor).into(), Input::I64(0)], &[])
+                })?;
                 let lower = self.onnx("Sub", &[(&base).into(), Input::I64(left)], &[])?;
                 let keep =
                     self.onnx("GreaterOrEqual", &[(&columns).into(), (&lower).into()], &[])?;
@@ -156,7 +171,12 @@ impl OpBuilder<'_> {
         }
 
         let Some(mask) = mask else { return Ok(visible) };
-        self.rotate_ring_operand(mask, &columns, &visible)
+        let mut key = b"ring.masked_visibility".to_vec();
+        key.extend_from_slice(&self.builder.check(&columns)?.0.to_le_bytes());
+        key.extend_from_slice(&self.builder.check(&visible)?.0.to_le_bytes());
+        self.memo_value(mask, key, |op| {
+            op.rotate_ring_operand(mask, &columns, &visible)
+        })
     }
 
     fn rotate_ring_operand(
@@ -212,11 +232,15 @@ impl OpBuilder<'_> {
                 let shape = self.shape(mask)?;
                 self.onnx("Expand", &[columns.into(), (&shape).into()], &[])?
             };
-            self.onnx(
-                "GatherElements",
-                &[mask.into(), (&indices).into()],
-                &[("axis", Attribute::Int(3))],
-            )?
+            let mut key = b"ring.per_lane_mask".to_vec();
+            key.extend_from_slice(&self.builder.check(&indices)?.0.to_le_bytes());
+            self.memo_value(mask, key, |op| {
+                op.onnx(
+                    "GatherElements",
+                    &[mask.into(), (&indices).into()],
+                    &[("axis", Attribute::Int(3))],
+                )
+            })?
         };
         if boolean {
             self.onnx("And", &[visible.into(), (&physical).into()], &[])

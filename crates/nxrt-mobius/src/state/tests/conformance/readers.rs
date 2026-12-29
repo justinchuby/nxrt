@@ -245,7 +245,9 @@ fn indexed(circular: bool, rank: usize) -> Result<Vec<Vec<f32>>> {
         .values()
         .filter(|n| n.op_type == "GatherElements")
         .collect();
-    assert_eq!(gather.len(), 2 * usize::from(circular));
+    crate::quality::assert_clean(graph);
+    // The padded and wide readers share the same rotation of keep.
+    assert_eq!(gather.len(), usize::from(circular));
     assert_eq!(
         graph
             .nodes()

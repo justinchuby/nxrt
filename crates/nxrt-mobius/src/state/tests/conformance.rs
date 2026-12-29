@@ -830,7 +830,7 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         g.output("origins", &result.origins).unwrap();
         g.output("accepted", &result.accepted).unwrap();
         g.window_state_output("next", &result.next).unwrap();
-        let mut session = session(export_carry(g, 4, "state."));
+        let mut session = session(crate::quality::checked(export_carry(g, 4, "state.")));
         let run = |s: &mut InferenceSession, samples: &[f32], flush, state: &[Tensor]| {
             s.run(&[
                 ("audio", &float(&[samples.len()], samples)),

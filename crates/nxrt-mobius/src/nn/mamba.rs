@@ -208,6 +208,7 @@ mod tests {
             ("history", "next_history")
         );
         assert_eq!((&*matrix.input, &*matrix.output), ("matrix", "next_matrix"));
+        crate::quality::assert_clean(&graph);
         for (op, input, first_present, last_present) in [
             (
                 "CausalConvWithState",
@@ -231,6 +232,13 @@ mod tests {
             assert_eq!(name(prefill.outputs()[1].unwrap()), first_present);
             assert_eq!(decode.inputs()[3], prefill.outputs()[1]);
             assert_eq!(name(decode.outputs()[1].unwrap()), last_present);
+            if op == "CausalConvWithState" {
+                assert_eq!(
+                    prefill.inputs()[1],
+                    decode.inputs()[1],
+                    "reuse the same filter view"
+                );
+            }
             if op == "LinearAttention" {
                 assert_eq!(
                     prefill.attr("update_rule").and_then(Attribute::as_str),
