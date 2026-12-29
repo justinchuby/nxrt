@@ -295,57 +295,26 @@ token pages for sliding-window attention
 ([decode lines 26-40](../../crates/nxrt-engine/src/decode.rs#L26-L40));
 DeepSeek's `attn_sink` is an extra learned softmax logit with no value vector.
 
-### 3.4 Existing MTP infrastructure: useful but incompatible
+### 3.4 MTP integration
 
-The repository already contains the right high-level speculative mechanism:
+The original July 2026 adapter assumed a single hidden vector per token
+and rebuilt the draft runner during verification. The sidecar needs
+explicit Hyper-Connection (HC) state and a way to restore the committed
+prefix after a rejected proposal.
 
-- `SpeculativeProposer`;
-- target batched verification;
-- longest-prefix greedy acceptance;
-- correction-token generation;
-- target/draft KV rewind; and
-- acceptance statistics.
+The [shared speculative loop](../../crates/nxrt-engine/src/speculative/mod.rs)
+handles verification, longest-prefix acceptance and correction tokens.
+The MTP proposer uses `ProposalSession<RecurrentHead>`. The
+[recurrent binding](../../crates/nxrt-decode/src/recurrent_head.rs)
+validates that each embedding has `hc_mult` hidden vectors. For a multi-lane
+sidecar, the conditioning input has shape `[B,S,hc_mult,H]`. A collapsed
+`[B,S,H]` output alone cannot supply the next multi-lane state.
 
-The loop is explicitly shared by draft-model, MTP, EAGLE-3, shared-KV, and
-prompt-lookup proposers
-([speculative lines 1-5](../../crates/nxrt-engine/src/speculative.rs#L1-L5),
-[lines 999-1122](../../crates/nxrt-engine/src/speculative.rs#L999-L1122)).
-Target rollback already truncates tokens, paged KV, and the active decode
-runner
-([KV bridge lines 392-409](../../crates/nxrt-engine/src/kv_bridge.rs#L392-L409),
-[lines 449-497](../../crates/nxrt-engine/src/kv_bridge.rs#L449-L497)).
-
-The current MTP adapter nevertheless cannot run the DeepSeek sidecar:
-
-1. `MtpConfig` requires separate raw f32 embedding and LM-head files
-   ([config lines 175-200](../../crates/nxrt-engine/src/config.rs#L175-L200)).
-   Mobius shares those weights from the target package.
-2. Metadata discovery marks `proposal_type: mtp` as `NotYetSupported`
-   ([parser lines 70-90](../../crates/nxrt-metadata/src/parser.rs#L70-L90)).
-   MTP currently works only when configured programmatically.
-3. `extract_last_hidden` accepts only rank 1, 2, or 3 tensors, so the target's
-   `[B,S,hc_mult,H]` output is rejected
-   ([decode lines 1215-1250](../../crates/nxrt-engine/src/decode.rs#L1215-L1250)).
-4. `MtpDecodeSession::step` requires `hidden_states.len() ==
-   inputs_embeds.len()` and binds both as `[B,S,H]`
-   ([MTP session lines 211-240](../../crates/nxrt-ort/src/mtp.rs#L211-L240)).
-   DeepSeek requires `[B,S,hc_mult,H]` for `hidden_states`.
-5. The current proposer threads collapsed `mtp_hidden` as the next
-   `hidden_states` value
-   ([speculative lines 344-382](../../crates/nxrt-engine/src/speculative.rs#L344-L382)).
-   The Mobius graph does not define how that rank-3 tensor becomes the next
-   rank-4 HC state.
-6. A new `MtpProposer` and `MtpDecodeSession` are constructed for each verify
-   iteration
-   ([speculative lines 957-972](../../crates/nxrt-engine/src/speculative.rs#L957-L972)).
-   Only draft-model acceptance is notified to persistent state
-   ([lines 1179-1181](../../crates/nxrt-engine/src/speculative.rs#L1179-L1181)).
-7. Hidden-output speculation disables the optimized decode runner because that
-   runner does not preserve arbitrary target outputs
-   ([decode lines 534-546](../../crates/nxrt-engine/src/decode.rs#L534-L546)).
-
-The correct design is therefore an adapter and state-lifetime extension over
-the existing loop, not a new speculative algorithm.
+The [shared proposal session](../../crates/nxrt-decode/src/proposal.rs)
+owns the draft cache cursor, snapshots and rewind. The Engine must also
+restore target history and replay correction inputs before reusing an
+accepted prefix. The standalone proposer rejects that reuse when it has
+only an acceptance count.
 
 ## 4. Proposed CSA native path
 
@@ -694,31 +663,16 @@ work is to make DeepSeek's proposer and caches conform to it.
 
 ### 6.2 Persistent per-generation MTP state
 
-Add `MtpSessionState` beside `DraftSession` in `EngineSession`:
+Keep the following state with the generation that owns the proposer.
 
-```text
-MtpSessionState
-  proposer/session binding
-  sidecar KV state
-  current HC state
-  absolute position
-  last accepted target length
-  checkpoint journal for the active verify iteration
-```
+- The proposal binding and sidecar KV cache
+- The current HC state and absolute position
+- The last accepted target length and the active verification checkpoint
 
-Do not construct a new `MtpProposer` inside every loop iteration. The engine
-loads the MTP model once, creates one proposer state per generation/session,
-and calls:
-
-```text
-begin_iteration(target_len, target_hc_state)
-propose(max_additional_tokens)
-accept(accepted_prefix_len, committed_tokens)
-restore(target_len)  # session rewind/reset
-```
-
-For a stateless/hidden-threaded sidecar, these methods may reset cheaply. For a
-growing sidecar cache, accepted state remains reusable.
+For proposal-local execution, reset draft state between proposals. For
+persistent execution, checkpoint the participating caches before verification
+and restore them together on rejection. Include the correction token in
+the next proposal's conditioning history.
 
 ### 6.3 Make HC threading explicit
 
