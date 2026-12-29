@@ -394,17 +394,24 @@ impl<'a> Weights<'a> {
         };
         Ok(Self { dtype, data })
     }
-    fn fits_fp16(&self) -> bool {
+    fn fits_fp16(&self, scale: f32) -> bool {
         // 65520 is the midpoint between 65504 and 65536. Ties round
         // to infinity. Compare signless encodings to reject NaNs too.
-        const LIMIT: u32 = 65520f32.to_bits();
+        // The only other projection scale is an exact power-of-two
+        // reduction for closed residuals. It cannot overflow a finite half.
+        // A power of two has no fraction bits. For other scales the
+        // product can round across the threshold before FP16 conversion.
+        if !(scale > 0. && scale <= 1. && scale.to_bits() & 0x7f_ffff == 0) {
+            return (0..self.len()).all(|i| f16::from_f32(self.at(i) * scale).is_finite());
+        }
+        let limit = (65520f32 / scale).to_bits();
         match self.dtype {
             DataType::Float16 => finite_fp16(self.data),
             DataType::Float32 => {
-                all_lanes(self.data, |w| u32::from_le_bytes(*w) & 0x7fff_ffff < LIMIT)
+                all_lanes(self.data, |w| u32::from_le_bytes(*w) & 0x7fff_ffff < limit)
             }
             DataType::BFloat16 => all_lanes(self.data, |w| {
-                (u16::from_le_bytes(*w) & 0x7fff) <= (LIMIT >> 16) as u16
+                (u16::from_le_bytes(*w) & 0x7fff) <= ((limit - 1) >> 16) as u16
             }),
             _ => unreachable!(),
         }
@@ -509,10 +516,40 @@ pub(super) fn gemm(
         {
             return Err("expected Gemm channel bias".into());
         }
-        Some(pack_projection(g, b, id, &[out], false, scale)?)
+        Some(id)
     } else {
         None
     };
+    // A transposed activation folds all leading dimensions into the
+    // pointwise convolution batch, which must fit one MIL dimension.
+    if geometry.axes.trans_a && geometry.batch > i32::MAX as usize {
+        return Err("Gemm transposed batch exceeds a MIL dimension".into());
+    }
+    // Both linear and pointwise projections consume each weight once.
+    // Validate the original ranges before committing to either layout.
+    if !g.materialize {
+        let check = |id, count| -> Result<()> {
+            let data = Weights::read(g, id)?;
+            if count != data.len() || !data.fits_fp16(scale) {
+                return Err(format!(
+                    "Gemm parameter {id:?} requires {count} values that round to finite FP16"
+                )
+                .into());
+            }
+            Ok(())
+        };
+        check(
+            weight,
+            out.checked_mul(k).ok_or("Gemm weight size overflow")?,
+        )?;
+        if let Some(id) = bias {
+            check(id, out)?;
+        }
+        return Ok(lower::source(b, &target, None)?);
+    }
+    let bias = bias
+        .map(|id| pack_projection(g, b, id, &[out], false, scale))
+        .transpose()?;
     // A stored as [..., K, M] already has the channel order needed by
     // a pointwise convolution. For a single output channel the result
     // also has the desired element order and only needs a view.
@@ -569,19 +606,6 @@ pub(super) fn gemm(
             return Ok(y);
         }
         return super::reshape(b, &y, &target);
-    }
-    // Geometry and bias have already been checked. A linear projection
-    // consumes every matrix element once in either orientation, so admission
-    // can check the original contiguous range without staging a MIL copy.
-    if !g.materialize && scale == 1. {
-        let data = Weights::read(g, weight)?;
-        if out.checked_mul(k) != Some(data.len()) || !data.fits_fp16() {
-            return Err(
-                "expected a complete projection matrix with values that round to finite FP16"
-                    .into(),
-            );
-        }
-        return Ok(lower::source(b, &target, None)?);
     }
     let w = pack_projection(g, b, weight, &[out, k], !trans_b, scale)?;
     Ok(b.linear(x, &w, bias.as_ref())?)
@@ -814,11 +838,13 @@ pub(super) fn round_bf16(b: &Builder, x: &Tensor) -> Result<Tensor> {
 fn projection_range_matches_half_rounding() {
     let check = |dtype, data: &[u8], value: f32| {
         let weights = Weights { dtype, data };
-        assert_eq!(
-            weights.fits_fp16(),
-            f16::from_f32(value).is_finite(),
-            "{dtype:?} {value:?}"
-        );
+        for scale in [1., range::SCALE, 1.5] {
+            assert_eq!(
+                weights.fits_fp16(scale),
+                f16::from_f32(value * scale).is_finite(),
+                "{dtype:?} {value:?} scale {scale}"
+            );
+        }
     };
     for bits in 0..=u16::MAX {
         check(
@@ -833,6 +859,8 @@ fn projection_range_matches_half_rounding() {
         65520f32.next_down(),
         65520.,
         65520f32.next_up(),
+        (65520f32 / range::SCALE).next_down(),
+        65520f32 / range::SCALE,
         f32::INFINITY,
         f32::NAN,
     ] {

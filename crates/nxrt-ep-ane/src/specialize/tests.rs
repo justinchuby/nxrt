@@ -6033,6 +6033,42 @@ fn projected_residual() -> (Graph, ValueId) {
 }
 
 #[test]
+fn projection_admission_checks_the_scaled_bias_before_rounding() {
+    let (mut g, projected) = projected_residual();
+    let sum = producer(&g, projected, "Add").unwrap();
+    let bias = sum
+        .input_values()
+        .find(|&v| g.is_constant_initializer(v))
+        .unwrap();
+    let cutoff = 65520f32 / range::SCALE;
+    for (value, valid) in [(cutoff.next_down(), true), (cutoff, false)] {
+        g.set_initializer(
+            bias,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![16],
+                    bytemuck::cast_slice(&[value; 16]).to_vec(),
+                )
+                .into(),
+            ),
+        );
+        for materialize in [false, true] {
+            let plan = Normalization::from(GroupNorm::Scaled).partition_plan(
+                &g,
+                &HashMap::new(),
+                materialize,
+            );
+            assert_eq!(
+                plan.is_ok(),
+                valid,
+                "bias={value}, materialize={materialize}"
+            );
+        }
+    }
+}
+
+#[test]
 fn residual_projection_requires_private_result() {
     let (mut g, v) = projected_residual();
     let scale = |g: &Graph| {
@@ -6840,6 +6876,31 @@ fn transposed_activation_graph(trans_b: bool, n: usize) -> Graph {
     );
     g.add_output(y);
     g
+}
+
+#[test]
+fn transposed_projection_rejects_an_unrepresentable_folded_batch() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [65536, 32768, 1, 1];
+    let x = g.create_value(DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let w = weight(&mut g, DataType::Float32, &[1, 1], &[1f32]);
+    let y = op(
+        &mut g,
+        "Gemm",
+        &[x, w],
+        &shape,
+        &[("transA", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    for materialize in [false, true] {
+        assert!(
+            Normalization::default()
+                .partition_plan(&g, &HashMap::new(), materialize)
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -10417,6 +10478,57 @@ fn packed_scores(batch: usize, slot: usize) -> Graph {
     );
     g.add_output(y);
     g
+}
+
+#[test]
+fn projection_admission_skips_pointwise_weights_and_channel_bias() {
+    let bytes = |g: &Graph, materialize| {
+        let p = Normalization::default()
+            .partition_plan(g, &HashMap::new(), materialize)
+            .unwrap();
+        p.graph
+            .program(&p.outputs, &[Float32])
+            .unwrap()
+            .constant_bytes()
+    };
+    for (g, params) in [
+        (projected_scores(1, true, false), 8 * 8 + 8),
+        (projected_scores(2, true, true), 8 * 8 + 8),
+        (packed_scores(2, 0), 8 * 8 + 8),
+        (head_projection(false), 16 * 16 + 16),
+        (transposed_activation_graph(true, 4), 3 * 4 + 4),
+    ] {
+        assert_eq!(bytes(&g, true), bytes(&g, false) + 2 * params);
+    }
+}
+
+#[test]
+fn pointwise_admission_still_checks_bias_and_matrix_range() {
+    for slot in [1, 2] {
+        let mut g = transposed_activation_graph(false, 4);
+        let node = g.node(g.value(g.outputs()[0]).producer().unwrap());
+        let param = node.inputs()[slot].unwrap();
+        let shape = dims(&g, param).unwrap();
+        let values = vec![-65520f32; shape.iter().product()];
+        g.set_initializer(
+            param,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    shape,
+                    bytemuck::cast_slice(&values).to_vec(),
+                )
+                .into(),
+            ),
+        );
+        for materialize in [false, true] {
+            assert!(
+                Normalization::default()
+                    .partition_plan(&g, &HashMap::new(), materialize)
+                    .is_err()
+            );
+        }
+    }
 }
 
 #[test]
