@@ -82,16 +82,14 @@ impl ClippedSwiGlu {
         let up = self.up.forward(op, x)?;
         let mut up = round(op, up)?;
         if let Some(limit) = self.limit {
-            let limit = op.onnx(
-                "Cast",
-                &[Input::F32(limit)],
-                &[(
-                    "to",
-                    nxrt_ir::Attribute::Int(i64::from(self.dtype.to_onnx())),
-                )],
-            )?;
-            let limit = op.cast(&limit, DataType::Float32)?;
-            let lower = op.unary("Neg", &limit)?;
+            // Clip computes in FP32, with the bound rounded to the source precision.
+            let bound = if self.dtype == DataType::BFloat16 {
+                half::bf16::from_f32(limit).to_f32()
+            } else {
+                limit
+            };
+            let limit = op.float_scalar(bound, DataType::Float32)?;
+            let lower = op.float_scalar(-bound, DataType::Float32)?;
             gate = op.onnx(
                 "Clip",
                 &[(&gate).into(), Input::Missing, (&limit).into()],

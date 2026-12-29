@@ -905,6 +905,14 @@ fn roberta_profiles_count_non_padding_tokens_independently_of_the_attention_mask
                 .count(),
             1
         );
+        // Padding-relative positions use the counts directly. A separate
+        // absolute position range would be unused by this encoder.
+        assert!(
+            !graph
+                .nodes()
+                .iter()
+                .any(|(_, node)| node.op_type == "Range")
+        );
         let ids = Tensor::from_i64(&[1, 5], &ids).unwrap();
         let mask = Tensor::from_i64(&[1, 5], &mask).unwrap();
         let types = Tensor::from_i64(&[1, 5], &types).unwrap();

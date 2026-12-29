@@ -1562,10 +1562,30 @@ impl OpBuilder<'_> {
             &[],
         )
     }
+    /// Quantize a source FP32 scalar once at construction. The literal pool
+    /// keys by type and bytes, including signed zero. Do not use this to skip
+    /// rounding of an intermediate activation.
+    pub(crate) fn float_scalar(&mut self, value: f32, dtype: DataType) -> Result<Value> {
+        let bytes = match dtype {
+            DataType::Float32 => return self.literal_value(Input::F32(value)),
+            DataType::Float16 => half::f16::from_f32(value).to_le_bytes(),
+            DataType::BFloat16 => half::bf16::from_f32(value).to_le_bytes(),
+            _ => {
+                let scalar = self.literal_value(Input::F32(value))?;
+                return self.cast(&scalar, dtype);
+            }
+        };
+        self.constant(&TensorData::from_raw(dtype, vec![], bytes.to_vec()))
+    }
+
     pub fn cast(&mut self, x: &Value, dtype: DataType) -> Result<Value> {
         // Only the immediate input can prove this is a no-op. A narrowing
         // followed by widening must retain both conversions.
-        if self.type_info(x)?.is_some_and(|info| info.dtype == dtype) {
+        // Shape inference may know the element type even when rank is unknown.
+        let id = self.builder.check(x)?;
+        if dtype != DataType::Undefined
+            && self.builder.facts.get(&id).and_then(NodeIo::tensor_dtype) == Some(dtype)
+        {
             return Ok(x.clone());
         }
         self.op(
@@ -1707,6 +1727,26 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_literals_round_ties_to_even_and_preserve_signed_zero() -> Result<()> {
+        let mut graph = builder();
+        let mut op = graph.ops();
+        for (dtype, step) in [
+            (DataType::Float16, 1.0 / 1024.0),
+            (DataType::BFloat16, 1.0 / 128.0),
+        ] {
+            let one = op.float_scalar(1., dtype)?;
+            assert_eq!(one, op.float_scalar(1. + step / 2., dtype)?);
+            let two_steps = op.float_scalar(1. + 2. * step, dtype)?;
+            assert_eq!(two_steps, op.float_scalar(1. + 1.5 * step, dtype)?);
+            assert_ne!(one, two_steps);
+            assert_ne!(op.float_scalar(0., dtype)?, op.float_scalar(-0., dtype)?);
+            assert_eq!(op.type_info(&one)?.unwrap().dtype, dtype);
+        }
+        assert_eq!(graph.graph.num_nodes(), 0);
         Ok(())
     }
 

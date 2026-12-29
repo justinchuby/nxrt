@@ -480,6 +480,52 @@ pub struct NonCausalEncoder {
     embedding_sum_order: EmbeddingSumOrder,
 }
 
+/// Cache only the views a particular encoder consumes. Padding-relative
+/// embeddings and Fourier mixing may never need absolute sequence order.
+#[derive(Default)]
+struct SequenceOrder {
+    indices: Option<Value>,
+    row: Option<Value>,
+    column: Option<Value>,
+}
+
+impl SequenceOrder {
+    fn indices(&mut self, op: &mut OpBuilder, port: &Value) -> Result<Value> {
+        if let Some(value) = &self.indices {
+            return Ok(value.clone());
+        }
+        let extent = op.shape_span(port, 1..2)?;
+        let length = op.onnx("Squeeze", &[(&extent).into(), Input::Ints(&[0])], &[])?;
+        let value = op.onnx(
+            "Range",
+            &[Input::I64(0), (&length).into(), Input::I64(1)],
+            &[],
+        )?;
+        self.indices = Some(value.clone());
+        Ok(value)
+    }
+
+    fn row(&mut self, op: &mut OpBuilder, port: &Value) -> Result<Value> {
+        if let Some(value) = &self.row {
+            return Ok(value.clone());
+        }
+        let indices = self.indices(op, port)?;
+        let value = op.onnx("Unsqueeze", &[(&indices).into(), Input::Ints(&[0])], &[])?;
+        self.row = Some(value.clone());
+        Ok(value)
+    }
+
+    fn column(&mut self, op: &mut OpBuilder, port: &Value) -> Result<Value> {
+        if let Some(value) = &self.column {
+            return Ok(value.clone());
+        }
+        let indices = self.indices(op, port)?;
+        let value = op.onnx("Unsqueeze", &[(&indices).into(), Input::Ints(&[1])], &[])?;
+        self.column = Some(value.clone());
+        Ok(value)
+    }
+}
+
 impl NonCausalEncoder {
     pub fn new(def: EncoderDefinition, max_inline_bytes: usize) -> Result<Self> {
         if def.hidden == 0
@@ -961,38 +1007,20 @@ impl NonCausalEncoder {
             .token_type_ids
             .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
             .transpose()?;
+        // Block-local attention indexes the original binary mask directly.
+        let needs_padding = self.def.layers.iter().any(|layer| {
+            !matches!(
+                layer,
+                EncoderLayer::Windowed { .. } | EncoderLayer::Fourier(_)
+            )
+        });
         let padding_mask = attention_mask
             .as_ref()
+            .filter(|_| needs_padding)
             .map(|mask| graph.ops().kv_padding(mask))
             .transpose()?;
 
-        // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
-        let (positions_1d, positions_2d) = {
-            let mut op = graph.ops();
-            let id_shape = op.shape(&seq_port)?;
-            let seq_len_1d = op.onnx(
-                "Slice",
-                &[
-                    (&id_shape).into(),
-                    Input::Ints(&[1]),
-                    Input::Ints(&[2]),
-                    Input::Ints(&[0]),
-                ],
-                &[],
-            )?;
-            let seq_len = op.onnx("Squeeze", &[(&seq_len_1d).into(), Input::Ints(&[0])], &[])?;
-            let positions_1d = op.onnx(
-                "Range",
-                &[Input::I64(0), (&seq_len).into(), Input::I64(1)],
-                &[],
-            )?;
-            let positions_2d = op.onnx(
-                "Unsqueeze",
-                &[(&positions_1d).into(), Input::Ints(&[0])],
-                &[],
-            )?;
-            (positions_1d, positions_2d)
-        };
+        let mut order = SequenceOrder::default();
 
         // Input embeddings (or pre-conditioned `inputs_embeds` for voice/stress TTS encoders)
         let mut x = if let Some(emb) = raw_embeds {
@@ -1051,7 +1079,7 @@ impl NonCausalEncoder {
                 let positions = if let Some(pos_key) = &self.def.position_embedding {
                     let pos_param = self.param(pos_key)?;
                     let indices = match ports.positions {
-                        EncoderPositions::SequenceOrder => positions_2d.clone(),
+                        EncoderPositions::SequenceOrder => order.row(scope, &seq_port)?,
                         EncoderPositions::PaddingOffset { pad_id } => {
                             let is_pad = scope.onnx(
                                 "Equal",
@@ -1150,6 +1178,7 @@ impl NonCausalEncoder {
 
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
+        let mut masked_biases: Vec<(Value, Value, Value)> = Vec::new();
         let mut relative_bias_cache: BTreeMap<(&str, usize, usize), Value> = BTreeMap::new();
 
         for (i, layer) in self.def.layers.iter().enumerate() {
@@ -1161,6 +1190,7 @@ impl NonCausalEncoder {
                         return layer.forward(self, lscope, &x, padding_mask.as_ref());
                     }
                     EncoderLayer::DynamicConv(layer) => {
+                        let positions_1d = order.indices(lscope, &seq_port)?;
                         return self.dynamic_conv_layer(
                             lscope, layer, &x, &positions_1d, padding_mask.as_ref(),
                         );
@@ -1308,6 +1338,7 @@ impl NonCausalEncoder {
                     match &layer.positional {
                         EncoderPosEncoding::None => {}
                         EncoderPosEncoding::Disentangled(spec) => {
+                            let positions_1d = order.indices(ascope, &seq_port)?;
                             let ctx = self.disentangled_context(
                                 ascope, layer, spec, [&q, &k, &v], &positions_1d, padding_mask.as_ref(),
                             )?;
@@ -1356,6 +1387,7 @@ impl NonCausalEncoder {
                                         *cos_sin_scale,
                                     )?
                                 };
+                                let positions_2d = order.row(ascope, &seq_port)?;
                                 let (cos, sin) = rotary.phases(ascope, &positions_2d)?;
                                 rotary_cache.insert(
                                     cache_key,
@@ -1370,6 +1402,7 @@ impl NonCausalEncoder {
                             let width = i64::try_from(layer.head_width).ok()
                                 .filter(|&n| n > 0 && n % 2 == 0)
                                 .ok_or_else(|| bad(format!("rotary table {table:?} requires a positive even head width that fits ONNX Int64")))?;
+                            let positions_2d = order.row(ascope, &seq_port)?;
                             let (cos, sin) = ascope.memo_pair(
                                 &positions_2d,
                                 format!("encoder_rotary_table/{width}/{table}").into_bytes(),
@@ -1403,6 +1436,7 @@ impl NonCausalEncoder {
                             }
                         }
                         EncoderPosEncoding::SymmetricAlibi { max_bias } => {
+                            let positions_1d = order.indices(ascope, &seq_port)?;
                             attn_bias = Some(build_symmetric_alibi_bias(
                                 ascope,
                                 &positions_1d,
@@ -1419,6 +1453,7 @@ impl NonCausalEncoder {
                             let bias = if let Some(bias) = relative_bias_cache.get(&key) {
                                 bias.clone()
                             } else {
+                                let positions_1d = order.indices(ascope, &seq_port)?;
                                 let bias = build_t5_relative_bias(
                                     ascope, &positions_1d, &positions_1d, &self.param(table)?,
                                     *num_buckets, *max_distance, true,
@@ -1433,10 +1468,8 @@ impl NonCausalEncoder {
                     let mut keep_mask = padding_mask.clone();
                     if let Some(window) = layer.symmetric_window {
                         let half = (window / 2) as i64;
-                        let q_pos =
-                            ascope.onnx("Unsqueeze", &[(&positions_1d).into(), Input::Ints(&[1])], &[])?;
-                        let k_pos =
-                            ascope.onnx("Unsqueeze", &[(&positions_1d).into(), Input::Ints(&[0])], &[])?;
+                        let q_pos = order.column(ascope, &seq_port)?;
+                        let k_pos = order.row(ascope, &seq_port)?;
                         let diff = ascope.onnx("Sub", &[(&q_pos).into(), (&k_pos).into()], &[])?;
                         let abs_diff = ascope.onnx("Abs", &[(&diff).into()], &[])?;
                         let keep =
@@ -1451,15 +1484,23 @@ impl NonCausalEncoder {
                     if let Some(keep) = keep_mask {
                         attn_bias = Some(match attn_bias {
                             None => keep,
-                            Some(existing) => ascope.onnx(
-                                "Where",
-                                &[
-                                    (&keep).into(),
-                                    (&existing).into(),
-                                    Input::F32(f32::NEG_INFINITY),
-                                ],
-                                &[],
-                            )?,
+                            Some(existing) => {
+                                // Relative bias can be tied across layers. Both operands
+                                // must match, including any layer-specific window.
+                                if let Some((_, _, bias)) = masked_biases.iter().find(
+                                    |(mask, bias, _)| *mask == keep && *bias == existing,
+                                ) {
+                                    bias.clone()
+                                } else {
+                                    let bias = ascope.onnx(
+                                        "Where",
+                                        &[(&keep).into(), (&existing).into(), Input::F32(f32::NEG_INFINITY)],
+                                        &[],
+                                    )?;
+                                    masked_biases.push((keep, existing, bias.clone()));
+                                    bias
+                                }
+                            }
                         });
                     }
 

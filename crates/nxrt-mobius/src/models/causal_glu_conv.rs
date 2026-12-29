@@ -5,7 +5,7 @@ use crate::{
     functional::{ConvGeometry, conv},
     nn::{Activation, Linear, RmsNorm, read_parameter},
 };
-use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{DataType, Graph};
 
 pub struct ClippedProjection {
     pub linear: Linear,
@@ -52,13 +52,7 @@ pub(crate) fn clip_audio(
     limit: f32,
     dtype: DataType,
 ) -> Result<Value> {
-    let bound = |op: &mut OpBuilder<'_>, v| {
-        op.onnx(
-            "Cast",
-            &[Input::F32(v)],
-            &[("to", Attribute::Int(dtype as i64))],
-        )
-    };
+    let bound = |op: &mut OpBuilder<'_>, v| op.float_scalar(v, dtype);
     let lo = bound(op, -limit)?;
     let hi = bound(op, limit)?;
     op.onnx("Clip", &[x.into(), (&lo).into(), (&hi).into()], &[])

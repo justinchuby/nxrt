@@ -20,7 +20,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Source-container parsing, weight-role interpretation, inference execution, decode loops, KV scheduling, EP kernels, or emitting `com.microsoft` ops (Rule 2).
 
 ## Dependency boundary
-- Model-graph builder; production dependencies flow downward to `nxrt-ir`, `nxrt-shape-inference`, and `nxrt-metadata`. Do not add production dependencies on loaders, frontend importers, sessions, or EPs. Tests may use loaders, sessions and EPs.
+- Model-graph builder; production dependencies flow downward to `nxrt-ir`, `nxrt-shape-inference`, and `nxrt-metadata`. Do not add production dependencies on loaders, frontend importers, sessions, or EPs. Use `half` for IEEE FP16 and BF16 scalar literals. Tests may use loaders, sessions and EPs.
 
 ## KV storage boundary
 
@@ -32,5 +32,6 @@ Inspect the authored graph before binding weights or running EP passes. Pass new
 
 - Keep every computation reachable from a declared output, including state successors and lexical captures. Reuse deterministic expressions with identical inputs, slots and attributes. Keep distinct draws, state versions and externally observable aliases separate.
 - Prefer `op.shape` and `op.shape_span` for dimensions. Use known literal extents and preserve unknown dimensions, zero-sized tensors and runtime validity checks. Avoid identity casts, layout changes and broadcasts.
+- Use `op.float_scalar` to emit source FP32 constants at the requested precision. Preserve intermediate activation rounding. Build position indices and mask views only when consumed, and share a masked bias only for the same mask and bias edges.
 - Prefer standard opset 29 operations for equivalent decompositions. The gate recognizes private Swish and Mish expressions. Extend it with positive and near-miss cases when adding another pattern.
 - Preserve source weight layout and precision. Check numerical results and affected provider fusion matches after changing a canonical spelling. The test audit never rewrites production graphs.
