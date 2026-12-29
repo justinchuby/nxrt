@@ -367,10 +367,27 @@ reservation. Abandoning it releases the candidate without queueing a write.
 
 CPU workers with in-place bindings save only the live rows of each head.
 Another worker can load those rows into ordinary tensors and vice versa.
-Restore stages replacement bindings before publication, so allow Host
-headroom for both the old and new banks during a turn. If the new bank
-cannot be allocated, the worker can try a shorter prefix or recompute.
-Cancellation before commit restores the original bank and cursor.
+With [block caching enabled](#reuse-a-checkpoint-after-a-prompt-edit), the
+CPU decoder chooses how to restore each candidate automatically. No extra
+flag is needed. For the six-row example below, set
+`config.kv_cache_block_tokens = Some(3)` before loading the engine and
+leave at least one prompt token after the shared six-token prefix.
+`result.prefix_cache_hit_len` reports the reused prefix length. It does
+not tell you whether the decoder allocated new storage.
+
+| Current CPU bindings | What the decoder does |
+| --- | --- |
+| Empty, with room for the cut and next prompt row | Loads live rows directly into existing capacity. |
+| All live rows match the start of the block byte for byte, with enough room | Writes only the new rows. For a three-row history and six-row hit, it checks three and writes three per head. |
+| A live row differs, the history is longer, or capacity is insufficient | Builds an independent bank for the cut and one more row. Keeps the old bank for rollback when required. |
+
+Equal tokens can produce slightly different floating-point results when
+prefill widths differ. The decoder compares live bytes in bounded chunks
+before appending. A failed append leaves the old cursor in place. If a
+replacement needs more Host memory than is available, the worker can try
+a shorter prefix or recompute. Budget separately for the cached block,
+other model state and subsequent forward passes.
+[Check CPU restore under memory pressure](validation/state-kv/README.md#check-cpu-prefix-storage).
 
 Publication transfers the provisional Host grant with the two encoded
 frames. A RAM entry, an asynchronous writer and readers can pin the

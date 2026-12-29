@@ -534,6 +534,75 @@ pub(crate) struct DecodeCpuKvState {
     metadata_scope: Option<crate::ProcessorAllocationScope>,
 }
 
+/// Until the other state tensors are ready, new rows are either outside
+/// the logical extent or private to a replacement. Drop aborts either case.
+pub(super) struct CpuPrefixStage<'a> {
+    target: &'a mut DecodeCpuKvState,
+    replacement: Option<Box<DecodeCpuKvState>>,
+    len: usize,
+}
+
+impl CpuPrefixStage<'_> {
+    pub(super) fn ports(&self) -> impl Iterator<Item = &str> {
+        self.target.pairs.iter().map(|(_, past)| past.as_str())
+    }
+
+    /// An append needs only the original cursor for undo. Otherwise the
+    /// caller must retain the displaced bindings until semantic commit.
+    pub(super) fn publish(self) -> anyhow::Result<Option<Box<DecodeCpuKvState>>> {
+        if let Some(mut next) = self.replacement {
+            std::mem::swap(self.target, &mut next);
+            Ok(Some(next))
+        } else {
+            self.target.set_logical_len(self.len)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Dense rows borrowed from an admitted block, one span per (batch, head).
+struct PrefixRows<'a> {
+    bytes: &'a [u8],
+    span: usize,
+    row_bytes: usize,
+}
+
+impl PrefixRows<'_> {
+    fn matches_live(&self, binding: &mut DeviceIoBinding, live: usize) -> anyhow::Result<bool> {
+        if live == 0 {
+            return Ok(true);
+        }
+        // Different forward widths can round even equal token prefixes
+        // differently. Compare actual bytes in bounded chunks before reuse.
+        let mut scratch = [0u8; 16 * 1024];
+        let capacity = binding.physical_shape()[2];
+        for (head, rows) in self.bytes.chunks_exact(self.span).enumerate() {
+            let mut offset = block_offset(head, capacity, self.row_bytes);
+            for expected in rows[..live * self.row_bytes].chunks(scratch.len()) {
+                let buf = &mut scratch[..expected.len()];
+                binding.read_bytes_range_into(offset, buf)?;
+                if buf != expected {
+                    return Ok(false);
+                }
+                offset += expected.len();
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_from(&self, binding: &mut DeviceIoBinding, live: usize) -> anyhow::Result<()> {
+        let capacity = binding.physical_shape()[2];
+        let skip = live * self.row_bytes;
+        if skip < self.span {
+            for (head, rows) in self.bytes.chunks_exact(self.span).enumerate() {
+                let offset = block_offset(head, capacity, self.row_bytes);
+                binding.write_bytes(offset + skip, &rows[skip..])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Only live rows are copied; unused physical capacity is not durable state.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CpuKvSnapshot {
@@ -786,20 +855,56 @@ impl DecodeCpuKvState {
             .map(|((_, past), binding)| (past.as_str(), binding))
     }
 
-    /// Build an independent set of bindings before exchanging any live state.
-    /// A failed write or a refused allocation only discards private backing.
+    /// Preflight every port, then fill only unused rows if the entire live
+    /// prefix matches. Never overwrite the rows needed for rollback.
     pub(super) fn stage_prefix<'a>(
         &mut self,
         session: &InferenceSession,
         len: usize,
         mut payload: impl FnMut(&str, DataType, &[usize]) -> anyhow::Result<&'a [u8]>,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<CpuPrefixStage<'_>> {
         // A cached cut always leaves a prompt row to evaluate. Reserve at
         // least that row so the restored bindings need no immediate regrow.
-        let capacity = self.max_len.max(
-            len.checked_add(1)
-                .context("CPU prefix cannot include the next prompt row. Use a shorter prefix")?,
-        );
+        let capacity = len
+            .checked_add(1)
+            .context("CPU prefix cannot include the next prompt row. Use a shorter prefix")?;
+        let mut extend = self.logical_len <= len && capacity <= self.max_len;
+        let mut sources = Vec::with_capacity(self.bindings.len());
+        for (binding, (_, past)) in self.bindings.iter_mut().zip(&self.pairs) {
+            let (blocks, _, row_bytes) = live_kv_geometry(binding, self.logical_len)?;
+            let [batch, heads, _, width] = *binding.physical_shape() else {
+                unreachable!("validated rank-four KV binding")
+            };
+            let bytes = payload(past, binding.dtype, &[batch, heads, len, width])?;
+            let span = len
+                .checked_mul(row_bytes)
+                .context("CPU prefix head size overflow. Shorten the prefix")?;
+            anyhow::ensure!(
+                span > 0 && blocks.checked_mul(span) == Some(bytes.len()),
+                "invalid live CPU prefix length for '{past}'. Recompute the prefix"
+            );
+            let source = PrefixRows {
+                bytes,
+                span,
+                row_bytes,
+            };
+            extend = extend && source.matches_live(binding, self.logical_len)?;
+            sources.push(source);
+        }
+        if extend {
+            self.validate_logical_len(len)?;
+            for (binding, source) in self.bindings.iter_mut().zip(sources) {
+                source.write_from(binding, self.logical_len)?;
+            }
+            return Ok(CpuPrefixStage {
+                target: self,
+                replacement: None,
+                len,
+            });
+        }
+
+        // A divergent or longer cut needs independent backing. Size it from
+        // the requested cut, never the high-water mark of a former request.
         let mut next = Self {
             bindings: Vec::with_capacity(self.bindings.len()),
             pairs: self.pairs.clone(),
@@ -813,7 +918,7 @@ impl DecodeCpuKvState {
             next.metadata_scope.as_ref(),
             Self::container_descriptor_bytes(&next.bindings, &next.pairs, &next.binding_metadata)?,
         )?;
-        for (binding, pair) in self.bindings.iter_mut().zip(&self.pairs) {
+        for ((binding, pair), source) in self.bindings.iter_mut().zip(&self.pairs).zip(sources) {
             let (mut new, metadata) = Self::regrow(
                 session,
                 binding,
@@ -823,21 +928,15 @@ impl DecodeCpuKvState {
                 self.metadata_scope.as_ref(),
             )?;
             new.set_logical_axis(2, len)?;
-            let bytes = payload(&pair.1, new.dtype, new.logical_shape())?;
-            let (blocks, stride, row_bytes) = live_kv_geometry(&new, len)?;
-            let span = len * row_bytes;
-            anyhow::ensure!(
-                span > 0 && bytes.len() == blocks * span,
-                "invalid live CPU prefix length for '{}'. Recompute the prefix",
-                pair.1
-            );
-            for (block, rows) in bytes.chunks_exact(span).enumerate() {
-                new.write_bytes(block_offset(block, stride, row_bytes), rows)?;
-            }
+            source.write_from(&mut new, 0)?;
             next.bindings.push(new);
             next.binding_metadata.push(metadata);
         }
-        Ok(next)
+        Ok(CpuPrefixStage {
+            target: self,
+            replacement: Some(Box::new(next)),
+            len,
+        })
     }
     pub(super) fn snapshot_bytes(&self) -> anyhow::Result<u64> {
         self.bindings.iter().try_fold(0u64, |total, binding| {

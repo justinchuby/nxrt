@@ -831,10 +831,7 @@ impl NativeDecodeSession {
                 );
                 Ok(entry.payload)
             })?;
-            let bound: HashSet<_> = next
-                .state_layout()
-                .map(|(pair, _, _)| pair.1.as_str())
-                .collect();
+            let bound: HashSet<_> = next.ports().collect();
             kv_entries.retain(|entry| !bound.contains(entry.name.as_str()));
             Some(next)
         } else {
@@ -931,12 +928,15 @@ impl NativeDecodeSession {
             pending.insert_owned(&entry.name, tensor, entry.full_shape.len())?;
         }
         let next_past = pending.finish()?;
+        let previous_cpu = match staged_cpu {
+            Some(stage) => stage.publish()?,
+            None => None,
+        };
         self.release_step_transient_buffers();
         let previous = std::mem::replace(&mut self.past, next_past);
-        let previous_cpu = std::mem::replace(&mut self.cpu_kv, staged_cpu);
         if let Some(undo) = upgrade {
             undo.state = HostPastCheckpointState::Full(previous);
-            undo.replaced_cpu = previous_cpu.map(Box::new);
+            undo.replaced_cpu = previous_cpu;
         }
         self.current_len = block.token_len;
         self.kv_dirty_rows = usize::MAX;
