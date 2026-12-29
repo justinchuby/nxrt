@@ -11,10 +11,29 @@ pub(super) use score::{
     BroadcastTarget, CoordinateSource, Coordinates, ScoreRule, ScoreTerm, broadcast, coordinates,
     index_predicate, is_zero, per_key, restricted,
 };
+use std::sync::Arc;
 
 // None means only the geometry is known. A proven prefix also names
 // every additional public [B,T,...] input that must agree on T.
-type Prefix = Option<Vec<String>>;
+// Most layers reuse the same position input. Share the proof across
+// projections, residuals and hidden nodes until a new feed appears.
+type Prefix = Option<Arc<Vec<String>>>;
+
+fn combine(left: Prefix, right: &Prefix) -> Prefix {
+    let mut feeds = left?;
+    let extra = right.as_ref()?;
+    if feeds.is_empty() {
+        return Some(extra.clone());
+    }
+    if !Arc::ptr_eq(&feeds, extra) {
+        for name in extra.iter() {
+            if !feeds.contains(name) {
+                Arc::make_mut(&mut feeds).push(name.clone());
+            }
+        }
+    }
+    Some(feeds)
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
@@ -49,7 +68,7 @@ impl Projection {
     }
 
     /// Geometry alone does not prove prefix independence. Every data edge
-    /// must either be row-local from the feed or an immutable parameter.
+    /// must preserve prefixes or come from an immutable parameter.
     pub(super) fn prefix_feeds(&self) -> Option<(KvRowFeed<'_>, &[String])> {
         let (name, axis, prefix) = match self {
             Self::Row { input, prefix } => (input, 2, prefix),
@@ -58,7 +77,7 @@ impl Projection {
             }
             Self::Padding { .. } => return None,
         };
-        Some((KvRowFeed { name, axis }, prefix.as_deref()?))
+        Some((KvRowFeed { name, axis }, prefix.as_ref()?.as_slice()))
     }
 
     /// The original public binding determines the projected batch and time.
@@ -187,7 +206,7 @@ pub(super) fn prove(
     shape: [Dim; 4],
     origins: &mut Origins,
 ) -> Option<Projection> {
-    let mut prefix = Some(Vec::new());
+    let mut prefix = Some(Arc::default());
     let row = rotary::input(g, id, shape, rotary::Layout::HeadMajor, &mut prefix)?;
     if row != id && g.value(row).is_graph_input() {
         let x = g.value(row);
@@ -398,9 +417,15 @@ fn origin_binding(
     prefix: Prefix,
 ) -> Option<Projection> {
     let root = origin.feed;
-    let prefix = prefix.filter(|_| origin.row_local);
+    let prefix = combine(origin.prefix, &prefix);
     let x = g.value(root);
-    origins.projected.insert(id, root);
+    origins.projected.insert(
+        id,
+        hidden::Origin {
+            feed: root,
+            prefix: prefix.clone(),
+        },
+    );
     let input = x.name.clone()?;
     match x.tensor_shape()?[..] {
         [batch, time] => Some(Projection::Indices {

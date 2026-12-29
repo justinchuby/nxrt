@@ -290,7 +290,7 @@ impl KvRowRegion {
                 // Preserve padding and the original plan's input checks.
                 let effective = prefix_masks.entry(id).or_insert(rule.visible);
                 let window = options.visibility;
-                if !alignment.end_aligned() || (!window.causal && window.right != Some(0)) {
+                if !alignment.end_aligned() || !window.excludes_future() {
                     // Keep one shared grid if any sibling needs lookahead.
                     *effective = Some(id);
                 }

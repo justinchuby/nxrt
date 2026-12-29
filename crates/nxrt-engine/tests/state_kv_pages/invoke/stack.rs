@@ -20,6 +20,7 @@ enum Edges {
     Join,
     Embedded(DataType),
     PackedRotary,
+    Causal { open_middle: bool },
     HeadMajorRotary,
 }
 
@@ -37,7 +38,10 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
     let a = g.kv_state_input("a")?;
     let t = g.symbol("tokens")?;
     let l = g.symbol("length")?;
-    let rotary = if matches!(edges, Edges::PackedRotary | Edges::HeadMajorRotary) {
+    let rotary = if matches!(
+        edges,
+        Edges::PackedRotary | Edges::HeadMajorRotary | Edges::Causal { .. }
+    ) {
         use nxrt_mobius::models::dense::{Rotary, RotaryLayout};
         let positions = g.input("positions", DataType::Int64, vec![1.into(), t])?;
         let rope = Rotary::new(2, 10000., 1., RotaryLayout::SplitHalves, None, 1.)?;
@@ -46,17 +50,19 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
         None
     };
     let input = match edges {
-        Edges::PackedRotary | Edges::HeadMajorRotary => {
+        Edges::PackedRotary | Edges::HeadMajorRotary | Edges::Causal { .. } => {
             g.input("indices", DataType::Int64, vec![1.into(), t])?
         }
         Edges::Embedded(dtype) => g.input("indices", dtype, vec![1.into(), t])?,
         _ => g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?,
     };
-    let mask = if let Edges::Padding(dtype) = edges {
+    let mask = if matches!(edges, Edges::Causal { .. }) {
+        None
+    } else if let Edges::Padding(dtype) = edges {
         let valid = g.input("visible", dtype, vec![1.into(), l])?;
-        g.ops().kv_padding(&valid)?
+        Some(g.ops().kv_padding(&valid)?)
     } else {
-        g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?
+        Some(g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?)
     };
     let mut op = g.ops();
     let mut weight = |dims: &[usize], data: &[f32]| {
@@ -89,7 +95,7 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
         let mut k = linear(&mut op, input, &wk, None, WeightOrientation::InputOutput)?;
         let v = linear(&mut op, input, &wv, None, WeightOrientation::OutputInput)?;
         if let Some((rope, positions)) = &rotary
-            && matches!(edges, Edges::PackedRotary)
+            && matches!(edges, Edges::PackedRotary | Edges::Causal { .. })
         {
             (q, k) = rope.rotate_pair(&mut op, positions, (&q, 2), (&k, 1))?;
         }
@@ -106,7 +112,17 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
             (q, k) = rope.rotate_pair(&mut op, positions, (&q, 2), (&k, 1))?;
         }
         let next = history.append(&mut op, &k, &v)?;
-        let context = if matches!(edges, Edges::MixedBias) && layers.len() != 1 {
+        let context = if let Edges::Causal { open_middle } = edges {
+            use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
+            let options = KvAttentionOptions {
+                visibility: KvVisibility {
+                    causal: !open_middle || layers.len() != 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            next.attention_with_options(&mut op, &q, options, None)?
+        } else if matches!(edges, Edges::MixedBias) && layers.len() != 1 {
             use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
             let bias = nxrt_mobius::nn::LinearDistanceBias::new(vec![-0.25, 0.5])?
                 .for_history(&mut op, &next)?;
@@ -121,10 +137,11 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
         } else if matches!(edges, Edges::Sinks | Edges::Padding(_) | Edges::MaskedBias) {
             use nxrt_ir::{Attribute, state::KvScoreMode};
             use nxrt_mobius::builder::Input;
+            let mask = mask.as_ref().unwrap();
             let scores_mask = if matches!(edges, Edges::MaskedBias) {
                 let bias = nxrt_mobius::nn::LinearDistanceBias::new(vec![-0.25, 0.5])?
                     .for_history(&mut op, &next)?;
-                nxrt_mobius::nn::PositionMaskValue::restrict_bias(&mut op, bias, Some(&mask))?
+                nxrt_mobius::nn::PositionMaskValue::restrict_bias(&mut op, bias, Some(mask))?
             } else {
                 mask.clone()
             };
@@ -153,7 +170,7 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
             let gate = op.unary("Sigmoid", &delta)?;
             op.mul(&y, &gate)?
         } else {
-            next.attention(&mut op, &q, Some(&mask))?
+            next.attention(&mut op, &q, mask.as_ref())?
         };
         let merged = op.transpose(&context, &[0, 2, 1, 3])?;
         let merged = op.reshape_to(&merged, &[0, 0, 4])?;

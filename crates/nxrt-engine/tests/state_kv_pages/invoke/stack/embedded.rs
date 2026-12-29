@@ -101,49 +101,7 @@ fn token_rows(exchange: bool, chunks: bool) -> anyhow::Result<()> {
         let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(20)?));
         let mut direct = open(owner.clone())?;
         let mut paired = if exchange {
-            use nxrt_session::state::TensorKvBinding;
-            let roots = g.inputs()[..3]
-                .iter()
-                .map(|&input| NativeKvInput {
-                    input,
-                    capacity: owner.capacity(),
-                })
-                .collect::<Vec<_>>();
-            let mut flat = NativeStateGraph::new(g.clone(), &roots)
-                .and_then(|n| n.lower())
-                .map_err(anyhow::Error::msg)?;
-            // Reverse the entire output list, including V before K.
-            flat.graph
-                .set_outputs(flat.graph.outputs().iter().rev().copied().collect());
-            let bindings = roots
-                .iter()
-                .map(|root| {
-                    let next = g
-                        .outputs()
-                        .iter()
-                        .find(|&&id| {
-                            flat.plan
-                                .schema()
-                                .version(id)
-                                .is_some_and(|v| v.root == root.input)
-                        })
-                        .unwrap();
-                    TensorKvBinding {
-                        input: g.value(root.input).name.as_deref().unwrap(),
-                        past: flat.kv_ports[&root.input],
-                        present: Some((
-                            g.value(*next).name.as_deref().unwrap(),
-                            flat.kv_ports[next],
-                        )),
-                        owner: owner.clone(),
-                    }
-                })
-                .collect::<Vec<_>>();
-            let session =
-                InvocationSession::from_tensor_kv(flat.graph, weights.clone(), cpu()?, &bindings)?;
-            assert!(session.row_provider().is_some());
-            assert!(!session.has_tensor_projection());
-            Some(session)
+            Some(paired(&g, &weights, &owner)?)
         } else {
             None
         };
@@ -407,5 +365,151 @@ fn reject_wrong_index_type_and_overflow_before_the_first_layer() -> anyhow::Resu
         &states,
     )?;
     assert_eq!(counts.calls(), (3, 0, 3));
+    Ok(())
+}
+
+fn paired(
+    g: &Graph,
+    weights: &Arc<nxrt_loader::WeightStore>,
+    owner: &KvOwner,
+) -> anyhow::Result<InvocationSession> {
+    use nxrt_session::state::TensorKvBinding;
+    let roots = g.inputs()[..3]
+        .iter()
+        .map(|&input| NativeKvInput {
+            input,
+            capacity: owner.capacity(),
+        })
+        .collect::<Vec<_>>();
+    let mut flat = NativeStateGraph::new(g.clone(), &roots)
+        .and_then(|n| n.lower())
+        .map_err(anyhow::Error::msg)?;
+    // Reverse the entire output list, including V before K.
+    flat.graph
+        .set_outputs(flat.graph.outputs().iter().rev().copied().collect());
+    let bindings = roots
+        .iter()
+        .map(|root| {
+            let next = g
+                .outputs()
+                .iter()
+                .find(|&&id| {
+                    flat.plan
+                        .schema()
+                        .version(id)
+                        .is_some_and(|v| v.root == root.input)
+                })
+                .unwrap();
+            TensorKvBinding {
+                input: g.value(root.input).name.as_deref().unwrap(),
+                past: flat.kv_ports[&root.input],
+                present: Some((g.value(*next).name.as_deref().unwrap(), flat.kv_ports[next])),
+                owner: owner.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let session =
+        InvocationSession::from_tensor_kv(flat.graph, weights.clone(), cpu()?, &bindings)?;
+    assert!(session.row_provider().is_some());
+    assert!(!session.has_tensor_projection());
+    Ok(session)
+}
+
+#[test]
+fn causal_prefix_matches_shorter_runs_across_three_layers() -> anyhow::Result<()> {
+    let (g, weights) = stack(Edges::Causal { open_middle: false }, 0)?;
+    let owner = KvOwner::with_store(12.try_into()?, Arc::new(pool(64)?));
+    let bindings =
+        [("a", "a_out"), ("b", "b_out"), ("c", "c_out")].map(|(name, next)| SlotBinding {
+            slot: name,
+            input: name,
+            successor: Some(next),
+        });
+    let mut flat = paired(&g, &weights, &owner)?.bind_slots(&bindings)?;
+    let session = InvocationSession::new(
+        g,
+        weights,
+        cpu()?,
+        &[("a", owner.clone()), ("b", owner.clone()), ("c", owner)],
+    )?;
+    let head = StateSlots::start(&[
+        ("a", session.empty("a")?),
+        ("b", session.empty("b")?),
+        ("c", session.empty("c")?),
+    ])?;
+    let mut native = session.bind_slots(&bindings)?;
+    let seed = Tensor::from_i64(&[1, 1], &[2])?;
+    let next = [("indices", &seed), ("positions", &seed)];
+    let pin = native.run(head.reserve(&head.version()?)?, &next)?.state;
+    let rows = |n: usize| -> anyhow::Result<_> {
+        Ok([
+            Tensor::from_i64(&[1, n], &[1, 3, 0, 2][..n])?,
+            Tensor::from_i64(&[1, n], &[7, 1, 4, 0][..n])?,
+        ])
+    };
+    let [ids, positions] = rows(4)?;
+    for reverse in [false, true] {
+        let (producer, consumer) = if reverse {
+            (&mut native, &mut flat)
+        } else {
+            (&mut flat, &mut native)
+        };
+        for n in 1usize..=4 {
+            let branch = pin.fork();
+            let serial = pin.fork();
+            let chunk = producer.stage_append_chunk(
+                branch.reserve(&branch.version()?)?,
+                &[("indices", &ids), ("positions", &positions)],
+            )?;
+            let cut = chunk.publish(n.try_into()?)?;
+            let [short_ids, short_positions] = rows(n)?;
+            let short = consumer.run(
+                serial.reserve(&serial.version()?)?,
+                &[("indices", &short_ids), ("positions", &short_positions)],
+            )?;
+            for slot in ["a", "b", "c"] {
+                let actual = cut.get().get(slot)?;
+                assert_eq!(actual.history()?.length, n + 1);
+                for (x, y) in actual
+                    .export()?
+                    .iter()
+                    .zip(short.state.get().get(slot)?.export()?)
+                {
+                    close(x, &y);
+                }
+            }
+            let actual = consumer.run(branch.reserve(cut.version())?, &next)?;
+            let expected = consumer.run(serial.reserve(short.state.version())?, &next)?;
+            close(
+                actual.outputs["logits"].as_tensor().unwrap(),
+                expected.outputs["logits"].as_tensor().unwrap(),
+            );
+        }
+    }
+    assert_eq!(head.version()?, *pin.version());
+    Ok(())
+}
+
+#[test]
+fn causal_prefix_stops_at_a_bidirectional_middle_reader() -> anyhow::Result<()> {
+    let (g, _) = stack(Edges::Causal { open_middle: true }, 0)?;
+    let roots = g.inputs()[..3]
+        .iter()
+        .map(|&input| NativeKvInput {
+            input,
+            capacity: 8.try_into().unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let native = NativeStateGraph::new(g, &roots).map_err(anyhow::Error::msg)?;
+    // B writes before its unrestricted read. Only C consumes that read.
+    let plan = native.plan().kv().unwrap();
+    let safe = plan
+        .prefix_appends()
+        .map(|(past, _, _)| past)
+        .collect::<Vec<_>>();
+    assert_eq!(safe.len(), 2);
+    for root in &roots[1..] {
+        assert!(safe.contains(&nxrt_ir::state::KvSource::Native(root.input)));
+    }
     Ok(())
 }

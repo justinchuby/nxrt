@@ -2187,29 +2187,47 @@ and [position tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/
 `KvPlan::prefix_appends` proves that later feed rows cannot influence earlier
 K/V rows. A direct K/V feed or a row plus immutable bias uses axis 2 of
 `[B,H,T,D]`. For projected inputs, trace both K and V back to axis 1 of
-a public `[B,T,I]` tensor or a `[B,T]` index feed. Cache the source and
-whether each value depends only on the corresponding row. This is the
-same analysis for native graphs and recognized tensor pairs.
+a public `[B,T,I]` tensor or a `[B,T]` index feed. Cache the source,
+whether each value is independent of **future** rows and which auxiliary
+inputs must have the same width. Native graphs and recognized tensor
+pairs use the same analysis.
 
 ```text
-IDs → embedding → RMSNorm → projection → K/V for A    can cut
-         │           │
-         └─ residual + attention(A) → K/V for B      keep whole
+IDs → embedding → projections → append A → causal read A
+         │                                     │
+         └──────── residual + context ─────────┘
+                           ↓
+                     append B → unrestricted read B → append C
+                       safe                             unsafe
 ```
 
 Immutable embedding lookups, feature slices, constant projections,
-last-axis normalization and pointwise operations preserve row independence.
-A join requires both data paths to be independent and share the same feed.
-The original producers still execute. A committed prefix is independent
-of discarded rows. Numerical agreement across execution plans still
-depends on their arithmetic.
+last-axis normalization and pointwise operations preserve prefixes.
+A join requires both paths to preserve prefixes from the same feed.
+Carry the union of their position and phase inputs into the next write.
 
-For example, two layers can have identical shapes while only the first
-admits a cut. The second layer may project a context that already read
-the rejected suffix. Context reads and rotary phase producers with only
-geometry proofs require whole invocations or replay. See the
-[projection](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
-and [stack](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs) tests.
+For a context to feed another cuttable append, prove all of the following.
+
+- The reader observes exactly one direct append to an imported history.
+  Q and the appended K and V preserve prefixes of the same concrete input.
+  Equal symbolic shapes do not establish that fact.
+- The reader is causal or has a right window of zero. With `P` saved rows
+  and `T` rows each for Q, K and V, end alignment puts query `i` at
+  `(P + T) - T + i = P + i`. Cutting to any width greater than `i` leaves
+  this frontier unchanged. Alignment after the past gives the same bound.
+  Start alignment uses `i`.
+- The proof excludes caller-supplied lengths, explicit masks or biases,
+  and gates that consume a score reduction. Their values can depend on
+  the proposed width even if the visible keys look causal.
+
+For example, two queries aligned to the end of four new keys can read the
+third key at query zero. Causality alone cannot justify that cut. In the
+diagram, B writes before its unrestricted read. C depends on that read,
+so a group containing A, B and C must keep whole calls or replay.
+Selection never validates ordinary outputs. The original producers still
+execute and numerical agreement across plans depends on their arithmetic.
+See the [projection](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
+and [three-layer](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs) tests.
 
 ```rust,ignore
 let base = state.version()?;
@@ -5948,7 +5966,7 @@ Gather or normalization axis invalidates this proof on both paths.
 For packed encoder-decoder `Attention`, the query determines the
 batch and token axes. Memory can carry a separate sequence length.
 Projection proofs also follow literal, unit-step feature-axis slices and
-shape-preserving gated joins. A path through attention establishes only
+shape-preserving gated joins. A path through packed encoder-decoder attention establishes only
 geometry, even if it rejoins a [row-local branch](#selecting-rows-inside-one-invocation).
 The tensor program still evaluates the full operation, including its
 memory, mask, and both gate inputs.
@@ -5988,7 +6006,7 @@ must have the proposed width on its specified axis.
 An arbitrary indexed table input, a phase reduction across time or an
 unrecognized computation cannot justify an interior cut. A complete
 invocation can still run. The same restriction applies if an earlier
-attention read mixes the rows feeding the projection.
+attention read can mix future rows into the projection.
 
 Mobius `Rotary::rotate_pair` lets Q and K use different head counts with
 shared phases. In the [three-layer test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)

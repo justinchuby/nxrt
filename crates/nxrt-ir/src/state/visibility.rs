@@ -11,6 +11,14 @@ pub struct KvVisibility {
     pub right: Option<i64>,
 }
 
+impl KvVisibility {
+    /// Upper bound relative to the aligned query. The caller must
+    /// separately prove where that query lies in the observed history.
+    pub(super) fn excludes_future(self) -> bool {
+        self.causal || self.right == Some(0)
+    }
+}
+
 /// Per-read numerical semantics never change which K/V version is retained.
 /// Positive scales and caps are explicit. None selects the standard defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

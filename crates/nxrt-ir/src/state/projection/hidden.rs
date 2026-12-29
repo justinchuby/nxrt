@@ -4,16 +4,25 @@ use super::*;
 
 /// A feed can determine the batch and time axes even when later rows
 /// influence earlier values. Keep that distinction at every shared node.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Origin {
     pub(super) feed: ValueId,
-    pub(super) row_local: bool,
+    pub(super) prefix: Prefix,
+}
+
+#[derive(Clone, Copy)]
+struct Reader {
+    query: ValueId,
+    scores: Option<ValueId>,
+    // Only an unmasked read of a single growing version can inherit
+    // prefix safety. Query, K and V still need the same row origin.
+    causal_step: Option<Pair>,
 }
 
 #[derive(Clone, Copy)]
 enum Path {
     Feed(ValueId),
-    Context(ValueId),
+    Context(Reader),
     Rows(ValueId),
     Join(ValueId, ValueId),
     PackedAttention(ValueId),
@@ -21,25 +30,60 @@ enum Path {
 
 pub(in crate::state) struct Origins {
     // Only contexts of admitted reads can introduce a history dependency.
-    queries: HashMap<ValueId, (ValueId, Option<ValueId>)>,
-    pub(super) projected: HashMap<ValueId, ValueId>,
+    queries: HashMap<ValueId, Reader>,
+    pub(super) projected: HashMap<ValueId, Origin>,
     hidden: HashMap<ValueId, Origin>,
 }
 
 impl Origins {
     pub(in crate::state) fn new(ops: &[KvOp<KvSource>]) -> Self {
-        let queries = ops
-            .iter()
-            .filter_map(|op| match *op {
+        let mut imports = HashSet::new();
+        let mut appends = HashMap::new();
+        let mut queries = HashMap::new();
+        for &op in ops {
+            match op {
+                KvOp::Import { state, .. } => {
+                    imports.insert(state);
+                }
+                KvOp::Update {
+                    past,
+                    next,
+                    step,
+                    write: KvWrite::Append,
+                } if imports.contains(&past) => {
+                    appends.insert(next, step);
+                }
                 KvOp::Attention {
+                    state,
                     output,
                     query,
                     scores,
-                    ..
-                } => Some((output, (query, scores.map(|(id, _)| id)))),
-                _ => None,
-            })
-            .collect();
+                    mask,
+                    options,
+                    alignment,
+                } => {
+                    let causal_step = if mask.is_none()
+                        && options.visibility.excludes_future()
+                        && matches!(
+                            alignment,
+                            KvAlignment::End | KvAlignment::AfterPast | KvAlignment::Start
+                        ) {
+                        appends.get(&state).copied()
+                    } else {
+                        None
+                    };
+                    queries.insert(
+                        output,
+                        Reader {
+                            query,
+                            scores: scores.map(|(id, _)| id),
+                            causal_step,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
         Self {
             queries,
             projected: HashMap::new(),
@@ -50,17 +94,16 @@ impl Origins {
     /// A pointwise gate preserves the context axes when the reduction
     /// belongs to that same reader and the only other term is per head.
     /// The tensor stage still executes the subtraction, sigmoid and product.
-    fn context_query(&self, g: &Graph, id: ValueId) -> Option<ValueId> {
-        if let Some(&(query, _)) = self.queries.get(&id) {
-            return Some(query);
+    fn context_reader(&self, g: &Graph, id: ValueId) -> Option<Reader> {
+        if let Some(reader) = self.queries.get(&id) {
+            return Some(*reader);
         }
         let mul = node(g, id, "Mul")?;
         let [Some(context), Some(gate)] = mul.inputs() else {
             return None;
         };
-        let &(query, Some(scores)) = self.queries.get(context)? else {
-            return None;
-        };
+        let reader = self.queries.get(context)?;
+        let scores = reader.scores?;
         let sigmoid = node(g, *gate, "Sigmoid")?;
         let [Some(delta)] = sigmoid.inputs() else {
             return None;
@@ -80,15 +123,41 @@ impl Origins {
         };
         let (parameter, dims) = reshape(g, *sink, 4)?;
         (dims == [1, i64::try_from(heads).ok()?, 1, 1] && parameter_dims(g, parameter)? == [heads])
-            .then_some(query)
+            .then_some(Reader {
+                causal_step: None,
+                ..*reader
+            })
+    }
+
+    /// For a direct append with P old rows and T new ones, Q=K=V in
+    /// row count makes the end-aligned frontier P+i. Start alignment
+    /// is even stricter. Reject any dependence on later rows, including
+    /// through a gated score reduction or an unproven position producer.
+    fn context_origin(&self, reader: Reader) -> Option<Origin> {
+        let query = self.projected.get(&reader.query)?;
+        let prefix = reader.causal_step.and_then(|step| {
+            let mut feeds = query.prefix.clone()?;
+            for id in step {
+                let input = self.projected.get(&id)?;
+                if input.feed != query.feed {
+                    return None;
+                }
+                feeds = combine(Some(feeds), &input.prefix)?;
+            }
+            Some(feeds)
+        });
+        Some(Origin {
+            feed: query.feed,
+            prefix,
+        })
     }
 
     /// All paths through a pointwise join must preserve axes from the
     /// same concrete feed. Equal symbolic declarations alone cannot prove
     /// a broadcast safe. Cache only complete proofs and avoid recursion.
     pub(super) fn resolve(&mut self, g: &Graph, start: ValueId) -> Option<Origin> {
-        if let Some(&origin) = self.hidden.get(&start) {
-            return Some(origin);
+        if let Some(origin) = self.hidden.get(&start) {
+            return Some(origin.clone());
         }
         let mut pending = vec![(start, None)];
         let mut visited = HashSet::new();
@@ -116,14 +185,15 @@ impl Origins {
                 path
             };
             let origin = match path {
-                Path::Feed(feed) | Path::Context(feed) => Origin {
+                Path::Feed(feed) => Origin {
                     feed,
-                    row_local: matches!(path, Path::Feed(_)),
+                    prefix: Some(Arc::default()),
                 },
-                Path::Rows(x) => *self.hidden.get(&x)?,
+                Path::Context(reader) => self.context_origin(reader)?,
+                Path::Rows(x) => self.hidden.get(&x)?.clone(),
                 Path::PackedAttention(q) => Origin {
                     feed: self.hidden.get(&q)?.feed,
-                    row_local: false,
+                    prefix: None,
                 },
                 Path::Join(x, y) => {
                     let left = self.hidden.get(&x)?;
@@ -133,13 +203,13 @@ impl Origins {
                     }
                     Origin {
                         feed: left.feed,
-                        row_local: left.row_local && right.row_local,
+                        prefix: combine(left.prefix.clone(), &right.prefix),
                     }
                 }
             };
             self.hidden.insert(id, origin);
         }
-        self.hidden.get(&start).copied()
+        self.hidden.get(&start).cloned()
     }
 
     fn path(&self, g: &Graph, id: ValueId) -> Option<Path> {
@@ -185,20 +255,20 @@ impl Origins {
                     return grouped_features(g, slice, [b, t], width).map(Path::Rows);
                 }
                 let context = swap_time_and_heads(g, split)?;
-                let query = self.context_query(g, context)?;
+                let reader = self.context_reader(g, context)?;
                 let [batch, h, time, d] = g.value(context).tensor_shape()?[..] else {
                     return None;
                 };
                 if [batch, time] != [b, t] || h.as_static()?.checked_mul(d.as_static()?)? != width {
                     return None;
                 }
-                let [qb, qh, qt, _] = g.value(query).tensor_shape()?[..] else {
+                let [qb, qh, qt, _] = g.value(reader.query).tensor_shape()?[..] else {
                     return None;
                 };
                 if [qb, qh, qt] != [b, h, t] {
                     return None;
                 }
-                Some(Path::Context(*self.projected.get(&query)?))
+                Some(Path::Context(reader))
             }
             ("Gemm", _) => {
                 let (x, [batch, time, _]) = gemm_input(g, id, width)?;
@@ -510,9 +580,103 @@ fn shared_input_keeps_its_own_prefix_proof_across_attention_joins() {
         for id in order {
             let proof = origins.resolve(&graph, id).unwrap();
             assert_eq!(proof.feed, feed);
-            assert_eq!(proof.row_local, id == independent);
+            assert_eq!(proof.prefix.is_some(), id == independent);
         }
         assert!(origins.resolve(&graph, mismatch).is_none());
-        assert!(origins.resolve(&graph, local).unwrap().row_local);
+        assert!(origins.resolve(&graph, local).unwrap().prefix.is_some());
     }
+}
+
+#[test]
+fn causal_prefix_requires_matching_rows_and_observed_append() {
+    let past = KvSource::Native(ValueId(0));
+    let next = KvSource::Native(ValueId(1));
+    let [query, k, v, output, feed, other] = [2, 3, 4, 5, 6, 7].map(ValueId);
+    let import = KvOp::Import {
+        state: past,
+        capacity: 8,
+    };
+    let append = KvOp::Update {
+        past,
+        next,
+        step: [k, v],
+        write: KvWrite::Append,
+    };
+    let read = |state, alignment, mask, visibility| KvOp::Attention {
+        state,
+        query,
+        mask,
+        alignment,
+        options: KvAttentionOptions {
+            visibility,
+            ..Default::default()
+        },
+        scores: None,
+        output,
+    };
+    let causal = KvVisibility {
+        causal: true,
+        ..Default::default()
+    };
+    let prove = |ops: &[KvOp<KvSource>], key_feed, value_prefix: Prefix| {
+        let mut origins = Origins::new(ops);
+        for (id, root, prefix) in [
+            (query, feed, Some(Arc::new(vec!["q_pos".into()]))),
+            (k, key_feed, Some(Arc::new(vec!["k_pos".into()]))),
+            (v, feed, value_prefix),
+        ] {
+            origins.projected.insert(id, Origin { feed: root, prefix });
+        }
+        let origin = origins.context_origin(origins.queries[&output]).unwrap();
+        assert_eq!(origin.feed, feed);
+        origin.prefix
+    };
+    let known = || Some(Arc::new(vec!["q_pos".into(), "v_pos".into()]));
+    let end = KvAlignment::End;
+    for alignment in [end, KvAlignment::AfterPast, KvAlignment::Start] {
+        let window = KvVisibility {
+            right: Some(0),
+            ..Default::default()
+        };
+        for visibility in [causal, window] {
+            let ops = [import, append, read(next, alignment, None, visibility)];
+            assert_eq!(
+                prove(&ops, feed, known()).unwrap().as_slice(),
+                ["q_pos", "k_pos", "v_pos"]
+            );
+            assert!(prove(&ops, other, known()).is_none());
+            assert!(prove(&ops, feed, None).is_none());
+        }
+    }
+    for reader in [
+        read(past, end, None, causal),
+        read(next, KvAlignment::External(other), None, causal),
+        read(next, end, Some(other), causal),
+        read(
+            next,
+            end,
+            None,
+            KvVisibility {
+                right: Some(1),
+                ..Default::default()
+            },
+        ),
+    ] {
+        assert!(prove(&[import, append, reader], feed, known()).is_none());
+    }
+    let last = KvSource::Native(other);
+    let again = KvOp::Update {
+        past: next,
+        next: last,
+        step: [k, v],
+        write: KvWrite::Append,
+    };
+    assert!(
+        prove(
+            &[import, append, again, read(last, end, None, causal)],
+            feed,
+            known()
+        )
+        .is_none()
+    );
 }
