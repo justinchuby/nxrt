@@ -466,10 +466,19 @@ Committed models remain in the offline library. A new scene or activity
 after process loss starts with no in-memory checkpoint.
 
 The memory test injects the iOS notification through a Debug-only control
-and calls the Android trim callback. It saves a branch, applies pressure
-and checks that a fresh session starts from its initial state. Android's
-UI-hidden signal alone does not indicate memory pressure. Exercise physical
-pressure, OS termination, throttling and battery saver separately on devices.
+and calls the Android trim callback. It saves a branch and checks two
+pressure cycles. The pause survives iOS backgrounding and Android activity
+recreation, including a trim delivered while stopped. Android retains only
+the pause flag in a ViewModel backed by saved state. A warning after the last
+OS snapshot may be lost on process death. UI-hidden alone leaves the grant
+intact. After **Start fresh** the accumulator starts at 3 with no branch and
+subtracting 1 returns 2.
+
+The Android `retiredSessionCannotUseReplacementGrant` test retains an SDK
+output and its session across a warning. The old output remains readable,
+the old session rejects new work and the replacement produces the same
+answer. This covers completed outputs. Exercise pressure during an active
+native call, OS termination, throttling and battery saver separately.
 
 ## Validation
 
@@ -640,7 +649,8 @@ xcodebuild -project mobile/apple/Playground/Playground.xcodeproj \
 For offline checks, add
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testBundledGraph`,
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs`,
-`-only-testing:DriftTests/TensorEditorTests` and
+`-only-testing:DriftTests/TensorEditorTests`,
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testMemoryWarning` and
 `-only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab`.
 Each live test skips an existing installation to preserve the user's copy.
 

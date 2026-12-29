@@ -124,6 +124,8 @@ if [[ "${2:-}" == --playground ]]; then
         -parallel-testing-enabled NO -only-testing:DriftTests/RunMetricsTests \
         -only-testing:DriftTests/DownloadTests \
         -only-testing:DriftTests/TensorEditorTests \
+        -only-testing:PlaygroundUITests/PlaygroundUITests/testMemoryWarning \
+        -only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
@@ -132,7 +134,7 @@ if [[ "${2:-}" == --playground ]]; then
         testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
         testPackageDirectoryHints testMixedFeeds testImageInput
-        testMediaInputs testPackagedGraph
+        testMemoryWarning testStateLab testMediaInputs testPackagedGraph
     )
     for name in "${required[@]}"; do
         grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {

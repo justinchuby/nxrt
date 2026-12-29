@@ -20,7 +20,11 @@ internal val LocalAdmission = staticCompositionLocalOf<HostAdmission> {
 /** Activity-scoped. Retire a grant permanently on trim so an old worker
  * cannot acquire the replacement's permission after the user restarts.
  */
-internal class PlaygroundHost(private val context: Context, private val onPause: () -> Unit) {
+internal class PlaygroundHost(
+    private val context: Context,
+    paused: Boolean,
+    private val onPause: () -> Unit
+) {
     private val power = context.getSystemService(PowerManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private var foreground = false
@@ -31,7 +35,7 @@ internal class PlaygroundHost(private val context: Context, private val onPause:
     private val recover = Runnable {
         if (foreground && !constrained()) grant?.setLimit(2)
     }
-    var grant: HostAdmission? = HostAdmission(0)
+    var grant: HostAdmission? = if (paused) null else HostAdmission(0)
         private set
 
     private fun constrained(): Boolean = power.isPowerSaveMode ||
