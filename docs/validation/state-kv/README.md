@@ -631,6 +631,12 @@ Reject the extra staging before import. On a successful switch compare
 the output and both histories with dense execution. Keep the old pages
 until the last checkpoint drops.
 
+The [group accounting test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+merges two source groups into one destination group. Check 32 shared bytes,
+32 copied bytes and 8 separate carry bytes before any page export. Also
+check two empty histories changing owners and a mixed group with 48 bytes
+to copy, 32 bytes of staging and an 8-byte retained output.
+
 The [two-program package tests](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/transfer.rs)
 stage a consumer forward before transferring the writer. Cancel after
 inspection, publish a local prefix without the switch, then switch and

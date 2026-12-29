@@ -2400,11 +2400,23 @@ gained by changing storage.
 
 ```rust,ignore
 let plan = consumer.plan_migration(&mut state, max_host_bytes)?;
+for entry in plan.slot_group_transfers() {
+    let (group, usage) = entry?;
+    println!("{group} shares {} B and copies {} B", usage.shared_bytes, usage.host_copy_bytes);
+}
 for (slot, bytes) in plan.migrated_slots() {
     println!("{slot} changes owners ({bytes} payload bytes)");
 }
 plan.install()?;
 ```
+
+The report follows the source groups even if the destination combines them.
+For example, one group can keep 32 bytes under the same owner while another
+copies 32. If `host_copy_bytes()` is 40, the remaining 8 are tensor carries
+or retained outputs. Empty histories can switch owners at zero bytes.
+Take the largest group staging requirement because slots move serially.
+These are logical bytes per slot. Aliases can share physical storage.
+Inspection neither exports pages nor allocates destination payloads.
 
 ```text
 producer state ──► check all contracts and total payload

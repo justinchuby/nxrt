@@ -28,6 +28,22 @@ pub use workflow::{
     ProvisionalTensor, WorkflowAttempt, WorkflowCheckpoint, WorkflowHandoff, WorkflowPlacement,
 };
 
+/// Logical payloads for one source group of opaque slots. Each slot counts
+/// once even if two values alias storage. No tensor carries or retained outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotGroupTransfer {
+    pub shared_slots: usize,
+    /// Logical export bytes kept under the same owner.
+    pub shared_bytes: u64,
+    /// Includes empty histories whose owner changes.
+    pub migrated_slots: usize,
+    /// Logical Host payload crossing owners.
+    pub host_copy_bytes: u64,
+    /// Largest provisional KV tensor payload in this group. Take the maximum
+    /// across groups because the transfer stages one slot at a time.
+    pub kv_staging_bytes: usize,
+}
+
 /// Payload accounting for an installed in-process managed session handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagedSessionHandoff {

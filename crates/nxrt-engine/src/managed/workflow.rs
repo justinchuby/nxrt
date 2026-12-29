@@ -141,6 +141,42 @@ impl<'a> WorkflowHandoff<'a> {
             .map(|(&id, plan)| (id, plan.payload_bytes()))
     }
 
+    /// Inspect opaque payloads by committed source group, even when the
+    /// destination regroups slots. No page exports or destination allocations.
+    /// Subtract the groups' copy bytes from [Self::host_copy_bytes] to obtain
+    /// the cost of tensor carries and retained outputs.
+    pub fn slot_group_transfers(&self) -> impl Iterator<Item = Result<(&str, SlotGroupTransfer)>> {
+        self.state
+            .runtime
+            .resolved_state_plan()
+            .opaque_slots()
+            .groups()
+            .iter()
+            .map(|(name, group)| {
+                let mut report = SlotGroupTransfer::default();
+                for id in group.binding.slots.keys() {
+                    let (total, bytes) = match self.slot_plan.migrations.get(id.as_str()) {
+                        Some(plan) => {
+                            report.migrated_slots += 1;
+                            report.kv_staging_bytes =
+                                report.kv_staging_bytes.max(plan.kv_staging_bytes());
+                            (&mut report.host_copy_bytes, plan.payload_bytes())
+                        }
+                        None => {
+                            report.shared_slots += 1;
+                            (&mut report.shared_bytes, self.state.export_bytes(id)?)
+                        }
+                    };
+                    *total = total.checked_add(u64::try_from(bytes)?).with_context(|| {
+                        format!(
+                            "opaque group {name:?} payload exceeds u64, inspect individual slots"
+                        )
+                    })?;
+                }
+                Ok((name.as_str(), report))
+            })
+    }
+
     /// Stage all tensor carries and owner changes before transferring authority.
     /// A failed allocation or copy leaves the original state usable.
     pub fn install(self) -> Result<()> {
