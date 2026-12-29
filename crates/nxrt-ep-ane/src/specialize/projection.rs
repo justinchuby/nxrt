@@ -465,6 +465,10 @@ pub(super) fn gemm(
     let split_heads = matches!(target.as_slice(), [batch, _, _] if *batch > 1)
         && g.uses(output).into_iter().any(|(id, slot)| {
             let view = g.node(id);
+            // Packed Attention splits Q, K and V inside its own lowering.
+            if slot < 3 && view.is_default_domain() && view.op_type == "Attention" {
+                return true;
+            }
             if slot != 0 || view.op_type != "Reshape" {
                 return false;
             }

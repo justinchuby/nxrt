@@ -412,7 +412,10 @@ immutable channel parameters. Conv and window pooling resolve SAME_UPPER, SAME_L
 and VALID padding before MIL lowering. Resize accepts static NCHW sizes or
 exact integer spatial expansion. Supported modes include bilinear half-pixel,
 align-corners and asymmetric sampling, and nearest integer expansion with
-compatible rounding. Dynamic or antialiased sampling is excluded.
+compatible rounding. For asymmetric floor sampling with explicit sizes,
+either spatial axis may also omit the final sample of an integer expansion
+to match an odd skip connection. With a crop and unequal expansion factors,
+each factor is limited to four. Dynamic or antialiased sampling is excluded.
 
 For grouped normalization expressed through InstanceNormalization, the
 compiler keeps the spatial width separate instead of flattening every

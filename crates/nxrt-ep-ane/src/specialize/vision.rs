@@ -72,6 +72,18 @@ pub(super) fn batch_norm(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Resul
     Ok(b.addition(&b.multiplication(x, &mul)?, &add)?)
 }
 
+// For a target t = k*n - 1, asymmetric floor sampling picks
+// floor(i*n/t) = floor(i/k + i/(k*t)) = floor(i/k) for every i<t.
+// Expand by k then crop the trailing sample. Larger trims can move an
+// interior boundary, and half-pixel rounding uses different coordinates.
+fn nearest_extent(n: usize, t: usize) -> Option<usize> {
+    if n == 0 || t < n {
+        return None;
+    }
+    let extent = t.div_ceil(n).checked_mul(n)?;
+    (extent - t <= 1 && extent <= i32::MAX as usize).then_some(extent)
+}
+
 /// Admit only mappings that MIL can represent exactly. A rounded output
 /// extent alone does not recover the coordinate scale in the source graph.
 pub(super) fn resize(
@@ -175,15 +187,40 @@ pub(super) fn resize(
             Ok(b.resize_bilinear(x, size, mode)?)
         }
         Some("nearest")
+            if coordinates == Some("asymmetric")
+                && attr("nearest_mode", "round_prefer_floor") == Some("floor") =>
+        {
+            let height = nearest_extent(h, oh).ok_or_else(unsupported)?;
+            let width = nearest_extent(w, ow).ok_or_else(unsupported)?;
+            let expanded = if [height, width] == size || height / h == width / w {
+                b.resize_nearest(x, [height, width])?
+            } else {
+                // The ANE compiler rejects asymmetric nearest resize
+                // factors before a crop. Interleave repeated references
+                // along each expanded axis for small unequal factors.
+                let mut y = *x;
+                for (axis, factor) in [(2, height / h), (3, width / w)] {
+                    if factor > 4 {
+                        return Err(unsupported().into());
+                    }
+                    if factor > 1 {
+                        y = b.concat(&vec![&y; factor], axis, true)?;
+                    }
+                }
+                y
+            };
+            if [height, width] == size {
+                return Ok(expanded);
+            }
+            Ok(b.slice(&expanded, [0; 4], [batch, channels, oh, ow])?)
+        }
+        Some("nearest")
             if oh % h == 0
                 && ow % w == 0
+                && coordinates == Some("half_pixel")
                 && matches!(
-                    (coordinates, attr("nearest_mode", "round_prefer_floor")),
-                    (Some("asymmetric"), Some("floor"))
-                        | (
-                            Some("half_pixel"),
-                            Some("round_prefer_floor" | "round_prefer_ceil")
-                        )
+                    attr("nearest_mode", "round_prefer_floor"),
+                    Some("round_prefer_floor" | "round_prefer_ceil")
                 ) =>
         {
             Ok(b.resize_nearest(x, size)?)
