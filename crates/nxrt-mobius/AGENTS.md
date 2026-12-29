@@ -10,7 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.
 - MTP and EAGLE-3 graph recognition, target hidden-output precedence, port binding, cache geometry and model-specific translation into generic speculative contracts. Read typed IR port declarations without constructing a session.
 - Typed ONNX opset-29 model graph construction and source-neutral architecture topology.
-- Emit ordinary biased dense `nn::Linear` as Gemm with bias in C. Keep post-scale bias, packed projections and explicitly rounded products separate. Preserve residual additions.
+- Emit ordinary biased dense and packed `nn::Linear` as Gemm with bias in C. Keep post-scale bias and explicitly rounded products separate. Preserve residual additions.
 - Source-neutral functional model operations over values in the caller's graph, including dense Linear, standard RMS and layer normalization, and embedding row lookup. Frontends own source argument interpretation and casts; modules own parameter binding and clipping.
 - Graph-local state declarations, portable lowering, and validation of a component's actual feedback ports. Keep source pairing and aliases out of model facts; keep state storage and publication outside construction.
 - Preserve the declared primary component through assembly, independent of registry ordering.

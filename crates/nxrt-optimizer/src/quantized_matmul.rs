@@ -149,7 +149,7 @@ impl OptimizationPass for AffineMatMulFusion {
             .iter()
             .filter_map(|(id, node)| {
                 (node.is_default_domain() && node.op_type == "MatMul"
-                    || nxrt_ir::gemm::projection_trans_b(graph, node).is_some()
+                    || nxrt_ir::gemm::linear_trans_b(graph, node).is_some()
                     || (node.domain() == nxrt_ir::gguf_functions::DOMAIN
                         && node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT))
                     .then_some(id)
@@ -163,12 +163,14 @@ impl OptimizationPass for AffineMatMulFusion {
         for id in candidates {
             let Ok(pattern) = AffineMatMul::recognize(graph, graph.node(id), &captured) else {
                 let node = graph.node(id);
+                let affine = nxrt_ir::packed_matmul::channel_product(graph, node);
+                let product = affine.as_ref().map_or(node, |(product, _)| product);
                 let packed = if node.domain() == nxrt_ir::gguf_functions::DOMAIN
                     && node.op_type == nxrt_ir::gguf_functions::PACKED_MUL_MAT
                 {
                     PackedMatMul::recognize_verified_gguf(graph, node, self.gguf_layout)
                 } else {
-                    PackedMatMul::recognize(graph, node, &captured, self.gguf_layout)
+                    PackedMatMul::recognize(graph, product, &captured, self.gguf_layout)
                 };
                 if let Ok(packed) = packed
                     && self.accepts(packed.k, packed.n, packed.single_row)
@@ -177,6 +179,7 @@ impl OptimizationPass for AffineMatMulFusion {
                         graph,
                         id,
                         packed,
+                        affine.map(|(_, c)| c),
                         ctx,
                         &captured,
                         packed_arithmetic.as_ref(),
@@ -253,6 +256,7 @@ fn lower_gguf(
     graph: &mut Graph,
     id: NodeId,
     p: PackedMatMul,
+    bias: Option<ValueId>,
     ctx: &PassContext,
     captured: &std::collections::HashSet<ValueId>,
     arithmetic: Option<&PackedArithmeticPolicy>,
@@ -295,6 +299,9 @@ fn lower_gguf(
         vec![Some(p.activation), Some(packed)],
         vec![p.output],
     );
+    if let Some(c) = bias {
+        fused.push_input(Some(c));
+    }
     fused.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     fused
         .attributes
@@ -527,6 +534,34 @@ mod ownership_tests {
             vec![output],
         ));
         (graph, node, weight, payload)
+    }
+
+    #[test]
+    fn packed_gemm_forwards_channel_bias_and_preserves_arithmetic() {
+        for (width, beta, eligible) in [(2, 1., true), (1, 1., false), (2, 0.5, false)] {
+            let (mut graph, id, _, _) = q8_0_packed_matmul();
+            let mut gemm = graph.node(id).clone();
+            let t = graph.value(gemm.inputs()[1].unwrap()).producer().unwrap();
+            let c = graph.create_value(DataType::Float32, static_shape([width]));
+            graph.add_input(c);
+            gemm.op_type = "Gemm".into();
+            gemm.set_input(1, graph.node(t).inputs()[0]);
+            gemm.push_input(Some(c));
+            gemm.attributes.insert("transB".into(), Attribute::Int(1));
+            gemm.attributes
+                .insert("beta".into(), Attribute::Float(beta));
+            graph.replace_node(id, gemm);
+            graph.remove_node(t);
+            lower(&mut graph, None);
+            graph.validate().unwrap();
+            let node = graph.node(id);
+            assert_eq!(node.inputs()[2], Some(c));
+            assert_eq!(node.op_type == "BlockQuantizedMatMul", eligible);
+            assert_eq!(graph.num_nodes(), if eligible { 1 } else { 2 });
+            if eligible {
+                assert_eq!(node.attr(STREAM_DECODED_ROWS).unwrap().as_int(), Some(1));
+            }
+        }
     }
 
     /// Declare `arithmetics` as the model's preference.

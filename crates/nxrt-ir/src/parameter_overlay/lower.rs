@@ -374,7 +374,28 @@ fn lower_use(
     let mut original = graph.node(usage.node).clone();
     original.outputs[0] = Some(base);
     graph.replace_node(usage.node, original);
-    let mut conditional = Node::new(NodeId(0), "If", vec![Some(active)], vec![usage.output]);
+    // Keep a streaming base strictly two-input for the compiled storage
+    // proof. Apply the original bias once, after either adapter branch.
+    let mut result_output = usage.output;
+    if parameter.streaming.is_some()
+        && let Some((product, bias)) =
+            crate::packed_matmul::channel_product(graph, graph.node(usage.node))
+    {
+        graph.replace_node(usage.node, product);
+        result_output = value(
+            graph,
+            names.fresh("adapted"),
+            parameter.output_dtype,
+            graph.value(usage.output).tensor_shape().cloned(),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(result_output), Some(bias)],
+            vec![usage.output],
+        ));
+    }
+    let mut conditional = Node::new(NodeId(0), "If", vec![Some(active)], vec![result_output]);
     conditional.version = Some(13);
     let conditional = graph.insert_node(conditional);
 

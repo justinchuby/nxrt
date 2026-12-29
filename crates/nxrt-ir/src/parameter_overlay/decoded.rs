@@ -66,7 +66,9 @@ pub(super) fn analyze(
                 .then(|| format.block())
             })
         };
-        let Ok(pattern) = PackedMatMul::recognize(graph, node, &captured, block_layout)
+        let affine = crate::packed_matmul::channel_product(graph, node);
+        let product = affine.as_ref().map_or(node, |(product, _)| product);
+        let Ok(pattern) = PackedMatMul::recognize(graph, product, &captured, block_layout)
             .or_else(|_| PackedMatMul::recognize_verified_gguf(graph, node, block_layout))
         else {
             continue;
@@ -321,6 +323,32 @@ mod tests {
         graph.add_output(output);
         (graph, weight, rhs, mm)
     }
+    #[test]
+    fn packed_overlay_applies_c_once_after_branch_selection() {
+        let (mut graph, _, rhs, mm) = fixture(false);
+        let t = graph.value(rhs).producer().unwrap();
+        let c = graph.create_value(DataType::Float32, static_shape([8]));
+        graph.add_input(c);
+        let mut gemm = graph.node(mm).clone();
+        gemm.op_type = "Gemm".into();
+        gemm.set_input(1, graph.node(t).inputs()[0]);
+        gemm.push_input(Some(c));
+        gemm.attributes.insert("transB".into(), Attribute::Int(1));
+        graph.replace_node(mm, gemm);
+        graph.remove_node(t);
+        let lowered = plan_parameter_overlays(graph, &["original.weight".into()])
+            .unwrap()
+            .lower()
+            .unwrap()
+            .into_parts()
+            .0;
+        let add = lowered.node(lowered.value(lowered.outputs()[0]).producer().unwrap());
+        assert_eq!(add.op_type, "Add");
+        assert_eq!(add.inputs()[1], Some(c));
+        assert_eq!(lowered.node(mm).inputs().len(), 2);
+        assert_eq!(lowered.num_uses(c), 1);
+    }
+
     #[test]
     fn private_dqp29_q8_and_q4k_complete_coefficients_are_proven_without_payload_decode() {
         for q4 in [false, true] {

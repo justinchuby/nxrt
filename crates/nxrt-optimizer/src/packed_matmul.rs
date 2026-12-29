@@ -20,6 +20,70 @@ pub fn is_projection_candidate(graph: &Graph, node: &Node) -> bool {
         || packed_matmul::is_transposed_gemm(graph, node)
 }
 
+/// Expose the packed base to parallel grouping on providers whose private
+/// projection ABI has no bias port. Run only on an EP-owned graph. A closed
+/// single-node proposal cannot represent the required second output producer.
+pub struct PackedBiasEpilogue(pub fn(&Node) -> bool);
+
+impl OptimizationPass for PackedBiasEpilogue {
+    fn name(&self) -> &str {
+        "PackedBiasEpilogue"
+    }
+
+    fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
+        let anchors: Vec<_> = graph
+            .nodes()
+            .values()
+            .filter_map(|node| {
+                if node.op_type != "Gemm" || node.inputs().len() != 3 {
+                    return None;
+                }
+                let rhs = graph.value(node.inputs()[1]?).producer()?;
+                matches!(
+                    graph.node(rhs).op_type.as_str(),
+                    "DequantizePacked" | "Cast"
+                )
+                .then_some(node.id())
+            })
+            .collect();
+        if anchors.is_empty() {
+            return Ok(());
+        }
+        let captured = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        for id in anchors {
+            let Some((product, c)) = packed_matmul::channel_product(graph, graph.node(id)) else {
+                continue;
+            };
+            let Some((removed, mut packed)) = projection(graph, &product, &captured) else {
+                continue;
+            };
+            if !(self.0)(&packed) {
+                continue;
+            }
+            let y = product.outputs()[0].expect("validated projection");
+            let Some(shape) = graph.value(y).tensor_shape().cloned() else {
+                continue;
+            };
+            let base = graph.create_value(DataType::Float32, shape);
+            packed.set_output(0, Some(base));
+            graph.replace_node(id, packed);
+            graph.remove_nodes(&removed);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(base), Some(c)],
+                vec![y],
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct PackedMatMulFusion {
     accepts: fn(&Node) -> bool,
 }
@@ -61,7 +125,8 @@ impl OptimizationPass for PackedMatMulFusion {
         Ok(proposals)
     }
 
-    fn run(&self, graph: &mut Graph, _: &PassContext) -> Result<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
+        PackedBiasEpilogue(self.accepts).run(graph, ctx)?;
         let captured = graph
             .captured_inputs_by_node()
             .into_values()
@@ -1373,6 +1438,50 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].source_nodes.len(), 4);
         assert_eq!(limited[0].replacement.outputs().len(), 4);
+    }
+
+    #[test]
+    fn packed_gemm_with_c_keeps_parallel_bases_and_separate_biases() {
+        let mut g = projection(None, false);
+        let x = g.inputs()[0];
+        let y = g.outputs()[0];
+        let id = g.value(y).producer().unwrap();
+        let t = g.value(g.node(id).inputs()[1].unwrap()).producer().unwrap();
+        let w = g.node(t).inputs()[0].unwrap();
+        let decode = g.node(g.value(w).producer().unwrap()).clone();
+        let c = g.create_value(DataType::Float32, nxrt_ir::static_shape([2]));
+        g.add_input(c);
+        let mut gemm = Node::new(id, "Gemm", vec![Some(x), Some(w), Some(c)], vec![y]);
+        gemm.attributes.insert("transB".into(), Attribute::Int(1));
+        g.replace_node(id, gemm.clone());
+        g.remove_node(t);
+        let ctx = PassContext::new();
+        PackedMatMulFusion::selecting(|_| false)
+            .run(&mut g, &ctx)
+            .unwrap();
+        assert_eq!(g.node(id).op_type, "Gemm");
+        let w2 = g.create_value(DataType::Float32, nxrt_ir::static_shape([2, 32]));
+        let y2 = g.create_value(DataType::Float32, nxrt_ir::static_shape([1, 2]));
+        g.insert_node(decode.with_outputs(vec![Some(w2)]));
+        gemm.set_input(1, Some(w2));
+        g.insert_node(gemm.with_outputs(vec![Some(y2)]));
+        g.add_output(y2);
+        PackedBiasEpilogue(|_| true).run(&mut g, &ctx).unwrap();
+        ParallelPackedMatMulFusion::selecting(|_| true)
+            .run(&mut g, &ctx)
+            .unwrap();
+        g.validate().unwrap();
+        assert_eq!(g.num_nodes(), 3);
+        for out in [y, y2] {
+            let add = g.node(g.value(out).producer().unwrap());
+            assert_eq!(add.op_type, "Add");
+            assert_eq!(add.inputs()[1], Some(c));
+            assert_eq!(
+                g.node(g.value(add.inputs()[0].unwrap()).producer().unwrap())
+                    .op_type,
+                packed_matmul::PARALLEL_OP
+            );
+        }
     }
 
     #[test]
