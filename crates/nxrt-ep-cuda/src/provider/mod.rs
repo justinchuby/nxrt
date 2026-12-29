@@ -2676,7 +2676,7 @@ impl CudaExecutionProvider {
     }
 
     pub(crate) fn provider_context_identity(&self) -> ProviderContextIdentity {
-        self.allocation_domain.memory_binding.context.identity()
+        self.allocation_domain.provider_context_identity()
     }
 
     pub(crate) fn upload_sealed(&self, bytes: &[u8], align: usize) -> Result<CudaSealedAllocation> {

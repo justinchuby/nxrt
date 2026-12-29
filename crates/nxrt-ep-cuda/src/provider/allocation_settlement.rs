@@ -899,6 +899,10 @@ impl CudaAllocationDomain {
         self.device
     }
 
+    pub(crate) fn provider_context_identity(&self) -> ProviderContextIdentity {
+        self.memory_binding.context.identity()
+    }
+
     pub(crate) fn retire_owned(&self, buffer: DeviceBuffer) -> Result<()> {
         if buffer.is_borrowed() {
             return Ok(());
