@@ -446,6 +446,8 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
     XCTAssertTrue(result.label.contains("Placement prepared"), result.label)
     XCTAssertTrue(result.label.contains("Execution and peak memory unverified"))
+    XCTAssertTrue(result.label.contains("Native load · "), result.label)
+    XCTAssertTrue(result.label.contains("Process RSS · before"), result.label)
     XCTAssertFalse(result.label.contains("Y · [1]"))
     app.buttons["Run locally"].tap()
     let inferred = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Y · [1]"), object: result)

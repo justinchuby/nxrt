@@ -29,11 +29,16 @@ struct RunMemory: Encodable {
   let beforeLoad, afterLoad: ProcessMemory
   let afterRuns: [ProcessMemory]
 
+  private func size(_ bytes: UInt64?) -> String { bytes.map { "\($0) B" } ?? "unavailable" }
+
+  var loadSummary: String {
+    "Process RSS · before \(size(beforeLoad.residentBytes)) · loaded \(size(afterLoad.residentBytes))"
+  }
+
   var summary: String {
-    func size(_ bytes: UInt64?) -> String { bytes.map { "\($0) B" } ?? "unavailable" }
     let largest = afterRuns.compactMap(\.residentBytes).max()
     return """
-    Process RSS · before \(size(beforeLoad.residentBytes)) · loaded \(size(afterLoad.residentBytes))
+    \(loadSummary)
     Largest post-run RSS · \(size(largest))
     Process lifetime peak RSS · \(size(beforeLoad.lifetimePeakResidentBytes)) → \(size(afterRuns.last?.lifetimePeakResidentBytes))
     """

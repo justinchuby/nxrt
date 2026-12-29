@@ -73,6 +73,8 @@ public struct PreparationReport: Sendable {
   public let placement: SessionPlacement
   /// Bounded preview in partition order. Use executionRegion for the full list.
   public let regions: [ExecutionRegion]
+  /// Nil when diagnostics were disabled at load. Captured without running the model.
+  public let loadNanoseconds: Int64?
   public var omittedRegions: Int64 { (placement.regions ?? 1) - Int64(regions.count) }
 
   /// Unknown rank, type or at least one unbound dimension. Scalars are concrete.
@@ -99,12 +101,13 @@ public struct PreparationReport: Sendable {
     let status = placement.fallbackReason == nil ? "Placement prepared" : "Partial · CPU fallback"
     let next = unresolvedInputs.isEmpty ? "Run with representative inputs." :
       "Resolve input types or shapes (\(unresolvedInputs.count)) before running."
-    return "\(status) · NXRT \(runtimeVersion)\n\(routeSummary)\nExecution and peak memory unverified. \(next)"
+    let load = loadNanoseconds.map { "\nNative load · \($0) ns" } ?? ""
+    return "\(status) · NXRT \(runtimeVersion)\n\(routeSummary)\(load)\nExecution and peak memory unverified. \(next)"
   }
 }
 
 extension Session {
-  /// Read the plan without enabling diagnostics or allocating input tensors.
+  /// Read the plan without allocating inputs. Include load time only when enabled at load.
   public func preparationReport() async throws -> PreparationReport {
     let plan = try await placement()
     var preview: [ExecutionRegion] = []
@@ -112,6 +115,7 @@ extension Session {
       preview.append(try await executionRegion(at: Int(index)))
     }
     return try await PreparationReport(runtimeVersion: Self.runtimeVersion, requestedPlacement: requestedPlacement,
-                                       signature: signature(), placement: plan, regions: preview)
+                                       signature: signature(), placement: plan, regions: preview,
+                                       loadNanoseconds: diagnosticsEnabled ? diagnostics().loadNanoseconds : nil)
   }
 }

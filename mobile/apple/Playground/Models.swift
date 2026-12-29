@@ -855,17 +855,22 @@ struct Models: View {
       return
     }
     let before = measure ? try HostConditions(admission) : nil
-    let baseline = measure ? ProcessMemory.read() : nil
-    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: graphLimit, placement: choice.policy, admission: admission)
+    let sampleLoad = measure || mode == .placement
+    let baseline = sampleLoad ? ProcessMemory.read() : nil
+    let session = try await Session.load(path, diagnostics: sampleLoad, maxLoadBytes: graphLimit, placement: choice.policy, admission: admission)
     do {
-      let loaded = measure ? ProcessMemory.read() : nil
+      let loaded = sampleLoad ? ProcessMemory.read() : nil
       var memorySamples: [ProcessMemory] = []
       guard let declaration else { throw LabError("Inspect the model before running it.") }
       let evidence = try await session.preparationReport()
       if mode == .placement {
         await session.close()
         try Task.checkCancellation()
-        result = evidence.summary
+        var summary = evidence.summary
+        if let baseline, let loaded {
+          summary += "\n" + RunMemory(beforeLoad: baseline, afterLoad: loaded, afterRuns: []).loadSummary
+        }
+        result = summary
         return
       }
       let ports = declaration.usingDefaults(evidence.signature)

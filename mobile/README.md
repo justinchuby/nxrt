@@ -750,8 +750,17 @@ changing the model, configuration or environment. **Run locally** opens a
 new session and reports its own route. Successful preparation provides no
 peak memory guarantee or output validation.
 
+With diagnostics enabled, `report.loadNanoseconds` measures native session
+construction, excluding the download and SDK setup. It is absent when timing
+is disabled. **Check placement** enables timing and samples process RSS before
+and after opening the session. Other app activity can affect either reading.
+A mapped weight may first become resident during inference. These readings
+cannot predict the peak, including temporary buffers and growing state. The
+executor needs runtime shapes and alias information for activation planning.
+A missing activation estimate is unknown, even for a fixed input shape.
+
 ```swift
-let model = try await Session.load(url, placement: .prefer(.coreML))
+let model = try await Session.load(url, diagnostics: true, placement: .prefer(.coreML))
 let report = try await model.preparationReport()
 print(report.summary)
 let plan = report.placement
@@ -764,7 +773,7 @@ print(plan.device, plan.deviceIndex, plan.mixed)
 ```
 
 ```kotlin
-Session.open(path, placement = PlacementPolicy.Prefer(ExecutionDevice.QNN)).use { model ->
+Session.open(path, diagnostics = true, placement = PlacementPolicy.Prefer(ExecutionDevice.QNN)).use { model ->
     val report = model.preparationReport()
     println(report.summary)
     val plan = report.placement

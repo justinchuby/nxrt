@@ -166,7 +166,9 @@ class PreparationReport internal constructor(
     val runtimeVersion: String, val requestedPlacement: PlacementPolicy,
     val signature: ModelSignature, val placement: SessionPlacement,
     /** Bounded preview in partition order. Use executionRegion for the full list. */
-    val regions: List<ExecutionRegion>
+    val regions: List<ExecutionRegion>,
+    /** Null when diagnostics were disabled at load. Captured without running the model. */
+    val loadNanoseconds: Long?
 ) {
     val omittedRegions = (placement.regions ?: 1L) - regions.size
     /** Unknown rank, type or at least one unbound dimension. Scalars are concrete. */
@@ -189,13 +191,15 @@ class PreparationReport internal constructor(
         val status = if (placement.fallbackReason == null) "Placement prepared" else "Partial · CPU fallback"
         val next = if (unresolvedInputs.isEmpty()) "Run with representative inputs."
             else "Resolve input types or shapes (${unresolvedInputs.size}) before running."
-        return "$status · NXRT $runtimeVersion\n$routeSummary\nExecution and peak memory unverified. $next"
+        val load = loadNanoseconds?.let { "\nNative load · $it ns" }.orEmpty()
+        return "$status · NXRT $runtimeVersion\n$routeSummary$load\nExecution and peak memory unverified. $next"
     }
 }
 
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
 class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy,
                                   admission: HostAdmission?) : Closeable {
+    private val diagnosticsEnabled = diagnostics
     val requestedPlacement = placement
     private val owner = Thread.currentThread()
     private var handle = admission.withGrant { host ->
@@ -253,7 +257,8 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
     fun preparationReport(): PreparationReport {
         val plan = placement()
         val preview = List(minOf(plan.regions ?: 1L, 8L).toInt()) { executionRegion(it.toLong()) }
-        return PreparationReport(runtimeVersion, requestedPlacement, signature(), plan, preview)
+        return PreparationReport(runtimeVersion, requestedPlacement, signature(), plan, preview,
+            if (diagnosticsEnabled) diagnostics().loadNanoseconds else null)
     }
 
     /** Requires opt-in at open. The snapshot survives close. */
