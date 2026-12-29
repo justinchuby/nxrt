@@ -7,6 +7,7 @@ on:
       - mobile/**
       - crates/nxrt-capi/**
       - crates/nxrt-mobile-capi/**
+      - scripts/verify_apple_mobile.py
       - scripts/verify_mobile_archive.py
       - scripts/test_verify_mobile_archive.py
       - scripts/generate_capi.py
@@ -50,7 +51,8 @@ jobs:
           mobile/apple/check-ios.sh
           cd mobile/apple
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
-            -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build
+            -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath DerivedData build
+          python3 ../../scripts/verify_apple_mobile.py DerivedData/Build/Products/Release-iphoneos/Playground.app/Playground
 
   kotlin:
     runs-on: ubuntu-24.04

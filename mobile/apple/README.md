@@ -233,3 +233,19 @@ After building the generation XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
 With an already booted simulator, `./check-ios.sh <simulator-UDID>` also runs
 the consumer there. Linking the device binary alone does not test a phone.
+
+## Apple provider checks
+
+The mobile SDK ships the CPU provider. The research ANE provider and its
+private binding must stay out of both distributions, including macOS slices.
+For each target and feature set, `build-xcframework.sh` checks the normal
+Cargo dependency tree and scans every static archive for known private
+framework paths, class references and provider symbols. A binding may resolve
+class names dynamically, so scanning only the linked application would miss
+some dependencies.
+
+`check-ios.sh` also checks the two linked consumers. Mobile CI scans the
+unsigned Release Playground executable. To check another final app, run
+`python3 scripts/verify_apple_mobile.py path/to/App.app/App` from the repository
+root. The marker list covers known risks and cannot prove public API compliance
+or actual accelerator execution.

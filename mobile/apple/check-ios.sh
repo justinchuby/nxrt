@@ -31,6 +31,7 @@ for platform in iphoneos iphonesimulator; do
         -L "$dir" -lNXRTGenAI -lNXRTText -lNXRTHub -lNXRT "$native/libnxrt_mobile_capi.a" \
         -framework Accelerate -lc++ -o "$dir/check"
     xcrun vtool -show-build "$dir/check"
+    python3 scripts/verify_apple_mobile.py "$dir/check"
     otool -L "$dir/check" > "$dir/libraries"
     if grep -Ei 'PrivateFrameworks|libonnxruntime' "$dir/libraries"; then
         echo "Remove private frameworks or reference runtime dependencies from the $arch consumer." >&2
