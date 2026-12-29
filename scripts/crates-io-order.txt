@@ -41,9 +41,6 @@ nxrt-regex-automata
 nxrt-fancy-regex
 nxrt-minijinja
 nxrt-minijinja-contrib
-nxrt-model-io
-nxrt-toktrie-hf-tokenizers
-nxrt-llguidance
 nxrt-paged-attention-conformance
 nxrt-ep-cuda
 nxrt-qnn-sys
@@ -52,6 +49,9 @@ nxrt-session
 nxrt-ep-qnn
 nxrt-capi
 nxrt-mobius
+nxrt-model-io
+nxrt-toktrie-hf-tokenizers
+nxrt-llguidance
 onnx-gguf-importer
 onnx-torch-importer
 nxrt-decode
