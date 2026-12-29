@@ -3,6 +3,7 @@ package ai.nxrt.consumer
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HostAdmission
+import ai.nxrt.NxrtException
 import ai.nxrt.Session
 import ai.nxrt.LocalFileSource
 import ai.nxrt.ModelSource
@@ -143,6 +144,46 @@ class Check : Instrumentation() {
     }
 }
 
+private fun diagnosticsComparison(path: String, host: HostAdmission): JSONObject {
+    val feeds = mapOf("X" to Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f)))
+    val fetches = listOf("Y")
+    val expected = floatArrayOf(0f, 0f, 2f, 3f)
+    val batchSize = 32
+    fun batch(session: Session): Long {
+        val start = System.nanoTime()
+        repeat(batchSize) {
+            val values = session.run(feeds, fetches).getValue("Y").toFloatArray()
+            check(values.contentEquals(expected)) { "Unexpected ReLU result in diagnostics comparison" }
+        }
+        return System.nanoTime() - start
+    }
+    val off = LongArray(12)
+    val on = LongArray(12)
+    Session.open(path, admission = host).use { plain ->
+        Session.open(path, diagnostics = true, admission = host).use { timed ->
+            for (session in listOf(plain, timed)) {
+                check(session.executionRegion(0).device == "cpu")
+                batch(session)
+            }
+            for (pair in off.indices) {
+                if (pair % 2 == 0) {
+                    off[pair] = batch(plain)
+                    on[pair] = batch(timed)
+                } else {
+                    on[pair] = batch(timed)
+                    off[pair] = batch(plain)
+                }
+            }
+            val failure = runCatching { plain.diagnostics() }.exceptionOrNull()
+            check(failure is NxrtException && failure.message.orEmpty().contains("diagnostics disabled")) {
+                "Default session must reject diagnostics. Got $failure"
+            }
+            check(timed.diagnostics().successfulRuns == (on.size + 1L) * batchSize)
+        }
+    }
+    return JSONObject().put("batchSize", batchSize).put("offNs", JSONArray(off)).put("onNs", JSONArray(on))
+}
+
 private fun startup(path: String): String {
     val start = System.nanoTime()
     check(Session.runtimeVersion == BuildConfig.SDK_VERSION)
@@ -168,15 +209,16 @@ private fun startup(path: String): String {
             check(model.diagnostics().successfulRuns == samples.size.toLong())
         }
         val reopen = System.nanoTime()
-        Session.open(path, diagnostics = true, admission = host).use { second ->
+        val record = Session.open(path, diagnostics = true, admission = host).use { second ->
             val reloaded = System.nanoTime()
             val again = second.run(feeds, fetches).getValue("Y").toFloatArray()
             val completed = System.nanoTime()
             check(again.contentEquals(expected)) { "Unexpected reopened ReLU result" }
             JSONObject().put("initNs", initialized - start).put("loadNs", loaded - initialized)
                 .put("firstResultNs", firstResult).put("runsNs", JSONArray(samples))
-                .put("reloadNs", reloaded - reopen).put("rerunNs", completed - reloaded).toString()
+                .put("reloadNs", reloaded - reopen).put("rerunNs", completed - reloaded)
         }
+        record.put("diagnostics", diagnosticsComparison(path, host)).toString()
     }
 }
 

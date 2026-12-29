@@ -108,7 +108,52 @@ let again = try await second.run(feeds, outputs: fetches)["Y"]?.floats()
 let completed = now()
 await second.close()
 precondition(again == [0, 0, 2, 3], "Unexpected reopened ReLU result")
+// Keep startup independent of this paired warm-call experiment.
+@MainActor
+func diagnosticsComparison() async throws -> [String: Any] {
+  let plain = try await Session.load(file, admission: host)
+  let timed = try await Session.load(file, diagnostics: true, admission: host)
+  let batchSize = 32
+  func batch(_ session: Session) async throws -> UInt64 {
+    let start = now()
+    for _ in 0..<batchSize {
+      let values = try await session.run(feeds, outputs: fetches)["Y"]?.floats()
+      precondition(values == [0, 0, 2, 3], "Unexpected ReLU result in diagnostics comparison")
+    }
+    return now() - start
+  }
+  for session in [plain, timed] {
+    let region = try await session.executionRegion(at: 0)
+    precondition(region.device == "cpu")
+    _ = try await batch(session)
+  }
+  var off: [UInt64] = []
+  var on: [UInt64] = []
+  for pair in 0..<12 {
+    if pair.isMultiple(of: 2) {
+      off.append(try await batch(plain))
+      on.append(try await batch(timed))
+    } else {
+      on.append(try await batch(timed))
+      off.append(try await batch(plain))
+    }
+  }
+  do {
+    _ = try await plain.diagnostics()
+    fatalError("Default session recorded diagnostics")
+  } catch let error as NXRTError {
+    precondition(error.message.contains("diagnostics disabled"))
+  }
+  let snapshot = try await timed.diagnostics()
+  precondition(snapshot.successfulRuns == Int64((on.count + 1) * batchSize))
+  await plain.close()
+  await timed.close()
+  return ["batchSize": batchSize, "offNs": off, "onNs": on]
+}
+
+let comparison = try await diagnosticsComparison()
 let report: [String: Any] = [
+  "diagnostics": comparison,
   "initNs": initialized - start, "loadNs": loaded - initialized,
   "firstResultNs": firstResult, "runsNs": samples,
   "reloadNs": reloaded - reopen, "rerunNs": completed - reloaded,
