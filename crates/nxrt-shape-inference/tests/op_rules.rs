@@ -7063,6 +7063,40 @@ fn quantization_rejects_invalid_axis_and_block_shape() {
 }
 
 #[test]
+fn dynamic_quantized_matmul_preserves_types_without_input_rank() {
+    let outs = run(
+        &node("DynamicQuantizeLinear", 1, 3),
+        vec![NodeIo::unranked_tensor(DataType::Float32)],
+        11,
+    );
+    assert!(outs[0].type_info.is_none());
+    assert_eq!(
+        outs[0].value_type,
+        NodeIo::unranked_tensor(DataType::Uint8).value_type
+    );
+    for (slot, dtype) in [(1, DataType::Float32), (2, DataType::Uint8)] {
+        let scalar = outs[slot].type_info.as_ref().unwrap();
+        assert!(scalar.shape.is_empty());
+        assert_eq!(scalar.dtype, dtype);
+    }
+    let product = run(
+        &node("MatMulInteger", 4, 1),
+        vec![
+            outs[0].clone(),
+            tin(DataType::Int8, vec![c(5), c(3)]),
+            outs[2].clone(),
+            tin(DataType::Int8, vec![]),
+        ],
+        10,
+    );
+    assert!(product[0].type_info.is_none());
+    assert_eq!(
+        product[0].value_type,
+        NodeIo::unranked_tensor(DataType::Int32).value_type
+    );
+}
+
+#[test]
 fn dynamic_quantize_linear_outputs_tensor_and_scalars() {
     let outs = run(
         &node("DynamicQuantizeLinear", 1, 3),

@@ -629,8 +629,10 @@ fn dequantize_linear(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> 
 fn dynamic_quantize_linear(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     if let Some(shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) {
         ctx.set_output(0, DataType::Uint8, shape);
-        ctx.set_output(1, DataType::Float32, Vec::new());
-        ctx.set_output(2, DataType::Uint8, Vec::new());
+    } else {
+        ctx.set_output_dtype(0, DataType::Uint8);
     }
+    ctx.set_output(1, DataType::Float32, Vec::new());
+    ctx.set_output(2, DataType::Uint8, Vec::new());
     Ok(())
 }
