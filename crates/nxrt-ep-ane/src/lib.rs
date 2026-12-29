@@ -489,7 +489,10 @@ fn copy_embedding_rows(
     let ids = checked_indices(indices, rows)?;
     if width == 0
         || ids.len().checked_mul(width) != Some(dst.len())
-        || !matches!(dtype, DataType::Float16 | DataType::Float32)
+        || !matches!(
+            dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        )
         || nxrt_ir::checked_expected_bytes(dtype, &[rows, width]) != Some(table.len())
     {
         return Err(error("embedding table or surface has the wrong size"));
@@ -502,7 +505,11 @@ fn copy_embedding_rows(
         } else {
             let values = table.as_chunks::<2>().0;
             for (x, &lane) in row.iter_mut().zip(&values[start..start + width]) {
-                *x = half::f16::from_ne_bytes(lane).to_f32();
+                *x = if dtype == DataType::BFloat16 {
+                    half::bf16::from_ne_bytes(lane).to_f32()
+                } else {
+                    half::f16::from_ne_bytes(lane).to_f32()
+                };
             }
         }
     }
