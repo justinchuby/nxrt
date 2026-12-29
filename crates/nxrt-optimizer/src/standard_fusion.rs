@@ -17,9 +17,10 @@
 //! | `LayerNormalization`  | 17    | Shared/split-`Sub` LayerNorm (with or without bias, incl. FP32 stash upcast) |
 //! | `Gelu`                | 20    | Exact `Erf` GELU (`approximate="none"`) and `Tanh` GELU (`approximate="tanh"`) |
 //! | `SwiGLU`, `GeGLU`      | 28, 29 | Private Swish or Gelu multiplied by an equal-shaped tensor |
+//! | `HardSwish`, `Mish` | 14, 18 | Private HardSigmoid or Tanh of Softplus multiplied by its input |
 //! | `Swish`               | 24    | `x * Sigmoid(x)` and `x * Sigmoid(alpha * x)` |
 //!
-//! Every rule uses compiled [`nxrt_ir::pattern`] matchers with strict
+//! Rules use compiled [`nxrt_ir::pattern`] matchers or shared expression proofs with strict
 //! numerical, dtype, shape, and closed-boundary predicates so no structural
 //! guess can alter semantics.
 
@@ -169,9 +170,16 @@ impl OptimizationPass for StandardOpFusion {
         run_if_allowed(OPSET_LAYER_NORM, graph, fuse_layer_norm)?;
         run_if_allowed(OPSET_RMS_NORM, graph, fuse_rms_norm)?;
         run_if_allowed(OPSET_GELU, graph, fuse_gelu)?;
-        run_if_allowed(OPSET_SWISH, graph, fuse_swish)?;
-        run_if_allowed(28, graph, fuse_gate::<28>)?;
-        run_if_allowed(29, graph, fuse_gate::<29>)?;
+        run_if_allowed(OPSET_SWISH, graph, fuse_scaled_swish)?;
+        highest_emitted = highest_emitted.max(fuse_activations(graph, self.config, &mut emitted));
+        if self.config.allows_opset(initial_opset, 28) && fuse_gate::<28>(graph, ctx, &mut emitted)?
+        {
+            highest_emitted = highest_emitted.max(28);
+        }
+        if self.config.allows_opset(initial_opset, 29) && fuse_gate::<29>(graph, ctx, &mut emitted)?
+        {
+            highest_emitted = highest_emitted.max(29);
+        }
 
         // Keep matrix projections on the existing import whenever possible.
         if self.config.allows_opset(initial_opset, 13) {
@@ -1013,112 +1021,98 @@ static SWISH_ALPHA_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in Swish(alpha) rule must compile")
 });
 
-static SWISH_SILU_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "StandardSwishSiLU",
-        "(x) => {
-            sig = Sigmoid(x)
-            out = Mul(x, sig) | Mul(sig, x)
-            return out
-        }",
-        "sig",
-    )
-    .expect("built-in Swish/SiLU rule must compile")
-});
+// Use the same private activation chain as the authored graph audit.
+// Narrow intermediates must retain their explicit rounding points.
+fn fuse_activations(
+    graph: &mut Graph,
+    config: StandardOpFusionConfig,
+    emitted: &mut HashSet<NodeId>,
+) -> u64 {
+    if !graph
+        .nodes()
+        .values()
+        .any(|n| matches!(n.op_type.as_str(), "HardSigmoid" | "Sigmoid" | "Softplus"))
+    {
+        return 0;
+    }
+    let import = graph.opset_imports().get("").copied();
+    let mut highest = 0;
+    let exposed = crate::simplify::boundary(graph);
+    let mut plans = Vec::new();
+    for node in graph.nodes().values().filter(|n| n.op_type == "Mul") {
+        let [Some(out)] = node.outputs() else {
+            continue;
+        };
+        let Some(m) = crate::expression::activation(graph, node, &exposed) else {
+            continue;
+        };
+        let (op, version) = m.kind.schema();
+        if !config.allows_opset(import, version)
+            || !all_nodes_same_dtype(graph, &m.nodes, DataType::Float32)
+        {
+            continue;
+        }
+        let fused = make_standard_node(
+            op,
+            version,
+            vec![Some(m.input)],
+            vec![Some(*out)],
+            HashMap::new(),
+        );
+        highest = highest.max(version);
+        plans.push((m.nodes, fused));
+    }
+    apply_batch_replacements(graph, plans, emitted);
+    highest
+}
 
-fn fuse_swish(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId>) -> Result<bool> {
+fn fuse_scaled_swish(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     if !has_op(graph, "Sigmoid") {
         return Ok(false);
     }
-    let mut changed = false;
-
-    // Pass 1: Swish with explicit scalar alpha: x * Sigmoid(alpha * x).
-    {
-        let replacements = {
-            let session = MatchSession::new(graph)?;
-            let mut claimed = HashSet::new();
-            let mut plans = Vec::new();
-            for (_anchor, matched) in SWISH_ALPHA_RULE.candidates(&session)? {
-                let nodes = matched.nodes();
-                if nodes.iter().any(|n| claimed.contains(n)) || !all_plain_default(graph, nodes) {
-                    continue;
-                }
-                let x = capture_value(&matched, "x")?;
-                let alpha_val = capture_value(&matched, "alpha")?;
-                let out = capture_value(&matched, "out")?;
-                let sig_node = graph.node(capture_node(&matched, "sig")?);
-                let dtype = graph.value(x).dtype();
-                if !is_supported_float(dtype)
-                    || !sig_node.attributes.is_empty()
-                    || !all_nodes_same_dtype(graph, nodes, dtype)
-                {
-                    continue;
-                }
-                let Some((alpha_f64, _)) = read_scalar_const_float(graph, alpha_val, x, ctx) else {
-                    continue;
-                };
-                let alpha = alpha_f64 as f32;
-                if !alpha.is_finite() {
-                    continue;
-                }
-                let mut attrs = HashMap::new();
-                if alpha != 1.0 {
-                    attrs.insert("alpha".into(), Attribute::Float(alpha));
-                }
-                let fused =
-                    make_standard_node("Swish", OPSET_SWISH, vec![Some(x)], vec![Some(out)], attrs);
-                claimed.extend(nodes.iter().copied());
-                plans.push((nodes.to_vec(), fused));
+    let replacements = {
+        let session = MatchSession::new(graph)?;
+        let mut claimed = HashSet::new();
+        let mut plans = Vec::new();
+        for (_anchor, matched) in SWISH_ALPHA_RULE.candidates(&session)? {
+            let nodes = matched.nodes();
+            if nodes.iter().any(|n| claimed.contains(n)) || !all_plain_default(graph, nodes) {
+                continue;
             }
-            plans
-        };
-        if apply_batch_replacements(graph, replacements, emitted) {
-            changed = true;
-        }
-    }
-
-    // Pass 2: Plain SiLU: x * Sigmoid(x) -> Swish (default alpha=1.0).
-    // Keep an explicit narrow Sigmoid store; a provider's Swish may evaluate
-    // the whole activation in FP32 before its single narrow store.
-    {
-        let replacements = {
-            let session = MatchSession::new(graph)?;
-            let mut claimed = HashSet::new();
-            let mut plans = Vec::new();
-            for (_anchor, matched) in SWISH_SILU_RULE.candidates(&session)? {
-                let nodes = matched.nodes();
-                if nodes.iter().any(|n| claimed.contains(n)) || !all_plain_default(graph, nodes) {
-                    continue;
-                }
-                let x = capture_value(&matched, "x")?;
-                let out = capture_value(&matched, "out")?;
-                let sig_node = graph.node(capture_node(&matched, "sig")?);
-                let dtype = graph.value(x).dtype();
-                if matches!(dtype, DataType::Float16 | DataType::BFloat16)
-                    || !is_supported_float(dtype)
-                    || !sig_node.attributes.is_empty()
-                    || !all_nodes_same_dtype(graph, nodes, dtype)
-                {
-                    continue;
-                }
-                let fused = make_standard_node(
-                    "Swish",
-                    OPSET_SWISH,
-                    vec![Some(x)],
-                    vec![Some(out)],
-                    HashMap::new(),
-                );
-                claimed.extend(nodes.iter().copied());
-                plans.push((nodes.to_vec(), fused));
+            let x = capture_value(&matched, "x")?;
+            let alpha_val = capture_value(&matched, "alpha")?;
+            let out = capture_value(&matched, "out")?;
+            let sig_node = graph.node(capture_node(&matched, "sig")?);
+            let dtype = graph.value(x).dtype();
+            if !is_supported_float(dtype)
+                || !sig_node.attributes.is_empty()
+                || !all_nodes_same_dtype(graph, nodes, dtype)
+            {
+                continue;
             }
-            plans
-        };
-        if apply_batch_replacements(graph, replacements, emitted) {
-            changed = true;
+            let Some((alpha_f64, _)) = read_scalar_const_float(graph, alpha_val, x, ctx) else {
+                continue;
+            };
+            let alpha = alpha_f64 as f32;
+            if !alpha.is_finite() {
+                continue;
+            }
+            let mut attrs = HashMap::new();
+            if alpha != 1.0 {
+                attrs.insert("alpha".into(), Attribute::Float(alpha));
+            }
+            let fused =
+                make_standard_node("Swish", OPSET_SWISH, vec![Some(x)], vec![Some(out)], attrs);
+            claimed.extend(nodes.iter().copied());
+            plans.push((nodes.to_vec(), fused));
         }
-    }
-
-    Ok(changed)
+        plans
+    };
+    Ok(apply_batch_replacements(graph, replacements, emitted))
 }
 
 // ─── 2. Gelu (ai.onnx::Gelu, opset 20) ──────────────────────────────────────

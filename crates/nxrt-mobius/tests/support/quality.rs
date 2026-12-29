@@ -1,6 +1,6 @@
 //! Inspect authored Mobius graphs before provider rewriting can hide regressions.
 //! This is a test assertion, never a runtime transformation.
-use nxrt_ir::{Attribute, DataType, Graph, Node, ValueId, WeightRef};
+use nxrt_ir::{Graph, Node, ValueId};
 use std::collections::{HashMap, HashSet};
 
 #[track_caller]
@@ -34,191 +34,7 @@ fn check(graph: &Graph, comparison: bool) {
     );
 }
 
-// Only compare deterministic, single-result expressions with exact operands,
-// optional slots and attributes. In particular, never merge RNG or state.
-fn pure(n: &Node) -> bool {
-    n.outputs().len() == 1
-        && matches!(
-            n.op_type.as_str(),
-            "Shape"
-                | "Size"
-                | "Cast"
-                | "Expand"
-                | "Transpose"
-                | "Reshape"
-                | "Gather"
-                | "Concat"
-                | "Slice"
-                | "Squeeze"
-                | "Unsqueeze"
-                | "Range"
-                | "Add"
-                | "Mul"
-                | "Sub"
-                | "Div"
-                | "Min"
-                | "Max"
-                | "Where"
-                | "Equal"
-                | "Less"
-                | "Greater"
-                | "MatMul"
-                | "Gemm"
-                | "Sigmoid"
-                | "Sin"
-                | "Cos"
-                | "Neg"
-                | "Abs"
-                | "Exp"
-                | "Log"
-                | "Log1p"
-                | "Floor"
-                | "Ceil"
-                | "Round"
-                | "Mod"
-                | "Sinh"
-                | "Cosh"
-                | "RotaryEmbedding"
-                | "Sqrt"
-                | "Reciprocal"
-                | "Relu"
-                | "Gelu"
-                | "Swish"
-                | "Mish"
-                | "Softplus"
-                | "Tanh"
-                | "HardSigmoid"
-                | "HardSwish"
-                | "Softmax"
-                | "Erf"
-                | "Pow"
-                | "ReduceSum"
-                | "ReduceMean"
-                | "ReduceMax"
-                | "ReduceMin"
-                | "LessOrEqual"
-                | "GreaterOrEqual"
-                | "And"
-                | "Or"
-                | "Not"
-                | "GatherElements"
-                | "GatherND"
-                | "CastLike"
-                | "Flatten"
-                | "Tile"
-                | "LayerNormalization"
-                | "RMSNormalization"
-                | "Trilu"
-                | "Clip"
-        )
-}
-
-fn plain(n: &Node) -> bool {
-    n.is_default_domain() && n.overload.is_empty() && !n.has_runtime_artifact()
-}
-
-// Overridable initializers are inputs, even if the default happens to
-// describe an identity. Never read external weight payloads in this audit.
-fn literal(g: &Graph, id: ValueId) -> Option<(Vec<i64>, usize)> {
-    if !g.is_constant_initializer(id) {
-        return None;
-    }
-    let WeightRef::Inline(t) = g.initializers().get(&id)? else {
-        return None;
-    };
-    if t.dtype != DataType::Int64
-        || t.dims.len() > 1
-        || t.checked_expected_bytes() != Some(t.data.len())
-    {
-        return None;
-    }
-    Some((
-        t.data
-            .chunks_exact(8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .collect(),
-        t.dims.len(),
-    ))
-}
-
-fn identity_view(g: &Graph, n: &Node, x: ValueId) -> bool {
-    let [Some(_), Some(target)] = n.inputs() else {
-        return false;
-    };
-    let Some(shape) = g.value(x).tensor_shape() else {
-        return false;
-    };
-    // A direct Shape of this exact value preserves every extent, including
-    // symbolic zeroes. An equally ranked peer can have different extents.
-    if let Some(id) = g.value(*target).producer() {
-        let source = g.node(id);
-        if plain(source)
-            && source.op_type == "Shape"
-            && source.inputs() == [Some(x)]
-            && span(g, source).is_some_and(|dims| dims.len() == shape.len())
-        {
-            return true;
-        }
-    }
-    let Some((sizes, 1)) = literal(g, *target) else {
-        return false;
-    };
-    if n.op_type == "Expand" {
-        // ONNX uses multidirectional broadcasting, including implicit
-        // leading ones and explicit ones over dynamic or zero extents.
-        return sizes.len() <= shape.len()
-            && sizes.iter().rev().zip(shape.iter().rev()).all(|(&v, d)| {
-                v == 1 || matches!(d,nxrt_ir::Dim::Static(k) if i64::try_from(*k)==Ok(v))
-            });
-    }
-    if sizes.len() != shape.len() {
-        return false;
-    }
-    let copy = match n.attr("allowzero") {
-        None | Some(Attribute::Int(0)) => true,
-        Some(Attribute::Int(1)) => false,
-        _ => return false,
-    };
-    let mut infer = false;
-    for (&size, d) in sizes.iter().zip(shape) {
-        match size {
-            -1 if !infer => infer = true,
-            0 if copy => (),
-            _ if matches!(d,nxrt_ir::Dim::Static(k) if i64::try_from(*k)==Ok(size)) => (),
-            _ => return false,
-        }
-    }
-    // Inference with a zero divisor is invalid. A symbolic copied extent
-    // can be zero at runtime, so keep its validity check.
-    !infer
-        || sizes
-            .iter()
-            .zip(shape)
-            .all(|(&size, d)| size == -1 || matches!(d,nxrt_ir::Dim::Static(k) if *k > 0))
-}
-
-fn span<'a>(g: &'a Graph, n: &Node) -> Option<&'a [nxrt_ir::Dim]> {
-    let dims = g.value((*n.inputs().first()?)?).tensor_shape()?;
-    let rank = dims.len() as i64;
-    let bound = |name, fallback| {
-        let axis = n.attr(name).and_then(Attribute::as_int).unwrap_or(fallback);
-        (if axis < 0 { axis + rank } else { axis }).clamp(0, rank) as usize
-    };
-    let start = bound("start", 0);
-    Some(&dims[start..bound("end", rank).max(start)])
-}
-
-fn permutation(n: &Node, rank: usize) -> Option<Vec<i64>> {
-    match n.attr("perm") {
-        None => Some((0..rank as i64).rev().collect()),
-        Some(Attribute::Ints(p)) if p.len() == rank => {
-            let mut sorted = p.clone();
-            sorted.sort_unstable();
-            sorted.into_iter().eq(0..rank as i64).then(|| p.clone())
-        }
-        _ => None,
-    }
-}
+use nxrt_optimizer::expression::{self, Activation, plain, span};
 
 // Match source parameters, not arbitrary broadcast operands. Follow a
 // single parameter read, never a scaled projection or a residual branch.
@@ -252,55 +68,21 @@ fn redundant(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<&'static
                     .then_some("pass the Linear bias as Gemm input C")
             })
         }
-        "Cast" if n.attr("to")?.as_int()? == i64::from(input.tensor_dtype()?.to_onnx()) => {
-            Some("reuse the same dtype instead of Cast")
-        }
-        "CastLike"
-            if input.tensor_dtype()? == g.value((*n.inputs().get(1)?)?).tensor_dtype()? =>
-        {
-            Some("reuse the same dtype instead of CastLike")
-        }
-        "Transpose" => {
-            let rank = input.rank()?;
-            let p = permutation(n, rank)?;
-            if p.iter().copied().eq(0..rank as i64) {
-                return Some("remove identity Transpose");
-            }
-            let prev = g.node(input.producer()?);
-            if !private(x) || !plain(prev) || prev.op_type != "Transpose" {
-                return None;
-            }
-            let q = permutation(prev, rank)?;
-            p.iter()
-                .map(|&i| q[i as usize])
-                .eq(0..rank as i64)
-                .then_some("remove inverse Transpose pair")
-        }
-        "Expand" | "Reshape" => {
-            identity_view(g, n, x).then_some("reuse input instead of a no-op view")
+        "Cast" | "CastLike" | "Transpose" | "Expand" | "Reshape" => {
+            let source = expression::identity(g, n, exposed)?;
+            Some(match n.op_type.as_str() {
+                "Cast" => "reuse the same dtype instead of Cast",
+                "CastLike" => "reuse the same dtype instead of CastLike",
+                "Transpose" if source == x => "remove identity Transpose",
+                "Transpose" => "remove inverse Transpose pair",
+                _ => "reuse input instead of a no-op view",
+            })
         }
         "Gather" => {
-            let producer = g.node(input.producer()?);
-            if !plain(producer)
-                || producer.op_type != "Shape"
-                || !matches!(n.attr("axis"), None | Some(Attribute::Int(0 | -1)))
-            {
-                return None;
-            }
-            let dims = span(g, producer)?;
-            if dims.iter().all(|d| d.is_static()) {
-                return None;
-            }
-            let (indices, _) = literal(g, (*n.inputs().get(1)?)?)?;
-            indices
-                .into_iter()
-                .all(|i| {
-                    let axis = if i < 0 { i + dims.len() as i64 } else { i };
-                    usize::try_from(axis)
-                        .ok()
-                        .and_then(|k| dims.get(k))
-                        .is_some_and(|d| d.is_static())
-                })
+            expression::selected_dimensions(g, n)?;
+            span(g, g.node(input.producer()?))?
+                .iter()
+                .any(|d| !d.is_static())
                 .then_some("use a literal for static dimensions selected from Shape")
         }
         "Shape" => span(g, n)?
@@ -311,76 +93,29 @@ fn redundant(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<&'static
             Some("use a literal for the static Size")
         }
         "Mul" => {
-            let [Some(a), Some(b)] = n.inputs() else {
-                return None;
-            };
-            let version = g.effective_opset(n)?;
-            for (source, activated) in [(*a, *b), (*b, *a)] {
-                if version >= 14
-                    && private(activated)
-                    && let Some(id) = g.value(activated).producer()
-                    && let h = g.node(id)
-                    && plain(h)
-                    && h.op_type == "HardSigmoid"
-                    && h.inputs() == [Some(source)]
-                    && h.attr("alpha").and_then(Attribute::as_float) == Some(1.0 / 6.0)
-                    && matches!(h.attr("beta"), None | Some(Attribute::Float(0.5)))
-                    && h.attributes
-                        .keys()
-                        .all(|k| matches!(k.as_str(), "alpha" | "beta"))
-                {
-                    return Some("express x * HardSigmoid(x, 1/6, 1/2) with HardSwish");
-                }
-                if version >= 24 && private_unary(g, exposed, activated, "Sigmoid") == Some(source)
-                {
-                    return Some("express x * Sigmoid(x) with Swish");
-                }
-                if version >= 18
-                    && private_unary(g, exposed, activated, "Tanh")
-                        .and_then(|v| private_unary(g, exposed, v, "Softplus"))
-                        == Some(source)
-                {
-                    return Some("express x * Tanh(Softplus(x)) with Mish");
-                }
-            }
-            None
+            let kind = expression::activation(g, n, exposed)?.kind;
+            (g.effective_opset(n)? >= kind.schema().1).then_some(match kind {
+                Activation::HardSwish => "express x * HardSigmoid(x, 1/6, 1/2) with HardSwish",
+                Activation::Swish => "express x * Sigmoid(x) with Swish",
+                Activation::Mish => "express x * Tanh(Softplus(x)) with Mish",
+            })
         }
         _ => None,
     }
-}
-
-fn private_unary(
-    g: &Graph,
-    exposed: &HashSet<ValueId>,
-    value: ValueId,
-    op: &str,
-) -> Option<ValueId> {
-    let node = g.node(g.value(value).producer()?);
-    let [Some(x)] = node.inputs() else {
-        return None;
-    };
-    (plain(node)
-        && node.op_type == op
-        && node.attributes.is_empty()
-        && g.num_uses(value) == 1
-        && !exposed.contains(&value))
-    .then_some(*x)
 }
 
 pub fn inspect(g: &Graph, issues: &mut Vec<String>, comparison: bool) {
     // A lexical capture is a use even without an ordinary input edge.
     let captures = g.captured_inputs_by_node();
     let mut live = HashMap::<_, HashSet<usize>>::new();
-    for (port, &root) in g.outputs().iter().enumerate() {
-        let scope = if comparison { port } else { 0 };
-        let mut work = vec![root];
-        while let Some(value) = work.pop() {
-            if let Some(id) = g.value(value).producer()
-                && live.entry(id).or_default().insert(scope)
-            {
-                work.extend(g.node(id).input_values());
-                work.extend(captures.get(&id).into_iter().flatten().copied());
-            }
+    let width = if comparison {
+        1
+    } else {
+        g.outputs().len().max(1)
+    };
+    for (scope, roots) in g.outputs().chunks(width).enumerate() {
+        for id in nxrt_optimizer::DeadNodeElimination::reachable(g, roots, &captures) {
+            live.entry(id).or_default().insert(scope);
         }
     }
     // Consumer counts include input slots only. A captured intermediate
@@ -423,41 +158,7 @@ pub fn inspect(g: &Graph, issues: &mut Vec<String>, comparison: bool) {
         if let Some(reason) = redundant(g, n, &exposed) {
             report(reason);
         }
-        if pure(n) {
-            let Some(mut attrs) = n
-                .attributes
-                .iter()
-                .map(|(key, v)| match v {
-                    Attribute::Int(i) => Some((key, vec![0, *i])),
-                    Attribute::Ints(i) => {
-                        Some((key, std::iter::once(1).chain(i.iter().copied()).collect()))
-                    }
-                    Attribute::Float(f) => Some((key, vec![2, i64::from(f.to_bits())])),
-                    Attribute::String(bytes) => Some((
-                        key,
-                        std::iter::once(3)
-                            .chain(bytes.iter().map(|&x| i64::from(x)))
-                            .collect(),
-                    )),
-                    Attribute::Floats(fs) => Some((
-                        key,
-                        std::iter::once(4)
-                            .chain(fs.iter().map(|x| i64::from(x.to_bits())))
-                            .collect(),
-                    )),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            attrs.sort_unstable();
-            let inputs: Vec<_> = n
-                .inputs()
-                .iter()
-                .map(|slot| slot.map(|v| *canonical.get(&v).unwrap_or(&v)))
-                .collect();
-            let key = (&n.op_type, g.effective_opset(n), inputs, attrs);
+        if let Some(key) = expression::key(g, n, |v| *canonical.get(&v).unwrap_or(&v)) {
             let earlier = seen.entry(key).or_insert_with(Vec::new);
             if let Some(prev) = earlier
                 .iter()

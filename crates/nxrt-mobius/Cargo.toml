@@ -17,6 +17,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+nxrt-optimizer = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }

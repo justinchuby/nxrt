@@ -100,9 +100,22 @@ fn fixture(
         Attribute::Ints(shape.iter().map(|&x| x as i64).collect()),
     );
     g.insert_node(dq);
-    // Break the pattern with a same-shape view, not an extra graph output
-    // (which would inflate the unfused CUDA readback).
+    // Two genuine views keep the decode private without an extra readback.
+    // A same-shape Reshape alone is eliminated by SimplifyViews.
     let weight = if baseline {
+        let flat = g.create_value(DataType::Float32, static_shape([elements]));
+        let flat_dims = constant(
+            &mut g,
+            DataType::Int64,
+            &[1],
+            (elements as i64).to_le_bytes().to_vec(),
+        );
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(decoded), Some(flat_dims)],
+            vec![flat],
+        ));
         let dims = constant(
             &mut g,
             DataType::Int64,
@@ -116,7 +129,7 @@ fn fixture(
         g.insert_node(Node::new(
             NodeId(0),
             "Reshape",
-            vec![Some(decoded), Some(dims)],
+            vec![Some(flat), Some(dims)],
             vec![view],
         ));
         view

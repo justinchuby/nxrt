@@ -4573,6 +4573,11 @@ fn conformance_profile() -> Vec<ProfileEntry> {
         "scalar oracle parity including the saturating tail",
     ));
     p.push(dedicated(
+        "HardSwish",
+        "activations_gpu.rs",
+        "HardSigmoid product at the standard slope",
+    ));
+    p.push(dedicated(
         "HardSigmoid",
         "activations_gpu.rs",
         "alpha/beta-driven",

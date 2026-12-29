@@ -592,6 +592,7 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         | ("Selu", "")
         | ("ThresholdedRelu", "")
         | ("Celu", "")
+        | ("HardSwish", "")
         | ("Mish", "") => FLOAT_DTYPES,
 
         // Softmax, LogSoftmax, ReduceMean, LayerNorm, etc.: float-only.
@@ -1082,6 +1083,7 @@ pub const PHASE1_OPS: &[&str] = &[
     "HardSigmoid",
     "Celu",
     "Mish",
+    "HardSwish",
     // Logical / selection.
     "And",
     "Or",
@@ -2482,6 +2484,11 @@ pub(crate) fn build_cpu_registry_with_resources(
     } else {
         rec.register(celu12, nxrt_ep_api::WorkspacePlanning::None, legacy);
     }
+    rec.register(
+        OpKey::new("HardSwish", "", 14),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(activations::HardSwishFactory),
+    );
     rec.register(
         OpKey::new("Mish", "", 18),
         nxrt_ep_api::WorkspacePlanning::None,

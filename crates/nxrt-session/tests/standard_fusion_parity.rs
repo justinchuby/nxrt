@@ -2203,3 +2203,39 @@ fn parity_channel_bias_on_third_party_projections() {
         assert_fusion_parity(kind, g, &[("x", &feed)], "Add", 0, 0.);
     }
 }
+
+#[test]
+fn parity_private_activation_chains_with_identity_views() {
+    for target in ["HardSwish", "Mish"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 18);
+        let dt = DataType::Float32;
+        let x = g.create_named_value("x", dt, static_shape([7]));
+        g.add_input(x);
+        let a = if target == "Mish" {
+            let soft = op(&mut g, "Softplus", &[x], dt, &[7]);
+            op(&mut g, "Tanh", &[soft], dt, &[7])
+        } else {
+            op_attrs(
+                &mut g,
+                "HardSigmoid",
+                &[x],
+                dt,
+                &[7],
+                HashMap::from([("alpha".into(), Attribute::Float(1. / 6.))]),
+            )
+        };
+        let view = op_attrs(
+            &mut g,
+            "Cast",
+            &[a],
+            dt,
+            &[7],
+            HashMap::from([("to".into(), Attribute::Int(1))]),
+        );
+        let y = op(&mut g, "Mul", &[view, x], dt, &[7]);
+        g.add_output(y);
+        let feed = Tensor::from_f32(&[7], &[-6., -3., -1.5, 0., 1., 3., 6.]).unwrap();
+        assert_fusion_parity(target, g, &[("x", &feed)], target, 1, 1e-6);
+    }
+}

@@ -76,6 +76,32 @@ widening casts consumed by kernels, and caps extra materialization at 64 MiB
 above dead initializer storage. CPU expert placement keeps original bank
 views for its own preparation passes.
 
+## Shared expression recognition
+
+`nxrt-optimizer::expression` supplies read-only proofs to the Mobius graph
+audit and portable passes. The audit runs on authored graphs before any
+rewrites. The test harness owns comparison scopes and source parameter names.
+An optimizer match alone does not grant permission to remove a value.
+
+- `SimplifyViews` bypasses private same-dtype casts and proven identity views,
+  then composes private transposes. An exact Shape of the same tensor works
+  for symbolic dimensions. A peer with the same rank is insufficient.
+- Constant folding resolves static Shape spans, selected axes and Size. It
+  preserves unresolved dimensions and distinguishes scalar and vector indices.
+- `StandardOpFusion` checks activation and projection patterns against opset
+  policy. Explicit narrow rounding and escaping intermediates remain visible.
+- `ShareExpressions` numbers deterministic expressions in dependency order.
+  Exact attributes, missing input slots, versions and value contracts matter.
+  Only small anonymous inline numeric constants can share initializer storage.
+  Public results, lexical captures, named weights and mutable defaults remain
+  independent.
+
+Offline `standard_fusion_passes` runs sharing last. Providers using
+`standard_fusion_passes_with_rules` choose their own sharing point. CPU runs
+it after standalone compute fusions because changing fanout earlier can break
+a private projection, normalization or state pattern. Keep folding-only mode
+independent of these optional passes.
+
 ## Provider API
 
 Use `onnx_std::pipeline::GraphPipeline` on a validated graph in its owning

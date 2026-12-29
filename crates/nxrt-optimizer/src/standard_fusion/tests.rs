@@ -2181,3 +2181,234 @@ fn channel_bias_respects_projection_and_opset_boundaries() {
         }
     }
 }
+
+#[test]
+fn shared_activation_proofs_preserve_rounding_and_external_uses() {
+    for (target, version) in [("HardSwish", 14), ("Mish", 18)] {
+        for case in ["left", "right", "escape", "narrow", "ceiling", "wrong"] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 13);
+            let dt = if case == "narrow" {
+                DataType::Float16
+            } else {
+                DataType::Float32
+            };
+            let x = g.create_value(dt, static_shape([3]));
+            let other = g.create_value(dt, static_shape([3]));
+            g.set_inputs(vec![x, other]);
+            let a = if target == "Mish" {
+                let inner = op(
+                    &mut g,
+                    "Softplus",
+                    &[if case == "wrong" { other } else { x }],
+                    dt,
+                    &[3],
+                );
+                op(&mut g, "Tanh", &[inner], dt, &[3])
+            } else {
+                op_attrs(
+                    &mut g,
+                    "HardSigmoid",
+                    &[x],
+                    dt,
+                    &[3],
+                    HashMap::from([(
+                        "alpha".into(),
+                        Attribute::Float(if case == "wrong" { 0.2 } else { 1. / 6. }),
+                    )]),
+                )
+            };
+            let y = op(
+                &mut g,
+                "Mul",
+                &if case == "left" { [x, a] } else { [a, x] },
+                dt,
+                &[3],
+            );
+            g.add_output(y);
+            if case == "escape" {
+                g.add_output(a);
+            }
+            let pass = StandardOpFusion::with_config(StandardOpFusionConfig {
+                allow_opset_bump: true,
+                max_opset: Some(if case == "ceiling" {
+                    version - 1
+                } else {
+                    version
+                }),
+            });
+            pass.run(&mut g, &PassContext::new()).unwrap();
+            assert_eq!(
+                count_op(&g, target),
+                usize::from(matches!(case, "left" | "right")),
+                "{target} {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn share_only_private_pure_chains_and_exact_anonymous_constants() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let dt = DataType::Float32;
+    let x = g.create_value(dt, static_shape([2]));
+    g.add_input(x);
+    let mut feeds = Vec::new();
+    for (bits, named, overridable) in [
+        (0u32, false, false),
+        (0, false, false),
+        (1 << 31, false, false),
+        (0, true, false),
+        (0, false, true),
+    ] {
+        let c = if named {
+            g.create_named_value("parameter", dt, vec![])
+        } else {
+            g.create_value(dt, vec![])
+        };
+        g.set_initializer(
+            c,
+            WeightRef::Inline(TensorData::from_raw(dt, vec![], bits.to_le_bytes().to_vec()).into()),
+        );
+        if overridable {
+            g.add_input(c);
+        }
+        let sum = op(&mut g, "Add", &[x, c], dt, &[2]);
+        feeds.push(op(&mut g, "Neg", &[sum], dt, &[2]));
+    }
+    for _ in 0..2 {
+        feeds.push(op(&mut g, "RandomNormalLike", &[x], dt, &[2]));
+    }
+    let y = op(&mut g, "Sum", &feeds, dt, &[2]);
+    g.add_output(y);
+    for _ in 0..2 {
+        crate::ShareExpressions
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        g.validate().unwrap();
+        assert_eq!(g.initializers().len(), 4);
+        assert_eq!(count_op(&g, "Neg"), 4);
+        assert_eq!(count_op(&g, "Add"), 4);
+        assert_eq!(count_op(&g, "RandomNormalLike"), 2);
+        let ports = g.node(g.value(y).producer().unwrap()).inputs();
+        assert_eq!(ports[0], ports[1]);
+        assert_ne!(ports[0], ports[2]);
+    }
+}
+
+#[test]
+fn simplify_symbolic_views_and_partial_shape_queries_to_a_fixed_point() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let dt = DataType::Float32;
+    let dims = vec![Dim::Symbolic(g.intern_symbol("batch")), 3.into(), 4.into()];
+    let x = g.create_value(dt, dims.clone());
+    g.add_input(x);
+    let s = op(&mut g, "Shape", &[x], DataType::Int64, &[3]);
+    let mut v = x;
+    for (name, inputs) in [
+        ("Expand", vec![x, s]),
+        ("Reshape", vec![x, s]),
+        ("CastLike", vec![x, x]),
+        ("Cast", vec![x]),
+    ] {
+        let mut n = Node::new(
+            NodeId(0),
+            name,
+            inputs.into_iter().map(Some).collect(),
+            vec![g.create_value(dt, dims.clone())],
+        );
+        n.set_input(0, Some(v));
+        if name == "Cast" {
+            n.attributes.insert("to".into(), Attribute::Int(1));
+        }
+        v = n.outputs()[0].unwrap();
+        g.insert_node(n);
+    }
+    let y = g.create_value(dt, dims);
+    g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(v)], vec![y]));
+    let idx = i64_init(&mut g, "axes", &[-1, 1]);
+    let selected = op(&mut g, "Gather", &[s, idx], DataType::Int64, &[2]);
+    let suffix = op_attrs(
+        &mut g,
+        "Shape",
+        &[x],
+        DataType::Int64,
+        &[2],
+        HashMap::from([("start".into(), Attribute::Int(-2))]),
+    );
+    let size = op(&mut g, "Size", &[idx], DataType::Int64, &[]);
+    let batch = i64_init(&mut g, "batch_axis", &[0]);
+    let dynamic = op(&mut g, "Gather", &[s, batch], DataType::Int64, &[1]);
+    g.set_outputs(vec![y, selected, suffix, size, dynamic]);
+    for _ in 0..2 {
+        run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
+        assert_eq!(g.node(g.value(y).producer().unwrap()).inputs(), [Some(x)]);
+        assert_eq!(g.num_nodes(), 3);
+        for (id, expected) in [
+            (selected, vec![4i64, 3]),
+            (suffix, vec![3, 4]),
+            (size, vec![2]),
+        ] {
+            let Some(WeightRef::Inline(t)) = g.initializer(id) else {
+                panic!("static result missing")
+            };
+            assert_eq!(
+                t.data.as_slice(),
+                expected
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn composed_transposes_keep_output_identity_and_shared_sources() {
+    for (permutation, shared) in [
+        (vec![2, 0, 1], false),
+        (vec![1, 2, 0], false),
+        (vec![2, 0, 1], true),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let dt = DataType::Float32;
+        let x = g.create_value(dt, static_shape([2, 2, 2]));
+        g.add_input(x);
+        let mut v = x;
+        for p in [vec![1, 2, 0], permutation.clone()] {
+            v = op_attrs(
+                &mut g,
+                "Transpose",
+                &[v],
+                dt,
+                &[2, 2, 2],
+                HashMap::from([("perm".into(), Attribute::Ints(p))]),
+            );
+            if shared && g.outputs().is_empty() {
+                g.add_output(v);
+            }
+        }
+        let y = op(&mut g, "Neg", &[v], dt, &[2, 2, 2]);
+        g.add_output(y);
+        run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
+        let left = if shared {
+            2
+        } else {
+            usize::from(permutation[0] == 1)
+        };
+        assert_eq!(count_op(&g, "Transpose"), left);
+        if left == 1 {
+            assert_eq!(
+                g.node(g.value(v).producer().unwrap())
+                    .attr("perm")
+                    .unwrap()
+                    .as_ints(),
+                Some(&[2, 0, 1][..])
+            );
+        }
+        assert_eq!(g.outputs().last(), Some(&y));
+    }
+}

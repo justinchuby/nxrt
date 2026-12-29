@@ -20,12 +20,16 @@ use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 pub struct DeadNodeElimination;
 
 impl DeadNodeElimination {
-    /// Node ids reachable (via producer edges) from the graph outputs.
-    fn live_nodes(graph: &Graph) -> HashSet<NodeId> {
+    /// Follow dataflow and lexical dependencies from a caller-selected
+    /// set of outputs. Comparison graphs may audit each arm independently.
+    pub fn reachable(
+        graph: &Graph,
+        roots: &[ValueId],
+        captures: &std::collections::HashMap<NodeId, Vec<ValueId>>,
+    ) -> HashSet<NodeId> {
         let mut live: HashSet<NodeId> = HashSet::new();
         let mut seen_values: HashSet<ValueId> = HashSet::new();
-        let mut stack: Vec<ValueId> = graph.outputs().to_vec();
-        let captures = graph.captured_inputs_by_node();
+        let mut stack = roots.to_vec();
 
         while let Some(v) = stack.pop() {
             if !seen_values.insert(v) {
@@ -51,7 +55,7 @@ impl OptimizationPass for DeadNodeElimination {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> Result<()> {
-        let live = Self::live_nodes(graph);
+        let live = Self::reachable(graph, graph.outputs(), &graph.captured_inputs_by_node());
         let dead: Vec<NodeId> = graph
             .nodes()
             .keys()

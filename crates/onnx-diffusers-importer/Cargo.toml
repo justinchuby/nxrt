@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+nxrt-optimizer = { workspace = true }
 nxrt-engine.workspace = true
 nxrt-model-io.workspace = true
 nxrt-ep-cpu.workspace = true
