@@ -99,6 +99,36 @@ After building the host JNI library with the smoke commands, run
 Replace `download` with an absolute path to the pinned model to run offline.
 With this variable unset, the model-dependent test is skipped.
 
+## Choose a model source
+
+Every AAR includes `ModelSource`, `StagingPolicy` and `LocalFileSource`.
+Use a `File` directly or provide a fresh stream for each attempt from an asset,
+a document picker or your own storage. The Hub variants also expose a pinned
+`HubArtifact` as a source. Run staging on an I/O worker.
+
+```kotlin
+import ai.nxrt.LocalFileSource
+import ai.nxrt.ModelSource
+import ai.nxrt.StagingPolicy
+import java.io.File
+
+fun stageSelected(source: ModelSource, privateDirectory: File): File =
+    source.stage(privateDirectory, StagingPolicy(maxBytes = 64L * 1024 * 1024))
+
+fun fromDocument(resolver: android.content.ContentResolver, uri: android.net.Uri): ModelSource =
+    LocalFileSource("selection.nxrtpackage") {
+        requireNotNull(resolver.openInputStream(uri)) { "Reopen the document and grant read access." }
+    }
+```
+
+Create a private staging directory per import. Only use `filename` for display.
+Validate the staged file and publish the entire model atomically under
+store-controlled names. Clear abandoned local staging directories. Supply
+`availableBytes` to constrain disk usage and `partials` to retain resumable
+Hub downloads on the same volume. Pass a throwing `checkCancelled` callback
+for cancellation and a `progress` callback for received and expected bytes.
+The expected count may be unknown.
+
 ## Optional public Hub files
 
 Choose `nxrt-hub-release.aar` instead of the core AAR for the same Session API

@@ -136,7 +136,7 @@ class HubGroup private constructor(
 /** One explicit, pinned file. Run network and disk operations on a worker thread.
  * A verified file may still require other assets or unsupported operators.
  */
-class HubArtifact private constructor(val descriptor: String, private val maxBytes: Long, val notice: HubNotice?) {
+class HubArtifact private constructor(val descriptor: String, private val maxBytes: Long, val notice: HubNotice?) : ModelSource {
     constructor(descriptor: String, maxBytes: Long) : this(descriptor, maxBytes, null)
 
     private val json = descriptor.encoded()
@@ -146,6 +146,15 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
     val url = URL(hubNative.url(json, maxBytes).decodeToString())
     val bytes = JSONObject(descriptor).getLong("bytes")
     private val basename = hubNative.basename(json, maxBytes).decodeToString()
+
+    override val filename: String get() = JSONObject(descriptor).getString("filename").substringAfterLast('/')
+
+    override fun stage(directory: File, policy: StagingPolicy, progress: (Long, Long?) -> Unit,
+                       checkCancelled: () -> Unit): File {
+        require(bytes <= policy.maxBytes) { "Pinned file exceeds the model limit. Review the file size." }
+        return downloadWithConnection(directory, policy.partials ?: File(directory, ".transfers"),
+            progress, checkCancelled, policy.availableBytes) { it.openConnection() as HttpsURLConnection }
+    }
 
     companion object {
         internal fun reviewed(data: ByteArray, maxBytes: Long): HubArtifact {
