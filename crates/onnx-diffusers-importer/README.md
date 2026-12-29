@@ -1699,3 +1699,41 @@ cover several classes. A null entry marks an explicit gap and is reported on
 each run. Drift or a missing passing test fails the audit. Review numerical
 assertions and input profiles before updating a registration. Passing the audit
 alone cannot establish coverage of every pipeline, variant or checkpoint.
+
+### Run the inventory with native plugins
+
+Use the same fixture tests and numerical assertions on a machine with a
+trusted Host plugin. Build the Bazel test above first. For example, on Apple
+Silicon, from the repository root:
+
+```sh
+cargo build --release -p nxrt-ep-drift
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+
+route = {
+    "library": "libnxrt_ep_drift.dylib",
+    "provider": "ml_drift",
+    "registration": "ml_drift:metal",
+}
+names = ["unet", "transformer", "clip", "clip2", "t5", "encoder", "vae"]
+Path("target/release/inventory.json").write_text(
+    json.dumps({"components": dict.fromkeys(names, route)})
+)
+PYTHON
+python3 scripts/audit_diffusers_inventory.py \
+  --test-binary bazel-bin/_onnx-diffusers-importer-test \
+  --routes target/release/inventory.json
+```
+
+The audit uses the CLI's trusted component plugin format. Supply only
+named routes. The runner selects the intersection with each fixture's
+workflow, requires a routed denoiser and checks every selected assignment
+against the engine's placement report. Each plugin must accept its entire
+component. Unlisted components run on CPU. The audit fails on an unused
+route, an unexpected provider, a missing placement or a failed test.
+
+This checks small local fixtures without downloading model weights. It
+does not measure throughput or establish full pipeline coverage. Precision
+options apply only to plugin compilation. They do not relax test tolerances.
