@@ -29,18 +29,26 @@ fn plugin() -> Arc<PluginExecutionProvider> {
     )
 }
 fn session(graph: Graph, ep: Arc<PluginExecutionProvider>) -> InferenceSession {
+    let owner: Arc<dyn nxrt_ep_api::ExecutionProvider> = ep;
     let session = InferenceSession::builder()
         .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
-        .execution_provider(ep)
+        .execution_provider(owner.clone())
         .build()
         .unwrap();
-    assert_eq!(
-        session.graph().nodes().len(),
-        1,
-        "whole source control-flow graph must be claimed, not split into CPU branches"
-    );
+    // Routed sessions expose the source graph. Check the executable that
+    // actually owns the control flow for both direct and routed bindings.
+    if let Some(plan) = session.heterogeneous_plan() {
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.partitions.len(), 1);
+        assert!(plan.transfers.is_empty());
+    }
+    let mut regions = session.exec.native_regions();
+    assert_eq!(regions.len(), 1, "MLX must own both control-flow bodies");
+    let region = regions.next().unwrap();
+    assert!(Arc::ptr_eq(region.provider(), &owner));
+    assert_eq!(region.graph().num_nodes(), 1);
     assert!(
-        session
+        region
             .graph()
             .nodes()
             .values()

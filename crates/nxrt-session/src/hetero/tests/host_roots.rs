@@ -1135,6 +1135,37 @@ fn private_if_calls_charge_both_branches_before_querying_an_issuer() {
     let mut peer = grouped_host_compiler(&graph, &[]);
     peer.host_work_failure = Some("never price an over-budget program");
     let peer = Arc::new(peer);
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: peer.clone(),
+    }];
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &nodes, |_| true);
+    for result in [
+        plan_with_host_region_discovery(&graph, &providers, &weights, &limits),
+        plan_with_selected_host_regions(
+            &graph,
+            &providers,
+            vec![(EpId(0), whole)],
+            &weights,
+            None,
+            &limits,
+        ),
+    ] {
+        let error = result.expect_err("private expansion exceeds the caller's budget");
+        assert!(
+            matches!(
+                &error,
+                SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    ..
+                })
+            ),
+            "{error}"
+        );
+    }
     let order = crate::ExecutionProviderOrder::new(peer.clone())
         .then(linked_compile_only_cpu(&weights, Default::default()));
     for control in [

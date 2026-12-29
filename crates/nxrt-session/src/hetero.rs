@@ -129,10 +129,9 @@ use geometry::{
 use host_bindings::{BoundaryPorts, HostBindings};
 pub(crate) use host_completion::validate_host_split_boundary;
 use host_completion::{
-    HostCompletion, require_host_region_compiler, select_closed_host_offers,
+    HostCompletion, HostRegionScope, require_host_region_compiler, select_closed_host_offers,
     selected_host_partitions, source_view_cache, validate_host_completion, validate_region_source,
-    validate_source_for_host_regions, validate_source_for_whole_host_region,
-    visit_pinned_host_cuts,
+    validate_source_for_host_regions, visit_pinned_host_cuts,
 };
 pub(crate) use host_discovery::{
     AutomaticHostCover, HostTerminal, OrderedHostSource, bind_discovered_host_cover,
