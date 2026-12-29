@@ -538,6 +538,18 @@ extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_inspect(JNIEnv *env, jo
     });
 }
 
+extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_region(JNIEnv *env, jobject, jlong ptr, jlong index) {
+    return guarded<jobject>(env, [&] {
+        NxrtExecutionRegion region;
+        check(env, nxrt_session_region(reinterpret_cast<NxrtSession *>(ptr), static_cast<size_t>(index), &region));
+        auto type = required(env->FindClass("ai/nxrt/ExecutionRegion"));
+        auto ctor = required(env->GetMethodID(type, "<init>", "([B[BJJ)V"));
+        return required(env->NewObject(type, ctor, bytes(env, region.provider, region.provider_len),
+            bytes(env, region.device, region.device_len), static_cast<jlong>(region.device_index),
+            static_cast<jlong>(region.source_nodes)));
+    });
+}
+
 extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_Native_placement(JNIEnv *env, jobject, jlong ptr) {
     return guarded<jobject>(env, [&] {
         NxrtSessionPlacement p;

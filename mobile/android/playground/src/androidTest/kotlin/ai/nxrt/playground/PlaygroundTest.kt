@@ -212,6 +212,7 @@ class PlaygroundTest {
         ui.waitUntil(10000) {
             ui.onAllNodesWithText("Y · [1] · 4 bytes\n2.0", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
+        ui.onNodeWithText("Provider · ", substring = true).assertExists()
         ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
         waitForText("Add bundled .nxrtpackage")
     }

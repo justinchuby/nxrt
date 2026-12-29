@@ -364,6 +364,7 @@ extension PlaygroundUITests {
     app.buttons["Run locally"].tap()
     let result = app.staticTexts["modelResult"]
     XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertTrue(result.label.contains("Provider · "))
     XCTAssertTrue(result.label.contains("Y · [1] · 4 bytes\n2.0"))
     app.swipeDown()
     app.buttons["Delete from Models"].tap()

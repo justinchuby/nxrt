@@ -49,6 +49,11 @@ fun smoke(path: String) {
     Session.open(path, placement = PlacementPolicy.Require(ExecutionDevice.CPU)).use {
         val plan = it.placement()
         check(plan.device == "cpu" && !plan.mixed && plan.fallbackReason == null)
+        val region = it.executionRegion(0)
+        check(region.provider.isNotBlank() && region.device == "cpu" && region.deviceIndex == 0L)
+        check(region.sourceNodes == plan.regions?.let { 1L })
+        failure<IllegalArgumentException>("nonnegative") { it.executionRegion(-1) }
+        failure<NxrtException>("region index") { it.executionRegion(1) }
     }
     Session.open(path, diagnostics = true, placement = prefer).use {
         val plan = it.placement()
@@ -109,6 +114,7 @@ fun smoke(path: String) {
     failure<IllegalStateException>("closed") { session.run(feeds, fetches) }
     failure<IllegalStateException>("closed") { session.signature() }
     failure<IllegalStateException>("closed") { session.placement() }
+    failure<IllegalStateException>("closed") { session.executionRegion(0) }
     check(signature.inputs.single().name == "X" && signature.inputs.single().shape == listOf(1L, 4L))
     check(signature.outputs.single().name == "Y" && signature.outputs.single().dtype == 1)
     check(result.shape.contentEquals(input.shape))

@@ -149,7 +149,7 @@ use host_offers::{
 };
 pub use host_offers::{HostRegionOffer, HostRegionOffers, SelectedHostCover};
 use host_search::visit_disjoint_covers;
-pub use lane::SessionExecutionLane;
+pub use lane::{ExecutionRegion, SessionExecutionLane};
 use lifetimes::{
     plan_device_submissions, plan_fixed_spans, plan_outputs, plan_releases,
     public_output_host_mirrors,

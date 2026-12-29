@@ -64,6 +64,16 @@ int main(int argc, char **argv) {
     nxrt_release_status(status);
 
     TRY(nxrt_create_session(argv[1], &session));
+    NxrtSessionPlacement plan;
+    NxrtExecutionRegion region;
+    TRY(nxrt_session_placement(session, &plan));
+    TRY(nxrt_session_region(session, 0, &region));
+    if (!region.provider_len || region.device_len != 3 || memcmp(region.device, "cpu", 3) ||
+        region.device_index != 0 || region.source_nodes != (plan.regions < 0 ? -1 : 1)) goto cleanup;
+    status = nxrt_session_region(session, 1, &region);
+    if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;
+    nxrt_release_status(status);
+    status = NULL;
     NxrtSessionDiagnostics stats;
     status = nxrt_session_diagnostics(session, &stats);
     if (nxrt_get_error_code(status) != NXRT_INVALID_ARGUMENT) goto cleanup;

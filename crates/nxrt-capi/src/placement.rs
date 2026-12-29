@@ -6,12 +6,14 @@ use std::ffi::{CStr, c_char};
 
 pub(super) struct Placement {
     pub route: DevicePlacement,
+    region_device: std::borrow::Cow<'static, str>,
     pub(super) name: std::borrow::Cow<'static, str>,
 }
 
 impl Placement {
     pub(super) fn new(route: DevicePlacement) -> Self {
         Self {
+            region_device: Default::default(),
             name: route.primary.device_type.trace_name(),
             route,
         }
@@ -113,6 +115,62 @@ pub unsafe extern "C" fn nxrt_session_placement(
                 transfers: count(route.transfers),
                 fallback_reason: reason.as_ptr(),
                 fallback_reason_len: reason.len(),
+            });
+        }
+        Ok(())
+    })
+}
+
+/// One provider assignment. Copy borrowed UTF-8 names before the next
+/// session operation. A plugin may dispatch internally to another device.
+#[repr(C)]
+pub struct NxrtExecutionRegion {
+    pub provider: *const u8,
+    pub provider_len: usize,
+    pub device: *const u8,
+    pub device_len: usize,
+    pub device_index: u32,
+    /// Number of nodes before provider rewrites, or -1 without a source cover.
+    pub source_nodes: i64,
+}
+
+/// Read prepared assignments in execution order. Use the regions count from
+/// nxrt_session_placement. If it is -1, read index zero for the standalone
+/// executor. A count of zero means there are no assignments.
+///
+/// # Safety
+/// Supply an exclusive live owner-thread session and a separate writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_session_region(
+    session: *mut OrtSession,
+    index: usize,
+    out: *mut NxrtExecutionRegion,
+) -> *mut OrtStatus {
+    guard(|| {
+        let invalid = |s: &str| (OrtErrorCode::InvalidArgument, s.to_owned());
+        // SAFETY: caller supplies an exclusive session and disjoint writable output.
+        let session = unsafe { session.as_mut() }.ok_or_else(|| invalid("open a session first"))?;
+        if out.is_null() {
+            return Err(invalid("provide a region output"));
+        }
+        let region = session
+            .inner
+            .execution_region(index)
+            .ok_or_else(|| invalid("region index outside the prepared execution plan"))?;
+        session.placement.region_device = region.device.device_type.trace_name();
+        let name = &session.placement.region_device;
+        // SAFETY: output is writable and disjoint. Both names remain backed by the session.
+        unsafe {
+            out.write(NxrtExecutionRegion {
+                provider: region.provider.as_ptr(),
+                provider_len: region.provider.len(),
+                device: name.as_ptr(),
+                device_len: name.len(),
+                device_index: region.device.index,
+                source_nodes: region
+                    .source_nodes
+                    .and_then(|n| i64::try_from(n).ok())
+                    .unwrap_or(-1),
             });
         }
         Ok(())

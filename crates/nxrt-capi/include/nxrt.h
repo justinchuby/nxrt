@@ -182,6 +182,22 @@ typedef struct NxrtSessionPlacement {
   size_t fallback_reason_len;
 } NxrtSessionPlacement;
 
+/*
+ One provider assignment. Copy borrowed UTF-8 names before the next
+ session operation. A plugin may dispatch internally to another device.
+ */
+typedef struct NxrtExecutionRegion {
+  const uint8_t *provider;
+  size_t provider_len;
+  const uint8_t *device;
+  size_t device_len;
+  uint32_t device_index;
+  /*
+   Number of nodes before provider rewrites, or -1 without a source cover.
+   */
+  int64_t source_nodes;
+} NxrtExecutionRegion;
+
 typedef struct NxrtOwnerInput {
   const char *name;
   const struct NxrtStateOwner *owner;
@@ -556,6 +572,18 @@ struct NxrtStatus *nxrt_set_session_device(struct NxrtSessionOptions *options,
  */
 struct NxrtStatus *nxrt_session_placement(const struct NxrtSession *session,
                                           struct NxrtSessionPlacement *out);
+
+/*
+ Read prepared assignments in execution order. Use the regions count from
+ nxrt_session_placement. If it is -1, read index zero for the standalone
+ executor. A count of zero means there are no assignments.
+
+ # Safety
+ Supply an exclusive live owner-thread session and a separate writable output.
+ */
+struct NxrtStatus *nxrt_session_region(struct NxrtSession *session,
+                                       size_t index,
+                                       struct NxrtExecutionRegion *out);
 
 /*
  Return the number of session ports. Pass output=0 for inputs or 1 for outputs.

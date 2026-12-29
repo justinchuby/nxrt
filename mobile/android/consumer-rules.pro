@@ -15,6 +15,7 @@
 -keep class ai.nxrt.ModelDeclaration {
     <init>(long, long, long, ai.nxrt.ModelPort[], ai.nxrt.ModelPort[]);
 }
+-keep class ai.nxrt.ExecutionRegion { <init>(byte[], byte[], long, long); }
 -keep class ai.nxrt.SessionPlacement {
     <init>(byte[], long, boolean, long, long, byte[]);
 }

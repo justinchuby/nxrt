@@ -9,6 +9,8 @@ precondition(Session.runtimeVersion == arguments[1], "Wrapper and native SDK ver
 let file = URL(fileURLWithPath: arguments[2])
 let host = try HostAdmission(limit: 1)
 let model = try await Session.load(file, diagnostics: true, admission: host)
+let assignment = try await model.executionRegion(at: 0)
+precondition(!assignment.provider.isEmpty && assignment.device == "cpu")
 let signature = try await model.signature()
 precondition(signature.inputs.map(\.name) == ["X"])
 precondition(signature.outputs.map(\.name) == ["Y"])

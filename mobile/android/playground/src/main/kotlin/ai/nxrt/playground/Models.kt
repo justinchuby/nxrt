@@ -448,7 +448,17 @@ internal fun Models(lifecycle: Lifecycle) {
                 ensureActive()
                 val plan = session.placement()
                 val route = if (plan.mixed) "Mixed devices" else "Device · ${plan.device}:${plan.deviceIndex}"
-                val detail = plan.fallbackReason?.let { "\nCPU fallback · $it" }.orEmpty()
+                val detail = buildString {
+                    val assignments = plan.regions ?: 1L
+                    for (i in 0L until minOf(assignments, 8L)) {
+                        val region = session.executionRegion(i)
+                        append("\nProvider · ${region.provider} · ${region.device}:${region.deviceIndex}")
+                        region.sourceNodes?.let { append(" · $it source nodes") }
+                    }
+                    if (assignments > 8) append("\n${assignments - 8} more regions")
+                    plan.transfers?.let { append("\nPlanned transfers · $it") }
+                    plan.fallbackReason?.let { append("\nCPU fallback · $it") }
+                }
                 val signature = source.usingDefaults(session.signature())
                 val tensors = feeds(signature, inputs, axis)
                 val names = signature.outputs.map { it.name }
