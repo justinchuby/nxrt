@@ -497,6 +497,9 @@ in the deployment and authorize every slot group in the package. Migration
 uses a bounded Host buffer by default. Explicit Disk storage requires
 a spill budget. Select `SessionTransferStorage::SharedSlots` to retain the
 immutable slot frame across sibling workers without copying KV payloads.
+`SessionTransferStorage::MigratableSlots` also permits exact import after
+an in-process reload under the same memory authority. The pin keeps the
+original allocations live even while parked.
 Save a
 [workflow recovery point](../NATIVE_SESSION_STATE.md#serving-worker-recovery)
 after each committed turn you need to protect. With a current point,

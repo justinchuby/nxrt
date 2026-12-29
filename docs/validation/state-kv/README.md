@@ -465,6 +465,13 @@ workflow case truncates a Disk checkpoint and then loses the reply while
 restoring a valid one. Verify exclusive publication, release the Disk
 grant and match the second turn of an uninterrupted session.
 
+The pinned package test parks 80 logical slot bytes without encoding the
+pages. Reject a foreign memory authority and a same-shaped program with
+a changed input. Resume after reloading the original archive. Fail its
+only worker, recover with the same pin on a third load and compare the
+next turn to uninterrupted execution. Exercise peer fork, move, damaged
+envelope and worker failure with both pin policies.
+
 For both execution paths, block the source thread after checkpointing.
 A live move using that point must publish while a second export would
 still be blocked. Drop the caller, allow the source to retire and fail the

@@ -671,7 +671,7 @@ the retained checkpoint and the destination's private restore. The byte
 limit covers encoded data, excluding filesystem overhead, allocator
 metadata and codec workspace.
 
-For a managed package with multiple workers, select
+For a managed package, select
 `limits.storage = SessionTransferStorage::SharedSlots` to pin the immutable
 slot frame. The Host envelope encodes the checked inventory, tensor carries,
 effects, output cursors and generation accounting. No slot payload is
@@ -681,11 +681,32 @@ count the same shared pages across points. Physical capacity stays charged
 under the original grants until the last reference drops. Allow headroom
 for divergence and release obsolete points.
 
-Only siblings built by the same `ManagedWorkerFactory` can reuse the pins.
-A peer fork, live move or recovery after worker exit uses the existing lease
-and revision checks. A new factory cannot use the pins even if it loads
-identical artifacts. Parking refuses shared points before detachment.
-Capture a Host or Disk point for planned eviction or last-worker recovery.
+A standalone worker owns a private domain. Workers built by the same
+`ManagedWorkerFactory` share one. `SharedSlots` requires the original
+domain. It refuses parking and cannot follow a reload.
+
+Select `SessionTransferStorage::MigratableSlots` to also authorize
+lossless copies into new owners within the same process and funding
+domain. Both pinned modes reuse the immutable frame among siblings.
+Neither mode serializes slot payloads at capture.
+
+```text
+                       same domain → share immutable slots
+committed frame + envelope
+                       new domain  → verify identity and checksum
+                                   → plan every exact import
+                                   → stage private slots and restore maps
+                                   → publish under the current lease
+```
+
+A migratable point can park or recover after the last worker fails and
+exits. The original pin remains charged across reloads. Budget for both
+the pin and destination storage, plus conversion workspace. Each restore
+outside the original domain copies the pinned payload again, up to
+`pinned_slot_bytes()` of logical data. Capture a new point on the new
+owner and release obsolete handles to end that overlap. Use Host or Disk
+if you need to release the original pages while parked. Neither pinned
+mode provides durability across process exit.
 
 The lower-level `Engine::write_native_session_checkpoint` and
 `Engine::write_workflow_session_checkpoint` APIs take a writer factory.

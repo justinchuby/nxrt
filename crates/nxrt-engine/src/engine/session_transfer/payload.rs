@@ -17,6 +17,10 @@ pub enum SessionTransferStorage {
     /// remaining workflow state and checked inventory occupy a Host buffer.
     /// The workflow byte limit covers encoded and pinned logical bytes.
     SharedSlots,
+    /// Pin the same immutable frame. Also authorize exact copies of the
+    /// pinned payload into new owners after a compatible in-process reload.
+    /// The original grants remain live until the last pin drops.
+    MigratableSlots,
 }
 
 enum Backing {
@@ -38,7 +42,9 @@ impl CheckpointPayload {
         bytes: u64,
     ) -> anyhow::Result<Self> {
         let (backing, admission) = match storage {
-            SessionTransferStorage::Host | SessionTransferStorage::SharedSlots => {
+            SessionTransferStorage::Host
+            | SessionTransferStorage::SharedSlots
+            | SessionTransferStorage::MigratableSlots => {
                 let len = usize::try_from(bytes)
                     .context("checkpoint exceeds Host address space, choose Disk storage")?;
                 let admission = scope.reserve_external(bytes, ProcessorAllocationRole::SemanticState)

@@ -251,3 +251,126 @@ async fn workflow_reload_keeps_the_failed_binding_leased_after_disconnect() -> a
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pinned_history_survives_parking_and_last_worker_failure() -> anyhow::Result<()> {
+    use nxrt_engine::test_support::workflow_package::{fixture, pack, save};
+    use std::fs;
+    let source = tempfile::tempdir()?;
+    let mut metadata = fixture(source.path())?;
+    metadata["pipeline"]["workflow"]["slot_groups"]["history"]["checkpoint"] =
+        serde_json::json!({"adapter":"pkg.nxrt.state.slots","version":"1"});
+    save(source.path(), &metadata)?;
+    let files = tempfile::tempdir()?;
+    let archive = files.path().join("model.nxrtpackage");
+    let original = files.path().join("original.nxrtpackage");
+    let changed = files.path().join("changed.nxrtpackage");
+    pack(source.path(), &archive)?;
+    metadata["pipeline"]["workflow"]["inputs"]["query"]["default"] = serde_json::json!([1., 0.]);
+    save(source.path(), &metadata)?;
+    pack(source.path(), &changed)?;
+    source.close()?;
+
+    let settings = || {
+        let mut config = crate::RuntimeConfig::default();
+        config.engine_config.native_state_files = nxrt_engine::NativeStateFilePolicy::Required;
+        config.engine_config.managed_kv = nxrt_engine::managed::ManagedKvStorage::Paged;
+        config.engine_config.page_size = 2;
+        config
+    };
+    let runtime = crate::Runtime::load_with_config(&archive, Some("workflow".into()), settings())?;
+    let sessions = &runtime.sessions;
+    let models = &runtime.registry;
+    let worker = WorkerId::PRIMARY;
+    let first = models.load("workflow").await?;
+    let driver = &first.engine;
+    let registered = driver
+        .register_session(sessions, "agent".into(), Some(worker), None)
+        .await?;
+    assert!(registered.evicted.is_none());
+    let prompt = || vec![1, 2, 3];
+    let one = session_turn(driver, sessions, "agent", prompt()).await?;
+    let capture = |storage| {
+        driver.checkpoint_session(
+            sessions.clone(),
+            "agent".into(),
+            SessionTransferLimits {
+                storage,
+                ..Default::default()
+            },
+        )
+    };
+    let point = capture(SessionTransferStorage::MigratableSlots).await?;
+    let strict = capture(SessionTransferStorage::SharedSlots).await?;
+    assert_eq!(point.storage(), SessionTransferStorage::MigratableSlots);
+    assert_eq!(point.pinned_slot_bytes(), 80);
+    assert_eq!(point.retained_bytes(), strict.retained_bytes());
+    assert!(driver.park_checkpoint(&strict).await.is_err());
+    drop(strict);
+    driver.park_checkpoint(&point).await?;
+    drop(first);
+    models.unload("workflow")?;
+
+    // Same artifacts and model key but a different process memory authority.
+    let foreign = crate::Runtime::load_with_config(&archive, Some("workflow".into()), settings())?;
+    let other = foreign.registry.load("workflow").await?;
+    let error = other
+        .engine
+        .resume_checkpoint(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("memory authority"), "{error:#}");
+    drop((other, foreign));
+
+    // Same authority and schema but a different program.
+    fs::rename(&archive, &original)?;
+    fs::rename(&changed, &archive)?;
+    let wrong = models.load("workflow").await?;
+    let error = wrong
+        .engine
+        .resume_checkpoint(&point, worker)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("identity"), "{error:#}");
+    assert!(point.is_parked()?);
+    assert!(sessions.inspect_placement("agent")?.is_none());
+    assert_eq!(wrong.engine.worker_statuses()[0].worker.live_sessions, 0);
+    drop(wrong);
+    models.unload("workflow")?;
+
+    fs::rename(&archive, &changed)?;
+    fs::rename(&original, &archive)?;
+    let second = models.load("workflow").await?;
+    let moved = second.engine.resume_checkpoint(&point, worker).await?;
+    assert_eq!(second.engine.session_token_count(moved).await?, one.len());
+    assert!(!point.is_parked()?);
+    fail_owner(&second.engine, worker).await?;
+    drop(second);
+    models.unload("workflow")?;
+    let third = models.load("workflow").await?;
+    let driver = &third.engine;
+    let restored = driver.recover_session(&point, worker).await?;
+    assert_ne!(moved.instance(), restored.instance());
+    assert_eq!(driver.session_token_count(restored).await?, one.len());
+    let registered = driver
+        .register_session(sessions, "control".into(), Some(worker), None)
+        .await?;
+    assert!(registered.evicted.is_none());
+    assert_eq!(
+        session_turn(driver, sessions, "control", prompt()).await?,
+        one
+    );
+    let expected = session_turn(driver, sessions, "control", prompt()).await?;
+    assert_ne!(expected, one);
+    assert_eq!(
+        session_turn(driver, sessions, "agent", prompt()).await?,
+        expected
+    );
+    assert!(!point.0.owner()?.is_current());
+    drop(point);
+    for id in ["agent", "control"] {
+        driver.close_session(sessions.take_for_close(id)?).await?;
+    }
+    assert_eq!(sessions.leases().held(), 0);
+    Ok(())
+}

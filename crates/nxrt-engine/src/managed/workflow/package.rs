@@ -344,7 +344,7 @@ impl ManagedWorkerFactory {
         program.into_generation_engine(
             &self.config,
             self.governor.clone(),
-            Some(self.peer_domain.clone()),
+            self.peer_domain.clone(),
         )
     }
 }
@@ -584,7 +584,7 @@ impl PreparedWorkflowPackage {
         )?
         .pop()
         .expect("one bound workflow");
-        program.into_generation_engine(&self.config, Arc::new(governor), None)
+        program.into_generation_engine(&self.config, Arc::new(governor), Arc::new(()))
     }
 }
 
@@ -593,7 +593,7 @@ impl ManagedWorkflow {
         self,
         config: &crate::EngineConfig,
         governor: Arc<crate::EngineResourceGovernor>,
-        peer_domain: Option<Arc<()>>,
+        peer_domain: Arc<()>,
     ) -> Result<crate::Engine> {
         // KV storage enforces its own capacity for every graph invocation.
         // Only an explicit generation ceiling requires a host selection clock.
