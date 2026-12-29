@@ -242,10 +242,16 @@ impl OpBuilder<'_> {
         let mask = scalar(self, u32::MAX.into())?;
         let lo = low(self, seed, &mask)?;
         let hi = high(self, seed, &shift)?;
-        let zero = scalar(self, 0)?;
-        words(
-            self,
-            &[zero.clone(), zero.clone(), zero.clone(), zero, lo, hi],
+        let prefix = self.constant(&TensorData::from_raw(
+            DataType::Uint32,
+            vec![4],
+            vec![0; 16],
+        ))?;
+        let key = words(self, &[lo, hi])?;
+        self.onnx(
+            "Concat",
+            &[(&prefix).into(), (&key).into()],
+            &[("axis", Attribute::Int(0))],
         )
     }
 
@@ -261,19 +267,46 @@ impl OpBuilder<'_> {
         self.draw_fixed(input, DrawShape::new(shape)?, distribution)
     }
 
+    /// Sample a terminal tensor from an explicit stream. This does not
+    /// advance the input. Use philox_draw when a later draw needs its successor.
+    pub fn philox_samples(
+        &mut self,
+        input: &Value,
+        shape: &[usize],
+        distribution: RngDistribution,
+    ) -> Result<Value> {
+        self.check_stream(input)?;
+        Ok(self
+            .fixed_samples(input, DrawShape::new(shape)?, distribution, false)?
+            .0)
+    }
+
     fn draw_fixed(
+        &mut self,
+        input: &Value,
+        shape: DrawShape<'_>,
+        distribution: RngDistribution,
+    ) -> Result<(Value, Value)> {
+        let (samples, next) = self.fixed_samples(input, shape, distribution, true)?;
+        Ok((samples, next.expect("requested Philox successor")))
+    }
+
+    fn fixed_samples(
         &mut self,
         input: &Value,
         DrawShape { shape, dims, n }: DrawShape<'_>,
         distribution: RngDistribution,
-    ) -> Result<(Value, Value)> {
+        successor: bool,
+    ) -> Result<(Value, Option<Value>)> {
         if n == 0 {
             let dtype = match distribution {
                 RngDistribution::Raw => DataType::Uint32,
                 _ => DataType::Float32,
             };
             let empty = self.constant(&TensorData::from_raw(dtype, shape.to_vec(), Vec::new()))?;
-            let next = self.unary("Identity", input)?;
+            let next = successor
+                .then(|| self.unary("Identity", input))
+                .transpose()?;
             return Ok((empty, next));
         }
         let blocks = (n + 3) / 4;
@@ -281,6 +314,7 @@ impl OpBuilder<'_> {
             input,
             (blocks > 1).then_some(Input::I64(blocks)),
             distribution,
+            successor,
         )?;
         if n % 4 != 0 {
             samples = self.onnx(
@@ -325,17 +359,31 @@ impl OpBuilder<'_> {
     ) -> Result<(Value, Value)> {
         let shape = self.shape(like)?;
         let size = self.unary("Size", like)?;
-        self.philox_draw_sized(input, &shape, &size, distribution)
+        let (samples, next) = self.sized_samples(input, &shape, &size, distribution, true)?;
+        Ok((samples, next.expect("requested Philox successor")))
     }
 
     /// Use an already validated shape and element count without materializing a template.
-    pub(crate) fn philox_draw_sized(
+    pub(crate) fn philox_samples_sized(
         &mut self,
         input: &Value,
         shape: &Value,
         size: &Value,
         distribution: RngDistribution,
-    ) -> Result<(Value, Value)> {
+    ) -> Result<Value> {
+        Ok(self
+            .sized_samples(input, shape, size, distribution, false)?
+            .0)
+    }
+
+    fn sized_samples(
+        &mut self,
+        input: &Value,
+        shape: &Value,
+        size: &Value,
+        distribution: RngDistribution,
+        successor: bool,
+    ) -> Result<(Value, Option<Value>)> {
         self.check_stream(input)?;
         // Keep ceil(n/4) exact for the full INT64 Size range without n+3.
         let inputs = [size.into(), Input::I64(4)];
@@ -343,7 +391,8 @@ impl OpBuilder<'_> {
         let lanes = self.onnx("Mod", &inputs, &[])?;
         let tail = self.onnx("Min", &[(&lanes).into(), Input::I64(1)], &[])?;
         let blocks = self.add(&full, &tail)?;
-        let (samples, next) = self.philox(input, Some((&blocks).into()), distribution)?;
+        let (samples, next) =
+            self.philox(input, Some((&blocks).into()), distribution, successor)?;
         let end = self.onnx("Unsqueeze", &[size.into(), Input::Ints(&[0])], &[])?;
         let live = self.onnx(
             "Slice",
@@ -365,7 +414,8 @@ impl OpBuilder<'_> {
         input: &Value,
         blocks: Option<Input<'_>>,
         distribution: RngDistribution,
-    ) -> Result<(Value, Value)> {
+        successor: bool,
+    ) -> Result<(Value, Option<Value>)> {
         let mut read = |i| {
             let word = self.onnx("Gather", &[input.into(), Input::I64(i)], &[])?;
             self.cast(&word, DataType::Uint64)
@@ -374,31 +424,37 @@ impl OpBuilder<'_> {
         let mut keys = [read(4)?, read(5)?];
         let mask = scalar(self, u32::MAX.into())?;
         let shift = scalar(self, 32)?;
-        let count = match blocks {
-            Some(limit) => self.onnx(
-                "Cast",
-                &[limit],
-                &[("to", Attribute::Int(DataType::Uint64.to_onnx().into()))],
-            )?,
-            None => scalar(self, 1)?,
+        // Derive a published successor from the scalar starting counter,
+        // before the lanes are expanded to independent block offsets.
+        let next = if successor {
+            let count = match blocks {
+                Some(limit) => self.onnx(
+                    "Cast",
+                    &[limit],
+                    &[("to", Attribute::Int(DataType::Uint64.to_onnx().into()))],
+                )?,
+                None => scalar(self, 1)?,
+            };
+            let [next_low, next_high] = advance(self, &counter, &count, &mask, &shift)?;
+            Some(words(
+                self,
+                &[
+                    next_low,
+                    next_high,
+                    counter[2].clone(),
+                    counter[3].clone(),
+                    keys[0].clone(),
+                    keys[1].clone(),
+                ],
+            )?)
+        } else {
+            None
         };
-        let [next_low, next_high] = advance(self, &counter, &count, &mask, &shift)?;
         if let Some(limit) = blocks {
             let offsets = self.onnx("Range", &[Input::I64(0), limit, Input::I64(1)], &[])?;
             let offsets = self.cast(&offsets, DataType::Uint64)?;
             [counter[0], counter[1]] = advance(self, &counter, &offsets, &mask, &shift)?;
         }
-        let next = words(
-            self,
-            &[
-                next_low,
-                next_high,
-                counter[2].clone(),
-                counter[3].clone(),
-                keys[0].clone(),
-                keys[1].clone(),
-            ],
-        )?;
         let multipliers = [scalar(self, 0xd251_1f53)?, scalar(self, 0xcd9e_8d57)?];
         let weyl = [scalar(self, 0x9e37_79b9)?, scalar(self, 0xbb67_ae85)?];
         // Widen each 32x32 product so every ONNX integer operation is exact.
