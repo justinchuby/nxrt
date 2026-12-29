@@ -186,6 +186,27 @@ class PlaygroundTest {
         waitForText(download)
     }
 
+    @Test fun multilingualCaptions() {
+        openEmptyCatalog("Download Starling")
+        ui.onNodeWithText("Download Starling").assertIsNotEnabled()
+        tap("Model limit · 64 MiB")
+        ui.onNodeWithText("1024 MiB").performClick()
+        tap("Download Starling")
+        waitForText("Stream three languages", 300000)
+        tap("Stream three languages")
+        waitForText("研究", 90000, substring = true)
+        ui.onNodeWithText("Finish captions").assertExists()
+        waitForText("Captions complete", 150000)
+        ui.onNode(hasText("研究", substring = true) and hasText("LIGHT", substring = true) and
+            hasText("看板", substring = true)).assertExists()
+        tap("Stream three languages")
+        waitForText("Finish captions", 90000)
+        tap("Finish captions")
+        waitForText("Stream three languages", 30000)
+        ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
+        removeExample("Download Starling")
+    }
+
     @Test fun synthesis() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

@@ -7,6 +7,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechStreamTest {
+    @Test fun continuousWindowsRetainLookaheadAcrossArbitraryBlocks() = runBlocking {
+        val windows = CaptionWindows()
+        var step = 0
+        var sample = 0
+        repeat(1200) {
+            windows.push(FloatArray(317) { (sample++).toFloat() }) { block ->
+                assertEquals(7440, block.size)
+                for (i in block.indices) {
+                    val index = step * 5120 + i - 120
+                    assertEquals((if (index < 0) -index - 1 else index).toFloat(), block[i], 0f)
+                }
+                step++
+            }
+        }
+        assertEquals(1 + (sample + 120 - 7440) / 5120, step)
+    }
+
     @Test fun synthesis() {
         val vocab = mapOf('k' to 0L, 'a' to 26L, ' ' to 19L)
         assertArrayEquals(longArrayOf(0, 0, 0, 19, 0, 26, 0), voiceIds(" K, a!", vocab::getValue))

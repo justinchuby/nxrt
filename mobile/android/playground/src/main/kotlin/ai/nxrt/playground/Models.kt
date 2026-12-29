@@ -418,6 +418,10 @@ internal fun Models(lifecycle: Lifecycle) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
+    val starling = remember {
+        val descriptor = context.assets.open("starling.json").bufferedReader().use { it.readText() }
+        HubSelection.restore(descriptor, Downloads.ceiling)
+    }
     val voice = remember { Synthesis(context) }
     val decision = remember { Decision(context) }
     val stories = remember { Stories(context) }
@@ -758,6 +762,10 @@ internal fun Models(lifecycle: Lifecycle) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
+            if (slot.source == starling.files.first().url.toString()) {
+                if (modelLimit < starling.bytes) Text("Choose 1024 MiB or higher to run Starling.")
+                else key(slot.root) { StarlingLab(starling, slot.root, lifecycle, idle) { useModel(slot, it) } }
+            }
             if (slot.source == voice.model.url.toString()) {
                 if (modelLimit < voice.model.bytes) {
                     Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
@@ -1017,6 +1025,15 @@ internal fun Models(lifecycle: Lifecycle) {
             Button({
                 start { refresh(library.install(stories.model, null, companions = listOf(stories.tokenizer))) }
             }, enabled = idle) { Text("Download TinyStories") }
+            Text("Continuous multilingual captions", style = MaterialTheme.typography.titleMedium)
+            Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
+            TextButton({ links.openUri("https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10") }) {
+                Text("Review Starling model and samples")
+            }
+            if (modelLimit < starling.bytes) Text("Choose 1024 MiB or higher under Model limit.")
+            Button({
+                start { refresh(library.install(starling.files.first(), null, companions = starling.files.drop(1), budget = modelLimit)) }
+            }, enabled = idle && modelLimit >= starling.bytes) { Text("Download Starling") }
             Text("Text to speech · English", style = MaterialTheme.typography.titleMedium)
             Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
             TextButton({ links.openUri("https://huggingface.co/facebook/mms-tts-eng") }) {

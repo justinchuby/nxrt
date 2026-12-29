@@ -66,7 +66,7 @@ actor Downloads {
     guard size.isRegularFile == true, size.isSymbolicLink != true, (size.fileSize ?? Int.max) <= 96 * 1024
     else { throw CocoaError(.fileReadCorruptFile) }
     let data = try JSONDecoder().decode([Data].self, from: Data(contentsOf: url))
-    guard (1...2).contains(data.count) else { throw CocoaError(.fileReadCorruptFile) }
+    guard (1...64).contains(data.count) else { throw CocoaError(.fileReadCorruptFile) }
     let files = try data.map { try HubArtifact(descriptor: $0, maxBytes: Self.ceiling) }
     try Self.check(files, budget: Self.ceiling)
     guard stage(files[0]).lastPathComponent == root.lastPathComponent else { throw CocoaError(.fileReadCorruptFile) }
@@ -96,7 +96,6 @@ actor Downloads {
     let root = stage(pin)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let files = [pin] + companions
-    guard files.count <= 2 else { throw LabError("Choose a model and at most one companion.") }
     try Self.check(files, budget: budget)
     let selection = try HubSelection(pin, companions: companions, maxBytes: budget)
     let key = root.lastPathComponent

@@ -497,8 +497,8 @@ struct Models: View {
           HStack {
             switch speechControl {
             case .preparing: Text("Preparing audio…")
-            case .active(let finish):
-              Button("Finish utterance") {
+            case .active(let label, let finish):
+              Button(label) {
                 self.speechControl = .finishing
                 finish()
               }.buttonStyle(.borderedProminent)
@@ -776,6 +776,18 @@ struct Models: View {
         }
       }
     }
+    if let starling = StarlingLab.pins {
+      Section("Continuous multilingual captions") {
+        Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
+        Link("Review Starling model and samples", destination: URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")!)
+        if modelLimit < starling.bytes {
+          Text("Choose 1024 MiB or higher under Model limit.").font(.footnote)
+        }
+        Button("Download Starling") {
+          start { try await download(starling.files[0], companions: Array(starling.files.dropFirst())) }
+        }.disabled(modelLimit < starling.bytes)
+      }
+    }
     if let voice = Synthesis.pins {
       Section("Text to speech · English") {
         Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
@@ -940,6 +952,14 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
+    if let starling = StarlingLab.pins, entry.source == starling.files[0].url {
+      if modelLimit < starling.bytes {
+        Text("Choose 1024 MiB or higher to run Starling.")
+      } else {
+        StarlingLab(selection: starling, root: entry.id, admission: admission,
+                    start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
+      }
+    }
     if let voice = Synthesis.pins, entry.source == voice.model.url {
       if modelLimit < voice.model.bytes {
         Text("Choose 256 MiB or higher under Model limit to load the installed voice.")

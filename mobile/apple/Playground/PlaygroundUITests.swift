@@ -806,8 +806,26 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testMultilingualCaptions() throws {
+    try catalogExample("Download Starling", ready: "Stream three languages", deleteBelow: true, limit: 1024) { app, tap in
+      try tap("Stream three languages", false)
+      let captions = app.staticTexts["captions"]
+      let partial = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "研究"), object: captions)
+      XCTAssertEqual(XCTWaiter.wait(for: [partial], timeout: 90), .completed)
+      XCTAssertTrue(app.buttons["Finish captions"].exists)
+      XCTAssertTrue(app.staticTexts["Captions complete"].waitForExistence(timeout: 150))
+      for phrase in ["研究", "LIGHT", "看板"] { XCTAssertTrue(captions.label.contains(phrase), captions.label) }
+      try tap("Stream three languages", false)
+      XCTAssertTrue(app.buttons["Finish captions"].waitForExistence(timeout: 90))
+      app.buttons["Finish captions"].tap()
+      XCTAssertTrue(app.buttons["Finish captions"].waitForNonExistence(timeout: 30))
+      XCTAssertTrue(app.staticTexts["No speech detected"].waitForExistence(timeout: 30))
+    }
+  }
+
+  @MainActor
   func testSynthesis() throws {
-    try catalogExample("Download MMS voice", ready: "Synthesize speech", deleteBelow: true, large: true) { app, tap in
+    try catalogExample("Download MMS voice", ready: "Synthesize speech", deleteBelow: true, limit: 256) { app, tap in
       try tap("Synthesize speech", false)
       let summary = app.staticTexts["speechReady"]
       XCTAssertTrue(summary.waitForExistence(timeout: 60), app.debugDescription)
@@ -887,14 +905,14 @@ extension PlaygroundUITests {
   }
 
   @MainActor
-  private func catalogExample(_ download: String, ready: String = "Inspect model", deleteBelow: Bool = false, large: Bool = false,
+  private func catalogExample(_ download: String, ready: String = "Inspect model", deleteBelow: Bool = false, limit: Int? = nil,
                               check: (XCUIApplication, (String, Bool) throws -> Void) throws -> Void) throws {
     let app = XCUIApplication()
     app.launch()
     app.tabBars.buttons["Models"].tap()
     func tap(_ label: String, up: Bool = true) throws {
       let button = app.buttons[label]
-      for _ in 0..<6 {
+      for _ in 0..<10 {
         if button.exists && button.isHittable { button.tap(); return }
         if up { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
       }
@@ -903,12 +921,12 @@ extension PlaygroundUITests {
     if !app.buttons["Check Hub file"].waitForExistence(timeout: 5) {
       try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
     }
-    if large {
+    if let limit {
       app.buttons["modelLimit"].tap()
-      app.buttons["256 MiB"].tap()
+      app.buttons["\(limit) MiB"].tap()
     }
     try tap(download)
-    XCTAssertTrue(app.buttons[ready].waitForExistence(timeout: large ? 180 : 90), app.debugDescription)
+    XCTAssertTrue(app.buttons[ready].waitForExistence(timeout: limit == nil ? 90 : 300), app.debugDescription)
     try check(app, tap)
     if deleteBelow { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
     try tap("Delete from Models", up: deleteBelow)

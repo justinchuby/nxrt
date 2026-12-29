@@ -25,10 +25,12 @@ import kotlinx.coroutines.*
 
 private const val formatHelp = "Choose a mono 16 kHz PCM16 WAV recording from 0.1 to 10 seconds."
 
-internal suspend fun Context.waveform(uri: Uri?): Tensor {
+internal suspend fun Context.waveform(uri: Uri?, sample: File? = null): Tensor {
     val extractor = MediaExtractor()
     try {
-        val source = if (uri == null) assets.openFd("brother.wav")
+        val source = if (sample != null) android.content.res.AssetFileDescriptor(
+            android.os.ParcelFileDescriptor.open(sample, android.os.ParcelFileDescriptor.MODE_READ_ONLY), 0, sample.length())
+            else if (uri == null) assets.openFd("brother.wav")
             else requireNotNull(contentResolver.openAssetFileDescriptor(uri, "r")) { formatHelp }
         source.use { extractor.setDataSource(it) }
         require(extractor.trackCount == 1) { formatHelp }
@@ -39,7 +41,8 @@ internal suspend fun Context.waveform(uri: Uri?): Tensor {
             format.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
             format.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_16BIT) { formatHelp }
         extractor.selectTrack(0)
-        val pcm = ByteBuffer.allocate(320000).order(ByteOrder.LITTLE_ENDIAN)
+        val limit = if (sample == null) 320000 else 480000
+        val pcm = ByteBuffer.allocate(limit).order(ByteOrder.LITTLE_ENDIAN)
         var size = 0
         while (extractor.sampleTrackIndex >= 0) {
             currentCoroutineContext().ensureActive()
@@ -50,7 +53,7 @@ internal suspend fun Context.waveform(uri: Uri?): Tensor {
             size += n
             if (!extractor.advance()) break
         }
-        require(size in 3200..320000 && size % 2 == 0) { formatHelp }
+        require(size in 3200..limit && size % 2 == 0) { formatHelp }
         pcm.flip()
         pcm.limit(size)
         val samples = FloatArray(size / 2) { pcm.short / 32768f }
@@ -104,10 +107,10 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
         recognized - prepared, end - recognized))
 }
 
-internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, block: (Session) -> T): T {
+internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, asset: String = "nemo_features.onnx.textproto", block: (Session) -> T): T {
     val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
     return try {
-        assets.open("nemo_features.onnx.textproto").use { input ->
+        assets.open(asset).use { input ->
             graph.outputStream().use { input.copyTo(it) }
         }
         Session.open(graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use(block)

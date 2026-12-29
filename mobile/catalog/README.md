@@ -42,6 +42,36 @@ and [Compose](../android/playground/src/main/kotlin/ai/nxrt/playground/Vision.kt
 examples for orientation, bounds, cancellation between stages and label lookup.
 Reuse sessions on their owner threads for repeated frames if memory permits.
 
+## Continuous multilingual captions
+
+1. Open **Models** and choose **Add model** if the library is open. Set
+   **Model limit** to **1024 MiB** or higher. This is an admission setting,
+   not a guarantee of sufficient free RAM.
+2. Review the [pinned Starling export and samples](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10/tree/c6726c1147387ad2a11148b33973135d92a55e6c).
+   The snapshot does not specify a license. Check usage rights before use.
+   **Download Starling** fetches about 340 MB on demand. The app ships
+   neither the weights nor the three recordings.
+3. Tap **Stream three languages**. The app feeds Chinese, English and Japanese
+   clips at recording speed into one recognizer, with two seconds of silence
+   between clips. Watch the text change without granting microphone permission.
+4. On hardware, try **Start continuous captions** and allow microphone access.
+   Speak for over a minute, pause and change languages without restarting.
+   The model also targets Arabic, Indonesian, Russian, Thai and Vietnamese.
+   Tap **Finish captions** to drain pending audio. Restart and verify the old
+   text is gone. Check permission denial, background cancellation, slow devices
+   and audio interruptions separately. Speech stays local. The view shows
+   the latest 200 characters while listening and retains up to 1,600 in memory.
+
+[Starling.swift](../apple/Playground/Starling.swift) and
+[Starling.kt](../android/playground/src/main/kotlin/ai/nxrt/playground/Starling.kt)
+keep four NXRT sessions open per stream. At 16 kHz the [feature graph](starling_features.py)
+reads 7,440 samples and advances 5,120 per step. The 320 ms hop is not an
+end-to-end latency claim. The encoder carries 116 cache tensors between calls.
+The greedy transducer reuses the decoder prediction until a token is emitted.
+Thirty blank or unknown frames trigger a line break at the next text token.
+Finishing pads the tail with one second of silence. Memory usage is bounded
+independently of recording duration. There is no diarization or translation.
+
 ## English speech
 
 The [quantized NeMo Conformer CTC Small export](https://huggingface.co/branchkit/nemo-ctc-en-conformer-small-onnx/tree/4b77ce39fd7da7f1c6ea3418f97c20a4306b2145)
