@@ -200,7 +200,7 @@ products and softmax for the second half. It requires at least 256 queries,
 The kernel reads two keys at a time and preserves their reduction order.
 
 For dense, unmasked FP16 and BF16 attention on Metal 4, a SIMD group
-can stream blocks of 32 keys across eight queries. Both matrix products
+can stream blocks of 32 or 128 keys across eight queries. Both matrix products
 accumulate in FP32. The blockwise softmax changes reduction order, so
 outputs can differ slightly from the row kernel. This path requires
 at least eight queries and eight keys, with equal query and value head
@@ -212,9 +212,15 @@ cooperative path described below. Partial tiles overlap their
 predecessors and suppress duplicate keys and output writes.
 
 For widths of at least 40, four SIMD groups can share the value matrix
-across 32 queries when the device has enough workgroup memory. For head
-widths of 96–192 the FP32 output tile reuses the 32×32 probability buffer
-after the last value product, saving 4 KiB per workgroup. With fewer than
+across 32 queries when the device has enough workgroup memory. At 512 or
+more keys they also share the query-key product in 128-key blocks if the
+device can hold 32 FP32 rows of at least 128 scores plus 32 scale factors.
+The kernel reads both operands at their original head strides, including
+sequence-first grouped attention. Smaller query batches use the same
+key windows and query-key product with one SIMD group so they round
+consistently. The cooperative kernel reuses the score storage for the
+output after the last value product. The 32-key path also reuses this
+storage for widths of 96–192, saving 4 KiB per workgroup. With fewer than
 512 keys, the cooperative path requires at least 128 queries for widths
 above 128 and 256 queries otherwise. Below 128 queries, the cooperative
 path requires a multiple of 32 queries. Masking,
