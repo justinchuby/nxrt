@@ -253,7 +253,12 @@ jobs:
           grep -F '1 passed; 0 failed' drift-artifacts/fork-join.log
           grep -E 'drift-metal-buffer-plan .*deferred=1' drift-artifacts/fork-join.log
           grep -E 'drift-metal-buffer-plan .*deferred=0' drift-artifacts/fork-join.log
-          grep -E 'drift-metal-concurrent .*parallel=[1-9]' drift-artifacts/fork-join.log
+          grep -E 'drift-metal-concurrent nodes=287 .*parallel=[1-9]' drift-artifacts/fork-join.log
+          grep -F 'drift-metal-compile nodes=1120 ' drift-artifacts/fork-join.log
+          if grep -F 'drift-metal-concurrent nodes=1120 ' drift-artifacts/fork-join.log; then
+            exit 1
+          fi
+          grep -E 'drift-metal-concurrent nodes=1127 .*parallel=[1-9]' drift-artifacts/fork-join.log
           NXRT_DRIFT_METAL_TIMING=1 cargo test --locked --release \
             -p nxrt-ep-drift --test strict_session -- \
             strict_mapped_half_projection --exact --ignored --nocapture \

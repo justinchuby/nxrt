@@ -27858,16 +27858,18 @@ fn strict_fork_join_reuses_scratch_without_crossing_dependencies() -> anyhow::Re
     // The same 287 dispatches fit the deferred reuse budget at width 16
     // and exceed it at width 32. Check both schedules across new bindings.
     for width in [16, 32] {
-        check_scratch_reuse(width)?;
+        check_scratch_reuse(width, 41)?;
     }
-    Ok(())
+    // Use distinct dispatch counts so CI can check each scheduling decision.
+    // Only the larger case should use a concurrent encoder.
+    check_scratch_reuse(32, 160)?;
+    check_scratch_reuse(272, 161)
 }
 
-fn check_scratch_reuse(width: usize) -> anyhow::Result<()> {
+fn check_scratch_reuse(width: usize, rounds: usize) -> anyhow::Result<()> {
     // Every round reads the previous result four times. The independent
     // masks select complementary columns, so the join restores each row.
     // Reusing a scratch span before all reads finish corrupts later rounds.
-    const ROUNDS: usize = 41;
     let shape = [width, width];
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -27877,7 +27879,7 @@ fn check_scratch_reuse(width: usize) -> anyhow::Result<()> {
     let weights = names.map(port);
     g.set_inputs(vec![x, weights[0], weights[1], weights[2], weights[3]]);
     let mut current = x;
-    for _ in 0..ROUNDS {
+    for _ in 0..rounds {
         let mut apply = |op, a, b| {
             let y = g.create_value(DataType::Float32, static_shape(shape));
             g.insert_node(Node::new(NodeId(0), op, vec![Some(a), Some(b)], vec![y]));

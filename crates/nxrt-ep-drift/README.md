@@ -63,6 +63,13 @@ buffer spans before running dispatches concurrently. With
 the longer lifetimes. A separate `drift-metal-concurrent` line reports
 when the resulting schedule has enough parallel work to enable it.
 
+For longer Metal graphs with 1,025 to 4,096 dispatches, the automatic
+scheduler keeps normal scratch lifetimes. It selects a concurrent encoder
+when an internal buffer exceeds 256 KiB and dependency analysis
+reduces the number of dispatch batches by at least 15%.
+It requires known resource accesses and preserves ordering across
+overlapping writes, including reuse of the same scratch allocation.
+
 ## Build on macOS
 
 Use the ML Drift revision pinned in the [build workflow](../../.github/workflows/drift-ep.yml).
