@@ -43,6 +43,7 @@ mod image_metrics_tests {
         let result = handle
             .engine
             .generate_image(ImageExecutionRequest {
+                negative_prompt: None,
                 request: GenerateRequest {
                     prompt: nxrt_engine::GeneratePrompt::TokenIds(vec![2, 3]),
                     options: GenerateOptions {

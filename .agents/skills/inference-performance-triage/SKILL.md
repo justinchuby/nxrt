@@ -37,6 +37,10 @@ Separate prefill from steady decode. Validate outputs, cache state and stopping 
 
 For diffusion, replay the same saved initial noise across runtimes and verify its values, dtype and scaling. Match resolution, frames, conditioning, guidance, scheduler, sigma sequence and denoiser evaluations. Compare decoded pixels or frames at multiple sizes. Label checks on tiny fixtures separately from real checkpoint measurements.
 
+For packaged image workflows, keep one HTTP owner alive. Replay sizes A, A, B, B, A, B with the same initial noise per size. Separate startup, first use of each shape and repeat requests including the return to A. Check that each repeat reproduces its own decoded output. Report HTTP transport and encoding alongside the timing boundaries used by each reference. In stable-diffusion.cpp, load the models once in DGL and repeat the sampling and decode calls. Check conditioning cache hits and report stage sums separately from total process time.
+
+Record the attention implementation of each reference text encoder. If matched noise gives divergent pictures, rerun with only text encoder attention changed between SDPA and eager. Keep the default result and the controlled diagnostic separate. Compare pixel errors at both sizes before attributing divergence to the denoiser.
+
 Report process wall time, model loading and warm workflow time separately. Check for lazy weight reads inside sampling, synchronize asynchronous devices before stopping the clock, and include decoding and file encoding consistently. Compare speed ratios only across equivalent boundaries. A warm OS file cache can still leave weight loading inside a fresh CLI run.
 
 If repeated gains are within noise, or a proxy improves while the user's metric regresses, revisit the trace before adding more optimizations. Preserve a useful independent memory win under its own metric. Avoid changing defaults on an incomplete control.
