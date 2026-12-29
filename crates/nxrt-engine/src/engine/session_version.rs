@@ -69,6 +69,17 @@ pub struct WorkflowSessionVersion {
     turn: crate::pipeline::SessionTurnVersion,
 }
 
+impl WorkflowSessionVersion {
+    fn require_child(&self, turn: &crate::pipeline::SessionTurnVersion) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            turn.branches_from(&self.turn),
+            "workflow selection requires a direct child of unchanged session {}, supply every intermediate in fork order or fork a fresh candidate",
+            self.session
+        );
+        Ok(())
+    }
+}
+
 impl PartialEq for WorkflowSessionVersion {
     fn eq(&self, other: &Self) -> bool {
         self.session == other.session && self.turn.matches(&other.turn)
@@ -188,14 +199,26 @@ impl SessionCheckpoint {
         engine: &mut Engine,
         parent: &SessionVersion,
     ) -> anyhow::Result<SessionVersion> {
+        self.promote_path_at_version(engine, parent, &[])
+    }
+
+    /// Publish this pinned turn once, leaving all intermediate sessions
+    /// intact. Supply their current versions in order from the destination's
+    /// child to the pin's direct parent. Only the pinned leaf may have closed.
+    /// A refused selection leaves the pin available for retry.
+    pub fn promote_path_at_version(
+        &self,
+        engine: &mut Engine,
+        parent: &SessionVersion,
+        intermediates: &[SessionVersion],
+    ) -> anyhow::Result<SessionVersion> {
         engine.require_session_version(parent.session_id(), parent)?;
         match (&*self.0, parent) {
             (PinnedSession::Native(cut), SessionVersion::Native(base)) => engine
-                .promote_native_session_checkpoint(*base, cut)
+                .promote_native_checkpoint_path(*base, intermediates, cut)
                 .map(SessionVersion::Native),
-            (PinnedSession::Workflow(owner, cut), SessionVersion::Workflow(base)) => {
-                engine.select_workflow_child(base, WorkflowChild::Pinned(*owner, cut))
-            }
+            (PinnedSession::Workflow(owner, cut), SessionVersion::Workflow(base)) => engine
+                .select_workflow_child(base, intermediates, WorkflowChild::Pinned(*owner, cut)),
             _ => Err(SessionVersionConflict {
                 session: parent.session_id(),
             }
@@ -254,11 +277,26 @@ impl Engine {
         expected_parent: &SessionVersion,
         selected: &SessionVersion,
     ) -> anyhow::Result<SessionVersion> {
+        self.promote_session_path_at_version(expected_parent, &[], selected)
+    }
+
+    /// Publish a live descendant directly into the observed destination.
+    /// List each intermediate version in root-to-leaf order, excluding
+    /// the endpoints. Every session must still be at its observed version
+    /// and every edge must still be a direct fork. Only the destination
+    /// advances. Use [SessionCheckpoint::promote_path_at_version] to select
+    /// an earlier turn after the leaf advances or closes.
+    pub fn promote_session_path_at_version(
+        &mut self,
+        expected_parent: &SessionVersion,
+        intermediates: &[SessionVersion],
+        selected: &SessionVersion,
+    ) -> anyhow::Result<SessionVersion> {
         if let (SessionVersion::Native(parent), SessionVersion::Native(child)) =
             (expected_parent, selected)
         {
             return self
-                .promote_native_session_at_version(*parent, *child)
+                .promote_native_live_path(*parent, intermediates, *child)
                 .map(SessionVersion::Native);
         }
         let target = expected_parent.session_id();
@@ -270,12 +308,13 @@ impl Engine {
         else {
             anyhow::bail!("session kinds differ, select a direct fork on the same engine");
         };
-        self.select_workflow_child(parent, WorkflowChild::Live(child))
+        self.select_workflow_child(parent, intermediates, WorkflowChild::Live(child))
     }
 
     fn select_workflow_child(
         &mut self,
         parent: &WorkflowSessionVersion,
+        intermediates: &[SessionVersion],
         choice: WorkflowChild<'_>,
     ) -> anyhow::Result<SessionVersion> {
         let (source, child) = match choice {
@@ -283,10 +322,19 @@ impl Engine {
             WorkflowChild::Pinned(id, cut) => (id, &cut.turn),
         };
         let target = parent.session;
-        anyhow::ensure!(
-            child.branches_from(&parent.turn),
-            "workflow selection requires a direct child of unchanged session {target}, fork a new candidate or promote nested choices one edge at a time"
-        );
+        let mut edge = child;
+        for step in intermediates.iter().rev() {
+            let SessionVersion::Workflow(v) = step else {
+                anyhow::bail!(
+                    "session {} is a Native intermediate, supply only workflow versions from this engine",
+                    step.session_id()
+                );
+            };
+            self.require_session_version(v.session, step)?;
+            v.require_child(edge)?;
+            edge = &v.turn;
+        }
+        parent.require_child(edge)?;
         self.check_session_branch_policy(source)?;
         let (snapshot, count) = if let WorkflowChild::Pinned(_, cut) = choice {
             (
