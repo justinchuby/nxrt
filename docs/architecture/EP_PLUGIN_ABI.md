@@ -710,14 +710,16 @@ The existing invocation fence gates publication and retirement; an
 uncertain fence quarantines both the graph and its bindings. These two
 per-invocation paths do not retain graph addresses across calls.
 
-Retained replay is a separate Native-private opt-in for eligible symbolic
-strict Device aggregate partitions. The caller prepares a replay from the
-compiled invocation with maximum symbolic extents and the exact compiled
-past/present port pairs. Independent mask conversions get separate typed
-scratch slots; each slot has a checked logical extent within its reserved
-capacity. Two disjoint private KV banks carry the last completed state and
-receive the next result. The provider can update and reuse the HIP Graph
-executable across steps within
+Eligible Device partitions can retain their compiled invocation with
+fixed or bounded extents and one-to-one past/present port pairs. The
+runtime registers each allocation once. The plan pins the input, bank and
+scratch owners, including any positions borrowed from the same runtime.
+It accepts no external addresses at replay time. Each step checks logical
+extents and takes typed scratch slots once in compiled order.
+
+Growing state uses disjoint predecessor and successor banks. A provisional
+turn can pin a third bank for rollback. In-place append grants write access
+only to the new suffix. The provider can reuse its recorded graph within
 the declared extents.
 
 Retained replay can enqueue multiple uploads before the fence. Each
@@ -728,8 +730,13 @@ checks inspect the exact staging sent to the plugin. Empty inputs skip
 upload and release stale staging. Recurrent zero seeds are temporary.
 Unproven completion quarantines every outstanding source with the plan.
 
-Replay exposes no Device buffer handles. Host results and
-new KV state are published only after completion and readback succeed. An
+Replay exposes no Device buffer handles. A turn borrows the committed
+predecessor for its first step and keeps the committed bank pinned until
+publication or rollback. Later steps read only a fenced candidate.
+An empty or failed turn cannot publish. Growing state retains the completed
+output shapes. A fixed writer retains the sealed append range and can lend
+positions only for that exact range. A shared end position alone is insufficient.
+Host results and new KV state are published only after completion and readback succeed. An
 unconfirmed submission quarantines its graph and backing instead of reusing
 them. Neither retained nor invocation-local execution captures the whole model,
 changes ordinary ROCm placement, or permits eager fallback.

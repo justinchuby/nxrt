@@ -93,7 +93,7 @@ impl DeviceScratch {
         }
         match (&mut self.backing, retained) {
             (ScratchBacking::Replay(replay), Some((slot, dtype))) => {
-                replay.take(slot, dtype, bytes, &mut self.live)
+                replay.take(slot, dtype, bytes)
             }
             (ScratchBacking::Replay(_), None) => Err(kernel_error(
                 "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
