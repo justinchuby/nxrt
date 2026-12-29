@@ -60,7 +60,7 @@ use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 /// Upper bound on the number of elements this pass will materialize for
 /// `Shape`/`Add`/`Sub`/`Mul`/`Concat`. Keeps folding limited to
 /// shape-computation-sized tensors.
-const MAX_FOLD_ELEMS: usize = 1024;
+pub(crate) const MAX_FOLD_ELEMS: usize = 1024;
 
 /// Bound coordinate comparisons across scatter proofs without materializing Concat.
 const MAX_SCATTER_COLUMN_CHECKS: usize = 512 * 1024;
@@ -317,6 +317,7 @@ fn is_candidate(node: &nxrt_ir::Node) -> bool {
             node.op_type.as_str(),
             "Constant"
                 | "Shape"
+                | "Size"
                 | "Identity"
                 | "Div"
                 | "Mod"
@@ -357,12 +358,18 @@ fn is_candidate(node: &nxrt_ir::Node) -> bool {
 fn unresolved_inputs(graph: &Graph, node: &nxrt_ir::Node) -> Option<Vec<ValueId>> {
     match node.op_type.as_str() {
         "Constant" => Some(Vec::new()),
-        "Shape" => {
+        "Gather" if selected_shape(graph, node).is_some() => Some(Vec::new()),
+        "Shape" | "Size" => {
             let input = node.inputs().first().copied().flatten()?;
             let Some(shape) = graph.try_value(input)?.tensor_shape() else {
                 return Some(vec![input]);
             };
-            if shape.len() <= MAX_FOLD_ELEMS && is_fully_static(shape) {
+            let span = if node.op_type == "Shape" {
+                crate::expression::span(graph, node)?
+            } else {
+                shape
+            };
+            if span.len() <= MAX_FOLD_ELEMS && is_fully_static(span) {
                 Some(Vec::new())
             } else {
                 Some(vec![input])
@@ -445,6 +452,19 @@ fn fold_node(
             fold_signed_unary(graph, node, MAX_FOLD_ELEMS)
         }
         "Shape" => fold_shape(graph, node),
+        "Size"
+            if crate::expression::plain(node)
+                && node.attributes.is_empty()
+                && node.inputs().len() == 1 =>
+        {
+            let shape = graph.value(node.inputs()[0]?).tensor_shape()?;
+            let size = i64::try_from(checked_numel(&as_static_shape(shape)?)?).ok()?;
+            Some(TensorData::from_raw(
+                DataType::Int64,
+                vec![],
+                size.to_le_bytes().to_vec(),
+            ))
+        }
         "Identity" => {
             let [Some(input)] = node.inputs() else {
                 return None;
@@ -472,7 +492,7 @@ fn fold_node(
         "Concat" => fold_concat(graph, node),
         "Reshape" => fold_reshape(graph, node),
         "Transpose" => fold_transpose(graph, node),
-        "Gather" => fold_gather(graph, node),
+        "Gather" => selected_shape(graph, node).or_else(|| fold_gather(graph, node)),
         "Unsqueeze" => fold_unsqueeze(graph, node, DENSE_FOLD_PASS_ELEMS),
         "Squeeze" => fold_squeeze(graph, node),
         "Range" => fold_range(graph, node),
@@ -700,24 +720,39 @@ fn eval_constant(node: &nxrt_ir::Node) -> Option<TensorData> {
 /// honoring the optional `start`/`end` slice attributes (Python-style
 /// slicing semantics: negative indices count from the end, out-of-range
 /// values clamp).
-fn fold_shape(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
-    let input = node.inputs().first().copied().flatten()?;
-    let shape = graph.try_value(input)?.tensor_shape()?;
-    let dims = as_static_shape(shape)?;
-    if dims.len() > MAX_FOLD_ELEMS {
+// Resolve statically selected axes without requiring the entire input to
+// be static. A scalar index yields a scalar, even for a single selected axis.
+fn selected_shape(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
+    let shape = graph
+        .value(node.inputs().first().copied().flatten()?)
+        .producer()?;
+    if graph.node(shape).op_type != "Shape" {
         return None;
     }
-    let rank = dims.len() as i64;
-    let clamp = |v: i64| -> usize { v.clamp(0, rank) as usize };
-    let start = node
-        .attr("start")
-        .and_then(Attribute::as_int)
-        .map_or(0, |v| clamp(if v < 0 { v + rank } else { v }));
-    let end = node
-        .attr("end")
-        .and_then(Attribute::as_int)
-        .map_or(dims.len(), |v| clamp(if v < 0 { v + rank } else { v }));
-    let sliced = if start < end { &dims[start..end] } else { &[] };
+    let idx = inline_const(graph, node.inputs().get(1).copied().flatten()?)?;
+    if idx.data.len() > MAX_FOLD_ELEMS * 8 {
+        return None;
+    }
+    let (values, rank) = crate::expression::selected_dimensions(graph, node)?;
+    let dims = if rank == 0 {
+        vec![]
+    } else {
+        vec![values.len()]
+    };
+    Some(TensorData::from_raw(
+        DataType::Int64,
+        dims,
+        values.into_iter().flat_map(i64::to_le_bytes).collect(),
+    ))
+}
+
+fn fold_shape(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
+    let span = crate::expression::span(graph, node)?;
+    if span.len() > MAX_FOLD_ELEMS {
+        return None;
+    }
+    let dims = as_static_shape(span)?;
+    let sliced = &dims;
     let mut data = Vec::with_capacity(sliced.len() * 8);
     for &d in sliced {
         data.extend_from_slice(&i64::try_from(d).ok()?.to_le_bytes());

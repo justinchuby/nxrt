@@ -162,6 +162,10 @@ fn wave4_activations_match_cpu_references() {
         &x.map(|v| (0.2 * v + 0.5).clamp(0.0, 1.0)),
     );
     assert_close(
+        &run(&ep, &node("HardSwish"), &x, None),
+        &x.map(|v| v * (v * (1. / 6.) + 0.5).clamp(0., 1.)),
+    );
+    assert_close(
         &run(&ep, &node("Clip"), &x, Some((Some(-1.0), Some(1.0)))),
         &x.map(|v| v.clamp(-1.0, 1.0)),
     );

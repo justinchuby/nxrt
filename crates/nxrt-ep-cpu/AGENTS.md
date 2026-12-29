@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Run expression sharing only after standalone compute fusions have inspected original reader counts. Preserve private projection and state contracts.
 - Compile the closed FP32 causal convolution profile over borrowed history spans. Share tensor convolution arithmetic and leave raw prefix retention to the caller.
 - Compile the closed FP32 KV row profile for standalone Native use. Read a committed input or staged successor through borrowed rows and leave publication to the caller.
 - Convert native CPU candidates to opset 29 with `require_current_opset`, then run `nxrt_ep_ops::optimize::standard_with_rules`, including bounded constant folding. Defer MatMul bias to CPU passes so packed base identity, activation fusion and intermediate rounding survive. Keep fallback boundary passes separate from ordinary CPU compute fusions so a composite provider can claim its own regions first. Keep legacy kernel semantics available for direct dispatch.

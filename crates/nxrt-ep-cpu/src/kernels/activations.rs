@@ -37,6 +37,7 @@ enum Activation {
         require_same_dtype: bool,
     },
     Mish,
+    HardSwish,
 }
 
 impl Activation {
@@ -51,6 +52,7 @@ impl Activation {
             Self::Silu => "Silu",
             Self::Celu { .. } => "Celu",
             Self::Mish => "Mish",
+            Self::HardSwish => "HardSwish",
         }
     }
 
@@ -98,6 +100,7 @@ impl Activation {
             Self::Celu { alpha, .. } => crate::kernels::simd_activations::celu_scalar(x, alpha),
             // Mish(x) = x * tanh(softplus(x)), with softplus in its stable
             // form so large `x` neither overflows nor loses the identity.
+            Self::HardSwish => hard_swish(x),
             Self::Mish => x * (x.max(0.0) + (-x.abs()).exp().ln_1p()).tanh(),
         }
     }
@@ -164,6 +167,7 @@ impl Activation {
                 let positive = if x > 0.0 { x } else { 0.0 };
                 positive + (a * ((x / a).exp() - 1.0)).min(0.0)
             }
+            Self::HardSwish => x * (f64::from(1.0_f32 / 6.0) * x + 0.5).clamp(0., 1.),
             Self::Mish => x * (x.max(0.0) + (-x.abs()).exp().ln_1p()).tanh(),
         }
     }
@@ -219,6 +223,7 @@ pub struct CeluFactory {
 }
 pub struct Celu28Factory;
 pub struct MishFactory;
+pub struct HardSwishFactory;
 
 impl KernelFactory for EluFactory {
     fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
@@ -395,6 +400,26 @@ impl Kernel for Celu28Kernel {
     }
 }
 
+// Preserve the ONNX function's FP32 alpha and final multiplication,
+// including signed zero and negative infinity times zero.
+fn hard_swish(x: f32) -> f32 {
+    x * crate::kernels::simd_activations::hard_sigmoid_scalar(x, 1. / 6., 0.5)
+}
+
+fn hard_swish_slice(input: &[f32], output: &mut [f32]) {
+    for (v, y) in input.iter().zip(output) {
+        *y = hard_swish(*v);
+    }
+}
+
+impl KernelFactory for HardSwishFactory {
+    fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(ActivationKernel {
+            activation: Activation::HardSwish,
+        }))
+    }
+}
+
 impl KernelFactory for MishFactory {
     fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(ActivationKernel {
@@ -443,6 +468,7 @@ impl Kernel for ActivationKernel {
                     crate::kernels::simd_activations::celu_f32_slice(i, o, alpha);
                 })
             }
+            Activation::HardSwish => contiguous_f32(&inputs[0], &mut outputs[0], hard_swish_slice),
             Activation::Mish => contiguous_f32(
                 &inputs[0],
                 &mut outputs[0],
@@ -509,6 +535,13 @@ impl Kernel for ActivationKernel {
                     |i, o| crate::kernels::simd_activations::celu_f32_slice(i, o, alpha),
                 )?
             }
+            Activation::HardSwish => crate::kernels::simd_activations::prepare_mapped_reading(
+                op,
+                &mut outputs[0],
+                &input,
+                &[],
+                hard_swish_slice,
+            )?,
             Activation::Mish => crate::kernels::simd_activations::prepare_mapped_reading(
                 op,
                 &mut outputs[0],

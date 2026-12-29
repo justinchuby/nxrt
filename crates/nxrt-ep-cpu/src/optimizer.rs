@@ -218,6 +218,10 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     // Let compute fusions inspect original edges before moving conversions
     // across broadcasts. CPU Expand can lend the converted row as a view.
     passes.push(Box::new(nxrt_optimizer::CompactExpand));
+    // Share only after packed and compound patterns have inspected reader counts.
+    if standalone {
+        passes.push(Box::new(nxrt_optimizer::ShareExpressions));
+    }
     passes
 }
 

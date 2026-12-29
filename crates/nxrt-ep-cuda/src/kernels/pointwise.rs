@@ -158,6 +158,11 @@ __device__ float op_round(float x) { return rintf(x); }
 __device__ float op_sin(float x) { return sinf(x); }
 __device__ float op_cos(float x) { return cosf(x); }
 __device__ float op_softplus(float x) { return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x))); }
+// Preserve the multiply/add rounding of the ONNX HardSigmoid body.
+__device__ float op_hard_swish(float x) {
+    float gate = __fadd_rn(__fmul_rn(x, 1.0f / 6.0f), 0.5f);
+    return x * fminf(1.0f, fmaxf(0.0f, gate));
+}
 // Mish(x) = x * tanh(softplus(x)). Softplus is spelled in the same
 // overflow-stable form as `op_softplus` above rather than `log1pf(expf(x))`,
 // which saturates for large x and would make Mish return NaN where the CPU
@@ -194,6 +199,7 @@ DEFINE_UNARY(round, TYPE, SUFFIX) \
 DEFINE_UNARY(sin, TYPE, SUFFIX) \
 DEFINE_UNARY(cos, TYPE, SUFFIX) \
 DEFINE_UNARY(softplus, TYPE, SUFFIX) \
+DEFINE_UNARY(hard_swish, TYPE, SUFFIX) \
 DEFINE_UNARY(mish, TYPE, SUFFIX) \
 DEFINE_UNARY(tan, TYPE, SUFFIX) \
 DEFINE_UNARY(sinh, TYPE, SUFFIX) \
@@ -249,6 +255,7 @@ pub enum UnaryMathOp {
     Softplus,
     /// `Mish(x) = x * tanh(softplus(x))` (opset 22).
     Mish,
+    HardSwish,
     Tan,
     Sinh,
     Cosh,
@@ -279,6 +286,7 @@ impl UnaryMathOp {
             UnaryMathOp::Sin => "sin",
             UnaryMathOp::Cos => "cos",
             UnaryMathOp::Softplus => "softplus",
+            UnaryMathOp::HardSwish => "hard_swish",
             UnaryMathOp::Mish => "mish",
             UnaryMathOp::Tan => "tan",
             UnaryMathOp::Sinh => "sinh",
@@ -311,6 +319,7 @@ impl UnaryMathOp {
             UnaryMathOp::Sin => "Sin",
             UnaryMathOp::Cos => "Cos",
             UnaryMathOp::Softplus => "Softplus",
+            UnaryMathOp::HardSwish => "HardSwish",
             UnaryMathOp::Mish => "Mish",
             UnaryMathOp::Tan => "Tan",
             UnaryMathOp::Sinh => "Sinh",

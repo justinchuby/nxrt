@@ -35,6 +35,7 @@ mod compact_expand;
 mod constant_folding;
 mod dead_node;
 pub mod dequantize_packed_gather;
+pub mod expression;
 mod fusion;
 pub mod grouped_matmul;
 pub mod linear_attention_readout;
@@ -47,6 +48,8 @@ pub mod quantized_matmul;
 pub mod rank_histogram;
 pub mod recognition;
 pub mod routed_moe;
+mod simplify;
+pub use simplify::{ShareExpressions, SimplifyViews};
 pub mod standard_fusion;
 pub mod transpose_matmul;
 
@@ -65,7 +68,7 @@ pub use standard_fusion::{StandardOpFusion, StandardOpFusionConfig};
 /// Session ingress can run [`MicrosoftDomainLowering`] separately.
 ///
 /// ```text
-/// GroupedMatMulTransposeFusion → ConstantFolding → DeadNodeElimination → MicrosoftDomainLowering → StandardOpFusion → ConstantFolding → DeadNodeElimination
+/// GroupedMatMulTransposeFusion → ConstantFolding → DeadNodeElimination → MicrosoftDomainLowering → SimplifyViews → StandardOpFusion → ConstantFolding → DeadNodeElimination → ShareExpressions
 /// ```
 ///
 /// Suitable for both loaded ONNX models and freshly imported graphs (e.g.
@@ -82,7 +85,11 @@ pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
 pub fn standard_fusion_passes_with_config(
     config: StandardOpFusionConfig,
 ) -> Vec<Box<dyn OptimizationPass>> {
-    standard_fusion_passes_with_rules(StandardOpFusion::with_config(config))
+    let mut passes = standard_fusion_passes_with_rules(StandardOpFusion::with_config(config));
+    // Offline output is final. EP preparation can still need single-reader
+    // topology for private packed, state and attention fusions.
+    passes.push(Box::new(ShareExpressions));
+    passes
 }
 
 /// Portable pipeline with a provider-selected standard fusion policy.
@@ -99,6 +106,7 @@ pub fn standard_fusion_passes_with_rules(
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
         Box::new(MicrosoftDomainLowering::with_config(lowering_config)),
+        Box::new(SimplifyViews),
         Box::new(rules),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),

@@ -320,6 +320,7 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "Cos",
     "Softplus",
     "Mish",
+    "HardSwish",
     "Tan",
     "Sinh",
     "Cosh",
@@ -2366,6 +2367,15 @@ pub(crate) fn build_cuda_registry_for_contract(
             }),
         );
     }
+
+    reg.register(
+        OpKey::new("HardSwish", "", 14),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(UnaryMathFactory {
+            op: UnaryMathOp::HardSwish,
+            runtime: runtime.clone(),
+        }),
+    );
 
     // Logical `Not` (bool → bool; matched to the CPU EP `logical.rs`).
     reg.register(
