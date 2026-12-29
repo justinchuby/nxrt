@@ -43,6 +43,7 @@ pub(crate) struct WorkflowPerformanceCounters {
 pub struct WorkflowExecutionPlan<'a> {
     pub(super) engine: &'a WorkflowRuntime,
     pub(super) generation_control: Option<GenerationControl>,
+    pub(super) output_visibility: OutputVisibility,
     pub(super) private_host_workspace: bool,
     pub(super) generation_output: Option<GenerationTokenOutput>,
     pub(super) values: PipelineTensors,

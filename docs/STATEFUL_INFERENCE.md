@@ -20,6 +20,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
 | Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
 | A callback failed while delivering a reply | [Check what the workflow committed](#check-what-the-workflow-committed) before retrying |
+| A chained draft with complete dense KV | [Verify only new tokens](#verify-only-new-tokens) and feed the pending token once |
 | A chained draft after another request ran | [Use one retained pass for drafting and recovery](#use-one-retained-pass-for-drafting-and-recovery) |
 | Features prepared while a session could change | [Submit tensors at the observed version](#submit-tensors-at-the-observed-version) and reject a late result |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
@@ -897,6 +898,91 @@ bazelisk test //:nxrt-engine-test-dflash_flat_block \
   --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
   --test_arg=committed_delivery_failure_advances_only_the_named_session
 ```
+
+### Verify only new tokens
+
+Prefill once with `run_pipeline_retained`. Then alternate
+`verify_chained_block` and `resume_chained_block` on the same engine.
+The target processes just the proposal during verification and one token
+on resume. It still reads previous KV. A dense graph may still copy the
+history when it produces its next cache.
+
+Run the [two suffix tests](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
+from the repository root with the included tiny CPU package.
+
+```sh
+bazelisk test //:nxrt-engine-test-gemma4_chained_workflow \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort --test_arg=suffix_verification
+```
+
+One test compares the next logits and every KV cell byte for byte with
+a fresh run after rejection and full acceptance. The other checks input
+ownership, worker identity and a failed selection callback.
+
+Here is one iteration using the tests' [request builders and greedy selector](../crates/nxrt-engine/tests/common/chained.rs).
+The `chained` module belongs to the example. For your own package, supply
+its auxiliary inputs and substitute its logits binding and token policy.
+
+```rust
+use nxrt_engine::{Engine, EngineConfig};
+use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+
+let mut engine = Engine::from_dir(&chained::fixture_root(), EngineConfig::default())?;
+let tokens = chained::PROMPT_TOKENS;
+let prefix = engine.run_pipeline_retained(
+    chained::verification_request(tokens, 0, chained::HOMOGENEOUS)?
+)?;
+let options = ChainedProposalOptions {
+    seed_token: *tokens.last().unwrap(),
+    guaranteed_token: i64::from(prefix.get("logits").unwrap().argmax_last_row()?),
+    width: 4,
+};
+let block = engine.verify_chained_block(
+    prefix, options, chained::suffix_request(options.width, tokens.len())?,
+    chained::predictions,
+)?;
+let mut transcript = tokens.to_vec();
+transcript.extend_from_slice(block.decision().committed());
+let next_seed = block.decision().pending_token();
+let position = block.materialized_len();
+assert_eq!(position + 1, transcript.len());
+let next_pass = engine.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+// Use next_seed and the last logits of next_pass to build the next options.
+```
+
+**Why one more forward call?** The first proposal token is already a
+target prediction from the prefix. Width includes it. For proposal
+`[2, 7, 8]`, return exactly three predictions from the verified rows.
+If they are `[7, 4, 5]`, keep KV for `[2, 7]`. Append `[2, 7, 4]` to the
+transcript. The rejected row holds `8`, so the engine removes that row
+and feeds `4` once on resume. With predictions `[7, 8, 5]` all three rows
+survive and `5` is pending. Never append the pending token a second time.
+If EOS or your budget ends the reply, take only the wanted output and
+drop the block. See `ChainedFixture::speculative_decode` for the loop.
+
+**Request contract**
+
+- Use a chained package with one target and one proposer call. The initial
+  pass takes one nonempty, host-readable `Int64[1, n]` token row and all
+  initial KV. Declare every semantic history in `rollback_state`. Each must
+  be an invocation-scoped, directly bound, zero-based dense append history
+  with the same live length. Head widths may differ.
+- For verification and resume, pass empty `GeneratePrompt::TokenIds` and
+  omit prompt and history tensors, including their application aliases.
+  The engine binds them. Supply positions starting at the current KV length.
+  The fixture uses a mask spanning past plus new tokens and position IDs
+  covering only the new tokens. Honor your own graph's mask contract.
+- Keep requests anonymous and free of component overrides. For named
+  sessions, opaque state, retained windows, adapters or external effects,
+  use the owning workflow's recovery mechanism. The
+  [lower-level API](#use-one-retained-pass-for-drafting-and-recovery)
+  also supports drafting separately from verification.
+
+**Failure and visibility.** The selector sees tentative rows. Keep it
+free of external side effects. Only use `decision().committed()` after a
+successful verification. Neither private call replaces the public output
+queue, even on failure. Both consume their input on error. Keep a transcript
+or an exact checkpoint and rebuild at the last committed boundary to retry.
 
 ### Use one retained pass for drafting and recovery
 

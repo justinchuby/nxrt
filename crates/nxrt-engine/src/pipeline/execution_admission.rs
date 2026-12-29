@@ -834,7 +834,7 @@ fn candidate_tree_unavailable_reason(
     None
 }
 
-fn invocation_count(steps: &[WorkflowStep], component: &str) -> usize {
+pub(super) fn invocation_count(steps: &[WorkflowStep], component: &str) -> usize {
     steps
         .iter()
         .map(|step| match step {
@@ -860,7 +860,7 @@ fn invocation_count(steps: &[WorkflowStep], component: &str) -> usize {
         .sum()
 }
 
-fn component_invocation<'a>(
+pub(super) fn component_invocation<'a>(
     steps: &'a [WorkflowStep],
     component: &str,
 ) -> Option<InvocationBindings<'a>> {

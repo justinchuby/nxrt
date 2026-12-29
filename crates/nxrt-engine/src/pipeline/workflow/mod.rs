@@ -270,11 +270,16 @@ impl WorkflowRuntime {
         Ok(())
     }
 
-    pub(crate) fn run_workflow_retained(
+    pub(super) fn run_workflow_retained(
         &self,
         request: PipelineGenerateRequest,
-    ) -> anyhow::Result<PipelineTensors> {
+        visibility: OutputVisibility,
+    ) -> anyhow::Result<RetainedWorkflowPass> {
+        self.reject_candidate_tree_raw_execution("WorkflowRuntime::run_pipeline_retained")?;
+        self.reject_dflash_raw_execution("WorkflowRuntime::run_pipeline_retained")?;
+        let standalone = request.session_id.is_none() && request.component_overrides.is_empty();
         let mut plan = WorkflowExecutionPlan::new(self, request)?;
+        plan.output_visibility = visibility;
         let (mut values, _) = plan.execute_retained()?;
         // The plan retains canonical inputs for replay. A retained run returns
         // the complete execution view, so fold the unchanged source bindings
@@ -286,7 +291,11 @@ impl WorkflowRuntime {
         // committed. Internal SSA values remain where their backend produced
         // them, so a native-CUDA proposal chain keeps its carries and borrowed
         // shared-KV device-resident.
-        Ok(values)
+        Ok(RetainedWorkflowPass {
+            standalone,
+            origin: self.worker.publication_origin.clone(),
+            tensors: values,
+        })
     }
 }
 
@@ -809,6 +818,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         Ok(Self {
             engine,
             generation_control,
+            output_visibility: OutputVisibility::Publish,
             private_host_workspace: engine.plan.workflow.storage_policy
                 == nxrt_metadata::WorkflowStoragePolicy::PrivateHost,
             generation_output: None,
@@ -999,7 +1009,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
         component_turn: &mut Option<super::native_component::ComponentTurn<'a>>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let engine = self.engine;
-        engine.worker.last_output_publications.borrow_mut().clear();
+        // Private passes validate their own journals without disturbing the
+        // last public turn, even if the pass or its consumer subsequently fails.
+        if self.output_visibility == OutputVisibility::Publish {
+            engine.worker.last_output_publications.borrow_mut().clear();
+        }
         // Telemetry belongs to this pass, including its nested calls.
         let mut pass = engine.begin_pass(self.max_iterations_only);
         pass.telemetry.private_host_workspace = self.private_host_workspace;
@@ -1611,9 +1625,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
             journal.record_commit(&commit_outcome)?;
         }
         publish_terminal_transaction_outcome(host, &commit_outcome);
-        *engine.worker.last_output_publications.borrow_mut() = publication_journal
-            .map(OutputPublicationJournal::take)
-            .unwrap_or_default();
+        if self.output_visibility == OutputVisibility::Publish {
+            *engine.worker.last_output_publications.borrow_mut() = publication_journal
+                .map(OutputPublicationJournal::take)
+                .unwrap_or_default();
+        }
         if let Some(host) = host.as_deref_mut() {
             host.turn_committed(commit_outcome.clone());
         }

@@ -38,7 +38,7 @@ pipeline:
         source: {kind: request}
         required: true
       request.attention_mask:
-        contract: {dtype: int64, shape: [batch, sequence], batch_layout: {kind: request_aligned, axis: 0}}
+        contract: {dtype: int64, shape: [batch, kv_sequence], batch_layout: {kind: request_aligned, axis: 0}}
         role: {kind: opaque}
         source: {kind: application, name: attention_mask}
         required: true
@@ -71,26 +71,6 @@ pipeline:
         contract: {dtype: float32, shape: [batch, kv_heads, past_sequence, head_dim], batch_layout: {kind: request_aligned, axis: 0}}
         role: {kind: opaque}
         source: {kind: application, name: past_key_values.1.value}
-        required: true
-      request.shared_kv.full_attention.key:
-        contract: {dtype: float32, shape: [batch, kv_heads, sequence, head_dim], batch_layout: {kind: request_aligned, axis: 0}}
-        role: {kind: opaque}
-        source: {kind: application, name: shared_kv.full_attention.key}
-        required: true
-      request.shared_kv.full_attention.value:
-        contract: {dtype: float32, shape: [batch, kv_heads, sequence, head_dim], batch_layout: {kind: request_aligned, axis: 0}}
-        role: {kind: opaque}
-        source: {kind: application, name: shared_kv.full_attention.value}
-        required: true
-      request.shared_kv.sliding_attention.key:
-        contract: {dtype: float32, shape: [batch, kv_heads, sequence, head_dim], batch_layout: {kind: request_aligned, axis: 0}}
-        role: {kind: opaque}
-        source: {kind: application, name: shared_kv.sliding_attention.key}
-        required: true
-      request.shared_kv.sliding_attention.value:
-        contract: {dtype: float32, shape: [batch, kv_heads, sequence, head_dim], batch_layout: {kind: request_aligned, axis: 0}}
-        role: {kind: opaque}
-        source: {kind: application, name: shared_kv.sliding_attention.value}
         required: true
       package.max_context:
         contract: {dtype: int64, shape: [1]}
@@ -241,14 +221,16 @@ pipeline:
               shape: [batch, sequence, hidden]
               batch_layout: {kind: request_aligned, axis: 0}
     steps:
-    - kind: invoke
-      component: assistant
-      inputs: {inputs_embeds: request.inputs_embeds, position_ids: request.position_ids, attention_mask: request.attention_mask, shared_kv.full_attention.key: request.shared_kv.full_attention.key, shared_kv.full_attention.value: request.shared_kv.full_attention.value, shared_kv.sliding_attention.key: request.shared_kv.sliding_attention.key, shared_kv.sliding_attention.value: request.shared_kv.sliding_attention.value}
-      outputs: {logits: draft.logits, projected_state: draft.projected_state}
+    # Compute the target's history once. The assistant reads the same
+    # values here and in the chain, with no duplicate application buffers.
     - kind: invoke
       component: target
       inputs: {input_ids: request.input_ids, attention_mask: request.attention_mask, position_ids: request.position_ids, past_key_values.0.key: request.past_key_values.0.key, past_key_values.0.value: request.past_key_values.0.value, past_key_values.1.key: request.past_key_values.1.key, past_key_values.1.value: request.past_key_values.1.value}
       outputs: {logits: target.logits, present.0.key: target.past_key_values.0.key, present.0.value: target.past_key_values.0.value, present.1.key: target.past_key_values.1.key, present.1.value: target.past_key_values.1.value, hidden_states.0: target.hidden_states.0}
+    - kind: invoke
+      component: assistant
+      inputs: {inputs_embeds: request.inputs_embeds, position_ids: request.position_ids, attention_mask: request.attention_mask, shared_kv.full_attention.key: target.past_key_values.1.key, shared_kv.full_attention.value: target.past_key_values.1.value, shared_kv.sliding_attention.key: target.past_key_values.0.key, shared_kv.sliding_attention.value: target.past_key_values.0.value}
+      outputs: {logits: draft.logits, projected_state: draft.projected_state}
     - {kind: emit, value: target.logits, output: logits, mode: replace}
     serving:
       active: request.active

@@ -178,11 +178,7 @@ fn verification_separates_materialized_inputs_from_pending_token() -> anyhow::Re
     Ok(())
 }
 
-/// A rejected proposal rolls every declared `rollback_state` cell back to the
-/// accepted length, and leaves the folded carry alone.
-#[test]
-fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
-    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+fn token_rows_fixture() -> anyhow::Result<tempfile::TempDir> {
     use std::fs;
 
     // The base fixture fills every KV row with zeros. Encode the consumed
@@ -208,7 +204,16 @@ fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
             1,
         );
     fs::write(path, graph)?;
-    let mut engine = engine(dir)?;
+    Ok(scratch)
+}
+
+/// A rejected proposal rolls every declared `rollback_state` cell back to the
+/// accepted length, and leaves the folded carry alone.
+#[test]
+fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+    let scratch = token_rows_fixture()?;
+    let mut engine = engine(scratch.path())?;
     let request = |tokens: &[i64]| chained::verification_request(tokens, 0, chained::HOMOGENEOUS);
     let pass = engine.run_pipeline_retained(request(PROMPT_TOKENS)?)?;
     let proposal = engine.propose_chained(
@@ -268,6 +273,152 @@ fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
         !state.contains_key("projected_state"),
         "the folded carry owns no state cell"
     );
+    Ok(())
+}
+
+#[test]
+fn suffix_verification_and_pending_resume_match_fresh_history() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+    let scratch = token_rows_fixture()?;
+    let mut e = engine(scratch.path())?;
+    let request = |tokens: &[i64]| chained::verification_request(tokens, 0, chained::HOMOGENEOUS);
+    for width in [4, 1] {
+        let prefix = e.run_pipeline_retained(request(PROMPT_TOKENS)?)?;
+        let options = ChainedProposalOptions {
+            seed_token: *PROMPT_TOKENS.last().unwrap(),
+            guaranteed_token: i64::from(prefix.get("logits").unwrap().argmax_last_row()?),
+            width,
+        };
+        let _ = e.take_committed_workflow_publications();
+        let block = e.verify_chained_block(
+            prefix,
+            options,
+            chained::suffix_request(width, PROMPT_TOKENS.len())?,
+            |verified| {
+                assert_eq!(verified.get("logits").unwrap().shape()[1] as usize, width);
+                chained::predictions(verified)
+            },
+        )?;
+        assert!(
+            e.take_committed_workflow_publications().is_empty(),
+            "private verification was published"
+        );
+        assert_eq!(block.decision().requires_rollback(), width == 4);
+        let mut tokens = PROMPT_TOKENS.to_vec();
+        tokens.extend_from_slice(block.decision().committed());
+        let position = block.materialized_len();
+        assert_eq!(position + 1, tokens.len());
+        let resumed = e.resume_chained_block(block, chained::suffix_request(1, position)?)?;
+        assert!(
+            e.take_committed_workflow_publications().is_empty(),
+            "private resume was published"
+        );
+        assert_eq!(resumed.get("logits").unwrap().shape()[1], 1);
+        let fresh = e.run_pipeline_retained(request(&tokens)?)?;
+        let logits = fresh.get("logits").unwrap().to_vec_f32()?;
+        assert_eq!(
+            resumed.get("logits").unwrap().to_vec_f32()?,
+            &logits[position * chained::VOCAB..]
+        );
+        let actual = e.speculative_rollback_state(resumed)?;
+        let expected = e.speculative_rollback_state(fresh)?;
+        for (name, value) in actual {
+            assert_eq!(value.shape(), expected[&name].shape());
+            assert_eq!(
+                value.as_raw_bytes()?,
+                expected[&name].as_raw_bytes()?,
+                "{name}"
+            );
+            let values = value.to_vec_f32()?;
+            for (index, token) in tokens.iter().enumerate() {
+                assert_eq!(values[index * chained::HEAD_DIM], *token as f32);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn suffix_verification_rejects_conflicting_owners_before_dispatch() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::speculative::ChainedProposalOptions;
+    let mut e = engine(&fixture_root())?;
+    let prefix = |engine: &mut Engine| {
+        engine.run_pipeline_retained(chained::verification_request(
+            PROMPT_TOKENS,
+            0,
+            chained::HOMOGENEOUS,
+        )?)
+    };
+    let options = ChainedProposalOptions {
+        seed_token: *PROMPT_TOKENS.last().unwrap(),
+        guaranteed_token: i64::from(prefix(&mut e)?.get("logits").unwrap().argmax_last_row()?),
+        width: 2,
+    };
+    let request = || chained::suffix_request(2, PROMPT_TOKENS.len());
+    let pass = prefix(&mut e)?;
+    let before = e.native_component_run_count();
+    let wrong = ChainedProposalOptions {
+        seed_token: options.seed_token + 1,
+        ..options
+    };
+    let error = e
+        .verify_chained_block(pass, wrong, request()?, chained::predictions)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("seed_token"), "{error:#}");
+    assert_eq!(e.native_component_run_count(), before);
+    for name in [
+        "request.input_ids",
+        "request.past_key_values.0.key",
+        "past_key_values.1.value",
+    ] {
+        let pass = prefix(&mut e)?;
+        let before = e.native_component_run_count();
+        let conflict =
+            request()?.with_input(name, nxrt_model_io::Value::from_slice_i64(&[1], &[1])?);
+        let error = e
+            .verify_chained_block(pass, options, conflict, chained::predictions)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("already supplied"), "{error:#}");
+        assert_eq!(e.native_component_run_count(), before);
+    }
+    let pass = prefix(&mut e)?;
+    let before = e.native_component_run_count();
+    let error = e
+        .verify_chained_block(
+            pass,
+            options,
+            request()?.with_session_id("live"),
+            chained::predictions,
+        )
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("anonymous"), "{error:#}");
+    assert_eq!(e.native_component_run_count(), before);
+    let pass = prefix(&mut e)?;
+    let error = e
+        .verify_chained_block(pass, options, request()?, |_| Ok(vec![]))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("one per verified input"),
+        "{error:#}"
+    );
+
+    assert!(e.take_committed_workflow_publications().iter().any(|entry| matches!(
+        entry, nxrt_engine::pipeline::WorkflowOutputPublication::Materialized { output, payload, .. }
+            if output == "logits" && payload.shape()[1] == PROMPT_TOKENS.len() as i64
+    )), "failed verification displaced the public prefix");
+
+    let pass = prefix(&mut e)?;
+    let block = e.verify_chained_block(pass, options, request()?, chained::predictions)?;
+    let next = chained::suffix_request(1, block.materialized_len())?;
+    let mut foreign = engine(&fixture_root())?;
+    let before = foreign.native_component_run_count();
+    let error = foreign.resume_chained_block(block, next).err().unwrap();
+    assert!(error.to_string().contains("original engine"), "{error:#}");
+    assert_eq!(foreign.native_component_run_count(), before);
     Ok(())
 }
 
@@ -418,8 +569,8 @@ fn chained_recurrence_belongs_to_the_retained_pass() -> anyhow::Result<()> {
         "recurrence":{"kind":"invariant"},"management":"runtime","release_boundary":"session","service_group":"draft"});
     w["components"]["assistant"]["ports"]["inputs"]["prior"] = ty.clone();
     w["components"]["assistant"]["ports"]["outputs"]["next"] = ty;
-    w["steps"][0]["inputs"]["prior"] = json!("seed");
-    w["steps"][0]["outputs"]["next"] = json!("after");
+    w["steps"][1]["inputs"]["prior"] = json!("seed");
+    w["steps"][1]["outputs"]["next"] = json!("after");
     w["serving"]["state_service"]["groups"]["draft"] = json!({"binding":{"kind":"recurrent","layout":"scalar",
         "update":{"kind":"replace"},"ports":{"assistant":{"memory":{"input":"prior","output":"next"}}}}});
     doc["speculative"]["proposal_execution"]["recurrent"] =

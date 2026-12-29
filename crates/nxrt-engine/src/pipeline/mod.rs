@@ -473,6 +473,12 @@ impl GenerationControl {
 
 pub type PipelineTensors = HashMap<String, Value>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputVisibility {
+    Publish,
+    Private,
+}
+
 /// The bindings of one completed workflow invocation. Holds the producer's
 /// identity without borrowing its engine or pinning its session. The pass
 /// remains usable after later turns on that worker.
@@ -480,6 +486,7 @@ pub type PipelineTensors = HashMap<String, Value>;
 /// The bindings cannot be edited or rebuilt from an arbitrary tensor map.
 /// Consume the pass with [Self::into_tensors] for unrestricted inspection.
 pub struct RetainedWorkflowPass {
+    standalone: bool,
     origin: std::rc::Rc<()>,
     tensors: PipelineTensors,
 }
@@ -1687,6 +1694,7 @@ impl WorkflowRuntime {
         let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         Arc::new(runtime_state::WorkflowPlan {
             dense_prefix_axes: Default::default(),
+            chained_prompt: Default::default(),
             package_root,
             #[cfg(feature = "workflow-test-support")]
             provider_test_observer: None,
@@ -2007,6 +2015,7 @@ impl WorkflowRuntime {
         let runtime = Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
                 dense_prefix_axes: Default::default(),
+                chained_prompt: Default::default(),
                 package_root: directory.root.clone(),
                 #[cfg(feature = "workflow-test-support")]
                 provider_test_observer: config.__test_hooks.workflow_provider_test_observer.clone(),
@@ -2866,13 +2875,7 @@ impl WorkflowRuntime {
         &mut self,
         request: PipelineGenerateRequest,
     ) -> anyhow::Result<RetainedWorkflowPass> {
-        self.reject_candidate_tree_raw_execution("WorkflowRuntime::run_pipeline_retained")?;
-        self.reject_dflash_raw_execution("WorkflowRuntime::run_pipeline_retained")?;
-        let tensors = self.run_workflow_retained(request)?;
-        Ok(RetainedWorkflowPass {
-            origin: self.worker.publication_origin.clone(),
-            tensors,
-        })
+        self.run_workflow_retained(request, OutputVisibility::Publish)
     }
 
     /// Encode text with the same tokenizer this pipeline uses for prompts.
@@ -3603,6 +3606,7 @@ impl WorkflowRuntime {
             Ok(Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
                     dense_prefix_axes: Default::default(),
+                    chained_prompt: Default::default(),
                     #[cfg(feature = "workflow-test-support")]
                     provider_test_observer: self.plan.provider_test_observer.clone(),
                     package_root: self.plan.package_root.clone(),

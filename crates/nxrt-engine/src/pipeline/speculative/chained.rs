@@ -1,0 +1,286 @@
+//! Suffix-only execution for a single dense, invocation-scoped chain.
+//! Publication and the target's token selection policy stay with the caller.
+
+use std::rc::Rc;
+
+use anyhow::{Context as _, Result, ensure};
+use nxrt_metadata::{RuntimeInputRole, SemanticInputRole, WorkflowInputSource, WorkflowStateScope};
+use nxrt_model_io::Value;
+
+use super::super::OutputVisibility;
+use super::{
+    ChainedProposal, ChainedProposalOptions, PipelineTensors, ProposalAcceptance,
+    RetainedWorkflowPass, WorkflowRuntime,
+};
+use crate::{GeneratePrompt, PipelineGenerateRequest};
+
+/// A private verification result. The pending target token travels with the
+/// exact history it follows. Drop the block to discard it, or consume it in
+/// [Engine::resume_chained_block](crate::Engine::resume_chained_block).
+pub struct VerifiedChainedBlock {
+    origin: Rc<()>,
+    history: PipelineTensors,
+    position: usize,
+    proposal: ChainedProposal,
+    decision: ProposalAcceptance,
+}
+
+impl VerifiedChainedBlock {
+    pub fn proposal(&self) -> &ChainedProposal {
+        &self.proposal
+    }
+
+    pub fn decision(&self) -> &ProposalAcceptance {
+        &self.decision
+    }
+
+    /// Absolute position of the next input, excluding the pending token.
+    pub fn materialized_len(&self) -> usize {
+        self.position
+    }
+}
+
+impl WorkflowRuntime {
+    // Only a complete set of directly seeded, dense append histories can
+    // round-trip through a fresh invocation. Session owners and opaque
+    // stores have their own publication and recovery mechanisms.
+    fn resolve_chained_prompt(&self) -> Result<String> {
+        let (contract, _) = self.dense_history()?;
+        let plan = self.resolved_state_plan();
+        let workflow = &self.plan.workflow;
+        ensure!(
+            !contract.rollback_state.is_empty()
+                && plan.opaque_slots().groups().is_empty()
+                && workflow.effects.is_empty()
+                && self.plan.adapter_service.is_none(),
+            "suffix verification needs dense invocation histories without opaque slots, effects or adapters, use managed recovery for this workflow"
+        );
+        for (name, cell) in plan.cells() {
+            ensure!(
+                cell.lifecycle.scope == WorkflowStateScope::Invocation
+                    && (!cell.transaction.required || contract.rollback_state.contains(name)),
+                "state '{name}' cannot be carried by this block, include every semantic invocation cell in rollback_state or use its managed owner"
+            );
+        }
+        for component in [&contract.target, &contract.proposer] {
+            ensure!(
+                super::super::execution_admission::invocation_count(&workflow.steps, component)
+                    == 1,
+                "ambiguous chained binding for '{component}', use a single invocation per target and proposer"
+            );
+        }
+        let bindings = super::component_invocation(&workflow.steps, &contract.target)
+            .context("chained target needs a direct invocation for suffix execution")?
+            .0;
+        let mut prompts = workflow.inputs.iter().filter(|(name, input)| {
+            matches!(
+                input.role,
+                SemanticInputRole::Runtime {
+                    role: RuntimeInputRole::PromptTokens,
+                    ..
+                }
+            ) && bindings.values().any(|source| source == *name)
+        });
+        let (prompt, _) = prompts.next().context(
+            "chained verification needs a target input directly bound to a runtime prompt_tokens workflow input"
+        )?;
+        ensure!(
+            prompts.next().is_none(),
+            "ambiguous chained target tokens, bind exactly one prompt_tokens workflow input"
+        );
+        let mut occupied = std::collections::HashSet::from([prompt.as_str()]);
+        for name in &contract.rollback_state {
+            let cell = plan.cell(name).expect("dense history participant");
+            let seed = &cell.source.binding;
+            ensure!(
+                occupied.insert(seed.as_str())
+                    && cell.readers.iter().any(|reader| matches!(reader,
+                        nxrt_metadata::state_plan::StateReader::ComponentPort {component,binding,..}
+                            if component == &contract.target && binding == seed))
+                    && cell.writers.len() == 1
+                    && cell.writers[0].component.as_ref() == Some(&contract.target),
+                "state '{name}' must carry one append from target '{}' with a distinct direct input '{seed}', use exact recovery for transformed histories",
+                contract.target
+            );
+        }
+        Ok(prompt.clone())
+    }
+
+    fn check_chained_request(&self, request: &PipelineGenerateRequest) -> Result<&str> {
+        let prompt = self
+            .plan
+            .chained_prompt
+            .get_or_init(|| self.resolve_chained_prompt())
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+        ensure!(
+            request.session_id.is_none()
+                && request.component_overrides.is_empty()
+                && matches!(&request.request.prompt, GeneratePrompt::TokenIds(ids) if ids.is_empty()),
+            "chained suffixes own their token and history inputs, use an anonymous request with empty TokenIds and no component overrides"
+        );
+        let (contract, _) = self.dense_history()?;
+        let seeds = contract.rollback_state.iter().map(|cell| {
+            self.resolved_state_plan()
+                .cell(cell)
+                .expect("resolved rollback member")
+                .source
+                .binding
+                .as_str()
+        });
+        for name in std::iter::once(prompt.as_str()).chain(seeds) {
+            let declaration = self.plan.workflow.inputs.get(name).with_context(|| {
+                format!("chained input '{name}' must be a direct workflow input")
+            })?;
+            let occupied = match &declaration.source {
+                WorkflowInputSource::Application { name } => request.inputs.contains_key(name),
+                WorkflowInputSource::Request => false,
+                _ => anyhow::bail!(
+                    "chained input '{name}' must accept request or application tensors"
+                ),
+            };
+            ensure!(
+                !occupied && !request.inputs.contains_key(name),
+                "chained input '{name}' is already supplied, omit both the input and its application alias"
+            );
+        }
+        Ok(prompt)
+    }
+
+    fn bind_chained_suffix(
+        &self,
+        prompt: &str,
+        request: &mut PipelineGenerateRequest,
+        history: PipelineTensors,
+        tokens: &[i64],
+    ) -> Result<()> {
+        request.inputs.insert(
+            prompt.to_owned(),
+            Value::from_slice_i64(tokens, &[1, i64::try_from(tokens.len())?])?,
+        );
+        for (cell, value) in history {
+            let seed = &self
+                .resolved_state_plan()
+                .cell(&cell)
+                .expect("resolved rollback member")
+                .source
+                .binding;
+            // Retained execution keeps request bindings for replay. Share
+            // owned CPU histories so rebinding does not copy the whole past.
+            let value = if value.alias_owner().is_none()
+                && value.placement().is_none()
+                && value.foreign_storage().is_none()
+            {
+                let shape = value.shape().to_vec();
+                Value::into_alias_with_shape(value, &shape)?
+            } else {
+                value
+            };
+            request.inputs.insert(seed.clone(), value);
+        }
+        Ok(())
+    }
+
+    // Compare each live extent independently. Different layers need not
+    // use the same symbolic dimension or even the same physical axis.
+    fn chained_position(&self, pass: &RetainedWorkflowPass) -> Result<usize> {
+        pass.ensure_owner(self)?;
+        ensure!(
+            pass.standalone,
+            "run the chained prefix without a named session or component overrides"
+        );
+        let (contract, axes) = self.dense_history()?;
+        let mut position = None;
+        for (name, &axis) in contract.rollback_state.iter().zip(axes) {
+            let value = self.retained_state_value(&pass.tensors, name)?;
+            let extent = value
+                .shape()
+                .get(axis)
+                .and_then(|&n| usize::try_from(n).ok())
+                .with_context(|| {
+                    format!("invalid chained history '{name}', check its sequence axis {axis}")
+                })?;
+            ensure!(
+                position.is_none_or(|n| n == extent),
+                "chained history '{name}' has {extent} positions, supply a prefix with one common materialized length"
+            );
+            position = Some(extent);
+        }
+        position.context("suffix verification needs at least one append history in rollback_state")
+    }
+
+    pub(crate) fn verify_chained_block(
+        &mut self,
+        prefix: RetainedWorkflowPass,
+        options: ChainedProposalOptions,
+        mut request: PipelineGenerateRequest,
+        select: impl FnOnce(&RetainedWorkflowPass) -> Result<Vec<i64>>,
+    ) -> Result<VerifiedChainedBlock> {
+        let position = self.chained_position(&prefix)?;
+        let prompt = self.check_chained_request(&request)?;
+        let ids = prefix
+            .tensors
+            .get(prompt)
+            .context("retained prefix lacks its prompt_tokens input")?;
+        ensure!(
+            matches!(ids.shape(), [1, n] if *n > 0)
+                && ids.dtype() == nxrt_model_io::DataType::Int64,
+            "chained suffixes require one nonempty Int64 token row, got {:?} {:?}",
+            ids.dtype(),
+            ids.shape()
+        );
+        let last = ids
+            .as_raw_bytes()
+            .context("keep chained prompt token IDs host-readable")?
+            .last_chunk::<8>()
+            .context("empty prompt_tokens backing")?;
+        ensure!(
+            i64::from_le_bytes(*last) == options.seed_token,
+            "seed_token must match the last token of the retained prefix, use the preceding pending token"
+        );
+        let proposal = self.propose_chained(&prefix, options)?;
+        let history = self.speculative_rollback_state(prefix)?;
+        self.bind_chained_suffix(prompt, &mut request, history, &proposal.tokens)?;
+        let verified = self.run_workflow_retained(request, OutputVisibility::Private)?;
+        ensure!(
+            position.checked_add(proposal.tokens.len()) == Some(self.chained_position(&verified)?),
+            "verification did not append exactly the proposal width, check the target's history bindings"
+        );
+        let predictions = select(&verified)?;
+        let decision = ProposalAcceptance::from_predictions(&proposal, &predictions)?;
+        let mut history = self.speculative_rollback_state(verified)?;
+        let position = position + decision.materialized().len();
+        self.rollback_speculative_state(&mut history, position)?;
+        Ok(VerifiedChainedBlock {
+            origin: self.worker.publication_origin.clone(),
+            history,
+            position,
+            proposal,
+            decision,
+        })
+    }
+
+    pub(crate) fn resume_chained_block(
+        &mut self,
+        block: VerifiedChainedBlock,
+        mut request: PipelineGenerateRequest,
+    ) -> Result<RetainedWorkflowPass> {
+        ensure!(
+            Rc::ptr_eq(&self.worker.publication_origin, &block.origin),
+            "verified block belongs to a different workflow worker, resume on the original engine"
+        );
+        let prompt = self.check_chained_request(&request)?;
+        self.bind_chained_suffix(
+            prompt,
+            &mut request,
+            block.history,
+            &[block.decision.pending_token()],
+        )?;
+        let pass = self.run_workflow_retained(request, OutputVisibility::Private)?;
+        ensure!(
+            block.position.checked_add(1) == Some(self.chained_position(&pass)?),
+            "resume did not append exactly one pending token, check the target's history bindings"
+        );
+        Ok(pass)
+    }
+}

@@ -573,6 +573,10 @@ CASES = {
         "state_plan::tests::read_only_artifact_output_cannot_displace_the_final_writer",
     ],
     "nxrt-engine-test-gemma4_chained_workflow": [
+        "suffix_verification_and_pending_resume_match_fresh_history",
+        "suffix_verification_rejects_conflicting_owners_before_dispatch",
+        "speculative_decode_equals_greedy_decode",
+        "mixed_head_dim_speculative_decode_equals_greedy_decode",
         "chained_recurrence_belongs_to_the_retained_pass",
         "retained_pass_rejects_another_worker_with_identical_bindings",
         "verification_separates_materialized_inputs_from_pending_token",
