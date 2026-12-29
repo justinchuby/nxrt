@@ -210,6 +210,11 @@ Dynamic SD, SDXL and AnimateDiff encode a shared prompt once per active guidance
 then gather the resulting embeddings for each image or frame. Explicit token matrices keep
 per-image conditioning. With guidance, the
 first half contains the negative prompt, defaulting to the empty string.
+When the source declares `force_zeros_for_empty_prompt`, dynamic dual-CLIP
+text workflows skip encoding omitted negative rows. They supply zero token
+features and zero pooled projections for those rows while retaining both
+guidance groups for denoising. An explicit empty string still runs both towers
+on the negative text.
 Use `with_negative_prompt` or `nxrt generate --negative-prompt` to supply
 it. Each tower encodes the same text with its own tokenizer. For different
 prompts per image, supply complete token matrices and omit negative text.

@@ -1372,10 +1372,14 @@ fn conditioning(
             feeds.extend([("ids_2", "input_ids_2"), ("time_ids", "geometry")]);
             results.extend([("tokens_2", "clip_ids_2"), ("geometry", "clip_geometry")]);
         }
-        stages.push(Stage::policy(
-            "guidance_rows",
-            nxrt_mobius::models::diffusion::policy::guidance_rows(limits, xl, layout)?,
-        ));
+        use nxrt_mobius::models::diffusion::policy;
+        let selection = if xl && zero_omitted {
+            feeds.push(("negative_present", "negative_present"));
+            policy::optional_negative_rows(limits, xl)?
+        } else {
+            policy::guidance_rows(limits, xl, layout)?
+        };
+        stages.push(Stage::policy("guidance_rows", selection));
         workflow = workflow.step(invoke("guidance_rows", feeds, results));
         ("clip_ids", "clip_mask", "clip_ids_2", "clip_geometry")
     } else {

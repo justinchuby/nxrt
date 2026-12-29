@@ -2779,47 +2779,64 @@ fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<(
 
 #[test]
 fn shared_prompts_reach_both_clip_towers_once_per_active_group() -> Result<()> {
-    use nxrt_mobius::models::diffusion::policy::{geometry::PromptLayout, guidance_rows};
+    use nxrt_mobius::models::diffusion::policy::{
+        geometry::PromptLayout, guidance_rows, optional_negative_rows,
+    };
     use nxrt_session::{InferenceSession, Tensor};
-    let graph = guidance_rows(
-        media_options(NoiseInput::Supplied, 1, 2).graph_limits,
-        true,
-        PromptLayout::NegativeFirst,
-    )?;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
-        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
-        .build()?;
-    for (scale, rows, expected, mapping) in [
-        (1., 2, vec![1], vec![0, 0, 0]),
-        (2., 2, vec![0, 1], vec![0, 0, 0, 1, 1, 1]),
-        (1., 6, vec![3, 4, 5], vec![0, 1, 2]),
-        (2., 6, vec![0, 1, 2, 3, 4, 5], vec![0, 1, 2, 3, 4, 5]),
-    ] {
-        let ids = Tensor::from_i64(&[rows, 1], &(0..rows as i64).collect::<Vec<_>>())?;
-        let second = Tensor::from_i64(&[rows, 1], &(10..10 + rows as i64).collect::<Vec<_>>())?;
-        let result = session.run(&[
-            ("ids", &ids),
-            ("ids_2", &second),
-            ("scale", &Tensor::from_f32(&[], &[scale])?),
-            ("batch", &Tensor::from_i64(&[], &[3])?),
-            ("time_ids", &Tensor::from_f32(&[1, 6], &[1.; 6])?),
-        ])?;
-        let get = |name: &str| {
-            &result[session
-                .outputs()
-                .iter()
-                .position(|o| o.name == name)
-                .unwrap()]
+    let limits = media_options(NoiseInput::Supplied, 1, 2).graph_limits;
+    for present in [None, Some(true), Some(false)] {
+        let graph = if present.is_some() {
+            optional_negative_rows(limits, true)?
+        } else {
+            guidance_rows(limits, true, PromptLayout::NegativeFirst)?
         };
-        assert_eq!(get("tokens").to_vec_i64(), expected);
-        assert_eq!(
-            get("tokens_2").to_vec_i64(),
-            expected.iter().map(|i| i + 10).collect::<Vec<_>>()
-        );
-        assert_eq!(get("attention").shape, [expected.len(), 1]);
-        assert_eq!(get("conditioning_rows").to_vec_i64(), mapping);
-        assert_eq!(get("geometry").shape, [mapping.len(), 6]);
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+            .build()?;
+        for (scale, rows, expected, mapping) in [
+            (1., 2, vec![1], vec![0, 0, 0]),
+            (2., 2, vec![0, 1], vec![0, 0, 0, 1, 1, 1]),
+            (1., 6, vec![3, 4, 5], vec![0, 1, 2]),
+            (2., 6, vec![0, 1, 2, 3, 4, 5], vec![0, 1, 2, 3, 4, 5]),
+        ] {
+            let ids = Tensor::from_i64(&[rows, 1], &(0..rows as i64).collect::<Vec<_>>())?;
+            let second = Tensor::from_i64(&[rows, 1], &(10..10 + rows as i64).collect::<Vec<_>>())?;
+            let (expected, mapping) = match (present, scale > 1., rows) {
+                (Some(false), true, 2) => (vec![1], vec![0; 6]),
+                (Some(false), true, 6) => (vec![3, 4, 5], vec![0, 1, 2, 0, 1, 2]),
+                _ => (expected, mapping),
+            };
+            let inputs = [
+                ("ids", &ids),
+                ("ids_2", &second),
+                ("scale", &Tensor::from_f32(&[], &[scale])?),
+                ("batch", &Tensor::from_i64(&[], &[3])?),
+                ("time_ids", &Tensor::from_f32(&[1, 6], &[1.; 6])?),
+            ];
+            let mut feeds = inputs.to_vec();
+            let flag;
+            if let Some(present) = present {
+                flag = Tensor::from_raw(nxrt_ir::DataType::Bool, vec![], &[u8::from(present)])?;
+                feeds.push(("negative_present", &flag));
+            }
+            let result = session.run(&feeds)?;
+            let get = |name: &str| {
+                &result[session
+                    .outputs()
+                    .iter()
+                    .position(|o| o.name == name)
+                    .unwrap()]
+            };
+            assert_eq!(get("tokens").to_vec_i64(), expected);
+            assert_eq!(
+                get("tokens_2").to_vec_i64(),
+                expected.iter().map(|i| i + 10).collect::<Vec<_>>()
+            );
+            assert_eq!(get("attention").shape, [expected.len(), 1]);
+            assert_eq!(get("conditioning_rows").to_vec_i64(), mapping);
+            assert_eq!(get("geometry").shape, [mapping.len(), 6]);
+        }
     }
     Ok(())
 }

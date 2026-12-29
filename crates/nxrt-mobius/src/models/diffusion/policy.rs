@@ -391,14 +391,18 @@ fn check_dtype(dtype: DataType) -> Result<DataType> {
 // Classifier-free guidance places the negative group before the positive one.
 fn cfg_rows(op: &mut OpBuilder<'_>, scale: &Value, prompts: Input<'_>) -> Result<(Value, Value)> {
     let enabled = op.onnx("Greater", &[scale.into(), Input::F32(1.)], &[])?;
-    let offset = op.onnx("Where", &[(&enabled).into(), Input::I64(0), prompts], &[])?;
+    let indices = prompt_indices(op, &enabled, prompts)?;
+    Ok((enabled, indices))
+}
+
+fn prompt_indices(op: &mut OpBuilder<'_>, paired: &Value, prompts: Input<'_>) -> Result<Value> {
+    let offset = op.onnx("Where", &[paired.into(), Input::I64(0), prompts], &[])?;
     let end = op.onnx("Add", &[prompts, prompts], &[])?;
-    let indices = op.onnx(
+    op.onnx(
         "Range",
         &[(&offset).into(), (&end).into(), Input::I64(1)],
         &[],
-    )?;
-    Ok((enabled, indices))
+    )
 }
 
 /// Use one shared class or one per image. The final embedding row is
@@ -558,6 +562,26 @@ pub fn guidance_rows(
     dual_encoder: bool,
     layout: geometry::PromptLayout,
 ) -> Result<Graph> {
+    build_guidance_rows(limits, dual_encoder, layout, false)
+}
+
+/// Use with mask_negative_conditioning when omitted negative prompts mean
+/// zero features. An explicitly supplied empty string still runs both groups.
+pub fn optional_negative_rows(limits: Limits, dual_encoder: bool) -> Result<Graph> {
+    build_guidance_rows(
+        limits,
+        dual_encoder,
+        geometry::PromptLayout::NegativeFirst,
+        true,
+    )
+}
+
+fn build_guidance_rows(
+    limits: Limits,
+    dual_encoder: bool,
+    layout: geometry::PromptLayout,
+    zero_omitted: bool,
+) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
     let batch = g.input("batch", DataType::Int64, vec![])?;
     let (ids, second) = prompt_rows(&mut g, dual_encoder)?;
@@ -568,21 +592,39 @@ pub fn guidance_rows(
         &[],
     )?;
     let prompts = g.ops().div(&batch, &stride)?;
-    let indices = match layout {
-        geometry::PromptLayout::Positive => g.ops().onnx(
-            "Range",
-            &[Input::I64(0), (&prompts).into(), Input::I64(1)],
-            &[],
-        )?,
+    let (indices, paired) = match layout {
+        geometry::PromptLayout::Positive => (
+            g.ops().onnx(
+                "Range",
+                &[Input::I64(0), (&prompts).into(), Input::I64(1)],
+                &[],
+            )?,
+            None,
+        ),
         geometry::PromptLayout::NegativeFirst => {
             let scale = g.input("scale", F, vec![])?;
             let (enabled, indices) = cfg_rows(&mut g.ops(), &scale, (&prompts).into())?;
             g.output("enabled", &enabled)?;
-            indices
+            (indices, zero_omitted.then_some(enabled))
         }
     };
     let mut op = g.ops();
     let mapping = conditioning_rows(&mut op, &indices, (&stride).into())?;
+    // Guidance still needs both groups even when only positive rows enter
+    // the towers. Reuse those rows as placeholders until the join zeros
+    // the negative group. Keep the original geometry for the denoiser.
+    let (indices, mapping) = if let Some(paired) = paired {
+        let present = g.input("negative_present", DataType::Bool, vec![])?;
+        let mut op = g.ops();
+        let encode_pair = op.onnx("And", &[(&present).into(), (&paired).into()], &[])?;
+        let indices = prompt_indices(&mut op, &encode_pair, (&prompts).into())?;
+        let size = op.shape(&indices)?;
+        let count = column(&mut op, &size, 0)?;
+        let mapping = op.onnx("Mod", &[(&mapping).into(), (&count).into()], &[])?;
+        (indices, mapping)
+    } else {
+        (indices, mapping)
+    };
     g.output("conditioning_rows", &mapping)?;
     let mut op = g.ops();
     let tokens = op.onnx("Gather", &[(&ids).into(), (&indices).into()], &[])?;
