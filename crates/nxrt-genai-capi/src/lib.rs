@@ -258,6 +258,40 @@ pub unsafe extern "C" fn oge_sampler_free(sampler: *mut OgeSampler) {
 /// Opaque handle to a loaded generation engine.
 pub struct OgeEngine(Engine);
 
+/// Validate the default managed text workflow declarations without binding
+/// sessions or running kernels. Returns 1 on success, 0 with oge_last_error
+/// on failure. Loading revalidates the package and may still fail.
+///
+/// # Safety
+/// path must be a valid NUL-terminated UTF-8 package path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oge_check_text_generation(path: *const c_char) -> i32 {
+    clear_last_error();
+    guard("oge_check_text_generation", 0, || {
+        if path.is_null() {
+            set_last_error("oge_check_text_generation: null path");
+            return 0;
+        }
+        let check = || -> anyhow::Result<()> {
+            let root = unsafe { CStr::from_ptr(path) }.to_str()?;
+            let package = nxrt_engine::managed::PreparedWorkflowPackage::discover(
+                Path::new(root),
+                None,
+                &EngineConfig::default(),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("no default managed workflow"))?;
+            package.check_text_generation()
+        };
+        match check() {
+            Ok(()) => 1,
+            Err(err) => {
+                set_last_error(format!("oge_check_text_generation: {err:#}"));
+                0
+            }
+        }
+    })
+}
+
 fn open_engine(path: &Path) -> anyhow::Result<Engine> {
     let config = EngineConfig::default();
     if let Some(package) =

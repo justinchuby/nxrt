@@ -369,7 +369,12 @@ extension PlaygroundUITests {
     }
     app.swipeUp()
     app.buttons["Add text generation example"].tap()
+    let inspect = app.buttons["Inspect model"]
+    XCTAssertTrue(inspect.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Generate up to 128 tokens"].exists)
+    inspect.tap()
     let generate = app.buttons["Generate up to 128 tokens"]
+    if !generate.waitForExistence(timeout: 2) { app.swipeUp() }
     XCTAssertTrue(generate.waitForExistence(timeout: 5))
     for _ in 0..<2 {
       generate.tap()
@@ -403,6 +408,8 @@ extension PlaygroundUITests {
     let inspect = app.buttons["Inspect model"]
     XCTAssertTrue(inspect.waitForExistence(timeout: 5), app.debugDescription)
     inspect.tap()
+    XCTAssertTrue(app.buttons["Text workflow unavailable"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Try text generation"].exists)
     app.swipeUp()
     XCTAssertTrue(app.staticTexts["Package default graph · weights checked at load"].waitForExistence(timeout: 5))
     #if TEST_DRIFT_METAL

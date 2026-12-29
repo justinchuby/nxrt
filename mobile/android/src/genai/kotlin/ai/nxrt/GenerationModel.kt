@@ -33,6 +33,11 @@ class GenerationModel private constructor() : Closeable {
     private var engine = 0L // Owner thread only.
 
     companion object {
+        /** Checks the default managed workflow without binding sessions or testing device support. */
+        suspend fun checkTextGeneration(file: File) = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            GenerationNative.checkTextGeneration(file.absolutePath.utf8("Model path"))
+        }
+
         suspend fun load(file: File): GenerationModel {
             val path = file.absolutePath.utf8("Model path")
             val model = GenerationModel()
@@ -139,6 +144,7 @@ private class Turn {
 
 private object GenerationNative {
     init { System.loadLibrary("nxrt_jni") }
+    external fun checkTextGeneration(path: ByteArray)
     external fun open(path: ByteArray): Long
     external fun request(engine: Long): Long
     external fun cancel(handle: Long)

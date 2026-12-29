@@ -322,6 +322,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
+  @State private var packageCheck: (canGenerate: Bool, details: String)?
   @State private var declaration: ModelDeclaration?
   @State private var edits: [String: String] = [:]
   @State private var result: String?
@@ -600,6 +601,7 @@ struct Models: View {
     browser = nil
     hits = nil
     declaration = nil
+    packageCheck = nil
     edits = [:]
     result = nil
     report = nil
@@ -676,8 +678,13 @@ struct Models: View {
         }
       }
     }
-    if entry.packaged {
-      PackageGeneration(entry: entry, admission: admission, start: { useModel(entry, $0) })
+    if entry.packaged, let check = packageCheck {
+      DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : "Text workflow unavailable") {
+        Text(check.details).font(.caption).textSelection(.enabled)
+      }
+      if check.canGenerate {
+        PackageGeneration(entry: entry, admission: admission, start: { useModel(entry, $0) })
+      }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
       SpeechLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
@@ -759,8 +766,30 @@ struct Models: View {
     let measure = count > 1
     let path = try await selected.open()
     if mode == .source {
-      let source = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
-      declaration = source
+      let graph: ModelDeclaration?
+      var details: [String] = []
+      do {
+        graph = try await Session.inspect(path, maxLoadBytes: Int(Library.limit))
+      } catch {
+        guard selected.packaged else { throw error }
+        graph = nil
+        details.append("Default graph: \(error.localizedDescription)")
+      }
+      if selected.packaged {
+        try Task.checkCancellation()
+        let available: Bool
+        do {
+          try await GenerationModel.checkTextGeneration(path)
+          available = true
+          details.append("The default text workflow passed declaration checks. Device support and weights are checked at load.")
+        } catch {
+          available = false
+          details.append(error.localizedDescription)
+        }
+        try Task.checkCancellation()
+        packageCheck = (available, details.joined(separator: "\n"))
+      }
+      declaration = graph
       return
     }
     let before = measure ? try HostConditions(admission) : nil

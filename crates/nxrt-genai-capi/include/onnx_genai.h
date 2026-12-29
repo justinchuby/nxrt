@@ -135,6 +135,16 @@ struct OgeSampler *oge_sampler_new(struct OgeSamplerVTable vtable);
 void oge_sampler_free(struct OgeSampler *sampler);
 
 /*
+ Validate the default managed text workflow declarations without binding
+ sessions or running kernels. Returns 1 on success, 0 with oge_last_error
+ on failure. Loading revalidates the package and may still fail.
+
+ # Safety
+ path must be a valid NUL-terminated UTF-8 package path.
+ */
+int32_t oge_check_text_generation(const char *path);
+
+/*
  Load a model directory or managed .nxrtpackage default text workflow.
  Returns null on failure (see
  [`oge_last_error`]). Free with `oge_engine_free`.

@@ -747,6 +747,15 @@ const char *finishReason(OgeFinish value) {
 }
 } // namespace
 
+extern "C" JNIEXPORT void JNICALL
+Java_ai_nxrt_GenerationNative_checkTextGeneration(JNIEnv *env, jobject, jbyteArray input) {
+    guarded<jint>(env, [&] {
+        const auto path = utf8(env, input);
+        if (!oge_check_text_generation(path.c_str())) generationFailure(env);
+        return 0;
+    });
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_ai_nxrt_GenerationNative_open(JNIEnv *env, jobject, jbyteArray input) {
     return guarded<jlong>(env, [&] {
