@@ -37,6 +37,9 @@
 //!   [`std::panic::catch_unwind`]; a panic becomes a null/`0` return plus a
 //!   recorded error, never an unwind into C (which is undefined behavior).
 
+mod stream;
+pub use stream::*;
+
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -255,7 +258,21 @@ pub unsafe extern "C" fn oge_sampler_free(sampler: *mut OgeSampler) {
 /// Opaque handle to a loaded generation engine.
 pub struct OgeEngine(Engine);
 
-/// Load a model directory into an engine. Returns null on failure (see
+fn open_engine(path: &Path) -> anyhow::Result<Engine> {
+    let config = EngineConfig::default();
+    if let Some(package) =
+        nxrt_engine::managed::PreparedWorkflowPackage::discover(path, None, &config)?
+    {
+        package.check_text_generation()?;
+        let capacity = package.generation_capacity()?;
+        package.into_engine(capacity, None)
+    } else {
+        Engine::from_dir(path, config)
+    }
+}
+
+/// Load a model directory or managed .nxrtpackage default text workflow.
+/// Returns null on failure (see
 /// [`oge_last_error`]). Free with `oge_engine_free`.
 ///
 /// # Safety
@@ -277,7 +294,7 @@ pub unsafe extern "C" fn oge_engine_load(model_dir: *const c_char) -> *mut OgeEn
                 return ptr::null_mut();
             }
         };
-        match Engine::from_dir(Path::new(dir), EngineConfig::default()) {
+        match open_engine(Path::new(dir)) {
             Ok(engine) => Box::into_raw(Box::new(OgeEngine(engine))),
             Err(err) => {
                 set_last_error(format!("oge_engine_load: {err:#}"));

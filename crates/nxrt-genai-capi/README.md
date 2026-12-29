@@ -19,7 +19,10 @@ declarations. CI checks the header and the compiled library's exported symbols.
 | Function | Purpose |
 | --- | --- |
 | `oge_sampler_new` / `oge_sampler_free` | build/destroy a foreign sampler from an `OgeSamplerVTable` |
-| `oge_engine_load` / `oge_engine_free` | load/free a model directory |
+| `oge_engine_load` / `oge_engine_free` | load/free a decoder directory or a managed text workflow |
+| `oge_generation_new` / `oge_generation_free` | own one stream request |
+| `oge_engine_stream` | deliver token IDs and UTF-8 fragments, then return a terminal reason |
+| `oge_generation_cancel` | request cancellation from any thread |
 | `oge_engine_generate` | generate with the engine's default sampler |
 | `oge_engine_generate_with_sampler` | generate with your sampler (consumes it) |
 | `oge_string_free` | free any `char*` this library returns |
@@ -41,6 +44,28 @@ Any external side effects of earlier callback invocations belong to the caller.
 Native decoder generation supplies host logits and bypasses device token
 selection and speculative proposals for a custom sampler. A workflow with
 its own graph-defined sampling step cannot accept a replacement callback.
+
+## Streaming from a binding
+
+Load and drive the engine on a dedicated thread. A managed `.nxrtpackage`
+must declare a default text generation workflow with opaque state slots, its
+tokenizer artifacts and a positive context capacity. A tensor-only archive
+can be opened with the Session SDK.
+
+Create one request per invocation. Publish it to the cancelling thread under
+a lock, then release the lock before calling `oge_engine_stream`. The prompt
+and callback data stay live until the call returns. The callback receives a
+borrowed UTF-8 slice, which can be empty while a character is incomplete.
+Copy it before returning. Use a bounded handoff and wake blocked producers
+when the consumer detaches. Return zero to stop.
+
+Native decoding can publish committed prefixes. A transactional workflow may
+deliver its tokens only after committing the entire turn. Cancellation stops
+further delivery and leaves committed work intact. The return value is the
+only terminal event. Copy `oge_last_error()` on that thread for
+`OGE_FINISH_ERROR`. After return, unpublish the request under the same lock
+and wait for outstanding cancel calls before freeing it. Serialize engine
+destruction with generation. See the [C and C++ lifetime tests](../../scripts/conformance/lifecycle.c).
 
 ## Build
 

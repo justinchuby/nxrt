@@ -68,6 +68,77 @@ static void drop_on_thread(OgeSampler *sampler) {
 }
 #endif
 
+typedef enum { BEFORE, DECLINE, CROSS_THREAD, COMPLETE } Mode;
+
+typedef struct {
+    OgeGeneration *request;
+    Mode mode;
+    size_t count;
+    size_t size;
+    char output[128];
+} Stream;
+
+#ifdef _WIN32
+static unsigned __stdcall cancel_request(void *request) {
+    oge_generation_cancel((OgeGeneration *)request);
+    return 0;
+}
+#else
+static void *cancel_request(void *request) {
+    oge_generation_cancel((OgeGeneration *)request);
+    return NULL;
+}
+#endif
+
+static uint8_t receive(void *data, uint32_t token, const uint8_t *bytes, size_t len) {
+    Stream *stream = (Stream *)data;
+    assert(token < 32 && bytes && len < sizeof(stream->output) - stream->size);
+    memcpy(stream->output + stream->size, bytes, len);
+    stream->size += len;
+    stream->count++;
+    if (stream->mode == CROSS_THREAD) {
+        /* A blocked consumer must not hold the producer cancellation lock. */
+#ifdef _WIN32
+        HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, cancel_request, stream->request, 0, NULL);
+        assert(thread && WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+        assert(CloseHandle(thread));
+#else
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, cancel_request, stream->request));
+        assert(!pthread_join(thread, NULL));
+#endif
+    }
+    return stream->mode != DECLINE;
+}
+
+static void check_stream(OgeEngine *engine, Mode mode) {
+    Stream stream = {oge_generation_new(engine), mode, 0, 0, {0}};
+    assert(stream.request);
+    const uint8_t prompt[] = {'a'};
+    const uint8_t invalid[] = {0xff};
+    assert(oge_engine_stream(engine, stream.request, invalid, 1, 3, receive, &stream) == OGE_FINISH_ERROR);
+    assert(oge_last_error() && strstr(oge_last_error(), "UTF-8"));
+    assert(oge_engine_stream(engine, stream.request, prompt, 1, 3, NULL, &stream) == OGE_FINISH_ERROR);
+    assert(oge_last_error() && stream.count == 0);
+    if (mode == BEFORE) oge_generation_cancel(stream.request);
+    OgeFinish result = oge_engine_stream(engine, stream.request, prompt, 1, 3, receive, &stream);
+    if (result == OGE_FINISH_ERROR) fprintf(stderr, "stream failed: %s\n", oge_last_error());
+    assert(!oge_last_error());
+    if (mode == COMPLETE) {
+        assert(result == OGE_FINISH_MAX_TOKENS && stream.count == 3);
+        char *reference = oge_engine_generate(engine, "a", 3);
+        assert(reference && strlen(reference) == stream.size && !strcmp(reference, stream.output));
+        oge_string_free(reference);
+    } else {
+        assert(result == OGE_FINISH_CANCELLED);
+        assert(stream.count == (mode == BEFORE ? 0u : 1u));
+    }
+    assert(oge_engine_stream(engine, stream.request, prompt, 1, 3, receive, &stream) == OGE_FINISH_ERROR);
+    assert(oge_last_error() && strstr(oge_last_error(), "fresh"));
+    oge_generation_cancel(stream.request);
+    oge_generation_free(stream.request);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     for (int i = 0; i < 4; i++) {
@@ -95,6 +166,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "generation failed: %s\n", oge_last_error());
             return EXIT_FAILURE;
         }
+        check_stream(engine, BEFORE);
+        check_stream(engine, DECLINE);
+        check_stream(engine, CROSS_THREAD);
+        check_stream(engine, COMPLETE);
         oge_engine_free(engine);
         oge_string_free(text);
     }
