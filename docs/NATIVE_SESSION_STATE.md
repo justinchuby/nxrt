@@ -1301,6 +1301,70 @@ Release wakes an idle owner even when its ordinary command queue is full.
 Shutdown or failure invalidates all local pins. To survive a worker loss,
 capture a portable `SessionRecoveryPoint` while the source is live.
 
+### Measure storage held by local pins
+
+Use this before deciding whether to keep a scored branch. For a managed
+workflow with opaque slots, compare the live client IDs with the same
+set plus the selected pins. Use the registry that issued the pins and
+the driver for the original model instance. The worker reads the slot
+backing in place. Only the counts come back.
+
+```rust
+use nxrt_serving::{
+    driver::{EngineDriver, LocalSessionPin, SlotScope},
+    session::SessionRegistry,
+};
+
+pub async fn extra_history_bytes(
+    driver: &EngineDriver,
+    sessions: &SessionRegistry,
+    live: &[&str],
+    saved: &[LocalSessionPin],
+) -> anyhow::Result<u64> {
+    let usage = driver.workflow_slot_retention(
+        sessions, live, saved, SlotScope::Group("history".into()),
+    ).await?;
+    println!("live {} B, with pins {} B",
+             usage.live.unique_bytes, usage.combined.unique_bytes);
+    Ok(usage.additional_bytes())
+}
+```
+
+Pass `&[parent_id]` and `std::slice::from_ref(&pin)` after capturing the
+child above. Omit closed names. With no live names, the result counts
+all backing selected by the pins. With no pins, read `usage.live` for the
+current footprint. Replace `history` with your declared group name,
+choose `SlotScope::Slot("left".into())` for one slot or `SlotScope::All`
+for the union. Group and slot names are separate. Engine calls borrow
+scope names as `SlotScope<&str>`. The queued driver takes `SlotScope<String>`.
+
+- Supply each name and capture once. A cloned handle is still the same
+  capture. Two distinct captures can share every page.
+- Query one worker at a time. Shared backing across workers can appear
+  in both results. The [accounting limits](genai/WORKFLOW_CHECKPOINTS.md#how-much-storage-do-checkpoints-add)
+  apply even after a session closes. Portable recovery points have a
+  separate [restore estimate](#estimate-restore-costs-on-serving-workers).
+- Release turn leases before calling. The worker measures the current
+  committed turns when it handles the request. A busy or moved session
+  rejects the whole query. Refresh placement and retry after the turn.
+  Cancelling while queued releases the request without holding a lease
+  or keeping the pin alive.
+
+Run the [two CPU tests](../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+without downloading a model.
+
+```sh
+bazelisk test //:nxrt-serving-test \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=local_pin_storage --test_output=all --nocache_test_results
+```
+
+Expect two passes. The fixture has 80 logical bytes in one live slot.
+Pinning that same turn brings the logical total to 160 bytes with **zero
+additional backing**. After closing the live name, the pin alone keeps
+the original backing. The second test blocks the worker to exercise
+cancellation, lease conflicts and closure during queueing.
+
 ### Retention and publication
 
 A fork or checkpoint of the active decoder can fund one immutable Host

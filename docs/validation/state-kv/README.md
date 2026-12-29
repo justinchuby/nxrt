@@ -470,6 +470,12 @@ new snapshot. A private opaque package admits local forks independently
 of portable export. A [tensor-only workflow](../../../crates/nxrt-engine/tests/workflow_session_continuation.rs)
 checks both sides of preparation when the position stays at zero.
 
+[Local pin accounting](../../NATIVE_SESSION_STATE.md#measure-storage-held-by-local-pins)
+checks shared pages before and after closing a writer. Reject duplicate
+handles, foreign registries and colliding IDs on different workers. Queue
+a query behind a busy worker, then cancel, lease or close a selected name.
+Check that refusal releases earlier leases.
+
 The [versioned serving tests](../../../crates/nxrt-serving/src/driver/tests.rs)
 use two Native CPU workers with colliding local session IDs. Compare a
 buffered turn followed by a streamed delta against fresh full input. Reject

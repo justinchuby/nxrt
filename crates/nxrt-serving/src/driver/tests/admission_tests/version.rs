@@ -184,6 +184,183 @@ fn checkpoint_workers() -> anyhow::Result<(tempfile::TempDir, crate::Runtime)> {
 }
 
 #[tokio::test]
+async fn local_pin_storage_counts_one_worker_after_close() -> anyhow::Result<()> {
+    let (_dir, runtime) = checkpoint_workers()?;
+    let model = runtime.registry.load("workflow").await?;
+    let driver = &model.engine;
+    let sessions = &runtime.sessions;
+    let owner = driver
+        .register_session(sessions, "active".into(), Some(WorkerId::new(1)), None)
+        .await?
+        .binding;
+    session_turn(driver, sessions, "active", vec![1, 2, 3]).await?;
+    let lease = || sessions.acquire(owner.clone(), "active").unwrap();
+    let version = driver.session_version(&lease()).await?;
+    let pin = driver
+        .pin_session_at_version(lease(), version.clone())
+        .await?;
+    let second = driver
+        .pin_session_at_version(lease(), version.clone())
+        .await?;
+    let saved = std::slice::from_ref(&pin);
+    let usage = driver
+        .workflow_slot_retention(
+            sessions,
+            &["active"],
+            saved,
+            SlotScope::Group("history".into()),
+        )
+        .await?;
+    assert_eq!(usage.live.logical_bytes, 80);
+    assert_eq!(usage.combined.logical_bytes, 160);
+    assert_eq!(usage.additional_bytes(), 0);
+    assert_eq!(
+        driver
+            .workflow_slot_retention(sessions, &["active"], &[], SlotScope::All)
+            .await?
+            .combined,
+        usage.live
+    );
+    assert_eq!(driver.session_version(&lease()).await?, version);
+    let remote = driver
+        .register_session(sessions, "remote".into(), Some(WorkerId::PRIMARY), None)
+        .await?
+        .binding;
+    assert_eq!(
+        remote.placement().engine_session_id,
+        owner.placement().engine_session_id
+    );
+    let error = driver
+        .workflow_slot_retention(sessions, &["remote"], saved, SlotScope::All)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("multiple workers"), "{error:#}");
+    driver
+        .close_session(sessions.take_for_close("active")?)
+        .await?;
+    let alone = driver
+        .workflow_slot_retention(sessions, &[], saved, SlotScope::Slot("left".into()))
+        .await?;
+    assert_eq!(alone.additional_bytes(), usage.live.unique_bytes);
+    assert_eq!(alone.combined, usage.live);
+    let both = driver
+        .workflow_slot_retention(sessions, &[], &[pin.clone(), second], SlotScope::All)
+        .await?;
+    assert_eq!(both.combined, usage.combined);
+    let err = driver
+        .workflow_slot_retention(sessions, &[], &[pin.clone(), pin.clone()], SlotScope::All)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("duplicate checkpoint"), "{err:#}");
+    let err = driver
+        .workflow_slot_retention(&SessionRegistry::new(2), &[], saved, SlotScope::All)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("another session registry"),
+        "{err:#}"
+    );
+    let err = driver
+        .workflow_slot_retention(sessions, &[], saved, SlotScope::Group("left".into()))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unknown opaque group"),
+        "{err:#}"
+    );
+    assert_eq!(sessions.leases().held(), 0);
+    driver
+        .close_session(sessions.take_for_close("remote")?)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_pin_storage_rechecks_placement_without_queued_leases() -> anyhow::Result<()> {
+    let (_dir, runtime) = checkpoint_workers()?;
+    let model = runtime.registry.load("workflow").await?;
+    let driver = &model.engine;
+    let sessions = &runtime.sessions;
+    let register =
+        |id: &str| driver.register_session(sessions, id.to_owned(), Some(WorkerId::PRIMARY), None);
+    let first = register("first").await?.binding;
+    let second = register("second").await?.binding;
+    for id in ["first", "second"] {
+        session_turn(driver, sessions, id, vec![1, 2, 3]).await?;
+    }
+    let lease = sessions.acquire(first, "first")?;
+    let version = driver.session_version(&lease).await?;
+    let pin = driver.pin_session_at_version(lease, version).await?;
+    let saved = std::slice::from_ref(&pin);
+    let query =
+        || driver.workflow_slot_retention(sessions, &["first", "second"], saved, SlotScope::All);
+    let release = block_worker(driver).await;
+    let commands = driver.workers.primary_sender()?;
+    let free = commands.capacity();
+    let owners = Arc::strong_count(sessions.leases());
+    tokio::select! {
+        biased;
+        result = query() => panic!("blocked query replied: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(commands.capacity() + 1, free);
+    assert_eq!(
+        Arc::strong_count(sessions.leases()),
+        owners,
+        "queue retained a cancelled query"
+    );
+    let mut pending = Box::pin(query());
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("blocked query replied: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(commands.capacity() + 2, free);
+    assert_eq!(sessions.leases().held(), 0);
+    let busy = sessions.acquire(second, "second")?;
+    release.send(())?;
+    assert!(pending.await.is_err());
+    assert_eq!(
+        sessions.leases().held(),
+        1,
+        "released the first lease on refusal"
+    );
+    drop(busy);
+    assert_eq!(query().await?.live.logical_bytes, 160);
+    let release = block_worker(driver).await;
+    let mut pending = Box::pin(query());
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("blocked query replied: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let closing = sessions.take_for_close("second")?;
+    release.send(())?;
+    let err = pending.await.unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<nxrt_engine::PackageExecutionError>(),
+            Some(nxrt_engine::PackageExecutionError::SessionPlacementChanged { .. })
+        ),
+        "{err:#}"
+    );
+    driver.close_session(closing).await?;
+    for ids in [&["first", "first"][..], &["second"], &[]] {
+        assert!(
+            driver
+                .workflow_slot_retention(sessions, ids, &[], SlotScope::All)
+                .await
+                .is_err()
+        );
+    }
+    driver
+        .close_session(sessions.take_for_close("first")?)
+        .await?;
+    assert_eq!(sessions.leases().held(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_restore_estimate_rechecks_the_cut_without_pinning_or_reserving()
 -> anyhow::Result<()> {
     let (_dir, runtime) = checkpoint_workers()?;

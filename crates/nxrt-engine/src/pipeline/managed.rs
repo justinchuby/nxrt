@@ -368,7 +368,7 @@ impl crate::Engine {
     pub fn workflow_slot_storage(
         &self,
         sessions: &[&str],
-        scope: crate::managed::SlotScope<'_>,
+        scope: crate::managed::SlotScope<&str>,
     ) -> anyhow::Result<nxrt_session::state::StateStorageUsage> {
         Ok(self.workflow_slot_retention(sessions, &[], scope)?.live)
     }
@@ -380,7 +380,7 @@ impl crate::Engine {
         &self,
         sessions: &[&str],
         checkpoints: &[crate::managed::WorkflowSlotPin<'_>],
-        scope: crate::managed::SlotScope<'_>,
+        scope: crate::managed::SlotScope<&str>,
     ) -> anyhow::Result<nxrt_session::state::StateStorageRetention> {
         use crate::managed::WorkflowSlotPin;
         let runtime = self.workflow_runtime();

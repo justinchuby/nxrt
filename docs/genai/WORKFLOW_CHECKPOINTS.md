@@ -1065,6 +1065,8 @@ checkpoint still shares 64 B with a running branch, it adds 32 B.
 Dropping it may free less. Other owners outside the query can still
 hold those pages, and a pool may keep them for reuse.
 
+- For serving, use [the worker query](../NATIVE_SESSION_STATE.md#measure-storage-held-by-local-pins)
+  with client IDs and `LocalSessionPin` handles from one owner.
 - For a pin from `checkpoint_workflow_session`, use
   `WorkflowSlotPin::Workflow(&saved)`. Pass a cloned session pin only
   once. Two separate captures count as two references even when they

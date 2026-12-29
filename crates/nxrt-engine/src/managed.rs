@@ -4,6 +4,7 @@
 //! [ManagedWorkflow] to run an authored program with these same bindings.
 mod storage;
 pub use nxrt_scheduler::residency::{SwitchBudget, SwitchEstimate, SwitchQuote};
+pub use nxrt_session::state::StateStorageRetention;
 pub use storage::ManagedKvStorage;
 mod workflow;
 use anyhow::{Context, Result, ensure};

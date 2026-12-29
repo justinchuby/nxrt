@@ -54,7 +54,8 @@ pub use worker_loop::handle_or_defer_during_batch;
 use worker_loop::*;
 
 pub use nxrt_engine::{
-    SessionTransferLimits, SessionTransferStorage, managed::SlotRestoreEstimate,
+    SessionTransferLimits, SessionTransferStorage,
+    managed::{SlotRestoreEstimate, SlotScope, StateStorageRetention},
 };
 
 enum LiveMigration {

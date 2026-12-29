@@ -108,7 +108,114 @@ pub enum PinAction {
     Promote,
 }
 
+/// Only a weak request enters the queue. Dropping a waiting future releases
+/// its pin handles immediately. The owner acquires live leases at dispatch.
+pub struct RetentionQuery {
+    registry: SessionRegistry,
+    live: Vec<(String, ModelSessionPlacement)>,
+    saved: Vec<LocalSessionPin>,
+    scope: SlotScope<String>,
+}
+
+impl RetentionQuery {
+    pub(super) fn run(
+        &self,
+        engine: &Engine,
+        pins: &LocalPins,
+    ) -> anyhow::Result<StateStorageRetention> {
+        use nxrt_engine::managed::WorkflowSlotPin;
+        let mut leases = Vec::with_capacity(self.live.len());
+        for (id, binding) in &self.live {
+            // Check placement again under the registry lock. Never read a
+            // replacement session or wait for an active turn on this worker.
+            leases.push(self.registry.acquire(binding.clone(), id)?);
+        }
+        let names: Vec<_> = leases
+            .iter()
+            .map(|lease| lease.placement().engine_session_id.to_string())
+            .collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let saved = self
+            .saved
+            .iter()
+            .map(|pin| {
+                pins.checkpoint(pin, self.registry.local_pin_capacity())
+                    .map(WorkflowSlotPin::Session)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        engine.workflow_slot_retention(&names, &saved, self.scope.as_borrowed())
+    }
+}
+
 impl EngineDriver {
+    /// Compare live managed slots with the union including local pins on one
+    /// worker. Supply each client ID and each capture once. Either list may
+    /// be empty. Pins remain measurable after the original name closes.
+    ///
+    /// Measures the committed turns at dispatch. A moved or leased live
+    /// session fails the query. No lease or admission budget is reserved
+    /// while queued. Additional backing need not be freed on final drop.
+    pub async fn workflow_slot_retention(
+        &self,
+        registry: &SessionRegistry,
+        live: &[&str],
+        saved: &[LocalSessionPin],
+        scope: SlotScope<String>,
+    ) -> anyhow::Result<StateStorageRetention> {
+        let limit = registry.max_sessions();
+        anyhow::ensure!(
+            live.len() <= limit && saved.len() <= limit,
+            "slot query exceeds registry capacity {limit}, supply each live session and each local pin once"
+        );
+        let mut selected = Vec::with_capacity(live.len());
+        let mut seen = std::collections::HashSet::new();
+        for &id in live {
+            anyhow::ensure!(
+                seen.insert(id),
+                "duplicate live session, supply each client ID once"
+            );
+            let binding = registry.inspect_placement(id)?.context(
+                "session is no longer registered, remove closed names and supply any retained local pins")?;
+            selected.push((id.to_owned(), binding));
+        }
+        let mut bindings = selected
+            .iter()
+            .map(|(_, binding)| binding)
+            .chain(saved.iter().map(LocalSessionPin::binding));
+        let first = bindings
+            .next()
+            .context("supply at least one live session or local pin to measure slot storage")?;
+        self.validate_session_binding(first)?;
+        let worker = first.placement().worker;
+        for binding in bindings {
+            self.validate_session_binding(binding)?;
+            anyhow::ensure!(
+                binding.placement().worker == worker,
+                "slot storage spans multiple workers, query each owner separately"
+            );
+        }
+        let query = Arc::new(RetentionQuery {
+            registry: registry.clone(),
+            live: selected,
+            saved: saved.to_vec(),
+            scope,
+        });
+        let (response, reply) = oneshot::channel();
+        self.workers
+            .sender_for(worker)?
+            .send(DriverCommand::MeasureSlotRetention {
+                query: Arc::downgrade(&query),
+                response,
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "worker stopped before measuring slot storage, inspect the current placement"
+                )
+            })?;
+        reply.await.context("worker stopped during slot measurement, check placement and recapture any lost local pins")?
+    }
+
     pub(super) fn validate_leased_version(
         &self,
         lease: &SessionLeaseGuard,
@@ -182,7 +289,9 @@ struct Entry {
 
 #[derive(Default)]
 pub(super) struct LocalPins {
-    retained: Vec<Entry>,
+    // A weak identity keeps its address unique until this entry is removed.
+    // One lookup per requested pin, even for a whole registry of saved turns.
+    retained: std::collections::HashMap<*const PinIdentity, Entry>,
     signal: Option<Arc<OwnerSignal>>,
 }
 
@@ -214,11 +323,14 @@ impl LocalPins {
             version: cut.version(),
             signal: Arc::downgrade(signal),
         });
-        self.retained.push(Entry {
-            identity: Arc::downgrade(&identity),
-            cut,
-            slot,
-        });
+        self.retained.insert(
+            Arc::as_ptr(&identity),
+            Entry {
+                identity: Arc::downgrade(&identity),
+                cut,
+                slot,
+            },
+        );
         Ok(LocalSessionPin(identity))
     }
 
@@ -227,8 +339,7 @@ impl LocalPins {
         pin: &LocalSessionPin,
         capacity: &Arc<Semaphore>,
     ) -> anyhow::Result<&SessionCheckpoint> {
-        let key = Arc::downgrade(&pin.0);
-        let entry = self.retained.iter().find(|entry| entry.identity.ptr_eq(&key))
+        let entry = self.retained.get(&Arc::as_ptr(&pin.0))
             .context("local checkpoint unavailable, use the original worker or restore a portable checkpoint")?;
         anyhow::ensure!(
             Arc::ptr_eq(entry.slot.semaphore(), capacity),
@@ -243,7 +354,7 @@ impl LocalPins {
             && signal.released.swap(false, Ordering::AcqRel)
         {
             self.retained
-                .retain(|entry| entry.identity.strong_count() != 0);
+                .retain(|_, entry| entry.identity.strong_count() != 0);
             if self.retained.is_empty() {
                 self.signal = None;
             }

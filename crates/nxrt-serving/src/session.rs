@@ -93,7 +93,7 @@ pub struct PendingBinding {
 
 impl PendingBinding {
     pub(crate) fn local_pin_capacity(&self) -> &Arc<tokio::sync::Semaphore> {
-        self.registry.leases.local_pin_capacity()
+        self.registry.local_pin_capacity()
     }
 
     /// Consume the credit and decide publication under one lock. Only
@@ -524,6 +524,10 @@ impl SessionRegistry {
             .collect();
         ids.sort_unstable();
         Ok(ids)
+    }
+
+    pub(crate) fn local_pin_capacity(&self) -> &Arc<tokio::sync::Semaphore> {
+        self.leases.local_pin_capacity()
     }
 
     pub fn max_sessions(&self) -> usize {
