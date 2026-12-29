@@ -6,10 +6,10 @@ use nxrt_memory_api::{MemoryError, Tier};
 use nxrt_memory_governor::{MemoryGovernor, PressureRegistration, PressureResponder};
 use std::sync::Mutex;
 
-pub(super) struct NativePrefixSnapshot {
-    pub(super) snapshot: crate::native_decode::NativePastSnapshot,
+pub(crate) struct NativePrefixSnapshot {
+    pub(crate) snapshot: crate::native_decode::NativePastSnapshot,
     pub(super) loaded_identity: Option<[u8; 32]>,
-    pub(super) origin: Arc<()>,
+    pub(crate) origin: Arc<()>,
     key_lease: nxrt_memory_governor::MemoryLease,
 }
 
@@ -102,7 +102,7 @@ pub(crate) struct RecurrentPrefixes {
 }
 
 impl RecurrentPrefixes {
-    pub(super) fn may_improve(&self, live: usize) -> bool {
+    pub(crate) fn may_improve(&self, live: usize) -> bool {
         self.max_published > live
     }
 
@@ -150,5 +150,122 @@ impl RecurrentPrefixes {
             .insert_snapshot(key, snapshot);
         self.max_published = self.max_published.max(rows);
         Ok(())
+    }
+}
+
+pub(crate) enum PrefixCapture {
+    Recurrent(Vec<TokenId>),
+    Tiered {
+        store: Arc<nxrt_kv::TieredPrefixStore>,
+        scope: Option<crate::PrefixCacheScope>,
+        hash: nxrt_kv::PrefixBlockHash,
+        sidecar: Option<String>,
+    },
+}
+
+impl PrefixCapture {
+    pub(crate) fn stage(
+        self,
+        native: &mut crate::native_decode::NativeDecodeSession,
+        memory: &dyn MemoryGovernor,
+    ) -> Option<PendingNativePrefix> {
+        match self {
+            Self::Recurrent(key) => match NativePrefixSnapshot::capture(native, memory, &key) {
+                Ok(snapshot) => Some(PendingNativePrefix::Recurrent(key, Arc::new(snapshot))),
+                Err(error) => {
+                    tracing::debug!(%error, "skipping optional recurrent prefix capture");
+                    None
+                }
+            },
+            Self::Tiered {
+                store,
+                scope,
+                hash,
+                sidecar,
+            } => crate::native_decode::StagedPrefixBlock::capture(
+                native,
+                store,
+                scope,
+                hash,
+                sidecar.as_deref(),
+                memory,
+            )
+            .map(|block| PendingNativePrefix::Tiered(Box::new(block))),
+        }
+    }
+}
+
+/// A turn may prepare one reusable boundary. Keep it private through
+/// generation, including priority suspension. Dropping the turn discards
+/// the candidate without changing cache visibility or queuing disk I/O.
+pub(crate) enum PendingNativePrefix {
+    Recurrent(Vec<TokenId>, Arc<NativePrefixSnapshot>),
+    Tiered(Box<crate::native_decode::StagedPrefixBlock>),
+}
+
+impl PendingNativePrefix {
+    pub(super) fn publish(self, engine: &mut Engine) {
+        self.publish_to(
+            &mut engine.prefix_cache,
+            &mut engine.native_recurrent_prefix_stats,
+            engine.governor.memory(),
+        )
+    }
+
+    pub(crate) fn publish_to(
+        self,
+        cache: &mut RecurrentPrefixes,
+        stats: &mut RecurrentPrefixCacheStats,
+        memory: &dyn MemoryGovernor,
+    ) {
+        match self {
+            Self::Recurrent(key, snapshot) => match cache.insert(memory, &key, snapshot) {
+                Ok(()) => stats.stores += 1,
+                Err(error) => {
+                    tracing::warn!(%error, "skipping optional recurrent checkpoint publication")
+                }
+            },
+            Self::Tiered(entry) => entry.publish(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecurrentPlan {
+    pub(crate) hit: Option<Arc<NativePrefixSnapshot>>,
+    pub(crate) capture: Option<PrefixCapture>,
+}
+
+impl RecurrentPrefixes {
+    /// Search only the caller's eligible tokens. A hit must cover the full
+    /// identity header and an exact cut, never a slice of recurrent state.
+    pub(crate) fn plan(
+        &self,
+        native: &crate::native_decode::NativeDecodeSession,
+        scope: Option<crate::PrefixCacheScope>,
+        tokens: &[TokenId],
+        capture: bool,
+        stats: &mut RecurrentPrefixCacheStats,
+    ) -> anyhow::Result<RecurrentPlan> {
+        let mut words = Default::default();
+        let header = NativePrefixSnapshot::key_header(native, scope, &mut words);
+        stats.lookups += 1;
+        let mut plan = RecurrentPlan::default();
+        let mut saved = 0;
+        if let Some((matched, snapshot)) = self.lookup_parts(header, tokens) {
+            saved = snapshot.snapshot.len();
+            anyhow::ensure!(
+                (1..=tokens.len()).contains(&saved)
+                    && matched == header.len() + saved
+                    && snapshot.loaded_identity == native.state_identity
+                    && snapshot.snapshot.conditioning_identity() == native.conditioning_identity(),
+                "Native semantic prefix snapshot differs in length, loaded artifact or conditioning source; discard the cache before retrying"
+            );
+            plan.hit = Some(snapshot);
+        }
+        if capture && saved < tokens.len() {
+            plan.capture = Some(PrefixCapture::Recurrent([header, tokens].concat()));
+        }
+        Ok(plan)
     }
 }

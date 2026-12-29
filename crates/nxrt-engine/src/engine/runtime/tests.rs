@@ -2570,8 +2570,8 @@ fn tiered_batch_compressed_state_respects_group_reuse_authority() -> anyhow::Res
         req.options.greedy = true;
         req.options.stop_on_eos = false;
         let mut manager = engine.continuous_batch_manager(2)?;
-        let first = crate::batched::finish_tiered_row(&mut manager, req.clone())?;
-        let retry = crate::batched::finish_tiered_row(&mut manager, req)?;
+        let first = crate::batched::finish_batch_request(&mut manager, req.clone())?;
+        let retry = crate::batched::finish_batch_request(&mut manager, req)?;
         assert_eq!(first.prefix_cache_hit_len, 0);
         assert_eq!(retry.prefix_cache_hit_len, if reusable { 6 } else { 0 });
         assert_eq!(first.token_ids, retry.token_ids);

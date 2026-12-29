@@ -1382,7 +1382,7 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn has_recurrent_state(&self) -> bool {
-        !self.recurrent_past_names().is_empty() || !self.compressed_state.is_empty()
+        !self.compressed_state.is_empty() || self.state_bindings.replacements().next().is_some()
     }
 
     /// True when the decoder has destructive recurrent/sparse state beyond

@@ -1,39 +1,11 @@
 //! Native backend session ownership and generation entrypoints.
 
 use super::*;
-use crate::native_decode::StagedPrefixBlock;
 
 pub(super) struct NativePreparedSessionPrompt {
     pub(super) breaks_fork: bool,
     pub(super) prefix: crate::decode_loop::PreparedPrompt,
     pub(super) pending_prefix: Option<PendingNativePrefix>,
-}
-
-/// A turn may prepare one reusable boundary. Keep it private through
-/// generation, including priority suspension. Dropping the turn discards
-/// the candidate without changing cache visibility or queuing disk I/O.
-pub(super) enum PendingNativePrefix {
-    Recurrent(Vec<TokenId>, Arc<NativePrefixSnapshot>),
-    Tiered(Box<StagedPrefixBlock>),
-}
-
-impl PendingNativePrefix {
-    pub(super) fn publish(self, engine: &mut Engine) {
-        match self {
-            Self::Recurrent(key, snapshot) => {
-                match engine
-                    .prefix_cache
-                    .insert(engine.governor.memory(), &key, snapshot)
-                {
-                    Ok(()) => engine.native_recurrent_prefix_stats.stores += 1,
-                    Err(error) => {
-                        tracing::warn!(%error, "skipping optional recurrent checkpoint publication")
-                    }
-                }
-            }
-            Self::Tiered(entry) => entry.publish(),
-        }
-    }
 }
 
 type BlockKeys = (Vec<(usize, nxrt_kv::PrefixBlockHash)>, Option<String>);
@@ -355,14 +327,14 @@ impl Engine {
         let Some(store) = &self.tiered_prefix_store else {
             return Ok(None);
         };
-        if !self.prefix_reuse_permitted()
-            || super::native_proposer_state::NativeProposerState::requires_owner_retention(
+        Ok(self.can_share_native_prefix()?.then(|| Arc::clone(store)))
+    }
+
+    pub(crate) fn can_share_native_prefix(&self) -> anyhow::Result<bool> {
+        Ok(self.prefix_reuse_permitted()
+            && !super::native_proposer_state::NativeProposerState::requires_owner_retention(
                 self.native_proposer.as_ref(),
-            )?
-        {
-            return Ok(None);
-        }
-        Ok(Some(Arc::clone(store)))
+            )?)
     }
 
     pub(super) fn prepare_native_session_prompt(
@@ -448,14 +420,6 @@ impl Engine {
 
         // Choose one restore before changing decoder state. Publication is
         // independent: a tiered hit can seed the requested recurrent cut.
-        enum Capture {
-            Recurrent(Vec<TokenId>),
-            Tiered {
-                store: Arc<nxrt_kv::TieredPrefixStore>,
-                hash: nxrt_kv::PrefixBlockHash,
-                sidecar: Option<String>,
-            },
-        }
         let mut capture = None;
         let mut radix = None;
         let mut evaluated_semantic_prefix = None;
@@ -481,32 +445,17 @@ impl Engine {
             )?
         {
             semantic_end = semantic_prefix_len;
-            let mut words = Default::default();
-            let header = NativePrefixSnapshot::key_header(native, scope, &mut words);
-            let tokens = &prompt_tokens[..boundary];
-            self.native_recurrent_prefix_stats.lookups += 1;
-            let mut saved = 0;
-            if let Some((matched, snapshot)) = self.prefix_cache.lookup_parts(header, tokens) {
-                // The key begins with framed scope, artifact and conditioning IDs.
-                // A partial match must cover that header and exactly one
-                // complete checkpoint, never a slice of recurrent state.
-                let restored = snapshot.snapshot.len();
-                anyhow::ensure!(
-                    (1..=boundary).contains(&restored)
-                        && matched == header.len() + restored
-                        && snapshot.loaded_identity == native.state_identity
-                        && snapshot.snapshot.conditioning_identity()
-                            == native.conditioning_identity(),
-                    "Native semantic prefix snapshot differs in length, loaded artifact or conditioning source; discard the cache before retrying"
-                );
-                saved = restored;
-                if !preserve_inherited_state {
-                    radix = Some(snapshot);
-                }
+            let plan = self.prefix_cache.plan(
+                native,
+                scope,
+                &prompt_tokens[..boundary],
+                semantic_end.is_some(),
+                &mut self.native_recurrent_prefix_stats,
+            )?;
+            if !preserve_inherited_state {
+                radix = plan.hit;
             }
-            if semantic_end.is_some() && saved < boundary {
-                capture = Some((boundary, Capture::Recurrent([header, tokens].concat())));
-            }
+            capture = plan.capture.map(|target| (boundary, target));
         }
 
         self.connector.reset_stats();
@@ -562,8 +511,9 @@ impl Engine {
             {
                 capture = Some((
                     boundary,
-                    Capture::Tiered {
+                    PrefixCapture::Tiered {
                         store: blocks.store,
+                        scope,
                         hash,
                         sidecar: blocks.keys.into_inner().and_then(|(_, sig)| sig),
                     },
@@ -577,7 +527,7 @@ impl Engine {
                 .as_mut()
                 .context("Native prefix capture lost the decoder, reload the model")?;
             if resume_from < boundary {
-                if matches!(target, Capture::Recurrent(_))
+                if matches!(target, PrefixCapture::Recurrent(_))
                     && let Some(control) = control
                 {
                     control.report_prompt_progress(crate::pipeline::PromptProgress {
@@ -615,32 +565,7 @@ impl Engine {
                 });
                 resume_from = boundary;
             }
-            pending_prefix = match target {
-                Capture::Recurrent(key) => {
-                    match NativePrefixSnapshot::capture(native, self.governor.memory(), &key) {
-                        Ok(snapshot) => {
-                            Some(PendingNativePrefix::Recurrent(key, Arc::new(snapshot)))
-                        }
-                        Err(error) => {
-                            tracing::debug!(%error, "skipping optional recurrent prefix capture");
-                            None
-                        }
-                    }
-                }
-                Capture::Tiered {
-                    store,
-                    hash,
-                    sidecar,
-                } => StagedPrefixBlock::capture(
-                    native,
-                    store,
-                    scope,
-                    hash,
-                    sidecar.as_deref(),
-                    self.governor.memory(),
-                )
-                .map(|block| PendingNativePrefix::Tiered(Box::new(block))),
-            };
+            pending_prefix = target.stage(native, self.governor.memory());
         }
 
         Ok(NativePreparedSessionPrompt {

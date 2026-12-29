@@ -98,7 +98,9 @@ mod native_slot;
 pub use native_slot::NativeSlotState;
 mod placement;
 mod recurrent_prefix;
-use recurrent_prefix::{NativePrefixSnapshot, RecurrentPrefixes};
+pub(crate) use recurrent_prefix::{
+    NativePrefixSnapshot, PendingNativePrefix, PrefixCapture, RecurrentPrefixes,
+};
 mod runtime;
 pub(crate) mod turn_lifecycle;
 pub(crate) use runtime::{EndTokenPolicy, apply_eos_policy};

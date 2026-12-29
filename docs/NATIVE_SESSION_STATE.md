@@ -261,14 +261,72 @@ before submission to skip both lookup and publication for that row.
 
 `submit` and `submit_with_admission` use the unscoped partition, distinct
 even from an all-zero ID. Anonymous HTTP requests do not select a scope.
-This batch path shares eligible RAM/SSD blocks. It does not search the
-separate recurrent checkpoint index used by named sessions. An unsupported
-backend can still generate with zero reuse. [Check isolation and cancellation](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
+An unsupported backend can still generate with zero reuse.
+[Check isolation and cancellation](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
 
-If you implement `BatchedDecodeSession`, the last argument to
-`try_restore_prefix_for_row` is now `Option<&[u8; 32]>`. Use the same
-scope for lookup and publication, including on a miss. If the backend
-cannot preserve the partition, skip both operations for scoped requests.
+#### Share an exact checkpoint between a batch and a named session
+
+For a Native decoder with recurrent or compressed state, the useful
+boundary may fall inside a block. For example, a tool prompt might share
+five tokens out of seven. Request that exact checkpoint once. This uses
+the engine's in-memory index and works even with the block store disabled.
+The model must allow prefix reuse and support complete Host snapshots on
+independent slots. The engine skips hidden kernel state and private
+proposer state that it cannot restore from a prefix.
+
+Given two full prompts with those five shared tokens, use the same scope
+and loaded engine on both sides. Start with an idle batch manager.
+
+```rust
+use nxrt_engine::{AdmissionOptions, ContinuousBatchEvent};
+
+first.options.semantic_prefix_len = Some(5);
+let mut batch = engine.continuous_batch_manager(2)?;
+let handle = batch.submit_in_scope(first, scope, AdmissionOptions::default())?;
+while batch.has_pending_work() {
+    batch.step()?;
+}
+batch.drain()?;
+let mut finished = false;
+for event in batch.poll() {
+    match event {
+        ContinuousBatchEvent::Finished { handle: h, .. } if h == handle => finished = true,
+        ContinuousBatchEvent::Aborted { handle: h, error, .. } if h == handle => anyhow::bail!("{error}"),
+        _ => {}
+    }
+}
+anyhow::ensure!(finished, "missing batch completion");
+drop(batch); // Return the decoder to the engine.
+
+let peer = engine.create_native_session_in_scope(scope)?;
+second.options.semantic_prefix_len = None;
+let result = engine.generate_in_session(peer, second)?;
+println!("reused {} prompt tokens", result.prefix_cache_hit_len);
+engine.close_session(peer)?;
+```
+
+Expect five reused tokens if the checkpoint remains available and no
+longer compatible block exists. The reverse direction works too. A batch
+row can resume from three tokens saved by a named session, evaluate two
+more and publish a five-token checkpoint. A five-token prompt itself must
+stop earlier to leave a row for logits. The hint limits the search to
+the requested cut. Without a hint, the longest eligible checkpoint or
+block wins, with an exact checkpoint preferred on ties.
+
+Only a successful row commit exposes the new cut. Concurrent requests
+can miss while the first is still running. A failed or cancelled row
+leaves earlier checkpoints available. A cache eviction may force replay
+on the next request. Check `engine.recurrent_prefix_cache_stats()` after
+dropping the manager. Its counters cover both named and batched requests.
+RAM/SSD block hits have [separate counters](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
+
+For custom `BatchedDecodeSession` implementations, the final two arguments
+of `try_restore_prefix_for_row` are the trusted scope (`Option<&[u8; 32]>`)
+and requested cut (`Option<usize>`). Preserve the scope for both reads and
+writes or skip both. To stage an optional cache update, override `finish_row`
+to deactivate the row and return a `RowPublication`. The callback may borrow
+the backend until commit. Dropping it must discard the update. Ordinary
+abort and rollback paths must also discard any attached update.
 
 #### Share conditioned prefixes
 

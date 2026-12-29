@@ -13,6 +13,7 @@ use super::past_state::NativePastMap;
 /// tensor copies or buffer re-imports.
 pub(crate) struct NativeSlotState {
     past: NativePastMap,
+    snapshot_funding: Option<super::NativeSnapshotFundingOwner>,
     current_len: usize,
     kv_dirty_rows: usize,
     active: bool,
@@ -22,6 +23,7 @@ impl NativeSlotState {
     pub(crate) fn empty() -> Self {
         Self {
             past: NativePastMap::empty(),
+            snapshot_funding: None,
             current_len: 0,
             kv_dirty_rows: usize::MAX,
             active: false,
@@ -37,17 +39,24 @@ impl NativeSlotState {
     }
 
     pub(crate) fn assign(&mut self) {
-        self.past = NativePastMap::empty();
-        self.current_len = 0;
-        self.kv_dirty_rows = usize::MAX;
-        self.active = true;
+        *self = Self {
+            active: true,
+            ..Self::empty()
+        };
     }
 
     pub(crate) fn deactivate(&mut self) {
-        self.past = NativePastMap::empty();
-        self.current_len = 0;
-        self.kv_dirty_rows = usize::MAX;
-        self.active = false;
+        *self = Self::empty();
+    }
+
+    // A restored map can outlive its radix entry. Its payload grant must
+    // follow the tensors on both sides of every swap, including unwind.
+    fn swap_with(&mut self, session: &mut NativeDecodeSession) {
+        std::mem::swap(&mut session.past, &mut self.past);
+        std::mem::swap(&mut session.snapshot_funding, &mut self.snapshot_funding);
+        std::mem::swap(&mut session.current_len, &mut self.current_len);
+        std::mem::swap(&mut session.kv_dirty_rows, &mut self.kv_dirty_rows);
+        session.last_conditioning = None;
     }
 }
 
@@ -108,13 +117,7 @@ impl NativeDecodeSession {
         impl Drop for SlotSwapGuard<'_> {
             fn drop(&mut self) {
                 self.session.release_step_transient_buffers();
-                std::mem::swap(&mut self.session.past, &mut self.slot.past);
-                std::mem::swap(&mut self.session.current_len, &mut self.slot.current_len);
-                std::mem::swap(
-                    &mut self.session.kv_dirty_rows,
-                    &mut self.slot.kv_dirty_rows,
-                );
-                self.session.last_conditioning = None;
+                self.slot.swap_with(self.session);
                 if std::thread::panicking() {
                     // An unwinding forward may have left the swapped-in past
                     // map partially moved or torn; invalidate the affected slot
@@ -127,10 +130,7 @@ impl NativeDecodeSession {
         }
 
         self.release_step_transient_buffers();
-        std::mem::swap(&mut self.past, &mut slot.past);
-        std::mem::swap(&mut self.current_len, &mut slot.current_len);
-        std::mem::swap(&mut self.kv_dirty_rows, &mut slot.kv_dirty_rows);
-        self.last_conditioning = None;
+        slot.swap_with(self);
         let guard = SlotSwapGuard {
             session: self,
             slot,
@@ -149,6 +149,7 @@ impl NativeDecodeSession {
             .clone_admitted(self.semantic_payload_scope.as_ref())?;
         Ok(NativeSlotState {
             past,
+            snapshot_funding: slot.snapshot_funding.clone(),
             current_len: slot.current_len,
             kv_dirty_rows: slot.kv_dirty_rows,
             active: slot.active,
