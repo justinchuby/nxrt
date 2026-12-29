@@ -113,7 +113,17 @@ fn immutable_segments_cross_writers_and_materialize_in_lane_order() -> anyhow::R
         let row = Tensor::from_f32(&[2, 1], &[a, 10. * a])?;
         let branch = next.invoke(&[("x", &row)], &[("prior", &base)])?;
         let value = branch.state("next")?;
-        let usage = nxrt_session::state::StateStorageUsage::measure([&seed, &base, value])?;
+        use nxrt_session::state::StateStorageUsage;
+        let usage = StateStorageUsage::measure([&seed, &base, value])?;
+        let prior = StateStorageUsage::measure_retention([value], [&seed, &base])?;
+        assert_eq!(prior.combined, usage);
+        assert_eq!(prior.additional_bytes(), 0);
+        let suffix = StateStorageUsage::measure_retention([&seed, &base], [value])?;
+        assert_eq!(suffix.combined, usage);
+        assert_eq!(
+            (suffix.additional_units(), suffix.additional_bytes()),
+            (1, 8)
+        );
         assert_eq!((usage.logical_bytes, usage.unique_bytes), (64, 32));
         assert_eq!((usage.unique_units, usage.shared_units), (3, 2));
         assert_eq!((usage.shared_bytes, usage.saved_bytes()), (24, 32));

@@ -66,6 +66,21 @@ impl WorkflowAttempt<'_> {
         self.outputs.len()
     }
 
+    /// Measure intermediate workers over the parent and current tip.
+    /// Provisional outputs and interpreter tables are outside this report.
+    pub fn slot_retention(
+        &self,
+        scope: SlotScope<'_>,
+    ) -> Result<nxrt_session::state::StateStorageRetention> {
+        self.check_active()?;
+        let mut earlier = self.cuts.iter();
+        let tip = earlier.next_back();
+        scope.retention(
+            std::iter::once(Ok(self.parent.frame())).chain(tip.map(|cut| Ok(cut.state.frame()))),
+            earlier.map(|cut| Ok(cut.state.frame())),
+        )
+    }
+
     /// One-based attempt positions available for both rewind and publication.
     pub fn retained_turns(
         &self,

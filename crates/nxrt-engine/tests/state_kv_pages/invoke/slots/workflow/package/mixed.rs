@@ -1380,6 +1380,10 @@ fn checkpoint_fork_shares_local_owners_and_retries_a_full_destination() -> anyho
     );
     let mut sibling = fork.fork()?;
     assert_eq!(pages.live_page_counts()?, (1, 0));
+    use nxrt_engine::managed::{ManagedWorkflowState, SlotScope};
+    let retained = ManagedWorkflowState::slot_retention(&[&sibling], &[&saved], SlotScope::All)?;
+    assert_eq!(retained.additional_bytes(), 0);
+    assert_eq!(retained.combined.shared_bytes, retained.live.unique_bytes);
 
     let full = limited_pool(1, nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2))?;
     let mut opts = options(Arc::default())?;
@@ -1400,6 +1404,16 @@ fn checkpoint_fork_shares_local_owners_and_retries_a_full_destination() -> anyho
     assert_eq!(full.live_page_counts()?, (1, 0));
     drop(blocker);
     let mut recovered = target.plan_checkpoint_fork(&saved, 40)?.fork()?;
+    let separate = ManagedWorkflowState::slot_retention(
+        &[&recovered],
+        &[&saved],
+        SlotScope::Group("coupled"),
+    )?;
+    assert_eq!(separate.additional_bytes(), retained.live.unique_bytes);
+    assert_eq!(separate.combined.shared_bytes, 0);
+    let both =
+        ManagedWorkflowState::slot_retention(&[&recovered, &sibling], &[&saved], SlotScope::All)?;
+    assert_eq!(both.additional_bytes(), 0);
     drop(saved);
     compare_mixed_cut(&recovered, &sibling, 1)?;
     let next = [3., 4.];

@@ -42,12 +42,45 @@ pub enum SlotScope<'a> {
     All,
 }
 
+/// One saved turn on a generation engine. A version pin and an explicit
+/// workflow checkpoint are both inspected on their original worker only.
+#[derive(Clone, Copy)]
+pub enum WorkflowSlotPin<'a> {
+    /// Captured with [crate::Engine::checkpoint_session_at_version].
+    Session(&'a crate::SessionCheckpoint),
+    /// Captured with [crate::Engine::checkpoint_workflow_session].
+    Workflow(&'a crate::WorkflowSessionCheckpoint),
+}
+
+type SlotFrameRef<'a> = (&'a WorkflowRuntime, &'a StateSlots);
+
 impl SlotScope<'_> {
-    pub(crate) fn measure<'a>(
+    pub(crate) fn retention<'a>(
         self,
-        frames: impl IntoIterator<Item = Result<(&'a WorkflowRuntime, &'a StateSlots)>>,
-    ) -> Result<nxrt_session::state::StateStorageUsage> {
+        live: impl IntoIterator<Item = Result<SlotFrameRef<'a>>>,
+        saved: impl IntoIterator<Item = Result<SlotFrameRef<'a>>>,
+    ) -> Result<nxrt_session::state::StateStorageRetention> {
         let mut values = Vec::new();
+        self.collect(live, &mut values)?;
+        let split = values.len();
+        self.collect(saved, &mut values)?;
+        ensure!(
+            !values.is_empty(),
+            "no slots selected for {self:?}, supply a committed branch or a saved turn"
+        );
+        let (live, saved) = values.split_at(split);
+        nxrt_session::state::StateStorageUsage::measure_retention(
+            live.iter().copied(),
+            saved.iter().copied(),
+        )
+        .with_context(|| format!("measuring backing for {self:?}"))
+    }
+
+    fn collect<'a>(
+        self,
+        frames: impl IntoIterator<Item = Result<SlotFrameRef<'a>>>,
+        values: &mut Vec<&'a StateValue>,
+    ) -> Result<()> {
         for frame in frames {
             let (runtime, slots) = frame?;
             let mut collect = |binding: &nxrt_metadata::OpaqueStateBinding| -> Result<()> {
@@ -82,12 +115,7 @@ impl SlotScope<'_> {
                 }
             }
         }
-        ensure!(
-            !values.is_empty(),
-            "no slots selected for {self:?}, supply at least one committed branch"
-        );
-        nxrt_session::state::StateStorageUsage::measure(values)
-            .with_context(|| format!("measuring backing for {self:?}"))
+        Ok(())
     }
 }
 
@@ -513,11 +541,24 @@ impl ManagedWorkflowState {
         branches: &[&Self],
         scope: SlotScope<'_>,
     ) -> Result<nxrt_session::state::StateStorageUsage> {
-        scope.measure(
-            branches
-                .iter()
-                .map(|branch| Ok((&branch.runtime, branch.slots.as_ref()))),
+        Ok(Self::slot_retention(branches, &[], scope)?.live)
+    }
+
+    /// Count saved slot backing alongside live branches, including after
+    /// the original writer closes. Each supplied reference counts once.
+    pub fn slot_retention(
+        branches: &[&Self],
+        saved: &[&WorkflowCheckpoint],
+        scope: SlotScope<'_>,
+    ) -> Result<nxrt_session::state::StateStorageRetention> {
+        scope.retention(
+            branches.iter().map(|branch| Ok(branch.frame())),
+            saved.iter().map(|cut| Ok(cut.saved.frame())),
         )
+    }
+
+    fn frame(&self) -> SlotFrameRef<'_> {
+        (&self.runtime, self.slots.as_ref())
     }
 
     /// Logical payload bytes of one Host export of this committed slot.
@@ -1474,6 +1515,16 @@ impl ManagedBackend {
             limits.check_slot_restore(plan.host_footprint()?)?;
         }
         plan.stage(&self.program, frame)
+    }
+
+    pub(crate) fn pinned_slots<'a>(&self, pin: &'a ManagedFork) -> Result<&'a StateSlots> {
+        ensure!(
+            Arc::ptr_eq(&self.program.graphs.policy, &pin.policy),
+            "foreign managed slots, inspect the checkpoint on its original worker"
+        );
+        pin.head.as_deref().context(
+            "checkpoint has no committed slots, capture a checkpoint after the first workflow turn",
+        )
     }
 
     /// Absence is the lazy initial state, including after a reset. An
