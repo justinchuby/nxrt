@@ -1,6 +1,8 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.HubFile
+import ai.nxrt.HubStorageCandidate
 import ai.nxrt.HubSelection
 import ai.nxrt.ModelSource
 import ai.nxrt.ModelStore
@@ -154,6 +156,29 @@ class DownloadTest {
             release.countDown()
             directory.deleteRecursively()
         }
+    }
+
+    @Test fun storageCandidates() {
+        val digest = "b".repeat(64)
+        val files = listOf(HubFile("large", 9, digest), HubFile("missing", 1, null),
+            HubFile("small", 3, digest), HubFile("other", 3, digest), HubFile("huge", Long.MAX_VALUE, digest))
+        val ranked = HubStorageCandidate.rank(files, 7, 6, ModelStore.Budget(5, 8))
+        check(ranked.map { it.file.name } == listOf("small", "other", "large", "huge", "missing"))
+        check(ranked[0].status == HubStorageCandidate.Status.EstimatedFit)
+        check(ranked[2].status == HubStorageCandidate.Status.OverBudget)
+        check(ranked[2].quotaShortfall == 6L && ranked[2].modelShortfall == 2L)
+        check(ranked[3].peakPayloadBytes == null)
+        check(ranked[4].restriction == HubStorageCandidate.Restriction.MissingDigest)
+        val pin = HubArtifact(
+            """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"large","bytes":9,"sha256":"$digest"}""",
+            9)
+        val report = pin.inspectInstall(6)
+        check(ranked[2].diskShortfall == report.shortfallBytes && ranked[2].peakPayloadBytes == report.peakPayloadBytes)
+        val unknown = HubStorageCandidate.rank(files, 10, null, null)
+        check(unknown.first().status == HubStorageCandidate.Status.Unknown && unknown.first().quotaShortfall == null)
+        val changed = HubStorageCandidate.rank(files, 10, 18, ModelStore.Budget(0, null)) { 10 }
+        check(changed[2].status == HubStorageCandidate.Status.EstimatedFit)
+        check(changed.last().restriction == HubStorageCandidate.Restriction.FormatLimit)
     }
 
     @Test fun resumeOffline() = runBlocking {
