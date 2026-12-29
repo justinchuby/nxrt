@@ -192,6 +192,8 @@ When the package owns the loop, it supplies slot bindings and groups.
 For tensor workflows that must deliver every accepted output, see
 [retaining only selected workers](genai/AUTHORING_GUIDE.md#retain-a-worker-only-where-you-might-rewind).
 You can keep all four outputs while allowing rewind only after turns 2 and 4.
+To reuse a committed turn after the original session closes, see
+[forking a saved turn](genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker).
 
 For a tensor-driven application, start with [workflow authoring](genai/AUTHORING_GUIDE.md)
 and [binding a managed engine](genai/MODEL_PACKAGE.md#binding-a-managed-engine-in-rust).
