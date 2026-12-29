@@ -3187,6 +3187,39 @@ fn window_attention_checks_opset_geometry_and_half_positions() {
 
 #[test]
 #[ignore = "requires Apple Neural Engine"]
+fn native_causal_attention_shares_scaled_keys_across_query_tiles() {
+    // Only the first key of the second tile contributes. The two query
+    // heads assign opposite logits to it, including in the one-row tail.
+    let n = 1025;
+    let mut query = vec![0.; n * 16];
+    for row in query.chunks_exact_mut(16) {
+        row[0] = 1.;
+        row[8] = -1.;
+    }
+    let mut key = vec![0.; n * 8];
+    key[64 * 8] = 8.;
+    let mut value = vec![0.; n * 8];
+    value[64 * 8..65 * 8].fill(1.);
+    let g = window_attention(29, n, n, -1, -1, true);
+    let out = run_native(g, &[&query, &key, &value]);
+    for (pos, row) in out[0].chunks_exact(16).enumerate() {
+        for (head, sign) in row.chunks_exact(8).zip([1., -1.]) {
+            let mass = (sign * 8f32.sqrt()).exp();
+            let expected = if pos < 64 {
+                0.
+            } else {
+                mass / (pos as f32 + mass)
+            };
+            assert!(
+                head.iter().all(|x| (x - expected).abs() < 0.0005),
+                "{pos}: {head:?} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
 fn native_window_attention_rebases_across_half_position_boundary() {
     // An asymmetric window crosses tile boundaries and the FP16 integer
     // limit. The final two queries form a short tile with a clipped halo.

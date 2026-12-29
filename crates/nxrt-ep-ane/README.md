@@ -419,6 +419,13 @@ outside the query tile to two distinct sentinels. This keeps comparisons
 exact in FP16 across long key prefixes. Each tile has at most 2048 query
 rows. The key count is still subject to device shape and memory limits.
 
+For causal attention with no left bound or cached prefix, 1024 to 4096
+queries and at most 2 MiB of FP16 keys and values combined, the compiler
+scales the keys once and uses 64-row query tiles. This reduces masked
+work above the diagonal. Larger KV banks retain the previous tile size
+to limit repeated prefix reads. Smaller tiles can increase compilation
+time because the program contains more attention operations.
+
 With `ep.ane.allow_fp16_compute=1`, set `ep.ane.stabilize_attention=1`
 to reduce loss of small weighted values in long attention reductions.
 The compiler checks for at least 1024 query rows and a potential span of
