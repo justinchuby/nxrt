@@ -257,9 +257,13 @@ original port constraints, including the ABI slots of lexical captures.
 In Host cover planning with pins or exclusions, a hardware limit on a required
 owner is reported before asking for offers when there is no standalone
 alternative. An unassigned node can still be covered by another provider.
-For both automatic and ordered selection, legacy
-boundary checks run before accepted Host offers compile. A legacy boundary
-decline may retry ordinary placement; a compiled-region failure is terminal.
+Automatic and ordered selection bind the same region plan as an explicit
+assignment. When a Host candidate has a fallback, the builder checks
+extracted boundaries before compiling any accepted Host offer. A refused
+boundary can then release the candidate and retry placement. Failures in a
+selected plan or an accepted compiler propagate to the caller. Device
+regions enter the same builder with their compiled calls and initializer
+grants already bound. Each selected call must consume exactly one kernel.
 Priority selection skips offers with non-static or unaddressable Host ports
 or a cut through source shape equalities before reserving their nodes.
 

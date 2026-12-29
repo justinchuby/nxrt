@@ -3564,22 +3564,24 @@ impl SessionPlan {
                 kernel.bind_device_resources(resources.clone())?;
             }
         }
-        Self::build_with_device_regions(
-            plan,
-            source,
+        RegionPlanBuilder {
             weights,
             providers,
             memory_owner,
-            build.resources.clone(),
-            build.log_growing_symbols,
-            build.preparation,
-            build.limits,
-            build.shared_weights.clone(),
-            None,
-            compiled,
-            scratch_bytes_per_region,
+            execution_resources: build.resources.clone(),
+            log_growing_symbols: build.log_growing_symbols,
+            preparation: build.preparation,
+            limits: build.limits,
+            shared_weights: build.shared_weights.clone(),
+        }
+        .assemble(
+            plan,
+            source,
+            RegionBindings::CompiledDevice {
+                kernels: compiled,
+                scratch_bytes: scratch_bytes_per_region,
+            },
         )
-        .map(Some)
     }
 
     fn device_cover_providers(
@@ -8347,7 +8349,7 @@ struct NativeRegionBuild {
     log_growing_symbols: bool,
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    legacy_host_fallback: Option<Arc<dyn ExecutionProvider>>,
+    extracted_fallback: Option<Arc<dyn ExecutionProvider>>,
     fallback: Option<Arc<dyn ExecutionProvider>>,
 }
 
@@ -8411,10 +8413,10 @@ impl NativeRegionBuild {
             .map_err(|error| partition.build_error(graph, provider.name(), error))?,
         };
         let extracted_fallback = self
-            .legacy_host_fallback
+            .extracted_fallback
             .as_ref()
             .filter(|_| partition.execution == PartitionExecution::Extracted);
-        // A compiling facade cannot supply a legacy region's leaf kernels.
+        // A compiling facade cannot supply an extracted region's leaf kernels.
         let fallback_ep = extracted_fallback
             .filter(|provider| provider.host_region_compiler().is_none())
             .cloned()
@@ -8436,18 +8438,7 @@ impl NativeRegionBuild {
                 model_path: self.model_path.clone(),
             },
         )
-        .map_err(
-            |error| match partition.build_error(graph, provider.name(), error) {
-                SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                    if extracted_fallback.is_some() =>
-                {
-                    SessionError::LegacyHostBoundaryDeclined {
-                        reason: placement_summary,
-                    }
-                }
-                error => error,
-            },
-        )?;
+        .map_err(|error| partition.build_error(graph, provider.name(), error))?;
         let compiled = executor.graph();
         if native_body {
             if !offer.is_some_and(|claim| preserves_host_ports(graph, claim, compiled))
@@ -8598,52 +8589,90 @@ impl SessionPlan {
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
-        Self::build_with_logging(
-            plan,
-            graph,
+        RegionPlanBuilder {
             weights,
             providers,
             memory_owner,
             execution_resources,
-            false,
-            crate::PreparationOptions::Fixed,
+            log_growing_symbols: false,
+            preparation: crate::PreparationOptions::Fixed,
             limits,
-            None,
-            None,
-        )
+            shared_weights: None,
+        }
+        .build(plan, graph)
+    }
+}
+
+/// The allocation owner can differ from every private compiler. Keep the
+/// selected providers, grants and source authority together until binding.
+pub(super) struct RegionPlanBuilder<'a> {
+    pub weights: &'a Arc<WeightStore>,
+    pub providers: &'a [ProviderPlacement],
+    pub memory_owner: &'a Arc<dyn ExecutionProvider>,
+    pub execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub log_growing_symbols: bool,
+    pub preparation: crate::PreparationOptions,
+    pub limits: &'a OnnxLoadLimits,
+    pub shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+}
+
+/// Only a provisional Host selection may decline its extracted boundaries.
+/// Compiled Device calls have already bound their initializer grants.
+enum RegionBindings<'a> {
+    Native {
+        provisional_fallback: Option<&'a Arc<dyn ExecutionProvider>>,
+    },
+    CompiledDevice {
+        kernels: Vec<nxrt_ep_api::abi::PluginCompiledKernel>,
+        scratch_bytes: usize,
+    },
+}
+
+impl RegionPlanBuilder<'_> {
+    pub(super) fn build<'g>(
+        self,
+        plan: HeterogeneousPlan,
+        source: impl Into<RegionSource<'g>>,
+    ) -> Result<SessionPlan> {
+        self.try_candidate(plan, source, None)?.ok_or_else(|| {
+            SessionError::Internal("a selected region plan declined during binding".into())
+        })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cold heterogeneous construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
-    )]
-    pub(crate) fn build_with_logging<'a>(
+    pub(super) fn try_candidate<'g>(
+        mut self,
         plan: HeterogeneousPlan,
-        source: impl Into<RegionSource<'a>>,
-        weights: &Arc<WeightStore>,
-        providers: &[ProviderPlacement],
-        memory_owner: &Arc<dyn ExecutionProvider>,
-        execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-        log_growing_symbols: bool,
-        preparation: crate::PreparationOptions,
-        limits: &OnnxLoadLimits,
-        shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-        legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
-    ) -> Result<Self> {
-        let preparation = plan.host_preparation.unwrap_or(preparation);
-        let execution_resources = execution_resources
+        source: impl Into<RegionSource<'g>>,
+        fallback: Option<&Arc<dyn ExecutionProvider>>,
+    ) -> Result<Option<SessionPlan>> {
+        self.preparation = plan.host_preparation.unwrap_or(self.preparation);
+        self.execution_resources = self
+            .execution_resources
             .as_ref()
             .map(|resources| {
-                resources.bind_initializer_sources(weights.retained_external_mappings())
+                resources.bind_initializer_sources(self.weights.retained_external_mappings())
             })
             .transpose()?;
         let graph = plan
             .legalized_graph
             .clone()
             .unwrap_or_else(|| source.into().retain());
-        Self::build_with_device_regions(
+        self.assemble(
             plan,
             graph,
+            RegionBindings::Native {
+                provisional_fallback: fallback,
+            },
+        )
+    }
+
+    fn assemble(
+        self,
+        plan: HeterogeneousPlan,
+        graph: Arc<Graph>,
+        bindings: RegionBindings<'_>,
+    ) -> Result<Option<SessionPlan>> {
+        let Self {
             weights,
             providers,
             memory_owner,
@@ -8652,31 +8681,16 @@ impl SessionPlan {
             preparation,
             limits,
             shared_weights,
-            legacy_host_fallback,
-            Vec::new(),
-            0,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cold construction preserves the existing partition policies and accepts a separately compiled Device cover"
-    )]
-    fn build_with_device_regions(
-        plan: HeterogeneousPlan,
-        graph: Arc<Graph>,
-        weights: &Arc<WeightStore>,
-        providers: &[ProviderPlacement],
-        memory_owner: &Arc<dyn ExecutionProvider>,
-        execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-        log_growing_symbols: bool,
-        preparation: crate::PreparationOptions,
-        limits: &OnnxLoadLimits,
-        shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-        legacy_host_fallback: Option<&Arc<dyn ExecutionProvider>>,
-        device_kernels: Vec<nxrt_ep_api::abi::PluginCompiledKernel>,
-        device_scratch_bytes: usize,
-    ) -> Result<Self> {
+        } = self;
+        let (extracted_fallback, device_kernels, device_scratch_bytes) = match bindings {
+            RegionBindings::CompiledDevice {
+                kernels,
+                scratch_bytes,
+            } => (None, kernels, scratch_bytes),
+            RegionBindings::Native {
+                provisional_fallback,
+            } => (provisional_fallback, Vec::new(), 0),
+        };
         if plan
             .host_offer_weights
             .as_ref()
@@ -8789,12 +8803,8 @@ impl SessionPlan {
             // Verification can only need this extra owner when a source
             // partition still has to be extracted. Closed regions have
             // already selected all their providers.
-            legacy_host_fallback: legacy_host_fallback
-                .filter(|_| {
-                    plan.partitions
-                        .iter()
-                        .any(|part| part.execution == PartitionExecution::Extracted)
-                })
+            extracted_fallback: extracted_fallback
+                .filter(|_| plan.partitions.iter().any(Partition::is_extracted))
                 .cloned(),
             fallback: providers
                 .iter()
@@ -8818,15 +8828,25 @@ impl SessionPlan {
                 &mut host_preparation,
             )
         };
-        // Check the legacy boundaries before compiling any accepted Host offer.
+        // Check the extracted boundaries before compiling any accepted Host offer.
         // Input materialization below still follows the original execution order.
         let mut extracted = HashMap::new();
-        if legacy_host_fallback.is_some() {
+        if build.extracted_fallback.is_some() {
             for (index, (partition, (provider, offer, _))) in
                 plan.partitions.iter().zip(&bound_partitions).enumerate()
             {
-                if partition.execution == PartitionExecution::Extracted {
-                    extracted.insert(index, build_native(partition, provider, *offer)?);
+                if partition.is_extracted() {
+                    let region = match build_native(partition, provider, *offer) {
+                        Ok(region) => region,
+                        Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary,
+                        }) => {
+                            tracing::trace!(%placement_summary, "declining Host cover before compiling accepted offers");
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    extracted.insert(index, region);
                 }
             }
         }
@@ -8965,7 +8985,7 @@ impl SessionPlan {
             "[onnx-genai-info] heterogeneous placement: {}",
             routes.placement_report()
         );
-        Ok(Self::routed(native, routes))
+        Ok(Some(SessionPlan::routed(native, routes)))
     }
 }
 

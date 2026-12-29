@@ -17,7 +17,7 @@ use crate::executor::{
     SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
-use crate::hetero::{DeviceBuild, ProviderPlacement};
+use crate::hetero::{DeviceBuild, ProviderPlacement, RegionPlanBuilder};
 use crate::session_plan::SessionPlan;
 use crate::{Result, SessionError};
 
@@ -135,19 +135,17 @@ pub(crate) fn build_selected_cover(
             placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
         }),
     };
-    SessionPlan::build_with_logging(
-        plan,
-        graph,
+    RegionPlanBuilder {
         weights,
         providers,
-        &owner,
-        resources,
-        false,
-        crate::PreparationOptions::Fixed,
+        memory_owner: &owner,
+        execution_resources: resources,
+        log_growing_symbols: false,
+        preparation: crate::PreparationOptions::Fixed,
         limits,
         shared_weights,
-        None,
-    )
+    }
+    .build(plan, graph)
 }
 
 pub(super) fn try_compile_host_root(
@@ -609,19 +607,17 @@ fn build_ordered_with_policy(
             Some(slot) => Arc::clone(&slot.provider),
             None => resolve_cpu_fallback(selected.fallback_ep.as_ref())?,
         };
-        return SessionPlan::build_with_logging(
-            plan.clone(),
-            &Arc::new(graph),
-            &weights,
-            &slots,
-            &cpu,
-            selected.execution_resources,
+        return RegionPlanBuilder {
+            weights: &weights,
+            providers: &slots,
+            memory_owner: &cpu,
+            execution_resources: selected.execution_resources,
             log_growing_symbols,
             preparation,
             limits,
-            selected.shared_weights,
-            None,
-        );
+            shared_weights: selected.shared_weights,
+        }
+        .build(plan.clone(), &Arc::new(graph));
     }
     if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
         return Err(SessionError::ExecutionProviderUnavailable(format!(
@@ -1071,19 +1067,18 @@ fn build_ordered_with_policy(
                         || edge.to.device_type == DeviceType::Cpu
                 }) =>
             {
-                match SessionPlan::build_with_logging(
-                    *plan,
-                    &graph,
-                    &weights,
-                    &slots,
-                    &cpu,
-                    selected.execution_resources.clone(),
+                match (RegionPlanBuilder {
+                    weights: &weights,
+                    providers: &slots,
+                    memory_owner: &cpu,
+                    execution_resources: selected.execution_resources.clone(),
                     log_growing_symbols,
                     preparation,
                     limits,
-                    selected.shared_weights.clone(),
-                    None,
-                ) {
+                    shared_weights: selected.shared_weights.clone(),
+                })
+                .build(*plan, &graph)
+                {
                     Ok(session) => return Ok(session),
                     Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => false,
                     Err(error) => return Err(error),
