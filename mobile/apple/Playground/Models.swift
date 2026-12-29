@@ -245,10 +245,16 @@ private struct HostConditions: Encodable {
 }
 
 private struct Measurement: Encodable {
-  let schema = "nxrt.mobile.run.v5"
+  let schema = "nxrt.mobile.run.v6"
   let requestedPlacement: String
   let cpuReference: CPUReference?
   let platform = "iOS"
+  #if targetEnvironment(simulator)
+  let environment = "simulator"
+  #else
+  let environment = "deviceBuild"
+  #endif
+  let pageSizeBytes = Int(getpagesize())
   let osVersion: String
   let runtime: String
   let samplesNanoseconds: [Int64]
@@ -266,6 +272,7 @@ private struct Measurement: Encodable {
     let activation = session.plannedActivationBytes.map { "\($0) bytes" } ?? "unavailable"
     return """
     \(route) · \(session.successfulRuns) runs
+    Environment \(environment) · \(pageSizeBytes) B pages
     Load \(ms(session.loadNanoseconds)) ms
     First \(ms(samplesNanoseconds[0])) ms
     Warm \(warm.count) (ms) · median \(decimal(warm.medianNanoseconds)) · SD \(decimal(warm.populationStdDevNanoseconds))\(tail)

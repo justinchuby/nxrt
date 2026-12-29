@@ -339,6 +339,9 @@ class PlaygroundTest {
             ui.onAllNodesWithText("Final outputs agree · 4 B", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("CPU warm median", substring = true).assertExists()
+        val page = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE)
+        ui.onNodeWithText("Environment ", substring = true).assertExists()
+        ui.onNodeWithText("$page B pages", substring = true).assertExists()
         ui.onNodeWithText(owner, substring = true).assertExists()
         ui.onNodeWithText("Delete from Models").performScrollTo().performClick()
         waitForText("Add bundled .nxrtpackage")

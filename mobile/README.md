@@ -578,7 +578,7 @@ Cancel or background the Models screen to stop submitting further passes.
 Already running native work may finish before teardown. Partial comparisons
 are discarded. Normal **Run locally** performs one run without timing.
 **Share diagnostics** opens the system share sheet with a versioned
-`nxrt.mobile.run.v5` JSON report. It contains platform, OS and runtime version,
+`nxrt.mobile.run.v6` JSON report. It contains platform, OS and runtime version,
 requested placement, all native durations in order (`samplesNanoseconds`)
 and session counters. Comparisons include `cpuReference` with CPU load time,
 ordered durations, warm statistics, selected output byte count and `agrees`.
@@ -592,6 +592,13 @@ record the native call limit, power saver and the OS thermal category.
 These two samples cannot prove sustained performance or rule out an
 intermediate throttling event. The report omits paths, repository and graph
 names, input values, outputs and credentials. No upload happens automatically.
+
+The summary and export include the process page size (`pageSizeBytes`, when
+available) and an `environment` hint. iOS distinguishes `simulator` and
+`deviceBuild` at compile time. Android flags known emulator hardware or
+product names as `emulator`, otherwise `unknown`. Raw build properties are
+never exported. Neither a device build nor a 16 KiB page size proves a run
+on a physical phone. Record the test device separately for hardware claims.
 
 The report's `memory` object samples app process RSS at `beforeLoad`,
 `afterLoad` and `afterRuns` (one entry per run with outputs still live). Each

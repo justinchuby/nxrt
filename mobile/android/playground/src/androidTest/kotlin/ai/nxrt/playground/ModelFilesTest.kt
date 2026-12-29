@@ -12,6 +12,12 @@ import org.junit.Test
 class ModelFilesTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun environmentHints() {
+        assertEquals("emulator", environmentHint("ranchu", "test"))
+        assertEquals("emulator", environmentHint("other", "sdk_gphone64_arm64"))
+        assertEquals("unknown", environmentHint("other", "test"))
+    }
+
     @Test fun compareOutputs() {
         fun value(x: Float) = Tensor.floats(longArrayOf(1), floatArrayOf(x))
         assertTrue(CpuReference.matches(value(1.00005f), value(1f)))
