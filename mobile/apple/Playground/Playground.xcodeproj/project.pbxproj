@@ -89,6 +89,7 @@
                 IPHONEOS_DEPLOYMENT_TARGET = 16.0;
                 SWIFT_VERSION = 6.0;
                 SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG";
             };
             name = Debug;
         };

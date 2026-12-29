@@ -1,8 +1,11 @@
+import NXRT
 import Foundation
 import PlaygroundKit
 import SwiftUI
 
 struct Handwriting: View {
+  let admission: HostAdmission
+  @Environment(\.scenePhase) private var phase
   @State private var model: DigitModel?
   @State private var ready = false
   @State private var message: String?
@@ -33,7 +36,7 @@ struct Handwriting: View {
               HStack {
                 Button("Clear") { reset() }.buttonStyle(.bordered)
                 Button("Recognize") {
-                  start { prediction = try await model.classify(pixels, in: directory) }
+                  start { prediction = try await model.classify(pixels, in: directory, admission: admission) }
                 }
                 .buttonStyle(.borderedProminent).disabled(!pixels.contains(1))
               }.disabled(task != nil)
@@ -70,6 +73,7 @@ struct Handwriting: View {
       }
       .navigationTitle("NXRT Playground").navigationBarTitleDisplayMode(.inline)
       .onDisappear { task?.cancel() }
+      .onChange(of: phase) { if $0 == .background { task?.cancel() } }
       .task {
         do {
           guard let url = Bundle.main.url(forResource: "mnist", withExtension: "json") else {

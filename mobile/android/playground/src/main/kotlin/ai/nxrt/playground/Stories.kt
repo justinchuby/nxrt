@@ -30,7 +30,7 @@ internal class Stories(context: Context) {
     }
 
     // Keep every native call, including close, on the same worker.
-    suspend fun generate(root: File, prompt: String, update: (String) -> Unit) = coroutineScope {
+    suspend fun generate(root: File, host: ai.nxrt.HostAdmission, prompt: String, update: (String) -> Unit) = coroutineScope {
         val ui = this
         withContext(Dispatchers.IO) {
             require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
@@ -40,7 +40,7 @@ internal class Stories(context: Context) {
                 require(next.size in 1..64) { "Enter 1–64 prompt tokens." }
                 val sequence = next.toMutableList()
                 ensureActive()
-                Session.open(path.absolutePath, maxLoadBytes = 16_000_000).use { session ->
+                Session.open(path.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { session ->
                     val ports = session.signature()
                     val names = ports.outputs.map { it.name }
                     var past = emptyMap<String, Tensor>()
@@ -82,6 +82,7 @@ internal class Stories(context: Context) {
 @Composable
 internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: Boolean,
                       start: (suspend () -> Unit) -> Unit) {
+    val host = LocalAdmission.current
     var prompt by remember { mutableStateOf("Once upon a time") }
     var story by remember { mutableStateOf("") }
     DisposableEffect(lifecycle) {
@@ -104,7 +105,7 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         val input = prompt
         start {
             story = ""
-            stories.generate(root, input) { story = it }
+            stories.generate(root, host, input) { story = it }
         }
     }, enabled = idle) { Text("Generate story") }
     if (story.isNotEmpty()) Text(story)

@@ -23,36 +23,74 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class PlaygroundActivity : ComponentActivity() {
+    private var paused by mutableStateOf(false)
+    private val host by lazy { PlaygroundHost(this) { paused = true } }
+
+    override fun onStart() {
+        host.start()
+        super.onStart()
+    }
+
+    override fun onStop() {
+        host.stop()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        host.retire()
+        super.onDestroy()
+    }
+
+    @Deprecated("Legacy Android memory signal")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        host.memoryWarning()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        addOnTrimMemoryListener { host.trim(it) }
         setContent {
             MaterialTheme {
-                var tab by remember { mutableIntStateOf(0) }
-                Scaffold(
-                    bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎") }, label = { Text("Digits") })
-                            NavigationBarItem(tab == 1, { tab = 1 }, { Text("□") }, label = { Text("Models") })
-                            NavigationBarItem(tab == 2, { tab = 2 }, { Text("⑂") }, label = { Text("State Lab") })
-                            NavigationBarItem(tab == 3, { tab = 3 }, { Text("∑") }, label = { Text("Tensor Lab") })
-                        }
+                if (paused) {
+                    Column(Modifier.safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("Inference paused", style = MaterialTheme.typography.headlineMedium)
+                        Text("Memory pressure stopped new work. Temporary inputs and State Lab branches were cleared. Installed models are still available.")
+                        Button({ host.restart(); paused = false }) { Text("Start fresh") }
                     }
-                ) { insets ->
-                    Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-                        when (tab) {
-                            0 -> Handwriting()
-                            1 -> Models(this@PlaygroundActivity.lifecycle)
-                            2 -> StateLab(this@PlaygroundActivity.lifecycle)
-                            else -> TensorLab()
-                        }
-                    }
+                } else CompositionLocalProvider(LocalAdmission provides checkNotNull(host.grant)) {
+                    Tabs()
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun Tabs() {
+        var tab by remember { mutableIntStateOf(0) }
+        Scaffold(
+            bottomBar = {
+                NavigationBar {
+                    NavigationBarItem(tab == 0, { tab = 0 }, { Text("✎") }, label = { Text("Digits") })
+                    NavigationBarItem(tab == 1, { tab = 1 }, { Text("□") }, label = { Text("Models") })
+                    NavigationBarItem(tab == 2, { tab = 2 }, { Text("⑂") }, label = { Text("State Lab") })
+                    NavigationBarItem(tab == 3, { tab = 3 }, { Text("∑") }, label = { Text("Tensor Lab") })
+                }
+            }
+        ) { insets ->
+            Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                when (tab) {
+                    0 -> Handwriting(lifecycle)
+                    1 -> Models(this@PlaygroundActivity.lifecycle)
+                    2 -> StateLab(this@PlaygroundActivity.lifecycle)
+                    else -> TensorLab(lifecycle)
                 }
             }
         }
     }
 }
 
-private suspend fun infer(context: Context, values: FloatArray): FloatArray =
+private suspend fun infer(context: Context, values: FloatArray, host: ai.nxrt.HostAdmission): FloatArray =
     withContext(Dispatchers.IO) {
         val file = File.createTempFile("relu", ".onnx.textproto", context.cacheDir)
         try {
@@ -60,7 +98,7 @@ private suspend fun infer(context: Context, values: FloatArray): FloatArray =
                 file.outputStream().use { input.copyTo(it) }
             }
             // No suspensions between open and release. The session stays on its owner thread.
-            Session.open(file.absolutePath).use { session ->
+            Session.open(file.absolutePath, admission = host).use { session ->
                 val x = Tensor.floats(longArrayOf(1, 4), values)
                 session.run(mapOf("X" to x), listOf("Y")).getValue("Y").toFloatArray()
             }
@@ -70,18 +108,20 @@ private suspend fun infer(context: Context, values: FloatArray): FloatArray =
     }
 
 @Composable
-private fun TensorLab() {
+private fun TensorLab(lifecycle: androidx.lifecycle.Lifecycle) {
+    val host = LocalAdmission.current
     val context = LocalContext.current.applicationContext
     val input = remember { mutableStateListOf(-1f, 0f, 2f, 3f) }
     var running by remember { mutableStateOf(true) }
     var output by remember { mutableStateOf<String?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
+    StopWork(lifecycle) { running = false }
     LaunchedEffect(running) {
         if (!running) return@LaunchedEffect
         output = null
         failure = null
         try {
-            output = infer(context, input.toFloatArray()).joinToString("    ")
+            output = infer(context, input.toFloatArray(), host).joinToString("    ")
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
@@ -112,5 +152,17 @@ private fun TensorLab() {
         }
         output?.let { Text("Output Y\n$it", style = MaterialTheme.typography.titleLarge) }
         failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
+}
+
+@Composable
+internal fun StopWork(lifecycle: androidx.lifecycle.Lifecycle, cancel: () -> Unit) {
+    val latest by rememberUpdatedState(cancel)
+    DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) latest()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 }

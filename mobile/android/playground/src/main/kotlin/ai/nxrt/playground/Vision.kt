@@ -97,8 +97,8 @@ private fun Bitmap.input(): Tensor {
     return Tensor.floats(longArrayOf(1, 3, 224, 224), values)
 }
 
-private fun Context.classify(bitmap: Bitmap, model: File): String {
-    val scores = Session.open(model.absolutePath, maxLoadBytes = 16_000_000).use {
+private fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): String {
+    val scores = Session.open(model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use {
         it.run(mapOf("input" to bitmap.input()), listOf("output")).getValue("output").toFloatArray()
     }
     val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
@@ -123,13 +123,14 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    val host = LocalAdmission.current
     fun predict(uri: Uri?) {
         start {
             result = null
             result = withContext(Dispatchers.IO) {
                 val bitmap = context.photo(uri)
                 ensureActive()
-                bitmap to context.classify(bitmap, pin.open(root))
+                bitmap to context.classify(bitmap, pin.open(root), host)
             }
         }
     }

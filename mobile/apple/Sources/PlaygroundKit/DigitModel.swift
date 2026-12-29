@@ -36,9 +36,9 @@ public struct DigitModel: Decodable, Sendable {
     _ = try artifact.open(in: directory)
   }
 
-  public func classify(_ pixels: [Float], in directory: URL) async throws -> Int {
+  public func classify(_ pixels: [Float], in directory: URL, admission: HostAdmission? = nil) async throws -> Int {
     try checkLocal(in: directory)
-    let session = try await Session.load(file(in: directory))
+    let session = try await Session.load(file(in: directory), admission: admission)
     let result: [String: Tensor]
     do {
       result = try await session.run([input: Tensor(pixels, shape: [1, 1, 28, 28])], outputs: [output])

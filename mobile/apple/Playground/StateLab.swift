@@ -31,6 +31,8 @@ private struct Version {
 }
 
 struct StateLab: View {
+  let admission: HostAdmission
+  let accepting: Bool
   @Environment(\.scenePhase) private var phase
   @State private var graph = Graph.sum
   @State private var visible = false
@@ -43,9 +45,16 @@ struct StateLab: View {
             ForEach(Graph.allCases, id: \.self) { Text($0.rawValue).tag($0) }
           }.pickerStyle(.segmented)
           Text(graph.instructions)
-          if visible && phase != .background {
-            StateRun(graph: graph).id(graph)
+          if visible && accepting && phase != .background {
+            StateRun(graph: graph, admission: admission).id(graph)
           }
+          #if DEBUG
+          if ProcessInfo.processInfo.arguments.contains("-testMemoryWarning") {
+            Button("Simulate memory warning") {
+              NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+            }
+          }
+          #endif
           Divider()
           Text("Offline · Native CPU").font(.subheadline.bold())
           Text("Switching models, leaving this tab or backgrounding the app clears both versions.")
@@ -61,6 +70,7 @@ struct StateLab: View {
 
 private struct StateRun: View {
   let graph: Graph
+  let admission: HostAdmission
   @State private var session: InvocationSession?
   @State private var current: Version?
   @State private var saved: Version?
@@ -108,7 +118,7 @@ private struct StateRun: View {
         throw CocoaError(.fileNoSuchFile)
       }
       let owner = try StateOwner(graph == .sum ? .tensorBundle : .kvCache(capacity: 8))
-      let run = try await InvocationSession.load(file, owners: [graph.port: owner])
+      let run = try await InvocationSession.load(file, owners: [graph.port: owner], admission: admission)
       let pin: StateValue
       if graph == .sum {
         pin = try await run.initial(graph.port, fields: ["total": Tensor([3], shape: [1])])

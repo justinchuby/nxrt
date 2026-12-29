@@ -22,7 +22,7 @@ struct Stories: Sendable {
     Tensor(dataType: 7, shape: [1, Int64(values.count)], bytes: values.withUnsafeBytes { Data($0) })
   }
 
-  func generate(root: URL, prompt: String, update: @MainActor @Sendable (String) -> Void) async throws {
+  func generate(root: URL, admission: HostAdmission, prompt: String, update: @MainActor @Sendable (String) -> Void) async throws {
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 1024 else {
       throw LabError("Enter 1–1024 bytes of text.")
     }
@@ -32,7 +32,7 @@ struct Stories: Sendable {
     guard (1...64).contains(next.count) else { throw LabError("Enter 1–64 prompt tokens.") }
     var sequence = next
     try Task.checkCancellation()
-    let session = try await Session.load(path, maxLoadBytes: 16_000_000)
+    let session = try await Session.load(path, maxLoadBytes: 16_000_000, admission: admission)
     do {
       let ports = try await session.signature()
       let names = ports.outputs.map(\.name)
@@ -82,6 +82,7 @@ struct Stories: Sendable {
 struct StoryLab: View {
   let stories: Stories
   let root: URL
+  let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var prompt = "Once upon a time"
   @State private var story = ""
@@ -95,7 +96,7 @@ struct StoryLab: View {
           let input = prompt
           start {
             story = ""
-            try await stories.generate(root: root, prompt: input) { text in
+            try await stories.generate(root: root, admission: admission, prompt: input) { text in
               if !Task.isCancelled { story = text }
             }
           }

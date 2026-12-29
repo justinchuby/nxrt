@@ -4,18 +4,97 @@ import SwiftUI
 @main
 struct PlaygroundApp: App {
   var body: some Scene {
-    WindowGroup {
-      TabView {
-        Handwriting().tabItem { Label("Digits", systemImage: "pencil.tip") }
-        Models().tabItem { Label("Models", systemImage: "shippingbox") }
-        StateLab().tabItem { Label("State Lab", systemImage: "arrow.triangle.branch") }
-        TensorLab().tabItem { Label("Tensor Lab", systemImage: "waveform.path.ecg") }
+    WindowGroup { PlaygroundRoot() }
+  }
+}
+
+/// Each scene controls only its own sessions. A warning retires this grant
+/// permanently so work from the old view tree cannot resume with the new one.
+private struct PlaygroundRoot: View {
+  @Environment(\.scenePhase) private var phase
+  @State private var admission: HostAdmission?
+  @State private var accepting = false
+  @State private var warning: String?
+  @State private var recovery: Task<Void, Never>?
+
+  var body: some View {
+    Group {
+      if let warning {
+        VStack(spacing: 16) {
+          Text("Inference paused").font(.title.bold())
+          Text(warning)
+          Button("Start fresh") { open() }.buttonStyle(.borderedProminent).disabled(phase != .active)
+        }.padding()
+      } else if let admission {
+        TabView {
+          Handwriting(admission: admission).tabItem { Label("Digits", systemImage: "pencil.tip") }
+          Models(admission: admission).tabItem { Label("Models", systemImage: "shippingbox") }
+          StateLab(admission: admission, accepting: accepting).tabItem { Label("State Lab", systemImage: "arrow.triangle.branch") }
+          TensorLab(admission: admission).tabItem { Label("Tensor Lab", systemImage: "waveform.path.ecg") }
+        }
+      } else {
+        ProgressView().onAppear { open() }
       }
     }
+    .onChange(of: phase) { _ in refresh() }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+      recovery?.cancel()
+      do {
+        try admission?.setLimit(0)
+        warning = "Memory pressure stopped new work. Temporary inputs and State Lab branches were cleared. Installed models are still available."
+      } catch { warning = error.localizedDescription }
+      accepting = false
+      admission = nil
+    }
+    .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in refresh() }
+    .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in refresh() }
+    .onDisappear { recovery?.cancel() }
+  }
+
+  private func open() {
+    do {
+      admission = try HostAdmission(limit: 0)
+      warning = nil
+      refresh()
+    } catch { warning = error.localizedDescription }
+  }
+
+  private var constrained: Bool {
+    let info = ProcessInfo.processInfo
+    return info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
+  }
+
+  private func refresh() {
+    recovery?.cancel()
+    guard let admission else { return }
+    do {
+      if phase == .background {
+        accepting = false
+        try admission.setLimit(0)
+      } else if constrained {
+        try admission.setLimit(1)
+      } else if try admission.snapshot().limit < 2 {
+        try admission.setLimit(1)
+        recovery = Task {
+          do {
+            try await Task.sleep(for: .seconds(10))
+            try Task.checkCancellation()
+            guard phase != .background, !constrained else { return }
+            try admission.setLimit(2)
+          } catch is CancellationError {
+          } catch { warning = error.localizedDescription }
+        }
+      }
+      // SwiftUI can mount the child before this scene's phase callback.
+      // Publish readiness only after the native grant has been restored.
+      accepting = phase != .background
+    } catch { warning = error.localizedDescription }
   }
 }
 
 private struct TensorLab: View {
+  let admission: HostAdmission
+  @Environment(\.scenePhase) private var phase
   @State private var input: [Float] = [-1, 0, 2, 3]
   @State private var output: [Float]?
   @State private var failure: String?
@@ -70,6 +149,7 @@ private struct TensorLab: View {
         }
       }
       .navigationTitle("NXRT Playground")
+      .onChange(of: phase) { if $0 == .background { running = false } }
       .task(id: running) {
         guard running else { return }
         defer { running = false }
@@ -81,7 +161,7 @@ private struct TensorLab: View {
           return
         }
         do {
-          let session = try await Session.load(model)
+          let session = try await Session.load(model, admission: admission)
           let result = try await session.run(["X": Tensor(input, shape: [1, 4])], outputs: ["Y"])
           await session.close()
           output = try result["Y"]?.floats()

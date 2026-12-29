@@ -189,13 +189,34 @@ private func feeds(_ signature: ModelSignature, _ edits: [String: String]) throw
 }
 
 // A fixed-size, explicitly requested comparison. No URL, names, shapes or values.
+private struct HostConditions: Encodable {
+  let callLimit: UInt32
+  let lowPower: Bool
+  let thermal: String
+
+  init(_ host: HostAdmission) throws {
+    callLimit = try host.snapshot().limit
+    lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    switch ProcessInfo.processInfo.thermalState {
+    case .nominal: thermal = "nominal"
+    case .fair: thermal = "fair"
+    case .serious: thermal = "serious"
+    case .critical: thermal = "critical"
+    @unknown default: thermal = "unavailable"
+    }
+  }
+
+  var summary: String { "\(thermal) · low power \(lowPower ? "on" : "off") · call limit \(callLimit)" }
+}
+
 private struct Measurement: Encodable {
-  let schema = "nxrt.mobile.run.v1"
+  let schema = "nxrt.mobile.run.v2"
   let platform = "iOS"
   let osVersion: String
   let runtime: String
   let samplesNanoseconds: [Int64]
   let session: SessionDiagnostics
+  let before, after: HostConditions
 
   var summary: String {
     func ms(_ ns: Int64) -> String { String(format: "%.3f", Double(ns) / 1e6) }
@@ -211,6 +232,8 @@ private struct Measurement: Encodable {
     Kernel hits \(session.cacheHits) · misses \(session.cacheMisses) · prebound \(session.prebindHits)
     Activation plan \(activation)
     Process peak unavailable
+    Before · \(before.summary)
+    After · \(after.summary)
     """
   }
 }
@@ -232,6 +255,7 @@ private enum DeviceChoice: String, CaseIterable {
 }
 
 struct Models: View {
+  let admission: HostAdmission
   @State private var choice = DeviceChoice.automatic
   @Environment(\.scenePhase) private var phase
   @State private var report: Measurement?
@@ -416,7 +440,7 @@ struct Models: View {
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
     if let stories = Stories.pins, entry.source == stories.model.url {
-      StoryLab(stories: stories, root: entry.id, start: start)
+      StoryLab(stories: stories, root: entry.id, admission: admission, start: start)
     }
     Section("On this device") {
       Text(entry.label)
@@ -430,10 +454,10 @@ struct Models: View {
       }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
-      SpeechLab(pin: pin, root: entry.id, start: start)
+      SpeechLab(pin: pin, root: entry.id, admission: admission, start: start)
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
-      PhotoLab(pin: pin, root: entry.id, start: start)
+      PhotoLab(pin: pin, root: entry.id, admission: admission, start: start)
     }
     if let declaration {
       Section("Source declarations") {
@@ -496,7 +520,8 @@ struct Models: View {
       signature = source.signature
       return
     }
-    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Library.limit), placement: choice.policy)
+    let before = measure ? try HostConditions(admission) : nil
+    let session = try await Session.load(path, diagnostics: measure, maxLoadBytes: Int(Library.limit), placement: choice.policy, admission: admission)
     do {
       guard let declaration else { throw LabError("Inspect the model before running it.") }
       let ports = try await declaration.usingDefaults(session.signature())
@@ -527,8 +552,10 @@ struct Models: View {
         }
         return text
       }.joined(separator: "\n")
-      if let last {
-        report = Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion, samplesNanoseconds: samples, session: last)
+      if let last, let before {
+        report = try Measurement(osVersion: UIDevice.current.systemVersion, runtime: Session.runtimeVersion,
+                                 samplesNanoseconds: samples, session: last,
+                                 before: before, after: HostConditions(admission))
       }
       let plan = try await session.placement()
       let route = plan.mixed ? "Mixed devices" : "Device · \(plan.device):\(plan.deviceIndex)"

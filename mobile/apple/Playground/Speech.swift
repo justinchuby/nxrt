@@ -38,8 +38,8 @@ private enum Speech {
                   shape: [1, file.length])
   }
 
-  static func run(_ path: URL, inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
-    let session = try await Session.load(path, maxLoadBytes: 30_000_000)
+  static func run(_ path: URL, admission: HostAdmission, inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
+    let session = try await Session.load(path, maxLoadBytes: 30_000_000, admission: admission)
     do {
       let result = try await session.run(inputs, outputs: outputs)
       await session.close()
@@ -50,12 +50,12 @@ private enum Speech {
     }
   }
 
-  static func transcribe(_ file: URL, pin: HubArtifact, root: URL) async throws -> String {
+  static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> String {
     let samples = try waveform(file)
     let path = try pin.open(in: root)
     let features = try await run(resource("nemo_features.onnx.textproto"),
-                                 inputs: ["pcm": samples], outputs: ["audio_signal", "length"])
-    let result = try await run(path, inputs: features, outputs: ["logprobs"])
+                                 admission: admission, inputs: ["pcm": samples], outputs: ["audio_signal", "length"])
+    let result = try await run(path, admission: admission, inputs: features, outputs: ["logprobs"])
     let tokens = try String(contentsOf: resource("nemo_tokens.txt"), encoding: .utf8)
       .split(separator: "\n").map { $0.prefix { $0 != " " } }
     guard tokens.count == 1025, tokens.last == "<blk>",
@@ -81,6 +81,7 @@ struct SpeechLab: View {
     descriptor: Data(contentsOf: Speech.resource("nemo.json")), maxBytes: 30_000_000)
   let pin: HubArtifact
   let root: URL
+  let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var picker = false
   @State private var text: String?
@@ -108,7 +109,7 @@ struct SpeechLab: View {
     text = nil
     start {
       let url = try selection?.get() ?? Speech.resource("brother.wav")
-      let result = try await Speech.transcribe(url, pin: pin, root: root)
+      let result = try await Speech.transcribe(url, pin: pin, root: root, admission: admission)
       try Task.checkCancellation()
       text = result
     }

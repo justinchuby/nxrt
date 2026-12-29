@@ -57,7 +57,7 @@ private suspend fun Context.waveform(uri: Uri?): Tensor {
     }
 }
 
-private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File): String {
+private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.HostAdmission): String {
     val signal = waveform(uri)
     val model = pin.open(root)
     val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
@@ -65,14 +65,14 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File):
         assets.open("nemo_features.onnx.textproto").use { input ->
             graph.outputStream().use { input.copyTo(it) }
         }
-        Session.open(graph.absolutePath, maxLoadBytes = 30_000_000).use {
+        Session.open(graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
             it.run(mapOf("pcm" to signal), listOf("audio_signal", "length"))
         }
     } finally {
         graph.delete()
     }
     currentCoroutineContext().ensureActive()
-    val logits = Session.open(model.absolutePath, maxLoadBytes = 30_000_000).use {
+    val logits = Session.open(model.absolutePath, maxLoadBytes = 30_000_000, admission = host).use {
         it.run(features, listOf("logprobs")).getValue("logprobs")
     }
     val tokens = assets.open("nemo_tokens.txt").bufferedReader().use { reader ->
@@ -104,10 +104,11 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    val host = LocalAdmission.current
     fun predict(uri: Uri?) {
         start {
             text = null
-            text = withContext(Dispatchers.IO) { context.transcribe(uri, pin, root) }
+            text = withContext(Dispatchers.IO) { context.transcribe(uri, pin, root, host) }
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->

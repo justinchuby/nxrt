@@ -61,7 +61,7 @@ private struct Photo: Transferable {
     input = Tensor(values, shape: [1, 3, 224, 224])
   }
 
-  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL) async throws -> (CGImage, String) {
+  static func classify(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> (CGImage, String) {
     let photo: Photo
     if let item {
       guard let imported = try await item.loadTransferable(type: Photo.self) else { throw PhotoError.image }
@@ -71,7 +71,7 @@ private struct Photo: Transferable {
       photo = try Photo(url)
     }
     try Task.checkCancellation()
-    let session = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000)
+    let session = try await Session.load(pin.open(in: root), maxLoadBytes: 16_000_000, admission: admission)
     let output: [String: Tensor]
     do {
       output = try await session.run(["input": photo.input], outputs: ["output"])
@@ -102,6 +102,7 @@ struct PhotoLab: View {
   }()
   let pin: HubArtifact
   let root: URL
+  let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
   @State private var result: (CGImage, String)?
@@ -126,7 +127,7 @@ struct PhotoLab: View {
   private func predict(_ selected: PhotosPickerItem?) {
     result = nil
     start {
-      let prediction = try await Photo.classify(selected, pin: pin, root: root)
+      let prediction = try await Photo.classify(selected, pin: pin, root: root, admission: admission)
       try Task.checkCancellation()
       result = prediction
     }
