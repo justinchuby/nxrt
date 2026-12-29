@@ -1,5 +1,8 @@
 # Native session state files
 
+New to sessions? [Run two turns, reset and close](STATEFUL_INFERENCE.md#choose-a-session-name)
+on CPU before adding persistence.
+
 The Native engine can save and restore its committed host-owned decoder state,
 including across engine instances and server restarts. Enable
 `EngineConfig.native_state_files = NativeStateFilePolicy::Required` when loading

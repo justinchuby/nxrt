@@ -14,6 +14,7 @@ when the successor becomes visible, or delegates that decision to a workflow.
 | A winning result several forks deep | [Publish a descendant](#publish-a-descendant) while keeping each intermediate available |
 | A decision after multiple private calls | [Keep only selectable results](#keep-selected-calls-private-until-a-decision) and publish one |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
+| Several generation requests on one Engine | [Choose a session name](#choose-a-session-name) and release the right history |
 | A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 | A Native CPU workflow to resume on another worker | [Save and restore a session](NATIVE_SESSION_STATE.md#generic-native-cpu-workflow-files) and [check package inputs](NATIVE_SESSION_STATE.md#ordinary-native-component-files) |
 | A tool result ready after a wait | [Check the session version and append](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work) or [stream committed tokens](NATIVE_SESSION_STATE.md#stream-a-tool-result) |
@@ -498,3 +499,58 @@ for the command-line path.
 | A single KV value or bundle under your own loop | [Stream a bare value](genai/WORKFLOW_CHECKPOINTS.md#stream-a-single-kv-value-from-a-bare-graph) and keep its geometry and other state yourself |
 | A running session moving to a trusted peer | [Live handoff](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines) after checking the destination and memory budget |
 | A named workflow session across process restarts | Keep the same package and a [checkpoint of the committed session](genai/WORKFLOW_CHECKPOINTS.md) |
+
+## Choose a session name
+
+Try the [two-turn example](../crates/nxrt-engine/examples/pipeline_session.rs)
+from the repository root. It uses a bundled model on Native CPU.
+
+```sh
+cargo run -p nxrt-engine --example pipeline_session
+```
+
+Each turn adds one prompt token and one generated token. The count goes
+from 2 to 4. Reset brings it back to 0 and the next turn succeeds. The last
+line shows the expected error from trying to use the ID after closing it.
+
+Create a session once and keep its ID with the Engine that created it.
+For plain generation call `engine.generate_in_session(id, request)?`.
+For pipeline inputs pass the same ID as a string on every turn.
+
+```rust
+use nxrt_engine::PipelineGenerateRequest;
+
+let id = engine.create_session()?;
+let call = PipelineGenerateRequest::new(request).with_session_id(id.to_string());
+let result = engine.generate_with_pipeline_request(call);
+// Close when the conversation ends, including on failure.
+engine.close_session(id)?;
+let output = result?;
+```
+
+For a Native decoder the default prompt mode appends new tokens. Set
+`request.options.session_prompt_mode = nxrt_engine::SessionPromptMode::Full`
+if the request contains the complete history. Call `engine.reset_session(id)?`
+to clear history and reuse the handle. Omit `with_session_id` for anonymous
+generation.
+
+| Where the request runs | What the name means | How to release it |
+| --- | --- | --- |
+| Native decoder, buffered or streaming, including direct decoder tensors | Exact decimal spelling of a live named ID. If the ID is 1, `"01"`, `"+1"` and `""` fail before admission. A closed ID also fails. | `engine.close_session(id)?` |
+| Interpreted workflow with an Engine handle | The exact ID string addresses the registered session and its token count. | `engine.close_session(id)?` releases both. Raw cleanup is rejected. |
+| Interpreted workflow with an application name | Use a distinct name such as `"job/7"`. Repeat it to reuse session-scoped state. Here `"01"` and `"1"` are independent keys. | `engine.forget_workflow_session("job/7")?` |
+
+An ID is local to its Engine. After a restart restore a checkpoint into a
+new session. If another turn can finish while you wait, [check the observed
+version](NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
+before appending. A name alone cannot detect an intervening turn.
+
+Run both CPU checks from the repo root. They verify that a rejected request
+leaves both named and anonymous history intact and that clearing an independent
+workflow leaves the registered session's KV and token count unchanged.
+
+```sh
+bazelisk test //:nxrt-engine-test //:nxrt-engine-test-state_kv_pages \
+  --test_arg=pipeline_generation_requires_the_exact_live_native_owner \
+  --test_arg=raw_cleanup_cannot_split_a_registered_workflow_owner
+```

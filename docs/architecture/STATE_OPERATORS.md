@@ -3057,6 +3057,9 @@ let [keys, values] = engine.export_workflow_kv("turns", "left")?;
 engine.forget_workflow_session("turns")?;
 ```
 
+Here `"turns"` is an application name in the interpreter. For an Engine
+handle use [the session ID and its matching cleanup operation](../STATEFUL_INFERENCE.md#choose-a-session-name).
+
 This entrypoint currently takes one sequence per turn on Native CPU,
 empty initial slots and commit-only publication. An unnamed request owns
 its history for one turn. A named request reuses its committed head.

@@ -2081,6 +2081,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pipeline_generation_requires_the_exact_live_native_owner() -> anyhow::Result<()> {
+        use crate::PipelineGenerateRequest;
+        for (streaming, conditioned) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut engine = if conditioned {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+                Engine::from_dir(
+                    &root,
+                    EngineConfig {
+                        decode_backend: EngineDecodeBackend::Native,
+                        native_device: Some(NativeDecodeDevice::Cpu),
+                        ..Default::default()
+                    },
+                )?
+            } else {
+                engine()?
+            };
+            let id = engine.create_session()?;
+            let closed = engine.create_session()?;
+            engine.close_session(closed)?;
+            let mut sink = RecordedBatchSink {
+                batches: Default::default(),
+                cancel: None,
+                reserve_count: 0,
+                fail_at: None,
+            };
+            let run = |engine: &mut Engine,
+                       name: Option<String>,
+                       admitted: &mut bool,
+                       sink: &mut RecordedBatchSink| {
+                let mut call = PipelineGenerateRequest::new(request(vec![4], 1, false));
+                if conditioned {
+                    call = call.with_input(
+                        "request.audio_features",
+                        nxrt_model_io::Value::from_slice_f32(&[0.; 28], &[1, 7, 4])?,
+                    );
+                }
+                call.session_id = name;
+                let mut on_admitted = || *admitted = true;
+                if streaming {
+                    engine.generate_with_pipeline_stream_callbacks(
+                        call,
+                        Some(&mut on_admitted),
+                        None,
+                        sink,
+                    )
+                } else {
+                    engine.generate_with_pipeline_callbacks(call, Some(&mut on_admitted), None)
+                }
+            };
+            let mut admitted = false;
+            run(&mut engine, None, &mut admitted, &mut sink)?;
+            assert!(admitted);
+            let private = engine.native_default_session.unwrap();
+            let base = engine.native_session_version(id)?;
+            let cached = engine.native_sessions[&private].tokens.to_vec();
+            let accesses = engine.native_access_counter;
+            let reservations = sink.reserve_count;
+            for name in [
+                format!("0{id}"),
+                format!("+{id}"),
+                "raw".into(),
+                String::new(),
+                closed.to_string(),
+                private.to_string(),
+                u64::MAX.to_string(),
+            ] {
+                admitted = false;
+                let err = run(&mut engine, Some(name.clone()), &mut admitted, &mut sink)
+                    .expect_err("an explicit owner must never fall back to anonymous generation");
+                let message = format!("{err:#}");
+                assert!(
+                    message.contains(&format!("{name:?}")) && message.contains("create_session"),
+                    "{message}"
+                );
+                assert!(!admitted);
+                assert_eq!(sink.reserve_count, reservations);
+                assert_eq!(engine.native_access_counter, accesses);
+                assert_eq!(engine.native_session_version(id)?, base);
+                assert_eq!(engine.native_sessions[&private].tokens.as_slice(), cached);
+            }
+            run(&mut engine, Some(id.to_string()), &mut admitted, &mut sink)?;
+            assert!(admitted);
+            assert_eq!(engine.session_token_count(id)?, 2);
+            assert_ne!(engine.native_session_version(id)?, base);
+            assert_eq!(sink.reserve_count > reservations, streaming);
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resident_batch(
         engine: &mut Engine,
