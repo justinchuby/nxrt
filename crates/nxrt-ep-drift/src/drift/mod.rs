@@ -118,6 +118,8 @@ type BorrowHostBuffer = unsafe extern "C" fn(
 
 #[derive(Clone)]
 pub(crate) struct Api {
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     table: ffi::NxrtDriftApiV5,
     borrow_host_buffer: Option<BorrowHostBuffer>,
     matrix_input: Option<DeclareInput>,
@@ -135,6 +137,8 @@ impl Api {
             table,
             borrow_host_buffer: None,
             matrix_input: None,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             _library: None,
         }
     }
@@ -171,6 +175,8 @@ impl Api {
             table,
             borrow_host_buffer,
             matrix_input,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             _library: Some(library),
         }))
     }

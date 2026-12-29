@@ -3017,6 +3017,39 @@ pub(super) fn needs_shape_folding(graph: &Graph) -> bool {
     })
 }
 
+// Region compilation sees original ONNX nodes, so pass-list filtering
+// alone cannot prevent the compiler from rediscovering a disabled fusion.
+pub(super) fn rewrite_packed(
+    _api: &Api,
+    candidate: &mut Graph,
+    context: &PassContext,
+) -> Result<()> {
+    #[cfg(feature = "fusion-ablation")]
+    let (projection, grouped) = (
+        _api.ablation
+            .allows(nxrt_optimizer::ablation::Fusion::PackedMatMul),
+        _api.ablation
+            .allows(nxrt_optimizer::ablation::Fusion::PackedGrouped),
+    );
+    #[cfg(not(feature = "fusion-ablation"))]
+    let (projection, grouped) = (true, true);
+    if projection {
+        PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
+            .run(candidate, context)
+            .map_err(|error| invalid(format!("rewriting packed Drift projections: {error}")))?;
+    }
+    if grouped {
+        QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts)
+            .run(candidate, context)
+            .map_err(|error| {
+                invalid(format!(
+                    "rewriting packed Drift expert projections: {error}"
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 fn compile_graph(
     shifted_filters: &dyn Fn(usize) -> bool,
     device: &Device,
@@ -3150,16 +3183,7 @@ fn compile_graph(
         }
         if fuse_packed {
             math29::fuse_gated_casts(&mut candidate);
-            PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
-                .run(&mut candidate, &context)
-                .map_err(|error| invalid(format!("rewriting packed Drift projections: {error}")))?;
-            QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts)
-                .run(&mut candidate, &context)
-                .map_err(|error| {
-                    invalid(format!(
-                        "rewriting packed Drift expert projections: {error}"
-                    ))
-                })?;
+            rewrite_packed(device.api(), &mut candidate, &context)?;
         }
         // Express unclaimed Gemm projections in the shared internal MatMul
         // representation so the existing ordered projection and pairing passes
@@ -3195,9 +3219,20 @@ fn compile_graph(
             node.set_input(1, Some(transposed));
             candidate.replace_node(id, node);
         }
-        PackedGroupedSwiGluFusion::selecting(crate::packed_grouped::accepts_graph)
-            .run(&mut candidate, &context)
-            .map_err(|error| invalid(format!("rewriting packed Drift expert SwiGLU: {error}")))?;
+        #[cfg(feature = "fusion-ablation")]
+        let fuse_expert_gate = device
+            .api()
+            .ablation
+            .allows(nxrt_optimizer::ablation::Fusion::PackedGroupedSwiGlu);
+        #[cfg(not(feature = "fusion-ablation"))]
+        let fuse_expert_gate = true;
+        if fuse_expert_gate {
+            PackedGroupedSwiGluFusion::selecting(crate::packed_grouped::accepts_graph)
+                .run(&mut candidate, &context)
+                .map_err(|error| {
+                    invalid(format!("rewriting packed Drift expert SwiGLU: {error}"))
+                })?;
+        }
         if fold_shapes {
             // Folding can expose layout parameters. Infer the resulting layouts
             // before folding Shape consumers in the next round.
@@ -4078,6 +4113,14 @@ fn compile_graph(
             if skipped_views.contains(&node.id()) || gated_norms.contains_key(&node.id()) {
                 continue;
             }
+            #[cfg(feature = "fusion-ablation")]
+            if !device
+                .api()
+                .ablation
+                .allows(nxrt_optimizer::ablation::Fusion::PackedSwiGlu)
+            {
+                break;
+            }
             if let Some(pair) = match_packed_swiglu_pair(graph, &matcher, node, &skipped_views) {
                 skipped_views.extend([pair.gate_proj, pair.up_proj]);
                 skipped_views.extend(pair.swish);
@@ -4152,6 +4195,14 @@ fn compile_graph(
             by_act_nk.entry((*x, n, k)).or_default().push(nid);
         }
         for ((act, _, _), ids) in by_act_nk {
+            #[cfg(feature = "fusion-ablation")]
+            if !device
+                .api()
+                .ablation
+                .allows(nxrt_optimizer::ablation::Fusion::ParallelPacked)
+            {
+                break;
+            }
             if let [first, second] = ids.as_slice() {
                 let n1 = graph.node(*first);
                 let n2 = graph.node(*second);
@@ -8340,6 +8391,13 @@ fn bind_packed_bias(
     mut outputs: [ValueId; 2],
 ) -> Result<([ValueId; 2], [Option<Value>; 2])> {
     let mut biases = [None, None];
+    #[cfg(feature = "fusion-ablation")]
+    if !builder
+        .ablation()
+        .allows(nxrt_optimizer::ablation::Fusion::PackedBias)
+    {
+        return Ok((outputs, biases));
+    }
     for (output, slot) in outputs.iter_mut().zip(&mut biases) {
         let [add] = *graph.consumers(*output).as_slice() else {
             continue;

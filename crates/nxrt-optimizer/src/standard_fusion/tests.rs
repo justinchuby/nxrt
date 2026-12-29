@@ -163,6 +163,22 @@ fn fuses_silu_and_swish_alpha() {
     g.add_output(y1);
     g.add_output(y2);
 
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::ablation::{Ablation, Fusion};
+        for (policy, expected) in [
+            (Ablation::default().without([Fusion::Attention]), 2),
+            (Ablation::default().without([Fusion::Activation]), 0),
+            (Ablation::ALL, 0),
+        ] {
+            let mut copy = g.clone();
+            StandardOpFusion::new()
+                .with_ablation(policy)
+                .run(&mut copy, &PassContext::new())
+                .unwrap();
+            assert_eq!(count_op(&copy, "Swish"), expected);
+        }
+    }
     run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
 
     assert_eq!(count_op(&g, "Swish"), 2);
@@ -2510,5 +2526,47 @@ fn mask_broadcast_requires_the_actual_peer_and_private_expand() {
             "{case}"
         );
         g.validate().unwrap();
+    }
+}
+
+#[test]
+fn reshape_round_trip_requires_two_valid_private_views() {
+    for (case, first, second, removed) in [
+        ("flat", 6, [2, 3], true),
+        ("infer", -1, [2, -1], true),
+        ("bad size", 5, [2, 3], false),
+        ("copy from flat", 6, [0, 3], false),
+        ("public", 6, [2, 3], false),
+        ("mutable", 6, [2, 3], false),
+        ("double infer", 6, [-1, -1], false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 29);
+        let dt = DataType::Float32;
+        let x = g.create_value(dt, static_shape([2, 3]));
+        g.add_input(x);
+        let a = i64_init(&mut g, "a", &[first]);
+        let b = i64_init(&mut g, "b", &second);
+        if case == "mutable" {
+            g.add_input(a);
+        }
+        let mid = op(&mut g, "Reshape", &[x, a], dt, &[6]);
+        if case == "public" {
+            g.add_output(mid);
+        }
+        let y = op(&mut g, "Reshape", &[mid, b], dt, &[2, 3]);
+        let z = op(&mut g, "Relu", &[y], dt, &[2, 3]);
+        g.add_output(z);
+        for _ in 0..2 {
+            crate::SimplifyViews
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+            assert_eq!(
+                count_op(&g, "Reshape"),
+                if removed { 0 } else { 2 },
+                "{case}"
+            );
+            g.validate().unwrap();
+        }
     }
 }

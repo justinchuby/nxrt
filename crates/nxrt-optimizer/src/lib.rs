@@ -30,6 +30,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "fusion-ablation")]
+pub mod ablation;
 pub mod affine_gather;
 mod compact_expand;
 mod constant_folding;

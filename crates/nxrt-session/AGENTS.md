@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Test fusion performance on cloned graphs with tests/support/ablation.rs. Check final plans and parity before timing. Never insert graph barriers to defeat optimization.
 - Use loader admission for named binary, TextFormat and ProtoJSON model sources. Keep unnamed buffers binary and execution format-independent.
 - Retain reusable fixed-bundle code and schemas independently of live instances. Honor explicit pool lifetime and report retained residency. Scope transient pools to one private chain and release before switching components. Reauthorize checkpoint slots and validate capacity on each binding. Park idle fixed invocations only with a reusable EP factory and retain no private pool or replica while parked.
 - Keep Host-visible fixed invocations under the outer workflow writer. Retain at most one movable bank per fixed invocation. Reuse a local or peer replica only for the exact complete tuple of immutable snapshots selected by the caller.

@@ -1770,7 +1770,7 @@ fn fold_reshape(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
 /// Resolve ONNX `Reshape` target dims: `0` copies the input dim at that
 /// position, at most one `-1` is inferred from the remaining element count,
 /// anything else is taken literally.
-fn resolve_reshape_dims(input_dims: &[usize], shape_vals: &[i64]) -> Option<Vec<usize>> {
+pub(crate) fn resolve_reshape_dims(input_dims: &[usize], shape_vals: &[i64]) -> Option<Vec<usize>> {
     let mut resolved = Vec::with_capacity(shape_vals.len());
     let mut infer_at: Option<usize> = None;
     for (i, &v) in shape_vals.iter().enumerate() {

@@ -270,6 +270,52 @@ pub fn key<'a>(
     })
 }
 
+// Do not trust annotated output shapes alone. Both views must succeed,
+// including zero-copy dimensions and the divisibility check for -1.
+fn reshape_round_trip(
+    g: &Graph,
+    last: &Node,
+    mid: ValueId,
+    exposed: &HashSet<ValueId>,
+) -> Option<ValueId> {
+    if g.num_uses(mid) != 1 || exposed.contains(&mid) {
+        return None;
+    }
+    let first = g.node(g.value(mid).producer()?);
+    let source = (*first.inputs().first()?)?;
+    let original = nxrt_ir::as_static_shape(g.value(source).tensor_shape()?)?;
+    let count = nxrt_ir::checked_numel(&original)?;
+    let resolve = |n: &Node, input: &[usize]| {
+        if !plain(n)
+            || n.op_type != "Reshape"
+            || g.effective_opset(n)? < 5
+            || !n.attributes.is_empty()
+            || n.outputs().len() != 1
+        {
+            return None;
+        }
+        let [Some(_), Some(target)] = n.inputs() else {
+            return None;
+        };
+        let (sizes, 1) = literal(g, *target)? else {
+            return None;
+        };
+        let result = crate::constant_folding::resolve_reshape_dims(input, &sizes)?;
+        (nxrt_ir::checked_numel(&result)? == count).then_some(result)
+    };
+    let flat = resolve(first, &original)?;
+    let v = g.value(mid);
+    if v.device.is_some()
+        || !v.metadata_props.is_empty()
+        || v.layout != g.value(source).layout
+        || v.tensor_dtype()? != g.value(source).tensor_dtype()?
+        || nxrt_ir::as_static_shape(v.tensor_shape()?)? != flat
+    {
+        return None;
+    }
+    (resolve(last, &flat)? == original).then_some(source)
+}
+
 /// The final value is identical to the returned input. A private pair
 /// of inverse transposes bypasses both operators.
 pub fn identity(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<ValueId> {
@@ -308,6 +354,7 @@ pub fn identity(g: &Graph, n: &Node, exposed: &HashSet<ValueId>) -> Option<Value
         {
             Some(x)
         }
+        "Reshape" => reshape_round_trip(g, n, x, exposed),
         "Expand" if n.attributes.is_empty() && identity_view(g, n, x) => Some(x),
         _ => None,
     }

@@ -1482,6 +1482,23 @@ impl ExecutionProvider for DriftProvider {
         passes.push(Box::new(region_defaults()));
         passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use nxrt_optimizer::ablation::Fusion;
+            let policy = self.backend.primitive_api.ablation;
+            policy.filter(&mut passes);
+            passes.retain(|p| {
+                policy.allows(match p.name() {
+                    "MLDriftFuseSigmoidMul" | "DriftGroupNormSwish" => Fusion::Activation,
+                    "ChannelBiasFusion" => Fusion::Projection,
+                    "DriftIndexedAttention" => Fusion::Attention,
+                    "StreamAttentionFusion" | "LinearAttentionReadoutFusion" => {
+                        Fusion::LinearAttention
+                    }
+                    _ => return true,
+                })
+            });
+        }
         passes
     }
 
@@ -3338,6 +3355,20 @@ pub unsafe fn open_provider(
     expected_backend: &str,
 ) -> Result<Box<dyn ExecutionProvider>> {
     let backend = matching_backend(path, Some(expected_backend.as_bytes()))?;
+    Ok(Box::new(DriftProvider::with_native_compiler(backend)?))
+}
+
+#[cfg(feature = "fusion-ablation")]
+/// Open a private test provider with the same policy for graph compilation and passes.
+/// # Safety
+/// The same trusted runtime and completion requirements as [`open_provider`] apply.
+pub unsafe fn open_provider_with_ablation(
+    path: &Path,
+    expected_backend: &str,
+    policy: nxrt_optimizer::ablation::Ablation,
+) -> Result<Box<dyn ExecutionProvider>> {
+    let mut backend = matching_backend(path, Some(expected_backend.as_bytes()))?;
+    backend.primitive_api.ablation = policy;
     Ok(Box::new(DriftProvider::with_native_compiler(backend)?))
 }
 

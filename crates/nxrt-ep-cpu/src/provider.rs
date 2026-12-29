@@ -42,6 +42,8 @@ mod compiled_regions;
 /// registry is also exposed to the session (Track D) so placement and kernel
 /// instantiation share one source of truth.
 pub struct CpuExecutionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     standalone: bool,
     device: DeviceId,
     initialized: bool,
@@ -143,6 +145,12 @@ fn default_cpu_memory() -> std::sync::Arc<dyn nxrt_memory_api::DeviceAllocator> 
 }
 
 impl CpuExecutionProvider {
+    #[cfg(feature = "fusion-ablation")]
+    pub fn with_ablation(mut self, policy: nxrt_optimizer::ablation::Ablation) -> Self {
+        self.ablation = policy;
+        self
+    }
+
     /// The explicit expert target determines which boundaries must survive an
     /// enclosing device claim. Ordinary CPU/plugin placement retains its prior
     /// optimization order and does not preempt standard grouped device kernels.
@@ -256,6 +264,8 @@ impl CpuExecutionProvider {
             }),
             graph_compiler: None,
             compile_host_regions: false,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: Default::default(),
             skip_optional_passes: false,
             expert_target: None,
         }
@@ -372,6 +382,8 @@ impl CpuExecutionProvider {
             context: self.context.clone(),
             graph_compiler: self.graph_compiler.clone(),
             compile_host_regions: self.compile_host_regions,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: self.ablation,
             skip_optional_passes: self.skip_optional_passes,
             expert_target: Some(std::sync::Arc::new(ExpertBodyTarget {
                 provider,
@@ -444,6 +456,8 @@ impl CpuExecutionProvider {
             context: std::sync::Arc::clone(&self.context),
             graph_compiler: None,
             compile_host_regions: false,
+            #[cfg(feature = "fusion-ablation")]
+            ablation: self.ablation,
             skip_optional_passes: self.skip_optional_passes,
             expert_target: self.expert_target.clone(),
         })
@@ -859,12 +873,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         // MatMul+Add can be part of a larger activation fusion or an
         // observable packed base. Keep it for the CPU projection passes.
-        nxrt_ep_ops::optimize::standard_with_rules(
-            graph,
-            ctx,
-            self,
-            nxrt_optimizer::StandardOpFusion::defer_matmul_bias,
-        )
+        nxrt_ep_ops::optimize::standard_with_rules(graph, ctx, self, |rules| {
+            #[cfg(feature = "fusion-ablation")]
+            let rules = rules.with_ablation(self.ablation);
+            rules.defer_matmul_bias()
+        })
     }
 
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
@@ -924,6 +937,8 @@ impl ExecutionProvider for CpuExecutionProvider {
                     context: std::sync::Arc::clone(&self.context),
                     graph_compiler: None,
                     compile_host_regions: false,
+                    #[cfg(feature = "fusion-ablation")]
+                    ablation: self.ablation,
                     skip_optional_passes: self.skip_optional_passes,
                     expert_target: self.expert_target.clone(),
                 };
@@ -1508,6 +1523,9 @@ impl ExecutionProvider for CpuExecutionProvider {
         // be the directly decoded bank of a GroupedMatMul. Shared/escaping
         // decoded values are deliberately not fused by either recognizer.
         passes.extend(cpu_sparse_preparation_passes());
+        // Sparse reads are selected before ordinary compute passes.
+        #[cfg(feature = "fusion-ablation")]
+        self.ablation.filter(&mut passes);
         passes
     }
 
@@ -1558,6 +1576,23 @@ impl ExecutionProvider for CpuExecutionProvider {
             // This consumes the earlier grouped rewrite and CPU compute
             // normalizations. Keep its established position after those passes.
             passes.push(Box::new(nxrt_optimizer::routed_moe::RoutedMoeFusion));
+        }
+        #[cfg(feature = "fusion-ablation")]
+        {
+            self.ablation.filter(&mut passes);
+            use nxrt_optimizer::ablation::Fusion;
+            passes.retain(|p| {
+                self.ablation.allows(match p.name() {
+                    "CpuBlockQuantizedBiasFusion" => Fusion::PackedBias,
+                    "CpuBlockQuantizedSwiGluFusion" => Fusion::PackedSwiGlu,
+                    "CpuBlockQuantizedSiblingFusion" => Fusion::PackedSibling,
+                    "CpuBlockQuantizedShortConvFusion" => Fusion::PackedShortConv,
+                    "CpuBlockQuantizedEpilogueFusion" => Fusion::PackedEpilogue,
+                    "CpuSiluFusion" => Fusion::Activation,
+                    "CpuProjectionFusion" => Fusion::Projection,
+                    _ => return true,
+                })
+            });
         }
         passes
     }
