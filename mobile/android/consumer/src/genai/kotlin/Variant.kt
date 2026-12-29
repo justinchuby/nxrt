@@ -1,5 +1,6 @@
 package ai.nxrt.consumer
 
+import ai.nxrt.ChatMessage
 import ai.nxrt.GenerationEvent
 import ai.nxrt.GenerationModel
 import ai.nxrt.NxrtException
@@ -53,13 +54,24 @@ fun checkVariant(context: Context) {
                     }
                     check(failure.exceptionOrNull()?.message == "scoped failure")
                     GenerationModel.withModel(file) { model ->
-                        val flow = model.generate(input, 3)
+                        val user = ChatMessage(ChatMessage.Role.USER, "hello")
+                        val history = mutableListOf(user)
+                        val chat = model.chat(history, 3)
+                        history.clear()
+                        check(runCatching { model.chat(history).toList() }.exceptionOrNull() is NxrtException)
+                        val raw = model.generate(input, 3)
+                        val flow = if (managed) chat else raw
                         val events = flow.toList()
                         if (managed) {
+                            check(raw.toList() == events)
+                            val turns = listOf(user, ChatMessage(ChatMessage.Role.ASSISTANT, "reply"), user)
+                            // The full history exceeds this fixture's exact [1, 3] prompt contract.
+                            check(runCatching { model.chat(turns, 3).toList() }.exceptionOrNull() is NxrtException)
                             check(events == listOf(
                                 GenerationEvent.Token(4u, "reply"), GenerationEvent.Token(5u, ""),
                                 GenerationEvent.Finished(GenerationEvent.FinishReason.EOS)))
                         } else {
+                            check(runCatching { chat.toList() }.exceptionOrNull() is NxrtException)
                             check(events.size == 4)
                             check(events.last() == GenerationEvent.Finished(GenerationEvent.FinishReason.MAX_TOKENS))
                         }

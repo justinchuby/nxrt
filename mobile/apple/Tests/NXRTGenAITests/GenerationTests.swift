@@ -19,6 +19,7 @@ private func collect(_ sequence: Generation) async throws -> [GenerationEvent] {
 @Test(.timeLimit(.minutes(1)))
 func independentTurnsAndBackpressure() async throws {
   let model = try await loadDecoder()
+  await #expect(throws: NXRTError.self) { try await collect(model.chat([.init(.user, "hello")])) }
   let sequence = model.generate("a", maxNewTokens: 3)
   let first = sequence.makeAsyncIterator()
   let initial = try await first.next()
@@ -81,13 +82,22 @@ func managedArchiveCancellationAndEOS() async throws {
     try await GenerationModel.checkTextGeneration(package.deletingLastPathComponent().appendingPathComponent("external.nxrtpackage"))
   }
   let model = try await GenerationModel.load(package)
-  let sequence = model.generate("user hello assistant", maxNewTokens: 3)
+  await #expect(throws: NXRTError.self) { try await collect(model.chat([])) }
+  let sequence = model.chat([.init(.user, "hello")], maxNewTokens: 3)
   let turn = sequence.makeAsyncIterator()
   let reply = try await turn.next()
   #expect(reply == .token(id: 4, text: "reply"))
   turn.cancel()
   await #expect(throws: CancellationError.self) { try await turn.next() }
   let output = try await collect(sequence)
+  let raw = try await collect(model.generate("user hello assistant", maxNewTokens: 3))
+  #expect(raw == output)
+  let history = [ChatMessage(.user, "hello"), .init(.assistant, "reply"), .init(.user, "hello")]
+  // This fixture has an exact [1, 3] prompt contract. A second turn
+  // exceeds it and must not be silently truncated to the last message.
+  await #expect(throws: NXRTError.self) { try await collect(model.chat(history, maxNewTokens: 3)) }
+  let retried = try await collect(sequence)
+  #expect(retried == output)
   #expect(output == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])
   await model.close()
 }

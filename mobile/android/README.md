@@ -263,6 +263,13 @@ suspend fun run(file: File, prompt: String) {
 }
 ```
 
+For a workflow with `package.prompt_template`, replace the generate call with
+`model.chat(listOf(ai.nxrt.ChatMessage(ai.nxrt.ChatMessage.Role.USER, "hello")), maxNewTokens = 64)`.
+Pass the full history of system, user and assistant text on every call.
+The engine applies the package template and tokenizes once. Each request
+accepts 1–4096 messages within 1 MiB of encoded JSON. A missing template
+fails when the stream starts. There is no implicit raw prompt fallback.
+
 Keep the file available for the whole `withModel` call. Collect one or more
 turns inside the block. The scope waits for native teardown on success,
 failure and cancellation, so a surrounding file lease can end when the call
@@ -270,7 +277,7 @@ returns or throws. Returning an uncollected flow would leave it bound to a
 closed model. For a longer lifetime use `GenerationModel.load(file)` and
 manage closure explicitly.
 
-Pass a formatted prompt. Each collection is a fresh request. A model accepts
+Use `generate` for a formatted prompt. Each collection is a fresh request. A model accepts
 one active collection. The native callback waits for downstream demand.
 UTF-8 deltas can be empty. The flow emits one successful finish reason or
 throws. A managed workflow may commit its entire turn before delivering its

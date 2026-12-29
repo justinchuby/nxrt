@@ -940,6 +940,8 @@ private struct PackageGeneration: View {
   let admission: HostAdmission
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var expanded = false
+  @State private var chat = false
+  @State private var history: [ChatMessage] = []
   @State private var prompt = ""
   @State private var response = ""
   @State private var status = ""
@@ -949,11 +951,28 @@ private struct PackageGeneration: View {
   var body: some View {
     Section("Text generation") {
       if expanded {
-        Text(demo ? "Synthetic decoder · the sample prompt produces “reply”."
-          : "Requires a packaged text decoder and tokenizer. Use the model’s prompt format.").font(.footnote)
-        TextField("Raw prompt", text: $prompt, axis: .vertical)
+        Toggle("Use chat template", isOn: Binding(get: { chat }, set: { value in
+          chat = value
+          clearConversation()
+          if demo { prompt = value ? "hello" : "user hello assistant" }
+        }))
+        Text(demo ? "Synthetic decoder · one three-token prompt produces “reply”."
+          : chat ? "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+          : "Enter a formatted prompt for this decoder.").font(.footnote)
+        if !history.isEmpty {
+          Button("Clear conversation") { clearConversation() }
+          ForEach(history.indices, id: \.self) { index in
+            let message = history[index]
+            VStack(alignment: .leading) {
+              Text(message.role == .user ? "You" : "Assistant").font(.caption.bold())
+              Text(message.content).textSelection(.enabled)
+            }
+          }
+        }
+        TextField(chat ? "Message" : "Raw prompt", text: Binding(get: { prompt }, set: {
+          prompt = $0; response = ""; status = ""; timing = nil
+        }), axis: .vertical)
           .textInputAutocapitalization(.never).autocorrectionDisabled()
-          .onChange(of: prompt) { _ in response = ""; status = ""; timing = nil }
         Button("Generate up to 128 tokens") { start { try await generate() } }
           .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         if !response.isEmpty { Text(response).textSelection(.enabled) }
@@ -963,13 +982,22 @@ private struct PackageGeneration: View {
         Button("Try text generation") { expanded = true }
       }
     }.onChange(of: phase) {
-      if $0 == .background { prompt = ""; response = ""; status = ""; timing = nil }
+      if $0 == .background { clearConversation() }
     }.onAppear {
       if demo && !expanded {
         expanded = true
-        prompt = "user hello assistant"
+        chat = true
+        prompt = "hello"
       }
     }
+  }
+
+  private func clearConversation() {
+    history = []
+    prompt = ""
+    response = ""
+    status = ""
+    timing = nil
   }
 
   private var demo: Bool { Library.localFile(in: entry.id).lastPathComponent == Library.generation }
@@ -993,7 +1021,9 @@ private struct PackageGeneration: View {
       try await GenerationModel.withModel(url) { model in
         try checkAdmission()
         status = "Generating…"
-        for try await event in model.generate(prompt, maxNewTokens: 128) {
+        let stream = chat ? model.chat(history + [.init(.user, prompt)], maxNewTokens: 128)
+          : model.generate(prompt, maxNewTokens: 128)
+        for try await event in stream {
           try checkAdmission()
           switch event {
           case .token(_, let text):
@@ -1004,6 +1034,11 @@ private struct PackageGeneration: View {
         }
       }
       try Task.checkCancellation()
+      if chat && !demo {
+        history.append(contentsOf: [.init(.user, prompt), .init(.assistant, response)])
+        prompt = ""
+        response = ""
+      }
       timing = measured
     } catch {
       status = Task.isCancelled ? "Stopped" : error.localizedDescription

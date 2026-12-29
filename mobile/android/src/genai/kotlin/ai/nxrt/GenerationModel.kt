@@ -16,6 +16,13 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** A text turn in a complete conversation supplied to a package template. */
+data class ChatMessage(val role: Role, val content: String) {
+    enum class Role(internal val wire: String) { SYSTEM("system"), USER("user"), ASSISTANT("assistant") }
+}
 
 /** Directory claims only. Load the verified package before trusting its contents. */
 class PackagePreview private constructor(
@@ -84,9 +91,23 @@ class GenerationModel private constructor() : Closeable {
     }
 
     /** Cold flow. Each collection starts a new turn and only one can run at once. */
-    fun generate(prompt: String, maxNewTokens: Int = 128): Flow<GenerationEvent> = flow {
+    fun generate(prompt: String, maxNewTokens: Int = 128): Flow<GenerationEvent> =
+        stream(maxNewTokens, chat = false) { prompt }
+
+    /** Stream a reply using package.prompt_template. Each call snapshots the complete history. */
+    fun chat(messages: List<ChatMessage>, maxNewTokens: Int = 128): Flow<GenerationEvent> {
+        val history = messages.toList()
+        return stream(maxNewTokens, chat = true) {
+            val array = JSONArray()
+            for (message in history) {
+                array.put(JSONObject().put("role", message.role.wire).put("content", message.content))
+            }
+            array.toString()
+        }
+    }
+
+    private fun stream(maxNewTokens: Int, chat: Boolean, prompt: () -> String): Flow<GenerationEvent> = flow {
         require(maxNewTokens > 0) { "Use a positive maxNewTokens for text generation" }
-        val input = prompt.encodeToByteArray(throwOnInvalidSequence = true)
         val turn = Turn()
         coroutineScope {
             val producer = synchronized(this@GenerationModel) {
@@ -94,7 +115,7 @@ class GenerationModel private constructor() : Closeable {
                 check(active == null) { "Generation in progress. Finish the active collection first." }
                 active = turn
                 launch(dispatcher) {
-                    turn.run(engine, input, maxNewTokens)
+                    turn.run(engine, prompt, maxNewTokens, chat)
                 }
             }
             try {
@@ -152,14 +173,15 @@ private class Turn {
         false
     }
 
-    suspend fun run(engine: Long, input: ByteArray, limit: Int) {
+    suspend fun run(engine: Long, prompt: () -> String, limit: Int, chat: Boolean) {
         try {
+            val input = prompt().encodeToByteArray(throwOnInvalidSequence = true)
             val handle = synchronized(this) {
                 if (stopped) return
                 generationNative.request(engine).also { request = it }
             }
             val result = try {
-                generationNative.stream(engine, handle, input, limit, this)
+                generationNative.streamPrompt(engine, handle, input, limit, chat, this)
             } finally {
                 synchronized(this) { request = 0 }
                 generationNative.release(handle)
@@ -182,7 +204,7 @@ private object GenerationNative {
     external fun open(path: ByteArray): Long
     external fun request(engine: Long): Long
     external fun cancel(handle: Long)
-    external fun stream(engine: Long, handle: Long, input: ByteArray, limit: Int, sink: Turn): ByteArray?
+    external fun streamPrompt(engine: Long, handle: Long, input: ByteArray, limit: Int, chat: Boolean, sink: Turn): ByteArray?
     external fun release(handle: Long)
     external fun close(engine: Long)
 }

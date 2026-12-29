@@ -153,6 +153,11 @@ let events = try await GenerationModel.withModel(package) { decoder in
   for try await event in decoder.generate("user hello assistant", maxNewTokens: 3) {
     result.append(event)
   }
+  var chat: [GenerationEvent] = []
+  for try await event in decoder.chat([.init(.user, "hello")], maxNewTokens: 3) {
+    chat.append(event)
+  }
+  precondition(chat == result)
   return result
 }
 precondition(events == [.token(id: 4, text: "reply"), .token(id: 5, text: ""), .finished(.eos)])

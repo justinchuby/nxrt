@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.PackagePreview
+import ai.nxrt.ChatMessage
 import ai.nxrt.GenerationModel
 import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
@@ -26,6 +27,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -894,18 +897,24 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
     val host = LocalAdmission.current
     val demo = File(slot.root, generationExample).isFile
     var expanded by remember { mutableStateOf(demo) }
-    var prompt by remember { mutableStateOf(if (demo) "user hello assistant" else "") }
+    var chat by remember { mutableStateOf(demo) }
+    var history by remember { mutableStateOf(emptyList<ChatMessage>()) }
+    var prompt by remember { mutableStateOf(if (demo) "hello" else "") }
     var response by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
     var timing by remember { mutableStateOf<StreamTiming?>(null) }
+    fun clearConversation() {
+        history = emptyList()
+        prompt = ""
+        response = ""
+        status = ""
+        timing = null
+    }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                prompt = ""
-                response = ""
-                status = ""
-                timing = null
+                clearConversation()
             }
         }
         lifecycle.addObserver(observer)
@@ -915,10 +924,30 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
         OutlinedButton({ expanded = true }, enabled = idle) { Text("Try text generation") }
         return
     }
-    Text(if (demo) "Synthetic decoder · the sample prompt produces “reply”."
-        else "Requires a packaged text decoder and tokenizer. Use the model’s prompt format.")
+    Row(
+        Modifier.toggleable(value = chat, enabled = idle, role = Role.Checkbox) { value ->
+            chat = value
+            clearConversation()
+            if (demo) prompt = if (value) "hello" else "user hello assistant"
+        },
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+    ) {
+        Checkbox(checked = chat, enabled = idle, onCheckedChange = null)
+        Text("Use chat template")
+    }
+    Text(if (demo) "Synthetic decoder · one three-token prompt produces “reply”."
+        else if (chat) "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+        else "Enter a formatted prompt for this decoder.")
+    if (history.isNotEmpty()) {
+        TextButton({ clearConversation() }, enabled = idle) { Text("Clear conversation") }
+        history.forEach { message ->
+            Text(if (message.role == ChatMessage.Role.USER) "You" else "Assistant",
+                style = MaterialTheme.typography.labelMedium)
+            Text(message.content)
+        }
+    }
     OutlinedTextField(prompt, { prompt = it; response = ""; status = ""; timing = null },
-        enabled = idle, label = { Text("Raw prompt") })
+        enabled = idle, label = { Text(if (chat) "Message" else "Raw prompt") })
     if (running) {
         OutlinedButton(stop) { Text("Stop generation") }
     } else {
@@ -936,7 +965,9 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                     GenerationModel.withModel(file) { model ->
                         currentCoroutineContext().ensureActive()
                         status = "Generating…"
-                        model.generate(prompt, maxNewTokens = 128).collect { event ->
+                        val stream = if (chat) model.chat(history + ChatMessage(ChatMessage.Role.USER, prompt), maxNewTokens = 128)
+                            else model.generate(prompt, maxNewTokens = 128)
+                        stream.collect { event ->
                             check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
                             when (event) {
                                 is GenerationEvent.Token -> {
@@ -948,6 +979,12 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                         }
                     }
                     currentCoroutineContext().ensureActive()
+                    if (chat && !demo) {
+                        history = history + listOf(ChatMessage(ChatMessage.Role.USER, prompt),
+                            ChatMessage(ChatMessage.Role.ASSISTANT, response))
+                        prompt = ""
+                        response = ""
+                    }
                     timing = measured
                 } catch (error: CancellationException) {
                     status = "Stopped"
