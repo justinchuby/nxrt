@@ -48,7 +48,7 @@ jobs:
           mobile/apple/check-swift.sh
           mobile/apple/stage-swift.sh --genai
           mobile/apple/check-swift.sh --genai
-          mobile/apple/check-ios.sh
+          mobile/apple/check-ios.sh --simulator
           cd mobile/apple
           xcodebuild -project Playground/Playground.xcodeproj -scheme PlaygroundDeviceTests \
             -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO -derivedDataPath DerivedData build

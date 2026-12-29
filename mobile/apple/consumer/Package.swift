@@ -16,6 +16,7 @@ let package = Package(
         .product(name: "NXRTText", package: "apple"),
         .product(name: "NXRTHub", package: "apple"),
       ] + (generation ? [.product(name: "NXRTGenAI", package: "apple")] : []),
-      swiftSettings: generation ? [.define("CHECK_GENAI")] : [])
+      swiftSettings: [.define("CHECK_HUB"), .define("CHECK_TEXT")]
+        + (generation ? [.define("CHECK_GENAI")] : []))
   ]
 )

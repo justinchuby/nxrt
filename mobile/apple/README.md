@@ -237,8 +237,31 @@ for teardown even when the producer is paused.
 
 After building the generation XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
-With an already booted simulator, `./check-ios.sh <simulator-UDID>` also runs
-the consumer there. Linking the device binary alone does not test a phone.
+Mobile CI uses `./check-ios.sh --simulator` to run all four consumers on an
+available iPhone simulator. It prefers an already booted device and shuts down
+only one it started. Use `./check-ios.sh <simulator-UDID>` to target a booted
+simulator explicitly. Each configuration checks repeated inference, admission,
+`external.nxrtpackage` and `history.nxrtpackage`. The full consumer also streams
+`generation.nxrtpackage` through EOS. These fixtures are shared with Playground.
+
+### Linked executable size
+
+Local arm64 measurements with SDK 0.1.0-dev.9, iOS SDK 27.3 and the release
+GenAI XCFramework. Each delta subtracts a minimal Swift executable built with
+the same optimization, dead stripping and symbol stripping flags. Only the
+selected wrappers and calls vary. The CI ceilings leave room for toolchain
+differences while catching accidental inclusion of the full generation stack.
+
+| Swift calls | Device delta (bytes) | Simulator delta (bytes) | CI ceiling |
+| --- | ---: | ---: | ---: |
+| Core | 28,173,328 | 28,080,096 | 36 MiB |
+| Core + Hub | 28,591,432 | 28,501,480 | 36 MiB |
+| Core + Text | 29,774,008 | 29,693,760 | 36 MiB |
+| Core + Hub + Text + GenAI | 65,814,608 | 65,639,152 | 80 MiB |
+
+These figures exclude models, application resources, distribution signing
+and store compression. The device executables were linked and inspected only.
+Execution was verified on the iOS 27.2 simulator.
 
 ## Bundle Metal explicitly
 
@@ -296,7 +319,7 @@ framework paths, class references and provider symbols. A binding may resolve
 class names dynamically, so scanning only the linked application would miss
 some dependencies.
 
-`check-ios.sh` also checks the two linked consumers. Mobile CI scans the
+`check-ios.sh` also checks each linked consumer. Mobile CI scans the
 unsigned Release Playground executable. To check another final app, run
 `python3 scripts/verify_apple_mobile.py path/to/App.app/App` from the repository
 root. The marker list covers known risks and cannot prove public API compliance
