@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Keep both runners in this overlay. A single entry replaces the main runner. -->
+    <instrumentation android:name=".Check" android:targetPackage="ai.nxrt.consumer" />
+    <instrumentation android:name=".PackageCheck" android:targetPackage="ai.nxrt.consumer" />
+</manifest>

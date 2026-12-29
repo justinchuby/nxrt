@@ -99,6 +99,12 @@ for platform in iphoneos iphonesimulator; do
             xcrun simctl spawn "$simulator" "$binary" "$version" \
                 "$PWD/mobile/native/relu.onnx.textproto" "$PWD/mobile/catalog/mnist.json" | tee "$dir/result"
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
+            if [[ "$variant" == hub ]]; then
+                xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" "$PWD/mobile/native" | tee "$dir/install"
+                grep -qx 'NXRT package installed' "$dir/install"
+                xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" | tee "$dir/reopen"
+                grep -qx 'NXRT package reopened' "$dir/reopen"
+            fi
         fi
     done
 done

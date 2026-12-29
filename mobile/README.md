@@ -500,12 +500,25 @@ A matching inventory establishes consistency with the supplied reference.
 Anyone able to replace both the inventory and the artifacts could regenerate
 the hashes. Obtain them through a trusted release channel.
 
+### Reopen a package in a new process
+
+The [standalone checks](#standalone-sdk-startup) also run a two-process
+test with the Hub variant. The first process installs
+[external.nxrtpackage](native/external.nxrtpackage) in an empty directory
+using a [synthetic pin](native/external.pin.json) and saves the pin locally.
+The next process reopens the verified file using only that directory.
+Both processes run the default graph with a single Float32 zero and require
+`Y = [2]`, matching Playground's **Add bundled .nxrtpackage** → **Inspect
+model** → **Run locally**. This checks that the packaged weight survives a
+restart. The fixture has no live repository and the test makes no download.
+Run the [UI checks](#device-ui-checks) separately with an empty test library.
+
 ### Standalone SDK startup
 
 After staging the [Apple](apple/README.md) or [Android](android/README.md)
 SDK, run `mobile/apple/check-ios.sh --simulator` or
 `ANDROID_SERIAL=<serial> mobile/android/check-maven.sh` from the repository
-root. Each consumer process emits an `nxrtStartup=` JSON record in nanoseconds.
+root. Each startup check emits an `nxrtStartup=` JSON record in nanoseconds.
 [The shared check](check-startup.py) requires a complete series and verifies
 that the total covers all measured phases. It prints milliseconds per variant.
 
