@@ -1049,9 +1049,14 @@ impl Compiler<'_> {
                 let norm = b.reduction_l2_norm(&scaled, &[-1])?;
                 Ok(b.division(&scaled, &b.maximum(&norm, &scalar(b, 1. / 1024.)?)?)?)
             }
-            Region::PermuteView { extents, order, .. } => {
-                movement::permute_view(b, x, &extents, &order, &surface_shape(g, out, shape))
-            }
+            Region::PermuteView { extents, order, .. } => movement::permute_view(
+                b,
+                x,
+                &extents,
+                &order,
+                &surface_shape(g, out, shape),
+                terminal(g, out),
+            ),
             Region::ProjectionSlice {
                 index,
                 heads,

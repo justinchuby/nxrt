@@ -868,6 +868,7 @@ fn video_tokens(n: usize, c: usize, h: usize, w: usize, b: usize, down: bool) ->
 #[test]
 fn spatial_views_choose_shuffles_only_for_large_square_pairs() {
     for (g, expected) in [
+        (shuffled_frames(), None),
         (
             spatial_shuffle(2, 4, 32, 64, 2, false),
             Some("pixel_shuffle"),
@@ -970,6 +971,41 @@ fn native_spatial_shuffle_preserves_pixel_and_channel_order() {
                 }
             }
         }
+    }
+}
+
+fn shuffled_frames() -> Graph {
+    let mut g = spatial_tokens(6, 2, 40, 40, 2, false);
+    let frames = g.outputs()[0];
+    let dims = weight(&mut g, DataType::Int64, &[5], &[2i64, 3, 2, 80, 80]);
+    let split = op(&mut g, "Reshape", &[frames, dims], &[2, 3, 2, 80, 80], &[]);
+    let output = op(
+        &mut g,
+        "Transpose",
+        &[split],
+        &[2, 2, 3, 80, 80],
+        &[("perm", Attribute::Ints(vec![0, 2, 1, 3, 4]))],
+    );
+    g.set_outputs(vec![output]);
+    g
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_reassembled_frames_restore_channels_after_spatial_shuffle() {
+    let data = (0..6 * 40 * 40 * 8)
+        .map(|i| (i % 2039) as f32)
+        .collect::<Vec<_>>();
+    let actual = run_native(shuffled_frames(), &[&data]);
+    for (i, &value) in actual[0].iter().enumerate() {
+        let x = i % 80;
+        let y = i / 80 % 80;
+        let plane = i / 6400;
+        let c = plane / 3 % 2;
+        let frame = plane / 6 * 3 + plane % 3;
+        let tile = (frame * 40 + y / 2) * 40 + x / 2;
+        let phase = y % 2 * 2 + x % 2;
+        assert_eq!(value, data[(tile * 4 + phase) * 2 + c], "index {i}");
     }
 }
 

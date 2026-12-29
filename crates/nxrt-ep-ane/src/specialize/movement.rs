@@ -887,8 +887,11 @@ pub(super) fn permute_view(
     shape: &[usize],
     order: &[usize],
     target: &[usize],
+    terminal: bool,
 ) -> Result<Tensor> {
-    if let Some(y) = spatial_shuffle(b, x, shape, order, target)? {
+    // A later view and transpose can fold through the MIL shuffle and
+    // reorder pixels. Only expose a shuffle at a verified output boundary.
+    if terminal && let Some(y) = spatial_shuffle(b, x, shape, order, target)? {
         return Ok(y);
     }
     let mut axes = (0..shape.len()).collect::<Vec<_>>();
