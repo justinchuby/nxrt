@@ -305,7 +305,7 @@ fn centered_statistics(
     mask: u32,
     eps: f32,
     kind: CenteredNorm,
-) -> Result<(Value, Value)> {
+) -> Result<(Value, Value, Value)> {
     let mean = builder.reduce(crate::drift::builder::Reduction::Mean, x, mask)?;
     let centered = builder.binary(Binary::Sub, x, &mean)?;
     // Match the channel kernel's residual-mean correction for large offsets.
@@ -315,12 +315,12 @@ fn centered_statistics(
     } else {
         centered
     };
-    let sq = builder.binary(Binary::Mul, &centered, &centered)?;
+    let sq = builder.unary(Unary::Square, &centered)?;
     let var = builder.reduce(crate::drift::builder::Reduction::Mean, &sq, mask)?;
     let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
     let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
     let std = builder.unary(Unary::Sqrt, &var_eps)?;
-    Ok((centered, std))
+    Ok((centered, std, mean))
 }
 
 fn normalize_centered(
@@ -330,7 +330,7 @@ fn normalize_centered(
     eps: f32,
     kind: CenteredNorm,
 ) -> Result<Value> {
-    let (centered, std) = centered_statistics(builder, x, mask, eps, kind)?;
+    let (centered, std, _) = centered_statistics(builder, x, mask, eps, kind)?;
     builder.binary(Binary::Div, &centered, &std)
 }
 
