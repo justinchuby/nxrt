@@ -60,15 +60,23 @@ pub struct SlotGroupEstimate {
     pub kv_row_loans: usize,
 }
 
+// Only migration decisions survive the comparison. Never retain state pins,
+// pool identities or access to the target through a generation offer.
+#[derive(Debug)]
+pub(crate) struct QuotedTransfer {
+    pub quote: SwitchQuote,
+    routes: Vec<(Box<str>, Option<nxrt_session::state::KvTransfer>)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct SessionEstimate {
-    pub quote: SwitchQuote,
+    pub transfer: QuotedTransfer,
     pub groups: Vec<(String, SlotGroupEstimate)>,
 }
 
 pub(crate) enum HandoffLimit {
     Logical(u64),
-    Quoted(SwitchQuote),
+    Quoted(QuotedTransfer),
 }
 
 /// Payload accounting for an installed in-process managed session handoff.

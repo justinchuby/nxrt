@@ -377,6 +377,26 @@ no memory. Budget for growth and private writes in `execution_host_bytes`.
 If either session advances or the transfer exceeds the quoted bounds,
 inspect both versions and replan. Actual allocation limits still apply.
 
+A `transfer route changed` error means the receiving store now offers
+a different way to move a slot. For example, a whole KV pair and a
+five-row block can both need 80 B of scratch. The two paths can still
+have different costs. NXRT rejects the stale offer before import even if
+the replacement uses less memory. Both sessions remain available.
+
+To retry that case, check the versions you meant to move. Refresh the
+timings for the new route and request another offer. Review its group
+estimates and eligibility again. If a version check fails, inspect the
+new turn before deciding whether to move it.
+
+```rust
+source.require_session_version(from, &a)?;
+pages.require_session_version(to, &c)?;
+let retry = source.quote_managed_session_handoff(&a, &pages, &c, budget, estimate)?;
+if retry.quote().eligible {
+    retry.install(&mut source, &mut pages)?;
+}
+```
+
 Installation replaces the destination and closes the source **before**
 the next generation call. If that call fails, continue recovery on the
 destination. The same [retirement exception](../NATIVE_SESSION_STATE.md#moving-a-committed-session-between-engines)
@@ -555,7 +575,9 @@ NXRT includes destination capacity and transfer scratch separately in
 
 Use `chosen` to route the following turn. `None` keeps the source.
 A quote reserves no memory. If the move fails, the original state
-remains committed and you can replan. The [placement tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
+remains committed and you can replan. If a slot changes transfer route,
+create a new `placement` on the same committed state and call `consider`
+again with updated estimates before retrying the input. The [placement tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed/placement.rs)
 also exercise a shared owner, a denied grant and a changed storage offer.
 
 ```sh

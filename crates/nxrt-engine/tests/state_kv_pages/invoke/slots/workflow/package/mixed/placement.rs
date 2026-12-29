@@ -206,9 +206,10 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     )?;
     let store = Arc::new(ChangingStore {
         pool: pool(8)?,
-        blocks: AtomicBool::new(true),
+        block_rows: AtomicUsize::new(1),
         grown: AtomicBool::default(),
         forecasts: AtomicUsize::default(),
+        imports: AtomicUsize::default(),
     });
     let mut target = open(&archive, KvOwner::with_store(16.try_into()?, store.clone()))?;
     let mut state = source.start(&[("carry", source.initial_fields("carry", initial()?)?)])?;
@@ -245,7 +246,7 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     let quote = plan.consider((), &mut target, estimate)?;
     assert_eq!((quote.staging_bytes, quote.peak_host_bytes), (16, 72));
     assert!(quote.eligible);
-    store.blocks.store(false, Ordering::Relaxed);
+    store.block_rows.store(0, Ordering::Relaxed);
     let err = plan
         .run(feeds(next)?, GenerationControl::new())
         .err()
@@ -253,7 +254,34 @@ fn placement_rechecks_staging_before_import() -> anyhow::Result<()> {
     assert!(err.to_string().contains("KV staging"), "{err:#}");
     assert_eq!(store.pool.live_page_counts()?, (0, 0));
     assert_eq!(state.turn(), 2);
-    source.run_tensors(&mut state, feeds(next)?)?;
+    // Switching from a pair to two one-row blocks would fit the old
+    // bounds but invalidates the route used to price this candidate.
+    let budget = SwitchBudget {
+        host_headroom: 88,
+        ..budget
+    };
+    let mut plan = source.placement(&mut state, budget)?;
+    assert!(plan.consider((), &mut target, estimate)?.eligible);
+    store.block_rows.store(1, Ordering::Relaxed);
+    let err = plan
+        .run(feeds(next)?, GenerationControl::new())
+        .err()
+        .expect("stale route");
+    assert!(
+        err.to_string()
+            .contains("route changed for slot \"history\""),
+        "{err:#}"
+    );
+    assert_eq!(state.turn(), 2);
+    assert_eq!(store.pool.live_page_counts()?, (0, 0));
+    assert_eq!(store.imports.load(Ordering::Relaxed), 0);
+    let mut retry = source.placement(&mut state, budget)?;
+    assert!(retry.consider((), &mut target, estimate)?.eligible);
+    assert_eq!(
+        retry.run(feeds(next)?, GenerationControl::new())?.0,
+        Some(())
+    );
+    assert_eq!(store.imports.load(Ordering::Relaxed), 1);
     assert_eq!(state.turn(), 3);
     Ok(())
 }

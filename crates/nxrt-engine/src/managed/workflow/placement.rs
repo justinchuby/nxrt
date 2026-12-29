@@ -11,7 +11,7 @@ pub struct WorkflowPlacement<'a, K> {
     current: &'a mut ManagedWorkflow,
     state: &'a mut ManagedWorkflowState,
     budget: SwitchBudget,
-    best: Option<(K, &'a mut ManagedWorkflow, SwitchQuote)>,
+    best: Option<(K, &'a mut ManagedWorkflow, QuotedTransfer)>,
 }
 
 impl ManagedWorkflow {
@@ -48,32 +48,33 @@ impl<'a, K> WorkflowPlacement<'a, K> {
         let quote = plan
             .slot_plan
             .quote(self.budget, estimate, plan.host_footprint()?);
-        drop(plan);
         if quote.eligible
             && self
                 .best
                 .as_ref()
-                .is_none_or(|(_, _, best)| quote.savings_ns > best.savings_ns)
+                .is_none_or(|(_, _, best)| quote.savings_ns > best.quote.savings_ns)
         {
-            self.best = Some((key, destination, quote));
+            let offer = plan.slot_plan.bind_quote(quote);
+            drop(plan);
+            self.best = Some((key, destination, offer));
         }
         Ok(quote)
     }
 
     /// None keeps the incumbent. This is a forecast, never an allocation grant.
     pub fn selected(&self) -> Option<(&K, SwitchQuote)> {
-        self.best.as_ref().map(|(key, _, quote)| (key, *quote))
+        self.best.as_ref().map(|(key, _, offer)| (key, offer.quote))
     }
 
     /// Return the selected label only after committing its first turn.
-    /// Recheck copy, destination and scratch bounds before moving. A failed
-    /// move leaves the incumbent in charge without trying another program.
+    /// Recheck routes, copy, destination and scratch bounds before moving.
+    /// A failed move leaves the incumbent in charge without trying another program.
     pub fn run(
         self,
         inputs: PipelineTensors,
         control: GenerationControl,
     ) -> Result<(Option<K>, PipelineOutputs)> {
-        let Some((key, destination, quote)) = self.best else {
+        let Some((key, destination, offer)) = self.best else {
             let request = tensor_request(inputs).with_generation_control(control);
             return Ok((None, self.current.run(self.state, request)?));
         };
@@ -84,8 +85,8 @@ impl<'a, K> WorkflowPlacement<'a, K> {
             .advance_checked(
                 destination,
                 inputs,
-                Some(Transfer::Resume(quote.copy_bytes)),
-                |plan| plan.slot_plan.check_quote(quote),
+                Some(Transfer::Resume(offer.quote.copy_bytes)),
+                |plan| plan.slot_plan.check_quote(offer),
             )?
             .publish(one)?;
         Ok((Some(key), outputs.pop().expect("one accepted turn")))
