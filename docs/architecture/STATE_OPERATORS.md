@@ -2284,7 +2284,10 @@ row can read all four values. Slicing its output would expose rejected data.
 Use a proven causal reader or compute the required read from the chosen state.
 To [correct a suffix privately](../STATEFUL_INFERENCE.md#select-a-row-prefix),
 `select_prefix` returns the same state under the existing writer and
-discards every tensor output. A direct caller can chain another session
+discards every tensor output. Selecting zero restores the original slot
+pins and releases the proposal under the same reservation. Use this to
+replace every row or commit a caller checkpoint alone. Drop the chunk
+to abort without advancing the epoch. A direct caller can chain another session
 with `then` or retain the state as step one. Managed selection starts
 the trajectory at step one. Subsequent calls still need independent
 recovery proofs. Selection consumes the chunk, so a failed cut aborts

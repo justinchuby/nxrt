@@ -528,6 +528,7 @@ that the sum becomes 5 and the cursor becomes 2.
 | One forward or a chain ending in `then` | `pending.publish_with(next_cursor)?` |
 | A retained whole call | `trajectory.publish_with(step_id, cursor_at_step)?` |
 | Part of a [row chunk](#select-a-row-prefix) | `chunk.select_prefix(count)?.publish_with(cursor_at_cut)?` |
+| Only the sampler advanced after rejecting every row | `chunk.select_prefix(0)?.publish_with(next_sampler)?` |
 | A prefix followed by a correction | `chunk.select_prefix(count)?.then(&mut correct, &[], &inputs)?.publish_with(after_correction)?` |
 
 Keep the carry immutable. Prepare its successor privately from the same
@@ -810,16 +811,15 @@ assert_eq!(head.version()?, base);
 
 Use the speculative logits to decide how many rows to keep. To accept
 two and finish, call `chunk.publish(2.try_into()?)?`. To include a
-replacement in the same commit, pass the chunk, `2.try_into()?`, a
+replacement in the same commit, pass the chunk, `2`, a
 compatible bound session and its one-row inputs to this function.
 
 ```rust
-use std::num::NonZeroUsize;
 use nxrt_session::state::{BoundInvocation, PendingAppendChunk, SlotResults, StateInputs};
 
 pub fn correct_chunk(
     chunk: PendingAppendChunk,
-    accepted: NonZeroUsize,
+    accepted: usize,
     correction: &mut BoundInvocation,
     inputs: StateInputs<'_>,
 ) -> anyhow::Result<SlotResults> {
@@ -833,14 +833,34 @@ An unrelated output may have read all four rows. Selection discards
 every ordinary output, including at full width.
 Only the correction's outputs accompany the new state.
 
-- **Accept zero** by dropping the chunk. The head keeps its version.
+**What if the first proposal was wrong?** Suppose the graph already
+holds A and B. You reject C and D and want to append X. Call
+`correct_chunk(chunk, 0, &mut correction, replacement_inputs)?`.
+The correction sees A and B under the same writer. Other callers see
+the original version until you publish.
+
+| Decision after proposing C and D | Direct call | Visible result |
+| --- | --- | --- |
+| Abandon the attempt | `drop(chunk)` | A B, same epoch and cursor |
+| Keep only the sampler decision | `chunk.select_prefix(0)?.publish_with(next_sampler)?` | A B, new epoch and cursor |
+| Replace both rows | `correct_chunk(chunk, 0, &mut correction, inputs)?` | A B X, one new epoch |
+| Keep C and replace D | `correct_chunk(chunk, 1, &mut correction, inputs)?` | A B C X, one new epoch |
+
+`correct_chunk` above uses slots without a carry. For a sampler, use
+[`publish_with`](#commit-application-data-with-slots) after `then`.
+`select_prefix` now takes a `usize` from zero through `chunk.rows().get()`.
+If you have a `NonZeroUsize`, pass `count.get()`. The direct shortcut
+`chunk.publish(count)` still requires a nonzero count.
+
 - **If staging rejects a slot**, check the named slot's producer, the
   widths of all position and data inputs and the store's support for
   exact prefixes. Reserve again before running a shorter input.
 - **Use managed components** by staging with
   `components.stage_append_chunk("verify", &state, &base, &proposal)?`.
   Call `chunk.select_prefix(accepted, 2.try_into()?)?` to get a trajectory.
-  The selected state is step 1. Run
+  Step 1 is the selected state, even when `accepted` is zero. To commit
+  only the sampler, use `trial.publish_with(1.try_into()?, next_sampler)?`.
+  To include a replacement, run
   `components.advance("correct", trial, &inputs)?` and publish step 2.
   Use your component names in place of `verify` and `correct`.
 - **Handle failure** by starting a new attempt from the current head.
@@ -848,8 +868,8 @@ Only the correction's outputs accompany the new state.
   failed correction or cancellation leaves the committed state unchanged.
 
 Run the [direct and managed examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
-on CPU. They compare all four nonempty prefixes to shorter executions,
-check the next read and exercise a failed correction. The
+on CPU. They check all five choices from zero through four, compare
+the next read with a serial run and exercise a failed correction. The
 [three-layer example](../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
 starts with one saved token. After accepting two of four new tokens,
 each history has three rows. The next session reads those rows directly,
