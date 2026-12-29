@@ -1231,6 +1231,79 @@ fn routed_bound_publication_needs_no_output_list() {
 }
 
 #[test]
+fn incomplete_capture_declines_before_opening_a_submission() {
+    let (mut exec, ep, mut ports) = deferred_validation_bound_fixture();
+    let generation = ep.next_validation_generation.load(Ordering::Relaxed);
+    let syncs = ep.sync_calls.load(Ordering::Relaxed);
+    let DeviceGraphCaptureResult::NotCapturable(report) = exec
+        .try_capture_with_device_bindings(&[], &mut ports[..1])
+        .unwrap()
+    else {
+        panic!("capture requires a persistent output");
+    };
+    assert!(
+        report.to_string().contains("every graph output"),
+        "{report}"
+    );
+    assert_eq!(
+        ep.next_validation_generation.load(Ordering::Relaxed),
+        generation
+    );
+    assert_eq!(ep.sync_calls.load(Ordering::Relaxed), syncs);
+    assert_eq!(ep.executions.load(Ordering::Relaxed), 0);
+    assert!(ports[0].device_validation_token().is_none());
+
+    ep.fail_next.store(false, Ordering::Relaxed);
+    let input = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
+    ports[0].write_bytes(0, input.as_bytes()).unwrap();
+    exec.run_with_device_bindings(&[], &mut ports).unwrap();
+    assert_eq!(ports[1].read_bytes().unwrap(), input.as_bytes());
+}
+
+#[test]
+fn invalid_feeds_leave_bound_recipients_and_device_queue_untouched() {
+    for projected in [false, true] {
+        let (mut exec, ep, mut ports) = deferred_validation_bound_fixture();
+        ep.fail_next.store(false, Ordering::Relaxed);
+        let output = &mut ports[1];
+        let sentinel = Tensor::from_f32(&[2], &[-1., -2.]).unwrap();
+        output.write_bytes(0, sentinel.as_bytes()).unwrap();
+        let generation = ep.next_validation_generation.load(Ordering::Relaxed);
+        let syncs = ep.sync_calls.load(Ordering::Relaxed);
+        let run = |exec: &mut Executor, output: &mut DeviceIoBinding, input: Option<&Tensor>| {
+            if projected {
+                let mut region = [RegionBinding::new(output, None, Some("output".into())).unwrap()];
+                let feed = input.map(|x| ("input", RegionFeed::Tensor(x)));
+                exec.run_region(feed.as_slice(), &[], &mut [], &mut region, &mut [])
+            } else {
+                let feed = input.map(|x| ("input", x));
+                exec.run_with_device_bindings(feed.as_slice(), std::slice::from_mut(output))
+            }
+        };
+        let wrong = Tensor::from_f32(&[1], &[3.]).unwrap();
+        for input in [None, Some(&wrong)] {
+            let error = run(&mut exec, output, input).unwrap_err();
+            assert!(error.to_string().contains("input"), "{error}");
+            assert_eq!(ep.executions.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                ep.next_validation_generation.load(Ordering::Relaxed),
+                generation
+            );
+            assert_eq!(ep.sync_calls.load(Ordering::Relaxed), syncs);
+            assert!(output.device_validation_token().is_none());
+        }
+        assert_eq!(output.read_bytes().unwrap(), sentinel.as_bytes());
+        let x = Tensor::from_f32(&[2], &[3., 7.]).unwrap();
+        assert!(matches!(
+            run(&mut exec, output, Some(&x)).unwrap().as_slice(),
+            [None]
+        ));
+        assert_eq!(output.read_bytes().unwrap(), x.as_bytes());
+        assert_eq!(ep.executions.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
 fn bound_region_checks_destinations_before_launch_and_waits_for_validation() {
     let (executor, ep, mut ports) = deferred_validation_bound_fixture();
     let mut regions = [executor];
