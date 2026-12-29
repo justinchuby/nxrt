@@ -123,6 +123,7 @@ jobs:
             :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest
           python3 mobile/test_replay.py
           python3 mobile/test_startup.py
+          python3 mobile/test_drift_attention.py
           mobile/android/check-maven.sh
       - name: Record Android snapshot toolchain
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots

@@ -4,11 +4,47 @@ import ai.nxrt.NxrtException
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.Session
 import ai.nxrt.Tensor
+import android.os.Bundle
+import android.system.Os
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.FileDescriptor
+import java.io.RandomAccessFile
 import org.junit.Test
 
 class DriftTest {
+    // Rust writes the graph counters to fd 2. Keep unrelated test output private.
+    // Enable only for an isolated test process, before the first Drift call.
+    private fun trace(directory: File, execute: () -> Unit) {
+        val file = File.createTempFile("drift", ".trace", directory)
+        try {
+            val lines = RandomAccessFile(file, "rw").use { stream ->
+                check(file.delete()) // No persistent log even if the process dies.
+                val saved = Os.dup(FileDescriptor.err)
+                try {
+                    Os.dup2(stream.fd, 2)
+                    Os.setenv("NXRT_DRIFT_METAL_TIMING", "1", true)
+                    execute()
+                } finally {
+                    try { Os.dup2(saved, 2) } finally { Os.close(saved) }
+                }
+                stream.seek(0)
+                generateSequence { stream.readLine() }
+                    .filter { it.startsWith("drift-attention-append ") || it.startsWith("drift-graph-run ") }
+                    .take(4).toList()
+            }
+            check(lines.size == 3) {
+                "Expected three Drift dispatches, got ${lines.size}. Use an updated plugin and run this test alone."
+            }
+            val result = Bundle()
+            lines.forEachIndexed { i, line -> result.putString("round$i", line) }
+            result.putString("nxrtAttentionVerified", "opengl_es")
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, result)
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test fun multiRowAttentionReusesReturnedKeyAndValue() {
         org.junit.Assume.assumeTrue(BuildConfig.BUNDLED_DRIFT_GLES)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -37,13 +73,15 @@ class DriftTest {
             }
             val reference = Session.open(file.absolutePath).use { run(it) }
             check(reference.first().getValue("y").toFloatArray().first() == 1.25f)
-            Session.open(file.absolutePath, placement = PlacementPolicy.RequireDriftGles).use { drift ->
+            fun execute() = Session.open(file.absolutePath, placement = PlacementPolicy.RequireDriftGles).use { drift ->
                 val evidence = drift.preparationReport()
                 check(evidence.requestedPlacement === PlacementPolicy.RequireDriftGles)
                 check(evidence.unresolvedInputs.map { it.name }.toSet() == setOf("pk", "pv"))
+                check((evidence.placement.regions ?: 1L) == 1L)
                 check(evidence.placement.fallbackReason == null && evidence.regions.first().provider == "ml_drift")
                 run(drift).forEachIndexed { step, result ->
                     for (name in names) {
+                        check(result.getValue(name).shape.contentEquals(reference[step].getValue(name).shape))
                         val actual = result.getValue(name).toFloatArray()
                         val expected = reference[step].getValue(name).toFloatArray()
                         check(actual.size == expected.size && actual.indices.all { i ->
@@ -52,6 +90,9 @@ class DriftTest {
                     }
                 }
             }
+            if (InstrumentationRegistry.getArguments().getString("nxrtTraceDrift") == "true") {
+                trace(context.cacheDir, ::execute)
+            } else execute()
         } finally {
             file.delete()
         }

@@ -1243,7 +1243,7 @@ pub(crate) fn admits_source_on_backend(
         })
 }
 
-fn graph_timer() -> Option<std::time::Instant> {
+pub(crate) fn graph_timer() -> Option<std::time::Instant> {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ENABLED
         .get_or_init(|| std::env::var_os("NXRT_DRIFT_METAL_TIMING").is_some())
