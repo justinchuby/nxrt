@@ -177,7 +177,9 @@ impl RepositoryInfo {
 }
 
 mod artifact;
+mod transfer;
 pub use artifact::{Artifact, InstallReport, metadata_url};
+pub use transfer::{Transfer, response_offset};
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,6 @@ package ai.nxrt
 
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.OutputStream
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
@@ -35,7 +34,7 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
             val name = filename.encoded()
             val address = URL(HubNative.metadata(repo, rev).decodeToString())
             val listing = ByteArrayOutputStream()
-            read(address, 8L * 1024 * 1024, listing, checkCancelled)
+            read(address, 8L * 1024 * 1024, checkCancelled) { data, count -> listing.write(data, 0, count) }
             val data = HubNative.resolve(repo, rev, name, listing.toByteArray(), maxBytes, maxFiles)
             return HubArtifact(data.decodeToString(), maxBytes)
         }
@@ -64,16 +63,35 @@ class HubArtifact(val descriptor: String, private val maxBytes: Long) {
         return File(path.decodeToString())
     }
 
-    /** Stream to disk. Allow space for the transfer and a verified copy. */
-    fun download(directory: File, checkCancelled: () -> Unit = {}): File {
-        check(directory.isDirectory || directory.mkdirs() || directory.isDirectory) { "Cannot create model store $directory" }
-        val stage = File.createTempFile("hub", ".part", directory)
+    /** Throw from checkCancelled to pause. Reuse the private cache to resume.
+     * Progress runs on this worker and can reset when a server ignores Range.
+     * Only a successful return denotes a verified installation.
+     */
+    fun download(directory: File, cache: File = File(directory, ".transfers"),
+                 progress: (Long, Long) -> Unit = { _, _ -> }, checkCancelled: () -> Unit = {}): File {
+        checkCancelled()
+        val position = LongArray(1)
+        val handle = HubNative.begin(json, maxBytes, cache.absolutePath.encoded(), position)
         try {
-            stage.outputStream().use { read(url, bytes, it, checkCancelled) }
+            var offset = position[0]
+            progress(offset, bytes)
+            if (offset < bytes) {
+                read(url, bytes, checkCancelled, offset, accept = { status, range ->
+                    HubNative.accept(handle, status, range?.encoded())
+                    if (status == 200 && offset != 0L) {
+                        offset = 0
+                        progress(0, bytes)
+                    }
+                }) { buffer, count ->
+                    HubNative.write(handle, buffer, count)
+                    offset += count
+                    progress(offset, bytes)
+                }
+            }
             checkCancelled()
-            return install(stage, directory)
+            return File(HubNative.finish(handle, directory.absolutePath.encoded()).decodeToString())
         } finally {
-            stage.delete()
+            HubNative.release(handle)
         }
     }
 }
@@ -83,27 +101,36 @@ private fun String.encoded(): ByteArray {
     return encodeToByteArray(throwOnInvalidSequence = true)
 }
 
-private fun read(url: URL, limit: Long, out: OutputStream, checkCancelled: () -> Unit) {
+private fun read(url: URL, limit: Long, checkCancelled: () -> Unit, offset: Long = 0,
+                 accept: ((Int, String?) -> Unit)? = null, consume: (ByteArray, Int) -> Unit) {
     checkCancelled()
     val request = url.openConnection() as HttpsURLConnection
     request.connectTimeout = 15000
     request.readTimeout = 20000
     request.useCaches = false
+    request.setRequestProperty("Accept-Encoding", "identity")
+    if (offset > 0) request.setRequestProperty("Range", "bytes=$offset-")
     try {
         val status = request.responseCode
-        check(status == 200 && request.url.protocol == "https") {
+        check(request.url.protocol == "https") { "Expected an HTTPS response from Hugging Face." }
+        var left = if (status == 206) limit - offset else limit
+        check(request.contentLengthLong <= left) { "Response exceeds $left bytes. Check the selected revision." }
+        if (accept != null) {
+            check((request.contentEncoding ?: "identity").equals("identity", ignoreCase = true)) {
+                "Retry with an uncompressed Hub response."
+            }
+            accept(status, request.getHeaderField("Content-Range"))
+        } else check(status == 200) {
             "Hugging Face returned HTTP $status. Check public access and revision."
         }
-        check(request.contentLengthLong <= limit) { "Response exceeds $limit bytes. Check the selected revision." }
         val buffer = ByteArray(65536)
-        var left = limit
         request.inputStream.use { stream ->
             while (true) {
                 checkCancelled()
                 val count = stream.read(buffer)
                 if (count < 0) break
                 check(count <= left) { "Response exceeded $limit bytes. Retry the pinned revision." }
-                out.write(buffer, 0, count)
+                consume(buffer, count)
                 left -= count
             }
         }
@@ -115,6 +142,11 @@ private fun read(url: URL, limit: Long, out: OutputStream, checkCancelled: () ->
 private object HubNative {
     init { System.loadLibrary("nxrt_jni") }
 
+    external fun begin(json: ByteArray, limit: Long, cache: ByteArray, offset: LongArray): Long
+    external fun accept(handle: Long, status: Int, range: ByteArray?)
+    external fun write(handle: Long, data: ByteArray, count: Int)
+    external fun finish(handle: Long, root: ByteArray): ByteArray
+    external fun release(handle: Long)
     external fun metadata(repo: ByteArray, revision: ByteArray): ByteArray
     external fun resolve(repo: ByteArray, revision: ByteArray, filename: ByteArray,
                          listing: ByteArray, limit: Long, count: Int): ByteArray

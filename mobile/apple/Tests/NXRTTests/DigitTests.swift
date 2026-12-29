@@ -36,7 +36,23 @@ func classifyStroke() async throws {
                                                  filename: model.filename, maxBytes: UInt64(model.bytes))
     #expect(resolved.url == model.source)
     #expect(resolved.file(in: dir) == model.file(in: dir))
-    try await resolved.download(to: dir)
+    let cache = dir.appendingPathComponent("resume")
+    let installed = try await resolved.download(to: dir, cache: cache)
+    // Simulate a process exit 1024 bytes into the same pinned transfer.
+    let partial = try #require(FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil).first)
+    try Data(contentsOf: installed).prefix(1024).write(to: partial)
+    try FileManager.default.removeItem(at: installed)
+    let paused = Task {
+      try await resolved.download(to: dir, cache: cache) { count, _ in
+        #expect(count == 1024)
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    await #expect(throws: CancellationError.self) { try await paused.value }
+    #expect(!FileManager.default.fileExists(atPath: installed.path))
+    #expect(try Data(contentsOf: partial).count == 1024)
+    try await resolved.download(to: dir, cache: cache)
+    #expect(try Data(contentsOf: partial).isEmpty)
   } else {
     try model.artifact.install(transfer: URL(fileURLWithPath: path), in: dir)
   }

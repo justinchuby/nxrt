@@ -743,48 +743,33 @@ impl HubClient {
                         file.name, plan.commit
                     )
                 })?;
-            match response.status() {
-                reqwest::StatusCode::OK => {
-                    if downloaded > 0 {
-                        output.set_len(0).await?;
-                        output.seek(std::io::SeekFrom::Start(0)).await?;
-                        downloaded = 0;
-                        hash = Sha256::new();
-                        report(0);
-                    }
-                }
-                reqwest::StatusCode::PARTIAL_CONTENT => {
-                    let actual = response
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|value| value.to_str().ok());
-                    ensure!(
-                        file.bytes > 0,
-                        "Hub returned a partial response for empty file {:?}; require a complete empty response",
-                        file.name
-                    );
-                    let expected =
-                        format!("bytes {}-{}/{}", downloaded, file.bytes - 1, file.bytes);
-                    ensure!(
-                        actual == Some(expected.as_str()),
-                        "Hub file {:?} returned Content-Range {:?}, expected {:?}; retry without changing the immutable plan",
-                        file.name,
-                        actual,
-                        expected
-                    );
-                }
-                status => anyhow::bail!(
-                    "Hub file {:?} returned unexpected status {status}; require a complete 200 response or validated 206 range",
-                    file.name
-                ),
-            }
+            let range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .map(|value| value.to_str())
+                .transpose()
+                .context("invalid Hub Content-Range encoding; retry the pinned download")?;
+            let start = nxrt_hub::response_offset(
+                file.bytes,
+                downloaded,
+                u32::from(response.status().as_u16()),
+                range,
+            )
+            .map_err(|error| anyhow::anyhow!("Hub file {:?}: {error}", file.name))?;
             if let Some(length) = response.content_length() {
                 ensure!(
-                    length <= file.bytes - downloaded,
+                    length <= file.bytes - start,
                     "Hub file {:?} exceeds its declared {} bytes; reject the response before writing",
                     file.name,
                     file.bytes
                 );
+            }
+            if start != downloaded {
+                output.set_len(0).await?;
+                output.seek(std::io::SeekFrom::Start(0)).await?;
+                downloaded = 0;
+                hash = Sha256::new();
+                report(0);
             }
             loop {
                 let Some(chunk) = until_paused(pause, response.chunk()).await else {
