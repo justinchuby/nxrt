@@ -705,6 +705,36 @@ mod request_tests {
                 assert!((row[3] - reference.rows[i][3]).abs() < 2e-7);
             }
         }
+        // SD3 truncates the skipped prefix. Five steps at 0.5 retain
+        // three coordinates, with source mixing at the first retained sigma.
+        let mut edited = InferenceSession::builder()
+            .model_graph(
+                grid().build_with_geometry(
+                    nxrt_mobius::builder::Limits {
+                        max_nodes: 256,
+                        max_inline_bytes: 65536,
+                    },
+                    Some(
+                        nxrt_mobius::models::diffusion::policy::schedule::EditStrength::Request {
+                            default: 0.25,
+                        },
+                    ),
+                    None,
+                )?,
+                Arc::new(nxrt_loader::WeightStore::new()),
+            )
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+            .build()?;
+        let steps = Tensor::from_i64(&[], &[5])?;
+        let strength = Tensor::from_f32(&[], &[0.5])?;
+        let output = edited.run(&[("steps", &steps), ("strength", &strength)])?;
+        let rows = output[0].to_vec_f32();
+        assert_eq!(rows.len(), 12);
+        for (row, t) in rows.chunks_exact(4).zip([751.1211, 502.98505, 8.928572]) {
+            assert!((row[0] - t).abs() < 0.0002);
+        }
+        assert!((output[3].to_vec_f32()[0] - 0.2488789).abs() < 2e-7);
+        assert!((output[4].to_vec_f32()[0] - 0.7511211).abs() < 2e-7);
         Ok(())
     }
 

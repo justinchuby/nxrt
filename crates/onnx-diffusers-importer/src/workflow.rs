@@ -38,6 +38,16 @@ pub enum NoiseInput {
     Philox,
 }
 
+impl NoiseInput {
+    fn edit(&self) -> Option<(EditSource, f64)> {
+        match *self {
+            NoiseInput::Edit { strength } => Some((EditSource::Latent, strength)),
+            NoiseInput::ImageEdit { strength } => Some((EditSource::Rgb, strength)),
+            _ => None,
+        }
+    }
+}
+
 pub struct TokenPipelineOptions {
     pub noise: NoiseInput,
     pub config_limits: Limits,
@@ -346,11 +356,7 @@ fn assemble(
         "unsupported pipeline or required output processing: {:?}",
         i.requirements
     );
-    let edit = match o.noise {
-        NoiseInput::Edit { strength } => Some((EditSource::Latent, strength)),
-        NoiseInput::ImageEdit { strength } => Some((EditSource::Rgb, strength)),
-        _ => None,
-    };
+    let edit = o.noise.edit();
     let dynamic = edit.is_some() || matches!(o.noise, NoiseInput::Supplied);
     let text_default = if dynamic && flow {
         let encoder = &i.components[&Role::SecondTextEncoder].config;
@@ -558,9 +564,7 @@ fn assemble(
         w.checked_mul(factor).context("image width overflow")?,
     ];
 
-    let encoder = encoder
-        .map(|g| Stage::bind("encoder", g, &decoder.component.weights))
-        .transpose()?;
+    let encoder = EditEncoder::bind(encoder, &decoder, image)?;
     let vae = Stage::learned("vae", decoder.component)?;
     ensure!(
         denoiser
@@ -664,8 +668,7 @@ fn assemble(
     stages.extend(checker);
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
-    let mut text_request = None;
-    let (request, noise_stage) = if let Some(profile) = profile {
+    let (request, mut text_request) = if let Some(profile) = profile {
         let wf = flow_text_inputs(
             WorkflowBuilder::new(),
             &o,
@@ -673,39 +676,20 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        if edit.is_some() {
-            let text = noise::spatial(wf.clone(), limits, latent, profile, None, &mut stages)?;
-            stages.push(Stage::policy(
-                "text_grid",
-                i.sampling_grid(o.steps)?
-                    .build_with_geometry(limits, None, Some(profile))?,
-            ));
-            text_request = Some(scheduled(
-                text,
-                o.steps,
-                &grid,
-                Some(profile),
-                None,
-                "text_grid",
-            )?);
-        }
-        let request = noise::spatial(
+        noise::spatial_requests(
             wf,
-            limits,
+            &o,
             latent,
             profile,
-            edit.map(|(source, _)| source),
+            || i.sampling_grid(o.steps),
             &mut stages,
-        )?;
-        (request, Stage::policy("draw_noise", profile.draw(limits)?))
+        )?
     } else {
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
-        (
-            flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?,
-            noise,
-        )
+        let wf = flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?;
+        stages.push(noise);
+        (wf, None)
     };
-    stages.push(noise_stage);
     let mut request = scheduled(
         request,
         o.steps,
@@ -823,51 +807,14 @@ fn assemble(
         request = request.step(step);
     }
     if edit.is_some() {
-        stages.push(Stage::policy(
-            "add_noise",
-            nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, true)?,
-        ));
-        if let Some(encoder) = encoder {
-            let scale = decoder.scaling_factor;
-            stages.extend([
-                transform("scale_rgb", limits, &image, 2., -1., false)?,
-                encoder,
-                transform(
-                    "scale_source",
-                    limits,
-                    &latent,
-                    scale,
-                    -decoder.shift_factor * scale,
-                    false,
-                )?,
-            ]);
-            request = request
-                .step(invoke(
-                    "scale_rgb",
-                    [("x", "source_image")],
-                    [("y", "normalized_rgb")],
-                ))
-                .step(invoke(
-                    "encoder",
-                    [("rgb", "normalized_rgb")],
-                    [("mean", "posterior_mean")],
-                ))
-                .step(invoke(
-                    "scale_source",
-                    [("x", "posterior_mean")],
-                    [("y", "source_latent")],
-                ));
-        }
-        request = request.step(invoke(
-            "add_noise",
-            [
-                ("source", "source_latent"),
-                ("noise", "initial_noise"),
-                ("source_gain", "source_gain"),
-                ("noise_gain", "noise_gain"),
-            ],
-            [("mixed", if flow { "noised" } else { "initial" })],
-        ));
+        request = edit_initialization(
+            request,
+            &mut stages,
+            limits,
+            latent,
+            if flow { "noised" } else { "initial" },
+            encoder,
+        )?;
     }
     if let Some(graph) = initial {
         stages.push(Stage::policy("pack", graph));
@@ -977,6 +924,93 @@ fn assemble(
         guided,
     });
     finish_image(model, builder, assets)
+}
+
+struct EditEncoder {
+    stage: Stage,
+    image: [usize; 4],
+    scale: f32,
+    shift: f32,
+}
+
+impl EditEncoder {
+    fn bind(
+        graph: Option<Graph>,
+        decoder: &crate::vae::DecoderGraph,
+        image: [usize; 4],
+    ) -> Result<Option<Self>> {
+        graph
+            .map(|g| {
+                Ok(Self {
+                    stage: Stage::bind("encoder", g, &decoder.component.weights)?,
+                    image,
+                    scale: decoder.scaling_factor,
+                    shift: decoder.shift_factor,
+                })
+            })
+            .transpose()
+    }
+}
+
+fn edit_initialization(
+    mut request: WorkflowBuilder,
+    stages: &mut Vec<Stage>,
+    limits: GraphLimits,
+    latent: [usize; 4],
+    output: &str,
+    encoder: Option<EditEncoder>,
+) -> Result<WorkflowBuilder> {
+    stages.push(Stage::policy(
+        "add_noise",
+        nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, true)?,
+    ));
+    if let Some(EditEncoder {
+        stage: encoder,
+        image,
+        scale,
+        shift,
+    }) = encoder
+    {
+        stages.extend([
+            transform("scale_rgb", limits, &image, 2., -1., false)?,
+            encoder,
+            transform(
+                "scale_source",
+                limits,
+                &latent,
+                scale,
+                -shift * scale,
+                false,
+            )?,
+        ]);
+        request = request
+            .step(invoke(
+                "scale_rgb",
+                [("x", "source_image")],
+                [("y", "normalized_rgb")],
+            ))
+            .step(invoke(
+                "encoder",
+                [("rgb", "normalized_rgb")],
+                [("mean", "posterior_mean")],
+            ))
+            .step(invoke(
+                "scale_source",
+                [("x", "posterior_mean")],
+                [("y", "source_latent")],
+            ));
+    }
+    request = request.step(invoke(
+        "add_noise",
+        [
+            ("source", "source_latent"),
+            ("noise", "edit_noise"),
+            ("source_gain", "source_gain"),
+            ("noise_gain", "noise_gain"),
+        ],
+        [("mixed", output)],
+    ));
+    Ok(request)
 }
 
 struct PromptAssets {
@@ -1566,7 +1600,14 @@ fn scheduled(
         wf
     };
     if grid.uses_latent_shape() || profile.is_some() {
-        inputs.push(("latent", "initial_noise"));
+        inputs.push((
+            "latent",
+            if strength.is_some() {
+                "edit_noise"
+            } else {
+                "initial_noise"
+            },
+        ));
     }
     let mut outputs = vec![
         ("rows", "schedule"),

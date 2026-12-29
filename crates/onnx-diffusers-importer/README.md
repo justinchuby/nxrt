@@ -352,7 +352,7 @@ after applying the VAE shift and scale. The workflow adds noise at the first
 retained coordinate before any packing. Neither edit mode needs a mask.
 
 SD and SDXL keep `floor(steps * strength)` steps. Skipped-PRK PNDM adds a
-startup evaluation and starts with fresh history. FLUX skips the first
+startup evaluation and starts with fresh history. FLUX, SD3 and SD3.5 skip the first
 `floor(steps - steps * strength)` steps. For example, with seven steps
 and strength 0.2, SD retains one step and FLUX retains two.
 
@@ -907,9 +907,16 @@ positions once per request, before denoising.
 
 Each request can enable guidance with `--guidance-scale` above 1, even if
 the flag was omitted at import. Values at or below 1 encode and denoise
-only the positive prompt. This workflow accepts
-a seed or explicit noise and supports runtime `steps`. It has no image
-editing input.
+only the positive prompt. Use `--edit-strength` when exporting a
+`StableDiffusion3Pipeline` snapshot to include RGB editing and a shared
+`text2image` workflow. Both accept a seed or explicit noise and runtime
+`steps`. Editing uses the VAE posterior mean and the shifted training
+endpoints of the original scheduler. See [editing](#editing-rgb-or-an-existing-latent).
+
+```sh
+nxrt import ./sd3 --package-dir sd3-edit --edit-strength 0.6 --steps 28
+nxrt generate ./sd3-edit "A forest in winter" --source-image forest.png --strength 0.5 --steps 20 --seed 42 --output snow.png
+```
 
 ### Conditioned image generation with SD3, SD3.5 and AuraFlow
 

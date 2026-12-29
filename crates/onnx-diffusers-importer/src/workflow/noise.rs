@@ -96,6 +96,35 @@ pub(super) fn latent_contract(latent: &[usize; 4], batch: ImageBatch) -> Result<
     Ok(port)
 }
 
+/// The edit and text programs have different input contracts but draw
+/// through one component. Only the edit program derives geometry from a source.
+pub(super) fn spatial_requests(
+    base: WorkflowBuilder,
+    options: &TokenPipelineOptions,
+    latent: [usize; 4],
+    profile: ImageGeometry,
+    text_grid: impl FnOnce() -> Result<nxrt_mobius::models::diffusion::policy::schedule::Grid>,
+    stages: &mut Vec<Stage>,
+) -> Result<(WorkflowBuilder, Option<WorkflowBuilder>)> {
+    let limits = options.graph_limits;
+    let source = options.noise.edit().map(|(source, _)| source);
+    let sibling = if source.is_some() {
+        let text = spatial(base.clone(), limits, latent, profile, None, stages)?;
+        let grid = text_grid()?;
+        let text = scheduled(text, options.steps, &grid, Some(profile), None, "text_grid")?;
+        stages.push(Stage::policy(
+            "text_grid",
+            grid.build_with_geometry(limits, None, Some(profile))?,
+        ));
+        Some(text)
+    } else {
+        None
+    };
+    let request = spatial(base, limits, latent, profile, source, stages)?;
+    stages.push(Stage::policy("draw_noise", profile.draw(limits)?));
+    Ok((request, sibling))
+}
+
 pub(super) fn spatial(
     mut wf: WorkflowBuilder,
     limits: GraphLimits,
@@ -203,7 +232,16 @@ pub(super) fn spatial(
             ("labels", "class_labels"),
         ]);
     }
-    selection(wf, latent_contract(&latent, profile.batch)?, feeds)
+    selection(
+        wf,
+        latent_contract(&latent, profile.batch)?,
+        feeds,
+        if source.is_some() {
+            "edit_noise"
+        } else {
+            "initial_noise"
+        },
+    )
 }
 
 fn select(
@@ -213,13 +251,14 @@ fn select(
     inputs: Vec<(&str, &str)>,
 ) -> Result<(WorkflowBuilder, Stage)> {
     let stage = Stage::policy("draw_noise", graph);
-    Ok((selection(wf, noise, inputs)?, stage))
+    Ok((selection(wf, noise, inputs, "initial_noise")?, stage))
 }
 
 fn selection(
     wf: WorkflowBuilder,
     noise: TensorContract,
     inputs: Vec<(&str, &str)>,
+    output: &str,
 ) -> Result<WorkflowBuilder> {
     let draw = invoke("draw_noise", inputs, [("samples", "samples")]);
     // A missing branch case rejects the invalid combination before invoking a tower.
@@ -249,7 +288,7 @@ fn selection(
             cases: BTreeMap::from([("true".into(), only_noise), ("false".into(), only_seed)]),
             default: None,
             outputs: BTreeMap::from([(
-                "initial_noise".into(),
+                output.into(),
                 WorkflowBranchOutput {
                     cases: BTreeMap::from([
                         ("true".into(), "noise".into()),

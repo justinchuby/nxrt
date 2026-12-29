@@ -803,7 +803,12 @@ fn expose_noise(bundle: &mut WorkflowPackage<'_>) {
     wf.outputs.insert("selected".into(), port);
     wf.steps.push(WorkflowStep::Emit {
         output: "selected".into(),
-        value: "initial_noise".into(),
+        value: if wf.inputs.contains_key("strength") {
+            "edit_noise"
+        } else {
+            "initial_noise"
+        }
+        .into(),
         mode: WorkflowEmitMode::Replace,
         axis: None,
         when: None,
