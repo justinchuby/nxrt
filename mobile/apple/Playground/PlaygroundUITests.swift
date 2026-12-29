@@ -819,7 +819,10 @@ extension PlaygroundUITests {
       XCTAssertTrue(app.buttons["Finish captions"].waitForExistence(timeout: 90))
       app.buttons["Finish captions"].tap()
       XCTAssertTrue(app.buttons["Finish captions"].waitForNonExistence(timeout: 30))
-      XCTAssertTrue(app.staticTexts["No speech detected"].waitForExistence(timeout: 30))
+      // An early finish can still decode the first few hundred milliseconds.
+      XCTAssertTrue(app.buttons["Stream three languages"].waitForExistence(timeout: 30))
+      XCTAssertFalse(captions.exists && captions.label.contains("看板"))
+      XCTAssertTrue(app.staticTexts["No speech detected"].exists || app.staticTexts["Captions complete"].exists)
     }
   }
 

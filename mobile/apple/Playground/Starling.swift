@@ -167,7 +167,7 @@ struct StarlingLab: View {
         Button("Start continuous captions") { begin(sample: false) }
       }
       if !status.isEmpty { Text(status) }
-      if !text.isEmpty { Text(control == nil ? text : String(text.suffix(200))).textSelection(.enabled).accessibilityIdentifier("captions") }
+      if control == nil && !text.isEmpty { Text(text).textSelection(.enabled).accessibilityIdentifier("captions") }
     }
     .onChange(of: phase) { if $0 == .background { text = ""; status = "" } }
   }
@@ -189,7 +189,11 @@ struct StarlingLab: View {
           control = .active("Finish captions", finish)
           status = sample ? "Streaming Chinese, English and Japanese…" : "Listening…"
         } update: { value in
-          if !Task.isCancelled && phase == .active { text = value }
+          guard !Task.isCancelled && phase == .active else { return }
+          text = value
+          if case .active(let label, let finish, _) = control {
+            control = .active(label, finish, captions: String(value.suffix(200)))
+          }
         }
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"

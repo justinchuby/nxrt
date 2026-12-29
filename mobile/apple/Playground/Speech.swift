@@ -120,7 +120,7 @@ enum Speech {
 
 enum SpeechControl {
   case preparing
-  case active(String, @Sendable () -> Void)
+  case active(String, @Sendable () -> Void, captions: String = "")
   case finishing
 }
 

@@ -494,18 +494,24 @@ struct Models: View {
       }
       .safeAreaInset(edge: .bottom) {
         if let speechControl {
-          HStack {
-            switch speechControl {
-            case .preparing: Text("Preparing audio…")
-            case .active(let label, let finish):
-              Button(label) {
-                self.speechControl = .finishing
-                finish()
-              }.buttonStyle(.borderedProminent)
-            case .finishing: Text("Finalizing…")
+          VStack(alignment: .leading, spacing: 8) {
+            if case .active(_, _, let captions) = speechControl, !captions.isEmpty {
+              Text(captions).lineLimit(6).truncationMode(.head)
+                .accessibilityIdentifier("captions")
             }
-            Spacer()
-            Button("Cancel") { job?.cancel() }
+            HStack {
+              switch speechControl {
+              case .preparing: Text("Preparing audio…")
+              case .active(let label, let finish, _):
+                Button(label) {
+                  self.speechControl = .finishing
+                  finish()
+                }.buttonStyle(.borderedProminent)
+              case .finishing: Text("Finalizing…")
+              }
+              Spacer()
+              Button("Cancel") { job?.cancel() }
+            }
           }.padding().background(.regularMaterial)
         } else if capturing {
           Button("Stop camera") { job?.cancel() }
