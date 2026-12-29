@@ -1,7 +1,9 @@
 //! Interpret scheduler configuration once. Export consumes the training grid.
 //! The numerical inspection API materializes rows only when explicitly requested.
 use super::*;
-use nxrt_mobius::models::diffusion::policy::schedule::{FlowShift, Grid};
+use nxrt_mobius::models::diffusion::policy::schedule::{
+    FlowShift, Grid, Prediction, Solver, Spacing,
+};
 
 pub struct Schedule {
     pub linear_multistep: bool,
@@ -171,18 +173,33 @@ impl Discrete {
                 && self.beta_end < 1.,
             "invalid beta interval or training length {n}"
         );
-        let spacing =
-            self.timestep_spacing
-                .as_deref()
-                .unwrap_or(if euler { "linspace" } else { "leading" });
-        let linspace = !retry && spacing == "linspace";
-        let trailing = !retry && spacing == "trailing";
+        let spacing = match self.timestep_spacing.as_deref().unwrap_or(if euler {
+            "linspace"
+        } else {
+            "leading"
+        }) {
+            "leading" => Spacing::Leading {
+                offset: self.steps_offset.unwrap_or(0),
+            },
+            "linspace" if !retry => Spacing::Linspace,
+            "trailing" if !retry => Spacing::Trailing,
+            other => bail!(
+                "unsupported timestep spacing {other} for {}",
+                self._class_name
+            ),
+        };
         ensure!(
-            self.prediction_type.as_deref().unwrap_or("epsilon") == "epsilon"
-                && self.timestep_type.as_deref().unwrap_or("discrete") == "discrete"
-                && (spacing == "leading" || trailing || linspace),
-            "expected leading PNDM, leading, trailing or linspace DDIM, or discrete Euler with epsilon prediction"
+            self.timestep_type.as_deref().unwrap_or("discrete") == "discrete",
+            "expected discrete timesteps"
         );
+        let prediction = match self.prediction_type.as_deref().unwrap_or("epsilon") {
+            "epsilon" => Prediction::Epsilon,
+            "v_prediction" if !retry => Prediction::Velocity,
+            other => bail!(
+                "unsupported prediction type {other} for {}",
+                self._class_name
+            ),
+        };
         ensure!(
             self.trained_betas.is_none()
                 && !self.rescale_betas_zero_snr.unwrap_or(false)
@@ -200,11 +217,7 @@ impl Discrete {
                 && self.final_sigmas_type.as_deref().unwrap_or("zero") == "zero",
             "unsupported Euler interpolation or sigma schedule"
         );
-        let offset = if trailing || linspace {
-            0
-        } else {
-            self.steps_offset.unwrap_or(0)
-        };
+        let offset = spacing.offset();
         let stride = n / steps;
         ensure!(
             offset < n - (steps - 1) * stride,
@@ -233,29 +246,21 @@ impl Discrete {
                 .all(|&a| a > 0. && (a.sqrt().recip() as f32).is_finite()),
             "nonfinite training coefficients, check scheduler_config.json"
         );
-        Ok(if linspace && !euler {
-            Grid::DdimLinspace {
-                alpha,
-                terminal_one: self.set_alpha_to_one.unwrap_or(true),
-            }
-        } else if linspace {
-            Grid::EulerLinspace { alpha }
-        } else if trailing && !euler {
-            Grid::DdimTrailing {
-                alpha,
-                terminal_one: self.set_alpha_to_one.unwrap_or(true),
-            }
-        } else if trailing {
-            Grid::EulerTrailing { alpha }
-        } else if euler {
-            Grid::Euler { alpha, offset }
+        let terminal_one = self.set_alpha_to_one.unwrap_or(true);
+        let solver = if euler {
+            Solver::Euler { prediction }
+        } else if retry {
+            Solver::Pndm { terminal_one }
         } else {
-            Grid::Epsilon {
-                alpha,
-                offset,
-                terminal_one: self.set_alpha_to_one.unwrap_or(true),
-                retry,
+            Solver::Ddim {
+                prediction,
+                terminal_one,
             }
+        };
+        Ok(Grid::Discrete {
+            alpha,
+            spacing,
+            solver,
         })
     }
 }
@@ -335,10 +340,13 @@ impl Schedule {
                 training_steps,
                 time_scale,
             } => Self::flow(shift, steps, Some(training_steps), time_scale),
-            grid => {
-                let retry = grid.uses_history();
-                let mut schedule = Self::discrete(&grid, steps);
-                if retry {
+            Grid::Discrete {
+                alpha,
+                spacing,
+                solver,
+            } => {
+                let mut schedule = Self::discrete(&alpha, spacing, solver, steps);
+                if matches!(solver, Solver::Pndm { .. }) {
                     let mut correction = schedule.rows[0];
                     correction[0] = schedule.rows[1][0];
                     schedule.rows.insert(1, correction);
@@ -356,28 +364,20 @@ impl Schedule {
         Ok(result)
     }
 
-    fn discrete(grid: &Grid, steps: usize) -> Self {
-        let (alpha, offset) = match grid {
-            Grid::DdimTrailing { alpha, .. }
-            | Grid::DdimLinspace { alpha, .. }
-            | Grid::EulerLinspace { alpha }
-            | Grid::EulerTrailing { alpha } => (alpha, 0),
-            Grid::Euler { alpha, offset } | Grid::Epsilon { alpha, offset, .. } => (alpha, *offset),
-            Grid::Flow { .. } | Grid::FlowLinspace { .. } => unreachable!(),
-        };
+    fn discrete(alpha: &[f64], spacing: Spacing, solver: Solver, steps: usize) -> Self {
+        let offset = spacing.offset();
         let stride = alpha.len() / steps;
-        let time = |i: usize| match grid {
-            Grid::DdimLinspace { .. } => ((i * (alpha.len() - 1)) as f64
-                / (steps - 1).max(1) as f64)
+        let time = |i: usize| match spacing {
+            Spacing::Linspace => ((i * (alpha.len() - 1)) as f64 / (steps - 1).max(1) as f64)
                 .round_ties_even() as usize,
-            Grid::DdimTrailing { .. } | Grid::EulerTrailing { .. } => {
+            Spacing::Trailing => {
                 (((i + 1) * alpha.len()) as f64 / steps as f64).round_ties_even() as usize - 1
             }
             _ => i * stride + offset,
         };
         let sigma = |t: usize| ((1. - alpha[t]) / alpha[t]).sqrt();
         let euler_point = |i: usize| {
-            if matches!(grid, Grid::EulerLinspace { .. }) {
+            if spacing == Spacing::Linspace {
                 let t = ((i * (alpha.len() - 1)) as f64 / (steps - 1).max(1) as f64) as f32;
                 let a = sigma(t.floor() as usize);
                 let b = sigma(t.ceil() as usize);
@@ -386,53 +386,43 @@ impl Schedule {
                 (time(i) as f32, sigma(time(i)))
             }
         };
-        let initial_noise_sigma = match grid {
-            Grid::Euler { .. } => sigma(time(steps - 1)).hypot(1.) as f32,
-            Grid::EulerTrailing { .. } | Grid::EulerLinspace { .. } => {
-                euler_point(steps - 1).1 as f32
+        let initial_noise_sigma = match solver {
+            Solver::Euler { .. } if matches!(spacing, Spacing::Leading { .. }) => {
+                sigma(time(steps - 1)).hypot(1.) as f32
             }
+            Solver::Euler { .. } => euler_point(steps - 1).1 as f32,
             _ => 1.,
         };
         let mut rows = Vec::with_capacity(steps);
         let mut source_noise = Vec::with_capacity(steps);
         for i in (0..steps).rev() {
-            let row = if matches!(
-                grid,
-                Grid::Euler { .. } | Grid::EulerLinspace { .. } | Grid::EulerTrailing { .. }
-            ) {
+            let row = if let Solver::Euler { prediction } = solver {
                 let (t, s) = euler_point(i);
                 source_noise.push([1., s as f32]);
                 let next = if i == 0 { 0. } else { euler_point(i - 1).1 };
-                [t, s.hypot(1.).recip() as f32, 1., (next - s) as f32]
+                let scale = s.hypot(1.).recip();
+                let (gain, delta) = match prediction {
+                    Prediction::Velocity => ((1. + s * next) / (1. + s * s), (next - s) * scale),
+                    Prediction::Epsilon => (1., next - s),
+                };
+                [t, scale as f32, gain as f32, delta as f32]
             } else {
                 let t = time(i);
-                source_noise.push([alpha[t].sqrt() as f32, (1. - alpha[t]).sqrt() as f32]);
+                let (a, s) = (alpha[t].sqrt(), (1. - alpha[t]).sqrt());
+                source_noise.push([a as f32, s as f32]);
                 let prev = if t >= stride {
                     alpha[t - stride]
-                } else if matches!(
-                    grid,
-                    Grid::DdimTrailing {
-                        terminal_one: true,
-                        ..
-                    } | Grid::DdimLinspace {
-                        terminal_one: true,
-                        ..
-                    } | Grid::Epsilon {
-                        terminal_one: true,
-                        ..
-                    }
-                ) {
+                } else if solver.terminal_one() {
                     1.
                 } else {
                     alpha[0]
                 };
-                let gain = (prev / alpha[t]).sqrt();
-                [
-                    t as f32,
-                    1.,
-                    gain as f32,
-                    ((1. - prev).sqrt() - gain * (1. - alpha[t]).sqrt()) as f32,
-                ]
+                let (p, q) = (prev.sqrt(), (1. - prev).sqrt());
+                let (gain, delta) = match solver.prediction() {
+                    Prediction::Velocity => (a * p + s * q, a * q - s * p),
+                    Prediction::Epsilon => (p / a, q - (p / a) * s),
+                };
+                [t as f32, 1., gain as f32, delta as f32]
             };
             rows.push(row);
         }
@@ -523,7 +513,7 @@ mod tests {
                 assert!((a - b).abs() < 1e-5, "euler={euler}: {a} vs {b}");
             }
             assert!(cfg.grid(1000, euler, false).is_err());
-            cfg.prediction_type = Some("v_prediction".into());
+            cfg.prediction_type = Some("unknown".into());
             assert!(cfg.grid(4, euler, false).is_err());
         }
     }
@@ -784,28 +774,90 @@ mod request_tests {
     }
 
     #[test]
-    fn dynamic_rows_match_each_complete_schedule() -> Result<()> {
-        for (name, spacing) in [
-            ("PNDMScheduler", "leading"),
-            ("DDIMScheduler", "leading"),
-            ("DDIMScheduler", "linspace"),
-            ("DDIMScheduler", "trailing"),
-            ("EulerDiscreteScheduler", "leading"),
-            ("EulerDiscreteScheduler", "trailing"),
-            ("EulerDiscreteScheduler", "linspace"),
-            ("FlowMatchEulerDiscreteScheduler", "leading"),
+    fn velocity_coefficients_match_diffusers() -> Result<()> {
+        // Diffusers 0.35.2 scale_model_input and step on the two basis vectors.
+        // Interior points distinguish the model grid from the update stride.
+        for (name, spacing, expected) in [
+            (
+                "DDIMScheduler",
+                "leading",
+                [499., 1., 0.96499074, -0.262284],
+            ),
+            (
+                "DDIMScheduler",
+                "trailing",
+                [666., 1., 0.9751539, -0.22152856],
+            ),
+            (
+                "DDIMScheduler",
+                "linspace",
+                [599., 1., 0.9706694, -0.24041834],
+            ),
+            (
+                "EulerDiscreteScheduler",
+                "leading",
+                [499., 0.5269435, 0.6952256, -0.35860017],
+            ),
+            (
+                "EulerDiscreteScheduler",
+                "trailing",
+                [666., 0.32416102, 0.5996834, -0.42316675],
+            ),
+            (
+                "EulerDiscreteScheduler",
+                "linspace",
+                [599.4, 0.4017007, 0.5891423, -0.44864675],
+            ),
         ] {
-            let flow = name.starts_with("Flow");
-            let config = if flow {
-                serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"shift":1.0,"use_dynamic_shifting":true,"base_shift":0.5,"max_shift":1.15,"base_image_seq_len":256,"max_image_seq_len":4096})
-            } else {
-                serde_json::json!({"_class_name":name,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true,"timestep_spacing":spacing})
-            };
-            let source = Component {
-                class: name.into(),
+            let source = discrete_source(name, spacing, "v_prediction");
+            let rows = Schedule::inspect(source.sampling_grid(6)?, 6, None)?.rows;
+            for (a, b) in rows[2].iter().zip(expected) {
+                assert!((a - b).abs() < 2e-6, "{name} {spacing}: {a} vs {b}");
+            }
+        }
+        assert!(
+            discrete_source("PNDMScheduler", "leading", "v_prediction")
+                .sampling_grid(6)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    fn discrete_source(name: &str, spacing: &str, prediction: &str) -> Component {
+        Component {
+            class: name.into(),
+            config_path: Default::default(),
+            config: serde_json::json!({
+                "_class_name":name,"num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,
+                "beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,
+                "clip_sample":false,"skip_prk_steps":true,"timestep_spacing":spacing,"prediction_type":prediction
+            }),
+        }
+    }
+
+    #[test]
+    fn dynamic_rows_match_each_complete_schedule() -> Result<()> {
+        let mut sources = vec![
+            discrete_source("PNDMScheduler", "leading", "epsilon"),
+            Component {
+                class: "FlowMatchEulerDiscreteScheduler".into(),
                 config_path: Default::default(),
-                config,
-            };
+                config: serde_json::json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":1.0,"use_dynamic_shifting":true,"base_shift":0.5,"max_shift":1.15,"base_image_seq_len":256,"max_image_seq_len":4096}),
+            },
+        ];
+        for name in ["DDIMScheduler", "EulerDiscreteScheduler"] {
+            for spacing in ["leading", "linspace", "trailing"] {
+                for prediction in ["epsilon", "v_prediction"] {
+                    sources.push(discrete_source(name, spacing, prediction));
+                }
+            }
+        }
+        for source in sources {
+            let name = source.class.as_str();
+            let flow = name.starts_with("Flow");
+            let spacing = source.config["timestep_spacing"]
+                .as_str()
+                .unwrap_or("leading");
             let profile = |n| source.sampling_grid(n);
             let limits = nxrt_mobius::builder::Limits {
                 max_nodes: 256,

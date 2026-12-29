@@ -2,30 +2,64 @@
 use super::*;
 use nxrt_ir::TensorData;
 
-pub enum Grid {
-    Epsilon {
-        alpha: Vec<f64>,
-        offset: usize,
-        terminal_one: bool,
-        retry: bool,
-    },
-    DdimTrailing {
-        alpha: Vec<f64>,
-        terminal_one: bool,
-    },
-    DdimLinspace {
-        alpha: Vec<f64>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Spacing {
+    Leading { offset: usize },
+    Linspace,
+    Trailing,
+}
+
+impl Spacing {
+    pub fn offset(self) -> usize {
+        match self {
+            Self::Leading { offset } => offset,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prediction {
+    Epsilon,
+    Velocity,
+}
+
+#[derive(Clone, Copy)]
+pub enum Solver {
+    Ddim {
+        prediction: Prediction,
         terminal_one: bool,
     },
     Euler {
-        alpha: Vec<f64>,
-        offset: usize,
+        prediction: Prediction,
     },
-    EulerLinspace {
-        alpha: Vec<f64>,
+    Pndm {
+        terminal_one: bool,
     },
-    EulerTrailing {
+}
+
+impl Solver {
+    pub fn prediction(self) -> Prediction {
+        match self {
+            Self::Ddim { prediction, .. } | Self::Euler { prediction } => prediction,
+            Self::Pndm { .. } => Prediction::Epsilon,
+        }
+    }
+
+    /// Whether a negative training index selects unit signal and no noise.
+    pub fn terminal_one(self) -> bool {
+        match self {
+            Self::Ddim { terminal_one, .. } | Self::Pndm { terminal_one } => terminal_one,
+            Self::Euler { .. } => false,
+        }
+    }
+}
+
+pub enum Grid {
+    Discrete {
         alpha: Vec<f64>,
+        spacing: Spacing,
+        solver: Solver,
     },
     /// Default scheduler linspace between shifted training endpoints.
     FlowLinspace {
@@ -35,9 +69,7 @@ pub enum Grid {
         time_scale: f32,
     },
     /// Explicit unit sigmas from 1 to 1 / steps, in normalized time.
-    Flow {
-        shift: FlowShift,
-    },
+    Flow { shift: FlowShift },
 }
 
 /// Static scale or exponential interpolation over the spatial patch count.
@@ -192,7 +224,7 @@ fn shift_sigma(op: &mut OpBuilder<'_>, u: &Value, unit: &Value, shift: Input<'_>
 }
 
 // Use the next retained sigma, including the terminal zero.
-fn sigma_delta(op: &mut OpBuilder<'_>, s: &Value, keep: &Value, seq: &Value) -> Result<Value> {
+fn next_sigma(op: &mut OpBuilder<'_>, s: &Value, keep: &Value, seq: &Value) -> Result<Value> {
     let zero = table(op, std::iter::once(0.))?;
     let padded = op.onnx(
         "Concat",
@@ -200,8 +232,30 @@ fn sigma_delta(op: &mut OpBuilder<'_>, s: &Value, keep: &Value, seq: &Value) -> 
         &[("axis", Attribute::Int(0))],
     )?;
     let next = op.sub(keep, seq)?;
-    let p = gather(op, &padded, &next)?;
-    op.sub(&p, s)
+    gather(op, &padded, &next)
+}
+
+// Fold the prediction basis into the two solver coefficients once per
+// schedule. Neither the denoiser nor the per-step latent graph changes.
+fn euler_gains(
+    op: &mut OpBuilder,
+    prediction: Prediction,
+    unit: &Value,
+    scale: &Value,
+    s: &Value,
+    next: &Value,
+) -> Result<(Value, Value)> {
+    let delta = op.sub(next, s)?;
+    if prediction == Prediction::Epsilon {
+        return Ok((unit.clone(), delta));
+    }
+    // x0 = x / (1+s²) - v*s/sqrt(1+s²). Scale each sigma before
+    // multiplying to avoid cancellation at the terminal zero.
+    let scaled = op.mul(s, scale)?;
+    let prior = op.mul(next, scale)?;
+    let product = op.mul(&scaled, &prior)?;
+    let squared = op.mul(scale, scale)?;
+    Ok((op.add(&squared, &product)?, op.mul(&delta, scale)?))
 }
 
 // Skipped-PRK startup evaluates a second model coordinate with the
@@ -348,7 +402,13 @@ impl Grid {
     }
 
     pub fn uses_history(&self) -> bool {
-        matches!(self, Self::Epsilon { retry: true, .. })
+        matches!(
+            self,
+            Self::Discrete {
+                solver: Solver::Pndm { .. },
+                ..
+            }
+        )
     }
 
     pub fn build(self, limits: Limits, strength: Option<f64>) -> Result<Graph> {
@@ -396,14 +456,13 @@ impl Grid {
         let retry = self.uses_history();
         let max = match &self {
             Self::Flow { .. } | Self::FlowLinspace { .. } => 10000,
-            Self::DdimTrailing { alpha, .. }
-            | Self::DdimLinspace { alpha, .. }
-            | Self::EulerLinspace { alpha }
-            | Self::EulerTrailing { alpha } => alpha.len().min(10000),
-            Self::Euler { alpha, offset } | Self::Epsilon { alpha, offset, .. } => {
+            Self::Discrete { alpha, spacing, .. } => {
+                if retry && !matches!(spacing, Spacing::Leading { .. }) {
+                    return Err(invalid("PNDM requires leading spacing"));
+                }
                 // Stride is at least one, so all steps must fit after the
                 // offset. For offsets zero and one this bound is exact.
-                alpha.len().saturating_sub(*offset).min(10000)
+                alpha.len().saturating_sub(spacing.offset()).min(10000)
             }
         };
         if max == 0 {
@@ -460,7 +519,8 @@ impl Grid {
                 } else {
                     op.onnx("Mul", &[(&s).into(), Input::F32(time_scale)], &[])?
                 };
-                let gain = sigma_delta(&mut op, &s, &keep, &seq)?;
+                let next = next_sigma(&mut op, &s, &keep, &seq)?;
+                let gain = op.sub(&next, &s)?;
                 let noise = column(&mut op, &s, 0)?;
                 let source = op.sub(&one, &noise)?;
                 (t, unit.clone(), unit, gain, one, source, noise)
@@ -481,7 +541,11 @@ impl Grid {
                 let source = op.sub(&one, &noise)?;
                 (t, unit.clone(), unit, gain, one, source, noise)
             }
-            Self::EulerLinspace { alpha } => {
+            Self::Discrete {
+                alpha,
+                spacing: Spacing::Linspace,
+                solver: Solver::Euler { prediction },
+            } => {
                 if alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
                     return Err(invalid("invalid training grid"));
                 }
@@ -495,44 +559,30 @@ impl Grid {
                 let top = op.onnx("Mul", &[(&top).into(), Input::I64(last)], &[])?;
                 let sigma = gather(&mut op, &values, &top)?;
                 let (time, s) = linspace_sigma(&mut op, &values, &seq, &divisor, last)?;
-                let delta = sigma_delta(&mut op, &s, &keep, &seq)?;
+                let next = next_sigma(&mut op, &s, &keep, &seq)?;
                 let squared = op.mul(&s, &s)?;
                 let norm = op.add(&squared, &unit)?;
                 let norm = op.onnx("Sqrt", &[(&norm).into()], &[])?;
                 let scale = op.div(&unit, &norm)?;
+                let (state, estimate) = euler_gains(&mut op, prediction, &unit, &scale, &s, &next)?;
                 (
                     time,
                     scale,
-                    unit,
-                    delta,
+                    state,
+                    estimate,
                     sigma,
                     one,
                     column(&mut op, &s, 0)?,
                 )
             }
-            grid => {
-                let linspace = matches!(grid, Self::DdimLinspace { .. });
-                let trailing =
-                    matches!(grid, Self::EulerTrailing { .. } | Self::DdimTrailing { .. });
-                let (alpha, offset, euler, terminal_one) = match grid {
-                    Self::Euler { alpha, offset } => (alpha, offset, true, false),
-                    Self::EulerTrailing { alpha } => (alpha, 0, true, false),
-                    Self::DdimTrailing {
-                        alpha,
-                        terminal_one,
-                    }
-                    | Self::DdimLinspace {
-                        alpha,
-                        terminal_one,
-                    } => (alpha, 0, false, terminal_one),
-                    Self::Epsilon {
-                        alpha,
-                        offset,
-                        terminal_one,
-                        ..
-                    } => (alpha, offset, false, terminal_one),
-                    _ => unreachable!(),
-                };
+            Self::Discrete {
+                alpha,
+                spacing,
+                solver,
+            } => {
+                let offset = spacing.offset();
+                let euler = matches!(solver, Solver::Euler { .. });
+                let trailing = spacing == Spacing::Trailing;
                 let n = alpha.len() as i64;
                 if offset >= alpha.len() || alpha.iter().any(|&x| !(0.0 < x && x <= 1.0)) {
                     return Err(invalid("invalid training grid"));
@@ -540,7 +590,7 @@ impl Grid {
                 let stride = op.onnx("Div", &[Input::I64(n), (&steps).into()], &[])?;
                 // Larger offsets can invalidate interior step counts as the
                 // integer stride changes. Euler always gathers the full top
-                // for sigma. An epsilon edit may only gather the suffix.
+                // for sigma. A DDIM or PNDM edit may only gather the suffix.
                 let stride = if !euler && strength.is_some() && offset > 1 {
                     let last = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
                     let top = op.mul(&last, &stride)?;
@@ -551,7 +601,7 @@ impl Grid {
                 } else {
                     stride
                 };
-                let (t, prior) = if linspace {
+                let (t, prior) = if spacing == Spacing::Linspace {
                     // DDIM uses a fixed training stride for the update even
                     // when consecutive model coordinates are farther apart.
                     let intervals = op.onnx("Sub", &[(&steps).into(), Input::I64(1)], &[])?;
@@ -584,14 +634,13 @@ impl Grid {
                 };
                 let prev = op.onnx("Max", &[(&prior).into(), Input::I64(0)], &[])?;
                 let time = op.cast(&model_t, F)?;
-                if euler {
+                if let Solver::Euler { prediction } = solver {
                     let values =
                         table(&mut op, alpha.iter().map(|a| ((1. - a) / a).sqrt() as f32))?;
                     let s = gather(&mut op, &values, &t)?;
                     let p = gather(&mut op, &values, &prev)?;
                     let end = op.onnx("Equal", &[(&seq).into(), Input::I64(0)], &[])?;
                     let p = op.onnx("Where", &[(&end).into(), Input::F32(0.), (&p).into()], &[])?;
-                    let delta = op.sub(&p, &s)?;
                     let norm = table(&mut op, alpha.iter().map(|a| a.sqrt().recip() as f32))?;
                     let sigma = if trailing {
                         op.onnx("Gather", &[(&values).into(), Input::I64(n - 1)], &[])?
@@ -604,11 +653,13 @@ impl Grid {
                     };
                     let norm = gather(&mut op, &norm, &t)?;
                     let scale = op.div(&unit, &norm)?;
+                    let (state, estimate) =
+                        euler_gains(&mut op, prediction, &unit, &scale, &s, &p)?;
                     (
                         time,
                         scale,
-                        unit,
-                        delta,
+                        state,
+                        estimate,
                         sigma,
                         one,
                         column(&mut op, &s, 0)?,
@@ -619,7 +670,7 @@ impl Grid {
                         |op: &mut OpBuilder, values: Value, final_value: f32| -> Result<_> {
                             let a = gather(op, &values, &t)?;
                             let p = gather(op, &values, &prev)?;
-                            let p = if terminal_one {
+                            let p = if solver.terminal_one() {
                                 op.onnx(
                                     "Where",
                                     &[(&last).into(), Input::F32(final_value), (&p).into()],
@@ -634,9 +685,19 @@ impl Grid {
                     let (a, p) = coefficients(&mut op, signal, 1.)?;
                     let noise = table(&mut op, alpha.iter().map(|a| (1. - a).sqrt() as f32))?;
                     let (s, q) = coefficients(&mut op, noise, 0.)?;
-                    let gain = op.div(&p, &a)?;
-                    let term = op.mul(&gain, &s)?;
-                    let delta = op.sub(&q, &term)?;
+                    let (gain, delta) = if solver.prediction() == Prediction::Velocity {
+                        // Rotate (sample, velocity) into (clean, noise), then
+                        // mix at the previous training coordinate.
+                        let pa = op.mul(&p, &a)?;
+                        let qs = op.mul(&q, &s)?;
+                        let qa = op.mul(&q, &a)?;
+                        let ps = op.mul(&p, &s)?;
+                        (op.add(&pa, &qs)?, op.sub(&qa, &ps)?)
+                    } else {
+                        let gain = op.div(&p, &a)?;
+                        let term = op.mul(&gain, &s)?;
+                        (gain, op.sub(&q, &term)?)
+                    };
                     (
                         time,
                         unit,
