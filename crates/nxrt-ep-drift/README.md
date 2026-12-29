@@ -295,10 +295,10 @@ and trailing fourteen bytes. Rebinding without that coverage uses staging.
 
 For host inputs requiring layout conversion, `direct_pack_bytes` counts the
 logical bytes within `repacked_bytes` written directly into shared Metal
-storage. Eligible single-batch FP32 and INT32 planes below the staging
-threshold use four-word channel slices with zero-filled tail lanes. The
-logical input still needs a layout conversion. This path skips the temporary
-packed descriptor and its subsequent copy.
+storage. Eligible FP32 and INT32 planes below the staging threshold
+use four-word channel slices with interleaved batches and zero-filled tail
+lanes. This path converts the layout while writing the destination, skipping
+the temporary packed descriptor and its subsequent copy.
 
 For a single transfer, a dense single-channel input plane with an aligned
 destination can use a dedicated GPU kernel. Each thread writes a four-word
