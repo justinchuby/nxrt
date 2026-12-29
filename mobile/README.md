@@ -447,12 +447,21 @@ Cancel or background the Models screen to stop submitting further passes.
 Already running native work may finish before teardown. Partial comparisons
 are discarded. Normal **Run locally** performs one run without timing.
 **Share diagnostics** opens the system share sheet with a versioned
-`nxrt.mobile.run.v2` JSON report. It contains platform, OS and runtime version,
+`nxrt.mobile.run.v3` JSON report. It contains platform, OS and runtime version,
 five durations and the session counters. The before and after snapshots
 record the native call limit, power saver and the OS thermal category.
 These two samples cannot prove sustained performance or rule out an
 intermediate throttling event. The report omits paths, repository and graph
 names, input values, outputs and credentials. No upload happens automatically.
+
+The report's `memory` object samples app process RSS at `beforeLoad`,
+`afterLoad` and `afterRuns` (five entries with outputs still live). Each
+checkpoint omits unavailable counters. `residentBytes` measures current RSS
+and `lifetimePeakResidentBytes` includes earlier work in this process. iOS
+reads Mach task info and Android reads VmRSS and VmHWM from /proc/self/status.
+The largest post-run sample can miss temporary allocations. These values
+cannot isolate model memory or determine GPU use. Sampling happens outside
+native timings and may affect subsequent runs. Normal runs skip sampling.
 
 ## Inspect an installation before downloading
 

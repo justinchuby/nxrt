@@ -368,6 +368,9 @@ class PlaygroundTest {
             ui.onAllNodesWithText("cpu · fallback · 5 runs", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("call limit", substring = true).assertExists()
+        ui.onNodeWithText("Process lifetime peak RSS", substring = true).assertExists()
+        ui.onNodeWithText("Largest post-run RSS", substring = true).assertExists()
+        ui.onNodeWithText("Largest post-run RSS · unavailable", substring = true).assertDoesNotExist()
         click("Library (2)")
         ui.onNodeWithText("relu.onnx.textproto ·", substring = true).performClick()
         ui.onNodeWithText("Share diagnostics").assertDoesNotExist()
