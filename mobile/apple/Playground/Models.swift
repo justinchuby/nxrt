@@ -349,6 +349,7 @@ struct Models: View {
   @State private var pending: [Downloads.Item] = []
   @State private var transfer: Progress?
   @State private var job: Task<Void, Never>?
+  @State private var capturing = false
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
@@ -393,7 +394,7 @@ struct Models: View {
           }.disabled(job != nil || entries == nil)
           Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.").font(.footnote)
           if let message { Text(message).foregroundStyle(.red).textSelection(.enabled) }
-          if job != nil && transfer == nil { Button("Cancel") { job?.cancel() } }
+          if job != nil && transfer == nil && !capturing { Button("Cancel") { job?.cancel() } }
         }
         Group {
           if !pending.isEmpty {
@@ -423,7 +424,10 @@ struct Models: View {
         }.disabled(job != nil)
       }
       .safeAreaInset(edge: .bottom) {
-        if let transfer {
+        if capturing {
+          Button("Stop camera") { job?.cancel() }
+            .buttonStyle(.borderedProminent).padding().frame(maxWidth: .infinity).background(.regularMaterial)
+        } else if let transfer {
           HStack {
             VStack(alignment: .leading) {
               Text(transfer.isFinished ? "Verifying files…" : "Downloading · retry to resume").font(.caption)
@@ -466,6 +470,7 @@ struct Models: View {
       }
       .onDisappear { job?.cancel() }
       .onChange(of: phase) {
+        if capturing && $0 != .active { job?.cancel() }
         if $0 == .background {
           job?.cancel()
           storyPrompt = ""
@@ -823,7 +828,8 @@ struct Models: View {
       SpeechLab(pin: pin, root: entry.id, admission: admission, openStory: openStory, start: { useModel(entry, $0) })
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
-      PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory, start: { useModel(entry, $0) })
+      PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
+               start: { useModel(entry, $0) }, capturing: $capturing)
     }
     if let declaration {
       Section("Source declarations") {

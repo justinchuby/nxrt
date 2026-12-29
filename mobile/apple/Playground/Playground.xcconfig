@@ -10,3 +10,4 @@ MARKETING_VERSION = 0.1
 TARGETED_DEVICE_FAMILY = 1,2
 ALWAYS_SEARCH_USER_PATHS = NO
 EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64
+INFOPLIST_KEY_NSCameraUsageDescription = Classify live camera frames on this device. Frames are not saved or uploaded.

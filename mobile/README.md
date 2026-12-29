@@ -38,7 +38,7 @@ and any failures. Include a constrained device in the hardware matrix.
 | [Inference #6383](https://github.com/justinchuby/nxrt/issues/6383) | Exercise explicit state across sessions, [packaged graphs](#run-a-packaged-graph) and cancellable text streams. | [#6447](https://github.com/justinchuby/nxrt/pull/6447) · [#6590](https://github.com/justinchuby/nxrt/pull/6590) · [#6595](https://github.com/justinchuby/nxrt/pull/6595) | Compare direct and packaged output for the same pinned model and stress slow readers, cancellation and concurrent close. |
 | [Model sources #6384](https://github.com/justinchuby/nxrt/issues/6384) | Use local files or [browse the Hub](#search-and-browse). Verify pins and sidecars, then [interrupt a transfer](#test-interruption-during-a-live-download). | [#6638](https://github.com/justinchuby/nxrt/pull/6638) · [#6642](https://github.com/justinchuby/nxrt/pull/6642) · [#6644](https://github.com/justinchuby/nxrt/pull/6644) · [#6645](https://github.com/justinchuby/nxrt/pull/6645) · [#6650](https://github.com/justinchuby/nxrt/pull/6650) | On both phones kill and relaunch offline, invoke, delete and check reclamation after the last lease. Exercise failed updates. |
 | [Inspection #6385](https://github.com/justinchuby/nxrt/issues/6385) | Compare [install budgets](#inspect-an-installation-before-downloading), [tensor sizes](#estimate-dense-input-and-output-sizes) and [activation plans](#estimate-activation-storage-for-a-concrete-input). | [#6601](https://github.com/justinchuby/nxrt/pull/6601) · [#6657](https://github.com/justinchuby/nxrt/pull/6657) · [#6659](https://github.com/justinchuby/nxrt/pull/6659) | Calibrate peak estimates against observed device memory. Keep unknowns explicit. A storage fit gives no evidence of execution support. |
-| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Qualify Android live camera on hardware. Add iOS live camera and streaming speech. |
+| [Playground #6386](https://github.com/justinchuby/nxrt/issues/6386) | Run [SwiftUI and Compose demos](#try-playground) with photos, live camera frames, WAV files, TinyStories and generic tensor inputs. Repeat the [UI checks](#device-ui-checks). | [#6630](https://github.com/justinchuby/nxrt/pull/6630) · [#6634](https://github.com/justinchuby/nxrt/pull/6634) | Verify denied permissions and accessibility. Qualify both cameras on hardware and add streaming speech. |
 | [Acceleration #6387](https://github.com/justinchuby/nxrt/issues/6387) | Check [strict selection and fallback](#choose-execution-placement) for CPU, optional Drift Metal and optional Drift GLES. | [#6528](https://github.com/justinchuby/nxrt/pull/6528) · [#6530](https://github.com/justinchuby/nxrt/pull/6530) · [#6531](https://github.com/justinchuby/nxrt/pull/6531) | Record kernel placement, correctness and transfer costs on hardware. QNN needs separate evidence. Include a non-Qualcomm Android. |
 | [Resources and Lab #6388](https://github.com/justinchuby/nxrt/issues/6388) | Exercise [pressure handling](#playground-resource-policy), then compare [timings and memory](#load-limits-and-timing-comparisons) with a CPU reference. | [#6568](https://github.com/justinchuby/nxrt/pull/6568) · [#6597](https://github.com/justinchuby/nxrt/pull/6597) · [#6600](https://github.com/justinchuby/nxrt/pull/6600) | Reproduce a redacted report from a clean app. Measure sustained runs, thermal throttling and diagnostics overhead on hardware. |
 
@@ -148,14 +148,15 @@ and any failures. Include a constrained device in the hardware matrix.
    This recipe verifies the [bundled pin](catalog/README.md) on each run.
    Other files have no inferred photo recipe. The app does not upload photos.
 
-   On Android, tap **Start live camera** and allow camera access to classify
+   On iOS or Android, tap **Start live camera** and allow camera access to classify
    the rear camera's center crop. The preview shows the frame that produced
-   the three labels. Playground reuses both sessions on one worker, skips
+   the three labels. Playground reuses both sessions, skips
    frames while busy and waits 250 ms after each prediction. Tap **Stop
-   camera** to clear the preview and release the sessions. Pausing the
-   activity or leaving the screen also stops capture. Camera permission is
-   optional. **Choose photo** works without it. Only the demo app depends on
-   CameraX. No camera frames are written to storage or sent to the Hub.
+   camera** to clear the preview and release the sessions. Leaving the
+   screen or losing foreground activity stops capture. Camera permission is
+   optional. **Choose photo** works without it. Only the demo apps use
+   AVFoundation and CameraX for capture. No camera frames are written to
+   storage or sent to the Hub.
 6. In **Models**, tap **Download NeMo** (27 MB). Choose **Transcribe sample**
    or **Choose WAV** for a mono, 16 kHz, signed PCM16 recording between 0.1 and
    10 seconds. The demo uses an English speech recognizer and greedy CTC decoding.
@@ -612,6 +613,19 @@ mobile/android/build-aar.sh :connectedCoreDebugAndroidTest \
 Omit the liveHub property to skip the network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
+
+### iOS live camera checks
+
+Run the simulator UI command above with
+`-only-testing:PlaygroundUITests/PlaygroundUITests/testLiveCamera` on an
+empty test library. The Debug simulator test downloads the pinned MobileNetV2
+model, injects the bundled cat picture as rotated Core Image frames and
+checks the top labels across repeated predictions, stop, restart and return
+from the Home Screen. It checks denied access and a missing camera separately.
+Only the simulator Debug build includes the injected inputs. On hardware,
+verify the permission prompt, orientation in portrait and landscape, preview
+and camera indicator after stopping. The simulator does not exercise an
+AVFoundation sensor or establish sustained device performance.
 
 ### Android live camera checks
 
