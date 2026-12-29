@@ -363,6 +363,7 @@ CASES = {
         "invoke::slots::workflow::package::generation::managed_checkpoint_restores_empty_and_committed_frames_with_their_counts",
         "invoke::slots::workflow::package::generation::aborted_turn_preserves_history_and_retry",
         "invoke::slots::workflow::package::generation::managed_package_session_honors_denied_slot_forks",
+        "invoke::slots::workflow::package::generation::migratable_pin_reuses_only_explicit_owners_across_factories",
         "invoke::slots::workflow::package::generation::shared_slot_transfer_binds_the_factory_and_budgets_the_whole_cut",
         "invoke::slots::workflow::package::generation::managed_session_migration_preserves_carries_and_rejects_foreign_weights",
         "invoke::slots::workflow::package::generation::managed_workers_share_admitted_sources_and_isolate_equal_session_names",

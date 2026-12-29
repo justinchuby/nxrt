@@ -1366,8 +1366,8 @@ impl ManagedBackend {
         &self.peer_domain
     }
 
-    // A new factory must install its own values. Plan all exact imports
-    // before staging any of them, including for zero-byte histories.
+    // A new factory may bind the very same owner for a subset of slots.
+    // Plan every slot before staging, including zero-byte foreign histories.
     pub(crate) fn rebind_pinned_slots(
         &self,
         frame: &Arc<StateSlots>,
@@ -1377,10 +1377,19 @@ impl ManagedBackend {
         let plan = self
             .program
             .plan_slot_payloads(frame, Transfer::Resume(pinned_bytes), 0)?;
+        // Account for the complete pinned frame even when only part of it
+        // needs new backing. Owner identity was checked by plan_migration.
+        let mut accounted = plan.host_copy_bytes;
+        for id in self.program.graphs.slots.keys() {
+            if !plan.migrations.contains_key(id.as_str()) {
+                accounted = accounted
+                    .checked_add(u64::try_from(frame.get(id)?.export_bytes()?)?)
+                    .context("shared slot inventory exceeds u64, reduce pinned history")?;
+            }
+        }
         ensure!(
-            plan.migrations.len() == self.program.graphs.slots.len()
-                && plan.host_copy_bytes == pinned_bytes,
-            "pinned frame requires a complete import into new owners, use a matching workflow"
+            accounted == pinned_bytes,
+            "shared and migrated slots account for {accounted} of {pinned_bytes} pinned bytes, restore the complete matching workflow"
         );
         if limits.max_restore_slot_host_bytes.is_some() {
             limits.check_slot_restore(plan.host_footprint()?)?;

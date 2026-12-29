@@ -16,21 +16,22 @@ pub struct ManagedPreparation {
     pub stages: Vec<crate::StagePreparation>,
 }
 
+// Share only the host's selection and immutable artifact access. Every
+// worker resolves its own tensor stages against its own effective EPs.
+type PreparedCandidates = dyn Fn(&nxrt_ir::Graph, &nxrt_loader::WeightStore) -> nxrt_session::ContextCandidates
+    + Send
+    + Sync;
+
 impl ManagedPreparation {
-    fn bind(
+    fn resolve(
         &self,
         source: &mut PackageSource,
         assets: &PipelineAssets,
         id: &str,
-        resources: &SessionResources,
-    ) -> Result<SessionResources> {
-        ensure!(
-            !resources.has_ep_context_resolver(),
-            "two context resolvers, choose either a package policy or a session resolver"
-        );
+    ) -> Result<Arc<PreparedCandidates>> {
         let artifacts = source.component_artifacts(assets, id, &self.selection)?;
         let resolve = crate::StagePreparation::ordered_candidates(self.stages.clone(), artifacts)?;
-        Ok(resources.clone().ep_context_candidates(resolve))
+        Ok(Arc::new(resolve))
     }
 }
 
@@ -195,6 +196,21 @@ impl<'a> ManagedEngineBindings<'a> {
             memory: governor.memory().clone(),
         }
     }
+
+    fn take_owners(&mut self) -> Result<BTreeMap<String, StateOwner>> {
+        let mut owners = BTreeMap::new();
+        for (slot, owner) in std::mem::take(&mut self.kv_owners) {
+            ensure!(
+                owner.capacity() == self.capacity,
+                "KV owner for slot {slot:?} has capacity {}, bind an owner matching the effective capacity {}",
+                owner.capacity(),
+                self.capacity
+            );
+            owners.insert(slot.to_owned(), owner.into());
+        }
+        Ok(owners)
+    }
+
     fn default_kv(
         &self,
         config: &crate::EngineConfig,
@@ -255,6 +271,7 @@ pub struct ManagedWorkerFactory {
     graphs: BTreeMap<String, ComponentSource>,
     group: nxrt_session::SharedWeightGroup,
     bindings: OwnerBindings,
+    prepared: BTreeMap<String, Arc<PreparedCandidates>>,
     peer_domain: Arc<()>,
     governor: Arc<crate::EngineResourceGovernor>,
     config: crate::EngineConfig,
@@ -269,11 +286,44 @@ impl PreparedWorkflowPackage {
         capacity: NonZeroUsize,
         authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
     ) -> Result<ManagedWorkerFactory> {
+        self.into_worker_factory_with(capacity, authority, |_| Ok(()))
+    }
+
+    /// Configure Host resources once for all workers built by this factory.
+    /// Explicit KV owners and the weight group may also be held by trusted
+    /// peers. Worker-local sessions and the factory domain remain independent.
+    pub fn into_worker_factory_with<'a>(
+        mut self,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
+    ) -> Result<ManagedWorkerFactory> {
         let (declaration, files) = ManagedWorkflow::prepare_package(
             &self.assets,
             Driver::Engine(self.config.native_state_files),
         )?;
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
+        let capacity = ManagedLoadOptions::effective_capacity(&self.config, capacity);
+        let mut choices = ManagedEngineBindings::new(capacity, &governor);
+        configure(&mut choices).context("configure managed worker resources")?;
+        let kv = choices.default_kv(&self.config)?;
+        let bindings = ManagedWorkflow::bind_owners(
+            std::iter::once(&declaration),
+            capacity,
+            choices.take_owners()?,
+            kv.as_ref(),
+        )?;
+        let mut prepared = BTreeMap::new();
+        for (id, policy) in choices.prepared {
+            ensure!(
+                self.assets.directory.model_paths.contains_key(id),
+                "no invoked ONNX component {id:?}, choose a graph from the selected workflow"
+            );
+            let resolve = policy
+                .resolve(&mut self.source, &self.assets, id)
+                .with_context(|| format!("select prepared graph for component {id:?}"))?;
+            prepared.insert(id.to_owned(), resolve);
+        }
         let mut loader =
             PackageGraphs::new(self.source.graph_root(), Some(governor.mapping_admission()));
         let mut source = GraphSource::Package(&mut loader, &files);
@@ -293,21 +343,17 @@ impl PreparedWorkflowPackage {
                 Ok((id.clone(), input))
             })
             .collect::<Result<_>>()?;
-        let capacity = ManagedLoadOptions::effective_capacity(&self.config, capacity);
-        let kv = ManagedEngineBindings::new(capacity, &governor).default_kv(&self.config)?;
-        let bindings = ManagedWorkflow::bind_owners(
-            std::iter::once(&declaration),
-            capacity,
-            BTreeMap::new(),
-            kv.as_ref(),
-        )?;
         Ok(ManagedWorkerFactory {
             bindings,
+            prepared,
             peer_domain: Arc::new(()),
             assets: Arc::new(self.assets),
             declaration,
             graphs,
-            group: nxrt_session::SharedWeightGroup::new("managed package workers"),
+            group: choices
+                .weights
+                .cloned()
+                .unwrap_or_else(|| nxrt_session::SharedWeightGroup::new("managed package workers")),
             governor: Arc::new(governor),
             config: self.config,
             capacity,
@@ -316,15 +362,15 @@ impl PreparedWorkflowPackage {
 }
 
 impl ManagedWorkerFactory {
-    /// Inspect live session membership and cumulative sharing across owners.
+    /// Inspect the whole weight group, including peers in other factories.
     pub fn weight_stats(&self) -> nxrt_session::SharedWeightGroupStats {
         self.group.stats()
     }
 
     /// Build on the execution thread. Each owner prepares its own graph
-    /// copies, placement reservations, allocator and histories. Slot
-    /// authorities belong to the factory. Only an explicit transfer
-    /// pins another worker's committed versions.
+    /// copies, placement reservations, allocator and histories. Workers
+    /// share slot authorities. Only an explicit transfer pins another
+    /// worker's committed versions.
     pub fn build_worker(&self) -> Result<crate::Engine> {
         let mut options =
             ManagedLoadOptions::native_owner(&self.config, &self.governor, self.capacity)?;
@@ -332,6 +378,9 @@ impl ManagedWorkerFactory {
         let mut plan = PackagePlan::new(self.declaration.clone());
         if let Some(policy) = &self.config.host_placement {
             plan.place(policy.as_ref(), Some(&self.group), &self.assets, &options)?;
+        }
+        for (id, resolve) in &self.prepared {
+            plan.attach_prepared(id, &options.resources, resolve.clone())?;
         }
         let program = ManagedWorkflow::bind_program(
             self.assets.clone(),
@@ -421,6 +470,24 @@ impl PackagePlan {
             resources: BTreeMap::new(),
             placements: BTreeMap::new(),
         }
+    }
+
+    fn attach_prepared(
+        &mut self,
+        id: &str,
+        default: &SessionResources,
+        resolve: Arc<PreparedCandidates>,
+    ) -> Result<()> {
+        let effective = self.resources.get(id).unwrap_or(default);
+        ensure!(
+            !effective.has_ep_context_resolver(),
+            "two context resolvers for component {id:?}, choose either a package policy or a session resolver"
+        );
+        let resources = effective
+            .clone()
+            .ep_context_candidates(move |g, w| resolve(g, w));
+        self.resources.insert(id.to_owned(), resources);
+        Ok(())
     }
 
     fn place(
@@ -558,15 +625,7 @@ impl PreparedWorkflowPackage {
             options.resources = options.resources.weight_sharing_group(group);
         }
         let kv = bindings.default_kv(&self.config)?;
-        for (slot, owner) in bindings.kv_owners {
-            ensure!(
-                owner.capacity() == options.capacity,
-                "KV owner for slot {slot:?} has capacity {}, bind an owner matching the effective capacity {}",
-                owner.capacity(),
-                options.capacity
-            );
-            options.owners.insert(slot.to_owned(), owner.into());
-        }
+        options.owners = bindings.take_owners()?;
         let entry = ManagedEntrypoint {
             prepared: bindings.prepared,
             ..Default::default()
@@ -763,16 +822,12 @@ impl ManagedWorkflow {
                     plan.place(policy, binding.weights, &assets, &options)?;
                 }
                 for (&id, policy) in &entry.prepared {
-                    let effective = plan
-                        .resources
-                        .get(id)
-                        .unwrap_or_else(|| entry.resources_for(id, &options));
-                    let resources = policy
-                        .bind(&mut root_source, &assets, id, effective)
+                    let resolve = policy
+                        .resolve(&mut root_source, &assets, id)
                         .with_context(|| format!(
                             "select prepared graph for component {id:?} in workflow {:?}", entry.name
                         ))?;
-                    plan.resources.insert(id.to_owned(), resources);
+                    plan.attach_prepared(id, entry.resources_for(id, &options), resolve)?;
                 }
                 Ok((assets, plan, files, entry))
             })
