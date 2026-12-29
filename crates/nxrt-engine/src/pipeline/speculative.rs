@@ -1791,7 +1791,7 @@ impl WorkflowRuntime {
         request: super::PipelineGenerateRequest,
         tokenizer: Option<&nxrt_model_io::Tokenizer>,
         staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
-        mut callback: Option<&mut GenerateTokenCallback<'_>>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
         prepared_policy: Option<super::token_policy::PreparedTokenPolicy>,
         text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
@@ -1955,44 +1955,7 @@ impl WorkflowRuntime {
             .map(super::ToolCallStagedOutputObserver::committed_calls)
             .unwrap_or_default();
 
-        match control.observe_after_commit(super::GenerationBoundary::BeforeOutputPublication) {
-            Ok(true) if callback.is_some() => {
-                return Err(anyhow::Error::new(
-                    super::generation::CommittedOutputDeliveryError {
-                        committed_tokens: host.generated.len(),
-                        source: anyhow::anyhow!("delivery was cancelled before the first callback"),
-                    },
-                ));
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(
-                    super::generation::CommittedOutputDeliveryError {
-                        committed_tokens: host.generated.len(),
-                        source: error.context("post-commit output checkpoint failed"),
-                    },
-                ));
-            }
-            Ok(_) => {}
-        }
-        if let Some(callback) = callback.as_mut() {
-            for (index, token) in published_tokens.iter().copied().enumerate() {
-                if let Err(error) = callback(crate::config::GenerateToken {
-            channels: host.channel_fragments.get(index).cloned(),
-                    timings: None,
-                    logprob: None,
-                    token_id: token,
-                    text: host.token_text.as_ref().context("candidate-tree callback fragments were not admitted before semantic commit")?.get(index).context("candidate-tree callback fragment count diverged from committed tokens")?.clone(),
-                    finish_reason: (index + 1 == published_tokens.len())
-                        .then(|| host.finish_reason.clone()),
-                }) {
-                    return Err(anyhow::Error::new(super::generation::CommittedOutputDeliveryError {
-                        committed_tokens: host.generated.len(),
-                        source: error.context(format!("callback failed at token {index}")),
-                    }));
-                }
-            }
-        }
-        Ok(GenerateResult {
+        let result = GenerateResult {
             channels: host.channels,
             channel_fragments: host.channel_fragments,
             timings: None,
@@ -2006,7 +1969,8 @@ impl WorkflowRuntime {
             prefix_cache_hit_len: 0,
             logprobs: None,
             budget_cap: None,
-        })
+        };
+        super::generation::deliver_committed(result, callback, Some(&control))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2651,7 +2615,7 @@ impl WorkflowRuntime {
         request: super::PipelineGenerateRequest,
         tokenizer: Option<&nxrt_model_io::Tokenizer>,
         mut staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
-        mut callback: Option<&mut GenerateTokenCallback<'_>>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
         prepared_policy: Option<super::token_policy::PreparedTokenPolicy>,
         text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
@@ -3222,43 +3186,7 @@ impl WorkflowRuntime {
             observer.commit_turn();
         }
         control.finish_commit();
-        if control
-            .observe_after_commit(super::GenerationBoundary::BeforeOutputPublication)
-            .context("DFlash output checkpoint failed after semantic commit")?
-            && callback.is_some()
-        {
-            anyhow::bail!(
-                "DFlash output delivery was cancelled after semantic commit; committed state \
-                 remains durable and output will not be replayed automatically"
-            );
-        }
-        // The entire generated token stream is staged in `generated` until all
-        // model execution and accepted-prefix commits have succeeded.  Callback
-        // failure is therefore delivery-only: state is already committed and is
-        // never semantically rolled back by an external receiver.
-        if let Some(callback) = callback.as_mut() {
-            let pieces = fragments
-                .as_ref()
-                .context("DFlash callback fragments were not admitted before semantic commit")?;
-            for (index, (token, text)) in generated.iter().copied().zip(pieces.iter()).enumerate() {
-                callback(crate::config::GenerateToken {
-                    channels: channel_fragments.get(index).cloned(),
-                    timings: None,
-                    logprob: None,
-                    token_id: token,
-                    text: text.clone(),
-                    finish_reason: (index + 1 == generated.len()).then(|| finish_reason.clone()),
-                })
-                .with_context(|| {
-                    format!(
-                        "DFlash output callback failed after semantic commit at token {index}; \
-                         committed state remains durable and this partial delivery will not be \
-                         replayed automatically"
-                    )
-                })?;
-            }
-        }
-        Ok(GenerateResult {
+        let result = GenerateResult {
             channels,
             channel_fragments,
             timings: None,
@@ -3275,7 +3203,8 @@ impl WorkflowRuntime {
             prefix_cache_hit_len: 0,
             logprobs: None,
             budget_cap: None,
-        })
+        };
+        super::generation::deliver_committed(result, callback, Some(&control))
     }
 
     fn observe_dflash_block_checkpoint(

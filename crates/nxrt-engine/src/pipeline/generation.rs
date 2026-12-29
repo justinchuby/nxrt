@@ -1232,14 +1232,74 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
 
 /// A semantic workflow turn committed before transport delivery failed. The
 /// token count is the actual committed output, never a turn-version estimate.
+/// Inspect the named session before continuing. Repeating the request would
+/// run another turn. Use the error source for the delivery failure.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 #[error(
     "workflow output delivery failed after semantic commit for {committed_tokens} token(s); committed state remains durable and this partial delivery will not be replayed automatically: {source}"
 )]
 pub struct CommittedOutputDeliveryError {
+    /// All generated tokens in the committed turn, including undelivered ones.
     pub committed_tokens: usize,
     #[source]
     pub source: anyhow::Error,
+}
+
+/// Replay only buffered outputs after their semantic commit. All failures
+/// here carry the complete output count, even before the first callback.
+/// Speculative executors also observe their post-commit checkpoint here.
+pub(super) fn deliver_committed(
+    result: GenerateResult,
+    callback: Option<&mut GenerateTokenCallback<'_>>,
+    control: Option<&super::GenerationControl>,
+) -> anyhow::Result<GenerateResult> {
+    let committed_tokens = result.token_ids.len();
+    let deliver = || -> anyhow::Result<()> {
+        if let Some(control) = control
+            && control
+                .observe_after_commit(super::GenerationBoundary::BeforeOutputPublication)
+                .context("post-commit output checkpoint failed")?
+            && callback.is_some()
+        {
+            anyhow::bail!("delivery was cancelled before the first callback");
+        }
+        let Some(callback) = callback else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            result.text_fragments.len() == committed_tokens,
+            "prepared {} fragments for {committed_tokens} committed tokens, check the workflow output preparation",
+            result.text_fragments.len()
+        );
+        for (index, (&token_id, text)) in result
+            .token_ids
+            .iter()
+            .zip(result.text_fragments.iter())
+            .enumerate()
+        {
+            callback(crate::config::GenerateToken {
+                channels: result.channel_fragments.get(index).cloned(),
+                timings: None,
+                logprob: result
+                    .logprobs
+                    .as_ref()
+                    .and_then(|values| values.get(index))
+                    .cloned(),
+                token_id,
+                text: text.clone(),
+                finish_reason: (index + 1 == committed_tokens)
+                    .then(|| result.finish_reason.clone()),
+            })
+            .with_context(|| format!("callback failed at token {index}"))?;
+        }
+        Ok(())
+    };
+    deliver().map_err(|source| CommittedOutputDeliveryError {
+        committed_tokens,
+        source,
+    })?;
+    Ok(result)
 }
 
 /// Run a package's declared generation loop to completion.
@@ -1258,7 +1318,7 @@ pub(super) fn run_declared_generation<'r>(
     request: impl Into<super::WorkflowRequest<'r>>,
     mut core: Option<&mut dyn GenerationCore>,
     staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
-    mut callback: Option<&mut GenerateTokenCallback<'_>>,
+    callback: Option<&mut GenerateTokenCallback<'_>>,
     scope: crate::ProcessorAllocationScope,
     text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<GenerateResult> {
@@ -1485,32 +1545,7 @@ pub(super) fn run_declared_generation<'r>(
     // here would double every token a server streamed.
     let logprobs = prepared_logprobs;
     let already_streamed = core.as_deref().is_some_and(GenerationCore::streams_tokens);
-    if let (Some(callback), false) = (callback.as_mut(), already_streamed) {
-        let pieces=prepared_fragments.as_ref().context("generation callback replay was not prepared before semantic commit; stage fragment owners in the retained-turn precommit boundary")?;
-        for (index, (token_id, token_text)) in
-            token_ids.iter().copied().zip(pieces.iter()).enumerate()
-        {
-            callback(crate::config::GenerateToken {
-                channels: prepared_channel_fragments.get(index).cloned(),
-                timings: None,
-                logprob: logprobs
-                    .as_ref()
-                    .and_then(|values| values.get(index))
-                    .cloned(),
-                token_id,
-                text: token_text.clone(),
-                finish_reason: (index + 1 == token_ids.len()).then(|| finish_reason.clone()),
-            })
-            .map_err(|source| {
-                anyhow::Error::new(CommittedOutputDeliveryError {
-                    committed_tokens: token_ids.len(),
-                    source: source.context(format!("callback failed at token {index}")),
-                })
-            })?;
-        }
-    }
-
-    Ok(GenerateResult {
+    let result = GenerateResult {
         channels: prepared_channels,
         channel_fragments: prepared_channel_fragments,
         timings: core.as_deref().and_then(GenerationCore::timings),
@@ -1531,7 +1566,12 @@ pub(super) fn run_declared_generation<'r>(
         // which is a fact about the package, not a missing feature.
         logprobs,
         budget_cap: None,
-    })
+    };
+    if already_streamed {
+        Ok(result)
+    } else {
+        deliver_committed(result, callback, None)
+    }
 }
 
 /// Materialize exactly once while rollback remains possible. This owner is

@@ -566,7 +566,15 @@ CASES = {
         "policy::tests::admission_bounds_bypass_under_continuous_priority_arrivals",
         "policy::tests::admission_deadlines_order_ties_and_expire_without_capacity",
     ],
+    "nxrt-engine-test-candidate_tree_execution": [
+        "committed_outputs_are_ordered_exactly_once_and_callback_failure_is_delivery_only",
+    ],
+    "nxrt-engine-test-dflash_flat_block": [
+        "committed_delivery_failure_advances_only_the_named_session",
+        "semantic_precommit_failure_restores_same_session_rng_and_histories",
+    ],
     "nxrt-engine-test-workflow_session_continuation": [
+        "native_component_postcommit_delivery_failure_keeps_the_advanced_stream",
         "workflow_file_migration_refusal_preserves_source_and_success_resumes_at_destination",
         "workflow_file_uses_the_restored_conversation_position",
         "local_checkpoint_retries_after_failed_admission_without_mixing_turns",
