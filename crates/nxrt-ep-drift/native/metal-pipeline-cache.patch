@@ -645,7 +645,7 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,863 @@
+@@ -268,9 +301,881 @@
      }
    }
  #endif
@@ -984,17 +984,35 @@
 +  }
 +};
 +
-+// Serialization rewrites the entire archive. Publish the first graph
-+// immediately, then checkpoint batches of new pipelines. Keep at most
-+// 31 uncheckpointed additions between successful compile boundaries.
-+constexpr bool ShouldCheckpoint(size_t added, size_t pending, bool closing) {
-+  return pending != 0 && (closing || added == pending || pending >= 32);
++// Serialization rewrites the active writer. Amortize large rewrites even
++// when all slots are occupied and SealWriter cannot start a new archive.
++// Exclude sealed writers. Keep the fixed cadence for package staging.
++constexpr size_t CheckpointInterval(size_t published, bool automatic) {
++  return automatic ? std::clamp<size_t>(published / 4, 32, 256) : 32;
 +}
-+static_assert(ShouldCheckpoint(1, 1, false));
-+static_assert(!ShouldCheckpoint(32, 31, false));
-+static_assert(ShouldCheckpoint(33, 32, false));
-+static_assert(ShouldCheckpoint(2, 1, true));
-+static_assert(!ShouldCheckpoint(32, 0, true));
++static_assert(CheckpointInterval(0, true) == 32);
++static_assert(CheckpointInterval(128, true) == 32);
++static_assert(CheckpointInterval(512, true) == 128);
++static_assert(CheckpointInterval(2048, true) == 256);
++static_assert(CheckpointInterval(2048, false) == 32);
++
++constexpr bool ShouldCheckpoint(size_t added, size_t sealed, size_t pending,
++                                bool closing, bool automatic) {
++  return pending != 0 &&
++         (closing || added == pending || (automatic && added == kMaxArchivePipelines) ||
++          pending >= CheckpointInterval(added - sealed - pending, automatic));
++}
++static_assert(ShouldCheckpoint(1, 0, 1, false, true));
++static_assert(!ShouldCheckpoint(32, 0, 31, false, true));
++static_assert(ShouldCheckpoint(33, 0, 32, false, true));
++static_assert(!ShouldCheckpoint(639, 0, 127, false, true));
++static_assert(ShouldCheckpoint(640, 0, 128, false, true));
++static_assert(ShouldCheckpoint(544, 512, 32, false, true));
++static_assert(ShouldCheckpoint(544, 0, 32, false, false));
++static_assert(ShouldCheckpoint(kMaxArchivePipelines, 0, 1, false, true));
++static_assert(!ShouldCheckpoint(kMaxArchivePipelines, 0, 1, false, false));
++static_assert(ShouldCheckpoint(513, 0, 1, true, true));
++static_assert(!ShouldCheckpoint(512, 0, 0, true, true));
 +
 +// Once a substantial regular checkpoint is durable, keep it for lookup
 +// and collect subsequent additions separately. Double the threshold after
@@ -1190,7 +1208,6 @@
 +  // only the automatic cache and only with room for another snapshot.
 +  void SealWriter() API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) {
 +    if (!SealCheckpoint(added_count, sealed_count, promoted) ||
-+        std::getenv("NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR") ||
 +        FreeSlot(0, kRegularSlots).empty()) return;
 +    id<MTLBinaryArchive> writer = static_cast<id<MTLBinaryArchive>>(archive);
 +    MTLBinaryArchiveDescriptor* empty = [[MTLBinaryArchiveDescriptor alloc] init];
@@ -1414,7 +1431,8 @@
 +    const bool timing = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
 +    std::lock_guard<std::mutex> lock(entry->mutex);
 +    if (!entry->archive) return;
-+    if (!ShouldCheckpoint(added_count, pending, closing)) {
++    const bool automatic = !std::getenv("NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR");
++    if (!ShouldCheckpoint(added_count, sealed_count, pending, closing, automatic)) {
 +      if (timing && (entry->hits > 0 || entry->misses > 0)) {
 +        std::fprintf(stderr,
 +                     "drift-metal-binary-cache path=%s loaded=%d hits=%zu misses=%zu flushed=0\n",
@@ -1475,7 +1493,7 @@
 +              entry->checkpoint = Snapshot::From(st);
 +              mirror_checkpoint = added_count == promoted;
 +              PruneObsoleteArchivesLocked(entry->dir_fd, entry->filename);
-+              if (!closing) SealWriter();
++              if (!closing && automatic) SealWriter();
 +            }
 +          } else {
 +            (void)unlinkat(entry->dir_fd, tmp_name.c_str(), 0);
@@ -1509,7 +1527,7 @@
  absl::Status CreateComputeProgram(id<MTLDevice> device, const std::string& code,
                                    const std::string& function_name,
                                    const std::map<std::string, std::string>& macros,
-@@ -278,15 +1165,9 @@
+@@ -278,15 +1183,9 @@
    id<MTLFunction> function;
    ABSL_RETURN_IF_ERROR(CreateFunction(device, code, function_name, macros, &function));
  
@@ -1528,7 +1546,7 @@
  }
  
  absl::Status CreateComputeProgramWithArgumentBuffer(
-@@ -302,18 +1183,7 @@
+@@ -302,18 +1201,7 @@
      }
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
@@ -1548,7 +1566,7 @@
    } else {
      return absl::InternalError("Metal argument buffers available since ios 11, tvos 11 or macos "
                                 "10.13.");
-@@ -335,18 +1205,7 @@
+@@ -335,18 +1223,7 @@
      MTLComputePipelineDescriptor* pipeline_desc = [[MTLComputePipelineDescriptor alloc] init];
      pipeline_desc.computeFunction = function;
      pipeline_desc.supportIndirectCommandBuffers = TRUE;
