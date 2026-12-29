@@ -206,6 +206,11 @@ fn compact_padding_skips_only_fully_hidden_pages_and_rechecks_every_read() -> an
 
 #[test]
 fn mixed_reads_fit_the_pool_after_page_deduplication_and_masking() -> anyhow::Result<()> {
+    mixed_reads(Score::Padding)?;
+    mixed_reads(Score::Bias)
+}
+
+fn mixed_reads(score: Score) -> anyhow::Result<()> {
     let (store, cpu) = setup()?;
     let history = |base: f32| -> anyhow::Result<_> {
         let head = store.start()?;
@@ -222,13 +227,27 @@ fn mixed_reads_fit_the_pool_after_page_deduplication_and_masking() -> anyhow::Re
         blocks: 6,
         blocks_per_sequence: 4,
     };
-    let plan = || bank(Score::Padding, Some(1), &[KvVisibility::default()]);
+    let plan = || bank(score, Some(1), &[KvVisibility::default()]);
     let q = [("q", &[0.; 4][..])];
     let mut keep = [0; 49];
     keep[1] = 1;
     keep[48] = 1;
-    let sparse = [("keep", KvRowMask::padding(&keep))];
-    let all = [("keep", KvRowMask::padding(&[1; 49]))];
+    let mut three = keep;
+    three[16] = 1;
+    let additive = |mask: [u8; 49]| {
+        let row = mask.map(|x| if x == 0 { f32::NEG_INFINITY } else { 0. });
+        [row, row]
+    };
+    let biases = [keep, [1; 49], three].map(additive);
+    let [sparse, all, masks] = match score {
+        Score::Bias => biases.each_ref().map(|data| {
+            [(
+                "bias",
+                KvRowMask::Additive([1, 2, 1, 49], data.as_flattened()),
+            )]
+        }),
+        _ => [&keep, &[1; 49], &three].map(|row| [("keep", KvRowMask::padding(row))]),
+    };
     let draft = (
         first.get(),
         KvRowInputs {
@@ -279,9 +298,6 @@ fn mixed_reads_fit_the_pool_after_page_deduplication_and_masking() -> anyhow::Re
         let before = uploaded(&reader);
         // Reject both an incompressible batch and one still too large
         // after dropping one page, before touching the existing replica.
-        let mut three = keep;
-        three[16] = 1;
-        let masks = [("keep", KvRowMask::padding(&three))];
         let partial = (
             first.get(),
             KvRowInputs {
@@ -867,6 +883,20 @@ fn sparse_bias_updates(
         bank(Score::Bias, Some(3), &[KvVisibility::default()])?,
         2 * 1024 * 1024,
     )?;
+    // Same logical 32K inputs, but only two pages plus the table,
+    // projected scores, one length, queries and contexts fit the grant.
+    let mut narrow = boundary_reader(
+        store,
+        plugin,
+        ReplicaLayout {
+            blocks: 2,
+            blocks_per_sequence: 2,
+            ..layout
+        },
+        bank(Score::Bias, Some(3), &[KvVisibility::default()])?,
+        2 * (16 * 16 + 4) + 6 * 32 * 4 + 8 + 3 * 32,
+    )?;
+    let mut uploaded = 0;
     let mut bias = vec![f32::NEG_INFINITY; 6 * n];
     for row in bias.chunks_exact_mut(n) {
         row[n - 1] = 0.;
@@ -882,6 +912,30 @@ fn sparse_bias_updates(
             masks: &[("bias", KvRowMask::Additive([1, 2, 3, n], &bias))],
         };
         let (result, writes) = reader.read(&[(pin, inputs)])?;
+        let (projected, changes) = narrow.read(&[(pin, inputs)])?;
+        assert_eq!(projected.contexts, result.contexts);
+        let bytes = narrow
+            .binding_transfers()
+            .find(|(name, _)| *name == "mask")
+            .unwrap()
+            .1
+            .host_upload_bytes;
+        match pass {
+            0 => {
+                assert_eq!(changes.kv_bytes, 16 * 16);
+                assert_eq!(bytes, 6 * 32 * 4);
+            }
+            1 => {
+                // The tail moves to column two. Only the first page is new.
+                assert_eq!(changes.kv_bytes, 16 * 16);
+                assert!(bytes > uploaded);
+            }
+            _ => {
+                assert_eq!(changes, ReplicaWrites::default());
+                assert_eq!(bytes, uploaded);
+            }
+        }
+        uploaded = bytes;
         let expected = if pass == 0 {
             [17.; 6]
         } else {
